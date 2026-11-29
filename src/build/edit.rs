@@ -239,6 +239,73 @@ fn view_of(p: &Part, room: bool) -> Kind {
     }
 }
 
+/// Ground, a floor or anything lower than thick: not offered as a wall at all.
+pub const FLAT: &str = "плоский";
+
+/// A plain brush as a wall, when it is one: an upright box with a level top and bottom, longer than it
+/// is thick. Its long faces give the outer (right of a→b) and inner materials, its top the edge.
+pub fn as_wall(world: &World, sid: u64) -> Result<Wall, String> {
+    let text = world.resource::<crate::editor::Editor>().doc.solid(sid).ok_or("нет такого браша")?.to_string();
+    let solid = crate::brushedit::parse(&text).ok_or("браш не читается")?;
+    if solid.sides.iter().any(|s| s.dispinfo.is_some()) {
+        return Err(FLAT.into());
+    }
+    let (faces, _) = crate::brush::solid_faces(&solid);
+    if faces.len() != 6 {
+        return Err("стеной становится только брусок из шести граней".into());
+    }
+    let top = faces.iter().filter(|f| f.normal[2] > 0.999).collect::<Vec<_>>();
+    let bot = faces.iter().filter(|f| f.normal[2] < -0.999).collect::<Vec<_>>();
+    let sides = faces.iter().filter(|f| f.normal[2].abs() < 1e-3).collect::<Vec<_>>();
+    if top.len() != 1 || bot.len() != 1 || sides.len() != 4 {
+        return Err("у бруска наклонные грани".into());
+    }
+    let z1 = top[0].verts.iter().map(|v| v[2]).fold(f64::MIN, f64::max);
+    let z0 = bot[0].verts.iter().map(|v| v[2]).fold(f64::MAX, f64::min);
+    let q: Vec<V2> = bot[0].verts.iter().map(|v| [v[0], v[1]]).collect();
+    if q.len() != 4 {
+        return Err("основание бруска не прямоугольник".into());
+    }
+    let (e0, e1) = (sub2(q[1], q[0]), sub2(q[2], q[1]));
+    if dot2(e0, e1).abs() > 1e-3 * len2(e0) * len2(e1) {
+        return Err("основание бруска не прямоугольник".into());
+    }
+    let (long, t) = if len2(e0) >= len2(e1) { (e0, len2(e1)) } else { (e1, len2(e0)) };
+    let l = len2(long);
+    if z1 - z0 < t {
+        return Err(FLAT.into());
+    }
+    if t < 2.0 || l < 8.0 {
+        return Err("брусок слишком мал для стены".into());
+    }
+    if t > 128.0 {
+        return Err("брусок толще 128 — это не стена".into());
+    }
+    let c = mul2(q.iter().fold([0.0, 0.0], |a, p| add2(a, *p)), 0.25);
+    let u = mul2(long, 1.0 / l);
+    let (a, b) = (sub2(c, mul2(u, l / 2.0)), add2(c, mul2(u, l / 2.0)));
+    let n = geom::left(u);
+    let mat = |want: V2| {
+        sides
+            .iter()
+            .find(|f| dot2([f.normal[0], f.normal[1]], want) > 0.999)
+            .and_then(|f| solid.sides.get(f.side_index))
+            .map(|s| s.material.clone())
+            .unwrap_or_else(|| geom::NODRAW.to_string())
+    };
+    let edge = solid.sides.get(top[0].side_index).map(|s| s.material.clone()).unwrap_or_else(|| geom::NODRAW.to_string());
+    let mats = geom::Mats { out: mat([-n[0], -n[1]]), inn: mat(n), edge };
+    // a brush standing in the ground keeps its foot there; the wall's base is the ground at its middle
+    let skip: HashSet<u64> = world.resource::<BuiltCache>().parts.iter().flat_map(|f| f.solids.iter().copied()).chain([sid]).collect();
+    let g = world.get_resource::<crate::brushes::Brushes>().and_then(|br| br.ground_z(c[0], c[1], z1, 0.0, &skip));
+    let base = match g {
+        Some(g) if g > z0 + 0.5 && g < z1 - 16.0 => g.round(),
+        _ => z0,
+    };
+    let fix = |v: f64| (v * 1000.0).round() / 1000.0;
+    Ok(Wall { a: [fix(a[0]), fix(a[1])], b: [fix(b[0]), fix(b[1])], bottom: fix(z0), base, top: fix(z1), t: fix(t), mats, openings: vec![] })
+}
+
 /// Picks `ent` (or its room) and puts its values on the card.
 pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let parts = world.resource::<BuiltCache>().parts.clone();
@@ -319,6 +386,7 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let v = vals(&u);
     u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: label(&f.built.part).to_string(), group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part) });
     u.egrab = None;
+    u.plain = None;
     u.error = None;
     Ok(())
 }
@@ -619,6 +687,16 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
             world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "edit".into(), ent: Some(s.ent), room: Some(s.room), set: Some(set), ..Default::default() }));
         }
     }
+    if world.resource::<BuildUi>().adopt {
+        let p = {
+            let mut u = world.resource_mut::<BuildUi>();
+            u.adopt = false;
+            u.plain.clone()
+        };
+        if let Some((sid, None)) = p {
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "adopt".into(), ent: Some(sid), ..Default::default() }));
+        }
+    }
     let part = alive.as_ref().map(|a| a.built.part.clone());
     let room_sel = sel.as_ref().is_some_and(|s| s.room);
     // handles of the picked wall, stair or fence, in the window
@@ -649,7 +727,8 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
         return;
     }
     // the picked part outlined
-    let key = format!("edit|{:?}|{room_sel}|{}", sel.as_ref().map(|s| s.ent), world.resource::<BuiltCache>().rev);
+    let plain = world.resource::<BuildUi>().plain.as_ref().map(|p| p.0);
+    let key = format!("edit|{:?}|{room_sel}|{plain:?}|{}", sel.as_ref().map(|s| s.ent), world.resource::<BuiltCache>().rev);
     if key != world.resource::<BuildUi>().ghost_key {
         world.resource_mut::<BuildUi>().ghost_key = key;
         super::clear_ghost(world);
@@ -665,11 +744,24 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
                 super::show_ghost_lines(world, &p);
             }
         }
+        if let Some(sid) = plain {
+            let text = world.resource::<crate::editor::Editor>().doc.solid(sid).map(str::to_string);
+            if let Some(solid) = text.as_deref().and_then(crate::brushedit::parse) {
+                let mut lines = Vec::new();
+                for f in crate::brush::solid_faces(&solid).0 {
+                    for i in 0..f.verts.len() {
+                        lines.push((Vec3::from_array(to_bevy(f.verts[i])), Vec3::from_array(to_bevy(f.verts[(i + 1) % f.verts.len()]))));
+                    }
+                }
+                world.resource_mut::<super::GhostLines>().lines = lines;
+            }
+        }
     }
     {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = None;
         u.hint = match (&sel, hot) {
+            (None, _) if plain.is_some() => "простой брусок · щелчок мимо — снять выбор · Esc — выйти".into(),
             (None, _) => "щелчок по постройке — править её · Esc — выйти".into(),
             (Some(_), Some(Handle::Top)) => "тяните вверх или вниз — высота стены".into(),
             (Some(_), Some(Handle::Mid)) => "тяните — сдвинуть целиком".into(),
@@ -700,7 +792,21 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
                 let (o, d) = super::ray_src(&ray);
                 let hit = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_ray(o, d)).map(|x| x.0);
                 let ent = hit.and_then(|sid| world.resource::<BuiltCache>().parts.iter().find(|p| p.solids.contains(&sid)).map(|p| p.ent));
+                // a plain brush: offered as a wall; the ground drops the pick
+                let plain = match (ent, hit) {
+                    (None, Some(sid)) => {
+                        let why = as_wall(world, sid).err();
+                        (why.as_deref() != Some(FLAT)).then_some((sid, why))
+                    }
+                    _ => None,
+                };
+                world.resource_mut::<BuildUi>().plain = plain.clone();
                 match ent {
+                    None if plain.is_some() => {
+                        let mut u = world.resource_mut::<BuildUi>();
+                        u.sel = None;
+                        u.ghost_key.clear();
+                    }
                     Some(e) => {
                         // a second click on a part of the picked room keeps the room
                         let room = sel.as_ref().is_some_and(|s| s.room && s.group.is_some() && world.resource::<BuiltCache>().parts.iter().any(|p| p.ent == e && p.built.group == s.group));

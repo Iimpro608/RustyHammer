@@ -218,6 +218,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         ui.add_space(6.0);
         let editing = b.kind == Kind::Edit;
         if editing {
+            if let (None, Some((_, why))) = (&b.sel, b.plain.clone()) {
+                ui.label(egui::RichText::new("Простой брусок").size(14.0).strong());
+                let r = ui.add_enabled(why.is_none(), egui::Button::new("Считать стеной")).on_hover_text("Брусок станет стеной «Строить»: с маркерами, проёмами и стыками");
+                theme::mark(ui.ctx(), "build:adopt", r.rect);
+                if r.clicked() {
+                    b.adopt = true;
+                }
+                if let Some(w) = why {
+                    ui.label(theme::faint(format!("Нельзя: {w}.")));
+                }
+                return;
+            }
             let Some(s) = b.sel.clone() else {
                 ui.label(theme::faint("Щёлкните по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, Ctrl+Z отменяет."));
                 return;

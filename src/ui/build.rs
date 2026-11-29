@@ -7,7 +7,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::UiState;
 use super::theme;
-use crate::build::{BuildUi, Kind, Slot, UNITS_PER_M};
+use crate::build::{BuildUi, Kind, OPENINGS, Slot, UNITS_PER_M};
 use crate::faces::FaceUi;
 use crate::icons::{Icon, IconSet};
 use crate::vfs::Vfs;
@@ -109,15 +109,42 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildRoom, Kind::Room.name(), "Тяните прямоугольник — четыре стены, пол и потолок разом"),
             (Icon::BuildFloor, Kind::Floor.name(), "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник"),
             (Icon::BuildCeiling, Kind::Ceiling.name(), "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник"),
+            (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
         ];
         let cur = Kind::ALL.iter().position(|k| *k == b.kind).unwrap_or(0);
         if let Some(k) = theme::segmented(ui, set, &kinds, cur) {
             b.kind = Kind::ALL[k];
             b.draw = None;
             b.grab = None;
+            b.slide = None;
         }
         ui.add_space(6.0);
+        if b.kind == Kind::Opening {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (k, p) in OPENINGS.iter().enumerate() {
+                    let r = ui.selectable_label(b.op_kind == k, p.1);
+                    theme::mark(ui.ctx(), format!("build:op:{}", p.0), r.rect);
+                    if r.clicked() {
+                        b.op_kind = k;
+                        (b.op_w, b.op_h, b.op_z0, b.op_arch) = (p.2, p.3, p.4, p.5);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("build_open").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                number(ui, "Ширина", "op_w", &mut b.op_w, 8.0..=512.0, &[(40.0, "0,8 м"), (56.0, "1,1 м"), (64.0, "1,2 м"), (128.0, "2,4 м")]);
+                number(ui, "Высота", "op_h", &mut b.op_h, 8.0..=512.0, &[(48.0, "0,9 м"), (96.0, "1,8 м"), (112.0, "2,1 м"), (128.0, "2,4 м")]);
+                number(ui, "От пола", "op_z0", &mut b.op_z0, 0.0..=512.0, &[(0.0, "дверь"), (32.0, "0,6 м"), (48.0, "0,9 м"), (64.0, "1,2 м")]);
+            });
+            let r = ui.checkbox(&mut b.op_arch, "Полукруглый верх");
+            theme::mark(ui.ctx(), "build:op_arch", r.rect);
+            ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
+        }
         let walls = matches!(b.kind, Kind::Wall | Kind::Room);
+        if b.kind == Kind::Opening {
+            return;
+        }
         egui::Grid::new("build_nums").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
             if walls || b.kind == Kind::Ceiling {
                 number(ui, "Высота", "height", &mut b.height, 16.0..=1024.0, &[(128.0, "2,4 м"), (144.0, "2,7 м"), (176.0, "3,4 м"), (256.0, "4,9 м")]);
@@ -140,26 +167,29 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             }
             Kind::Floor => ui.label(theme::faint("Пол встаёт на 4 ед. выше основания стен; на земле уходит в неё на 12.")),
             Kind::Ceiling => ui.label(theme::faint("Потолок толщиной 8 ед., верх вровень с верхом стен — на него ставят следующий этаж.")),
+            Kind::Opening => ui.label(""),
         };
     });
     ui.add_space(8.0);
-    frame.show(ui, |ui| {
-        theme::section(ui, "Материал");
-        if matches!(b.kind, Kind::Wall | Kind::Room) {
-            material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
-            material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
-        }
-        if b.kind != Kind::Wall {
-            material_row(ui, b, f, vfs, Slot::Floor, "Пол", "Верх пола; у потолка — его верх, пол следующего этажа");
-            if b.kind != Kind::Floor || b.level.is_some() {
-                material_row(ui, b, f, vfs, Slot::Ceil, "Потолок", "Низ потолка и низ пола на верхнем этаже");
+    if b.kind != Kind::Opening {
+        frame.show(ui, |ui| {
+            theme::section(ui, "Материал");
+            if matches!(b.kind, Kind::Wall | Kind::Room) {
+                material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
+                material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
             }
-        }
-        material_row(ui, b, f, vfs, Slot::Edge, "Торец и верх", "Открытые концы, верх стены, откосы проёмов, края пола");
-        if b.picking.is_some() {
-            ui.colored_label(theme::ACCENT, "Выберите материал в окне «Материалы»");
-        }
-    });
+            if b.kind != Kind::Wall {
+                material_row(ui, b, f, vfs, Slot::Floor, "Пол", "Верх пола; у потолка — его верх, пол следующего этажа");
+                if b.kind != Kind::Floor || b.level.is_some() {
+                    material_row(ui, b, f, vfs, Slot::Ceil, "Потолок", "Низ потолка и низ пола на верхнем этаже");
+                }
+            }
+            material_row(ui, b, f, vfs, Slot::Edge, "Торец и верх", "Открытые концы, верх стены, откосы проёмов, края пола");
+            if b.picking.is_some() {
+                ui.colored_label(theme::ACCENT, "Выберите материал в окне «Материалы»");
+            }
+        });
+    }
     ui.add_space(8.0);
     frame.show(ui, |ui| {
         theme::section(ui, "Уровень");

@@ -980,6 +980,12 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 ui.close();
             }
         }
+        let r = ui.add_enabled(ready, egui::Button::new("Границы мира…"));
+        theme::mark(ui.ctx(), "file:bounds", r.rect);
+        if r.clicked() {
+            crate::bounds::set_open(true);
+            ui.close();
+        }
         ui.separator();
         if wf {
             let r = ui.button("Рабочая копия Вдовьего поля");

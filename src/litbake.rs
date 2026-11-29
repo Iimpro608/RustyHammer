@@ -785,7 +785,8 @@ pub fn parse_light(id: u64, class: &str, get: &dyn Fn(&str) -> Option<String>) -
         attn = [c, b, a];
         if num("_hardfalloff") != 0.0 {
             fade = (0.75 * d0 + 0.25 * d50, d0);
-        } else if a.abs() > 0.0 {
+        } else if a < 0.0 {
+            // the denominator peaks and turns back toward zero: fade out before the light would grow again
             let m = b / (-2.0 * a);
             if m > 0.0 {
                 fade = (m, 10.0 * m);
@@ -902,19 +903,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod probe_tmp {
-    #[test]
-    fn dim_light_reach() {
-        let get = |k: &str| match k {
-            "origin" => Some("1888.0 -9252.0 -188.9".to_string()),
-            "_light" => Some("120 140 190 22".to_string()),
-            "_quadratic_attn" => Some("1".to_string()),
-            "_fifty_percent_distance" => Some("195".to_string()),
-            "_zero_percent_distance" => Some("546".to_string()),
-            _ => None,
-        };
-        let l = super::parse_light(1, "light", &get).unwrap();
-        println!("{:?} reach {}", l, l.reach());
-    }
-}

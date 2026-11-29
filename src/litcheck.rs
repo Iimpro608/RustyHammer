@@ -366,8 +366,9 @@ fn window(world: &mut World) {
             .id(egui::Id::new("light_check"))
             .open(&mut open)
             .resizable(false)
-            .default_width(360.0)
-            .default_pos(ctx.content_rect().right_top() + egui::vec2(-720.0, 80.0))
+            .default_width(380.0)
+            .max_width(380.0)
+            .default_pos(ctx.content_rect().left_top() + egui::vec2(110.0, 60.0))
             .show(&mut ctx, |ui| {
                 if mode == Mode::Flat {
                     ui.label(theme::dim("Включите «Как в игре»: проверка смотрит на свет, который там виден."));
@@ -438,7 +439,7 @@ fn window(world: &mut World) {
                     }
                     egui::ScrollArea::vertical().id_salt("bad_lights").max_height(220.0).show(ui, |ui| {
                         for b in list {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.small_button(&b.name).on_hover_text("Выбрать и показать").clicked() {
                                     acts.push(Action::Select { ids: Some(vec![b.id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
                                     acts.push(Action::Focus { ids: Some(vec![b.id]) });

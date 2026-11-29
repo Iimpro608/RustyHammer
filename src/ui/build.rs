@@ -276,6 +276,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             let r = ui.add_enabled(has, egui::Checkbox::new(&mut b.op_leaf, "Со створкой")).on_hover_text("Модель двери, ставня или створки ворот; проём берёт её размер");
             theme::mark(ui.ctx(), "build:op_leaf", r.rect);
             ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
+            ui.label(theme::faint("Над полом или потолком — люк: «Ширина» поперёк, «Высота» вдоль. Лестница на этаж прорезает потолок над собой сама."));
         }
         let walls = matches!(view, Kind::Wall | Kind::Room);
         if view == Kind::Roof {

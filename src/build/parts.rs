@@ -4,7 +4,8 @@
 //!
 //! `rh_part` holds space-separated `key=value` tokens after a kind word:
 //!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch[,leaf]|...]
-//!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [g=GROUP]
+//!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [h=x,y;...|x,y;...] [g=GROUP]
+//!         (h: convex holes, a stairwell or a hatch)
 //!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
 //!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
 //!   stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=GROUP]
@@ -27,6 +28,8 @@ pub struct Slab {
     pub top: String,
     pub bottom: String,
     pub rim: String,
+    /// Convex counter-clockwise holes through it.
+    pub holes: Vec<Vec<V2>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,7 +92,12 @@ pub fn format(b: &Built) -> String {
         }
         Part::Slab(s) => {
             let p: Vec<String> = s.poly.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect();
-            format!("slab1 k={} p={} z={},{} mt={} mb={} mr={}", s.kind, p.join(";"), fmt(s.z0), fmt(s.z1), clean(&s.top), clean(&s.bottom), clean(&s.rim))
+            let mut t = format!("slab1 k={} p={} z={},{} mt={} mb={} mr={}", s.kind, p.join(";"), fmt(s.z0), fmt(s.z1), clean(&s.top), clean(&s.bottom), clean(&s.rim));
+            if !s.holes.is_empty() {
+                let h: Vec<String> = s.holes.iter().map(|h| h.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect::<Vec<_>>().join(";")).collect();
+                t.push_str(&format!(" h={}", h.join("|")));
+            }
+            t
         }
         Part::Stair(s) => format!(
             "stair1 a={},{} b={},{} w={} z={},{},{} mt={} ms={}",
@@ -183,7 +191,11 @@ pub fn parse(s: &str) -> Option<Built> {
                 return None;
             }
             let poly: Option<Vec<V2>> = get("p")?.split(';').map(v2).collect();
-            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into() })
+            let holes = match get("h") {
+                Some(h) => h.split('|').map(|x| x.split(';').map(v2).collect::<Option<Vec<V2>>>()).collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into(), holes })
         }
         "stair1" => {
             let z = nums(get("z")?)?;
@@ -251,7 +263,9 @@ mod tests {
         let t = format(&b);
         assert!(t.len() < 1000);
         assert_eq!(parse(&t), Some(b));
-        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into() }), group: None };
+        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![] }), group: None };
+        assert_eq!(parse(&format(&s)), Some(s));
+        let s = Built { part: Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], z0: 136.0, z1: 144.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![vec![[10.0, 10.0], [40.0, 10.0], [40.0, 30.0], [10.0, 30.0]], vec![[60.0, 60.0], [70.0, 60.0], [65.0, 70.0]]] }), group: Some("r1".into()) };
         assert_eq!(parse(&format(&s)), Some(s));
         assert_eq!(parse("wall1 a=0,0"), None);
         let r = Built {

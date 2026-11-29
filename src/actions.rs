@@ -648,6 +648,8 @@ pub enum Action {
         #[serde(default)]
         show: Option<bool>,
     },
+    /// «Границы мира»: the playable box against the engine's limit; show, or move its edges (see bounds).
+    Bounds(crate::bounds::BoundsReq),
     Quit,
 }
 
@@ -754,7 +756,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -763,7 +765,7 @@ impl Action {
             Action::Status | Action::Perf { .. } | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
-                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. }
+                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
         )
     }
 }
@@ -1432,6 +1434,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::ExportVmf(r) => crate::app::history::export(world, r),
         Action::ImportVmf(r) => crate::app::history::import(world, r),
         Action::Explain { at } => crate::ui::explain::cmd(world, at),
+        Action::Bounds(r) => crate::bounds::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);

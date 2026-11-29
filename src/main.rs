@@ -42,6 +42,7 @@ mod owner;
 mod perf;
 mod pick;
 mod plainbuild;
+mod bounds;
 mod render;
 mod names;
 mod scene;
@@ -500,6 +501,7 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);
+    bounds::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
     input::add(&mut app);

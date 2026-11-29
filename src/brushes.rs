@@ -121,6 +121,8 @@ pub struct Brushes {
     pub info: HashMap<u64, Info>,
     ctx: BrushCtx,
     orig: HashMap<u64, Vec<(ChunkKey, Acc)>>,
+    /// Chunks of the displacement brushes, whose faces are not kept in orig.
+    disp_keys: HashMap<u64, Vec<ChunkKey>>,
     chunks: HashMap<ChunkKey, (Entity, Vec<u64>)>,
     detached: HashSet<u64>,
     live: HashMap<u64, Entity>,
@@ -278,7 +280,7 @@ pub fn add(app: &mut App) {
 
 /// After the map is on screen: the brush index, the chunk entities and the stale records.
 pub fn install(world: &mut World, set: BrushSet) {
-    let BrushSet { ctx, pieces, static_tris, geo } = set;
+    let BrushSet { ctx, pieces, disp_keys, static_tris, geo } = set;
     let mut chunks: HashMap<ChunkKey, (Entity, Vec<u64>)> = {
         let mut q = world.query::<(Entity, &WorldChunk)>();
         q.iter(world).map(|(e, c)| (c.0.clone(), (e, Vec::new()))).collect()
@@ -291,6 +293,14 @@ pub fn install(world: &mut World, set: BrushSet) {
             }
         }
         orig.insert(id, v);
+    }
+    let disp_keys: HashMap<u64, Vec<ChunkKey>> = disp_keys.into_iter().collect();
+    for (id, keys) in &disp_keys {
+        for k in keys {
+            if let Some(c) = chunks.get_mut(k) {
+                c.1.push(*id);
+            }
+        }
     }
     let info: HashMap<u64, Info> = {
         let ed = world.resource::<Editor>();
@@ -316,6 +326,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         info,
         ctx,
         orig,
+        disp_keys,
         chunks,
         detached: HashSet::new(),
         live: HashMap::new(),
@@ -690,7 +701,10 @@ fn detach(world: &mut World, ids: &[u64]) {
         let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
         for id in &fresh {
             b.detached.insert(*id);
-            let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+            let keys: Vec<ChunkKey> = match b.orig.get(id) {
+                Some(v) => v.iter().map(|(k, _)| k.clone()).collect(),
+                None => b.disp_keys.get(id).cloned().unwrap_or_default(),
+            };
             b.dirty_chunks.extend(keys);
         }
         fresh
@@ -702,6 +716,8 @@ fn detach(world: &mut World, ids: &[u64]) {
 
 fn rebuild_chunks(world: &mut World) {
     let keys: Vec<ChunkKey> = world.resource_mut::<Brushes>().dirty_chunks.drain().collect();
+    // displacements are meshed again from the document, once each however many chunks they are in
+    let mut disp: HashMap<u64, HashMap<ChunkKey, Acc>> = HashMap::new();
     for k in keys {
         let (ent, acc) = {
             let b = world.resource::<Brushes>();
@@ -711,8 +727,22 @@ fn rebuild_chunks(world: &mut World) {
                 if b.detached.contains(m) {
                     continue;
                 }
-                for (kk, a) in b.orig.get(m).into_iter().flatten() {
-                    if *kk == k {
+                if let Some(v) = b.orig.get(m) {
+                    for (kk, a) in v {
+                        if *kk == k {
+                            acc.append(a);
+                        }
+                    }
+                } else if b.disp_keys.contains_key(m) {
+                    let map = disp.entry(*m).or_insert_with(|| {
+                        let mut map = HashMap::new();
+                        let text = world.get_resource::<Editor>().and_then(|ed| ed.doc.solid(*m).map(str::to_string));
+                        if let Some(solid) = text.as_deref().and_then(brushedit::parse) {
+                            scene::mesh_solid(&solid, &b.ctx, &mut map, &mut scene::MeshCount::default());
+                        }
+                        map
+                    });
+                    if let Some(a) = map.get(&k) {
                         acc.append(a);
                     }
                 }

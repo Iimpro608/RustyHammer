@@ -72,6 +72,8 @@ pub enum Est {
     Scaled,
     /// Only the compiler knows.
     Never,
+    /// Read straight off the document.
+    Now(DocKey),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -86,6 +88,8 @@ pub enum DocKey {
     Models,
     /// t-junction indices the build tool's parts are expected to cost
     Seams,
+    /// Farthest brush corner or entity from the centre along any axis.
+    Extent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -217,7 +221,7 @@ pub const DEFS: &[Def] = &[
         what: "env_cubemap.", advice: "Одной кубкарты на комнату хватает.", est: Est::Never, attr: Attr::None },
     Def { id: "extents", title: "Размер карты", limit: Some(16_384), unit: Unit::Coord, proof: Proof::Sdk,
         what: "Самая дальняя точка мира от центра по любой оси. За ±16 384 ломаются физика, видимость и сетевые координаты.",
-        advice: "Сдвинь карту к центру или сожми пустые края.", est: Est::Never, attr: Attr::None },
+        advice: "Сдвинь карту к центру или сожми пустые края («Файл → Границы мира…»).", est: Est::Now(DocKey::Extent), attr: Attr::None },
     Def { id: "pakfile", title: "Вложенные файлы", limit: None, unit: Unit::Bytes, proof: Proof::Tools,
         what: "Файлы внутри BSP (материалы, модели, звуки). Жёсткого предела нет, но весь BSP качает каждый игрок.",
         advice: "Не вкладывай то, что уже есть у игроков в паках мастерской.", est: Est::Never, attr: Attr::None },
@@ -384,6 +388,8 @@ pub struct DocCounts {
     pub models: usize,
     #[serde(default)]
     pub seams: usize,
+    #[serde(default)]
+    pub extent: usize,
 }
 
 impl DocCounts {
@@ -398,6 +404,7 @@ impl DocCounts {
             DocKey::EntData => self.entdata,
             DocKey::Models => self.models,
             DocKey::Seams => self.seams,
+            DocKey::Extent => self.extent,
         }
     }
 }
@@ -493,7 +500,20 @@ fn top(map: HashMap<String, (usize, Vec<u64>)>, brushes: bool, n: usize) -> Vec<
 }
 
 /// Per-brush figures of `solid_stats`, by (doc epoch, brush id) with the text version.
-pub type StatCache = HashMap<(u64, u64), (u32, (usize, usize, [f64; 3]))>;
+pub type StatCache = HashMap<(u64, u64), (u32, (usize, usize, [f64; 3]), f64)>;
+
+/// The largest absolute coordinate of a brush's plane points.
+fn solid_reach(text: &str) -> f64 {
+    let mut m = 0f64;
+    for l in text.lines() {
+        if let Some(rest) = l.trim_start().strip_prefix("\"plane\" \"") {
+            for v in rest.split(|c: char| c == '(' || c == ')' || c == ' ' || c == '"').filter_map(|x| x.parse::<f64>().ok()) {
+                m = m.max(v.abs());
+            }
+        }
+    }
+    m
+}
 
 pub fn scan(doc: &Doc) -> DocScan {
     scan_cached(doc, &mut StatCache::new())
@@ -506,7 +526,11 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
     c.entdata += kv_bytes(&world_kv) + 64;
     let mut classes: HashMap<String, (usize, Vec<u64>)> = HashMap::new();
     let mut props: HashMap<String, (usize, Vec<u64>)> = HashMap::new();
+    let mut reach = 0f64;
     for (id, e) in doc.points() {
+        if let Some(o) = e.vec3("origin") {
+            reach = o.iter().fold(reach, |a, v| a.max(v.abs() as f64));
+        }
         let cls = e.class().to_ascii_lowercase();
         if cls == "prop_static" {
             c.static_props += 1;
@@ -535,10 +559,15 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
         let Some(text) = doc.solid(sid) else { continue };
         let ver = doc.solid_ver(sid);
         let (sides, disp, mid) = match cache.get(&(doc.epoch, sid)) {
-            Some((v, st)) if *v == ver => *st,
+            Some((v, st, r)) if *v == ver => {
+                reach = reach.max(*r);
+                *st
+            }
             _ => {
                 let st = solid_stats(text);
-                cache.insert((doc.epoch, sid), (ver, st));
+                let r = solid_reach(text);
+                reach = reach.max(r);
+                cache.insert((doc.epoch, sid), (ver, st, r));
                 st
             }
         };
@@ -603,6 +632,7 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
     let dcells = dcells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
     built.parts = is_built.values().filter(|b| **b).count();
     c.seams = built.seams;
+    c.extent = reach.ceil() as usize;
     DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10), built }
 }
 
@@ -678,6 +708,7 @@ pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&Doc
                     (_, None) => Some(n.get(k) as f64),
                     (None, Some(_)) => Some(n.get(k) as f64),
                 },
+                (Est::Now(k), Some(n)) => Some(n.get(k) as f64),
                 (Est::Scaled, Some(n)) => match (l, snap) {
                     (Some(lv), Some(s)) if s.sides > 0 => Some(lv * n.sides as f64 / s.sides as f64),
                     _ => None,
@@ -1070,7 +1101,7 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
         let (groups, caption) = groups_for(r.def, st.scan.as_ref(), st.last.as_deref());
         json!({
             "id": r.def.id, "title": r.def.title, "limit": r.def.limit, "source": r.def.proof.code(),
-            "last_build": r.last, "estimate": r.est, "estimate_kind": match r.def.est { Est::Delta(_) => "delta", Est::Scaled => "scaled", Est::Never => "none" },
+            "last_build": r.last, "estimate": r.est, "estimate_kind": match r.def.est { Est::Delta(_) => "delta", Est::Scaled => "scaled", Est::Never => "none", Est::Now(_) => "now" },
             "percent": r.pct().map(|p| (p * 1000.0).round() / 10.0), "level": r.level.code(),
             "what": r.def.what, "advice": r.def.advice,
             "top": {"by": caption, "groups": groups.iter().take(8).map(|g| json!({"label": g.label, "amount": g.amount, "ids": g.ids.len()})).collect::<Vec<_>>()},

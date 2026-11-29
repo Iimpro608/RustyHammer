@@ -363,6 +363,7 @@ pub fn move_wall(parts: &[Found], ent: u64, by: f64) -> Result<(Vec<u64>, Vec<Bu
             continue;
         }
         match &g.built.part {
+            Part::Stair(_) | Part::Fence(_) => {}
             Part::Wall(x) => {
                 let mut y = x.clone();
                 let mut hit = false;

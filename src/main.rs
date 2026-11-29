@@ -42,8 +42,10 @@ mod outline;
 mod owner;
 mod perf;
 mod pick;
+mod plainbuild;
 mod render;
 mod names;
+mod opt;
 mod scene;
 mod settings;
 mod sound;
@@ -54,12 +56,16 @@ mod water;
 mod disp_stale;
 mod disp_make;
 mod disp_new;
+mod paint;
+mod autopaint;
 mod texture;
 mod idle;
 mod tools;
 mod ui;
 mod vfs;
 mod work;
+mod world;
+mod world_ui;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -495,6 +501,7 @@ fn main() {
     eyes::add(&mut app);
     foliage::add(&mut app);
     listen::add(&mut app);
+    world::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
@@ -504,6 +511,8 @@ fn main() {
     water::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
+    paint::add(&mut app);
+    autopaint::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
@@ -551,6 +560,7 @@ fn main() {
     } else {
         ui::add(&mut app);
         limits::add(&mut app);
+        opt::add(&mut app);
         buildjob::add(&mut app);
     }
     app.run();

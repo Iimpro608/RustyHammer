@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::theme::{self, ACCENT, BG, LINE, PANEL, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT};
+use super::theme::{self, ACCENT, BG, PANEL, TEXT, TEXT_DIM, TEXT_FAINT};
 use super::UiState;
 use crate::actions::{Action, Actions};
 use crate::app::{self, AppReq, DialogKind, MapMode, Session, recent, time};
@@ -24,6 +24,11 @@ const THIRD_PARTY: &str = include_str!("../../assets/app/THIRD_PARTY.txt");
 #[derive(Default)]
 pub struct StartUi {
     thumbs: HashMap<PathBuf, (std::time::SystemTime, Option<egui::TextureHandle>)>,
+    backdrop: Option<(PathBuf, std::time::SystemTime, egui::TextureHandle)>,
+    /// The recent card chosen with the arrows (0 is the big one).
+    sel: usize,
+    /// The card under the mouse last frame: moving onto another card chooses it.
+    hover: Option<usize>,
 }
 
 /// The emblem as a texture of exactly the drawn pixel size: egui has no mipmaps, and a 256 px
@@ -44,25 +49,22 @@ pub fn emblem(ctx: &egui::Context, small: bool, points: f32) -> egui::TextureId 
     tid
 }
 
-/// Area-average downscale to a square of `n` pixels; Color32 is premultiplied, so edges stay clean.
-fn shrink(src: &egui::ColorImage, n: usize) -> egui::ColorImage {
-    let [w, h] = src.size;
-    if n >= w || n >= h {
-        return src.clone();
-    }
-    let (sx, sy) = (w as f32 / n as f32, h as f32 / n as f32);
-    let mut out = Vec::with_capacity(n * n);
-    for y in 0..n {
+/// Area average down to `w`×`h`, premultiplied channels as floats.
+fn area_down(src: &egui::ColorImage, w: usize, h: usize) -> Vec<[f32; 4]> {
+    let [sw, sh] = src.size;
+    let (sx, sy) = (sw as f32 / w as f32, sh as f32 / h as f32);
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
         let (y0, y1) = (y as f32 * sy, (y + 1) as f32 * sy);
-        for x in 0..n {
+        for x in 0..w {
             let (x0, x1) = (x as f32 * sx, (x + 1) as f32 * sx);
             let mut acc = [0f32; 4];
             let mut wsum = 0f32;
-            for yy in y0.floor() as usize..(y1.ceil() as usize).min(h) {
+            for yy in y0.floor() as usize..(y1.ceil() as usize).min(sh) {
                 let wy = (y1.min(yy as f32 + 1.0) - y0.max(yy as f32)).max(0.0);
-                for xx in x0.floor() as usize..(x1.ceil() as usize).min(w) {
+                for xx in x0.floor() as usize..(x1.ceil() as usize).min(sw) {
                     let wgt = wy * (x1.min(xx as f32 + 1.0) - x0.max(xx as f32)).max(0.0);
-                    let c = src.pixels[yy * w + xx];
+                    let c = src.pixels[yy * sw + xx];
                     acc[0] += c.r() as f32 * wgt;
                     acc[1] += c.g() as f32 * wgt;
                     acc[2] += c.b() as f32 * wgt;
@@ -73,6 +75,16 @@ fn shrink(src: &egui::ColorImage, n: usize) -> egui::ColorImage {
             out.push(acc.map(|c| c / wsum.max(1e-6)));
         }
     }
+    out
+}
+
+/// Square downscale of the emblem; Color32 is premultiplied, so edges stay clean.
+fn shrink(src: &egui::ColorImage, n: usize) -> egui::ColorImage {
+    let [w, h] = src.size;
+    if n >= w || n >= h {
+        return src.clone();
+    }
+    let out = area_down(src, n, n);
     // a box average leaves thin details (the gear's rim) dull at icon sizes: a light unsharp mask
     let k = if n <= 48 { 0.7 } else { 0.0 };
     let at = |x: usize, y: usize| out[y.min(n - 1) * n + x.min(n - 1)];
@@ -96,56 +108,131 @@ fn shrink(src: &egui::ColorImage, n: usize) -> egui::ColorImage {
     egui::ColorImage::new([n, n], px)
 }
 
-fn thumb(ctx: &egui::Context, st: &mut StartUi, e: &recent::Entry) -> Option<egui::TextureId> {
-    let f = e.thumb();
-    let mt = std::fs::metadata(&f).and_then(|m| m.modified()).ok()?;
-    if let Some((t, h)) = st.thumbs.get(&f) {
-        if *t == mt {
-            return h.as_ref().map(|h| h.id());
-        }
-    }
-    let h = std::fs::read(&f).ok().and_then(|b| icons::load_png(&b).ok()).map(|img| ctx.load_texture(format!("thumb_{}", f.display()), img, egui::TextureOptions::LINEAR));
-    let id = h.as_ref().map(|h| h.id());
-    st.thumbs.insert(f, (mt, h));
-    id
-}
-
 fn wf_available(paths: &AppPaths) -> bool {
     paths.0.edits_py.is_file() || paths.0.edit_vmf().is_file()
 }
 
-/// A wide button with an icon, a title and a line under it.
-fn big_button(ui: &mut egui::Ui, set: &IconSet, icon: Icon, title: &str, sub: &str, keys: &str, primary: bool, mark: &str) -> bool {
-    let w = ui.available_width();
-    let h = if sub.is_empty() { 44.0 } else { 58.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    theme::mark(ui.ctx(), mark, rect);
-    let bg = if primary {
-        if resp.hovered() { egui::Color32::from_rgb(84, 68, 42) } else { theme::ACCENT_BG }
-    } else if resp.hovered() {
-        SURFACE_HI
-    } else {
-        SURFACE
-    };
-    let p = ui.painter();
-    p.rect(rect, theme::RADIUS, bg, egui::Stroke::new(1.0, if primary { egui::Color32::from_rgb(110, 88, 52) } else { LINE }), egui::StrokeKind::Inside);
-    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 24.0, rect.center().y), egui::vec2(20.0, 20.0));
-    icons::paint(p, ir, icon, if primary { ACCENT } else { TEXT }, set);
-    let x = rect.left() + 46.0;
-    if sub.is_empty() {
-        p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.5), TEXT);
-    } else {
-        p.text(egui::pos2(x, rect.top() + 19.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(14.5), TEXT);
-        p.text(egui::pos2(x, rect.top() + 39.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.5), TEXT_DIM);
+/// Picture of the last view of a recent map, with its pixel size.
+fn thumb(ctx: &egui::Context, st: &mut StartUi, e: &recent::Entry) -> Option<(egui::TextureId, egui::Vec2)> {
+    let f = e.thumb();
+    let mt = std::fs::metadata(&f).and_then(|m| m.modified()).ok()?;
+    if let Some((t, h)) = st.thumbs.get(&f) {
+        if *t == mt {
+            return h.as_ref().map(|h| (h.id(), h.size_vec2()));
+        }
     }
-    if !keys.is_empty() {
-        p.text(egui::pos2(rect.right() - 12.0, rect.top() + 19.0), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(11.5), TEXT_FAINT);
+    let h = std::fs::read(&f).ok().and_then(|b| icons::load_png(&b).ok()).map(|img| ctx.load_texture(format!("thumb_{}", f.display()), img, egui::TextureOptions::LINEAR));
+    let r = h.as_ref().map(|h| (h.id(), h.size_vec2()));
+    st.thumbs.insert(f, (mt, h));
+    r
+}
+
+/// The most recent map's last view, shrunk to a few dozen pixels and softened: stretched over the
+/// window by linear filtering it reads as a blurred photo behind the start screen.
+fn backdrop(ctx: &egui::Context, st: &mut StartUi, e: &recent::Entry) -> Option<egui::TextureId> {
+    let f = e.thumb();
+    let mt = std::fs::metadata(&f).and_then(|m| m.modified()).ok()?;
+    if let Some((p, t, h)) = &st.backdrop {
+        if *p == f && *t == mt {
+            return Some(h.id());
+        }
     }
-    resp.clicked()
+    let src = std::fs::read(&f).ok().and_then(|b| icons::load_png(&b).ok())?;
+    let (w, h) = (40usize, 23usize);
+    let mut px = area_down(&src, w, h);
+    for _ in 0..2 {
+        let prev = px.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0f32; 4];
+                let mut n = 0.0;
+                for (dx, dy) in [(0i32, 0i32), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
+                    if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
+                        let c = prev[yy as usize * w + xx as usize];
+                        for j in 0..4 {
+                            acc[j] += c[j];
+                        }
+                        n += 1.0;
+                    }
+                }
+                px[y * w + x] = acc.map(|c| c / n);
+            }
+        }
+    }
+    let img = egui::ColorImage::new([w, h], px.iter().map(|c| egui::Color32::from_rgba_premultiplied(c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8)).collect());
+    let t = ctx.load_texture("start_backdrop", img, egui::TextureOptions::LINEAR);
+    let id = t.id();
+    st.backdrop = Some((f, mt, t));
+    Some(id)
+}
+
+/// UV rectangle that fills `rect` with an image of `size` without stretching it (the rest is cropped).
+fn cover_uv(size: egui::Vec2, rect: egui::Rect) -> egui::Rect {
+    let (a, r) = (size.x / size.y.max(1.0), rect.width() / rect.height().max(1.0));
+    if a > r {
+        let u = r / a;
+        egui::Rect::from_min_max(egui::pos2(0.5 - u / 2.0, 0.0), egui::pos2(0.5 + u / 2.0, 1.0))
+    } else {
+        let v = a / r;
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.5 - v / 2.0), egui::pos2(1.0, 0.5 + v / 2.0))
+    }
+}
+
+/// A rectangle filled with a vertical (or horizontal) blend of two colours.
+fn gradient(p: &egui::Painter, r: egui::Rect, a: egui::Color32, b: egui::Color32, vertical: bool) {
+    let mut m = egui::Mesh::default();
+    let (c0, c1, c2, c3) = if vertical { (a, a, b, b) } else { (a, b, b, a) };
+    m.colored_vertex(r.left_top(), c0);
+    m.colored_vertex(r.right_top(), c1);
+    m.colored_vertex(r.right_bottom(), c2);
+    m.colored_vertex(r.left_bottom(), c3);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(m));
+}
+
+/// A soft round glow: `c` at the centre fading to nothing at `radius`.
+fn glow(p: &egui::Painter, center: egui::Pos2, radius: f32, c: egui::Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(center, c);
+    let n = 48;
+    for i in 0..=n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        m.colored_vertex(center + radius * egui::vec2(a.cos(), a.sin()), egui::Color32::TRANSPARENT);
+        if i > 0 {
+            m.add_triangle(0, i as u32, i as u32 + 1);
+        }
+    }
+    p.add(egui::Shape::mesh(m));
+}
+
+/// One line of text cut to `max_w` with «…» at the end.
+fn fit(p: &egui::Painter, text: &str, size: f32, color: egui::Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping { max_width: max_w.max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    p.layout_job(job)
+}
+
+/// A long folder keeps its end: «…\maps\widows_field\edit».
+fn fit_path(p: &egui::Painter, text: &str, size: f32, color: egui::Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(size);
+    let g = p.layout_no_wrap(text.to_string(), font.clone(), color);
+    if g.size().x <= max_w {
+        return g;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let t: String = std::iter::once('…').chain(chars[mid..].iter().copied()).collect();
+        if p.layout_no_wrap(t, font.clone(), color).size().x <= max_w { hi = mid } else { lo = mid + 1 }
+    }
+    p.layout_no_wrap(std::iter::once('…').chain(chars[lo.min(chars.len())..].iter().copied()).collect(), font, color)
 }
 
 fn folder_of(p: &Path) -> String {
-    p.parent().map(|d| d.display().to_string()).unwrap_or_default()
+    p.parent().map(|d| d.display().to_string().replace('/', "\\")).unwrap_or_default()
 }
 
 fn counts_line(e: &recent::Entry) -> String {
@@ -166,77 +253,216 @@ fn mode_text(code: &str) -> &'static str {
     if code == "working_copy" { "рабочая копия генератора" } else { "обычная карта" }
 }
 
-/// One recent map: picture of the last view, name, folder, when and what is in it.
-fn recent_card(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, e: &recent::Entry, w: f32, k: usize) -> (bool, bool) {
+const CARD_R: u8 = 10;
+const DARK_TEXT: egui::Color32 = egui::Color32::from_rgb(30, 24, 16);
+const ACCENT_HI: egui::Color32 = egui::Color32::from_rgb(242, 196, 116);
+/// The gear orange of the emblem, used only for glow and small marks.
+const EMBER: egui::Color32 = egui::Color32::from_rgb(236, 120, 30);
+
+/// A painted button; `primary` is the filled accent one. Returns the response for marks and clicks.
+fn action_button(ui: &mut egui::Ui, set: &IconSet, rect: egui::Rect, icon: Icon, title: &str, sub: &str, keys: &str, primary: bool, mark: &str) -> egui::Response {
+    let resp = ui.interact(rect, egui::Id::new(("start_btn", mark)), egui::Sense::click());
+    theme::mark(ui.ctx(), mark, rect);
+    let hov = resp.hovered();
+    let p = ui.painter();
+    let (bg, stroke, fg, sub_c) = if primary {
+        (if hov { ACCENT_HI } else { ACCENT }, egui::Stroke::NONE, DARK_TEXT, egui::Color32::from_rgb(76, 58, 30))
+    } else {
+        (
+            if hov { egui::Color32::from_rgba_unmultiplied(56, 52, 46, 235) } else { egui::Color32::from_rgba_unmultiplied(34, 34, 36, 220) },
+            egui::Stroke::new(1.0, if hov { egui::Color32::from_rgb(150, 116, 64) } else { egui::Color32::from_rgb(66, 62, 56) }),
+            TEXT,
+            TEXT_DIM,
+        )
+    };
+    p.rect(rect, 8, bg, stroke, egui::StrokeKind::Inside);
+    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::vec2(22.0, 22.0));
+    icons::paint(p, ir, icon, fg, set);
+    let x = rect.left() + 54.0;
+    let tw = rect.right() - x - if keys.is_empty() { 14.0 } else { 70.0 };
+    if sub.is_empty() {
+        p.galley(egui::pos2(x, rect.center().y - 10.0), fit(p, title, 16.5, fg, tw), fg);
+    } else {
+        p.galley(egui::pos2(x, rect.center().y - 20.0), fit(p, title, 16.5, fg, tw), fg);
+        p.galley(egui::pos2(x, rect.center().y + 2.0), fit(p, sub, 12.5, sub_c, tw), sub_c);
+    }
+    if !keys.is_empty() {
+        p.text(egui::pos2(rect.right() - 14.0, rect.center().y), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(12.0), sub_c);
+    }
+    resp
+}
+
+/// What a recent card asks for.
+#[derive(Default)]
+struct CardOut {
+    open: bool,
+    remove: bool,
+    reveal: bool,
+    hovered: bool,
+}
+
+/// A recent map as a picture card. `big` is the most recent one: the picture fills the card and the
+/// text lies over its lower part. Other cards have the text under the picture.
+fn recent_card(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, e: &recent::Entry, rect: egui::Rect, k: usize, big: bool, selected: bool) -> CardOut {
     let exists = e.path.exists();
-    let pic_h = (w * 9.0 / 16.0).round();
-    let h = pic_h + 76.0;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let resp = ui.interact(rect, egui::Id::new(("recent_card", k)), egui::Sense::click());
     theme::mark(ui.ctx(), format!("recent:{k}"), rect);
     let hov = resp.hovered();
-    let tid = thumb(ui.ctx(), st, e);
-    let p = ui.painter();
-    p.rect(rect, theme::RADIUS, if hov && exists { SURFACE_HI } else { SURFACE }, egui::Stroke::new(1.0, if hov && exists { egui::Color32::from_rgb(110, 88, 52) } else { LINE }), egui::StrokeKind::Inside);
-    let pic = egui::Rect::from_min_size(rect.min + egui::vec2(1.0, 1.0), egui::vec2(w - 2.0, pic_h));
-    let tint = if exists { egui::Color32::WHITE } else { egui::Color32::from_gray(90) };
-    match tid {
-        Some(t) => {
-            p.image(t, pic, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+    let pic = if big { rect } else { egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), (rect.width() * 9.0 / 16.0).round())) };
+    let p = ui.painter().clone();
+    let lit = (hov || selected) && exists;
+    // shadow, then the card
+    p.rect_filled(rect.translate(egui::vec2(0.0, 6.0)).expand(2.0), CARD_R + 2, egui::Color32::from_black_alpha(if lit { 110 } else { 70 }));
+    p.rect_filled(rect, CARD_R, egui::Color32::from_rgba_unmultiplied(30, 31, 34, 245));
+    let tint = if !exists { egui::Color32::from_gray(80) } else if lit { egui::Color32::WHITE } else { egui::Color32::from_gray(215) };
+    let radius = if big { egui::CornerRadius::same(CARD_R) } else { egui::CornerRadius { nw: CARD_R, ne: CARD_R, sw: 0, se: 0 } };
+    match thumb(ui.ctx(), st, e) {
+        Some((t, size)) => {
+            p.add(egui::epaint::RectShape::filled(pic, radius, tint).with_texture(t, cover_uv(size, pic)));
         }
         None => {
-            p.rect_filled(pic, 0.0, PANEL);
-            let ir = egui::Rect::from_center_size(pic.center(), egui::vec2(34.0, 34.0));
-            icons::paint(p, ir, Icon::FileOpen, TEXT_FAINT, set);
+            p.rect_filled(pic, radius, PANEL);
+            gradient(&p, pic, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 18), egui::Color32::TRANSPARENT, true);
+            let s = if big { 64.0 } else { 40.0 };
+            icons::paint(&p, egui::Rect::from_center_size(pic.center(), egui::vec2(s, s)), Icon::FileOpen, TEXT_FAINT, set);
         }
     }
-    let x = rect.left() + 12.0;
-    let y = pic.bottom() + 8.0;
-    let name = egui::text::LayoutJob::simple_singleline(e.name(), egui::FontId::proportional(14.5), if exists { TEXT } else { TEXT_DIM });
-    let g = ui.fonts_mut(|f| f.layout_job(name));
-    p.galley(egui::pos2(x, y), g, TEXT);
-    let folder = folder_of(&e.path);
-    let fg = p.layout(folder.clone(), egui::FontId::proportional(11.0), TEXT_FAINT, w - 24.0);
-    let first_row = fg.rows.first().map(|r| r.text()).unwrap_or_default();
-    let short = if fg.rows.len() > 1 { format!("…{}", &folder[folder.len().saturating_sub(first_row.chars().count().saturating_sub(1))..]) } else { folder.clone() };
-    p.text(egui::pos2(x, y + 22.0), egui::Align2::LEFT_TOP, short, egui::FontId::proportional(11.0), TEXT_FAINT);
-    let when = if exists { time::when(time::from_unix(e.opened)) } else { "файл не найден".into() };
-    p.text(egui::pos2(x, y + 40.0), egui::Align2::LEFT_TOP, when, egui::FontId::proportional(11.5), if exists { TEXT_DIM } else { theme::ERROR });
-    p.text(egui::pos2(rect.right() - 12.0, y + 40.0), egui::Align2::RIGHT_TOP, counts_line(e), egui::FontId::proportional(11.5), TEXT_DIM);
-    if e.mode == "working_copy" {
-        let chip = egui::Rect::from_min_size(pic.left_top() + egui::vec2(8.0, 8.0), egui::vec2(132.0, 20.0));
-        p.rect_filled(chip, 4.0, egui::Color32::from_black_alpha(170));
-        p.text(chip.center(), egui::Align2::CENTER_CENTER, "рабочая копия", egui::FontId::proportional(11.0), ACCENT);
+    let pad = if big { 24.0 } else { 14.0 };
+    let tw = rect.width() - pad * 2.0;
+    if big {
+        let shade = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - (rect.height() * 0.55).max(150.0)), rect.max);
+        gradient(&p, shade, egui::Color32::TRANSPARENT, egui::Color32::from_black_alpha(225), true);
+        let y = rect.bottom() - pad;
+        let info = if exists { format!("{} · {}", time::when(time::from_unix(e.opened)), counts_line(e)) } else { "файл не найден".into() };
+        let ic = if exists { egui::Color32::from_gray(200) } else { theme::ERROR };
+        let ig = fit(&p, &info, 14.0, ic, tw - 190.0);
+        p.galley(egui::pos2(rect.left() + pad, y - ig.size().y), ig, ic);
+        let fg = fit_path(&p, &folder_of(&e.path), 12.5, egui::Color32::from_gray(150), tw - 190.0);
+        let fy = y - 18.0 - fg.size().y - 6.0;
+        p.galley(egui::pos2(rect.left() + pad, fy), fg, TEXT_DIM);
+        let ng = fit(&p, &e.name(), 30.0, egui::Color32::WHITE, tw - 190.0);
+        p.galley(egui::pos2(rect.left() + pad, fy - ng.size().y - 4.0), ng, TEXT);
+        if exists {
+            // the obvious next step: continue where you left off
+            let go = egui::Rect::from_min_size(egui::pos2(rect.right() - pad - 170.0, y - 40.0), egui::vec2(170.0, 40.0));
+            p.rect_filled(go, 20, if lit { ACCENT_HI } else { ACCENT });
+            p.text(go.center(), egui::Align2::CENTER_CENTER, "Продолжить · Enter", egui::FontId::proportional(15.0), DARK_TEXT);
+        }
+    } else {
+        let x = rect.left() + pad;
+        let y = pic.bottom() + 10.0;
+        let nc = if exists { TEXT } else { TEXT_DIM };
+        p.galley(egui::pos2(x, y), fit(&p, &e.name(), 15.5, nc, tw), nc);
+        p.galley(egui::pos2(x, y + 22.0), fit_path(&p, &folder_of(&e.path), 11.5, TEXT_FAINT, tw), TEXT_FAINT);
+        let when = if exists { time::when(time::from_unix(e.opened)) } else { "файл не найден".into() };
+        let wc = if exists { TEXT_DIM } else { theme::ERROR };
+        let wg = fit(&p, &when, 12.0, wc, tw * 0.45);
+        let ww = wg.size().x;
+        p.galley(egui::pos2(x, y + 40.0), wg, wc);
+        let cg = fit(&p, &counts_line(e), 12.0, TEXT_DIM, tw - ww - 12.0);
+        p.galley(egui::pos2(rect.right() - pad - cg.size().x, y + 40.0), cg, TEXT_DIM);
     }
+    if e.mode == "working_copy" {
+        let g = p.layout_no_wrap("рабочая копия".into(), egui::FontId::proportional(12.0), ACCENT);
+        let chip = egui::Rect::from_min_size(pic.left_top() + egui::vec2(pad * 0.7, pad * 0.7), g.size() + egui::vec2(20.0, 8.0));
+        p.rect_filled(chip, 12, egui::Color32::from_black_alpha(185));
+        p.circle_filled(egui::pos2(chip.left() + 9.0, chip.center().y), 3.0, EMBER);
+        p.galley(egui::pos2(chip.left() + 15.0, chip.top() + 4.0), g, ACCENT);
+    }
+    let edge = if selected && exists {
+        egui::Stroke::new(2.0, ACCENT)
+    } else if lit {
+        egui::Stroke::new(1.5, egui::Color32::from_rgb(170, 130, 70))
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+    };
+    p.rect_stroke(rect, CARD_R, edge, egui::StrokeKind::Outside);
     let resp = resp.on_hover_text(format!("{}\n{}", e.path.display(), mode_text(&e.mode)));
-    let mut remove = false;
+    let mut out = CardOut { open: resp.clicked() && exists, hovered: hov, ..Default::default() };
     resp.context_menu(|ui| {
-        if ui.button("Убрать из списка").clicked() {
-            remove = true;
+        ui.set_min_width(200.0);
+        let b = ui.add_enabled(exists, egui::Button::new("Открыть"));
+        theme::mark(ui.ctx(), format!("recent_menu:{k}:open"), b.rect);
+        if b.clicked() {
+            out.open = true;
+            ui.close();
+        }
+        let b = ui.add_enabled(e.path.parent().is_some_and(|d| d.exists()), egui::Button::new("Показать в папке"));
+        theme::mark(ui.ctx(), format!("recent_menu:{k}:reveal"), b.rect);
+        if b.clicked() {
+            out.reveal = true;
+            ui.close();
+        }
+        ui.separator();
+        let b = ui.button("Убрать из списка");
+        theme::mark(ui.ctx(), format!("recent_menu:{k}:remove"), b.rect);
+        if b.clicked() {
+            out.remove = true;
             ui.close();
         }
     });
-    (resp.clicked(), remove)
+    out
 }
 
-fn loading_panel(ui: &mut egui::Ui, loader: &Loader, s: &Session) {
+/// Explorer with the file selected.
+fn reveal(path: &Path) {
+    let p = path.display().to_string().replace('/', "\\");
+    crate::wlog!("показать в папке: {p}");
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(format!("/select,{p}")).spawn();
+}
+
+/// While a map opens: what it is, the stage and how far, over the dimmed start screen.
+fn loading_panel(ui: &mut egui::Ui, st: &mut StartUi, loader: &Loader, s: &Session, area: egui::Rect) {
     let p = loader.prog.lock().unwrap().clone();
-    let name = s.opening.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "карту".into());
-    egui::Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.0, LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(egui::RichText::new(format!("Открываю {name}")).size(15.0).color(TEXT));
-        });
-        ui.add_space(6.0);
-        let frac = if p.total > 0 { p.done as f32 / p.total as f32 } else { 0.0 };
-        ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
-        ui.label(theme::dim(format!("{} — {:.0} с", p.stage, loader.started.elapsed().as_secs_f32())));
-    });
+    let path = s.opening.clone().or_else(|| (!loader.map.is_empty()).then(|| PathBuf::from(&loader.map)));
+    let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "карту".into());
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, "start_loading".into()));
+    painter.rect_filled(area, 0, egui::Color32::from_black_alpha(175));
+    let w = (area.width() * 0.42).clamp(420.0, 720.0);
+    let entry = path.as_ref().and_then(|p| s.recent.iter().find(|e| &e.path == p)).cloned();
+    let pic_h = if entry.is_some() { w * 9.0 / 16.0 } else { 0.0 };
+    let card = egui::Rect::from_center_size(area.center(), egui::vec2(w, pic_h + 132.0));
+    painter.rect_filled(card.translate(egui::vec2(0.0, 8.0)).expand(4.0), CARD_R + 4, egui::Color32::from_black_alpha(120));
+    painter.rect_filled(card, CARD_R, egui::Color32::from_rgb(30, 31, 34));
+    if let Some(e) = &entry {
+        if let Some((t, size)) = thumb(ui.ctx(), st, e) {
+            let pic = egui::Rect::from_min_size(card.min, egui::vec2(w, pic_h));
+            painter.add(egui::epaint::RectShape::filled(pic, egui::CornerRadius { nw: CARD_R, ne: CARD_R, sw: 0, se: 0 }, egui::Color32::from_gray(170)).with_texture(t, cover_uv(size, pic)));
+        }
+    }
+    let x = card.left() + 24.0;
+    let mut y = card.top() + pic_h + 22.0;
+    painter.galley(egui::pos2(x, y), fit(&painter, &format!("Открываю {name}"), 20.0, TEXT, w - 48.0), TEXT);
+    y += 38.0;
+    let counted = p.total > 1;
+    let frac = if counted { (p.done as f32 / p.total as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let bar = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w - 48.0, 6.0));
+    painter.rect_filled(bar, 3, egui::Color32::from_rgb(52, 50, 46));
+    if counted {
+        painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, 6.0)), 3, ACCENT);
+    } else {
+        // no count for this stage: a strip that runs back and forth, so the window is visibly alive
+        let t = ui.ctx().input(|i| i.time) as f32;
+        let k = (t * 0.8).fract();
+        let k = if k < 0.5 { k * 2.0 } else { 2.0 - k * 2.0 };
+        let sw = bar.width() * 0.25;
+        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(bar.left() + (bar.width() - sw) * k, bar.top()), egui::vec2(sw, 6.0)), 3, ACCENT);
+    }
+    y += 18.0;
+    let stage = if p.stage.is_empty() { "Подготовка".to_string() } else { p.stage.clone() };
+    let line = if counted { format!("{stage} — {} из {}", time::count(p.done), time::count(p.total)) } else { stage };
+    painter.galley(egui::pos2(x, y), fit(&painter, &line, 14.0, TEXT_DIM, w - 130.0), TEXT_DIM);
+    painter.text(egui::pos2(card.right() - 24.0, y), egui::Align2::RIGHT_TOP, format!("{:.0} с", loader.started.elapsed().as_secs_f32()), egui::FontId::proportional(14.0), TEXT_FAINT);
+    if let Some(prev) = p.lines.iter().rev().find(|l| **l != p.stage && !l.starts_with("Готово")) {
+        painter.galley(egui::pos2(x, y + 24.0), fit(&painter, &format!("готово: {prev}"), 12.0, TEXT_FAINT, w - 48.0), TEXT_FAINT);
+    }
+    ui.ctx().request_repaint();
 }
 
 fn error_banner(ui: &mut egui::Ui, set: &IconSet, msg: &str) -> bool {
     let mut close = false;
-    egui::Frame::new().fill(egui::Color32::from_rgb(58, 32, 30)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 60, 54))).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+    egui::Frame::new().fill(egui::Color32::from_rgb(58, 32, 30)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 60, 54))).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -252,66 +478,127 @@ fn error_banner(ui: &mut egui::Ui, set: &IconSet, msg: &str) -> bool {
     close
 }
 
+/// The empty state: three steps and the two ways in.
+fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
+    let w = area.width().min(760.0);
+    let steps = [
+        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, Ctrl+O или перетащите файл в окно."),
+        ("Осмотритесь", "Правая кнопка мыши — повернуть взгляд, с ней W A S D — лететь, колесо — скорость. Щелчок выбирает вещь, стрелки на ней двигают."),
+        ("Сохраните", "Ctrl+S. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
+    ];
+    let h = 96.0 * steps.len() as f32 + 150.0;
+    let top = area.top() + ((area.height() - h) * 0.35).max(0.0);
+    let p = ui.painter().clone();
+    p.text(egui::pos2(area.left(), top), egui::Align2::LEFT_TOP, "С чего начать", egui::FontId::proportional(26.0), TEXT);
+    p.text(egui::pos2(area.left(), top + 38.0), egui::Align2::LEFT_TOP, "Здесь будут ваши карты — с картинкой того места, где вы остановились.", egui::FontId::proportional(14.0), TEXT_DIM);
+    let mut y = top + 84.0;
+    for (n, (title, text)) in steps.iter().enumerate() {
+        let c = egui::pos2(area.left() + 22.0, y + 22.0);
+        p.circle_filled(c, 22.0, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 34));
+        p.circle_stroke(c, 22.0, egui::Stroke::new(1.5, ACCENT));
+        p.text(c, egui::Align2::CENTER_CENTER, (n + 1).to_string(), egui::FontId::proportional(19.0), ACCENT);
+        p.text(egui::pos2(area.left() + 62.0, y + 2.0), egui::Align2::LEFT_TOP, *title, egui::FontId::proportional(17.0), TEXT);
+        let g = p.layout(text.to_string(), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        p.galley(egui::pos2(area.left() + 62.0, y + 26.0), g, TEXT_DIM);
+        y += 96.0;
+    }
+    p.text(egui::pos2(area.left(), y + 4.0), egui::Align2::LEFT_TOP, "Начните с кнопки слева — выделенная подходит для первого раза.", egui::FontId::proportional(13.0), TEXT_FAINT);
+}
+
 /// The whole window while no map is open.
 fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Session, actions: &mut Actions, loader: &Loader, loaded: &Loaded, settings: &Settings, paths: &AppPaths) {
-    let mut root = egui::Ui::new(ctx.clone(), "start_root".into(), egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(ctx.viewport_rect()));
+    let full = ctx.viewport_rect();
+    let mut root = egui::Ui::new(ctx.clone(), "start_root".into(), egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(full));
     let set = &u.icons;
     let loading = !loaded.done && s.opening.is_some() || (!loaded.done && !loader.map.is_empty());
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(40, 28))).show(&mut root, |ui| {
-        // header
-        ui.horizontal(|ui| {
-            let id = emblem(ui.ctx(), false, 64.0);
-            ui.add(egui::Image::new((id, egui::vec2(64.0, 64.0))));
-            ui.add_space(10.0);
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(app::NAME).size(26.0).color(TEXT).strong());
-                    ui.label(theme::faint(format!("версия {}", app::VERSION)));
-                });
-                ui.label(theme::dim("Редактор карт для движка Source"));
+    let wf = wf_available(paths);
+    let busy = loading || s.about || s.confirm.is_some() || s.dialog_open();
+    let ui = &mut root;
+    let p = ui.painter().clone();
+
+    // background: the last place you worked on, blurred and darkened; without one a warm glow
+    p.rect_filled(full, 0, BG);
+    match s.recent.first().and_then(|e| backdrop(ctx, st, e)) {
+        Some(t) => {
+            p.image(t, full, cover_uv(egui::vec2(40.0, 23.0), full), egui::Color32::from_gray(120));
+            gradient(&p, full, egui::Color32::from_rgba_unmultiplied(18, 18, 20, 245), egui::Color32::from_rgba_unmultiplied(18, 18, 20, 150), false);
+            gradient(&p, egui::Rect::from_min_max(egui::pos2(full.left(), full.center().y), full.max), egui::Color32::TRANSPARENT, egui::Color32::from_rgba_unmultiplied(14, 14, 16, 200), true);
+        }
+        None => {
+            glow(&p, full.left_top() + egui::vec2(full.width() * 0.16, full.height() * 0.3), full.width() * 0.45, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 16));
+            glow(&p, full.right_bottom() - egui::vec2(full.width() * 0.2, full.height() * 0.15), full.width() * 0.5, egui::Color32::from_rgba_unmultiplied(110, 60, 120, 12));
+        }
+    }
+
+    let m = (full.width() * 0.035).clamp(28.0, 88.0);
+    let inner = full.shrink(m);
+    let lw = (full.width() * 0.27).clamp(330.0, 560.0);
+    let left = egui::Rect::from_min_size(inner.min, egui::vec2(lw, inner.height()));
+    let right = egui::Rect::from_min_max(egui::pos2(left.right() + m * 1.1, inner.top()), inner.max);
+
+    // left: emblem, name, the ways in
+    let es = (lw * 0.42).clamp(128.0, 236.0);
+    let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
+    glow(&p, er.center(), es * 0.9, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 26));
+    p.image(emblem(ctx, false, es), er, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    let ts = (es * 0.26).clamp(34.0, 56.0);
+    let mut y = er.bottom() + 14.0;
+    p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, app::NAME, egui::FontId::proportional(ts), TEXT);
+    y += ts * 1.25;
+    p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, "Редактор карт для движка Source", egui::FontId::proportional(16.0), TEXT_DIM);
+    y += 46.0;
+    let bh = 62.0;
+    let open_r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
+    let primary_open = !s.recent.is_empty() || !wf;
+    if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
+        actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
+    }
+    y += bh + 12.0;
+    if wf {
+        let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
+        if action_button(ui, set, r, Icon::Project, "Рабочая копия Вдовьего поля", "Карта генератора: ваши правки записываются", "", !primary_open, "start:wf").clicked() {
+            actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
+        }
+        y += bh + 12.0;
+    }
+    p.text(egui::pos2(left.left() + 2.0, y + 4.0), egui::Align2::LEFT_TOP, "или перетащите файл .vmf в это окно", egui::FontId::proportional(13.0), TEXT_FAINT);
+    if s.dialog_open() {
+        y += 30.0;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, 24.0))), |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::dim("Открыто окно выбора файла…"));
             });
         });
-        ui.add_space(18.0);
-        let full = ui.available_rect_before_wrap();
-        let left_w = 300.0_f32.min(full.width() * 0.4);
-        let left = egui::Rect::from_min_size(full.min, egui::vec2(left_w, full.height()));
-        let right = egui::Rect::from_min_max(egui::pos2(full.min.x + left_w + 32.0, full.min.y), full.max);
+    }
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            if big_button(ui, set, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), true, "start:open") && !s.dialog_open() {
-                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
-            }
-            if wf_available(paths)
-                && big_button(ui, set, Icon::Project, "Рабочая копия Вдовьего поля", "Карта генератора: ваши правки записываются", "", false, "start:wf")
-            {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
-            }
-            if big_button(ui, set, Icon::About, "О программе", "", "", false, "start:about") {
-                s.about = true;
-            }
-            ui.add_space(10.0);
-            ui.label(theme::faint("Файл .vmf можно просто перетащить в это окно."));
-            if s.dialog_open() {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(theme::dim("Открыто окно выбора файла…"));
-                });
-            }
-        });
+    // corner: version and «О программе», quiet
+    let about_g = p.layout_no_wrap("О программе".into(), egui::FontId::proportional(13.0), TEXT_DIM);
+    let ver = format!("версия {} · сделано {}", app::VERSION, app::AUTHOR);
+    let vy = full.bottom() - m * 0.55 - 8.0;
+    p.text(egui::pos2(left.left(), vy), egui::Align2::LEFT_CENTER, &ver, egui::FontId::proportional(12.5), TEXT_FAINT);
+    let vw = p.layout_no_wrap(ver, egui::FontId::proportional(12.5), TEXT_FAINT).size().x;
+    let ar = egui::Rect::from_min_size(egui::pos2(left.left() + vw + 18.0, vy - about_g.size().y / 2.0 - 3.0), about_g.size() + egui::vec2(0.0, 6.0));
+    let about = ui.interact(ar, egui::Id::new("start_about"), egui::Sense::click());
+    theme::mark(ctx, "start:about", ar);
+    let ac = if about.hovered() { ACCENT } else { TEXT_DIM };
+    p.text(egui::pos2(ar.left(), ar.center().y), egui::Align2::LEFT_CENTER, "О программе", egui::FontId::proportional(13.0), ac);
+    if about.hovered() {
+        p.line_segment([egui::pos2(ar.left(), ar.bottom()), egui::pos2(ar.right(), ar.bottom())], egui::Stroke::new(1.0, ac));
+    }
+    if about.clicked() {
+        s.about = true;
+    }
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-            if loading {
-                loading_panel(ui, loader, s);
-                ui.add_space(12.0);
-            }
-            if let Some(e) = s.error.clone() {
-                if !loading && error_banner(ui, set, &e) {
+    // right: an error if the last open failed, then the recent maps
+    let mut top = right.top();
+    if let Some(e) = s.error.clone().filter(|_| !loading) {
+        let r = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(right.min, egui::vec2(right.width(), 200.0))), |ui| {
+                if error_banner(ui, set, &e) {
                     s.error = None;
                 }
-                if !loading && wf_ok(paths) && e.contains("рабочая копия") {
+                if wf_ok(paths) && e.contains("рабочая копия") {
                     ui.add_space(6.0);
                     let b = ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок");
                     theme::mark(ui.ctx(), "start:wf_rebuild", b.rect);
@@ -319,52 +606,122 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
                         actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
                     }
                 }
-                ui.add_space(12.0);
+            })
+            .response
+            .rect;
+        top = r.bottom() + 18.0;
+    }
+    let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), right.max);
+    if s.recent.is_empty() {
+        first_steps(ui, right);
+    } else {
+        recent_grid(ui, st, set, s, actions, right, busy, loading);
+    }
+    if loading {
+        loading_panel(ui, st, loader, s, full);
+    }
+}
+
+fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Session, actions: &mut Actions, area: egui::Rect, busy: bool, loading: bool) {
+    let p = ui.painter().clone();
+    let n = s.recent.len();
+    let head = egui::pos2(area.left(), area.top());
+    p.text(head, egui::Align2::LEFT_TOP, "Последние проекты", egui::FontId::proportional(22.0), TEXT);
+    let hw = p.layout_no_wrap("Последние проекты".into(), egui::FontId::proportional(22.0), TEXT).size().x;
+    p.text(head + egui::vec2(hw + 10.0, 7.0), egui::Align2::LEFT_TOP, n.to_string(), egui::FontId::proportional(14.0), TEXT_FAINT);
+    p.text(egui::pos2(area.right(), area.top() + 7.0), egui::Align2::RIGHT_TOP, "Enter — открыть · стрелки — выбрать · правая кнопка — ещё", egui::FontId::proportional(12.5), TEXT_FAINT);
+    let gap = 18.0;
+    let body = egui::Rect::from_min_max(egui::pos2(area.left(), area.top() + 44.0), area.max);
+    let cols = (((body.width() + gap) / (290.0 + gap)).floor() as usize).clamp(2, 5);
+    let cw = ((body.width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let ch = (cw * 9.0 / 16.0).round() + 72.0;
+    // the latest map is the big card; the more space the others leave, the taller it is
+    let rest_rows = if n > 1 { 1.0 } else { 0.0 };
+    let big_h = (body.height() - rest_rows * (ch + gap)).min(body.width() * 9.0 / 16.0).max(240.0).min(body.height());
+    st.sel = st.sel.min(n - 1);
+
+    // keys: arrows walk the cards, Enter opens the chosen one
+    if !busy {
+        let (l, r, up, dn, enter) = ui.input(|i| {
+            (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter))
+        });
+        let sel = st.sel;
+        if r && sel + 1 < n {
+            st.sel = sel + 1;
+        }
+        if l && sel > 0 {
+            st.sel = sel - 1;
+        }
+        if dn {
+            st.sel = if sel == 0 { 1.min(n - 1) } else { (sel + cols).min(n - 1) };
+        }
+        if up {
+            st.sel = if sel <= cols { 0 } else { sel - cols };
+        }
+        if enter && s.recent[st.sel].path.exists() {
+            actions.push(Action::App(AppReq::Open { path: s.recent[st.sel].path.clone(), force: false }));
+        }
+    }
+
+    let list = s.recent.clone();
+    let mut outs: Vec<(usize, CardOut)> = Vec::new();
+    let big = egui::Rect::from_min_size(body.min, egui::vec2(body.width(), big_h));
+    outs.push((0, recent_card(ui, st, set, &list[0], big, 0, true, st.sel == 0)));
+    if n > 1 {
+        let grid_top = big.bottom() + gap;
+        let grid = egui::Rect::from_min_max(egui::pos2(body.left(), grid_top), egui::pos2(body.right() + 8.0, body.bottom()));
+        let rows = (n - 1).div_ceil(cols);
+        let content_h = rows as f32 * (ch + gap);
+        let sel = st.sel;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(grid), |ui| {
+            let mut sa = egui::ScrollArea::vertical().id_salt("recent_grid").auto_shrink([false, false]).max_height(grid.height());
+            // keep the chosen card in view when the arrows move below the fold
+            if sel > 0 {
+                let row = (sel - 1) / cols;
+                let off = ui.data(|d| d.get_temp::<f32>(egui::Id::new("recent_grid_off")).unwrap_or(0.0));
+                let (t, b) = (row as f32 * (ch + gap), row as f32 * (ch + gap) + ch);
+                if t < off {
+                    sa = sa.vertical_scroll_offset(t);
+                } else if b > off + grid.height() {
+                    sa = sa.vertical_scroll_offset(b - grid.height());
+                }
             }
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Последние проекты").size(16.0).color(TEXT));
-                if !s.recent.is_empty() {
-                    ui.label(theme::faint(format!("{}", s.recent.len())));
+            let o = sa.show(ui, |ui| {
+                let (r0, _) = ui.allocate_exact_size(egui::vec2(body.width(), content_h), egui::Sense::hover());
+                for (j, e) in list.iter().enumerate().skip(1) {
+                    let g = j - 1;
+                    let rc = egui::Rect::from_min_size(r0.min + egui::vec2((g % cols) as f32 * (cw + gap), (g / cols) as f32 * (ch + gap)), egui::vec2(cw, ch));
+                    if ui.is_rect_visible(rc) {
+                        outs.push((j, recent_card(ui, st, set, e, rc, j, false, sel == j)));
+                    }
                 }
             });
-            ui.add_space(8.0);
-            if s.recent.is_empty() {
-                ui.label(theme::dim("Здесь появятся карты, которые вы открывали."));
-                return;
-            }
-            let avail = ui.available_width();
-            let cols = ((avail + 14.0) / (280.0 + 14.0)).floor().clamp(1.0, 4.0) as usize;
-            let w = ((avail - 14.0 * (cols as f32 - 1.0)) / cols as f32).floor();
-            let mut open = None;
-            let mut remove = None;
-            let list = s.recent.clone();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for (row, chunk) in list.chunks(cols).enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        for (c, e) in chunk.iter().enumerate() {
-                            let (clicked, rm) = recent_card(ui, st, set, e, w, row * cols + c);
-                            if clicked {
-                                open = Some(e.path.clone());
-                            }
-                            if rm {
-                                remove = Some(e.path.clone());
-                            }
-                        }
-                    });
-                    ui.add_space(14.0);
-                }
-            });
-            if let Some(p) = open {
-                if !loading {
-                    actions.push(Action::App(AppReq::Open { path: p, force: false }));
-                }
-            }
-            if let Some(p) = remove {
-                actions.push(Action::Recent(app::RecentReq { remove: Some(p), clear: false }));
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("recent_grid_off"), o.state.offset.y));
+            // more cards below: the last row fades out instead of being cut by a hard edge
+            if content_h - o.state.offset.y > grid.height() + 1.0 {
+                let fade = egui::Rect::from_min_max(egui::pos2(grid.left(), grid.bottom() - 24.0), egui::pos2(grid.right() - 10.0, grid.bottom()));
+                gradient(&ui.painter().clone(), fade, egui::Color32::from_rgba_unmultiplied(15, 15, 17, 0), egui::Color32::from_rgba_unmultiplied(15, 15, 17, 235), true);
             }
         });
-    });
+    }
+    let hovered = outs.iter().find(|(_, o)| o.hovered).map(|(k, _)| *k);
+    if hovered.is_some() && hovered != st.hover {
+        st.sel = hovered.unwrap_or(0);
+    }
+    st.hover = hovered;
+    for (k, o) in outs {
+        let e = &list[k];
+        if o.open && !loading {
+            st.sel = k;
+            actions.push(Action::App(AppReq::Open { path: e.path.clone(), force: false }));
+        }
+        if o.reveal {
+            reveal(&e.path);
+        }
+        if o.remove {
+            actions.push(Action::Recent(app::RecentReq { remove: Some(e.path.clone()), clear: false }));
+        }
+    }
 }
 
 fn drop_overlay(ctx: &egui::Context, s: &Session) {
@@ -432,7 +789,7 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         return;
     }
     let mut open = true;
-    egui::Window::new("О программе").id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    egui::Window::new("О программе").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         ui.set_width(540.0);
         ui.set_max_width(540.0);
         ui.horizontal(|ui| {
@@ -517,6 +874,7 @@ pub fn system(
         actions.ui_report = serde_json::json!({
             "screen": "start",
             "recent": s.recent.len(),
+            "selected": st.sel,
             "error": s.error,
             "about": s.about,
             "asking": s.confirm.is_some(),
@@ -577,7 +935,8 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
             ui.close();
         }
-        if item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
+        let full = !settings.simple;
+        if full && item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
             actions.push(Action::SaveVersion(app::history::VersionReq {}));
             ui.close();
         }
@@ -585,18 +944,20 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
             ui.close();
         }
-        ui.separator();
-        if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
-            ui.close();
-        }
-        if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
-            ui.close();
-        }
-        if item(ui, Cmd::Project, "Проект…", ready) {
-            actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
-            ui.close();
+        if full {
+            ui.separator();
+            if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
+                ui.close();
+            }
+            if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
+                ui.close();
+            }
+            if item(ui, Cmd::Project, "Проект…", ready) {
+                actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
+                ui.close();
+            }
         }
         ui.separator();
         if wf {
@@ -606,9 +967,12 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
                 ui.close();
             }
-            let r = ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена");
-            theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
-            if r.clicked() {
+            // a beginner meets it on the start screen when the copy fails to open
+            let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
+            if let Some(r) = &r {
+                theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
+            }
+            if r.is_some_and(|r| r.clicked()) {
                 actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
                 ui.close();
             }

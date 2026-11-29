@@ -1,4 +1,4 @@
-"""review #22: «забыть» on a stale brush record is an undoable step and counts as unsaved. Real input:
+"""Review #22: «забыть» on a stale brush record is an undoable step and counts as unsaved. Real input:
 Alt+P → «забыть», Ctrl+Z, Ctrl+Y, close the window → asked about unsaved changes."""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(__file__))

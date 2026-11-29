@@ -210,6 +210,12 @@ icon_table! {
     Up "ui_up" 14 "Выше в списке";
     Down "ui_down" 14 "Ниже в списке";
     Locked "ui_locked" 14 "Нельзя выбрать или изменить";
+    // terrain and water
+    KindTerrain "kind_terrain" 14 "Рельеф: земля карты";
+    KindWater "kind_water" 14 "Вода";
+    KindBlock "kind_block" 14 "Блок: браш постройки или стены";
+    ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
+    ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
 }
 
 impl Icon {
@@ -859,6 +865,33 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             p.add(egui::Shape::closed_line(vec![pt(-0.85, 0.5), pt(0.2, 0.85), pt(0.85, -0.5), pt(-0.2, -0.85)], s));
             p.line_segment([pt(-0.5, 0.1), pt(0.5, 0.45)], egui::Stroke::new(1.0, c));
             p.line_segment([pt(-0.3, -0.45), pt(0.65, -0.1)], egui::Stroke::new(1.0, c));
+        }
+        Icon::KindTerrain | Icon::ViewTerrain => {
+            // two hills on a base line
+            p.add(egui::Shape::line(vec![pt(-0.9, 0.6), pt(-0.45, -0.2), pt(-0.1, 0.25), pt(0.35, -0.6), pt(0.9, 0.6)], s));
+            p.line_segment([pt(-0.95, 0.75), pt(0.95, 0.75)], s);
+            if icon == Icon::ViewTerrain {
+                p.line_segment([pt(-0.1, 0.25), pt(-0.1, 0.75)], egui::Stroke::new(1.0, c));
+            }
+        }
+        Icon::ToolTerrain => {
+            // a hill with an arrow lifting it
+            p.add(egui::Shape::line(vec![pt(-0.95, 0.75), pt(-0.45, 0.2), pt(0.0, 0.45), pt(0.45, -0.05), pt(0.95, 0.75)], s));
+            p.line_segment([pt(0.0, 0.15), pt(0.0, -0.85)], s);
+            p.add(egui::Shape::line(vec![pt(-0.3, -0.55), pt(0.0, -0.85), pt(0.3, -0.55)], s));
+        }
+        Icon::KindWater => {
+            for y in [-0.35f32, 0.15, 0.65] {
+                p.add(egui::Shape::line((0..=12).map(|k| {
+                    let x = -0.9 + 1.8 * k as f32 / 12.0;
+                    pt(x, y + 0.15 * (x * 5.0).sin())
+                }).collect(), s));
+            }
+        }
+        Icon::KindBlock => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.7, -0.3), pt(-0.2, -0.75), pt(0.75, -0.75), pt(0.75, 0.3), pt(0.25, 0.75), pt(-0.7, 0.75)], s));
+            p.add(egui::Shape::line(vec![pt(-0.7, -0.3), pt(0.25, -0.3), pt(0.75, -0.75)], s));
+            p.line_segment([pt(0.25, -0.3), pt(0.25, 0.75)], s);
         }
         Icon::WarnHeight => {
             rect((-0.85, -0.45), (0.15, 0.45));

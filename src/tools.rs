@@ -221,6 +221,9 @@ pub fn erase(world: &mut World, centers: &[[f32; 3]], radius: f32, layers: &Hash
     }
     gone.sort_unstable();
     gone.dedup();
+    if gone.is_empty() {
+        return Err("под кистью нет вещей отмеченных видов — виды выбираются в панели кисти справа".into());
+    }
     let states = gone.iter().map(|id| (*id, None)).collect();
     let r = editor::apply_stroke(world, "Стереть", states, stroke)?;
     Ok(json!({"removed": r.len(), "ids": r}))
@@ -233,13 +236,16 @@ pub fn randomize(world: &mut World, ids: &[u64], yaw: f32, tilt: f32, scale: Opt
     let mut states = Vec::new();
     for id in ids {
         let mut e = actions::get_ent(world, *id);
-        let a = e.vec3("angles").unwrap_or([0.0; 3]);
-        let n = [
-            (a[0] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0),
-            (a[1] + rng.range(-yaw, yaw)).rem_euclid(360.0),
-            (a[2] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0),
-        ];
-        e.set("angles", fmt_vec3([r2(n[0]), r2(n[1]), r2(n[2])]));
+        // only what was asked for changes: «random size» alone leaves the angles as written
+        if yaw > 0.0 || tilt > 0.0 {
+            let a = e.vec3("angles").unwrap_or([0.0; 3]);
+            let n = [
+                if tilt > 0.0 { (a[0] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0) } else { a[0] },
+                if yaw > 0.0 { (a[1] + rng.range(-yaw, yaw)).rem_euclid(360.0) } else { a[1] },
+                if tilt > 0.0 { (a[2] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0) } else { a[2] },
+            ];
+            e.set("angles", fmt_vec3([r2(n[0]), r2(n[1]), r2(n[2])]));
+        }
         if let Some(s) = scale {
             if scene::prop_model(&e).is_some() {
                 let (lo, hi) = (s[0].min(s[1]).clamp(0.05, 20.0), s[0].max(s[1]).clamp(0.05, 20.0));
@@ -261,13 +267,12 @@ pub fn align_to_ground(world: &mut World, ids: &[u64]) -> ActionResult {
         let Some(p) = world.resource::<Ents>().pick.get(id).cloned() else { continue };
         let e = actions::get_ent(world, *id);
         let tf = editor::ent_transform(&e);
-        let top = p.hi.y + 4.0;
-        let Some(h) = editor::cast(world, Vec3::new(tf.translation.x, top, tf.translation.z), Vec3::NEG_Y, &skip, true) else {
+        let Some(g) = crate::ground::surface_at(world, tf.translation.x, tf.translation.z, p.lo.y + crate::ground::lift_for(p.hi.y - p.lo.y), (p.hi.y - p.lo.y).max(64.0), &skip) else {
             missed.push(*id);
             continue;
         };
-        let n = if h.normal.y < 0.0 { -h.normal } else { h.normal };
-        let ground = Vec3::new(tf.translation.x, top - h.t, tf.translation.z);
+        let n = g.normal;
+        let ground = Vec3::new(tf.translation.x, g.y, tf.translation.z);
         let a = e.vec3("angles").unwrap_or([0.0; 3]);
         let rot = Quat::from_rotation_arc(Vec3::Y, n) * angles_to_quat(0.0, a[1], 0.0);
         let up = rot * Vec3::Y;

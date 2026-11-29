@@ -1,0 +1,747 @@
+//! Terrain: the displacement patches of the map as editable grids, their picking, and the «Рельеф» view
+//! (each patch tinted, its borders drawn).
+//!
+//! A patch is one brush side with a `dispinfo` block. Vertex (row r, column c) sits at
+//! flat + normal * distance + offset + side normal * elevation, rows running from the start corner along the
+//! side's fourth edge, columns along its first edge (see `brush::build_disp`, which this follows).
+
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+
+use crate::brush::{self, V3};
+use crate::editor::Editor;
+use crate::scene::{to_bevy, to_source};
+use crate::MainCam;
+
+pub struct Patch {
+    pub solid: u64,
+    /// Index of the displaced side in the brush text.
+    pub side: usize,
+    pub power: u32,
+    /// Vertices per row: 2^power + 1.
+    pub n: usize,
+    pub material: String,
+    pub normal: V3,
+    pub flat: Vec<V3>,
+    pub pos: Vec<V3>,
+    /// Per vertex: the point the displacement vector starts from (flat + offset + elevation), the unit
+    /// direction and the length as written in `normals` and `distances`.
+    pub base: Vec<V3>,
+    pub nrm: Vec<V3>,
+    pub dist: Vec<f64>,
+    /// Blend alpha as written, 0..255.
+    pub alpha: Vec<f64>,
+    pub tris: Vec<[u32; 3]>,
+    pub lo: V3,
+    pub hi: V3,
+}
+
+impl Patch {
+    /// Moves vertex `k` to height `z`, straight up or down, and keeps `nrm`/`dist` in step.
+    pub fn set_z(&mut self, k: usize, z: f64) {
+        let b = self.base[k];
+        let n = self.nrm[k];
+        let v = [self.pos[k][0] - b[0], self.pos[k][1] - b[1], z - b[2]];
+        if n[0].abs() < 1e-9 && n[1].abs() < 1e-9 && n[2].abs() > 0.5 {
+            self.dist[k] = v[2] / n[2];
+        } else {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if l < 1e-6 {
+                self.dist[k] = 0.0;
+            } else {
+                self.nrm[k] = [v[0] / l, v[1] / l, v[2] / l];
+                self.dist[k] = l;
+            }
+        }
+        let (n, d) = (self.nrm[k], self.dist[k]);
+        self.pos[k] = [b[0] + n[0] * d, b[1] + n[1] * d, b[2] + n[2] * d];
+    }
+
+    /// Height of the surface straight above or below (x, y), the hit nearest to `near_z`.
+    pub fn height_at(&self, x: f64, y: f64, near_z: f64) -> Option<f64> {
+        if x < self.lo[0] - 0.01 || x > self.hi[0] + 0.01 || y < self.lo[1] - 0.01 || y > self.hi[1] + 0.01 {
+            return None;
+        }
+        height_in(&self.pos, &self.tris, x, y, near_z)
+    }
+
+    pub fn bounds(&mut self) {
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for p in &self.pos {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        self.lo = lo;
+        self.hi = hi;
+    }
+
+    /// Nearest hit of a Source-space ray on the patch surface.
+    pub fn ray(&self, o: V3, d: V3, max_t: f64) -> Option<f64> {
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut t0 = 0.0f64;
+        let mut t1 = max_t;
+        for k in 0..3 {
+            let (a, b) = ((self.lo[k] - 0.5 - o[k]) * inv[k], (self.hi[k] + 0.5 - o[k]) * inv[k]);
+            let (a, b) = if a < b { (a, b) } else { (b, a) };
+            if a.is_nan() || b.is_nan() {
+                if o[k] < self.lo[k] - 0.5 || o[k] > self.hi[k] + 0.5 {
+                    return None;
+                }
+                continue;
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+            if t0 > t1 {
+                return None;
+            }
+        }
+        let mut best: Option<f64> = None;
+        for t in &self.tris {
+            if let Some(h) = tri_hit(o, d, self.pos[t[0] as usize], self.pos[t[1] as usize], self.pos[t[2] as usize]) {
+                if h > 1e-6 && h < max_t && best.is_none_or(|b| h < b) {
+                    best = Some(h);
+                }
+            }
+        }
+        best
+    }
+
+    /// The four border rows of vertices, each from corner to corner.
+    pub fn edges(&self) -> [Vec<usize>; 4] {
+        let n = self.n;
+        [
+            (0..n).collect(),
+            (0..n).map(|r| r * n + n - 1).collect(),
+            (0..n).map(|c| (n - 1) * n + c).collect(),
+            (0..n).map(|r| r * n).collect(),
+        ]
+    }
+}
+
+/// Height of a triangle list straight above or below (x, y), the hit nearest to `near_z`.
+pub fn height_in(pos: &[V3], tris: &[[u32; 3]], x: f64, y: f64, near_z: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for t in tris {
+        let (a, b, c) = (pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize]);
+        let d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        let l1 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / d;
+        let l2 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / d;
+        let l3 = 1.0 - l1 - l2;
+        if l1 < -1e-7 || l2 < -1e-7 || l3 < -1e-7 {
+            continue;
+        }
+        let z = l1 * a[2] + l2 * b[2] + l3 * c[2];
+        if best.is_none_or(|h| (z - near_z).abs() < (h - near_z).abs()) {
+            best = Some(z);
+        }
+    }
+    best
+}
+
+fn rows(rows: &[String], per: usize, n: usize) -> Vec<f64> {
+    let mut out = vec![0.0; n * n * per];
+    for (r, row) in rows.iter().enumerate().take(n) {
+        for (k, x) in row.split_whitespace().filter_map(|t| t.parse::<f64>().ok()).enumerate().take(n * per) {
+            out[r * n * per + k] = x;
+        }
+    }
+    out
+}
+
+fn tri_hit(o: V3, d: V3, a: V3, b: V3, c: V3) -> Option<f64> {
+    let sub = |x: V3, y: V3| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
+    let cross = |x: V3, y: V3| [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    let dot = |x: V3, y: V3| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    let e1 = sub(b, a);
+    let e2 = sub(c, a);
+    let p = cross(d, e2);
+    let det = dot(e1, p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = sub(o, a);
+    let u = dot(s, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, e1);
+    let v = dot(d, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    Some(dot(e2, q) * inv)
+}
+
+/// The patches of one brush text; none when it has no displaced side or the side is not a quad.
+pub fn patches_of(id: u64, text: &str) -> Vec<Patch> {
+    let Some(solid) = crate::brushedit::parse(text) else { return vec![] };
+    let (faces, _) = brush::solid_faces(&solid);
+    let mut out = Vec::new();
+    for f in faces {
+        let side = &solid.sides[f.side_index];
+        let Some(info) = &side.dispinfo else { continue };
+        let Some(d) = brush::build_disp(&f, info) else { continue };
+        let power = info.power.clamp(1, 4) as u32;
+        let n = (1usize << power) + 1;
+        let nr = rows(&info.normals.rows, 3, n);
+        let dist = rows(&info.distances.rows, 1, n);
+        let alpha = rows(&info.alphas.rows, 1, n);
+        let nrm: Vec<V3> = (0..n * n).map(|i| [nr[i * 3], nr[i * 3 + 1], nr[i * 3 + 2]]).collect();
+        let base: Vec<V3> = (0..n * n)
+            .map(|i| {
+                let (p, nv, dd) = (d.pos[i], nrm[i], dist[i]);
+                [p[0] - nv[0] * dd, p[1] - nv[1] * dd, p[2] - nv[2] * dd]
+            })
+            .collect();
+        let mut p = Patch {
+            solid: id,
+            side: f.side_index,
+            power,
+            n,
+            material: crate::vfs::normalize(&side.material),
+            normal: f.normal,
+            flat: d.flat,
+            pos: d.pos,
+            base,
+            nrm,
+            dist,
+            alpha,
+            tris: d.tris,
+            lo: [0.0; 3],
+            hi: [0.0; 3],
+        };
+        p.bounds();
+        out.push(p);
+    }
+    out
+}
+
+#[derive(Resource, Default)]
+pub struct Terrain {
+    pub patches: Vec<Patch>,
+    /// Brush id -> indices into `patches`.
+    pub by_solid: HashMap<u64, Vec<usize>>,
+    pub rev: u64,
+    links: Option<Links>,
+    /// The picking and ground meshes still hold the old surface.
+    tris_dirty: bool,
+    /// A stroke is under way: the picking mesh waits for its end.
+    pub busy: bool,
+}
+
+/// A vertex of a patch: (patch index, vertex index).
+pub type VRef = (u32, u32);
+
+/// What keeps neighbouring patches closed: border vertices at the same spot move together, and a border
+/// vertex of a finer patch that lies on a coarser patch's border edge stays on that edge.
+#[derive(Default)]
+pub struct Links {
+    pub groups: Vec<Vec<VRef>>,
+    /// T-junctions: vertex v sits on the segment a-b of another patch's border, at fraction t.
+    pub tjoints: Vec<(VRef, VRef, VRef, f64)>,
+    groups_of: Vec<Vec<u32>>,
+    tj_of: Vec<Vec<u32>>,
+    /// Patches that share a border with each patch.
+    pub adj: Vec<Vec<u32>>,
+}
+
+/// Same spot: horizontal and vertical tolerance (units). The generator leaves gaps of a few units between
+/// patches; a cliff top over its foot or a cave under a hill is much farther apart.
+const WELD_XY: f64 = 0.05;
+const WELD_Z: f64 = 16.0;
+
+impl Links {
+    pub fn build(patches: &[Patch]) -> Links {
+        let mut verts: Vec<VRef> = Vec::new();
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (pi, p) in patches.iter().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            for e in p.edges() {
+                for k in e {
+                    if seen.insert(k) {
+                        let v = p.pos[k];
+                        grid.entry((v[0].floor() as i64, v[1].floor() as i64)).or_default().push(verts.len());
+                        verts.push((pi as u32, k as u32));
+                    }
+                }
+            }
+        }
+        let at = |r: VRef| patches[r.0 as usize].pos[r.1 as usize];
+        let near = |x: f64, y: f64| {
+            let (cx, cy) = (x.floor() as i64, y.floor() as i64);
+            let mut out = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(v) = grid.get(&(cx + dx, cy + dy)) {
+                        out.extend_from_slice(v);
+                    }
+                }
+            }
+            out
+        };
+        // coincident border vertices of different patches
+        let mut group_id: Vec<Option<u32>> = vec![None; verts.len()];
+        let mut groups: Vec<Vec<VRef>> = Vec::new();
+        for i in 0..verts.len() {
+            if group_id[i].is_some() {
+                continue;
+            }
+            let p = at(verts[i]);
+            let mut members = vec![i];
+            for j in near(p[0], p[1]) {
+                if j == i || group_id[j].is_some() || verts[j].0 == verts[i].0 {
+                    continue;
+                }
+                let q = at(verts[j]);
+                if (q[0] - p[0]).abs() <= WELD_XY && (q[1] - p[1]).abs() <= WELD_XY && (q[2] - p[2]).abs() <= WELD_Z {
+                    members.push(j);
+                }
+            }
+            if members.len() > 1 {
+                let g = groups.len() as u32;
+                for &m in &members {
+                    group_id[m] = Some(g);
+                }
+                groups.push(members.iter().map(|&m| verts[m]).collect());
+            }
+        }
+        // border vertices lying inside another patch's border segment
+        let mut tjoints = Vec::new();
+        for (pi, p) in patches.iter().enumerate() {
+            for e in p.edges() {
+                for w in e.windows(2) {
+                    let (a, b) = (p.pos[w[0]], p.pos[w[1]]);
+                    let (lx, hx) = (a[0].min(b[0]) - 1.0, a[0].max(b[0]) + 1.0);
+                    let (ly, hy) = (a[1].min(b[1]) - 1.0, a[1].max(b[1]) + 1.0);
+                    let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+                    if len2 < 1e-6 {
+                        continue;
+                    }
+                    let mut cand = Vec::new();
+                    for gx in lx.floor() as i64..=hx.floor() as i64 {
+                        for gy in ly.floor() as i64..=hy.floor() as i64 {
+                            if let Some(v) = grid.get(&(gx, gy)) {
+                                cand.extend_from_slice(v);
+                            }
+                        }
+                    }
+                    for j in cand {
+                        let r = verts[j];
+                        if r.0 as usize == pi {
+                            continue;
+                        }
+                        let q = at(r);
+                        let t = ((q[0] - a[0]) * (b[0] - a[0]) + (q[1] - a[1]) * (b[1] - a[1])) / len2;
+                        if t <= 1e-4 || t >= 1.0 - 1e-4 {
+                            continue;
+                        }
+                        let (fx, fy) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                        let fz = a[2] + (b[2] - a[2]) * t;
+                        if (q[0] - fx).abs() <= WELD_XY && (q[1] - fy).abs() <= WELD_XY && (q[2] - fz).abs() <= WELD_Z {
+                            tjoints.push((r, (pi as u32, w[0] as u32), (pi as u32, w[1] as u32), t));
+                        }
+                    }
+                }
+            }
+        }
+        let mut groups_of = vec![Vec::new(); patches.len()];
+        for (g, m) in groups.iter().enumerate() {
+            for r in m {
+                if groups_of[r.0 as usize].last() != Some(&(g as u32)) {
+                    groups_of[r.0 as usize].push(g as u32);
+                }
+            }
+        }
+        let mut tj_of = vec![Vec::new(); patches.len()];
+        for (k, (v, a, _, _)) in tjoints.iter().enumerate() {
+            tj_of[v.0 as usize].push(k as u32);
+            if a.0 != v.0 {
+                tj_of[a.0 as usize].push(k as u32);
+            }
+        }
+        let mut adj = vec![Vec::new(); patches.len()];
+        let mut link = |a: u32, b: u32| {
+            if a != b && !adj[a as usize].contains(&b) {
+                adj[a as usize].push(b);
+                adj[b as usize].push(a);
+            }
+        };
+        for m in &groups {
+            for x in m {
+                for y in m {
+                    link(x.0, y.0);
+                }
+            }
+        }
+        for (v, a, _, _) in &tjoints {
+            link(v.0, a.0);
+        }
+        Links { groups, tjoints, groups_of, tj_of, adj }
+    }
+}
+
+impl Terrain {
+    pub fn links(&mut self) -> &Links {
+        if self.links.is_none() {
+            self.links = Some(Links::build(&self.patches));
+        }
+        self.links.as_ref().unwrap()
+    }
+
+    /// Closes the seams around the patches in `changed` after their vertices moved: coincident border vertices
+    /// take their mean height, T-junction vertices go back onto the coarser edge. Returns every patch touched.
+    pub fn close_seams(&mut self, changed: &std::collections::BTreeSet<usize>) -> std::collections::BTreeSet<usize> {
+        self.links();
+        let links = self.links.take().unwrap();
+        let mut touched = changed.clone();
+        let mut gs: Vec<u32> = changed.iter().flat_map(|&p| links.groups_of[p].iter().copied()).collect();
+        gs.sort_unstable();
+        gs.dedup();
+        let z = |t: &Terrain, r: VRef| t.patches[r.0 as usize].pos[r.1 as usize][2];
+        for &g in &gs {
+            let m = &links.groups[g as usize];
+            let mean = m.iter().map(|&r| z(self, r)).sum::<f64>() / m.len() as f64;
+            for &r in m {
+                if (z(self, r) - mean).abs() > 1e-9 {
+                    self.patches[r.0 as usize].set_z(r.1 as usize, mean);
+                    touched.insert(r.0 as usize);
+                }
+            }
+        }
+        let mut tjs: Vec<u32> = touched.iter().flat_map(|&p| links.tj_of[p].iter().copied()).collect();
+        tjs.sort_unstable();
+        tjs.dedup();
+        for &k in &tjs {
+            let (v, a, b, t) = links.tjoints[k as usize];
+            let want = z(self, a) + (z(self, b) - z(self, a)) * t;
+            if (z(self, v) - want).abs() > 1e-9 {
+                self.patches[v.0 as usize].set_z(v.1 as usize, want);
+                touched.insert(v.0 as usize);
+                // the same spot on another fine patch
+                for &g in &links.groups_of[v.0 as usize] {
+                    let m = &links.groups[g as usize];
+                    if m.contains(&v) {
+                        for &r in m {
+                            if r != v {
+                                self.patches[r.0 as usize].set_z(r.1 as usize, want);
+                                touched.insert(r.0 as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.links = Some(links);
+        touched
+    }
+
+    /// Blend alphas of coincident border vertices take their mean, so painting shows no line at a seam.
+    pub fn weld_alpha(&mut self, changed: &std::collections::BTreeSet<usize>) -> std::collections::BTreeSet<usize> {
+        self.links();
+        let links = self.links.take().unwrap();
+        let mut touched = changed.clone();
+        let mut gs: Vec<u32> = changed.iter().flat_map(|&p| links.groups_of[p].iter().copied()).collect();
+        gs.sort_unstable();
+        gs.dedup();
+        for &g in &gs {
+            let m = &links.groups[g as usize];
+            let a = |t: &Terrain, r: VRef| t.patches[r.0 as usize].alpha[r.1 as usize];
+            let mean = m.iter().map(|&r| a(self, r)).sum::<f64>() / m.len() as f64;
+            for &r in m {
+                if (a(self, r) - mean).abs() > 1e-9 {
+                    self.patches[r.0 as usize].alpha[r.1 as usize] = mean;
+                    touched.insert(r.0 as usize);
+                }
+            }
+        }
+        self.links = Some(links);
+        touched
+    }
+
+    /// The surface a brush at `c` (radius `r`) works on: the patch under it and the patches joined to it
+    /// by their borders inside the circle, floors only, so a cave under a hill is not lifted with the hill.
+    pub fn surface(&mut self, start: usize, c: crate::brush::V3, r: f64) -> Vec<usize> {
+        self.links();
+        let links = self.links.as_ref().unwrap();
+        let overlaps = |p: &Patch| !(p.hi[0] < c[0] - r || p.lo[0] > c[0] + r || p.hi[1] < c[1] - r || p.lo[1] > c[1] + r);
+        let mut seen = std::collections::HashSet::from([start]);
+        let mut out = vec![start];
+        let mut i = 0;
+        while i < out.len() {
+            for &n in &links.adj[out[i]] {
+                let n = n as usize;
+                // walls and ceilings carry the brush no further: past them lie caves and other layers
+                if seen.insert(n) && overlaps(&self.patches[n]) && self.patches[n].normal[2] >= 0.5 {
+                    out.push(n);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Height of the terrain at (x, y), the surface nearest to `near_z`.
+    pub fn height_at(&self, x: f64, y: f64, near_z: f64) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for p in &self.patches {
+            if let Some(h) = p.height_at(x, y, near_z) {
+                if best.is_none_or(|b| (h - near_z).abs() < (b - near_z).abs()) {
+                    best = Some(h);
+                }
+            }
+        }
+        best
+    }
+
+    /// Re-reads the patches of brushes whose text changed.
+    fn reread(&mut self, ed: &Editor, ids: &[u64]) {
+        let mut structural = false;
+        let mut any = false;
+        for id in ids {
+            let fresh = ed.doc.solid(*id).filter(|t| crate::brushedit::has_disp(t)).map(|t| patches_of(*id, t)).unwrap_or_default();
+            let old = self.by_solid.get(id).cloned().unwrap_or_default();
+            if fresh.is_empty() && old.is_empty() {
+                continue;
+            }
+            any = true;
+            if fresh.len() == old.len() && fresh.iter().zip(&old).all(|(f, &o)| f.n == self.patches[o].n && f.side == self.patches[o].side) {
+                for (f, &o) in fresh.into_iter().zip(&old) {
+                    self.patches[o] = f;
+                }
+            } else {
+                structural = true;
+                let keep: Vec<Patch> = std::mem::take(&mut self.patches).into_iter().filter(|p| p.solid != *id).collect();
+                self.patches = keep;
+                self.patches.extend(fresh);
+                self.by_solid.clear();
+                for (i, p) in self.patches.iter().enumerate() {
+                    self.by_solid.entry(p.solid).or_default().push(i);
+                }
+            }
+        }
+        if any {
+            if structural {
+                self.links = None;
+            }
+            self.rev += 1;
+            self.tris_dirty = true;
+        }
+    }
+
+    /// Triangles of every patch in Bevy space, by material, for the picking and ground meshes.
+    fn tris(&self) -> Vec<(String, Vec<[Vec3; 3]>)> {
+        self.patches
+            .iter()
+            .map(|p| {
+                let v = |k: u32| Vec3::from_array(to_bevy(p.pos[k as usize]));
+                (p.material.clone(), p.tris.iter().map(|t| [v(t[0]), v(t[1]), v(t[2])]).collect())
+            })
+            .collect()
+    }
+
+    pub fn mark_changed(&mut self) {
+        self.rev += 1;
+        self.tris_dirty = true;
+    }
+    pub fn build(ed: &Editor) -> Terrain {
+        let ids: Vec<(u64, String)> = ed.doc.solids().filter_map(|(id, _)| ed.doc.solid(id).filter(|t| crate::brushedit::has_disp(t)).map(|t| (id, t.to_string()))).collect();
+        use rayon::prelude::*;
+        let lists: Vec<Vec<Patch>> = ids.par_iter().map(|(id, t)| patches_of(*id, t)).collect();
+        let mut t = Terrain { rev: 1, ..Default::default() };
+        for p in lists.into_iter().flatten() {
+            t.by_solid.entry(p.solid).or_default().push(t.patches.len());
+            t.patches.push(p);
+        }
+        t
+    }
+
+    /// Nearest patch hit by a Bevy-space ray: (patch index, distance).
+    pub fn pick(&self, o: Vec3, d: Vec3) -> Option<(usize, f32)> {
+        let os = to_source(o);
+        let ds = to_source(d);
+        let (os, ds) = ([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, p) in self.patches.iter().enumerate() {
+            if let Some(t) = p.ray(os, ds, best.map_or(1e7, |b| b.1)) {
+                best = Some((i, t));
+            }
+        }
+        best.map(|(i, t)| (i, t as f32))
+    }
+}
+
+/// After brushes changed in the document (an edit, undo, redo): their patches are read again.
+pub fn changed(world: &mut World, ids: &[u64]) {
+    if !world.contains_resource::<Terrain>() {
+        return;
+    }
+    world.resource_scope(|world, mut t: Mut<Terrain>| t.reread(world.resource::<Editor>(), ids));
+}
+
+/// Once no stroke is under way, the picking and ground meshes get the new surface.
+fn sync_tris(world: &mut World) {
+    let Some(t) = world.get_resource::<Terrain>() else { return };
+    if !t.tris_dirty || t.busy {
+        return;
+    }
+    let tris = t.tris();
+    world.resource_mut::<Terrain>().tris_dirty = false;
+    crate::brushes::replace_terrain(world, tris);
+}
+
+/// Builds the patch list once the map is on screen.
+pub fn install(world: &mut World) {
+    let t = Terrain::build(world.resource::<Editor>());
+    crate::wlog!("рельеф: {} участков", t.patches.len());
+    world.insert_resource(t);
+    world.insert_resource(TintState::default());
+}
+
+// ------------------------------------------------------------------------------------------ «Рельеф» view
+
+/// The «Рельеф» view: patches tinted and outlined.
+#[derive(Resource, Default)]
+pub struct TerrainView {
+    pub on: bool,
+}
+
+#[derive(Resource, Default)]
+struct TintState {
+    built: Option<u64>,
+    ents: Vec<Entity>,
+    mat: Option<Handle<StandardMaterial>>,
+}
+
+/// Outlines over the ground, also where a hump hides part of the border.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Borders;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(Borders, GizmoConfig { depth_bias: -0.0005, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
+    app.init_resource::<TerrainView>().add_systems(Update, (tint, borders, sync_tris));
+}
+
+/// A colour per patch that differs from its neighbours'.
+pub fn patch_color(i: usize) -> [f32; 3] {
+    let h = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+    let hue = (h % 360) as f32;
+    let c = Color::hsl(hue, 0.75, 0.55).to_srgba();
+    [c.red, c.green, c.blue]
+}
+
+/// Lifts the tint off the ground so it does not flicker against the terrain it covers (units).
+const TINT_LIFT: f64 = 1.5;
+
+fn tint(world: &mut World) {
+    let (on, rev, busy) = match (world.get_resource::<TerrainView>(), world.get_resource::<Terrain>()) {
+        (Some(v), Some(t)) => (v.on, t.rev, t.busy),
+        _ => return,
+    };
+    let built = world.resource::<TintState>().built;
+    // the whole map's tint is rebuilt once a stroke ends, not every frame of it
+    if on && (built == Some(rev) || (busy && built.is_some())) {
+        return;
+    }
+    let old: Vec<Entity> = std::mem::take(&mut world.resource_mut::<TintState>().ents);
+    for e in old {
+        if let Ok(e) = world.get_entity_mut(e) {
+            e.despawn();
+        }
+    }
+    world.resource_mut::<TintState>().built = None;
+    if !on {
+        return;
+    }
+    // one mesh per 4096-unit cell, vertex colours per patch
+    let mut cells: HashMap<(i32, i32), crate::scene::Acc> = HashMap::new();
+    {
+        let t = world.resource::<Terrain>();
+        for (i, p) in t.patches.iter().enumerate() {
+            let c = crate::scene::cell_of(p.flat[p.flat.len() / 2]);
+            let acc = cells.entry(c).or_default();
+            let base = acc.pos.len() as u32;
+            let col = patch_color(i);
+            let mut nrm = vec![[0.0f64; 3]; p.pos.len()];
+            for t in &p.tris {
+                let nn = brush::tri_normal(p.pos[t[0] as usize], p.pos[t[1] as usize], p.pos[t[2] as usize]);
+                for &k in t {
+                    for a in 0..3 {
+                        nrm[k as usize][a] += nn[a];
+                    }
+                }
+            }
+            for (k, v) in p.pos.iter().enumerate() {
+                let nn = brush::normalize3(nrm[k]);
+                let q = [v[0] + nn[0] * TINT_LIFT, v[1] + nn[1] * TINT_LIFT, v[2] + nn[2] * TINT_LIFT];
+                acc.pos.push(to_bevy(q));
+                acc.nrm.push(to_bevy(nn));
+                acc.uv.push([0.0, 0.0]);
+                acc.col.push([col[0], col[1], col[2], 0.38]);
+            }
+            for t in &p.tris {
+                acc.idx.extend_from_slice(&[base + t[0], base + t[1], base + t[2]]);
+            }
+        }
+    }
+    let mat = match world.resource::<TintState>().mat.clone() {
+        Some(m) => m,
+        None => {
+            let m = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+                base_color: Color::WHITE,
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            world.resource_mut::<TintState>().mat = Some(m.clone());
+            m
+        }
+    };
+    let mut ents = Vec::new();
+    for (_, acc) in cells {
+        let (mesh, aabb) = crate::render::make_world_mesh(acc.into_mesh(true));
+        let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        ents.push(world.spawn((Mesh3d(h), MeshMaterial3d(mat.clone()), Transform::IDENTITY, aabb, TerrainTint)).id());
+    }
+    let mut st = world.resource_mut::<TintState>();
+    st.ents = ents;
+    st.built = Some(rev);
+}
+
+#[derive(Component)]
+pub struct TerrainTint;
+
+/// Patch borders near the camera, following the surface.
+fn borders(view: Option<Res<TerrainView>>, t: Option<Res<Terrain>>, cam: Query<&GlobalTransform, With<MainCam>>, mut g: Gizmos<Borders>) {
+    let (Some(view), Some(t)) = (view, t) else { return };
+    if !view.on {
+        return;
+    }
+    let Ok(cam) = cam.single() else { return };
+    let c = to_source(cam.translation());
+    let reach = 6000.0f64;
+    for (i, p) in t.patches.iter().enumerate() {
+        let near = (0..2).all(|k| (c[k] as f64) > p.lo[k] - reach && (c[k] as f64) < p.hi[k] + reach);
+        if !near {
+            continue;
+        }
+        let col = patch_color(i);
+        let color = Color::srgb(col[0] * 0.5 + 0.5, col[1] * 0.5 + 0.5, col[2] * 0.5 + 0.5);
+        for e in p.edges() {
+            let pts: Vec<Vec3> = e.iter().map(|&k| {
+                let v = p.pos[k];
+                Vec3::from_array(to_bevy([v[0], v[1], v[2] + 2.0]))
+            }).collect();
+            g.linestrip(pts, color);
+        }
+    }
+}

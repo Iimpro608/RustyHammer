@@ -42,8 +42,8 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
     let set = &u.icons;
     let mut tour = false;
     let mut zoom = u.zoom_edit.unwrap_or(s.ui_scale);
-    egui::Window::new("Настройки").id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-        let h = ctx.content_rect().height() - 140.0;
+    let win = egui::Window::new("Настройки").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let h = crate::ui::theme::work_rect().height().min(ctx.content_rect().height()) - 150.0;
         ui.set_width(540.0);
         egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
             ui.set_width(524.0);
@@ -107,7 +107,10 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                 ui.add(egui::Slider::new(&mut s.marker_range, 500.0..=20000.0).logarithmic(true).suffix(" ед.").max_decimals(0));
             });
             row(ui, "Легенда значков", |ui| {
-                ui.checkbox(&mut s.legend, "на экране");
+                if ui.checkbox(&mut s.legend, "на экране").changed() && s.legend {
+                    // turned on from here, it would open behind this window
+                    ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::new("legend")));
+                }
             });
 
             head(ui, set, Icon::SetAutosave, "Автокопия");
@@ -125,6 +128,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             row(ui, "Стрелки перемещения", |ui| {
                 ui.add(egui::Slider::new(&mut s.handle_size, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)))
                     .on_hover_text("Размер стрелок, квадратов и кольца у выбранного — и того, насколько близко к ним можно попасть мышью");
+            });
+            row(ui, "Постройка с вещами", |ui| {
+                ui.checkbox(&mut s.take_along, "").on_hover_text("Сдвинутая или скопированная постройка берёт с собой вещи внутри и на ней: бочки, лампы, мебель");
             });
             row(ui, "Разброс при расстановке", |ui| {
                 ui.checkbox(&mut s.place_vary, "").on_hover_text("Каждая следующая вещь «Поставить» и Alt+щелчок — с небольшим случайным поворотом и размером");
@@ -192,6 +198,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             }
         });
     });
+    if let Some(w) = &win {
+        crate::ui::theme::mark(ctx, "win:settings", w.response.rect);
+    }
     if tour {
         u.extra.tour = Some(0);
     }
@@ -254,7 +263,7 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
 
 pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, ents: &Ents, view_rect: Rect) -> bool {
     let mut open = true;
-    egui::Window::new("Значки на карте").id(egui::Id::new("legend")).open(&mut open).collapsible(true).resizable(false).pivot(egui::Align2::RIGHT_TOP).default_pos(view_rect.right_top() + vec2(-12.0, 12.0)).default_width(280.0).show(ctx, |ui| {
+    egui::Window::new("Значки на карте").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("legend")).open(&mut open).collapsible(true).resizable(false).pivot(egui::Align2::RIGHT_TOP).default_pos(view_rect.right_top() + vec2(-12.0, 12.0)).default_width(280.0).show(ctx, |ui| {
         legend_body(ui, set, ed, ents);
     });
     !open
@@ -262,7 +271,7 @@ pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, e
 
 pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, ents: &Ents, s: &Settings) -> bool {
     let mut open = true;
-    egui::Window::new("Как пользоваться").id(egui::Id::new("help")).collapsible(false).resizable(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
+    egui::Window::new("Как пользоваться").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("help")).collapsible(false).resizable(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
         ui.columns(2, |cols| {
             cols[0].label(egui::RichText::new("Клавиши").strong());
             egui::ScrollArea::vertical().id_salt("help_keys").max_height(460.0).show(&mut cols[0], |ui| keys_grid(ui, s));

@@ -34,12 +34,16 @@ pub enum Step {
     Click(String),
     /// Cursor there and the left button down in the same frame, up in the next: a quick hand.
     ClickAt([f32; 2]),
+    /// Cursor there and the left button up in the same frame: the end of a quick drag.
+    ReleaseAt([f32; 2]),
     KeyDown(String),
     KeyUp(String),
     Key(String),
     /// Each character as a key press and release.
     Text(String),
     Wheel(f32),
+    /// Raw mouse counts without a cursor move: a high-resolution mouse, or one shaking under a still hand.
+    Raw([f32; 2]),
     Leave,
     Wait(u32),
     /// A file dragged over the window from Explorer, then let go (`drop`) or taken away (`drop_cancel`).
@@ -231,6 +235,10 @@ fn feed(
             btn(MouseButton::Left, ButtonState::Pressed, &mut ev);
             s.steps.push_front(Step::Release("left".into()));
         }
+        Step::ReleaseAt(to) => {
+            mv(Vec2::from_array(to), &mut p, &mut ev);
+            btn(MouseButton::Left, ButtonState::Released, &mut ev);
+        }
         Step::KeyDown(n) => k(&n, ButtonState::Pressed, &mut ev),
         Step::KeyUp(n) => k(&n, ButtonState::Released, &mut ev),
         Step::Key(n) => {
@@ -246,6 +254,9 @@ fn feed(
             let m = MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y, window, phase: TouchPhase::Moved };
             ev.write(WindowEvent::MouseWheel(m));
             wheel.write(m);
+        }
+        Step::Raw(d) => {
+            motion.write(MouseMotion { delta: Vec2::from_array(d) });
         }
         Step::Leave => {
             *p = None;

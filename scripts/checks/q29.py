@@ -1,4 +1,4 @@
-"""review #29: «delete many» removes exactly the things it asked about, even if the selection changes under it. Real input."""
+"""Review #29: «delete many» removes exactly the things it asked about, even if the selection changes under it. Real input."""
 import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *

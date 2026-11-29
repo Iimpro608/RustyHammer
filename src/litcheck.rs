@@ -428,7 +428,7 @@ fn window(world: &mut World) {
     {
         let mut c = world.resource_mut::<Check>();
         let c = &mut *c;
-        egui::Window::new("Проверка света")
+        egui::Window::new("Проверка света").constrain_to(crate::ui::theme::work_rect())
             .id(egui::Id::new("light_check"))
             .open(&mut open)
             .resizable(false)

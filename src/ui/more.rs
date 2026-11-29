@@ -83,7 +83,7 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
     let mut open = true;
     let mut run = None;
     let set = &u.icons;
-    let resp = egui::Window::new("Ещё инструменты").id(egui::Id::new("more_tools")).open(&mut open).collapsible(false).resizable(false).default_pos(egui::pos2(100.0, 90.0)).show(ctx, |ui| {
+    let resp = egui::Window::new("Ещё инструменты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("more_tools")).open(&mut open).collapsible(false).resizable(false).default_pos(egui::pos2(100.0, 90.0)).show(ctx, |ui| {
         ui.label(theme::faint("Звёздочка закрепляет инструмент на панели слева"));
         for (title, items) in ITEMS {
             theme::section(ui, title);

@@ -893,7 +893,19 @@ fn viewport_input(world: &mut World) {
                 let press = world.resource_mut::<UiState>().press.take();
                 let (Some(p0), Some((p1, r))) = (press, ray) else { return };
                 if p0.distance(p1) < 5.0 && alt && !world.resource::<Selection>().ids.is_empty() {
-                    if let Some((h, _)) = hit {
+                    // a click on a tree crown or grass puts the copy on the ground straight below, not up in it
+                    let sel: HashSet<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+                    let ground = ray.and_then(|(_, r)| {
+                        let h = editor::cast(world, r.origin, *r.direction, &sel, true)?;
+                        let at = r.origin + *r.direction * h.t;
+                        let foliage = |id: u64| world.resource::<Ents>().layer.get(&id).is_some_and(|l| l.is_foliage());
+                        if !h.id.is_some_and(foliage) {
+                            return Some(at);
+                        }
+                        let skip: HashSet<u64> = world.resource::<Ents>().layer.iter().filter(|(_, l)| l.is_foliage()).map(|(id, _)| *id).chain(sel.iter().copied()).collect();
+                        editor::cast(world, at, Vec3::NEG_Y, &skip, true).map(|d| at + Vec3::NEG_Y * d.t)
+                    });
+                    if let Some(h) = ground {
                         let vary = world.resource::<Settings>().place_vary;
                         world.resource_mut::<Actions>().push(Action::Stamp { pos: to_source(h), vary, seed: None });
                     }

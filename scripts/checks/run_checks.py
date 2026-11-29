@@ -9,9 +9,9 @@ UXOVL = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/qa_1129/scripts/uxov
 PY = sys.executable
 GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
 # python-only fixtures, then scripts that need a running editor
-PURE = ['codex1', 'brush_rt', 'carry', 'ent18']
+PURE = ['review1', 'brush_rt', 'carry', 'ent18']
 LIVE = ['uxovl', 'hd', 'simple', 'fc', 'qa4', 'qa3', 'cx34', 'cx7', 'cx8', 'cx2']
-OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12', 'cx10', 'cx11', 'cx22']
+OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12', 'cx10', 'cx11', 'cx22', 'cx24', 'cx27', 'cx19']
 
 
 def fresh():

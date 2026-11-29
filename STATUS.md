@@ -2,7 +2,7 @@
 
 ## Installed build
 
-`target/release/wfedit.exe` (installed after step 3), built from `main` at d314892 (steps 1–3 of the 11-29 afternoon session). `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
+Rusty Hammer 0.9.0 installed by `scripts/install.ps1` into `tools/map-editor/RustyHammer/versions/0.9.0-20261129-153503` (shortcuts on the Desktop and in the Start menu), built from `main` at 333e152 (steps 1–4 of the 11-29 afternoon session). `target/release/` has the same build as `rusty-hammer.exe`, plus a `wfedit.exe` copy for old shortcuts. `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
 
 ## Session log, afternoon 11-29
 
@@ -22,6 +22,12 @@ Checks: `scripts/checks/run_checks.py` runs every script against a sandbox copy 
 - The legacy `build` command and the MCP tool default to install=false; `gentle` added to both and to `compile`.
 - Plain `edits.py build` in the sandbox: 59 s, `-threads 16`, no `-low` (it was ~13 min under load).
 - Not run: a build with install, «Открыть в Garry's Mod», gentle mode timing; Область picked 0 brushes around that camera spot (149 entities) — not looked into.
+
+**Step 4 (installed, 333e152): `app` merged** (merge 0772f7e). Conflicts: Cargo.toml (both deps), actions.rs (both command lists), wfedit-mcp.rs (app's tools + build's `build` description), input.rs (main's full key table kept; app's file-drop and close-window steps merged in).
+- All 17 check scripts pass except the known cx34 leftover; `simple.py` now expects the «Файл» menu, sb8lib runs `rusty-hammer.exe`.
+- Through input (`s4.py`, `--start`): start screen → «Рабочая копия Вдовьего поля» click → map loads; limits chip, build dialog (install off), light bar and the top-down map all work in the new shell.
+- The installed version folder, run from a sandbox copy, finds its own scripts/assets and loads the working copy with the light bar and limits chip.
+- Not checked: the owner's first start moving `%LOCALAPPDATA%/wfedit` to `RustyHammer` (only sandbox profiles), the real shortcuts, taskbar icon.
 
 **Step 3 (installed, d314892): `light` merged.** The wip commit compiled; the leftovers uncommitted at the stop (terrain/soundscape accessors) were committed on `light`. Light's BSP reader is renamed `litbsp.rs` (build already had `bsp.rs` for limits).
 - Through input (`l3.py`, vsync off, no background cap, 1600×900 hidden window): Ровный 7.6 ms/frame, Как в игре (быстро) 15.8 ms, запечённый 7.9 ms, overlay on 7.9–16.4 ms, back to flat 7.7 ms. Shots `l3_fast.png`, `l3_fast_overlay.png`, `l3_baked.png`, `l3_check_window.png`.

@@ -693,7 +693,7 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
         _ => {}
     }
     // the ring can be wider than the view; the panels stay on top of it
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("wf_handles"))).with_clip_rect(view);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("wf_handles"))).with_clip_rect(view);
     let pt = |p: Vec2| egui::pos2(p.x / zoom, p.y / zoom);
     let active = h.drag.as_ref().map(|d| d.part).or(h.hover);
     let shadow = Color32::from_black_alpha(150);

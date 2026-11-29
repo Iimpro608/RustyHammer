@@ -540,6 +540,7 @@ fn hotkeys(
     finder: Res<Finder>,
     bsel: Option<Res<crate::brushes::BrushSel>>,
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>),
+    mm: Option<Res<crate::minimap::Minimap>>,
 ) {
     let (mut face_ui, face_sel) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -572,6 +573,8 @@ fn hotkeys(
             ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if mm.is_some_and(|m| m.show) {
+            actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces) {
             ui.tool = Tool::Select;
         } else if finder.active() {
@@ -1866,13 +1869,18 @@ fn ui_system(
                         mm.queued = true;
                     }
                 } else if mm.stale(rev) {
-                    if ui.button("Перерисовать").on_hover_text("Карта изменилась с тех пор, как картинка нарисована").clicked() {
+                    let b = ui.button("Перерисовать");
+                    theme::mark(ui.ctx(), "mm:redraw", b.rect);
+                    if b.clicked() {
                         actions.push(Action::Minimap { show: None, refresh: true, path: None });
                     }
+                    ui.colored_label(theme::WARN, "картинка устарела — карту меняли");
                 } else if ui.button("Перерисовать").clicked() {
                     actions.push(Action::Minimap { show: None, refresh: true, path: None });
                 }
-                ui.label(kb("щелчок — перелететь туда"));
+                if !mm.stale(rev) || mm.busy || mm.queued {
+                    ui.label(kb("щелчок — перелететь туда · Esc — закрыть"));
+                }
             });
             let (Some(tid), false) = (mm_tex, mm.size.0 == 0) else { return };
             let avail = ui.available_size();
@@ -1885,13 +1893,26 @@ fn ui_system(
                 let (a, b) = minimap::to_picture(&mm, x, y);
                 rect.min + egui::vec2(a * rect.width(), b * rect.height())
             };
+            // names try the four sides of their dot and stay inside the picture; one that fits nowhere free
+            // is left to the hover text
+            let mut taken: Vec<egui::Rect> = Vec::new();
+            let mut unnamed: Vec<(egui::Pos2, &str)> = Vec::new();
             for (key, pos, _) in &places.0 {
                 let q = to_px(pos[0], pos[1]);
                 p.circle_filled(q, 3.0, egui::Color32::from_rgb(240, 220, 150));
-                let g = p.layout_no_wrap(crate::place_label(key).to_string(), egui::FontId::proportional(12.0), egui::Color32::from_rgb(250, 240, 210));
-                let rr = egui::Rect::from_min_size(q + egui::vec2(5.0, -8.0), g.size() + egui::vec2(6.0, 2.0));
-                p.rect_filled(rr, 3.0, egui::Color32::from_black_alpha(150));
-                p.galley(rr.min + egui::vec2(3.0, 1.0), g, egui::Color32::WHITE);
+                let name = crate::place_label(key);
+                let g = p.layout_no_wrap(name.to_string(), egui::FontId::proportional(12.0), egui::Color32::from_rgb(250, 240, 210));
+                let sz = g.size() + egui::vec2(6.0, 2.0);
+                let spots = [q + egui::vec2(5.0, -sz.y / 2.0), q + egui::vec2(-5.0 - sz.x, -sz.y / 2.0), q + egui::vec2(-sz.x / 2.0, -5.0 - sz.y), q + egui::vec2(-sz.x / 2.0, 5.0)];
+                let free = spots.iter().map(|m| egui::Rect::from_min_size(*m, sz)).find(|r| rect.contains_rect(*r) && !taken.iter().any(|t| t.expand(1.0).intersects(*r)));
+                match free {
+                    Some(rr) => {
+                        p.rect_filled(rr, 3.0, egui::Color32::from_black_alpha(150));
+                        p.galley(rr.min + egui::vec2(3.0, 1.0), g, egui::Color32::WHITE);
+                        taken.push(rr);
+                    }
+                    None => unnamed.push((q, name)),
+                }
             }
             if let Ok((_, gt)) = cam_q.single() {
                 let s = to_source(gt.translation());
@@ -1913,7 +1934,9 @@ fn ui_system(
             }
             if let Some(hp) = resp.hover_pos() {
                 let s = minimap::to_source(&mm, (hp.x - rect.min.x) / rect.width(), (hp.y - rect.min.y) / rect.height());
-                resp.clone().on_hover_text(format!("x {:.0}  y {:.0} · ПКМ — ещё", s[0], s[1]));
+                let near = unnamed.iter().filter(|(q, _)| q.distance(hp) < 10.0).map(|(_, n)| *n).collect::<Vec<_>>().join(", ");
+                let lead = if near.is_empty() { String::new() } else { format!("{near}\n") };
+                resp.clone().on_hover_text(format!("{lead}x {:.0}  y {:.0} · ПКМ — ещё", s[0], s[1]));
             }
             resp.context_menu(|ui| {
                 let at = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(rect.center());

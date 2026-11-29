@@ -799,13 +799,20 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
                 icons::paint(ui.painter(), r, Icon::Where, ACCENT, icons);
                 ui.label(egui::RichText::new(&f.label).strong());
                 ui.label(theme::dim(format!("на карте: {}", f.ids.len())));
+                // the counter keeps its widest size from the start, so the arrows stay under the pointer
+                let n = f.ids.len();
+                let font = egui::FontId::proportional(13.0);
+                let slot = ui.painter().layout_no_wrap(format!("· {n} из {n}"), font.clone(), TEXT_FAINT).size();
+                let (r, _) = ui.allocate_exact_size(slot, Sense::hover());
                 if let Some(c) = f.cur {
-                    ui.label(theme::faint(format!("· {} из {}", c + 1, f.ids.len())));
+                    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format!("· {} из {n}", c + 1), font, TEXT_FAINT);
                 }
                 if theme::icon_button_sized(ui, icons, Icon::Prev, &cmds::tip(Cmd::WherePrev, s), false, true, 22.0).clicked() {
                     step = Some(-1);
                 }
-                if theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0).clicked() {
+                let next = theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0);
+                theme::mark(ui.ctx(), "finder:next", next.rect);
+                if next.clicked() {
                     step = Some(1);
                 }
                 if theme::icon_button_sized(ui, icons, Icon::SelectAll, "Выбрать все найденные", false, true, 22.0).clicked() {
@@ -823,6 +830,8 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
     });
     let none = || Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None };
     if let Some(st) = step {
+        // the camera flies off; a «what is here» list would point at the old spot
+        u.overlay.pick = None;
         let mut a = none();
         if let Action::Where { step: s, .. } = &mut a {
             *s = Some(st);
@@ -1155,12 +1164,18 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         ui.add_space(22.0);
                         let name = super::overlay::title(cx.ed, cx.cat, p.id);
                         let name = name.strip_prefix("Вещь: ").unwrap_or(&name).to_string();
-                        let resp = ui.add(egui::Label::new(format!("{name} — {}", p.detail)).truncate().sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
+                        // the buttons on the right keep their room; the name is cut before them, not under them
+                        let sp = ui.spacing().item_spacing.x;
+                        let fix_w = p.kind.fix_short().map_or(0.0, |f| ui.painter().layout_no_wrap(f.to_string(), egui::TextStyle::Small.resolve(ui.style()), TEXT).size().x + 2.0 * ui.spacing().button_padding.x + sp);
+                        let w = (ui.available_width() - fix_w - 2.0 * (18.0 + sp) - 4.0).max(40.0);
+                        let resp = ui.add_sized([w, 18.0], egui::Label::new(format!("{name} — {}", p.detail)).truncate().halign(egui::Align::LEFT).sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
                         if resp.clicked() {
                             focus = Some(p.id);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::icon_button_sized(ui, icons, Icon::Close, "Это не проблема — больше не отмечать эту вещь", false, true, 18.0).clicked() {
+                            let skip = theme::icon_button_sized(ui, icons, Icon::Close, "Это не проблема — больше не отмечать эту вещь", false, true, 18.0);
+                            theme::mark(ui.ctx(), format!("problem:skip:{}", p.id), skip.rect);
+                            if skip.clicked() {
                                 ignore_item = Some((*p).clone());
                             }
                             if theme::icon_button_sized(ui, icons, Icon::Focus, "Показать", false, true, 18.0).clicked() {
@@ -1168,6 +1183,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                             }
                             if let Some(f) = p.kind.fix_short() {
                                 let b = ui.small_button(f).on_hover_text(format!("{} Отменить — Ctrl+Z", fix_sentence(p)));
+                                theme::mark(ui.ctx(), format!("problem:fix:{}", p.id), b.rect);
                                 if b.hovered() {
                                     hover = Some((p.id, p.kind));
                                 }

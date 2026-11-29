@@ -406,7 +406,7 @@ fn start_bad(world: &mut World) {
     }
     let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain());
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(bad_report(named, buried, bvh, terrain));
     });
     let mut c = world.resource_mut::<Check>();
@@ -421,7 +421,7 @@ fn start_dark(world: &mut World) {
     let spawns = spawns(world.resource::<Editor>());
     let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain());
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let t = std::time::Instant::now();
         let r = dark_report(s, spawns, terrain);
         crate::wlog!("тёмные места: {} точек у ног, темно в {}, {:.1} с", r.samples, r.dark, t.elapsed().as_secs_f32());

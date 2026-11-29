@@ -9,8 +9,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use super::theme::{self, ACCENT, TEXT, TEXT_DIM};
-use super::{Tab, Tool, UiState};
-use crate::actions::{Action, Actions};
+use super::{Tool, UiState};
 use crate::cmds::Cmd;
 use crate::doc::{Doc, SolidOwner};
 use crate::editor::{Editor, Selection};
@@ -60,7 +59,7 @@ const TILES: [TileDef; 5] = [
     TileDef { key: "water", icon: Icon::KindWater, title: "Налить воду", sub: "пруд или озеро" },
     TileDef { key: "forest", icon: Icon::Scatter, title: "Посадить лес", sub: "кисть «Растения»" },
     TileDef { key: "house", icon: Icon::BuildRoom, title: "Построить дом", sub: "стены и комната" },
-    TileDef { key: "sky", icon: Icon::Sky, title: "Настроить небо и туман", sub: "солнце и туман" },
+    TileDef { key: "sky", icon: Icon::Sky, title: "Настроить небо и туман", sub: "окно «Мир»" },
 ];
 
 /// Lines centred on the tile.
@@ -79,7 +78,7 @@ pub fn system(
     s: Res<crate::app::Session>,
     water: Option<Res<crate::water::WaterDraw>>,
     ground: Option<Res<crate::disp_new::TerrainDraw>>,
-    mut actions: ResMut<Actions>,
+    world: Option<Res<crate::world::WorldUi>>,
     mut st: Local<Starter>,
 ) -> Result {
     let Some(ed) = ed else { return Ok(()) };
@@ -92,7 +91,7 @@ pub fn system(
         st.empty = is_empty(&ed.doc);
     }
     let path = ed.doc.path.clone();
-    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some();
+    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open();
     if !st.empty || busy || st.closed.contains(&path) {
         return Ok(());
     }
@@ -161,14 +160,8 @@ pub fn system(
         Some("water") => u.extra.cmds.push(Cmd::WaterCreate),
         Some("forest") => u.extra.cmds.push(Cmd::ToolFoliage),
         Some("house") => u.extra.cmds.push(Cmd::BuildRoom),
-        Some("sky") => {
-            // the sun and the fog, in «Свойства»
-            let ids: Vec<u64> = ed.doc.points().filter(|(_, e)| matches!(e.class().to_ascii_lowercase().as_str(), "light_environment" | "env_fog_controller")).map(|(id, _)| id).collect();
-            if !ids.is_empty() {
-                actions.push(Action::Select { ids: Some(ids), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
-                u.tab = Tab::Props;
-            }
-        }
+        // the tiles are hidden while «Мир» is open, so this always opens it
+        Some("sky") => u.extra.cmds.push(Cmd::WorldPanel),
         _ => {}
     }
     Ok(())

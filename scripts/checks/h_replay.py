@@ -51,6 +51,8 @@ install_copy()
 ed = Ed('hrp', args=(EDIT,))
 try:
     ed.wait_loaded(timeout=900)
+    # these checks are about walls in the ground; the plinth has h_plinth.py
+    ed.house(op='settings', plinth=False)
     time.sleep(2)
     built = None
     for dx, dy in [(384, 384), (-512, 384), (384, -512), (-512, -512), (900, 0), (0, 900)]:
@@ -101,3 +103,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

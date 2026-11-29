@@ -601,6 +601,9 @@ pub enum Action {
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
     Water(crate::water::WaterReq),
+    /// The «Мир» panel: op info, set (part, keys), moon (height, bearing), preset (preset), add (part),
+    /// overview (on); stroke joins changes into one undo step.
+    World(crate::world::WorldReq),
     Disp(crate::disp_make::DispReq),
     /// Build modes: op plan (time per mode), start (mode draft/area/full; box, around camera/selection,
     /// radius, spawn; install; launch), status, cancel, dialog.
@@ -613,6 +616,8 @@ pub enum Action {
     /// Building tools: `op` wall (a, b; base, top, height, thick, sink, out/inn/edge; dry), delete (ent),
     /// settings (height, thick, sink, out/inn/edge, level, clear_level), cancel, info.
     House(crate::build::HouseReq),
+    /// «Что тяжёлое»: what makes the map heavy (op heavy|wait; measure, view, top, open, refresh, heat).
+    Opt(crate::opt::OptReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -892,7 +897,7 @@ impl Actions {
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
-            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохранение и запись правок…"),
+            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохраняю… записываю правки"),
             Some(Job::Script { kind: ScriptKind::Open { .. }, .. }) => Some("Готовлю рабочую копию карты…"),
             Some(Job::Reopen { .. }) => Some("Загрузка карты…"),
             Some(Job::Thumbs { .. }) => Some("Значки каталога…"),
@@ -1039,6 +1044,20 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
         v["group"] = json!(g);
     }
     v
+}
+
+fn perf_report(world: &mut World) -> Value {
+    let mut r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+    let gpu: Vec<Value> = world
+        .resource::<DiagnosticsStore>()
+        .iter()
+        .filter(|d| d.path().as_str().starts_with("render/") && d.path().as_str().contains("elapsed"))
+        .filter_map(|d| d.average().map(|v| json!([d.path().as_str(), (v * 100.0).round() / 100.0])))
+        .collect();
+    if !gpu.is_empty() {
+        r["gpu_ms"] = json!(gpu);
+    }
+    r
 }
 
 fn status(world: &mut World) -> Value {
@@ -1309,16 +1328,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Water(req) => crate::water::op(world, req),
+        Action::World(req) => crate::world::op(world, req),
         Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
         Action::House(req) => crate::build::op(world, req),
+        Action::Opt(req) => crate::opt::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))
         }
         Action::Status => Ok(status(world)),
         Action::Perf { reset } => {
-            let r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+            let r = perf_report(world);
             if reset {
                 world.resource_mut::<crate::perf::Perf>().reset();
             }
@@ -2765,7 +2786,7 @@ pub fn run_actions(world: &mut World) {
             let s = status(world);
             p.answer(Ok(s));
         } else if let Action::Perf { reset } = p.action {
-            let r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+            let r = perf_report(world);
             if reset {
                 world.resource_mut::<crate::perf::Perf>().reset();
             }

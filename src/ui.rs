@@ -4,11 +4,13 @@
 
 mod browser;
 pub(crate) mod build;
+pub(crate) mod buildset;
 mod card;
 mod extra;
 pub(crate) mod foliage;
 mod handles;
 mod more;
+mod newmap;
 mod ortho;
 pub(crate) mod overlay;
 mod hidden_ui;
@@ -288,7 +290,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -791,10 +793,13 @@ fn select_one(id: Option<u64>, toggle: bool) -> Action {
     }
 }
 
-/// What the cursor ray last met and under which state: a still cursor over an unchanged scene casts nothing.
+/// What the cursor ray last met and under which state: a still cursor over an unchanged scene casts a few
+/// times a second instead of every frame. Models that finish loading change the scene without a revision,
+/// hence the age limit.
 #[derive(Default)]
 struct HoverMemo {
     key: Option<HoverKey>,
+    at: Option<std::time::Instant>,
     hit: Option<(Vec3, Vec3)>,
     hover: Vec<u64>,
 }
@@ -851,7 +856,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         _ => None,
     };
-    let (hit, hover) = if key.is_some() && key == memo.key {
+    let fresh = memo.at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+    let (hit, hover) = if fresh && key.is_some() && key == memo.key {
         (memo.hit, if want_hover { memo.hover.clone() } else { Vec::new() })
     } else {
         // the ground under the cursor, for brushes, the ruler, figures and paste
@@ -871,6 +877,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         memo.key = if want_hover { key } else { None };
         memo.hover = hover.clone();
         memo.hit = hit;
+        memo.at = Some(std::time::Instant::now());
         (hit, hover)
     };
     world.resource_mut::<UiState>().hit = hit;
@@ -1677,7 +1684,7 @@ fn ui_system(
                     settings.foliage_distance = d;
                 }
                 theme::section(ui, "Свет и небо");
-                // the game-light views show the map as the game does: always night, always the sky
+                // the game-light views show the light, sky and fog the map itself sets
                 let mut night = env.night || env.game;
                 let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
                 theme::mark(ui.ctx(), "view:night", r.rect);
@@ -1889,7 +1896,8 @@ fn ui_system(
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
-            u.tg.follow(&t, build_ui.kind);
+            let mode = toolgroups::mode_now(&t, u.terrain.brush, build_ui.kind);
+            u.tg.follow(&t, mode);
             if let Some(g) = u.tg.req.take() {
                 u.tg.press(g, &mut run);
             }
@@ -1990,7 +1998,8 @@ fn ui_system(
     theme::mark(&ctx, "strip", tools_r.response.rect);
     {
         let mut run = Vec::new();
-        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, tools_r.response.rect, simple, ready, &settings, &mut run);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
+        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
         u.extra.cmds.extend(run);
     }
 
@@ -2047,6 +2056,13 @@ fn ui_system(
         if let Some(m) = actions.last_ui.as_ref().filter(|m| *m != "Готово" && !m.starts_with("Снимок сохранён")) {
             u.toast = Some((m.clone(), std::time::Instant::now()));
         }
+    }
+    // the working-copy save waits for edits.py for seconds: say so for as long as it runs
+    const SAVING: &str = "Сохраняю… записываю правки";
+    if actions.saving() {
+        u.toast = Some((SAVING.into(), std::time::Instant::now()));
+    } else if u.toast.as_ref().is_some_and(|t| t.0 == SAVING) {
+        u.toast = None;
     }
     if let Some((m, t)) = &u.toast {
         let age = t.elapsed().as_secs_f32();
@@ -2508,6 +2524,9 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
+        actions.ui_report["tool_mode"] = serde_json::json!(mode);
+        actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());

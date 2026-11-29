@@ -2,10 +2,11 @@
 //!
 //! One function, `sync`, owns all of it. It derives the picture from the inputs every time one of them
 //! changes, so any order of switching ends in the same frame:
-//! - the light mode of lit.rs. The game always plays this map at night, so the game-light views always
-//!   have the moon, the fog and the sky, and «Ночь» / «Небо карты» are locked there;
+//! - the light mode of lit.rs. The game-light views show what the map itself sets: its light_environment
+//!   (sun or moon, ambient), env_fog_controller and skyname, day or night alike, so «Ночь» / «Небо карты»
+//!   are locked there;
 //! - «Ночь» and «Небо карты», the work-light choices of the flat view;
-//! - the map's light_environment and env_fog_controller.
+//! - the map's light_environment, env_fog_controller and skyname, re-read on every edit.
 //!
 //! The moon sits on its own render layer, so thumbnails and the top-down map stay in daylight; with
 //! shadows on it also takes layer 0, where the shadow casters are.
@@ -43,7 +44,7 @@ pub struct EnvState {
     day_clear: Color,
     sky_image: Option<Handle<Image>>,
     sky_error: Option<String>,
-    /// The skyname the sky image was made from; another one (the «Мир» sky picker) makes it anew.
+    /// The skyname the sky image was built for: another one rebuilds it.
     sky_name: Option<String>,
     applied: Option<View>,
     pub info: Value,
@@ -67,7 +68,7 @@ impl Default for EnvState {
 }
 
 /// Why «Ночь» and «Небо карты» do nothing in the game-light views.
-pub const GAME_LOCK: &str = "В игре на этой карте всегда ночь и видно небо, поэтому в виде «Как в игре» они включены всегда. Переключаются в «Ровном свете»";
+pub const GAME_LOCK: &str = "В виде «Как в игре» свет, небо и туман берутся из самой карты (свет окружения, небо, туман). «Ночь» и «Небо карты» переключаются в «Ровном свете»";
 
 /// Everything the picture depends on. `sync` rebuilds the light whenever this differs from the last one.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -79,6 +80,8 @@ struct View {
     game: bool,
     sky: bool,
     moon_shadow: bool,
+    /// Средне and below: moon shadows end at 3500 in two cascades, a quarter of the frame cheaper in the forest.
+    moon_short: bool,
     no_fog: bool,
 }
 
@@ -101,17 +104,20 @@ struct NightParams {
     fog: Option<([f32; 3], f32, f32, f32)>,
 }
 
-fn read_params(ed: &Editor) -> NightParams {
+/// The light the map sets. Without a light_environment the game has no sun and no ambient, so a game view
+/// gets none; the flat «Ночь» preview falls back to a plain moonlit night.
+fn read_params(ed: &Editor, game: bool) -> NightParams {
     let find = |cls: &str| ed.doc.points().find(|(_, e)| e.class().eq_ignore_ascii_case(cls)).map(|(_, e)| e.clone());
     let le = find("light_environment");
+    let off = if game && le.is_none() { Some([0.0, 0.0, 0.0, 0.0]) } else { None };
     let fogc = find("env_fog_controller");
     let get = |e: &Option<crate::doc::Ent>, k: &str| e.as_ref().and_then(|e| e.get(k).map(|s| s.to_string()));
     let ang = le.as_ref().and_then(|e| e.vec3("angles")).unwrap_or([0.0, 35.0, 0.0]);
     // light_environment: negative pitch points down; the separate pitch key wins over angles
     let pitch = get(&le, "pitch").and_then(|p| p.trim().parse::<f32>().ok()).unwrap_or(ang[0]);
     let ray = scene::view_dir(-pitch, ang[1]);
-    let moon = rgb(get(&le, "_light"), [170.0, 185.0, 215.0, 180.0]);
-    let ambient = rgb(get(&le, "_ambient"), [105.0, 120.0, 150.0, 50.0]);
+    let moon = off.unwrap_or_else(|| rgb(get(&le, "_light"), [170.0, 185.0, 215.0, 180.0]));
+    let ambient = off.unwrap_or_else(|| rgb(get(&le, "_ambient"), [105.0, 120.0, 150.0, 50.0]));
     let fog = fogc.as_ref().filter(|e| e.get("fogenable").map(|v| v.trim() != "0").unwrap_or(true)).map(|e| {
         let c = rgb(e.get("fogcolor").map(|s| s.to_string()), [33.0, 38.0, 48.0, 0.0]);
         let num = |k: &str, d: f32| e.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
@@ -157,6 +163,7 @@ fn want(world: &mut World) -> View {
         game,
         sky: has_map && (game || st.sky),
         moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
+        moon_short: world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow() && l.quality <= 1),
         no_fog: st.no_fog,
     }
 }
@@ -174,15 +181,8 @@ pub fn sync(world: &mut World) {
         st.sky_image = None;
         st.sky_error = None;
     }
-    let sky_name = world.get_resource::<Editor>().and_then(|e| e.doc.world_key("skyname"));
-    if world.resource::<EnvState>().sky_name != sky_name {
-        let mut st = world.resource_mut::<EnvState>();
-        st.sky_image = None;
-        st.sky_error = None;
-        st.sky_name = sky_name;
-    }
     world.resource_mut::<EnvState>().game = v.game;
-    let params = if v.moon { world.get_resource::<Editor>().map(read_params) } else { None };
+    let params = if v.moon { world.get_resource::<Editor>().map(|ed| read_params(ed, v.game)) } else { None };
     let mut info = json!({"night": v.moon, "night_choice": world.resource::<EnvState>().night, "sky_choice": world.resource::<EnvState>().sky, "game": v.game});
 
     // moon: exactly one while it is wanted
@@ -195,13 +195,15 @@ pub fn sync(world: &mut World) {
     let mut fog = None;
     match &params {
         Some(p) => {
-            // moon and ambient in the shader's linear units; Source keeps the ambient far weaker than the sun
-            let moon = Vec3::new(lin(p.moon[0]), lin(p.moon[1]), lin(p.moon[2])) * 0.85;
-            let amb = Vec3::new(lin(p.ambient[0]), lin(p.ambient[1]), lin(p.ambient[2])) * 0.9;
+            // moon and ambient in the shader's linear units, scaled by their brightness (the fourth number);
+            // the factors are matched to this map's 180 and 50 against its build
+            let moon = Vec3::new(lin(p.moon[0]), lin(p.moon[1]), lin(p.moon[2])) * 0.85 * (p.moon[3].max(0.0) / 180.0);
+            let amb = Vec3::new(lin(p.ambient[0]), lin(p.ambient[1]), lin(p.ambient[2])) * 0.9 * (p.ambient[3].max(0.0) / 50.0);
             let light = DirectionalLight { color: Color::linear_rgb(moon.x, moon.y, moon.z), illuminance: 1.0, shadow_maps_enabled: v.moon_shadow, ..default() };
             let tf = Transform::IDENTITY.looking_to(p.ray, if p.ray.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
             let layers = if v.moon_shadow { RenderLayers::from_layers(&[0, MOON_LAYER]) } else { RenderLayers::layer(MOON_LAYER) };
-            let cascades = CascadeShadowConfigBuilder { num_cascades: 3, first_cascade_far_bound: 900.0, maximum_distance: 7000.0, ..default() }.build();
+            let (nc, first, maxd) = if v.moon_short { (2, 900.0, 3500.0) } else { (3, 900.0, 7000.0) };
+            let cascades = CascadeShadowConfigBuilder { num_cascades: nc, first_cascade_far_bound: first, maximum_distance: maxd, ..default() }.build();
             match keep {
                 Some(e) => {
                     world.entity_mut(e).insert((light, tf, layers, cascades));
@@ -296,6 +298,13 @@ fn sky(world: &mut World, v: View) -> Value {
     if !v.sky {
         world.entity_mut(cam).remove::<Skybox>();
         return json!(false);
+    }
+    let name = world.get_resource::<Editor>().and_then(|ed| ed.doc.world_key("skyname").map(|s| s.to_string()));
+    if world.resource::<EnvState>().sky_name != name {
+        let mut st = world.resource_mut::<EnvState>();
+        st.sky_image = None;
+        st.sky_error = None;
+        st.sky_name = name;
     }
     let fresh = {
         let st = world.resource::<EnvState>();

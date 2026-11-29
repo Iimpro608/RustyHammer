@@ -1,0 +1,395 @@
+//! «Новая карта»: a whole map made from nothing. Ground of displacement squares, a sealed sky box around it with
+//! room above, sun, fog, shadows and a spawn on the ground; a project file beside it. The result is an ordinary
+//! VMF, opened in the plain-map mode like any other file.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::disp_make::TILE;
+
+/// Ground squares at this power: 9×9 vertices each.
+const POWER: u32 = 3;
+/// Ground brushes run this far below the surface.
+const GROUND_DEPTH: f64 = 64.0;
+/// Thickness of the sky walls.
+const WALL: f64 = 16.0;
+pub const ENGINE_LIMIT: f64 = 16384.0;
+
+pub struct SizePreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub about: &'static str,
+    /// Side of the playable square.
+    pub side: f64,
+    /// Sky height above the ground.
+    pub sky: f64,
+}
+
+pub const SIZES: [SizePreset; 3] = [
+    SizePreset { key: "small", label: "Малая", about: "4096 × 4096 · деревня или поляна", side: 4096.0, sky: 3072.0 },
+    SizePreset { key: "medium", label: "Средняя", about: "8192 × 8192 · несколько мест и дороги", side: 8192.0, sky: 4096.0 },
+    SizePreset { key: "large", label: "Большая", about: "16384 × 16384 · целый край", side: 16384.0, sky: 6144.0 },
+];
+
+pub struct GroundPreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub material: &'static str,
+    /// Swatch colour in the wizard.
+    pub rgb: [u8; 3],
+}
+
+/// Materials of Garry's Mod's own content (hl2_misc), so a new map needs nothing mounted.
+pub const GROUNDS: [GroundPreset; 6] = [
+    GroundPreset { key: "grass", label: "Трава", material: "NATURE/BLENDDIRTGRASS001A", rgb: [88, 104, 58] },
+    GroundPreset { key: "dirt", label: "Земля", material: "NATURE/BLENDDIRTDIRT001A", rgb: [112, 86, 60] },
+    GroundPreset { key: "mud", label: "Грязь", material: "NATURE/BLENDMUDMUD001A", rgb: [78, 64, 48] },
+    GroundPreset { key: "sand", label: "Песок", material: "NATURE/BLENDSANDSAND008A", rgb: [176, 152, 108] },
+    GroundPreset { key: "rock", label: "Камень", material: "NATURE/BLENDROCKDIRT008A", rgb: [110, 106, 98] },
+    GroundPreset { key: "snow", label: "Снег", material: "NATURE/SNOWFLOOR001A", rgb: [206, 210, 214] },
+];
+
+pub struct TimePreset {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub sky: &'static str,
+    pub light: &'static str,
+    pub ambient: &'static str,
+    pub pitch: &'static str,
+    pub fog: &'static str,
+    pub fog_start: &'static str,
+    pub fog_end: &'static str,
+    pub shadow: &'static str,
+    pub rgb: [u8; 3],
+}
+
+pub const TIMES: [TimePreset; 3] = [
+    TimePreset {
+        key: "night",
+        label: "Ночь",
+        sky: "sky_borealis01",
+        light: "120 138 190 70",
+        ambient: "34 40 62 45",
+        pitch: "-55",
+        fog: "16 18 26",
+        fog_start: "256",
+        fog_end: "5000",
+        shadow: "20 22 34",
+        rgb: [34, 40, 70],
+    },
+    TimePreset {
+        key: "dusk",
+        label: "Сумерки",
+        sky: "sky_day02_09",
+        light: "236 150 96 220",
+        ambient: "92 84 110 70",
+        pitch: "-18",
+        fog: "92 70 66",
+        fog_start: "512",
+        fog_end: "9000",
+        shadow: "50 40 48",
+        rgb: [168, 96, 70],
+    },
+    TimePreset {
+        key: "day",
+        label: "День",
+        sky: "sky_day01_01",
+        light: "255 240 214 400",
+        ambient: "150 170 200 120",
+        pitch: "-50",
+        fog: "170 180 190",
+        fog_start: "1024",
+        fog_end: "14000",
+        shadow: "70 70 80",
+        rgb: [140, 176, 210],
+    },
+];
+
+#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NewMapReq {
+    #[serde(default)]
+    pub name: String,
+    /// small, medium, large
+    #[serde(default)]
+    pub size: Option<String>,
+    /// grass, dirt, mud, sand, rock, snow
+    #[serde(default)]
+    pub ground: Option<String>,
+    /// night, dusk, day
+    #[serde(default)]
+    pub time: Option<String>,
+    /// Folder the map's own folder goes into; default: [`maps_dir`].
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Drop unsaved changes of the open map instead of asking.
+    #[serde(default)]
+    pub force: bool,
+    /// Only what would be made: file, counts.
+    #[serde(default)]
+    pub dry: bool,
+}
+
+/// Where new maps go: WF_MAPS_DIR, else Documents/RustyHammer/maps.
+pub fn maps_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("WF_MAPS_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| super::data::dir());
+    home.join("Documents").join("RustyHammer").join("maps")
+}
+
+/// A map name as the engine takes it: latin lower case, digits, `_`.
+pub fn file_stem(name: &str) -> String {
+    const RU: [(char, &str); 33] = [
+        ('а', "a"), ('б', "b"), ('в', "v"), ('г', "g"), ('д', "d"), ('е', "e"), ('ё', "e"), ('ж', "zh"), ('з', "z"), ('и', "i"), ('й', "y"),
+        ('к', "k"), ('л', "l"), ('м', "m"), ('н', "n"), ('о', "o"), ('п', "p"), ('р', "r"), ('с', "s"), ('т', "t"), ('у', "u"), ('ф', "f"),
+        ('х', "h"), ('ц', "ts"), ('ч', "ch"), ('ш', "sh"), ('щ', "sch"), ('ъ', ""), ('ы', "y"), ('ь', ""), ('э', "e"), ('ю', "yu"), ('я', "ya"),
+    ];
+    let mut out = String::new();
+    for c in name.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if let Some((_, t)) = RU.iter().find(|(r, _)| *r == c) {
+            out.push_str(t);
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').chars().take(48).collect::<String>();
+    if out.is_empty() { "new_map".into() } else { out }
+}
+
+/// The map's file: `<dir>/<stem>/<stem>.vmf`, with `_2`, `_3`… when that folder is taken.
+pub fn target(dir: &Path, name: &str) -> PathBuf {
+    let stem = file_stem(name);
+    for k in 1.. {
+        let s = if k == 1 { stem.clone() } else { format!("{stem}_{k}") };
+        let folder = dir.join(&s);
+        if !folder.exists() {
+            return folder.join(format!("{s}.vmf"));
+        }
+    }
+    unreachable!()
+}
+
+fn pick<'a, T>(list: &'a [T], key: Option<&str>, k: impl Fn(&T) -> &str, what: &str) -> Result<&'a T, String> {
+    match key {
+        None => Ok(&list[0]),
+        Some(want) => list.iter().find(|x| k(x) == want).ok_or_else(|| format!("{what}: {} (not {want})", list.iter().map(&k).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+pub struct Spec<'a> {
+    pub size: &'a SizePreset,
+    pub ground: &'a GroundPreset,
+    pub time: &'a TimePreset,
+}
+
+impl<'a> Spec<'a> {
+    pub fn of(r: &NewMapReq) -> Result<Spec<'static>, String> {
+        let size = pick(&SIZES, r.size.as_deref(), |s| s.key, "size")?;
+        let ground = pick(&GROUNDS, r.ground.as_deref(), |g| g.key, "ground")?;
+        let time = pick(&TIMES, r.time.as_deref(), |t| t.key, "time")?;
+        Ok(Spec { size, ground, time })
+    }
+
+    pub fn tiles(&self) -> usize {
+        let n = (self.size.side / TILE).ceil() as usize;
+        n * n
+    }
+}
+
+struct Ids(u64);
+
+impl Ids {
+    fn next(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+    fn six(&mut self) -> Vec<u64> {
+        (0..6).map(|_| self.next()).collect()
+    }
+}
+
+fn kv_block(name: &str, kv: &[(&str, String)], nl: &str, depth: usize) -> String {
+    let t = "\t".repeat(depth);
+    let mut s = format!("{t}{name}{nl}{t}{{{nl}");
+    for (k, v) in kv {
+        s.push_str(&format!("{t}\t\"{k}\" \"{v}\"{nl}"));
+    }
+    s.push_str(&format!("{t}}}{nl}"));
+    s
+}
+
+/// The sides of a box, all of one material.
+fn box_of(ids: &mut Ids, lo: [f64; 3], hi: [f64; 3], mat: &str, nl: &str) -> String {
+    let sid = ids.next();
+    let sides = ids.six();
+    crate::water::box_text(sid, &sides, lo, hi, mat, nl).replace("TOOLS/TOOLSNODRAW", mat)
+}
+
+/// The sky shell's six slabs around the inside box `lo`..`hi`; the floor is nodraw under the ground.
+pub fn shell_boxes(lo: [f64; 3], hi: [f64; 3]) -> Vec<([f64; 3], [f64; 3], &'static str)> {
+    let w = WALL;
+    let sky = "TOOLS/TOOLSSKYBOX";
+    vec![
+        ([lo[0] - w, lo[1] - w, hi[2]], [hi[0] + w, hi[1] + w, hi[2] + w], sky),
+        ([lo[0] - w, lo[1] - w, lo[2] - w], [hi[0] + w, hi[1] + w, lo[2]], "TOOLS/TOOLSNODRAW"),
+        ([lo[0] - w, lo[1] - w, lo[2]], [lo[0], hi[1] + w, hi[2]], sky),
+        ([hi[0], lo[1] - w, lo[2]], [hi[0] + w, hi[1] + w, hi[2]], sky),
+        ([lo[0], lo[1] - w, lo[2]], [hi[0], lo[1], hi[2]], sky),
+        ([lo[0], hi[1], lo[2]], [hi[0], hi[1] + w, hi[2]], sky),
+    ]
+}
+
+/// The whole VMF of a new map.
+pub fn vmf_text(spec: &Spec) -> Result<String, String> {
+    let nl = "\r\n";
+    let h = spec.size.side / 2.0;
+    if h + WALL > ENGINE_LIMIT {
+        return Err("карта больше предела движка".into());
+    }
+    let mut ids = Ids(1);
+    let mut world = String::new();
+    // ground: squares of TILE, corners shared exactly, so neighbouring displacements stitch
+    let n = (spec.size.side / TILE).ceil() as usize;
+    let cut = |i: usize| -h + spec.size.side * i as f64 / n as f64;
+    for i in 0..n {
+        for j in 0..n {
+            let sid = ids.next();
+            let sides = ids.six();
+            let t = crate::water::box_text(sid, &sides, [cut(i), cut(j), -GROUND_DEPTH], [cut(i + 1), cut(j + 1), 0.0], spec.ground.material, nl);
+            world.push_str(&crate::disp_make::with_disp_rows(&t, 0, POWER, None)?);
+        }
+    }
+    let (lo, hi) = ([-h, -h, -GROUND_DEPTH], [h, h, spec.size.sky]);
+    for (a, b, mat) in shell_boxes(lo, hi) {
+        world.push_str(&box_of(&mut ids, a, b, mat, nl));
+    }
+    let t = spec.time;
+    let mut out = String::new();
+    out.push_str(&kv_block("versioninfo", &[("editorversion", "400".into()), ("editorbuild", "8456".into()), ("mapversion", "1".into()), ("formatversion", "100".into()), ("prefab", "0".into())], nl, 0));
+    out.push_str(&format!("visgroups{nl}{{{nl}}}{nl}"));
+    out.push_str(&kv_block("viewsettings", &[("bSnapToGrid", "1".into()), ("bShowGrid", "1".into()), ("bShowLogicalGrid", "0".into()), ("nGridSpacing", "64".into()), ("bShow3DGrid", "0".into())], nl, 0));
+    out.push_str(&format!(
+        "world{nl}{{{nl}\t\"id\" \"1\"{nl}\t\"mapversion\" \"1\"{nl}\t\"classname\" \"worldspawn\"{nl}\t\"skyname\" \"{}\"{nl}\t\"maxpropscreenwidth\" \"-1\"{nl}\t\"detailvbsp\" \"detail.vbsp\"{nl}\t\"detailmaterial\" \"detail/detailsprites\"{nl}{world}}}{nl}",
+        t.sky
+    ));
+    let mut ent = |kv: Vec<(&str, String)>| {
+        let id = ids.next();
+        let mut all = vec![("id", id.to_string())];
+        all.extend(kv);
+        out.push_str(&kv_block("entity", &all, nl, 0));
+    };
+    let above = format!("0 0 {}", (spec.size.sky * 0.5).round());
+    ent(vec![("classname", "info_player_start".into()), ("angles", "0 0 0".into()), ("spawnflags", "0".into()), ("origin", "0 0 8".into())]);
+    ent(vec![
+        ("classname", "light_environment".into()),
+        ("_ambient", t.ambient.into()),
+        ("_ambientHDR", "-1 -1 -1 1".into()),
+        ("_AmbientScaleHDR", "1".into()),
+        ("_light", t.light.into()),
+        ("_lightHDR", "-1 -1 -1 1".into()),
+        ("_lightscaleHDR", "1".into()),
+        ("angles", "0 35 0".into()),
+        ("pitch", t.pitch.into()),
+        ("SunSpreadAngle", "5".into()),
+        ("origin", format!("-64 0 {}", (spec.size.sky * 0.5).round())),
+    ]);
+    ent(vec![
+        ("classname", "env_fog_controller".into()),
+        ("angles", "0 0 0".into()),
+        ("farz", "-1".into()),
+        ("fogblend", "0".into()),
+        ("fogcolor", t.fog.into()),
+        ("fogcolor2", t.fog.into()),
+        ("fogdir", "1 0 0".into()),
+        ("fogenable", "1".into()),
+        ("fogstart", t.fog_start.into()),
+        ("fogend", t.fog_end.into()),
+        ("fogmaxdensity", "1".into()),
+        ("foglerptime", "0".into()),
+        ("maxdxlevel", "0".into()),
+        ("mindxlevel", "0".into()),
+        ("spawnflags", "1".into()),
+        ("use_angles", "0".into()),
+        ("origin", above.clone()),
+    ]);
+    ent(vec![
+        ("classname", "shadow_control".into()),
+        ("angles", "80 35 0".into()),
+        ("color", t.shadow.into()),
+        ("distance", "75".into()),
+        ("disableallshadows", "0".into()),
+        ("origin", format!("64 0 {}", (spec.size.sky * 0.5).round())),
+    ]);
+    out.push_str(&kv_block("cameras", &[("activecamera", "-1".into())], nl, 0));
+    out.push_str(&kv_block("cordons", &[("active", "0".into())], nl, 0));
+    Ok(out)
+}
+
+/// A project beside the map: the game found through Steam, its own content, compiled maps into `out`.
+fn project_text(name: &str) -> Result<String, String> {
+    let p = super::project::Project { name: name.to_string(), output: "out".into(), ..Default::default() };
+    serde_json::to_string_pretty(&p).map(|t| t + "\n").map_err(|e| e.to_string())
+}
+
+/// Writes the map and its project; the caller opens it.
+pub fn make(r: &NewMapReq) -> Result<(PathBuf, Value), String> {
+    let spec = Spec::of(r)?;
+    let dir = r.dir.clone().unwrap_or_else(maps_dir);
+    let name = if r.name.trim().is_empty() { "Новая карта".to_string() } else { r.name.trim().to_string() };
+    let path = target(&dir, &name);
+    let info = json!({
+        "path": path.display().to_string(), "size": spec.size.key, "side": spec.size.side, "sky": spec.size.sky,
+        "ground": spec.ground.key, "material": spec.ground.material, "time": spec.time.key, "skyname": spec.time.sky,
+        "tiles": spec.tiles(),
+    });
+    if r.dry {
+        return Ok((path, info));
+    }
+    let text = vmf_text(&spec)?;
+    let folder = path.parent().ok_or("нет папки")?;
+    std::fs::create_dir_all(folder).map_err(|e| format!("не создать папку {}: {e}", folder.display()))?;
+    crate::doc::write_atomic(&path, &text, None)?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    crate::doc::write_atomic(&folder.join(format!("{stem}.{}", super::project::EXT)), &project_text(&name)?, None)?;
+    // the first view: from above a corner, the whole ground in sight
+    let h = spec.size.side / 2.0;
+    let view = ([(-h * 0.62) as f32, (-h * 0.62) as f32, (h * 0.42).min(spec.size.sky * 0.8) as f32], [28.0, 45.0]);
+    super::recent::touch(super::recent::Entry {
+        path: path.clone(),
+        opened: super::time::unix(std::time::SystemTime::now()),
+        bytes: text.len() as u64,
+        mode: super::MapMode::Plain.code().into(),
+        view: Some(view),
+        ..Default::default()
+    });
+    crate::wlog!("новая карта {}: {} × {}, {}, {}", path.display(), spec.size.side, spec.size.side, spec.ground.label, spec.time.label);
+    Ok((path, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stems() {
+        assert_eq!(file_stem("Тёмный лес"), "temnyy_les");
+        assert_eq!(file_stem("  "), "new_map");
+        assert_eq!(file_stem("rp_Field-2"), "rp_field_2");
+    }
+
+    #[test]
+    fn small_map_parses() {
+        let spec = Spec::of(&NewMapReq::default()).unwrap();
+        let t = vmf_text(&spec).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("x.vmf"), t.clone()).unwrap();
+        assert_eq!(t.matches("dispinfo").count(), spec.tiles());
+        assert_eq!(t.matches("TOOLS/TOOLSSKYBOX").count(), 5 * 6);
+        assert!(d.points().any(|(_, e)| e.get("classname") == Some("info_player_start")));
+    }
+}

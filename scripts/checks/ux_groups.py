@@ -100,6 +100,25 @@ for simple in (False, True):
         e.click(centre(t))
         e.settle(4)
         e.check('terrain' in tool(), f'{mode}: «Рельеф» taken ({tool()})')
+    # a row for one mode of a tool: «Красить» is «Рельеф» with the paint brush, lit on its own
+    p = e.mark('tool:Красить')
+    e.check(p is not None, f'{mode}: «Красить» in the «Земля» row')
+    if p:
+        e.click(centre(p))
+        e.settle(4)
+        u = e.ui()
+        e.check(u.get('tool_mode') == 'paint' and u.get('tool_row') == 'terrain.paint', f'{mode}: «Красить» takes the paint brush ({u.get("tool_mode")}, {u.get("tool_row")})')
+        e.click(centre(e.mark('tool:Рельеф')))
+        e.settle(4)
+        u = e.ui()
+        e.check(u.get('tool_mode') == 'sculpt' and u.get('tool_row') == 'tool.terrain', f'{mode}: «Рельеф» puts the paint brush away ({u.get("tool_mode")})')
+        e.click(centre(e.mark('tool:Красить')))
+        e.settle(4)
+        # put down and taken again by the key: the group remembers the mode, not only the tool
+        e.inp({'key': '3'}, frames=4)
+        e.inp({'key': '3'}, frames=4)
+        e.settle(4)
+        e.check(e.ui().get('tool_row') == 'terrain.paint', f'{mode}: key 3 brings «Красить» back ({e.ui().get("tool_row")})')
     fresh()
 
     # «Свет»: the light bar sits in its row

@@ -144,5 +144,7 @@ if c:
     e.inp({'click_at': centre(e.mark('hidden:show'))}, frames=6)
     e.check(e.mark('hidden:chip') is None, '«Показать всё» turns the layer back on')
 e.call(cmd='settings', set={'simple': False})
+# layers are kept with the map's project: leave every one on for the next check
+e.call(cmd='layers', show=['trees', 'plants', 'rocks', 'buildings', 'furniture', 'lights', 'other', 'brushes', 'water'])
 
 sys.exit(1 if e.done() else 0)

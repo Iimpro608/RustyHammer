@@ -347,7 +347,7 @@ impl Diffs {
         let done = self.done.clone();
         let c = c.clone();
         self.running.insert(key.clone());
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let r = diff_of(&snap, &c);
             done.lock().unwrap().insert(key, r);
         });

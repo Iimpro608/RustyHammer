@@ -292,20 +292,11 @@ pub fn install(world: &mut World, set: BrushSet) {
         }
         orig.insert(id, v);
     }
-    let info: HashMap<u64, Info> = {
-        let ed = world.resource::<Editor>();
-        geo.into_iter()
-            .filter_map(|g| {
-                let text = ed.doc.solid(g.id)?;
-                let owner = ed.doc.solid_owner(g.id)?.clone();
-                Some((g.id, Info { key: brushedit::key(text), geo: g, owner, cur: None }))
-            })
-            .collect()
-    };
+    let info: HashMap<u64, Info> = geo.into_iter().map(|(g, key, owner)| (g.id, Info { key, geo: g, owner, cur: None })).collect();
     let static_tris = Arc::new(static_tris);
     let (tx, rx) = mpsc::channel();
     let st = static_tris.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
     let stale = read_stale(world);
@@ -743,7 +734,7 @@ fn start_bvh(b: &mut Brushes) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(tris));
     });
     b.bvh_job = Some(Mutex::new(rx));
@@ -890,7 +881,7 @@ pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) 
     let tris = Arc::new(tris);
     let (tx, rx) = mpsc::channel();
     let st = tris.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
     b.static_tris = tris;
@@ -1236,17 +1227,23 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let _s = info_span!("brushes_moved_states").entered();
         moved_states(world, m)
     };
-    let n = solids.len();
+    // built parts take their recipe along, or become plain brushes
+    let (solids, ents, remap) = crate::build::follow::follow(world, Some(m), solids, ents);
+    let n = solids.iter().filter(|s| s.1.is_some()).count();
     let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let ints_before = {
         let ed = world.resource::<Editor>();
         count(&mut solids.iter().filter_map(|(id, _, _)| ed.doc.solid(*id)).map(brushedit::integer_coords))
     };
     let ints = count(&mut solids.iter().filter_map(|(_, t, _)| t.as_deref()).map(brushedit::integer_coords));
-    let ids: Vec<u64> = solids.iter().map(|x| x.0).collect();
+    let ids: Vec<u64> = solids.iter().filter(|x| x.1.is_some()).map(|x| x.0).collect();
     {
         let _s = info_span!("brushes_apply_mixed").entered();
         editor::apply_mixed(world, label, ents.clone(), solids)?;
+    }
+    if !remap.is_empty() {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.ids = s.ids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
     }
     {
         let mut b = world.resource_mut::<Brushes>();
@@ -1509,6 +1506,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
+            let (solids, ents, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
             editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
             select(world, new_ids.clone(), false, new_ids.first().copied(), None);
             {
@@ -1536,6 +1534,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let ents: Vec<(u64, Option<Ent>)> = carried.iter().map(|id| (*id, None)).collect();
             let n = solids.len();
+            let (solids, ents, _) = crate::build::follow::follow(world, None, solids, ents);
             editor::apply_mixed(world, "Удалить браши", ents.clone(), solids)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len()}))

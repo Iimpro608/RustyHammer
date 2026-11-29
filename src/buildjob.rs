@@ -436,7 +436,7 @@ fn status_json(b: &BuildUi) -> Value {
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
         })
     });
-    json!({"dialog": b.dialog, "plan": plan, "job": job})
+    json!({"dialog": b.dialog, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
 }
 
 /// `{"cmd":"compile","op":…}`: plan (estimates per mode), start (mode, box/around/radius, spawn, install, launch),
@@ -527,6 +527,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 })
                 .response
                 .interact(egui::Sense::click());
+            theme::mark(ui.ctx(), format!("build:mode:{id}"), r.rect);
             if r.clicked() {
                 b.mode = id.to_string();
             }
@@ -550,11 +551,14 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             ui.colored_label(theme::WARN, format!("Время не посчитать: {}", crate::log::ru(e)));
         }
         theme::rule(ui);
-        ui.checkbox(&mut b.install, "Положить в игру как rp_wf_edit");
+        let r = ui.checkbox(&mut b.install, "Положить в игру как rp_wf_edit");
+        theme::mark(ui.ctx(), "build:install", r.rect);
         ui.add_enabled_ui(b.install, |ui| {
             ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
         });
-        ui.checkbox(&mut b.gentle, "Щадящий режим").on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
+        let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
+        theme::mark(ui.ctx(), "build:gentle", r.rect);
+        r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
         let over = crate::limits::over_now();
         if !over.is_empty() {
             ui.colored_label(theme::ERROR, format!("Уже переполнено: {}. Сборка, скорее всего, не пройдёт.", over.join(", ")));
@@ -568,7 +572,9 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };
-            if ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0))).clicked() {
+            let r = ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0)));
+            theme::mark(ui.ctx(), "build:go", r.rect);
+            if r.clicked() {
                 go = true;
             }
             ui.label(theme::faint("Игровой сервер не трогается."));
@@ -751,7 +757,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         });
         ui.horizontal(|ui| {
             if running {
-                if ui.button("Отменить").clicked() {
+                let r = ui.button("Отменить");
+                theme::mark(ui.ctx(), "build:cancel", r.rect);
+                if r.clicked() {
                     cancel = true;
                 }
             } else {

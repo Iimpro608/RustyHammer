@@ -644,6 +644,7 @@ pub fn status_chip(ui: &mut egui::Ui) {
     let c = chip_cell().lock().unwrap().clone();
     let Some(level) = c.level else { return };
     let r = ui.add(egui::Label::new(egui::RichText::new(&c.text).color(level.color()).size(12.5)).sense(egui::Sense::click())).on_hover_text(&c.tip);
+    crate::ui::theme::mark(ui.ctx(), "status:limits", r.rect);
     if r.clicked() {
         chip_cell().lock().unwrap().open_req = true;
     }

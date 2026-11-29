@@ -124,6 +124,11 @@ pub struct Brushes {
     terrain_job: Option<Mutex<mpsc::Receiver<Bvh>>>,
     bvh_job: Option<Mutex<mpsc::Receiver<Bvh>>>,
     bvh_dirty: bool,
+    /// Brushes changed since the input of the published picking mesh, and since that of the one being built.
+    since_pub: HashSet<u64>,
+    since_job: HashSet<u64>,
+    /// The published picking mesh needs its patch redone from `since_pub`.
+    patch_dirty: bool,
     adj: Option<HashMap<u64, Vec<u64>>>,
     pub hidden: HashSet<u64>,
     /// Layer switches of the view: «Браши мира» off, «Вода» off. What is not drawn is not picked.
@@ -350,7 +355,11 @@ pub fn install(world: &mut World, set: BrushSet) {
         terrain: None,
         terrain_job: Some(Mutex::new(rx)),
         bvh_job: None,
-        bvh_dirty: false,
+        // the mesh from the scene does not know which triangle is whose brush; one that does is built at once
+        bvh_dirty: true,
+        since_pub: HashSet::new(),
+        since_job: HashSet::new(),
+        patch_dirty: false,
         adj: None,
         hidden: HashSet::new(),
         off: (false, false),
@@ -701,27 +710,46 @@ fn rebuild_chunks(world: &mut World) {
     }
 }
 
-fn start_bvh(b: &mut Brushes) {
-    let mut tris: Vec<[Vec3; 3]> = b.static_tris.as_ref().clone();
-    for (id, i) in &b.info {
-        if i.geo.disp || b.hidden.contains(id) {
+/// The picking triangles of one brush as it is now; none when it is gone, hidden or a displacement.
+fn brush_tris(b: &Brushes, id: u64, out: &mut Vec<[Vec3; 3]>) {
+    let Some(i) = b.info.get(&id) else { return };
+    if i.geo.disp || b.hidden.contains(&id) {
+        return;
+    }
+    for (k, a) in b.faces(id).into_iter().flatten() {
+        if b.ctx.blend.contains(&k.0) {
             continue;
         }
-        for (k, a) in b.faces(*id).into_iter().flatten() {
-            if b.ctx.blend.contains(&k.0) {
-                continue;
-            }
-            for t in a.idx.chunks_exact(3) {
-                tris.push([Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])]);
-            }
+        for t in a.idx.chunks_exact(3) {
+            out.push([Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])]);
         }
+    }
+}
+
+fn start_bvh(b: &mut Brushes) {
+    let mut tris: Vec<[Vec3; 3]> = b.static_tris.as_ref().clone();
+    let mut ids = vec![0u64; tris.len()];
+    for id in b.info.keys() {
+        brush_tris(b, *id, &mut tris);
+        ids.resize(tris.len(), *id);
     }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(Bvh::new(tris));
+        let _ = tx.send(Bvh::tagged(tris, ids));
     });
     b.bvh_job = Some(Mutex::new(rx));
     b.bvh_dirty = false;
+    b.since_job.clear();
+}
+
+/// Brushes whose picking triangles changed: the full rebuild is queued and the published mesh patched.
+fn bvh_touch(b: &mut Brushes, ids: impl IntoIterator<Item = u64>) {
+    for id in ids {
+        b.since_pub.insert(id);
+        b.since_job.insert(id);
+    }
+    b.bvh_dirty = true;
+    b.patch_dirty = true;
 }
 
 /// Texture size of a brush material in texels (512 for an unknown one, as the mesher assumes).
@@ -805,7 +833,7 @@ pub fn changed(world: &mut World, ids: &[u64]) {
         b.adj = None;
         // terrain is in the picking mesh through static_tris, which the terrain module replaces itself
         if !states.iter().all(|(id, _, _)| b.info.get(id).is_some_and(|i| i.geo.disp)) {
-            b.bvh_dirty = true;
+            bvh_touch(&mut b, states.iter().map(|s| s.0));
         }
         b.rev += 1;
     }
@@ -909,6 +937,9 @@ fn update(world: &mut World) {
             let got = rx.lock().ok().and_then(|r| r.try_recv().ok());
             if let Some(t) = got {
                 b.bvh_job = None;
+                // what changed while it was built still needs the patch
+                b.since_pub = b.since_job.clone();
+                b.patch_dirty = true;
                 drop(b);
                 world.resource_mut::<Editor>().world_bvh = Arc::new(t);
                 b = world.resource_mut::<Brushes>();
@@ -916,6 +947,17 @@ fn update(world: &mut World) {
         }
         if b.bvh_dirty && b.bvh_job.is_none() {
             start_bvh(&mut b);
+        }
+        if b.patch_dirty {
+            b.patch_dirty = false;
+            let mut extra = Vec::new();
+            for id in &b.since_pub {
+                brush_tris(&b, *id, &mut extra);
+            }
+            let skip = b.since_pub.clone();
+            drop(b);
+            let mut ed = world.resource_mut::<Editor>();
+            ed.world_bvh = Arc::new(ed.world_bvh.patched(skip, extra));
         }
     }
     let rev = world.resource::<Brushes>().rev;
@@ -1675,7 +1717,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             {
                 let mut b = world.resource_mut::<Brushes>();
                 b.hidden.extend(ids.iter().copied());
-                b.bvh_dirty = true;
+                bvh_touch(&mut b, ids.iter().copied());
                 b.rev += 1;
             }
             detach(world, &ids);
@@ -1691,7 +1733,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ids: Vec<u64> = {
                 let mut b = world.resource_mut::<Brushes>();
                 let ids: Vec<u64> = want.into_iter().filter(|id| b.hidden.remove(id)).collect();
-                b.bvh_dirty = true;
+                bvh_touch(&mut b, ids.iter().copied());
                 b.rev += 1;
                 ids
             };
@@ -1705,7 +1747,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ids: Vec<u64> = world.resource_mut::<Brushes>().hidden.drain().collect();
             {
                 let mut b = world.resource_mut::<Brushes>();
-                b.bvh_dirty = true;
+                bvh_touch(&mut b, ids.iter().copied());
                 b.rev += 1;
             }
             for id in &ids {

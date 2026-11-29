@@ -880,6 +880,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if crate::disp_new::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
         return;
     }
+    let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
+    if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
+        return;
+    }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
@@ -1479,7 +1483,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths, explain, mut world_ui): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>),
+    (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1550,7 +1554,9 @@ fn ui_system(
     u.was_placing = placing;
     if sel_vec != u.last_sel {
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !u.browser.replace_for {
+        // zones picked in the «Мир» tab are edited right there
+        let zones = u.tab == Tab::World && world_ui.zones_on;
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -2028,7 +2034,7 @@ fn ui_system(
                 &mut actions,
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
-            Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions),
+            Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
         }
     });
 
@@ -2388,7 +2394,8 @@ fn ui_system(
             groups: &groups,
             brush: brush_view,
         };
-        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| b.0.as_slice()).unwrap_or(&[]), view_rect);
+        let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
+        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| b.0.as_slice()).unwrap_or(&[]), view_rect, top.as_mut());
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);

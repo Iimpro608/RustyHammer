@@ -157,7 +157,7 @@ pub struct CamInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], view_rect: Rect) {
+pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], view_rect: Rect, mut zones: Option<&mut crate::zones::Top>) {
     let open_n = u.extra.ortho.v.iter().filter(|v| v.on).count();
     let mut slot = 0;
     for a in Axis::ALL {
@@ -174,7 +174,8 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
         if std::mem::take(&mut u.extra.ortho.v[a.index()].arrange) {
             win = win.current_pos(pos);
         }
-        win.show(ctx, |ui| view_ui(ui, u, cx, a, cam.as_ref(), mm, mm_tex, brushes));
+        let z = if a == Axis::Top { zones.as_deref_mut() } else { None };
+        win.show(ctx, |ui| view_ui(ui, u, cx, a, cam.as_ref(), mm, mm_tex, brushes, z));
         if !open {
             u.extra.ortho.v[a.index()].on = false;
         }
@@ -182,7 +183,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
 }
 
 #[allow(clippy::too_many_arguments)]
-fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])]) {
+fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], mut zones: Option<&mut crate::zones::Top>) {
     let ai = a.index();
     let mut fit_sel = false;
     ui.horizontal(|ui| {
@@ -381,6 +382,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             }
         }
     }
+    // the soundscapes of the «Мир» tab
+    if let Some(z) = zones.as_deref() {
+        z.paint(&painter, s, |x, y| to_screen(v, rect, (x, y)));
+    }
     // the camera
     if let Some(c) = cam {
         let q = to_screen(v, rect, a.flat(c.pos));
@@ -459,7 +464,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         }
         u.extra.ortho.v[ai].drag = None;
     }
-    if resp.clicked() {
+    let zone_click = resp.clicked() && hover.is_some_and(|hp| {
+        let w = to_world(&u.extra.ortho.v[ai], rect, hp);
+        zones.as_deref_mut().is_some_and(|z| z.click(w.0, w.1, cx.actions))
+    });
+    if resp.clicked() && !zone_click {
         match hovered_id {
             Some(id) => cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: shift, clear: false, min: None, max: None, exact: false }),
             None if !shift => cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true }),

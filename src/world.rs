@@ -96,6 +96,20 @@ pub struct WorldReq {
     /// add tint: the colour table.
     #[serde(default)]
     pub file: Option<String>,
+    /// Zones: the soundscape entity.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Zones: a Source point; with `flat`, only x and y count (the view from above).
+    #[serde(default)]
+    pub at: Option<[f32; 3]>,
+    #[serde(default)]
+    pub flat: bool,
+    /// Zones: a soundscape name (kind, new zone, what to listen to; none stops listening).
+    #[serde(default)]
+    pub scape: Option<String>,
+    /// Zones: −1 for as far as it is seen.
+    #[serde(default)]
+    pub radius: Option<f32>,
     /// Changes with the same stroke join one undo step (a dragged slider).
     #[serde(default)]
     pub stroke: Option<u64>,
@@ -203,6 +217,9 @@ fn apply(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, stroke
 pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
     if !world.contains_resource::<Editor>() {
         return Err("карта не открыта".into());
+    }
+    if let Some(res) = crate::zones::op(world, &r) {
+        return res;
     }
     match r.op.as_str() {
         "info" => info(world),
@@ -508,6 +525,14 @@ pub struct WorldUi {
     pub next_stroke: u64,
     pub sky_pick: bool,
     pub lut_pick: bool,
+    /// «Звуки места»: zones drawn and picked by click.
+    pub zones_on: bool,
+    /// The next click on the ground puts a new zone there.
+    pub zone_add: bool,
+    /// Kind of the next new zone.
+    pub zone_kind: Option<String>,
+    pub listening: Option<String>,
+    pub scape_names: Option<Vec<String>>,
     pub luts: Option<Vec<String>>,
     pub skies: Option<Vec<String>>,
     pub thumbs: std::collections::HashMap<String, Option<bevy_egui::egui::TextureHandle>>,
@@ -538,6 +563,13 @@ fn leave_overview(world: &mut World) {
     let w = world.resource::<WorldUi>();
     if !w.open && w.overview.is_some() {
         let _ = overview(world, Some(false));
+    }
+    let w = world.resource::<WorldUi>();
+    if !w.open && (w.listening.is_some() || w.zone_add) {
+        crate::listen::preview(world, None);
+        let mut w = world.resource_mut::<WorldUi>();
+        w.listening = None;
+        w.zone_add = false;
     }
 }
 

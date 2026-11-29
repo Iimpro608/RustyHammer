@@ -219,6 +219,7 @@ icon_table! {
     KindWater "kind_water" 14 "Вода";
     KindBlock "kind_block" 14 "Блок: браш постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
+    ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
 }
 
 impl Icon {
@@ -876,6 +877,12 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             if icon == Icon::ViewTerrain {
                 p.line_segment([pt(-0.1, 0.25), pt(-0.1, 0.75)], egui::Stroke::new(1.0, c));
             }
+        }
+        Icon::ToolTerrain => {
+            // a hill with an arrow lifting it
+            p.add(egui::Shape::line(vec![pt(-0.95, 0.75), pt(-0.45, 0.2), pt(0.0, 0.45), pt(0.45, -0.05), pt(0.95, 0.75)], s));
+            p.line_segment([pt(0.0, 0.15), pt(0.0, -0.85)], s);
+            p.add(egui::Shape::line(vec![pt(-0.3, -0.55), pt(0.0, -0.85), pt(0.3, -0.55)], s));
         }
         Icon::KindWater => {
             for y in [-0.35f32, 0.15, 0.65] {

@@ -40,7 +40,7 @@ for simple in (False, True):
     e.call(cmd='settings', set={'simple': simple})
     e.settle(6)
     fresh()
-    for code in ('things', 'build', 'light'):
+    for code in ('things', 'build', 'ground', 'light'):
         e.check(e.mark(f'group:{code}') is not None, f'{mode}: group tile «{code}» on the strip')
     tools = e.mark('strip')
     e.check(row('things') is None, f'{mode}: no row open at rest')
@@ -90,6 +90,17 @@ for simple in (False, True):
             e.check(e.mark('tool:Фигура') is not None, 'simple: «…» shows the rest of the row')
             e.shot('groups_simple_more')
         fresh()
+
+    # «Земля»: «Рельеф» in its row, one click takes it
+    e.inp({'key': '3'}, frames=4)
+    e.settle(4)
+    t = e.mark('tool:Рельеф')
+    e.check(row('ground') is not None and t is not None, f'{mode}: key 3 opens «Земля» with «Рельеф»')
+    if t:
+        e.click(centre(t))
+        e.settle(4)
+        e.check('terrain' in tool(), f'{mode}: «Рельеф» taken ({tool()})')
+    fresh()
 
     # «Свет»: the light bar sits in its row
     e.inp({'key': '4'}, frames=4)

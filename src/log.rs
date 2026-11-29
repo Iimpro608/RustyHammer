@@ -91,5 +91,68 @@ pub fn ru(e: &str) -> String {
     if l.contains("no ground") {
         return "под точкой нет земли".into();
     }
+    // messages the port answers in English for scripts; the interface says them in Russian
+    const PLAIN: &[(&str, &str)] = &[
+        ("select a brush first", "сначала выберите браш"),
+        ("no brushes selected", "браши не выбраны"),
+        ("no brush there", "в этой точке нет браша"),
+        ("no faces selected", "грани не выбраны — щёлкните по грани"),
+        ("no face there", "в этой точке нет грани"),
+        ("nothing to copy", "нечего копировать — сначала выберите вещь"),
+        ("nothing to focus on", "не на что смотреть — сначала выберите вещь"),
+        ("nothing to look for", "нечего искать — выберите вещь"),
+        ("select a prop first", "сначала выберите модель"),
+        ("nothing to replace", "заменять нечего: среди выбранного нет моделей"),
+        ("a group needs at least two", "для группы нужны хотя бы две вещи"),
+        ("the selection has no bounds", "у выбранного нет размеров"),
+        ("give a centre or select something", "сначала выберите вещь — от неё считается радиус"),
+        ("nothing left after the split", "после разделения ничего не остаётся"),
+        ("is not in the selection", "этот браш не входит в выбранное"),
+        ("catalogue is still loading", "каталог ещё собирается — подождите несколько секунд"),
+        ("catalogue is not loaded", "каталог ещё не готов"),
+        ("tags are still being computed", "модели ещё размечаются — подождите"),
+        ("the map is not loaded", "карта ещё не загружена"),
+        ("map did not load", "карта не загрузилась"),
+        ("no models to scatter", "в кисти нет моделей — выберите их в каталоге"),
+        ("no world geometry", "у карты нет геометрии"),
+        ("not drawn in time", "карта сверху не успела нарисоваться — попробуйте ещё раз"),
+        ("only the working copy can be built", "собирается только рабочая копия карты"),
+        ("no fixable problems", "для этих вещей нет исправлений — обновите список проблем"),
+        ("nothing like the missing brushes", "рядом с прежним местом похожих брашей нет"),
+        ("does not match this working copy", "этот вариант сделан для другой версии карты"),
+        ("its brushes cannot be put back", "после сохранения браши этого варианта не вернуть, вернутся только вещи"),
+        ("is a brush entity", "браши этого объекта не меняются"),
+        ("not an editable brush", "этот браш не меняется (земля только для чтения)"),
+        ("new entities cannot carry brushes", "новая вещь не может нести браши"),
+        ("no material", "такого материала нет"),
+        ("is not in the catalogue", "модели нет в каталоге"),
+        ("skin(s)", "у модели нет такой окраски"),
+        ("no window in this mode", "в этом режиме нет окна"),
+        ("window shot was not saved", "снимок окна не сохранился"),
+        ("density must be", "плотность — от 0 до 50 на квадрат 100×100"),
+        ("radius must be", "радиус — от 1 до 8192"),
+        ("scale must be", "размер — от 0,01 до 100"),
+    ];
+    if let Some((_, ru)) = PLAIN.iter().find(|(en, _)| l.contains(en)) {
+        return (*ru).to_string();
+    }
+    if !e.chars().any(|c| ('а'..='я').contains(&c.to_lowercase().next().unwrap_or(c))) {
+        // the English text stays in the log for whoever looks into it
+        return "внутренняя ошибка — подробности в журнале wfedit.log".into();
+    }
     e.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ru;
+
+    #[test]
+    fn interface_errors_read_in_russian() {
+        for e in ["select a brush first", "the top-down map was not drawn in time", "nothing to copy", "variant «a» does not match this working copy: 3 of 9", "some new failure nobody mapped"] {
+            let r = ru(e);
+            assert!(r.chars().any(|c| ('а'..='я').contains(&c)), "{e} -> {r}");
+        }
+        assert_eq!(ru("уже по-русски"), "уже по-русски");
+    }
 }

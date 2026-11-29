@@ -30,7 +30,8 @@ impl Eyes {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<Eyes>().add_systems(Update, follow.after(crate::actions::run_actions));
+    // after the fly keys moved the camera, before anything reads it
+    app.init_resource::<Eyes>().add_systems(Update, follow.after(crate::ui::cam_control).before(crate::actions::run_actions));
 }
 
 pub fn set(world: &mut World, on: bool) {
@@ -64,7 +65,14 @@ fn follow(world: &mut World) {
         return;
     }
     let Some((cam, tf)) = world.query_filtered::<(Entity, &Transform), With<MainCam>>().iter(world).next().map(|(e, t)| (e, *t)) else { return };
-    let Some(g) = ground_under(world, tf.translation) else { return };
+    let last = world.resource::<Eyes>().ground;
+    // fast flying up a slope rises more than a step per frame and starts the search inside the ground;
+    // nothing under it, or a sudden deep drop, means search again from above
+    let mut g = ground_under(world, tf.translation);
+    if g.is_none() || last.zip(g).is_some_and(|(l, n)| l - n > 128.0) {
+        g = ground_under(world, tf.translation + Vec3::Y * 256.0).or(g);
+    }
+    let Some(g) = g else { return };
     world.resource_mut::<Eyes>().ground = Some(g);
     let want = g + EYE;
     if (tf.translation.y - want).abs() > 0.01 {

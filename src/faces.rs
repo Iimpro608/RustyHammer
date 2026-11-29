@@ -306,7 +306,7 @@ fn face_poly(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
 /// The face a Source ray meets first.
 pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize)> {
     let b = world.get_resource::<Brushes>()?;
-    let (id, t) = b.ray(o, d, &HashSet::new(), false)?;
+    let (id, t) = b.pick_ray(o, d)?;
     let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     let text = world.resource::<Editor>().doc.solid(id)?.to_string();
     let solid = brushedit::parse(&text)?;

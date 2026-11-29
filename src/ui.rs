@@ -59,7 +59,11 @@ pub enum Tool {
     Figure,
     Faces,
     Terrain,
+    Block,
 }
+
+/// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
+pub const BLOCK_HEIGHT: f32 = 128.0;
 
 impl Tool {
     /// Name and the one thing to know, for the status line.
@@ -76,6 +80,7 @@ impl Tool {
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке, высота 128; Esc — хватит"),
         }
     }
 
@@ -157,6 +162,8 @@ pub struct UiState {
     pub terrain: crate::sculpt::SculptUi,
     stroke: Option<(u64, Vec3)>,
     pub measure: (Option<Vec3>, Option<Vec3>),
+    /// Where the base of a new block was pressed (Bevy).
+    pub block: Option<Vec3>,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -231,6 +238,7 @@ impl UiState {
             terrain: Default::default(),
             stroke: None,
             measure: (None, None),
+            block: None,
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -306,6 +314,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Figure => Tool::Figure,
             ToolReq::Faces => Tool::Faces,
             ToolReq::Terrain => Tool::Terrain,
+            ToolReq::Block => Tool::Block,
         };
     }
 }
@@ -602,7 +611,7 @@ fn hotkeys(
             ui.settings_open = false;
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
-        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain) {
+        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain | Tool::Block) {
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -765,6 +774,22 @@ struct HoverKey {
     view: [usize; 3],
     only_mine: bool,
     brush_tool: bool,
+}
+
+/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): the base snapped
+/// outward to the grid, the bottom at the lower of the two ground heights. None for a base under one cell.
+pub fn block_corners(a: Vec3, b: Vec3, grid: f32) -> Option<([f64; 3], [f64; 3])> {
+    let (sa, sb) = (to_source(a), to_source(b));
+    let g = grid.max(1.0) as f64;
+    let lo = |k: usize| ((sa[k].min(sb[k]) as f64) / g).floor() * g;
+    let hi = |k: usize| ((sa[k].max(sb[k]) as f64) / g).ceil() * g;
+    let (x0, x1, y0, y1) = (lo(0), hi(0), lo(1), hi(1));
+    if x1 - x0 < g || y1 - y0 < g {
+        return None;
+    }
+    // whole units keep the planes integer, as vbsp likes them; the block sits a little into the ground
+    let z = (sa[2].min(sb[2]) as f64).floor();
+    Some(([x0, y0, z], [x1, y1, z + BLOCK_HEIGHT as f64]))
 }
 
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
@@ -970,6 +995,22 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
+        }
+        Tool::Block => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+                world.resource_mut::<UiState>().block = hit.map(|h| h.0);
+            }
+            if buttons.just_released(MouseButton::Left) {
+                let start = world.resource_mut::<UiState>().block.take();
+                let (Some(a), Some((b, _))) = (start, hit) else { return };
+                let grid = world.resource::<ViewState>().grid;
+                let Some((lo, hi)) = block_corners(a, b, grid) else {
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
+                    return;
+                };
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), ..Default::default() }));
+            }
         }
         Tool::Measure | Tool::Figure => {
             if buttons.just_pressed(MouseButton::Left) && !over_ui {
@@ -1213,7 +1254,8 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Res<ViewState>) {
+    let view_grid = view.grid;
     // models up to the outline limit have an outline; their box only hints the bounds
     let outlined = sel.ids.len() <= crate::outline::MAX_OUTLINED;
     let gold = if outlined { Color::srgba(1.0, 0.82, 0.2, 0.35) } else { Color::srgb(1.0, 0.82, 0.2) };
@@ -1299,6 +1341,23 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             let n = if n.y < 0.0 { -n } else { n };
             gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r, c);
             gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
+        }
+    }
+    if ui.tool == Tool::Block {
+        if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
+            let c = Color::srgb(0.55, 0.85, 1.0);
+            match block_corners(a, b, view_grid) {
+                Some((lo, hi)) => {
+                    let lo = crate::scene::to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]);
+                    let hi = crate::scene::to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]);
+                    let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+                    let (mn, mx) = (lo.min(hi), lo.max(hi));
+                    gizmos.cube(Transform::from_translation((mn + mx) * 0.5).with_scale(mx - mn), c);
+                }
+                None => {
+                    gizmos.line(a, b, c.with_alpha(0.5));
+                }
+            }
         }
     }
     if ui.tool == Tool::Measure {
@@ -1753,11 +1812,12 @@ fn ui_system(
             let mut to_catalog = false;
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 11] = [
+            let tools: [(Icon, &str, String, Tool, bool); 12] = [
                 (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
                 (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
                 (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
                 (Icon::ToolFaces, "Грани", tip(Cmd::ToolFaces, "Материал и текстура граней; Alt — пипетка"), Tool::Faces, ready),
+                (Icon::KindBlock, "Блок", tip(Cmd::ToolBlock, "Тяните по земле — новый блок по сетке, высотой 128"), Tool::Block, ready),
                 (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа"), Tool::Place(String::new()), true),
                 (Icon::Light, "Свет", tip(Cmd::ToolLight, ""), Tool::Light, ready),
                 (Icon::Scatter, "Рассыпать", tip(Cmd::ToolScatter, "Кисть кладёт модели по земле; Ctrl+колесо — размер"), Tool::Scatter, ready),
@@ -1775,7 +1835,7 @@ fn ui_system(
             let tiles = if simple {
                 4 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                [("edit", 5), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
+                [("edit", 6), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
             };
             let fixed = if simple { 2.0 * 9.0 + 4.0 } else { 3.0 * 20.0 + 2.0 * 9.0 + 4.0 };
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;
@@ -1814,7 +1874,7 @@ fn ui_system(
                         }
                     }
                 } else {
-                    for (key, title, range) in [("edit", "Правка", 0..5), ("world", "Мир", 5..9), ("measure", "Мерить", 9..11)] {
+                    for (key, title, range) in [("edit", "Правка", 0..6), ("world", "Мир", 6..10), ("measure", "Мерить", 10..12)] {
                         let closed = u.strip_closed.contains(key);
                         let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
                         theme::mark(ui.ctx(), format!("strip:{key}"), hr);

@@ -252,7 +252,22 @@ pub struct BrushReq {
     pub rec: Option<String>,
     #[serde(default)]
     pub reach: Option<usize>,
+    /// «box»: two opposite Source corners, the material of every side, and whether it is func_detail
+    /// (default) or a world brush that seals.
+    #[serde(default)]
+    pub lo: Option<[f64; 3]>,
+    #[serde(default)]
+    pub hi: Option<[f64; 3]>,
+    #[serde(default)]
+    pub material: Option<String>,
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
+
+/// Material of a new block when none is given.
+pub const BOX_MATERIAL: &str = "DEV/DEV_MEASUREGENERIC01B";
+/// Smallest side of a new block, Source units: thinner blocks make vbsp drop faces.
+pub const BOX_MIN: f64 = 1.0;
 
 /// Lines drawn over the level geometry: the last place of a missing brush is often inside a wall.
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -1230,8 +1245,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return info(world);
             }
             let Some(id) = id else { return Err("no brush there".into()) };
-            if !world.resource::<Brushes>().info.get(&id).is_some_and(|i| !i.geo.disp) {
-                return Err(format!("{id}: not an editable brush (displacements are read-only)"));
+            match world.resource::<Brushes>().info.get(&id) {
+                None => return Err(format!("{id}: no such brush")),
+                Some(i) if i.geo.disp => return Err(format!("{id}: not an editable brush (displacements are read-only)")),
+                Some(_) => {}
             }
             if r.structure {
                 let mut reach = r.reach.unwrap_or(REACH_DEFAULT).min(REACH.len() - 1);
@@ -1360,6 +1377,29 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "transform" => {
             let m = Rigid { r: r.r.ok_or("r")?, t: r.t.unwrap_or([0.0; 3]), lock: r.lock.unwrap_or(true) };
             commit(world, "Переместить браши", &m)
+        }
+        "box" => {
+            let (Some(a), Some(b)) = (r.lo, r.hi) else { return Err("box: give lo and hi".into()) };
+            if (0..3).any(|k| (a[k] - b[k]).abs() < BOX_MIN) {
+                return Err(format!("box: every side needs at least {BOX_MIN} unit"));
+            }
+            let mat = r.material.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            let (sid, text, owner) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let text = brushedit::box_solid(a, b, &mat, || ed.doc.alloc_id());
+                let sid = brushedit::key_id(&text).ok_or("box: no id")?;
+                let owner = if r.detail.unwrap_or(true) {
+                    SolidOwner::New { id: ed.doc.alloc_id(), kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }
+                } else {
+                    SolidOwner::World
+                };
+                (sid, text, owner)
+            };
+            editor::apply_mixed(world, "Новый блок", Vec::new(), vec![(sid, Some(text), owner)])?;
+            select(world, vec![sid], false, Some(sid), None);
+            let mut v = info(world)?;
+            v["created"] = json!(sid);
+            Ok(v)
         }
         "duplicate" => {
             let d = match r.delta {

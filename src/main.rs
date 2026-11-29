@@ -42,6 +42,7 @@ mod outline;
 mod owner;
 mod perf;
 mod pick;
+mod plainbuild;
 mod render;
 mod names;
 mod scene;

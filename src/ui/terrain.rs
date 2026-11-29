@@ -142,6 +142,8 @@ pub fn label(
     stroke: Res<crate::sculpt::Stroke>,
     brushes: Option<Res<crate::brushes::Brushes>>,
     mut actions: ResMut<crate::actions::Actions>,
+    mut td: ResMut<crate::disp_new::TerrainDraw>,
+    disp: Res<crate::disp_make::DispUi>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     if let Some(b) = &brushes {
@@ -157,14 +159,19 @@ pub fn label(
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
         actions.ui_report["surface_label"] = serde_json::json!(false);
+        actions.ui_report["terrain_new"] = serde_json::json!({"drawing": td.armed, "start": td.start, "cur": td.cur, "rect": td.rect, "last": td.last});
         actions.ui_report["water_draw"] = serde_json::json!({"drawing": wd.armed, "start": wd.start, "cur": wd.cur, "depth": wd.depth, "level": wd.level, "rim": wd.rim, "last": wd.last});
+    }
+    if std::mem::take(&mut u.terrain.create_terrain) {
+        actions.push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
     }
     if std::mem::take(&mut u.terrain.create_water) {
         actions.push(crate::actions::Action::Water(crate::water::WaterReq { op: "draw".into(), on: Some(true), ..Default::default() }));
     }
     let vr = u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / u.zoom).to_pos2(), (v.max.to_vec2() / u.zoom).to_pos2()));
     crate::water::overlay(&ctx, &mut wd, &mut actions, vr);
-    if wd.armed {
+    crate::disp_new::overlay(&ctx, &mut td, disp.power, &mut actions, vr);
+    if wd.armed || td.armed {
         return Ok(());
     }
     if !u.overlay.hover.is_empty() || u.overlay.pick.is_some() || u.over_ui {
@@ -246,6 +253,11 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     theme::mark(ui.ctx(), "terrain:follow", r.rect);
     ui.label(super::kb("Мазок — один шаг отмены · Shift — сгладить"));
     ui.add_space(6.0);
+    let n = ui.button("Новый рельеф…").on_hover_text("Нарисовать прямоугольник новой земли, которую можно лепить");
+    theme::mark(ui.ctx(), "terrain:new", n.rect);
+    if n.clicked() {
+        u.terrain.create_terrain = true;
+    }
     let b = ui.button("Создать воду…").on_hover_text("Нарисовать озеро или пруд прямоугольником на земле");
     theme::mark(ui.ctx(), "terrain:water", b.rect);
     if b.clicked() {

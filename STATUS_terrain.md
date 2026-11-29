@@ -141,3 +141,19 @@
   another longer; found 64 units away); generator already at the new level (applied); river gone (stale, kept,
   in the editor's list); five saves in a row (+32, +48, back, +32, +32 with one brush longer) each replay
   byte-exact. `rt_disp.py`: B made into terrain then back → record dropped.
+
+## «Новый рельеф» (done in the editor, 2026-11-29)
+- `src/disp_new.rs`; `Cmd::TerrainNew` («Новый рельеф», id `terrain.new`, Ctrl+K, «Ещё», button in the «Рельеф»
+  panel; for wf-ux's «Земля» group), port `disp` ops `draw` (on/off) and `new` (rect, at).
+- Drag a rectangle on the ground (snapped to the grid): squares of ≤512 of the chosen density (5×5/9×9/17×17 in the
+  floating panel), each a world brush 64 deep, top a displacement, other sides nodraw. Border vertices take the
+  terrain height on the border line itself (exact, so they lie on the neighbour's edge), else the ground just
+  outside, else the drag height; the inside is a Coons blend of the four borders. Material: the one most of the
+  terrain just outside has. One undo step; the new squares are selected for «Грани».
+- While dragging the panel shows the squares, the added vertices and the dispinfo count against 16 384; over the
+  limit the release is refused.
+- Check `t3n.py`: a 512 piece of generator ground taken out, the hole drawn over through Ctrl+K and a real drag;
+  the rectangle lands on the grid exactly over the hole, power 3, 42 meetings with the neighbours all with no gap,
+  one undo step, Ctrl+Z byte-exact; 1.0 and 1.5. A cut of the result compiles, no leak.
+- Not handled: drawing over existing terrain lays the new one on top (the inside does not follow the ground
+  under it); the owner sees it at once.

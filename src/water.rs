@@ -118,7 +118,7 @@ pub fn body(b: &Brushes, seed: u64) -> Option<Vec<u64>> {
 }
 
 /// Highest ground (terrain or a brush that is not water) under (x, y), probing down from `from`.
-fn ground_top(b: &Brushes, x: f64, y: f64, from: f64, skip: &HashSet<u64>) -> Option<f64> {
+pub fn ground_top(b: &Brushes, x: f64, y: f64, from: f64, skip: &HashSet<u64>) -> Option<f64> {
     let mut best: Option<f64> = None;
     if let Some(t) = b.terrain() {
         let o = Vec3::from_array(to_bevy32([x as f32, y as f32, from as f32]));
@@ -343,7 +343,7 @@ fn water_material(world: &World) -> String {
     n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0).unwrap_or_else(|| FALLBACK_MATERIAL.into())
 }
 
-fn box_text(sid: u64, side_ids: &[u64], lo: [f64; 3], hi: [f64; 3], top: &str, nl: &str) -> String {
+pub fn box_text(sid: u64, side_ids: &[u64], lo: [f64; 3], hi: [f64; 3], top: &str, nl: &str) -> String {
     let [x0, y0, z0] = lo.map(num);
     let [x1, y1, z1] = hi.map(num);
     let sides = [

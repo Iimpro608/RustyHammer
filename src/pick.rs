@@ -26,6 +26,10 @@ pub struct Hit {
 const LEAF: usize = 4;
 
 impl Bvh {
+    pub fn tris(&self) -> &[[Vec3; 3]] {
+        &self.tris
+    }
+
     pub fn new(mut tris: Vec<[Vec3; 3]>) -> Bvh {
         let mut nodes = Vec::with_capacity(tris.len() / LEAF * 2 + 1);
         if tris.is_empty() {

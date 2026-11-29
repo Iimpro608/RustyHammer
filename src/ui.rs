@@ -172,6 +172,8 @@ pub struct UiState {
     /// Why nothing can be put under the brush where it stands, and where that was looked up.
     pub foliage_block: Option<&'static str>,
     pub foliage_kit_name: Option<String>,
+    pub populate: Option<foliage::PopUi>,
+    pub populate_view: serde_json::Value,
     foliage_probe_at: Option<(Vec3, f32, Option<&'static str>)>,
     erase_layers: HashSet<Layer>,
     erase_radius: f32,
@@ -257,6 +259,8 @@ impl UiState {
             foliage_erasing: false,
             foliage_block: None,
             foliage_kit_name: None,
+            populate: None,
+            populate_view: serde_json::Value::Null,
             foliage_probe_at: None,
             erase_layers: [Layer::Trees, Layer::Plants, Layer::Rocks].into_iter().collect(),
             erase_radius: 192.0,
@@ -1413,7 +1417,15 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     }
     if ui.tool.is_brush() {
         if let Some((p, n)) = ui.hit {
-            if ui.tool == Tool::Foliage {
+            if ui.tool == Tool::Foliage && ui.populate.is_some() {
+                // «Заселить»: the rectangle being dragged
+                if let Some((a, b)) = ui.populate.as_ref().and_then(|x| x.drag) {
+                    let y = a.y.max(b.y) + 12.0;
+                    let c = Color::srgb(0.95, 0.85, 0.35);
+                    let pts = [Vec3::new(a.x, y, a.z), Vec3::new(b.x, y, a.z), Vec3::new(b.x, y, b.z), Vec3::new(a.x, y, b.z), Vec3::new(a.x, y, a.z)];
+                    gizmos.linestrip(pts, c);
+                }
+            } else if ui.tool == Tool::Foliage {
                 // the same look as the terrain brush: a ring on the ground, a fainter one at half, a tick up
                 let c = if ui.foliage_erasing || ui.foliage_block.is_some() { Color::srgb(1.0, 0.45, 0.4) } else { Color::srgb(0.5, 0.95, 0.5) };
                 for (ring, a) in [(&ui.foliage_ring.0, 1.0), (&ui.foliage_ring.1, 0.45)] {
@@ -2684,15 +2696,49 @@ pub fn hidden_tip() -> &'static str {
 }
 
 /// «Растения»: paint while the button is held, Shift erases, Alt+click takes the model under the cursor.
+/// «Заселить» with the rectangle area: press on the ground, drag, release.
+fn populate_input(world: &mut World, hit: Option<(Vec3, Vec3)>, over_ui: bool, buttons: &ButtonInput<MouseButton>) {
+    {
+        let mut u = world.resource_mut::<UiState>();
+        u.foliage_ring = Default::default();
+        u.foliage_block = None;
+    }
+    let mut u = world.resource_mut::<UiState>();
+    let Some(p) = u.populate.as_mut() else { return };
+    if p.area != crate::populate::AreaKind::Rect {
+        p.drag = None;
+        return;
+    }
+    match (p.drag, hit) {
+        (None, Some((at, _))) if buttons.just_pressed(MouseButton::Left) && !over_ui => p.drag = Some((at, at)),
+        (Some((a, _)), Some((at, _))) if buttons.pressed(MouseButton::Left) => p.drag = Some((a, at)),
+        _ => {}
+    }
+    if buttons.just_released(MouseButton::Left) {
+        if let Some((a, b)) = p.drag.take() {
+            let (sa, sb) = (to_source(a), to_source(b));
+            if (sa[0] - sb[0]).abs() >= 64.0 && (sa[1] - sb[1]).abs() >= 64.0 {
+                p.rect = Some([sa[0].min(sb[0]).round(), sa[1].min(sb[1]).round(), sa[0].max(sb[0]).round(), sa[1].max(sb[1]).round()]);
+            }
+        }
+    }
+}
+
 fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, shift: bool, alt: bool) {
     {
         let presets = world.resource::<crate::foliage::Presets>().list.clone();
         let tally = world.resource::<crate::foliage::StrokeTally>().clone();
         let have = crate::foliage::static_count(world.resource::<editor::Editor>());
+        let pv = crate::populate::summary(world, false);
         let mut u = world.resource_mut::<UiState>();
+        u.populate_view = pv;
         u.foliage_presets = presets;
         u.foliage_live = (tally, have);
         u.foliage_erasing = shift;
+    }
+    if world.resource::<UiState>().populate.is_some() {
+        populate_input(world, hit, over_ui, buttons);
+        return;
     }
     let ring = hit.map(|(p, _)| {
         let r = world.resource::<UiState>().foliage.radius;

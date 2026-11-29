@@ -134,6 +134,12 @@ pub fn vtf_path(name: &str) -> String {
     if n.starts_with("materials/") { format!("{n}.vtf") } else { format!("materials/{n}.vtf") }
 }
 
+/// One parameter of a material, as written (patches and includes followed).
+pub fn param(vfs: &Vfs, name: &str, key: &str) -> Option<String> {
+    let (_, params) = load_vmt(vfs, &vmt_path(name), 0)?;
+    params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(key)).and_then(|n| n.str()).map(|s| s.to_string())
+}
+
 pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     let path = vmt_path(name);
     let mut d = MatDesc { tint: [1.0; 3], alpha: 1.0, ..Default::default() };

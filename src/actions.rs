@@ -189,6 +189,10 @@ pub enum Action {
         #[serde(default)]
         offset: Option<[f32; 3]>,
     },
+    /// Copies of the things set where the items say (Source), as one undo step; the originals stay.
+    CopyTo {
+        items: Vec<TfItem>,
+    },
     /// A row: `count` copies of the things, each `step` (Source units) further on, as one undo step.
     Row {
         #[serde(default)]
@@ -790,7 +794,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1294,22 +1298,28 @@ fn val_str(v: &Value) -> String {
     }
 }
 
-fn model_static(world: &mut World, model: &str) -> Result<bool, String> {
+/// Whether the model may be a prop_static, and whether it may only be a physics prop.
+fn model_static(world: &mut World, model: &str) -> Result<(bool, bool), String> {
     let info = editor::model_info(world, model).ok_or_else(|| format!("{model}: not found"))?;
     if !info.ok {
         return Err(format!("{model}: {}", info.error.unwrap_or_else(|| "cannot be loaded".into())));
     }
-    Ok(info.static_prop)
+    Ok((info.static_prop, info.physics_only))
 }
 
-/// The class a prop of this model may use; asking for prop_static on a model without $staticprop is refused.
+/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
+/// vbsp keeps for physics only, is refused.
 pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
-    let st = model_static(world, model)?;
+    let (st, phys) = model_static(world, model)?;
     match wanted {
         Some("prop_static") if !st => Err(format!(
             "{model} has no $staticprop: as prop_static it would stand in its bind pose in game; use prop_dynamic"
         )),
+        Some("prop_static") if phys => Err(format!(
+            "{model} is a physics model (prop_data): vbsp deletes it as prop_static; use prop_physics"
+        )),
         Some(c) => Ok(c.to_string()),
+        None if phys => Ok("prop_physics".to_string()),
         None => Ok(if st { "prop_static" } else { "prop_dynamic" }.to_string()),
     }
 }
@@ -1900,6 +1910,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(r)
         })(),
         Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
+        Action::CopyTo { items } => crate::kit::copy_to(world, &items),
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();

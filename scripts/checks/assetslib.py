@@ -3,6 +3,10 @@ under scratchpad/sbassets, a small test map with its own project, driven through
 events, stopped by its own PID."""
 import glob, json, os, shutil, socket, struct, subprocess, sys, time, zlib
 
+# python -I ignores PYTHONIOENCODING; the checks print Russian names
+sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = SB + '/sbassets'
 SHOTS = W + '/shots'
@@ -108,6 +112,13 @@ def box(x1, y1, z1, x2, y2, z2, mat, sid):
 
 
 WALL = 'BRICK/BRICKWALL001A'
+
+
+def only_kit(ed, name, models):
+    """The one set `name` with these models: sets left by other checks go, so «Строить из набора» opens this one."""
+    for k in list(ed.call(cmd='kit') or {}):
+        ed.call(cmd='kit', name=k, delete=True)
+    ed.call(cmd='kit', name=name, add=models)
 
 
 def make_map(name='rhtest', extra='', roof=True):

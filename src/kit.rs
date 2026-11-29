@@ -148,7 +148,7 @@ pub fn add(app: &mut App) {
     // seen through the pieces: the seam is where two of them touch
     app.insert_gizmo_config(KitLines, GizmoConfig { depth_bias: -1.0, line: GizmoLineConfig { width: 2.5, ..default() }, ..default() });
     app.add_systems(Update, draw);
-    app.add_systems(bevy_egui::EguiPrimaryContextPass, row_handles);
+    app.add_systems(bevy_egui::EguiPrimaryContextPass, (row_handles, crate::ui::kitbar::strip));
 }
 
 // ------------------------------------------------------------------------------------------ rows
@@ -179,6 +179,37 @@ pub fn row(world: &mut World, ids: &Option<Vec<u64>>, step: [f32; 3], count: u32
     }
     let r = crate::actions::edited(world, "Ряд", states)?;
     world.resource_mut::<crate::editor::Selection>().ids = last.into_iter().collect();
+    Ok(r)
+}
+
+/// Copies of things set where the items say, as one undo step; the originals stay. The copies end up selected.
+pub fn copy_to(world: &mut World, items: &[crate::actions::TfItem]) -> crate::actions::ActionResult {
+    if items.is_empty() {
+        return Err("нечего копировать".into());
+    }
+    let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
+    crate::actions::target_ids(world, &Some(ids))?;
+    let mut states = Vec::new();
+    let mut made = Vec::new();
+    for it in items {
+        let mut e = crate::editor::clone_for_copy(&crate::actions::get_ent(world, it.id));
+        let mut tf = crate::editor::ent_transform(&e);
+        if let Some(o) = it.origin {
+            tf.translation = Vec3::from_array(crate::scene::to_bevy32(o));
+        }
+        if let Some(a) = it.angles {
+            tf.rotation = crate::scene::angles_to_quat(a[0], a[1], a[2]);
+        }
+        crate::editor::set_transform(&mut e, &tf);
+        if let Some(a) = it.angles {
+            e.set("angles", crate::doc::fmt_vec3(a));
+        }
+        let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
+        made.push(nid);
+        states.push((nid, Some(e)));
+    }
+    let r = crate::actions::edited(world, "Копия", states)?;
+    world.resource_mut::<crate::editor::Selection>().ids = made.into_iter().collect();
     Ok(r)
 }
 

@@ -97,14 +97,14 @@ for size in (1.0, 1.5):
                 side_drag(i, f'{tag} after Z')
         undo_to(base)
 
-        # Alt+drag on the thing
+        # Alt pressed once the thing is in hand lifts it (Alt held at the press makes a copy instead)
         setup(i, cam)
         c = hd().get('centre')
         if c:
-            e.inp({'move': c}, {'wait': 2}, {'key_down': 'Alt'}, {'press': 'left'}, {'drag': {'to': [c[0], c[1] - 80], 'frames': 14}}, {'wait': 3}, {'key_up': 'Alt'}, {'wait': 2}, {'release': 'left'}, frames=8)
+            e.inp({'move': c}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'key_down': 'Alt'}, {'drag': {'to': [c[0], c[1] - 80], 'frames': 14}}, {'wait': 3}, {'key_up': 'Alt'}, {'wait': 2}, {'release': 'left'}, frames=8)
             e.settle(6)
             dz = z(i) - z0
-            e.check(dz > 30, f'{tag}: Alt+drag lifts, even when Alt is let go before the button ({dz:+.0f})')
+            e.check(dz > 30, f'{tag}: Alt in the drag lifts, even when Alt is let go before the button ({dz:+.0f})')
             if dz > 30:
                 side_drag(i, f'{tag} after Alt')
         undo_to(base)

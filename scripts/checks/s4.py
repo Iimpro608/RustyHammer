@@ -14,15 +14,18 @@ try:
     e.click('start:wf', frames=10)
     e.wait_loaded()
     e.settle(30)
+    if e.ui().get('tour'):
+        e.key('Escape')
     print(e.shot('opened'))
     st = e.call(cmd='status')
     check(st.get('loaded') and 'rp_widowsfield_a1' in (st.get('file') or ''), f"working copy opened from the start screen: {st.get('file')}")
     for _ in range(30):
-        if e.rect('status:limits') and e.rect('light:mode'):
+        if e.rect('status:limits'):
             break
         e.settle(10)
     check(e.rect('status:limits') is not None, 'limits chip present')
-    check(e.rect('light:mode') is not None, 'light bar present')
+    # «Простой» shows the light bar only while game light is on
+    check(e.rect('light:mode') is None, 'simple layout, flat light: no light bar')
     e.click('status:limits', frames=8)
     print(e.shot('limits'))
     e.call(cmd='limits', open=False)

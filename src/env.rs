@@ -152,7 +152,7 @@ fn want(world: &mut World) -> View {
         game,
         sky: has_map && (game || st.sky),
         moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
-        moon_short: world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.quality <= 1),
+        moon_short: world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow() && l.quality <= 1),
     }
 }
 

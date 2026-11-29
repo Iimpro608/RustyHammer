@@ -58,7 +58,7 @@ enum Seg {
 }
 
 /// Where a brush lives: the world, an entity of the file, or a brush entity made for it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SolidOwner {
     World,
     Entity(u64),
@@ -416,7 +416,6 @@ impl Doc {
         self.solids.get(&id).and_then(|s| s.cur.as_deref())
     }
 
-    #[cfg(test)]
     pub fn solid_orig(&self, id: u64) -> Option<&str> {
         self.solids.get(&id).and_then(|s| s.orig.as_deref())
     }
@@ -432,6 +431,15 @@ impl Doc {
             SolidOwner::Entity(id) => self.slots.get(id).and_then(|s| s.cur.as_ref()).map(|e| e.kv.clone()),
             SolidOwner::New { kv, .. } => Some(kv.clone()),
         }
+    }
+
+    /// Fingerprint of the file text the document was read from (FNV-1a): changes with every save.
+    pub fn base_hash(&self) -> u64 {
+        self.text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    pub fn has_slot(&self, id: u64) -> bool {
+        self.slots.contains_key(&id)
     }
 
     /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
@@ -509,6 +517,7 @@ impl Doc {
     fn splices(&self) -> Vec<(usize, usize, String)> {
         let mut v: Vec<(usize, usize, String)> = Vec::new();
         let mut world_add = String::new();
+        let mut ent_add: BTreeMap<u64, String> = BTreeMap::new();
         for s in self.solids.values() {
             match (&s.range, &s.owner) {
                 (Some(r), _) if s.orig != s.cur => v.push((r.start, r.end, s.cur.clone().unwrap_or_default())),
@@ -517,7 +526,24 @@ impl Doc {
                         world_add.push_str(t);
                     }
                 }
+                // a brush brought back into a brush entity of the file (undo after save)
+                (None, SolidOwner::Entity(e)) => {
+                    if let Some(t) = &s.cur {
+                        ent_add.entry(*e).or_default().push_str(t);
+                    }
+                }
                 _ => {}
+            }
+        }
+        for (e, t) in ent_add {
+            let range = self.segs.iter().find_map(|s| match s {
+                Seg::Entity { range, id } if *id == e => Some(range.clone()),
+                _ => None,
+            });
+            if let Some(r) = range {
+                if let Some(close) = self.text[r.clone()].rfind('}') {
+                    v.push((r.start + close, r.start + close, t));
+                }
             }
         }
         if let (false, Some(at)) = (world_add.is_empty(), self.world_close) {
@@ -567,11 +593,11 @@ impl Doc {
     fn emptied(&self, id: u64) -> bool {
         let mut any = false;
         for s in self.solids.values() {
-            if s.owner == SolidOwner::Entity(id) && s.range.is_some() {
+            if s.owner == SolidOwner::Entity(id) {
                 if s.cur.is_some() {
                     return false;
                 }
-                any = true;
+                any |= s.range.is_some();
             }
         }
         any
@@ -737,6 +763,35 @@ mod tests {
         d.put_solid(10, d.solid_orig(10).map(|s| s.to_string())).unwrap();
         assert_eq!(d.render(), SAMPLE);
         assert!(!d.is_dirty());
+    }
+
+    #[test]
+    fn brush_back_after_save() {
+        let two = SAMPLE.replace("		\"id\" \"10\"
+	}
+", "		\"id\" \"10\"
+	}
+	solid
+	{
+		\"id\" \"11\"
+	}
+");
+        let mut d = Doc::from_text("x.vmf".into(), two.clone()).unwrap();
+        let (t2, t11) = (d.solid(2).unwrap().to_string(), d.solid(11).unwrap().to_string());
+        d.put_solid(2, None).unwrap();
+        d.put_solid(11, None).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        assert!(d.solid_owner(11).is_none() && d.has_slot(9));
+        // undo of the delete after the save: both come back where they were
+        d.add_solid(11, t11, SolidOwner::Entity(9)).unwrap();
+        d.add_solid(2, t2, SolidOwner::World).unwrap();
+        let out = d.render();
+        let e9 = out.find("\"id\" \"9\"").unwrap();
+        let cams = out.find("cameras").unwrap();
+        assert!(out[e9..cams].contains("\"id\" \"11\""), "{out}");
+        let w = out.find("world").unwrap();
+        assert!(out[w..out.find("entity").unwrap()].contains("\"id\" \"2\""));
     }
 
     #[test]

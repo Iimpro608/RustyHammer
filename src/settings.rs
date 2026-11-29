@@ -62,6 +62,14 @@ pub struct Settings {
     pub simple: bool,
     /// Command ids pinned to the tool strip from «Ещё инструменты».
     pub pinned: Vec<String>,
+    /// Multiplier on the move and turn handles, drawn size and grab area alike.
+    pub handle_size: f32,
+    /// The layer switches stay on screen as a small window.
+    pub layers_pinned: bool,
+    /// Problem kinds (codes) the owner said are not problems.
+    pub problems_ignored_kinds: Vec<String>,
+    /// Single things whose problems are not counted, as "id:kind".
+    pub problems_ignored: Vec<String>,
 }
 
 impl Default for Settings {
@@ -95,6 +103,10 @@ impl Default for Settings {
             take_along: true,
             simple: true,
             pinned: Vec::new(),
+            handle_size: 1.0,
+            layers_pinned: false,
+            problems_ignored_kinds: Vec::new(),
+            problems_ignored: Vec::new(),
         }
     }
 }
@@ -128,6 +140,7 @@ impl Settings {
         self.ui_scale = self.ui_scale.clamp(0.75, 2.0);
         self.autosave_min = self.autosave_min.clamp(1, 60);
         self.marker_size = self.marker_size.clamp(0.5, 2.5);
+        self.handle_size = self.handle_size.clamp(0.75, 2.0);
         self.marker_range = self.marker_range.clamp(500.0, 20000.0);
         self.background_fps = self.background_fps.min(144);
         self.vary_yaw = self.vary_yaw.clamp(0.0, 180.0);

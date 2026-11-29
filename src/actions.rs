@@ -661,6 +661,9 @@ pub struct UiReq {
     pub problems_off: Option<Vec<String>>,
     #[serde(default)]
     pub confirm_delete: Option<bool>,
+    /// Draws the grab areas of the handles and where the last press landed.
+    #[serde(default)]
+    pub debug_hits: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -749,6 +752,10 @@ pub struct Actions {
     pub tool_req: Option<ToolReq>,
     pub warmup: Duration,
     pub build: Option<BuildState>,
+    /// «Сохранить и выйти»: quit once the save is written and recorded, stay if it fails.
+    pub quit_after_save: bool,
+    /// A model replacement went through: the catalogue leaves replacement mode.
+    pub replace_done: bool,
     pub crash_test: bool,
     pub ui_req: Vec<UiReq>,
     /// What the interface showed last frame, for the `ui` command.
@@ -770,14 +777,14 @@ enum Job {
 }
 
 enum ScriptKind {
-    Save { written: Value },
+    Save { written: Value, forget: Vec<String> },
     Open { path: PathBuf },
 }
 
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, last_ui: None, report: None, tool_req: None, warmup, build: None, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -975,7 +982,8 @@ fn status(world: &mut World) -> Value {
         let h = world.resource::<History>();
         let sel = world.resource::<Selection>();
         v["file"] = json!(ed.doc.path.display().to_string());
-        v["unsaved"] = json!(ed.revision != ed.saved_revision || ed.doc.is_dirty());
+        v["unsaved"] = json!(ed.revision != ed.saved_revision || ed.needs_save());
+        v["unrecorded"] = json!(ed.unrecorded);
         v["changed_entities"] = json!(ed.doc.changed_ids().len());
         v["changed_brushes"] = json!(ed.doc.changed_solids().len());
         v["undo"] = json!(h.undo.len());
@@ -1008,7 +1016,7 @@ fn status(world: &mut World) -> Value {
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
     v["minimap"] = world.resource::<crate::minimap::Minimap>().json();
     if let Some(r) = world.get_resource::<crate::Restore>() {
-        v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.states.len()});
+        v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
     }
     v["log"] = json!(crate::log::path().display().to_string());
     v
@@ -1253,7 +1261,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             return Some(Job::WindowShot { pending: p, path, started: Instant::now(), frames: 0, captured: Arc::new(Mutex::new(false)) });
         }
         Action::Open { path, fresh, force } => {
-            let dirty = world.get_resource::<Editor>().map(|e| e.doc.is_dirty()).unwrap_or(false);
+            let dirty = world.get_resource::<Editor>().map(|e| e.needs_save()).unwrap_or(false);
             if dirty && !force {
                 Err("there are unsaved changes: save first, or pass force".into())
             } else {
@@ -1292,11 +1300,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::ImportVmf(r) => crate::app::history::import(world, r),
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
-            Ok(Some((written, proc))) => {
-                return Some(Job::Script { pending: p, proc, kind: ScriptKind::Save { written } });
+            Ok(Some((written, proc, forget))) => {
+                return Some(Job::Script { pending: p, proc, kind: ScriptKind::Save { written, forget } });
             }
             Ok(None) => Ok(json!({"saved": true})),
-            Err(e) => Err(e),
+            Err(e) => {
+                world.resource_mut::<Actions>().quit_after_save = false;
+                Err(e)
+            }
         },
         Action::Build { install } => build(world, install),
         Action::List { query, layer, mine, class, model, min, max, selected, limit, expr } => (|| {
@@ -1501,9 +1512,33 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Set { ids, model, skin, class, kv } => (|| {
             let ids = target_ids(world, &ids)?;
             let model = model.map(|m| crate::vfs::normalize(&m));
+            // a new model alone is a replacement: props only, class and skin follow the model
+            let replace = model.is_some() && class.is_none() && kv.is_none();
+            let mut skipped = Vec::new();
             let mut states = Vec::new();
             for id in &ids {
                 let mut e = get_ent(world, *id);
+                if replace {
+                    if scene::prop_model(&e).is_none() {
+                        skipped.push(*id);
+                        continue;
+                    }
+                    let m = model.clone().unwrap_or_default();
+                    if e.class().eq_ignore_ascii_case("prop_static") {
+                        let c = prop_class(world, &m, None)?;
+                        if c != "prop_static" {
+                            e.set("classname", c);
+                            editor::fix_scale_key(&mut e);
+                        }
+                    }
+                    if skin.is_none() {
+                        let have: usize = e.get("skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                        let skins = editor::model_info(world, &m).map(|i| i.skins).unwrap_or(1);
+                        if have >= skins {
+                            e.set("skin", "0".to_string());
+                        }
+                    }
+                }
                 let before = (e.class().to_ascii_lowercase(), e.get("model").map(|m| m.to_ascii_lowercase()));
                 if let Some(m) = &model {
                     e.set("model", m.clone());
@@ -1541,7 +1576,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
                 states.push((*id, Some(e)));
             }
-            edited(world, "Свойства", states)
+            if replace && states.is_empty() {
+                return Err(format!("nothing to replace: the selection has no props ({} other things skipped)", skipped.len()));
+            }
+            let mut r = edited(world, if replace { "Замена модели" } else { "Свойства" }, states)?;
+            if replace {
+                r["skipped"] = json!(skipped);
+                world.resource_mut::<Actions>().replace_done = true;
+                if !skipped.is_empty() {
+                    world.resource_mut::<Actions>().report = Some(Report { title: "Модель заменена".into(), lines: vec![], warnings: vec![format!("Пропущено не-моделей: {} (свет, звуки и т. п.)", skipped.len())], error: false });
+                }
+            }
+            Ok(r)
         })(),
         Action::Transform { items } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
@@ -1715,7 +1761,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let redo = matches!(p.action, Action::Redo);
             match editor::undo(world, redo) {
                 Some(label) => Ok(json!({"done": label, "undo": world.resource::<History>().undo.len(), "redo": world.resource::<History>().redo.len()})),
-                None => Err(if redo { "nothing to redo" } else { "nothing to undo" }.into()),
+                None => Err(world.resource_mut::<History>().failed.take().unwrap_or_else(|| if redo { "nothing to redo" } else { "nothing to undo" }.into())),
             }
         }
         Action::Focus { ids } => (|| {
@@ -1884,8 +1930,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Restore { apply } => (|| {
             let r = world.remove_resource::<crate::Restore>().ok_or("no autosave is waiting to be restored")?;
             if apply {
-                let n = r.states.len();
-                editor::apply(world, "Восстановление автокопии", r.states)?;
+                let n = r.count();
+                editor::apply_mixed(world, "Восстановление автокопии", r.states, r.solids)?;
                 crate::wlog!("автокопия восстановлена: {} изменений", n);
                 Ok(json!({"restored": n}))
             } else {
@@ -2021,7 +2067,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Some(n) => match crate::cmds::by_id(&n) {
                 None => Err(format!("no command {n}; `run` without name lists them")),
                 Some(d) => {
-                    let (ready, sel, props) = crate::cmds::counts(world);
+                    let (ready, sel, props) = crate::cmds::counts_for(world, d.cmd);
                     if !crate::cmds::enabled(d.cmd, ready, sel, props) {
                         Err(format!("{n} needs {}", crate::cmds::need_text(d.need)))
                     } else if crate::ui::ui_command(world, d.cmd) {
@@ -2204,7 +2250,7 @@ fn tags_cmd(world: &mut World, model: Option<String>, tag: Option<String>, on: b
 }
 
 /// Writes the working copy and starts the edits recording; `None` when a copy was written elsewhere.
-fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc)>, String> {
+fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc, Vec<String>)>, String> {
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let python = paths.python.clone();
@@ -2239,15 +2285,23 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc)
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
-    let forget = crate::brushes::take_forget(world).join(",");
+    let taken = crate::brushes::take_forget(world);
+    let forget = taken.join(",");
     let mut args = vec!["save"];
     if !forget.is_empty() {
         args.push("--forget");
         args.push(&forget);
     }
-    let proc = owner::spawn(&python, &script, &args)?;
+    let proc = match owner::spawn(&python, &script, &args) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::brushes::restore_forget(world, taken);
+            world.resource_mut::<Editor>().unrecorded = Some(e.clone());
+            return Err(e);
+        }
+    };
     let written = json!({"file": edit_vmf.display().to_string(), "bytes": bytes, "changed_entities": changed, "changed_brushes": changed_brushes, "backup": backup.map(|b| b.display().to_string())});
-    Ok(Some((written, proc)))
+    Ok(Some((written, proc, taken)))
 }
 
 fn build(world: &mut World, install: bool) -> ActionResult {
@@ -2356,9 +2410,20 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
             let lines = proc.lines();
             let code = proc.exit().unwrap_or(-1);
             match kind {
-                ScriptKind::Save { written } => {
+                ScriptKind::Save { written, forget } => {
                     let (summary, warnings) = owner::save_summary(&lines);
                     let ok = code == 0;
+                    let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
+                    if ok {
+                        world.resource_mut::<Editor>().unrecorded = None;
+                        if quit {
+                            world.resource_mut::<Actions>().push(Action::Quit);
+                        }
+                    } else {
+                        // keep the forget list and the unsaved state, so the next save retries all of it
+                        crate::brushes::restore_forget(world, forget);
+                        world.resource_mut::<Editor>().unrecorded = Some(lines.last().cloned().unwrap_or_else(|| format!("edits.py exit {code}")));
+                    }
                     world.resource_mut::<Actions>().report = Some(Report {
                         title: if ok { "Сохранено".into() } else { "Файл записан, но запись правок не прошла".into() },
                         lines: summary.clone(),

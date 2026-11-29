@@ -146,6 +146,13 @@ pub struct Restore {
     pub file: PathBuf,
     pub age_min: u64,
     pub states: Vec<(u64, Option<doc::Ent>)>,
+    pub solids: Vec<doc::SolidState>,
+}
+
+impl Restore {
+    pub fn count(&self) -> usize {
+        self.states.len() + self.solids.len()
+    }
 }
 
 /// What the crash path needs to write the autosave without the world: the file the document was read
@@ -661,7 +668,7 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new() });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), unrecorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(History::default());
@@ -749,12 +756,31 @@ fn check_autosave(world: &mut World) {
             states.push((id, None));
         }
     }
-    if states.is_empty() {
+    // brushes, with the entity each one belongs to; a brush entity the working copy lacks comes as a new one
+    let mut solids: Vec<doc::SolidState> = Vec::new();
+    for (id, owner) in auto.solids() {
+        let text = auto.solid(id).map(str::to_string);
+        if ed.doc.solid(id).map(str::to_string) == text {
+            continue;
+        }
+        let owner = match owner {
+            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default() },
+            o => o.clone(),
+        };
+        solids.push((id, text, owner));
+    }
+    let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
+    for (id, owner) in ed.doc.solids() {
+        if !auto_solids.contains(&id) {
+            solids.push((id, None, owner.clone()));
+        }
+    }
+    if states.is_empty() && solids.is_empty() {
         return;
     }
     let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
-    wlog!("найдена автокопия новее рабочей копии: {} ({} изменений)", file.display(), states.len());
-    world.insert_resource(Restore { file, age_min, states });
+    wlog!("найдена автокопия новее рабочей копии: {} ({} вещей, {} брашей)", file.display(), states.len(), solids.len());
+    world.insert_resource(Restore { file, age_min, states, solids });
 }
 
 fn catalog_poll(world: &mut World) {

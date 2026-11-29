@@ -122,6 +122,10 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             row(ui, "Подсказки внизу", |ui| {
                 ui.checkbox(&mut s.hints, "").on_hover_text("Строка состояния подсказывает, что можно сделать сейчас");
             });
+            row(ui, "Стрелки перемещения", |ui| {
+                ui.add(egui::Slider::new(&mut s.handle_size, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)))
+                    .on_hover_text("Размер стрелок, квадратов и кольца у выбранного — и того, насколько близко к ним можно попасть мышью");
+            });
             row(ui, "Разброс при расстановке", |ui| {
                 ui.checkbox(&mut s.place_vary, "").on_hover_text("Каждая следующая вещь «Поставить» и Alt+щелчок — с небольшим случайным поворотом и размером");
             });

@@ -139,6 +139,9 @@ pub struct BrushSel {
     pub reach: Option<usize>,
     pub take_along: bool,
     pub carried: Vec<u64>,
+    /// The selection and take-along flag `carried` was found for. It is fixed then: a structure that
+    /// moves onto other things must not pick them up on the next step.
+    carried_key: Option<(Vec<u64>, bool)>,
     pub name: Option<String>,
     pub split_next: bool,
     last_click: Option<(Instant, u64)>,
@@ -830,8 +833,21 @@ fn update(world: &mut World) {
 pub struct BrushViewRev(u64);
 
 fn refresh_view(world: &mut World) {
-    let carried = carried(world);
-    world.resource_mut::<BrushSel>().carried = carried.clone();
+    let key = {
+        let s = world.resource::<BrushSel>();
+        (s.ids.iter().copied().collect::<Vec<u64>>(), s.take_along)
+    };
+    let carried = if world.resource::<BrushSel>().carried_key.as_ref() == Some(&key) {
+        let ed = world.resource::<Editor>();
+        world.resource::<BrushSel>().carried.iter().copied().filter(|id| ed.doc.get(*id).is_some()).collect()
+    } else {
+        carried(world)
+    };
+    {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.carried = carried.clone();
+        s.carried_key = Some(key);
+    }
     let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
@@ -1308,6 +1324,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
             editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
             select(world, new_ids.clone(), false, new_ids.first().copied(), None);
+            {
+                // the copy carries the copies of the things, not the originals it now stands on
+                let mut s = world.resource_mut::<BrushSel>();
+                s.carried = ents.iter().map(|(id, _)| *id).collect();
+                s.carried_key = Some((s.ids.iter().copied().collect(), s.take_along));
+            }
             let mut v = info(world)?;
             v["copies"] = json!(new_ids.len());
             v["carried_copies"] = json!(ents.len());
@@ -1497,6 +1519,21 @@ pub fn info(world: &mut World) -> ActionResult {
 }
 
 /// Records to drop, passed to `edits.py save`; cleared once the save went through.
+/// Puts back a forget list whose save did not go through.
+pub fn restore_forget(world: &mut World, f: Vec<String>) {
+    if f.is_empty() {
+        return;
+    }
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+        for x in f {
+            if !b.forget.contains(&x) {
+                b.forget.push(x);
+            }
+        }
+        b.rev += 1;
+    }
+}
+
 pub fn take_forget(world: &mut World) -> Vec<String> {
     let Some(mut b) = world.get_resource_mut::<Brushes>() else { return vec![] };
     let f = std::mem::take(&mut b.forget);

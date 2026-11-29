@@ -1,8 +1,9 @@
 //! Move and turn handles over the 3D view, and dragging a thing straight by its body.
 //!
 //! The handles are drawn by egui above the markers and keep one size on screen. Their hit areas are wider
-//! than what is drawn, and a press on them always beats picking in the world. Positions here are window
-//! pixels (logical); egui draws in points, window pixels divided by the interface scale.
+//! than what is drawn, and a press on them always beats picking in the world; where grab areas meet, the
+//! part nearest the pointer wins. Positions here are window pixels (logical); egui draws in points, window
+//! pixels divided by the interface scale. Every size is also multiplied by the handle size setting.
 
 use std::collections::HashSet;
 use std::f32::consts::TAU;
@@ -19,8 +20,8 @@ use crate::MainCam;
 
 /// Arrow length, interface points.
 const ARM: f32 = 110.0;
-/// Hit radius around arrows and the ring; the drawn line is much thinner.
-const GRAB: f32 = 14.0;
+/// Grab margin around every part; the drawn line is much thinner.
+const GRAB: f32 = 18.0;
 const PLANE_LO: f32 = 30.0;
 const PLANE_HI: f32 = 56.0;
 const CENTRE: f32 = 13.0;
@@ -75,6 +76,12 @@ pub struct Handles {
     /// A press on a thing, until it is known whether it is a click or the start of a drag.
     press: Option<(Vec2, u64)>,
     pub readout: Option<(Vec2, String)>,
+    /// Handle size setting, as used for the shape this frame.
+    pub size: f32,
+    /// Draw the grab areas and the last press.
+    pub debug: bool,
+    /// Where the last left press in the 3D view landed and which part took it.
+    pub last_press: Option<(Vec2, Option<Part>)>,
 }
 
 impl Handles {
@@ -86,11 +93,12 @@ impl Handles {
     /// Where the handles are on screen, points; the bar beside the selection keeps out of it.
     pub fn screen_box(&self, zoom: f32) -> Option<egui::Rect> {
         let s = self.shape.as_ref()?;
-        let mut r = egui::Rect::from_center_size(egui::pos2(s.centre.x, s.centre.y), egui::vec2(2.0 * CENTRE, 2.0 * CENTRE));
+        let k = self.size.max(0.5);
+        let mut r = egui::Rect::from_center_size(egui::pos2(s.centre.x, s.centre.y), egui::vec2(2.0 * CENTRE * k * zoom, 2.0 * CENTRE * k * zoom));
         for p in s.tips.iter().flatten().chain(s.planes.iter().flatten().flatten()).chain(s.ring.iter()) {
             r.extend_with(egui::pos2(p.x, p.y));
         }
-        Some(egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()).expand(GRAB))
+        Some(egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()).expand(GRAB * k))
     }
 
     pub fn json(&self) -> serde_json::Value {
@@ -99,6 +107,9 @@ impl Handles {
             "hover": self.hover.map(Part::code),
             "drag": self.drag.as_ref().map(|d| d.part.code()),
             "readout": self.readout.as_ref().map(|r| r.1.clone()),
+            "size": self.size,
+            "debug": self.debug,
+            "last_press": self.last_press.map(|(p, part)| serde_json::json!({"at": [p.x, p.y], "part": part.map(Part::code)})),
             "pivot": self.shape.as_ref().map(|s| to_source(s.pivot)),
             "centre": self.shape.as_ref().map(|s| v(s.centre)),
             "tips": self.shape.as_ref().map(|s| s.tips.iter().map(|t| t.map(v)).collect::<Vec<_>>()),
@@ -235,33 +246,50 @@ fn in_quad(p: Vec2, q: &[Vec2; 4]) -> bool {
     true
 }
 
-fn hit(s: &Shape, p: Vec2, zoom: f32) -> Option<Part> {
+/// Where an arrow's grab area starts and ends on screen.
+fn arrow_span(s: &Shape, t: Vec2, k: f32) -> (Vec2, Vec2) {
+    (s.centre + (t - s.centre) * 0.22, t + (t - s.centre).normalize_or_zero() * 8.0 * k)
+}
+
+fn quad_dist(p: Vec2, q: &[Vec2; 4]) -> f32 {
+    if in_quad(p, q) {
+        return 0.0;
+    }
+    (0..4).map(|i| seg_dist(p, q[i], q[(i + 1) % 4])).fold(f32::MAX, f32::min)
+}
+
+/// The part under a window point. `k` is window pixels per handle point (interface scale times handle size).
+/// Every part reaches `GRAB` past what is drawn; where those areas overlap, the nearest drawn part wins, the
+/// centre first on a tie, then arrows, then squares.
+fn hit(s: &Shape, p: Vec2, k: f32) -> Option<Part> {
+    let grab = GRAB * k;
     if !s.ring.is_empty() {
         let d = s.ring.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f32::MAX, f32::min);
-        return (d <= GRAB * zoom).then_some(Part::Ring);
+        return (d <= grab).then_some(Part::Ring);
     }
-    if p.distance(s.centre) <= CENTRE * zoom + 2.0 {
-        return Some(Part::Centre);
-    }
-    let mut best: Option<(f32, Part)> = None;
+    let mut best: Option<(f32, u8, Part)> = None;
+    let mut offer = |d: f32, rank: u8, part: Part| {
+        if d <= grab && best.is_none_or(|b| d < b.0 || (d == b.0 && rank < b.1)) {
+            best = Some((d, rank, part));
+        }
+    };
+    // inside the centre disc or a plane square that part wins outright: the Z arrow
+    // often projects across the XY square and would otherwise steal it
+    let c = p.distance(s.centre) - CENTRE * k;
+    offer(if c <= 0.0 { -2.0 } else { c }, 0, Part::Centre);
     for (i, t) in s.tips.iter().enumerate() {
         let Some(t) = t else { continue };
-        let from = s.centre + (*t - s.centre) * 0.22;
-        let d = seg_dist(p, from, *t + (*t - s.centre).normalize_or_zero() * 6.0 * zoom);
-        if d <= GRAB * zoom && best.is_none_or(|b| d < b.0) {
-            best = Some((d, AXES[i]));
-        }
-    }
-    // on the drawn arrow the arrow wins; inside a square the square wins over the arrow's wider margin
-    if let Some(b) = best.filter(|b| b.0 <= 6.0 * zoom) {
-        return Some(b.1);
+        let (a, b) = arrow_span(s, *t, k);
+        // the drawn shaft is a few points wide: on it counts as on target
+        offer((seg_dist(p, a, b) - 4.0 * k).max(0.0), 1, AXES[i]);
     }
     for (n, q) in s.planes.iter().enumerate() {
-        if q.as_ref().is_some_and(|q| in_quad(p, q)) {
-            return Some(PLANES[n].0);
+        if let Some(q) = q {
+            let d = quad_dist(p, q);
+            offer(if d <= 0.0 { -1.0 } else { d }, 2, PLANES[n].0);
         }
     }
-    best.map(|b| b.1)
+    best.map(|b| b.2)
 }
 
 /// Closest point on the line through `o` along `a` to the ray, as a distance along `a`.
@@ -313,6 +341,9 @@ pub fn update(world: &mut World) {
     let pointer = world.resource::<crate::input::Pointer>().pos;
     let over_ui = world.resource::<UiState>().over_ui;
     let zoom = world.resource::<UiState>().zoom.max(0.1);
+    let size = world.resource::<Settings>().handle_size.clamp(0.5, 3.0);
+    world.resource_mut::<UiState>().hd.size = size;
+    let k = zoom * size;
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
     let cam = camera(world);
@@ -332,7 +363,7 @@ pub fn update(world: &mut World) {
         }
         let piv = world.resource::<UiState>().hd.drag.as_ref().map(|d| d.pivot + d.t);
         let s = match (piv.or_else(|| pivot(world)), cam.as_ref()) {
-            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, zoom),
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
             _ => None,
         };
         world.resource_mut::<UiState>().hd.shape = s;
@@ -341,11 +372,11 @@ pub fn update(world: &mut World) {
 
     let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
     let s = match (on.then(|| pivot(world)).flatten(), cam.as_ref()) {
-        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, zoom),
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
         _ => None,
     };
     let hover = match (&s, pointer, over_ui) {
-        (Some(s), Some(p), false) => hit(s, p, zoom),
+        (Some(s), Some(p), false) => hit(s, p, k),
         _ => None,
     };
     {
@@ -355,6 +386,9 @@ pub fn update(world: &mut World) {
     }
 
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
+        if let Some(p) = pointer {
+            world.resource_mut::<UiState>().hd.last_press = Some((p, hover));
+        }
         if let (Some(part), Some(r)) = (hover, ray) {
             start(world, part, r, None);
             world.resource_mut::<UiState>().press = None;
@@ -608,19 +642,57 @@ fn lighten(c: Color32) -> Color32 {
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
+/// What dragging this part does, in words for the label beside it.
+fn part_hint(p: Part) -> &'static str {
+    match p {
+        Part::X => "тянуть вдоль X",
+        Part::Y => "тянуть вдоль Y",
+        Part::Z => "поднять или опустить",
+        Part::XY => "двигать по земле",
+        Part::XZ => "двигать в стене X–Z",
+        Part::YZ => "двигать в стене Y–Z",
+        Part::Centre | Part::Body => "двигать по земле за мышью",
+        Part::Ring => "повернуть",
+    }
+}
+
+fn label(painter: &egui::Painter, at: egui::Pos2, text: &str, col: Color32, view: egui::Rect) {
+    let g = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), Color32::WHITE);
+    let mut r = egui::Rect::from_min_size(at, g.size()).expand2(egui::vec2(7.0, 3.0));
+    let dx = (view.max.x - 4.0 - r.max.x).min(0.0) + (view.min.x + 4.0 - r.min.x).max(0.0);
+    let dy = (view.max.y - 4.0 - r.max.y).min(0.0) + (view.min.y + 4.0 - r.min.y).max(0.0);
+    r = r.translate(egui::vec2(dx, dy));
+    painter.rect(r, 5.0, Color32::from_rgba_unmultiplied(20, 21, 24, 235), Stroke::new(1.5, col), egui::StrokeKind::Inside);
+    painter.galley(r.min + egui::vec2(7.0, 3.0), g, Color32::WHITE);
+}
+
 pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
     let Some(s) = &h.shape else { return };
+    let sz = h.size.max(0.5);
+    match (&h.drag, h.hover) {
+        (Some(_), _) => ctx.set_cursor_icon(egui::CursorIcon::Grabbing),
+        (None, Some(_)) => ctx.set_cursor_icon(egui::CursorIcon::Grab),
+        _ => {}
+    }
     // the ring can be wider than the view; the panels stay on top of it
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("wf_handles"))).with_clip_rect(view);
     let pt = |p: Vec2| egui::pos2(p.x / zoom, p.y / zoom);
     let active = h.drag.as_ref().map(|d| d.part).or(h.hover);
     let shadow = Color32::from_black_alpha(150);
     let c = pt(s.centre);
+    let mut hint: Option<(egui::Pos2, Color32)> = None;
     if !s.ring.is_empty() {
         let on = active == Some(Part::Ring);
         let pts: Vec<egui::Pos2> = s.ring.iter().map(|p| pt(*p)).collect();
-        painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 9.0 } else { 7.0 }, shadow)));
-        painter.add(egui::Shape::line(pts, Stroke::new(if on { 6.0 } else { 4.0 }, if on { lighten(theme::ACCENT) } else { theme::ACCENT })));
+        if on {
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(18.0 * sz, theme::ACCENT.gamma_multiply(0.25))));
+        }
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 10.0 } else { 7.0 } * sz, shadow)));
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 7.0 } else { 4.0 } * sz, if on { lighten(theme::ACCENT) } else { theme::ACCENT })));
+        if on && h.drag.is_none() {
+            let top = pts.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(c);
+            hint = Some((top + egui::vec2(10.0, -26.0), theme::ACCENT));
+        }
         if let Some(d) = h.drag.as_ref().filter(|d| d.part == Part::Ring) {
             // where the turn started and where it is now
             let n = s.ring.len() - 1;
@@ -632,7 +704,7 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
             painter.line_segment([c, at(a0)], Stroke::new(1.5, theme::TEXT_DIM));
             painter.line_segment([c, at(d.phi)], Stroke::new(2.5, theme::ACCENT));
         }
-        painter.circle_filled(c, 4.0, theme::ACCENT);
+        painter.circle_filled(c, 4.0 * sz, theme::ACCENT);
     } else {
         for (n, q) in s.planes.iter().enumerate() {
             let Some(q) = q else { continue };
@@ -640,8 +712,13 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
             let k = 3 - i - j;
             let on = active == Some(part);
             let col = COL[k];
-            let fill = if on { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 190) } else { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90) };
-            painter.add(egui::Shape::convex_polygon(q.iter().map(|p| pt(*p)).collect(), fill, Stroke::new(if on { 2.0 } else { 1.0 }, col)));
+            let fill = if on { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 200) } else { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90) };
+            let poly: Vec<egui::Pos2> = q.iter().map(|p| pt(*p)).collect();
+            painter.add(egui::Shape::convex_polygon(poly.clone(), fill, Stroke::new(if on { 3.0 } else { 1.0 }, if on { Color32::WHITE } else { col })));
+            if on && h.drag.is_none() {
+                let mid = poly.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0;
+                hint = Some((mid.to_pos2() + egui::vec2(16.0, -10.0), col));
+            }
         }
         let mut order: Vec<usize> = (0..3).filter(|i| s.tips[*i].is_some()).collect();
         // the active arrow last, on top
@@ -651,19 +728,41 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
             let dir = (tip - c).normalized();
             let on = active == Some(AXES[i]);
             let col = if on { lighten(COL[i]) } else { COL[i] };
-            let w = if on { 6.0 } else { 4.5 };
-            let cone = 17.0;
-            let from = c + dir * (CENTRE + 3.0);
+            let w = if on { 8.0 } else { 4.5 } * sz;
+            let cone = 17.0 * sz;
+            let from = c + dir * (CENTRE + 3.0) * sz;
             let base = tip - dir * cone;
+            if on {
+                // a soft wide glow so the grabbed arrow cannot be mistaken
+                painter.line_segment([from, tip], Stroke::new(w + 14.0 * sz, COL[i].gamma_multiply(0.3)));
+            }
             painter.line_segment([from, base], Stroke::new(w + 3.0, shadow));
             painter.line_segment([from, base], Stroke::new(w, col));
-            let side = egui::vec2(-dir.y, dir.x) * (if on { 8.5 } else { 7.0 });
+            let side = egui::vec2(-dir.y, dir.x) * (if on { 10.0 } else { 7.0 }) * sz;
             let tri = vec![tip + dir * 1.5, base + side * 1.25, base - side * 1.25];
             painter.add(egui::Shape::convex_polygon(tri.clone(), shadow, Stroke::NONE));
             painter.add(egui::Shape::convex_polygon(vec![tip, base + side, base - side], col, Stroke::NONE));
+            let letter = ["X", "Y", "Z"][i];
+            painter.text(tip + dir * 11.0 * sz, egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(12.0 * sz.max(1.0)), if on { Color32::WHITE } else { col });
+            if on && h.drag.is_none() {
+                hint = Some((tip + dir * 18.0 * sz + egui::vec2(4.0, -8.0), COL[i]));
+            }
         }
         let on = active == Some(Part::Centre) || active == Some(Part::Body);
-        painter.circle(c, CENTRE, if on { theme::ACCENT } else { Color32::from_rgba_unmultiplied(20, 21, 24, 200) }, Stroke::new(2.5, if on { Color32::WHITE } else { Color32::from_gray(225) }));
+        if on {
+            painter.circle_filled(c, (CENTRE + 7.0) * sz, theme::ACCENT.gamma_multiply(0.3));
+        }
+        painter.circle(c, CENTRE * sz, if on { theme::ACCENT } else { Color32::from_rgba_unmultiplied(20, 21, 24, 200) }, Stroke::new(2.5, if on { Color32::WHITE } else { Color32::from_gray(225) }));
+        if active == Some(Part::Centre) && h.drag.is_none() {
+            hint = Some((c + egui::vec2(18.0, -30.0) * sz, theme::ACCENT));
+        }
+    }
+    if let (Some((at, col)), Some(part)) = (hint, h.hover) {
+        let lp = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wf_handles_hint")));
+        label(&lp, at, part_hint(part), col, view);
+    }
+    if h.debug {
+        paint_debug(ctx, h, s, zoom, view);
     }
     if let Some((p, text)) = &h.readout {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wf_handles_readout")));
@@ -678,5 +777,99 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
         let r = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(8.0, 4.0));
         painter.rect_filled(r, 5.0, Color32::from_rgba_unmultiplied(20, 21, 24, 235));
         painter.galley(at, galley, theme::TEXT);
+    }
+}
+
+/// The grab areas as they are tested, and the last press with the part it went to.
+fn paint_debug(ctx: &egui::Context, h: &Handles, s: &Shape, zoom: f32, view: egui::Rect) {
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wf_handles_debug"))).with_clip_rect(view);
+    let k = zoom * h.size.max(0.5);
+    let pt = |v: Vec2| egui::pos2(v.x / zoom, v.y / zoom);
+    let grab = GRAB * k / zoom;
+    let zone = |c: Color32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 60);
+    if !s.ring.is_empty() {
+        p.add(egui::Shape::line(s.ring.iter().map(|v| pt(*v)).collect(), Stroke::new(2.0 * grab, zone(theme::ACCENT))));
+    } else {
+        p.circle_filled(pt(s.centre), CENTRE * k / zoom + grab, zone(Color32::WHITE));
+        for (i, t) in s.tips.iter().enumerate() {
+            let Some(t) = t else { continue };
+            let (a, b) = arrow_span(s, *t, k);
+            let r = grab + 4.0 * k / zoom;
+            p.line_segment([pt(a), pt(b)], Stroke::new(2.0 * r, zone(COL[i])));
+            p.circle_filled(pt(a), r, zone(COL[i]));
+            p.circle_filled(pt(b), r, zone(COL[i]));
+        }
+        for (n, q) in s.planes.iter().enumerate() {
+            let Some(q) = q else { continue };
+            let (_, i, j) = PLANES[n];
+            let col = COL[3 - i - j];
+            let poly: Vec<egui::Pos2> = q.iter().map(|v| pt(*v)).collect();
+            let mut ring = poly.clone();
+            ring.push(poly[0]);
+            p.add(egui::Shape::line(ring, Stroke::new(2.0 * grab, zone(col))));
+        }
+    }
+    if let Some((at, part)) = h.last_press {
+        let q = pt(at);
+        let col = if part.is_some() { Color32::from_rgb(120, 255, 140) } else { Color32::from_rgb(255, 120, 120) };
+        p.line_segment([q - egui::vec2(9.0, 0.0), q + egui::vec2(9.0, 0.0)], Stroke::new(2.0, col));
+        p.line_segment([q - egui::vec2(0.0, 9.0), q + egui::vec2(0.0, 9.0)], Stroke::new(2.0, col));
+        p.text(q + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, part.map(Part::code).unwrap_or("мимо"), egui::FontId::monospace(12.0), col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// X to the right, Y up the screen, Z drawn short towards the eye.
+    fn flat() -> Shape {
+        let c = Vec2::new(500.0, 500.0);
+        let sq = |ax: Vec2, ay: Vec2| [c + ax * PLANE_LO + ay * PLANE_LO, c + ax * PLANE_HI + ay * PLANE_LO, c + ax * PLANE_HI + ay * PLANE_HI, c + ax * PLANE_LO + ay * PLANE_HI];
+        Shape {
+            pivot: Vec3::ZERO,
+            centre: c,
+            tips: [Some(c + Vec2::X * ARM), Some(c - Vec2::Y * ARM), Some(c + Vec2::new(-0.3, 0.3) * ARM)],
+            planes: [Some(sq(Vec2::X, -Vec2::Y)), None, None],
+            ring: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nearest_part_wins() {
+        let s = flat();
+        let c = s.centre;
+        assert_eq!(hit(&s, c, 1.0), Some(Part::Centre));
+        assert_eq!(hit(&s, c + Vec2::new(80.0, 15.0), 1.0), Some(Part::X));
+        assert_eq!(hit(&s, c + Vec2::new(80.0, 21.0), 1.0), Some(Part::X));
+        assert_eq!(hit(&s, c + Vec2::new(43.0, -43.0), 1.0), Some(Part::XY));
+        // between the X arrow and the square: whichever is closer
+        assert_eq!(hit(&s, c + Vec2::new(45.0, -9.0), 1.0), Some(Part::X));
+        assert_eq!(hit(&s, c + Vec2::new(45.0, -24.0), 1.0), Some(Part::XY));
+        // just past the tip still takes the arrow
+        assert_eq!(hit(&s, c + Vec2::new(ARM + 20.0, 0.0), 1.0), Some(Part::X));
+        assert_eq!(hit(&s, c + Vec2::new(300.0, 300.0), 1.0), None);
+    }
+
+    #[test]
+    fn square_beats_arrow_across_it() {
+        let mut s = flat();
+        let c = s.centre;
+        s.tips[2] = Some(c + Vec2::new(90.0, -90.0));
+        assert_eq!(hit(&s, c + Vec2::new(43.0, -43.0), 1.0), Some(Part::XY));
+        assert_eq!(hit(&s, c + Vec2::new(85.0, -85.0), 1.0), Some(Part::Z));
+    }
+
+    #[test]
+    fn grab_area_scales() {
+        let s = flat();
+        assert_eq!(hit(&s, s.centre + Vec2::new(80.0, 30.0), 1.0), None);
+        let mut big = flat();
+        let c = big.centre;
+        for t in big.tips.iter_mut().flatten() {
+            *t = c + (*t - c) * 1.5;
+        }
+        big.planes = [None, None, None];
+        assert_eq!(hit(&big, c + Vec2::new(120.0, 30.0), 1.5), Some(Part::X));
     }
 }

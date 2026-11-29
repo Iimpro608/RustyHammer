@@ -403,8 +403,7 @@ fn make(world: &mut World, r: &DispReq) -> ActionResult {
         }
         by_brush.entry(id).or_default().push(side);
     }
-    let mut solids = Vec::new();
-    let mut made: Vec<(u64, usize)> = Vec::new();
+    let mut plan = Vec::new();
     for (id, sides) in by_brush {
         let (text, owner) = {
             let ed = world.resource::<Editor>();
@@ -417,6 +416,13 @@ fn make(world: &mut World, r: &DispReq) -> ActionResult {
         };
         // one face of a box cut into squares; several faces of one brush stay whole
         let parts = if sides.len() == 1 { tiles(world.resource::<Brushes>(), id, &text, sides[0]) } else { vec![text.clone()] };
+        plan.push((id, sides, owner, planes, parts));
+    }
+    let adding: usize = plan.iter().map(|p| p.1.len() * p.4.len()).sum();
+    crate::disp_new::budget(world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len()), adding)?;
+    let mut solids = Vec::new();
+    let mut made: Vec<(u64, usize)> = Vec::new();
+    for (id, sides, owner, planes, parts) in plan {
         for (k, part) in parts.into_iter().enumerate() {
             let mut t = part;
             let mut on = Vec::new();

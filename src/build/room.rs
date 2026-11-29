@@ -386,6 +386,20 @@ pub fn move_wall(parts: &[Found], ent: u64, by: f64) -> Result<(Vec<u64>, Vec<Bu
                 remove.push(g.ent);
                 add.push(Built { part: Part::Wall(y), group: g.built.group.clone() });
             }
+            Part::Roof(rf) => {
+                let mut t = rf.clone();
+                let mut hit = false;
+                for p in &mut t.rect {
+                    if dot2(sub2(*p, oa), n).abs() < 1.0 {
+                        *p = add2(*p, delta);
+                        hit = true;
+                    }
+                }
+                if hit {
+                    remove.push(g.ent);
+                    add.push(Built { part: Part::Roof(t), group: g.built.group.clone() });
+                }
+            }
             Part::Slab(s) => {
                 let mut t = s.clone();
                 let d = w.dir();

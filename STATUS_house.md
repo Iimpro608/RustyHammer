@@ -5,6 +5,8 @@
 Every part (one straight wall for now) is its own `func_detail` brush entity. Its key `rh_part` says what it is:
 
     wall1 a=x,y b=x,y z=bottom,base,top t=12 mo=OUTER mi=INNER me=EDGE [g=GROUP] [o=kind,at,w,z0,h,arch|...]
+    slab1 k=floor|ceiling p=x,y;... z=z0,z1 mt= mb= mr= [g=]
+    roof1 k=gable|hip|shed|flat p=x,y;x,y;x,y;x,y s=SIDE z=ZB a=PITCH ov=OVER th=8 wt=WALL f=0|1 mr= mu= me= mo= mi= [g=]
 
 - The brushes are always made again from that line (`src/build/geom.rs`). An edit removes the old entity and adds a new one in one `apply_mixed` step, because edits.py does not record changed keys of an existing brush entity.
 - edits.py writes `add_solid` with `entity` = all keyvalues, and owner_edits.py replays it as a new brush entity with the same keys. No Python change was needed.
@@ -66,18 +68,32 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - windows: `models/batrexus/gothic/g2/static/nw_city_window_wood_out_01.mdl` / `_in_01`;
   - gates: `models/niridious/props/wood/palisade/palisade_gate_door_close.mdl`, `models/props_farm/s_barn_door_left/right.mdl`.
 
+**Item 4, «Крыша»:**
+- Shapes: Двускатная, Четырёхскатная, Односкатная, Плоская. Pitch chips 25/35/40/45/55°, overhang chips none/8/16/32, «Заложить фронтоны». Materials: Кровля (default WOOD/SHINGLES004), Изнанка, Торец и верх.
+- Hover a rectangular room of walls: the ghost shows the roof on the walls' top; a click builds it. R turns the ridge (for the single-pitch roof, the low side); in the build tool R no longer switches to «Линейка». A second roof on the same room is refused. A room that is not a rectangle is refused, with the reason shown.
+- Slopes are 8 thick, lifted so their underside rests on the outer top edge of the walls. Ridge and hip faces are nodraw; eaves and verges use the edge material.
+- Gable ends and the high wall of a single-pitch roof are filled with brushes over the wall ring, clipped under each slope, with the walls' outer and inner materials.
+- Brushes: gable 8, hip 8, single-pitch 5, flat 1 (46/42/29/6 sides on the test map).
+- The roof joins the room's group; moving a wall by its arrow drags the roof's edge with it, all in one undo step.
+- Wall arrows now show only on the room under the cursor (or the one whose wall it is next to), so arrows of a neighbouring room no longer catch a press at a corner. The «Строить» kinds sit in rows of three, so the card keeps its width.
+- Op: `house` `roof` (at, kind=shape, idx=side, by=pitch, w=overhang, floor=gables).
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
 - `scripts/checks/h2_room.py [1.0|1.5]`: 23 input checks pass at both scales: room, undo/redo, arrow move and undo, shared wall, right click, L-shaped floor and ceiling fill, a refused duplicate, a storey, save and reopen. vbsp++ on its map (24 parts): exit 0, no problems.
 - `scripts/checks/h3_open.py [1.0|1.5]`: 12 input checks at both scales: door, window, ghost sliding, near a corner, drag, undo/redo, Delete, arch, save and reopen. vbsp++ on its map: exit 0, no problems.
+- `scripts/checks/h4_roof.py [1.0|1.5]`: 15 input checks at both scales: four rooms; gable, hip, single-pitch, flat by clicks; R turns the ridge; duplicate refused; wall arrow carries the roof; one undo; save and reopen. vbsp++ on its map: exit 0, no problems.
 - `scripts/checks/h_replay.py`: on a sandbox copy of Widows Field (WF_EDIT_* in sbhouse), build a room and a wall, save through edits.py, then replay with owner_edits.apply_text. Result: 7 add_solid records, each with rh_part in its entity; 7704 brushes, the same as the saved copy; nothing stale; the replayed map opens with the same 7 parts.
 - `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
-- Unit tests in `build::geom` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
+- Unit tests in `build::geom`, `build::room`, `build::roof` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are counted with no extra hook.
 
 ## Not yet / known limits
 
+- Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined.
+- The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).
+
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
 - The thumbnail of milbeams003 in the card stays dark; it shows correctly in the 3D view.
-- New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_level_up`, `build_level_down`.
+- New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_roof`, `build_stairs`, `build_fence`, `build_found`, `build_level_up`, `build_level_down`.

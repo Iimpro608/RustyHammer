@@ -202,6 +202,10 @@ icon_table! {
     BuildFloor "build_floor" 18 "Пол";
     BuildCeiling "build_ceiling" 18 "Потолок";
     BuildOpening "build_opening" 18 "Проём, дверь, окно";
+    BuildRoof "build_roof" 18 "Крыша";
+    BuildStairs "build_stairs" 18 "Лестница";
+    BuildFence "build_fence" 18 "Ограда";
+    BuildFound "build_found" 18 "Фундамент";
     LevelUp "build_level_up" 14 "Этаж выше";
     LevelDown "build_level_down" 14 "Этаж ниже";
     // files, projects and the program
@@ -894,6 +898,26 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             p.add(egui::Shape::closed_line(vec![pt(-0.9, y), pt(-0.4, y - 0.35), pt(0.9, y - 0.35), pt(0.4, y)], s));
             p.line_segment([pt(-0.8, -y), pt(-0.8, y)], egui::Stroke::new(1.0, c));
             p.line_segment([pt(0.8, -y), pt(0.8, y - 0.35)], egui::Stroke::new(1.0, c));
+        }
+        Icon::BuildRoof => {
+            p.add(egui::Shape::line(vec![pt(-0.95, 0.1), pt(0.0, -0.75), pt(0.95, 0.1)], s));
+            p.add(egui::Shape::line(vec![pt(-0.65, -0.1), pt(-0.65, 0.8), pt(0.65, 0.8), pt(0.65, -0.1)], s));
+        }
+        Icon::BuildStairs => {
+            p.add(egui::Shape::line(vec![pt(-0.85, 0.8), pt(-0.85, 0.35), pt(-0.3, 0.35), pt(-0.3, -0.1), pt(0.25, -0.1), pt(0.25, -0.55), pt(0.85, -0.55), pt(0.85, 0.8)], s));
+        }
+        Icon::BuildFence => {
+            for x in [-0.7, 0.0, 0.7] {
+                p.add(egui::Shape::line(vec![pt(x, 0.8), pt(x, -0.55), pt(x + 0.12, -0.8)], s));
+            }
+            p.line_segment([pt(-0.95, -0.2), pt(0.95, -0.2)], s);
+            p.line_segment([pt(-0.95, 0.35), pt(0.95, 0.35)], s);
+        }
+        Icon::BuildFound => {
+            rect((-0.9, 0.15), (0.9, 0.75));
+            p.line_segment([pt(-0.3, 0.15), pt(-0.3, 0.75)], s);
+            p.line_segment([pt(0.4, 0.15), pt(0.4, 0.75)], s);
+            p.add(egui::Shape::dashed_line(&[pt(-0.7, 0.15), pt(-0.7, -0.75), pt(0.7, -0.75), pt(0.7, 0.15)], egui::Stroke::new(1.0, c), 2.5, 2.0));
         }
         Icon::BuildOpening => {
             rect((-0.9, -0.8), (0.9, 0.8));

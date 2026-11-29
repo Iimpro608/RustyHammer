@@ -605,6 +605,10 @@ fn hotkeys(
             return;
         }
     }
+    // the build tool turns what it is about to put down (a roof's ridge) with R
+    if ui.tool == Tool::Build && !ctrl && !alt && jp(KeyCode::KeyR) {
+        return;
+    }
     for code in keys.get_just_pressed() {
         if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt) {
             ui.extra.cmds.push(c);

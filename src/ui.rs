@@ -236,6 +236,9 @@ pub fn ent_matches(id: u64, e: &Ent, q: &str) -> bool {
 // ------------------------------------------------------------------------------------------ input
 
 fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
+    if std::mem::take(&mut actions.replace_done) {
+        ui.browser.replace_for = false;
+    }
     if let Some(t) = actions.tool_req.take() {
         ui.tool = match t {
             ToolReq::Select => Tool::Select,

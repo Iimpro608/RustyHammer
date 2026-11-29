@@ -732,6 +732,8 @@ pub struct Actions {
     pub build: Option<BuildState>,
     /// «Сохранить и выйти»: quit once the save is written and recorded, stay if it fails.
     pub quit_after_save: bool,
+    /// A model replacement went through: the catalogue leaves replacement mode.
+    pub replace_done: bool,
     pub crash_test: bool,
     pub ui_req: Vec<UiReq>,
     /// What the interface showed last frame, for the `ui` command.
@@ -760,7 +762,7 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -1458,9 +1460,33 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Set { ids, model, skin, class, kv } => (|| {
             let ids = target_ids(world, &ids)?;
             let model = model.map(|m| crate::vfs::normalize(&m));
+            // a new model alone is a replacement: props only, class and skin follow the model
+            let replace = model.is_some() && class.is_none() && kv.is_none();
+            let mut skipped = Vec::new();
             let mut states = Vec::new();
             for id in &ids {
                 let mut e = get_ent(world, *id);
+                if replace {
+                    if scene::prop_model(&e).is_none() {
+                        skipped.push(*id);
+                        continue;
+                    }
+                    let m = model.clone().unwrap_or_default();
+                    if e.class().eq_ignore_ascii_case("prop_static") {
+                        let c = prop_class(world, &m, None)?;
+                        if c != "prop_static" {
+                            e.set("classname", c);
+                            editor::fix_scale_key(&mut e);
+                        }
+                    }
+                    if skin.is_none() {
+                        let have: usize = e.get("skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                        let skins = editor::model_info(world, &m).map(|i| i.skins).unwrap_or(1);
+                        if have >= skins {
+                            e.set("skin", "0".to_string());
+                        }
+                    }
+                }
                 let before = (e.class().to_ascii_lowercase(), e.get("model").map(|m| m.to_ascii_lowercase()));
                 if let Some(m) = &model {
                     e.set("model", m.clone());
@@ -1498,7 +1524,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
                 states.push((*id, Some(e)));
             }
-            edited(world, "Свойства", states)
+            if replace && states.is_empty() {
+                return Err(format!("nothing to replace: the selection has no props ({} other things skipped)", skipped.len()));
+            }
+            let mut r = edited(world, if replace { "Замена модели" } else { "Свойства" }, states)?;
+            if replace {
+                r["skipped"] = json!(skipped);
+                world.resource_mut::<Actions>().replace_done = true;
+                if !skipped.is_empty() {
+                    world.resource_mut::<Actions>().report = Some(Report { title: "Модель заменена".into(), lines: vec![], warnings: vec![format!("Пропущено не-моделей: {} (свет, звуки и т. п.)", skipped.len())], error: false });
+                }
+            }
+            Ok(r)
         })(),
         Action::Transform { items } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();

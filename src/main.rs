@@ -43,6 +43,7 @@ mod perf;
 mod pick;
 mod render;
 mod names;
+mod opt;
 mod scene;
 mod settings;
 mod sound;
@@ -548,6 +549,7 @@ fn main() {
     } else {
         ui::add(&mut app);
         limits::add(&mut app);
+        opt::add(&mut app);
         buildjob::add(&mut app);
     }
     app.run();

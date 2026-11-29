@@ -1,6 +1,10 @@
 mod actions;
 mod assets;
 mod brush;
+mod bsp;
+mod lightcheck;
+mod lit;
+mod litbake;
 mod brushedit;
 mod brushes;
 mod catalog;
@@ -278,6 +282,10 @@ fn main() {
                 stats = true;
                 i += 1;
             }
+            "--light-check" => {
+                lightcheck::run(&args[i + 1..]);
+                return;
+            }
             "--inspect-material" => {
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
                 let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
@@ -386,6 +394,8 @@ fn main() {
         }));
     }
     embedded_asset!(app, "wf.wgsl");
+    embedded_asset!(app, "wf_prepass.wgsl");
+    lit::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     input::add(&mut app);
@@ -591,7 +601,7 @@ fn poll_loader(world: &mut World) {
         let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
         for (m, key) in parts {
             let mat = lib.mats.get(&key.0).cloned().unwrap_or_else(|| missing.clone());
-            let (mesh, aabb) = render::make_mesh(m);
+            let (mesh, aabb) = render::make_world_mesh(m);
             let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let layer = layers::of_world(&key.0);
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
@@ -802,10 +812,11 @@ fn bench_driver(
     mut ctl: ResMut<CamCtl>,
     ents: Res<Ents>,
     mut exit: MessageWriter<AppExit>,
+    lit: Res<lit::Lit>,
 ) {
     let Some((secs, out)) = &cli.bench else { return };
     let Some(at) = loaded.at else { return };
-    if !loaded.done || at.elapsed() < Duration::from_secs(8) {
+    if !loaded.done || at.elapsed() < Duration::from_secs(8) || lit.busy() {
         return;
     }
     let Ok(mut tf) = cam.single_mut() else { return };

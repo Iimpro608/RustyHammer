@@ -1,0 +1,959 @@
+//! Game-light view of the 3D viewport: flat editor light, a fast real-time approximation of the
+//! map's lights, and the light of the last compiled map (litbake.rs).
+//!
+//! The main camera carries an `AmbientLight` with alpha −1 as the "game light" flag for wf.wgsl; its
+//! rgb carry the mode, the light-level overlay and the "not baked" hatching. Everything else the shader
+//! needs sits in one storage buffer shared by all map materials (layout in `Header`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use bevy::asset::{RenderAssetUsages, uuid_handle};
+use bevy::camera::visibility::RenderLayers;
+use bevy::core_pipeline::Skybox;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, PointLightShadowMap};
+use bevy::mesh::{Indices, MeshTag, VertexAttributeValues};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
+use bevy::render::storage::ShaderBuffer;
+
+use crate::MainCam;
+use crate::assets::Lib;
+use crate::brushes::WorldChunk;
+use crate::editor::{EntRoot, Ents, Kind, WorldPart};
+use crate::env::{self, EnvState, MOON_LAYER, Moon};
+use crate::litbake::{self, Baked, DocLight, MeshIn, PROP_REC, bv};
+use crate::pick::Bvh;
+use crate::render::WfMaterial;
+
+pub const BUFFER: Handle<ShaderBuffer> = uuid_handle!("6f3c2a1e-9b7d-4c55-8e21-3a0f6b9d7c14");
+pub const ATLAS: Handle<Image> = uuid_handle!("2d8e4b90-1c3f-4a77-b6e5-91c0d2f4a835");
+
+const HEADER: usize = 32;
+const LIGHT_REC: usize = 20;
+const GRID_CELL: f32 = 512.0;
+const SKY_CELL: f32 = 64.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Flat,
+    Fast,
+    Baked,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Flat => "Ровный свет",
+            Mode::Fast => "Как в игре (быстро)",
+            Mode::Baked => "Как в игре (запечённый)",
+        }
+    }
+    fn code(self) -> f32 {
+        match self {
+            Mode::Flat => 0.0,
+            Mode::Baked => 1.0,
+            Mode::Fast => 2.0,
+        }
+    }
+}
+
+/// Shadowed lights near the camera and the moon's shadow, by quality step.
+pub const QUALITY: [(&str, usize, bool); 4] = [("без теней", 0, false), ("низкое", 0, true), ("среднее", 4, true), ("высокое", 12, true)];
+
+struct SkyGrid {
+    x0: f32,
+    z0: f32,
+    w: usize,
+    h: usize,
+    top: Vec<f32>,
+}
+
+#[derive(Default, Clone)]
+pub struct BakeStats {
+    pub luxels: usize,
+    pub pages: usize,
+    pub baked_area: f32,
+    pub unbaked_area: f32,
+    pub unbaked_faces: usize,
+    pub props_changed: usize,
+    pub lights_changed: usize,
+    pub cut_ms: f32,
+    pub meshes_cut: usize,
+    pub meshes_left: usize,
+    pub tris_in: usize,
+    pub tris_out: usize,
+}
+
+#[derive(Resource)]
+pub struct Lit {
+    pub mode: Mode,
+    pub want: Option<Mode>,
+    pub overlay: bool,
+    pub hatch: bool,
+    pub quality: usize,
+    pub bsp: Option<PathBuf>,
+    pub bake: Option<Arc<Baked>>,
+    job: Option<Mutex<mpsc::Receiver<Result<Baked, String>>>>,
+    pub error: Option<String>,
+    pub stats: BakeStats,
+    night_before: Option<bool>,
+    /// Meshes this module made, so a mesh brushes.rs rebuilds is noticed and cut again.
+    made: HashSet<AssetId<Mesh>>,
+    mat_names: HashMap<AssetId<WfMaterial>, String>,
+    pub lights: Vec<DocLight>,
+    pub sun: Option<litbake::DocSun>,
+    sky: Option<Arc<SkyGrid>>,
+    sky_job: Option<Mutex<mpsc::Receiver<SkyGrid>>>,
+    buffer_rev: Option<u64>,
+    buffer_dirty: bool,
+    last_edit: Option<Instant>,
+    prop_tags: HashMap<u64, u32>,
+    pub records: Vec<f32>,
+    pub loaded_at: Option<Instant>,
+}
+
+impl Default for Lit {
+    fn default() -> Self {
+        let want = match std::env::var("WF_LIGHT_MODE").ok().as_deref() {
+            Some("fast") => Some(Mode::Fast),
+            Some("baked") => Some(Mode::Baked),
+            _ => None,
+        };
+        Lit {
+            mode: Mode::Flat,
+            want,
+            overlay: false,
+            hatch: true,
+            quality: std::env::var("WF_LIGHT_QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+            bsp: None,
+            bake: None,
+            job: None,
+            error: None,
+            stats: BakeStats::default(),
+            night_before: None,
+            made: HashSet::new(),
+            mat_names: HashMap::new(),
+            lights: Vec::new(),
+            sun: None,
+            sky: None,
+            sky_job: None,
+            buffer_rev: None,
+            buffer_dirty: true,
+            last_edit: None,
+            prop_tags: HashMap::new(),
+            records: Vec::new(),
+            loaded_at: None,
+        }
+    }
+}
+
+#[derive(Component)]
+struct ShadowLight(usize);
+
+pub fn add(app: &mut App) {
+    app.init_resource::<Lit>()
+        .insert_resource(DirectionalLightShadowMap { size: 2048 })
+        .insert_resource(PointLightShadowMap { size: 512 })
+        .add_systems(Startup, placeholders)
+        .add_systems(Update, drive.after(crate::actions::run_actions))
+        .add_systems(bevy_egui::EguiPrimaryContextPass, bar);
+}
+
+/// The light switch over the bottom of the 3D view, with the light-level legend when the overlay is on.
+fn bar(mut contexts: bevy_egui::EguiContexts, mut lit: ResMut<Lit>, mut icons: Local<Option<crate::icons::IconSet>>, ed: Option<Res<crate::editor::Editor>>) -> Result {
+    use crate::icons::Icon;
+    use crate::ui::theme;
+    use bevy_egui::egui;
+    if ed.is_none() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::new("light_bar"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(screen.center_bottom() + egui::vec2(0.0, -36.0))
+        .show(&ctx, |ui| {
+            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let items = [
+                        (Icon::Sky, Mode::Flat.label(), "Свет редактора: всё видно одинаково"),
+                        (Icon::EntLight, Mode::Fast.label(), "Луна, небо и источники света карты сейчас, с тенями от ближних; без отражённого света"),
+                        (Icon::Build, Mode::Baked.label(), "Свет последней сборки карты, как в игре; изменённое после сборки — штриховкой"),
+                    ];
+                    let cur = match lit.mode {
+                        Mode::Flat => 0,
+                        Mode::Fast => 1,
+                        Mode::Baked => 2,
+                    };
+                    let r = ui.scope(|ui| theme::segmented(ui, set, &items, cur));
+                    theme::mark(ui.ctx(), "light:mode", r.response.rect);
+                    if let Some(k) = r.inner {
+                        lit.want = Some([Mode::Flat, Mode::Fast, Mode::Baked][k]);
+                    }
+                    if lit.mode != Mode::Flat {
+                        let mut ov = lit.overlay;
+                        let r = ui.checkbox(&mut ov, "Освещённость").on_hover_text("Ложные цвета: сколько света падает на поверхность, без её цвета");
+                        theme::mark(ui.ctx(), "light:overlay", r.rect);
+                        if r.changed() {
+                            lit.overlay = ov;
+                        }
+                        let q = lit.quality.min(QUALITY.len() - 1);
+                        let r = egui::ComboBox::from_id_salt("light_quality").selected_text(format!("Тени: {}", QUALITY[q].0)).show_ui(ui, |ui| {
+                            for (k, (name, n, moon)) in QUALITY.iter().enumerate() {
+                                let tip = match (n, moon) {
+                                    (0, false) => "Без теней: быстрее всего".to_string(),
+                                    (0, true) => "Тени от луны".to_string(),
+                                    (n, _) => format!("Тени от луны и от {n} ближних источников"),
+                                };
+                                if ui.selectable_label(k == q, *name).on_hover_text(tip).clicked() {
+                                    lit.quality = k;
+                                    lit.buffer_dirty = true;
+                                }
+                            }
+                        });
+                        theme::mark(ui.ctx(), "light:quality", r.response.rect);
+                    }
+                });
+                let st = status(&lit);
+                if !st.is_empty() {
+                    ui.label(theme::faint(st));
+                }
+                if lit.overlay && lit.mode != Mode::Flat {
+                    legend(ui, lit.mode == Mode::Fast);
+                }
+            });
+        });
+    Ok(())
+}
+
+/// Stops of the false colours in wf.wgsl `heat`, with what a player sees at that level.
+fn legend(ui: &mut bevy_egui::egui::Ui, approx: bool) {
+    use bevy_egui::egui;
+    let stops: [(f32, [u8; 3]); 6] = [(0.0, [5, 5, 26]), (0.2, [64, 13, 140]), (0.4, [26, 115, 204]), (0.6, [51, 204, 89]), (0.8, [242, 217, 51]), (1.0, [255, 255, 255])];
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(420.0, 12.0), egui::Sense::hover());
+    let n = 84;
+    for i in 0..n {
+        let x = i as f32 / (n - 1) as f32;
+        let k = stops.iter().position(|s| s.0 >= x).unwrap_or(5).max(1);
+        let (a, b) = (stops[k - 1], stops[k]);
+        let t = (x - a.0) / (b.0 - a.0);
+        let c = |j: usize| (a.1[j] as f32 + (b.1[j] as f32 - a.1[j] as f32) * t) as u8;
+        let w = rect.width() / n as f32;
+        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + egui::vec2(i as f32 * w, 0.0), egui::vec2(w + 0.5, rect.height())), 0, egui::Color32::from_rgb(c(0), c(1), c(2)));
+    }
+    // light levels where a player starts to make things out, read off x = (log2 L + 9) / 10
+    let (lab, _) = ui.allocate_exact_size(egui::vec2(420.0, 16.0), egui::Sense::hover());
+    for (l, t, al) in [(0.003f32, "темно, игрок ничего не видит", egui::Align2::LEFT_TOP), (0.1, "видно", egui::Align2::CENTER_TOP), (1.5, "ярко", egui::Align2::RIGHT_TOP)] {
+        let x = ((l.log2() + 9.0) / 10.0).clamp(0.0, 1.0);
+        let px = if al == egui::Align2::LEFT_TOP { lab.left() } else if al == egui::Align2::RIGHT_TOP { lab.right() } else { lab.left() + lab.width() * x };
+        ui.painter().text(egui::pos2(px, lab.top()), al, t, egui::FontId::proportional(11.0), crate::ui::theme::TEXT_DIM);
+    }
+    if approx {
+        ui.label(crate::ui::theme::faint("быстрый свет приблизительный: без отражённого света"));
+    }
+}
+
+fn placeholders(mut images: ResMut<Assets<Image>>, mut bufs: ResMut<Assets<ShaderBuffer>>) {
+    let _ = images.insert(ATLAS.id(), atlas_image(1, 1, vec![0u8; 4]));
+    let _ = bufs.insert(BUFFER.id(), ShaderBuffer::new(bytemuck_f32(&[0.0f32; HEADER]), RenderAssetUsages::RENDER_WORLD));
+}
+
+fn bytemuck_f32(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding and any byte pattern is a valid u8
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn atlas_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
+    let mut img = Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: layers },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgb9e5Ufloat,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::D2Array), ..default() });
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    img
+}
+
+/// The compiled map to read: WF_LIGHT_BSP, else the build output of the map being edited.
+pub fn find_bsp(world: &World) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("WF_LIGHT_BSP") {
+        return Some(PathBuf::from(p));
+    }
+    let paths = &world.get_resource::<crate::AppPaths>()?.0;
+    let name = &paths.map_name;
+    [paths.wf.join("build/out").join(format!("{name}.bsp")), paths.wf.join("build").join(format!("{name}.bsp"))].into_iter().find(|p| p.exists())
+}
+
+fn touch_materials(world: &mut World) {
+    let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+    let ids: Vec<AssetId<WfMaterial>> = mats.ids().collect();
+    // the bind groups hold the old buffer and atlas until the material itself reports a change
+    for id in ids {
+        if let Some(mut m) = mats.get_mut(id) {
+            let _: &mut WfMaterial = &mut m;
+        }
+    }
+}
+
+fn drive(world: &mut World) {
+    if !world.contains_resource::<crate::editor::Editor>() {
+        return;
+    }
+    // a new map replaces every mesh and entity
+    let loaded_at = world.resource::<crate::Loaded>().at;
+    if world.resource::<Lit>().loaded_at != loaded_at {
+        let mut l = world.resource_mut::<Lit>();
+        l.loaded_at = loaded_at;
+        l.made.clear();
+        l.mat_names.clear();
+        l.sky = None;
+        l.sky_job = None;
+        l.buffer_dirty = true;
+        l.prop_tags.clear();
+        if l.mode != Mode::Flat {
+            l.want = Some(l.mode);
+            l.mode = Mode::Flat;
+            l.night_before = None;
+        }
+    }
+    if let Some(m) = world.resource_mut::<Lit>().want.take() {
+        set_mode(world, m);
+    }
+    poll_jobs(world);
+    let mode = world.resource::<Lit>().mode;
+    if mode == Mode::Flat {
+        return;
+    }
+    let rev = world.resource::<crate::editor::Editor>().revision;
+    {
+        let mut l = world.resource_mut::<Lit>();
+        if l.buffer_rev.is_some() && l.buffer_rev != Some(rev) {
+            l.buffer_rev = Some(rev);
+            l.last_edit = Some(Instant::now());
+        }
+        // edits come in bursts while dragging; the buffer follows a little later
+        if l.last_edit.is_some_and(|t| t.elapsed() > Duration::from_millis(400)) {
+            l.last_edit = None;
+            l.buffer_dirty = true;
+        }
+    }
+    if world.resource::<Lit>().sky.is_none() && world.resource::<Lit>().sky_job.is_none() {
+        start_sky(world);
+    }
+    if world.resource::<Lit>().buffer_dirty {
+        rebuild_buffer(world);
+        world.resource_mut::<Lit>().buffer_rev = Some(rev);
+    }
+    if mode == Mode::Baked && world.resource::<Lit>().bake.is_some() {
+        cut_meshes(world, Duration::from_millis(40));
+    }
+    shadow_lights(world);
+    camera_flag(world);
+}
+
+pub fn set_mode(world: &mut World, m: Mode) {
+    let old = world.resource::<Lit>().mode;
+    if old == m {
+        return;
+    }
+    world.resource_mut::<Lit>().mode = m;
+    if m != Mode::Flat && old == Mode::Flat {
+        let was = world.resource::<EnvState>().night;
+        world.resource_mut::<Lit>().night_before = Some(was);
+        // fog, the 2D sky and the moon come from the map's own entities, as in the night preview
+        env::set_night(world, true);
+        if !world.resource::<EnvState>().sky {
+            env::apply_sky(world, true);
+        }
+    }
+    if m == Mode::Flat {
+        let was = world.resource_mut::<Lit>().night_before.take().unwrap_or(false);
+        env::set_night(world, was);
+        remove_shadow_lights(world);
+    }
+    if m == Mode::Baked {
+        let need = {
+            let l = world.resource::<Lit>();
+            l.bake.is_none() && l.job.is_none()
+        };
+        if need {
+            start_bake(world);
+        }
+    }
+    world.resource_mut::<Lit>().buffer_dirty = true;
+    camera_flag(world);
+    sky_level(world);
+}
+
+/// The 2D sky is drawn unlit in game: its own texture colours, not the night preview's dimmed sky.
+fn sky_level(world: &mut World) {
+    let lit = world.resource::<Lit>().mode != Mode::Flat;
+    let cams: Vec<Entity> = world.query_filtered::<Entity, With<MainCam>>().iter(world).collect();
+    for c in cams {
+        if let Some(mut s) = world.get_mut::<Skybox>(c) {
+            s.brightness = env::sky_brightness(!lit && s.brightness < env::sky_brightness(false) * 0.5);
+        }
+    }
+}
+
+pub fn start_bake(world: &mut World) {
+    let Some(path) = find_bsp(world) else {
+        world.resource_mut::<Lit>().error = Some("нет собранной карты: соберите её, тогда здесь будет свет сборки".into());
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let p = path.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Baked::load(&p));
+    });
+    let mut l = world.resource_mut::<Lit>();
+    l.bsp = Some(path);
+    l.error = None;
+    l.job = Some(Mutex::new(rx));
+}
+
+fn poll_jobs(world: &mut World) {
+    let got = world.resource::<Lit>().job.as_ref().and_then(|j| j.lock().unwrap().try_recv().ok());
+    if let Some(r) = got {
+        world.resource_mut::<Lit>().job = None;
+        match r {
+            Ok(b) => {
+                let pages = b.pages.len() as u32;
+                let mut data = Vec::with_capacity(b.pages.len() * (litbake::PAGE * litbake::PAGE) as usize * 4);
+                for p in &b.pages {
+                    for v in p {
+                        data.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                let _ = world.resource_mut::<Assets<Image>>().insert(ATLAS.id(), atlas_image(litbake::PAGE, pages, data));
+                let mut l = world.resource_mut::<Lit>();
+                l.stats = BakeStats { luxels: b.luxels, pages: pages as usize, ..default() };
+                l.bake = Some(Arc::new(b));
+                l.made.clear();
+                l.buffer_dirty = true;
+                drop(l);
+                touch_materials(world);
+                crate::wlog!("свет сборки прочитан");
+            }
+            Err(e) => {
+                crate::wlog!("свет сборки не прочитан: {e}");
+                world.resource_mut::<Lit>().error = Some(e);
+            }
+        }
+    }
+    let sky = world.resource::<Lit>().sky_job.as_ref().and_then(|j| j.lock().unwrap().try_recv().ok());
+    if let Some(s) = sky {
+        let mut l = world.resource_mut::<Lit>();
+        l.sky_job = None;
+        l.sky = Some(Arc::new(s));
+        l.buffer_dirty = true;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ sky cover
+
+/// Highest solid surface over each 64-unit cell: world brushes and big props (houses), not foliage.
+fn start_sky(world: &mut World) {
+    let ed = world.resource::<crate::editor::Editor>();
+    let bvh = ed.world_bvh.clone();
+    let Some((lo, hi)) = bvh.bounds() else { return };
+    let ents = world.resource::<Ents>();
+    let lib = world.resource::<Lib>();
+    let mut roofs: Vec<(Arc<Bvh>, Mat4, Vec3, Vec3)> = Vec::new();
+    for p in ents.pick.values() {
+        let Some(m) = &p.model else { continue };
+        let s = m.to_ascii_lowercase();
+        if ["tree", "bush", "foliage", "grass", "plant", "fern", "shrub", "leaf", "flower", "reed", "hedge"].iter().any(|k| s.contains(k)) {
+            continue;
+        }
+        let size = p.hi - p.lo;
+        if size.x < 96.0 || size.z < 96.0 || size.y < 72.0 {
+            continue;
+        }
+        if let Some(rt) = lib.models.get(m) {
+            roofs.push((rt.bvh.clone(), p.world_from_local, p.lo, p.hi));
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        use rayon::prelude::*;
+        let w = ((hi.x - lo.x) / SKY_CELL).ceil().max(1.0) as usize;
+        let h = ((hi.z - lo.z) / SKY_CELL).ceil().max(1.0) as usize;
+        // props by cell column, coarse
+        let mut by_col: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, r) in roofs.iter().enumerate() {
+            for cx in ((r.2.x - lo.x) / 512.0).floor() as i32..=((r.3.x - lo.x) / 512.0).floor() as i32 {
+                for cz in ((r.2.z - lo.z) / 512.0).floor() as i32..=((r.3.z - lo.z) / 512.0).floor() as i32 {
+                    by_col.entry((cx, cz)).or_default().push(i);
+                }
+            }
+        }
+        let top: Vec<f32> = (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                let x = lo.x + (i % w) as f32 * SKY_CELL + SKY_CELL * 0.5;
+                let z = lo.z + (i / w) as f32 * SKY_CELL + SKY_CELL * 0.5;
+                let o = Vec3::new(x, hi.y + 64.0, z);
+                let span = hi.y - lo.y + 128.0;
+                let mut best = bvh.ray(o, Vec3::NEG_Y, span).map(|h| o.y - h.t).unwrap_or(f32::MIN);
+                let key = (((x - lo.x) / 512.0).floor() as i32, ((z - lo.z) / 512.0).floor() as i32);
+                for &k in by_col.get(&key).into_iter().flatten() {
+                    let r = &roofs[k];
+                    if x < r.2.x || x > r.3.x || z < r.2.z || z > r.3.z || r.3.y <= best {
+                        continue;
+                    }
+                    if let Some(hit) = crate::pick::ray_model(&r.0, &r.1, o, Vec3::NEG_Y, span) {
+                        best = best.max(o.y - hit.t);
+                    }
+                }
+                best
+            })
+            .collect();
+        let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
+    });
+    world.resource_mut::<Lit>().sky_job = Some(Mutex::new(rx));
+}
+
+// ------------------------------------------------------------------------------------------ buffer
+
+fn get_fn(e: &crate::doc::Ent) -> impl Fn(&str) -> Option<String> + '_ {
+    move |k: &str| e.get(k).map(|s| s.to_string())
+}
+
+fn rebuild_buffer(world: &mut World) {
+    let t = Instant::now();
+    let (lights, sun) = {
+        let ed = world.resource::<crate::editor::Editor>();
+        let mut lights = Vec::new();
+        let mut sun = None;
+        for (id, e) in ed.doc.points() {
+            let cls = e.class();
+            if cls.eq_ignore_ascii_case("light_environment") && sun.is_none() {
+                sun = Some(litbake::parse_sun(&get_fn(e)));
+            } else if let Some(l) = litbake::parse_light(id, cls, &get_fn(e)) {
+                lights.push(l);
+            }
+        }
+        (lights, sun)
+    };
+    let mut buf = vec![0.0f32; HEADER];
+    // world lights for the fast view
+    let lights_off = buf.len();
+    for l in &lights {
+        let mut r = [0.0f32; LIGHT_REC];
+        r[0..3].copy_from_slice(&bv(l.origin).to_array());
+        r[3] = if l.spot { 2.0 } else { 1.0 };
+        r[4..7].copy_from_slice(&l.intensity.to_array());
+        r[7] = l.reach();
+        r[8..11].copy_from_slice(&l.attn);
+        r[11] = l.radius;
+        r[12..15].copy_from_slice(&bv(l.dir).to_array());
+        r[15] = l.stopdot;
+        r[16] = l.stopdot2;
+        r[17] = l.exponent;
+        r[18] = l.fade.0;
+        r[19] = l.fade.1;
+        buf.extend_from_slice(&r);
+    }
+    // a coarse grid of the lights reaching each cell
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for l in &lights {
+        let p = bv(l.origin);
+        let r = l.reach();
+        lo = lo.min(p - Vec3::splat(r));
+        hi = hi.max(p + Vec3::splat(r));
+    }
+    let (gw, gh) = if lights.is_empty() { (0, 0) } else { (((hi.x - lo.x) / GRID_CELL).ceil() as usize, ((hi.z - lo.z) / GRID_CELL).ceil() as usize) };
+    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); gw * gh];
+    for (i, l) in lights.iter().enumerate() {
+        let p = bv(l.origin);
+        let r = l.reach();
+        let x0 = (((p.x - r) - lo.x) / GRID_CELL).floor().max(0.0) as usize;
+        let x1 = ((((p.x + r) - lo.x) / GRID_CELL).floor() as usize).min(gw.saturating_sub(1));
+        let z0 = (((p.z - r) - lo.z) / GRID_CELL).floor().max(0.0) as usize;
+        let z1 = ((((p.z + r) - lo.z) / GRID_CELL).floor() as usize).min(gh.saturating_sub(1));
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                cells[z * gw + x].push(i as u32);
+            }
+        }
+    }
+    let cells_off = buf.len();
+    let mut list = Vec::new();
+    for c in &cells {
+        buf.push(list.len() as f32);
+        buf.push(c.len() as f32);
+        list.extend(c.iter().map(|v| *v as f32));
+    }
+    let list_off = buf.len();
+    buf.extend_from_slice(&list);
+    // props: engine static prop light from the compiled map, at the prop's current place
+    let props_off = buf.len();
+    let records = prop_records(world);
+    buf.extend_from_slice(&records);
+    let sky = world.resource::<Lit>().sky.clone();
+    let sky_off = buf.len();
+    if let Some(s) = &sky {
+        buf.extend_from_slice(&s.top);
+    }
+    let moon_shadow = quality(world).1 && world.resource::<Lit>().mode == Mode::Fast;
+    let h = &mut buf[..HEADER];
+    h[2] = lights.len() as f32;
+    h[3] = lights_off as f32;
+    h[4] = lo.x;
+    h[5] = lo.z;
+    h[6] = GRID_CELL;
+    h[7] = gw as f32;
+    h[8] = gh as f32;
+    h[9] = cells_off as f32;
+    h[10] = list_off as f32;
+    h[11] = props_off as f32;
+    if let Some(s) = &sun {
+        h[12..15].copy_from_slice(&bv(s.dir_to_light).normalize().to_array());
+        h[15] = 1.0;
+        h[16..19].copy_from_slice(&s.intensity.to_array());
+        h[20..23].copy_from_slice(&s.ambient.to_array());
+    }
+    if let Some(s) = &sky {
+        h[19] = sky_off as f32;
+        h[23] = SKY_CELL;
+        h[24] = s.x0;
+        h[25] = s.z0;
+        h[26] = s.w as f32;
+        h[27] = s.h as f32;
+    }
+    h[28] = if moon_shadow { 1.0 } else { 0.0 };
+    let _ = world.resource_mut::<Assets<ShaderBuffer>>().insert(BUFFER.id(), ShaderBuffer::new(bytemuck_f32(&buf), RenderAssetUsages::RENDER_WORLD));
+    touch_materials(world);
+    {
+        let mut l = world.resource_mut::<Lit>();
+        l.lights = lights;
+        l.sun = sun;
+        l.buffer_dirty = false;
+        l.records = records;
+    }
+    apply_moon(world);
+    crate::wlog!("свет: буфер {} КБ за {:.0} мс", buf.len() * 4 / 1024, t.elapsed().as_secs_f32() * 1000.0);
+}
+
+/// One record per drawn model, and the MeshTag on its parts pointing at it.
+fn prop_records(world: &mut World) -> Vec<f32> {
+    let Some(bake) = world.resource::<Lit>().bake.clone() else { return Vec::new() };
+    let bvh = world.resource::<crate::editor::Editor>().world_bvh.clone();
+    let roots: Vec<(u64, Entity, Vec3)> = {
+        let ents = world.resource::<Ents>();
+        let mut q = world.try_query::<(Entity, &EntRoot, &Kind)>().unwrap();
+        q.iter(world)
+            .filter(|(_, _, k)| matches!(k, Kind::Model { .. }))
+            .filter_map(|(e, r, _)| ents.pick.get(&r.id).map(|p| (r.id, e, (p.lo + p.hi) * 0.5)))
+            .collect()
+    };
+    use rayon::prelude::*;
+    let recs: Vec<[f32; PROP_REC]> = roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect();
+    let mut out = Vec::with_capacity(recs.len() * PROP_REC);
+    let mut tags = HashMap::new();
+    for (k, ((id, root, _), r)) in roots.iter().zip(recs.iter()).enumerate() {
+        out.extend_from_slice(r);
+        let tag = k as u32 + 1;
+        tags.insert(*id, tag);
+        let kids: Vec<Entity> = world.get::<Children>(*root).map(|c| c.iter().collect()).unwrap_or_default();
+        for c in kids {
+            if world.get::<Mesh3d>(c).is_some() {
+                world.entity_mut(c).insert(MeshTag(tag));
+            }
+        }
+    }
+    // changed since the build: props not where the build has them, lights the build does not have
+    let (props_changed, lights_changed) = {
+        let ed = world.resource::<crate::editor::Editor>();
+        let mut pc = 0;
+        let mut lc = 0;
+        for (_, e) in ed.doc.points() {
+            let cls = e.class().to_ascii_lowercase();
+            let o = e.vec3("origin").unwrap_or([0.0; 3]);
+            let key = [o[0].round() as i32, o[1].round() as i32, o[2].round() as i32];
+            if cls == "prop_static" {
+                let m = e.get("model").unwrap_or("").to_ascii_lowercase();
+                if !bake.static_props.contains(&(m, key)) {
+                    pc += 1;
+                }
+            } else if (cls == "light" || cls == "light_spot") && !bake.light_origins.contains(&key) {
+                lc += 1;
+            }
+        }
+        (pc, lc)
+    };
+    let mut l = world.resource_mut::<Lit>();
+    l.prop_tags = tags;
+    l.stats.props_changed = props_changed;
+    l.stats.lights_changed = lights_changed;
+    out
+}
+
+// ------------------------------------------------------------------------------------------ meshes
+
+fn read_mesh(m: &Mesh) -> Option<MeshIn> {
+    let pos = m.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?.to_vec();
+    let nrm = m.attribute(Mesh::ATTRIBUTE_NORMAL)?.as_float3()?.to_vec();
+    let uv = match m.attribute(Mesh::ATTRIBUTE_UV_0)? {
+        VertexAttributeValues::Float32x2(v) => v.clone(),
+        _ => return None,
+    };
+    let col = match m.attribute(Mesh::ATTRIBUTE_COLOR) {
+        Some(VertexAttributeValues::Float32x4(v)) => Some(v.clone()),
+        _ => None,
+    };
+    let idx = match m.indices()? {
+        Indices::U32(v) => v.clone(),
+        Indices::U16(v) => v.iter().map(|i| *i as u32).collect(),
+    };
+    Some(MeshIn { pos, nrm, uv, col, idx })
+}
+
+fn cut_meshes(world: &mut World, budget: Duration) {
+    let t = Instant::now();
+    let bake = world.resource::<Lit>().bake.clone().unwrap();
+    if world.resource::<Lit>().mat_names.is_empty() {
+        let names: HashMap<AssetId<WfMaterial>, String> = world.resource::<Lib>().mats.iter().map(|(k, h)| (h.id(), k.clone())).collect();
+        world.resource_mut::<Lit>().mat_names = names;
+    }
+    let todo: Vec<(Entity, Handle<Mesh>, AssetId<WfMaterial>, Option<String>)> = {
+        let made = &world.resource::<Lit>().made;
+        let mut q = world.try_query_filtered::<(Entity, &Mesh3d, &MeshMaterial3d<WfMaterial>, Option<&WorldChunk>), With<WorldPart>>().unwrap();
+        q.iter(world).filter(|(_, m, _, _)| !made.contains(&m.0.id())).map(|(e, m, mat, ch)| (e, m.0.clone(), mat.0.id(), ch.map(|c| c.0.0.clone()))).collect()
+    };
+    let mut done = 0;
+    for (e, h, mat, chunk_mat) in &todo {
+        if t.elapsed() > budget {
+            break;
+        }
+        let name = chunk_mat.clone().or_else(|| world.resource::<Lit>().mat_names.get(mat).cloned()).unwrap_or_default();
+        let Some(mesh_in) = world.resource::<Assets<Mesh>>().get(h).and_then(read_mesh) else {
+            // a mesh without a CPU copy can not be cut; leave it to the fast light
+            world.resource_mut::<Lit>().made.insert(h.id());
+            continue;
+        };
+        let tris_in = mesh_in.idx.len() / 3;
+        let out = bake.cut(&mesh_in, &name);
+        let tris_out = out.pos.len() / 3;
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let n = out.pos.len() as u32;
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, out.pos);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, out.nrm);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, out.uv);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, out.uv_b);
+        if let Some(c) = out.col {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, c);
+        }
+        mesh.insert_indices(Indices::U32((0..n).collect()));
+        let nh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        {
+            let mut l = world.resource_mut::<Lit>();
+            l.made.insert(nh.id());
+            l.stats.baked_area += out.baked_area;
+            l.stats.unbaked_area += out.unbaked_area;
+            l.stats.unbaked_faces += out.unbaked_faces;
+            l.stats.meshes_cut += 1;
+            l.stats.tris_in += tris_in;
+            l.stats.tris_out += tris_out;
+        }
+        world.entity_mut(*e).insert(Mesh3d(nh));
+        done += 1;
+    }
+    let mut l = world.resource_mut::<Lit>();
+    l.stats.meshes_left = todo.len() - done.min(todo.len());
+    if done > 0 {
+        l.stats.cut_ms += t.elapsed().as_secs_f32() * 1000.0;
+        if l.stats.meshes_left == 0 {
+            let st = l.stats.clone();
+            crate::wlog!(
+                "свет сборки разложен: {} сеток, треугольников {} → {}, за {:.0} мс, без света сборки {:.1}% площади",
+                st.meshes_cut,
+                st.tris_in,
+                st.tris_out,
+                st.cut_ms,
+                100.0 * st.unbaked_area / (st.baked_area + st.unbaked_area).max(1.0)
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ lights and camera
+
+fn quality(world: &World) -> (usize, bool) {
+    let l = world.resource::<Lit>();
+    let q = QUALITY[l.quality.min(QUALITY.len() - 1)];
+    (q.1, q.2)
+}
+
+fn apply_moon(world: &mut World) {
+    let (_, shadow) = quality(world);
+    // the bake already has the moon's shadows; a cascade pass for the few unbaked faces costs more than it shows
+    let lit = world.resource::<Lit>().mode == Mode::Fast;
+    let moons: Vec<Entity> = world.query_filtered::<Entity, With<Moon>>().iter(world).collect();
+    for m in moons {
+        let mut e = world.entity_mut(m);
+        if lit && shadow {
+            e.insert((RenderLayers::from_layers(&[0, MOON_LAYER]), CascadeShadowConfigBuilder { num_cascades: 3, first_cascade_far_bound: 900.0, maximum_distance: 7000.0, ..default() }.build()));
+            if let Some(mut d) = e.get_mut::<DirectionalLight>() {
+                d.shadow_maps_enabled = true;
+            }
+        } else {
+            e.insert(RenderLayers::layer(MOON_LAYER));
+            if let Some(mut d) = e.get_mut::<DirectionalLight>() {
+                d.shadow_maps_enabled = false;
+            }
+        }
+    }
+}
+
+fn remove_shadow_lights(world: &mut World) {
+    let old: Vec<Entity> = world.query_filtered::<Entity, With<ShadowLight>>().iter(world).collect();
+    for e in old {
+        world.entity_mut(e).despawn();
+    }
+}
+
+/// The lights nearest the camera also exist as engine lights with shadow maps; wf.wgsl takes back the
+/// share their shadow hides. The light's index rides in `radius` (index + 1).
+fn shadow_lights(world: &mut World) {
+    let (n, _) = quality(world);
+    let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
+    let Some(cam) = world.query_filtered::<&GlobalTransform, With<MainCam>>().iter(world).next().map(|t| t.translation()) else { return };
+    let mut near: Vec<(f32, usize)> = {
+        let l = world.resource::<Lit>();
+        l.lights.iter().enumerate().map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i)).filter(|(d, i)| *d < l.lights[*i].reach()).collect()
+    };
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.truncate(n);
+    let want: HashSet<usize> = near.iter().map(|x| x.1).collect();
+    let have: Vec<(Entity, usize)> = world.query::<(Entity, &ShadowLight)>().iter(world).map(|(e, s)| (e, s.0)).collect();
+    let mut kept = HashSet::new();
+    for (e, i) in have {
+        if want.contains(&i) && kept.insert(i) {
+            continue;
+        }
+        world.entity_mut(e).despawn();
+    }
+    for i in want {
+        if kept.contains(&i) {
+            continue;
+        }
+        let l = world.resource::<Lit>().lights[i].clone();
+        let at = bv(l.origin);
+        let range = l.reach();
+        if l.spot {
+            let d = bv(l.dir).normalize_or(Vec3::NEG_Y);
+            let up = if d.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
+            world.spawn((
+                SpotLight {
+                    intensity: 1.0,
+                    range,
+                    radius: i as f32 + 1.0,
+                    shadow_maps_enabled: true,
+                    outer_angle: l.stopdot2.clamp(-1.0, 1.0).acos().min(1.55),
+                    inner_angle: l.stopdot.clamp(-1.0, 1.0).acos().min(1.55),
+                    ..default()
+                },
+                Transform::from_translation(at).looking_to(d, up),
+                ShadowLight(i),
+            ));
+        } else {
+            world.spawn((PointLight { intensity: 1.0, range, radius: i as f32 + 1.0, shadow_maps_enabled: true, ..default() }, Transform::from_translation(at), ShadowLight(i)));
+        }
+    }
+}
+
+fn camera_flag(world: &mut World) {
+    let (mode, overlay, hatch) = {
+        let l = world.resource::<Lit>();
+        (l.mode, l.overlay, l.hatch)
+    };
+    // shot cameras see what the main view sees
+    let cams: Vec<Entity> = world.query_filtered::<Entity, Or<(With<MainCam>, With<crate::actions::ShotCam>)>>().iter(world).collect();
+    for c in cams {
+        if mode == Mode::Flat {
+            world.entity_mut(c).remove::<AmbientLight>();
+        } else {
+            let a = AmbientLight {
+                color: Color::linear_rgba(mode.code(), if std::env::var_os("WF_LIGHT_DEBUG_COLORS").is_some() { 2.0 } else if overlay { 1.0 } else { 0.0 }, if hatch { 1.0 } else { 0.0 }, -1.0),
+                brightness: 1.0,
+                ..default()
+            };
+            if world.get::<AmbientLight>(c).map(|x| x.color != a.color).unwrap_or(true) {
+                world.entity_mut(c).insert(a);
+            }
+        }
+    }
+}
+
+impl Lit {
+    /// Still reading the build, cutting meshes or tracing the sky cover.
+    pub fn busy(&self) -> bool {
+        self.want.is_some()
+            || self.job.is_some()
+            || self.sky_job.is_some()
+            || (self.mode != Mode::Flat && self.buffer_dirty)
+            || (self.mode == Mode::Baked && (self.bake.is_none() && self.error.is_none() || self.stats.meshes_left > 0 || self.stats.meshes_cut == 0))
+    }
+}
+
+/// Short line for the view's status: how old the light is and what changed since.
+pub fn status(l: &Lit) -> String {
+    match l.mode {
+        Mode::Flat => String::new(),
+        Mode::Fast => format!("{} источников света, без отражённого света: в домах темнее, чем после сборки", l.lights.len()),
+        Mode::Baked => {
+            if let Some(e) = &l.error {
+                return e.clone();
+            }
+            let Some(b) = &l.bake else { return "читаю свет сборки…".into() };
+            let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
+            let changed = l.stats.props_changed + l.stats.lights_changed;
+            let mut s = format!("свет от сборки {age}, {changed} {} изменено", things(changed));
+            if l.stats.meshes_left > 0 {
+                s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
+            }
+            s
+        }
+    }
+}
+
+fn ago(d: Duration) -> String {
+    let m = d.as_secs() / 60;
+    if m < 1 {
+        "только что".into()
+    } else if m < 60 {
+        format!("{m} мин назад")
+    } else if m < 48 * 60 {
+        format!("{} ч назад", m / 60)
+    } else {
+        format!("{} дн назад", m / 60 / 24)
+    }
+}
+
+fn things(n: usize) -> &'static str {
+    let (a, b) = (n % 10, n % 100);
+    if a == 1 && b != 11 {
+        "вещь"
+    } else if (2..=4).contains(&a) && !(12..=14).contains(&b) {
+        "вещи"
+    } else {
+        "вещей"
+    }
+}

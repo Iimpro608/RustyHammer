@@ -1298,22 +1298,28 @@ fn val_str(v: &Value) -> String {
     }
 }
 
-fn model_static(world: &mut World, model: &str) -> Result<bool, String> {
+/// Whether the model may be a prop_static, and whether it may only be a physics prop.
+fn model_static(world: &mut World, model: &str) -> Result<(bool, bool), String> {
     let info = editor::model_info(world, model).ok_or_else(|| format!("{model}: not found"))?;
     if !info.ok {
         return Err(format!("{model}: {}", info.error.unwrap_or_else(|| "cannot be loaded".into())));
     }
-    Ok(info.static_prop)
+    Ok((info.static_prop, info.physics_only))
 }
 
-/// The class a prop of this model may use; asking for prop_static on a model without $staticprop is refused.
+/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
+/// vbsp keeps for physics only, is refused.
 pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
-    let st = model_static(world, model)?;
+    let (st, phys) = model_static(world, model)?;
     match wanted {
         Some("prop_static") if !st => Err(format!(
             "{model} has no $staticprop: as prop_static it would stand in its bind pose in game; use prop_dynamic"
         )),
+        Some("prop_static") if phys => Err(format!(
+            "{model} is a physics model (prop_data): vbsp deletes it as prop_static; use prop_physics"
+        )),
         Some(c) => Ok(c.to_string()),
+        None if phys => Ok("prop_physics".to_string()),
         None => Ok(if st { "prop_static" } else { "prop_dynamic" }.to_string()),
     }
 }

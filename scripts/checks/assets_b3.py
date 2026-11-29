@@ -22,7 +22,7 @@ def tool(ed):
 ed = Ed(tag, args=[vmf], scale=scale)
 try:
     ed.wait_loaded()
-    ed.call(cmd='kit', name=SET, add=[WALLM, WALL2, CRATE])
+    only_kit(ed, SET, [WALLM, WALL2, CRATE])
     ed.call(cmd='camera', pos=[220, 420, 1000], ang=[89.9, 90])
     ed.settle(6)
     to_screen = mapping(ed)

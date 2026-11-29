@@ -114,6 +114,13 @@ def box(x1, y1, z1, x2, y2, z2, mat, sid):
 WALL = 'BRICK/BRICKWALL001A'
 
 
+def only_kit(ed, name, models):
+    """The one set `name` with these models: sets left by other checks go, so «Строить из набора» opens this one."""
+    for k in list(ed.call(cmd='kit') or {}):
+        ed.call(cmd='kit', name=k, delete=True)
+    ed.call(cmd='kit', name=name, add=models)
+
+
 def make_map(name='rhtest', extra='', roof=True):
     """A closed room 512×512×256 with a spawn and a light, and its own project file beside it. `extra` is more VMF
     entity text."""

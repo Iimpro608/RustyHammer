@@ -120,6 +120,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolTerrain => u.tool = Tool::Terrain,
         Cmd::ToolBlock => u.tool = Tool::Block,
         Cmd::ToolVertex => u.tool = Tool::Vertex,
+        Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolScatter | Cmd::ToolPlace => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;

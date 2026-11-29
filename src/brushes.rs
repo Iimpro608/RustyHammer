@@ -1394,6 +1394,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(format!("box: every side needs at least {BOX_MIN} unit"));
             }
             let mat = r.material.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            // a material no brush of the map had yet is not loaded: without this the block has no faces
+            if !ensure_material(world, &mat) {
+                return Err(format!("box: no material {mat}"));
+            }
             let (sid, text, owner) = {
                 let mut ed = world.resource_mut::<Editor>();
                 let text = brushedit::box_solid(a, b, &mat, || ed.doc.alloc_id());
@@ -1416,6 +1420,45 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ed = world.resource::<Editor>();
             let Some(text) = ed.doc.solid(id) else { return Err(format!("{id}: no such brush")) };
             Ok(json!({"corners": crate::reshape::corners(text), "edges": crate::reshape::edges(text)}))
+        }
+        "clip" => {
+            // lo and hi are the two ends of the cut line
+            let (Some(a), Some(b)) = (r.lo, r.hi) else { return Err("clip: give lo and hi, the ends of the line".into()) };
+            let ids: Vec<u64> = match r.ids.clone() {
+                Some(ids) => ids,
+                None => world.resource::<BrushSel>().ids.iter().copied().collect(),
+            };
+            if ids.is_empty() {
+                return Err("Резать: сначала выберите браш".into());
+            }
+            let mut solids = Vec::new();
+            let mut pieces = Vec::new();
+            let mut why = None;
+            {
+                let mut ed = world.resource_mut::<Editor>();
+                for id in &ids {
+                    let (Some(text), Some(owner)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
+                    let new_id = ed.doc.alloc_id();
+                    match crate::reshape::clip(&text, a, b, new_id, || ed.doc.alloc_id()) {
+                        Ok((left, right)) => {
+                            solids.push((*id, Some(left), owner.clone()));
+                            solids.push((new_id, Some(right), owner));
+                            pieces.extend([*id, new_id]);
+                        }
+                        Err(e) => why = Some(e),
+                    }
+                }
+            }
+            if solids.is_empty() {
+                return Err(format!("Не разрезано: {}", why.map_or("нет браша", |e| e.text())));
+            }
+            let cut = pieces.len() / 2;
+            editor::apply_mixed(world, "Разрезать браш", Vec::new(), solids)?;
+            select(world, pieces.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(pieces);
+            v["cut"] = json!(cut);
+            Ok(v)
         }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };

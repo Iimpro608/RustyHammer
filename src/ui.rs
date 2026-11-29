@@ -62,6 +62,7 @@ pub enum Tool {
     Terrain,
     Block,
     Vertex,
+    Clip,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -84,6 +85,7 @@ impl Tool {
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Block => ("Блок", "тяните по земле — основание по сетке, высота 128; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "выберите браш и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
         }
     }
 
@@ -167,6 +169,9 @@ pub struct UiState {
     pub measure: (Option<Vec3>, Option<Vec3>),
     /// Where the base of a new block was pressed (Bevy).
     pub block: Option<Vec3>,
+    /// A cut line being drawn: the press (ray and screen point) and the ends so far, Source units.
+    pub clip: Option<(Ray3d, Vec2)>,
+    pub clip_line: Option<([f64; 3], [f64; 3])>,
     pub grips: grips::Grips,
     browser: browser::BrowserUi,
     card: card::CardUi,
@@ -243,6 +248,8 @@ impl UiState {
             stroke: None,
             measure: (None, None),
             block: None,
+            clip: None,
+            clip_line: None,
             grips: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
@@ -321,6 +328,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Terrain => Tool::Terrain,
             ToolReq::Block => Tool::Block,
             ToolReq::Vertex => Tool::Vertex,
+            ToolReq::Clip => Tool::Clip,
         };
     }
 }
@@ -617,7 +625,7 @@ fn hotkeys(
             ui.settings_open = false;
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
-        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain | Tool::Block | Tool::Vertex) {
+        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain | Tool::Block | Tool::Vertex | Tool::Clip) {
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -796,6 +804,38 @@ pub fn block_corners(a: Vec3, b: Vec3, grid: f32) -> Option<([f64; 3], [f64; 3])
     // whole units keep the planes integer, as vbsp likes them; the block sits a little into the ground
     let z = (sa[2].min(sb[2]) as f64).floor();
     Some(([x0, y0, z], [x1, y1, z + BLOCK_HEIGHT as f64]))
+}
+
+/// An end of a cut line in Source units, snapped to the grid across the ground.
+pub fn clip_point(p: Vec3, grid: f32) -> [f64; 3] {
+    let s = to_source(p);
+    let g = grid.max(1.0) as f64;
+    [((s[0] as f64) / g).round() * g, ((s[1] as f64) / g).round() * g, (s[2] as f64).round()]
+}
+
+/// The ends of a cut line drawn from ray `r0` to ray `r1`. They are taken where the rays cross a level plane
+/// over the selected brushes, so the cut runs where the line is seen on them, not on the ground behind: their
+/// top seen from above, their middle seen from below it. With nothing selected, or a ray along that plane,
+/// the ground under the cursor.
+fn clip_line(world: &World, r0: Ray3d, r1: Ray3d, ground: Option<Vec3>) -> Option<([f64; 3], [f64; 3])> {
+    let grid = world.resource::<ViewState>().grid;
+    let sel = !world.resource::<crate::brushes::BrushSel>().ids.is_empty();
+    let level = sel.then(|| {
+        let v = world.resource::<crate::brushes::BrushView>();
+        if (r0.origin.y as f64) > v.hi[2] { v.hi[2] as f32 } else { ((v.lo[2] + v.hi[2]) / 2.0) as f32 }
+    });
+    let on_level = |r: Ray3d| -> Option<Vec3> {
+        let y = level?;
+        let d = r.direction.y;
+        if d.abs() < 1e-3 {
+            return None;
+        }
+        let t = (y - r.origin.y) / d;
+        (t > 0.0 && t < 60000.0).then(|| r.origin + *r.direction * t)
+    };
+    let a = on_level(r0).or_else(|| level.is_none().then_some(ground).flatten())?;
+    let b = on_level(r1).or(ground)?;
+    Some((clip_point(a, grid), clip_point(b, grid)))
 }
 
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
@@ -1016,6 +1056,34 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     return;
                 };
                 world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), ..Default::default() }));
+            }
+        }
+        Tool::Clip => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+                world.resource_mut::<UiState>().clip = ray.map(|(p, r)| (r, p));
+            }
+            let line = match (world.resource::<UiState>().clip, ray) {
+                (Some((r0, _)), Some((_, r1))) => clip_line(world, r0, r1, hit.map(|h| h.0)),
+                _ => None,
+            };
+            world.resource_mut::<UiState>().clip_line = line;
+            if buttons.just_released(MouseButton::Left) {
+                let start = world.resource_mut::<UiState>().clip.take();
+                world.resource_mut::<UiState>().clip_line = None;
+                let (Some((_, p0)), Some((p1, r))) = (start, ray) else { return };
+                // a click picks what to cut
+                if p0.distance(p1) < 5.0 {
+                    click_pick(world, p1, r, shift);
+                    return;
+                }
+                let Some((a, b)) = line else { return };
+                let grid = world.resource::<ViewState>().grid;
+                if (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0 {
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Резать: линия короче клетки сетки ({grid} ед.)"));
+                    return;
+                }
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clip".into(), lo: Some(a), hi: Some(b), ..Default::default() }));
             }
         }
         Tool::Measure | Tool::Figure => {
@@ -1263,8 +1331,13 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Res<ViewState>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Res<ViewState>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
     let view_grid = view.grid;
+    // heights of the selected brushes, for the cut sheet
+    let brush_box = match (bsel, bview) {
+        (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
+        _ => None,
+    };
     // models up to the outline limit have an outline; their box only hints the bounds
     let outlined = sel.ids.len() <= crate::outline::MAX_OUTLINED;
     let gold = if outlined { Color::srgba(1.0, 0.82, 0.2, 0.35) } else { Color::srgb(1.0, 0.82, 0.2) };
@@ -1354,6 +1427,22 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     }
     if matches!(ui.tool, Tool::Select | Tool::Move | Tool::Vertex) {
         grips::draw(&mut gizmos, &ui.grips);
+    }
+    if ui.tool == Tool::Clip {
+        if let Some((sa, sb)) = ui.clip_line {
+            // the cut as an upright sheet between the two snapped ends
+            let (lo, hi) = match brush_box {
+                Some((l, h)) => (l - 16.0, h + 16.0),
+                None => (sa[2].min(sb[2]) - 64.0, sa[2].max(sb[2]) + 64.0),
+            };
+            let at = |p: [f64; 3], z: f64| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, z as f32]));
+            let c = Color::srgb(1.0, 0.45, 0.35);
+            gizmos.line(at(sa, lo), at(sb, lo), c);
+            gizmos.line(at(sa, hi), at(sb, hi), c.with_alpha(0.5));
+            gizmos.line(at(sa, lo), at(sa, hi), c.with_alpha(0.5));
+            gizmos.line(at(sb, lo), at(sb, hi), c.with_alpha(0.5));
+            gizmos.line(at(sa, sa[2]), at(sb, sb[2]), c);
+        }
     }
     if ui.tool == Tool::Block {
         if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
@@ -1824,13 +1913,14 @@ fn ui_system(
             let mut to_catalog = false;
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 13] = [
+            let tools: [(Icon, &str, String, Tool, bool); 14] = [
                 (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
                 (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
                 (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
                 (Icon::ToolFaces, "Грани", tip(Cmd::ToolFaces, "Материал и текстура граней; Alt — пипетка"), Tool::Faces, ready),
                 (Icon::KindBlock, "Блок", tip(Cmd::ToolBlock, "Тяните по земле — новый блок по сетке, высотой 128"), Tool::Block, ready),
                 (Icon::ToolVertex, "Вершины", tip(Cmd::ToolVertex, "Тяните угол или точку ребра выбранного браша; Alt — вверх и вниз"), Tool::Vertex, ready),
+                (Icon::ToolClip, "Резать", tip(Cmd::ToolClip, "Проведите линию поперёк выбранного браша — он распадётся на два"), Tool::Clip, ready),
                 (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа"), Tool::Place(String::new()), true),
                 (Icon::Light, "Свет", tip(Cmd::ToolLight, ""), Tool::Light, ready),
                 (Icon::Scatter, "Рассыпать", tip(Cmd::ToolScatter, "Кисть кладёт модели по земле; Ctrl+колесо — размер"), Tool::Scatter, ready),
@@ -1848,7 +1938,7 @@ fn ui_system(
             let tiles = if simple {
                 4 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                [("edit", 7), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
+                [("edit", 8), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
             };
             let fixed = if simple { 2.0 * 9.0 + 4.0 } else { 3.0 * 20.0 + 2.0 * 9.0 + 4.0 };
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;
@@ -1887,7 +1977,7 @@ fn ui_system(
                         }
                     }
                 } else {
-                    for (key, title, range) in [("edit", "Правка", 0..7), ("world", "Мир", 7..11), ("measure", "Мерить", 11..13)] {
+                    for (key, title, range) in [("edit", "Правка", 0..8), ("world", "Мир", 8..12), ("measure", "Мерить", 12..14)] {
                         let closed = u.strip_closed.contains(key);
                         let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
                         theme::mark(ui.ctx(), format!("strip:{key}"), hr);

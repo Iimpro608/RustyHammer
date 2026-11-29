@@ -134,6 +134,8 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 b.draw = None;
                 b.grab = None;
                 b.slide = None;
+                b.sel = None;
+                b.egrab = None;
             }
         }
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {

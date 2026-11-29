@@ -134,6 +134,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.stairs", Group::Build, Cmd::BuildStairs, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", false, "stairs"),
     tm("build.fence", Group::Build, Cmd::BuildFence, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
     tm("build.found", Group::Build, Cmd::BuildFound, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
+    tm("build.edit", Group::Build, Cmd::BuildEdit, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", true, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
@@ -166,6 +167,7 @@ pub fn build_kind(c: Cmd) -> Option<Kind> {
         Cmd::BuildStairs => Kind::Stairs,
         Cmd::BuildFence => Kind::Fence,
         Cmd::BuildFound => Kind::Found,
+        Cmd::BuildEdit => Kind::Edit,
         _ => return None,
     })
 }

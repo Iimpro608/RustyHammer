@@ -47,21 +47,6 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 10] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening, Kind::Roof, Kind::Stairs, Kind::Fence, Kind::Found, Kind::Edit];
 
-    /// The mode code of its «Строить» row.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Kind::Wall => "wall",
-            Kind::Room => "room",
-            Kind::Floor => "floor",
-            Kind::Ceiling => "ceiling",
-            Kind::Opening => "opening",
-            Kind::Roof => "roof",
-            Kind::Stairs => "stairs",
-            Kind::Fence => "fence",
-            Kind::Found => "found",
-        }
-    }
-
     pub fn name(&self) -> &'static str {
         match self {
             Kind::Wall => "Стена",

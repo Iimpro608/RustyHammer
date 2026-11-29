@@ -418,14 +418,16 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
                     Some(p) if p.step > 0 => format!("шаг {} из {}", p.step + 1, x.steps.len()),
                     _ => format!("около {} мин", x.minutes.max(1)),
                 };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(300.0, 92.0), if ready { egui::Sense::click() } else { egui::Sense::hover() });
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(300.0, 116.0), if ready { egui::Sense::click() } else { egui::Sense::hover() });
                 let hov = resp.hovered() && ready;
                 let pa = ui.painter();
                 pa.rect(rect, 8, if hov { theme::SURFACE } else { theme::PANEL }, egui::Stroke::new(1.0, if hov { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
                 let col = if ready { theme::TEXT } else { theme::TEXT_DIM };
-                pa.text(rect.min + egui::vec2(14.0, 12.0), egui::Align2::LEFT_TOP, &x.title, egui::FontId::proportional(15.5), col);
+                let title = ui.painter().layout(x.title.clone(), egui::FontId::proportional(15.5), col, rect.width() - 28.0);
+                let th = title.size().y;
+                pa.galley(rect.min + egui::vec2(14.0, 10.0), title, col);
                 let about = ui.painter().layout(x.about.clone(), egui::FontId::proportional(12.5), theme::TEXT_DIM, rect.width() - 28.0);
-                pa.galley(rect.min + egui::vec2(14.0, 36.0), about, theme::TEXT_DIM);
+                pa.galley(rect.min + egui::vec2(14.0, 14.0 + th), about, theme::TEXT_DIM);
                 pa.text(rect.right_bottom() - egui::vec2(12.0, 10.0), egui::Align2::RIGHT_BOTTOM, &state, egui::FontId::proportional(12.0), if ready { theme::ACCENT } else { theme::TEXT_FAINT });
                 theme::mark(ui.ctx(), format!("lesson:pick:{}", x.id), rect);
                 if resp.clicked() && ready {

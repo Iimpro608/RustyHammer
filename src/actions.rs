@@ -802,6 +802,7 @@ pub enum ToolReq {
     Faces,
     Terrain,
     Build,
+    Foliage,
 }
 
 #[derive(Resource)]
@@ -2191,6 +2192,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "faces" => Some(ToolReq::Faces),
                 "terrain" => Some(ToolReq::Terrain),
                 "build" | "wall" => Some(ToolReq::Build),
+                "foliage" => Some(ToolReq::Foliage),
                 _ => None,
             };
             match t {

@@ -774,6 +774,8 @@ pub struct Actions {
     pub build: Option<BuildState>,
     /// «Сохранить и выйти»: quit once the save is written and recorded, stay if it fails.
     pub quit_after_save: bool,
+    /// «Выйти без сохранения»: the autosave is put aside on the way out, not offered next start.
+    pub discard_on_exit: bool,
     /// A model replacement went through: the catalogue leaves replacement mode.
     pub replace_done: bool,
     pub crash_test: bool,
@@ -804,7 +806,7 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {

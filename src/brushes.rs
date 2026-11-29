@@ -856,7 +856,12 @@ fn refresh_view(world: &mut World) {
     let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
-    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name: s.name.clone(), split_next: s.split_next, hidden: b.hidden.len(), forget: b.forget.len(), ..Default::default() };
+    // a selection made by clicking still shows its remembered name when it is exactly that structure
+    let name = s.name.clone().or_else(|| {
+        let mine: HashSet<&str> = s.ids.iter().filter_map(|id| b.info.get(id)).map(|i| i.key.hash.as_str()).collect();
+        (!mine.is_empty()).then(|| names.iter().find(|(_, hs)| hs.len() == mine.len() && hs.iter().all(|h| mine.contains(h.as_str()))).map(|(n, _)| n.clone())).flatten()
+    });
+    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: b.forget.len(), ..Default::default() };
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
         v.hi = hi;
@@ -1751,10 +1756,12 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.add_space(6.0);
     theme::section(ui, "Своё имя");
-    let id = egui::Id::new("brush_name");
+    // the typed name belongs to this selection; another brush starts from its own name
+    let id = egui::Id::new(("brush_name", v.count, v.lo.map(f64::to_bits), v.hi.map(f64::to_bits)));
     let mut name: String = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| v.name.clone().unwrap_or_default());
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Хижина у дороги").desired_width(170.0));
+        theme::mark(ui.ctx(), "brush:name", r.rect);
         if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить")).on_hover_text("Имя ищет те же браши и после пересборки карты").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty()) {
             actions.push(Action::Brush(BrushReq { op: "name".into(), name: Some(name.clone()), ..Default::default() }));
         }

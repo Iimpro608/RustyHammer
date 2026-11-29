@@ -980,7 +980,7 @@ fn status(world: &mut World) -> Value {
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
     v["minimap"] = world.resource::<crate::minimap::Minimap>().json();
     if let Some(r) = world.get_resource::<crate::Restore>() {
-        v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.states.len()});
+        v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
     }
     v["log"] = json!(crate::log::path().display().to_string());
     v
@@ -1841,8 +1841,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Restore { apply } => (|| {
             let r = world.remove_resource::<crate::Restore>().ok_or("no autosave is waiting to be restored")?;
             if apply {
-                let n = r.states.len();
-                editor::apply(world, "Восстановление автокопии", r.states)?;
+                let n = r.count();
+                editor::apply_mixed(world, "Восстановление автокопии", r.states, r.solids)?;
                 crate::wlog!("автокопия восстановлена: {} изменений", n);
                 Ok(json!({"restored": n}))
             } else {

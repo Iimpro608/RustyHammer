@@ -232,12 +232,14 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     }
     // zoom about the cursor, pan with the middle or right button
     let hover = resp.hover_pos();
+    crate::ui::theme::mark(ui.ctx(), format!("ortho:{}", a.code()), rect);
     if let Some(hp) = hover {
         let sd = ui.input(|i| i.smooth_scroll_delta.y);
         if sd != 0.0 {
             let v = &mut u.extra.ortho.v[ai];
             let before = to_world(v, rect, hp);
-            v.scale = (v.scale * 1.0015f32.powf(sd)).clamp(0.002, 8.0);
+            // about a fifth per wheel notch
+            v.scale = (v.scale * 1.004f32.powf(sd)).clamp(0.002, 8.0);
             let after = to_world(v, rect, hp);
             v.center.0 += before.0 - after.0;
             v.center.1 += before.1 - after.1;

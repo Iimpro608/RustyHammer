@@ -307,13 +307,20 @@ pub fn panel(
     sel: &Selection,
 ) {
     if u.simple {
-        // search and the kind of thing, nothing else
-        u.browser.source = Source::Catalog;
-        u.browser.quick.clear();
+        // search, the kind of thing, favourites and recent ones; kits stay in the full layout
+        if u.browser.quick.starts_with("kit:") {
+            u.browser.quick.clear();
+        }
         u.browser.show_hidden = false;
-        u.browser.filter.on.retain(|t| t.starts_with("kind_"));
+        // material and size picked in the full layout stay: they show as removable chips
     }
     let set = &u.icons;
+    if u.simple {
+        let cur = if u.browser.source == Source::Catalog { 0 } else { 1 };
+        if let Some(k) = theme::segmented(ui, set, &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте")], cur) {
+            u.browser.source = if k == 0 { Source::Catalog } else { Source::Map };
+        }
+    }
     // source and view
     if !u.simple {
     ui.horizontal(|ui| {
@@ -360,6 +367,7 @@ pub fn panel(
         }
         let tip = if active_filters > 0 { format!("Фильтры по меткам: включено {active_filters}") } else { "Фильтры по меткам: вид, материал, размер".into() };
         let r = theme::icon_button_sized(ui, set, Icon::Filter, &tip, u.browser.show_filters || active_filters > 0, true, 24.0);
+        theme::mark(ui.ctx(), "filter:toggle", r.rect);
         if active_filters > 0 {
             ui.painter().circle_filled(r.rect.right_top() + vec2(-3.0, 3.0), 6.0, ACCENT);
             ui.painter().text(r.rect.right_top() + vec2(-3.0, 3.0), egui::Align2::CENTER_CENTER, active_filters.to_string(), egui::FontId::proportional(9.5), Color32::BLACK);
@@ -403,9 +411,13 @@ pub fn panel(
         return;
     }
 
-    if u.simple {
+    if u.simple && u.browser.source == Source::Catalog {
+        if let Some(q) = quick_simple(ui, set, &u.browser.quick) {
+            u.browser.quick = q;
+        }
         if let Some(p) = kinds(ui, set, &u.browser) {
-            u.browser.filter.on.clear();
+            // a kind replaces the kind only; material and size picked in the full layout stay
+            u.browser.filter.on.retain(|t| !t.starts_with("kind_"));
             if let Some(t) = p {
                 u.browser.filter.on.insert(t);
             }
@@ -470,7 +482,7 @@ pub fn panel(
     }
 
     let tags_ready = !cat.tags.is_empty();
-    if !u.simple && (u.browser.show_filters || active_filters > 0) {
+    if !u.simple && u.browser.show_filters {
         if !tags_ready {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -479,6 +491,9 @@ pub fn panel(
         } else {
             filters(ui, u, cat);
         }
+    } else if u.browser.filter.on.iter().any(|t| !u.simple || !t.starts_with("kind_")) {
+        // the simple layout shows kinds in their own row above
+        filter_summary(ui, u);
     }
 
     match u.browser.source {
@@ -487,12 +502,29 @@ pub fn panel(
     }
 }
 
+/// Favourites and recent models in the simple layout; a second click returns to the whole catalog.
+fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str) -> Option<String> {
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (code, icon, text) in [("fav", Icon::Favorite, "Избранное"), ("recent", Icon::Recent, "Недавние")] {
+            let on = cur == code;
+            let r = theme::chip(ui, set, Some(icon), text, None, on);
+            theme::mark(ui.ctx(), format!("quick:{code}"), r.rect);
+            if r.clicked() {
+                pick = Some(if on { String::new() } else { code.to_string() });
+            }
+        }
+    });
+    pick
+}
+
 /// One row of kinds: trees, stones, buildings… «Все» clears it.
 fn kinds(ui: &mut egui::Ui, set: &icons::IconSet, b: &BrowserUi) -> Option<Option<String>> {
     let mut pick: Option<Option<String>> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        if theme::chip(ui, set, None, "Все", None, b.filter.on.is_empty()).clicked() {
+        if theme::chip(ui, set, None, "Все", None, !b.filter.on.iter().any(|t| t.starts_with("kind_"))).clicked() {
             pick = Some(None);
         }
         for t in tagger::all_tags().into_iter().filter(|t| t.starts_with("kind_")) {
@@ -509,6 +541,37 @@ fn kinds(ui: &mut egui::Ui, set: &icons::IconSet, b: &BrowserUi) -> Option<Optio
         }
     });
     pick
+}
+
+/// The filters in force when their block is folded (or in the simple layout, which has no block): one
+/// line of chips, each removed by a click.
+fn filter_summary(ui: &mut egui::Ui, u: &mut UiState) {
+    let set = &u.icons;
+    let mut drop = None;
+    let mut open = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        ui.label(theme::faint("Фильтры:"));
+        let simple = u.simple;
+        for t in u.browser.filter.on.iter().filter(|t| !simple || !t.starts_with("kind_")) {
+            let r = theme::chip(ui, set, Some(Icon::Close), &tagger::label(t), None, true).on_hover_text("Щелчок — убрать этот фильтр");
+            theme::mark(ui.ctx(), format!("filter:off:{t}"), r.rect);
+            if r.clicked() {
+                drop = Some(t.clone());
+            }
+        }
+        if !u.simple {
+            let r = ui.small_button("изменить");
+            theme::mark(ui.ctx(), "filter:edit", r.rect);
+            open = r.clicked();
+        }
+    });
+    if let Some(t) = drop {
+        u.browser.filter.on.remove(&t);
+    }
+    if open {
+        u.browser.show_filters = true;
+    }
 }
 
 fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {

@@ -56,8 +56,7 @@ try:
         e.key('Escape')
     # the camera draws the whole window behind the panels: its centre is the window's
     rects = e.ui().get('rects') or {}
-    ww = max(r[2] for r in rects.values())
-    wh = max(r[3] for r in rects.values())
+    ww, wh = e.window()
     cx, cy = ww / 2, wh / 2
 
     # things standing in the brush area, before
@@ -96,7 +95,7 @@ try:
     undo0 = e.call(cmd='status')['undo']
     check(undo0 == undo_setup, 'nothing else in the history')
     # a raise stroke: press, drag across, let go
-    e.call(cmd='input', steps=[{'move': [cx - 60, cy]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + 60, cy], 'frames': 50}}, {'wait': 4}, {'release': 'left'}])
+    e.call(cmd='input', steps=[{'move': [cx - 60, cy]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + 60, cy], 'ms': 833}}, {'wait': 4}, {'release': 'left'}])
     fps = []
     while e.call(cmd='status')['input_pending']:
         s = e.call(cmd='status')
@@ -176,7 +175,7 @@ try:
     tt = e.ui()['terrain_tool']
     check(tt['brush'] == 'paint' and tt['pair'], f'paint brush, textures under it: {tt["pair"]}')
     print(e.shot('paint_card'))
-    e.call(cmd='input', steps=[{'move': [cx - 40, cy]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + 40, cy], 'frames': 30}}, {'wait': 3}, {'release': 'left'}])
+    e.call(cmd='input', steps=[{'move': [cx - 40, cy]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + 40, cy], 'ms': 500}}, {'wait': 3}, {'release': 'left'}])
     e.settle(10)
     save(e)
     text3 = open(VMF, encoding='utf-8').read()
@@ -200,7 +199,7 @@ try:
     e.settle(10)
     e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
     print('brush at', e.ui()['terrain_tool']['at'])
-    e.call(cmd='input', steps=[{'move': [cx - 30, cy - 20]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + 30, cy + 20], 'frames': 30}}, {'wait': 3}, {'release': 'left'}])
+    e.call(cmd='input', steps=[{'move': [cx - 30, cy - 20]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + 30, cy + 20], 'ms': 500}}, {'wait': 3}, {'release': 'left'}])
     e.settle(10)
     save(e)
     pb = seams.pairs(VMF, BOX2)
@@ -222,7 +221,7 @@ try:
     e.settle(10)
     e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
     t0 = time.time()
-    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'wait': 240}, {'release': 'left'}])
+    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'sleep': 4000}, {'release': 'left'}])
     while e.call(cmd='status')['input_pending']:
         time.sleep(0.05)
     held = time.time() - t0
@@ -238,7 +237,7 @@ try:
     e.settle(10)
     e.inp({'move': [cx, cy]}, frames=4)
     e.call(cmd='input', steps=[{'key_down': 'Shift'}, {'move': [cx - 40, cy]}, {'wait': 2}, {'press': 'left'},
-                               {'drag': {'to': [cx + 40, cy], 'frames': 60}}, {'drag': {'to': [cx - 40, cy], 'frames': 60}},
+                               {'drag': {'to': [cx + 40, cy], 'ms': 1000}}, {'drag': {'to': [cx - 40, cy], 'ms': 1000}},
                                {'wait': 3}, {'release': 'left'}, {'key_up': 'Shift'}])
     smooth_seen = False
     while e.call(cmd='status')['input_pending']:

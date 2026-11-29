@@ -52,7 +52,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    ww, wh = max(r[2] for r in rects.values()), max(r[3] for r in rects.values())
+    ww, wh = e.window()
     cx, cy = ww / 2, wh / 2
     tr = T.Terrain(VMF)
     pitch, dist = 55, 900
@@ -77,7 +77,7 @@ try:
 
     def stroke(px=30, frames=30):
         u0 = e.call(cmd='status')['undo']
-        e.call(cmd='input', steps=[{'move': [cx - px, cy]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + px, cy], 'frames': frames}}, {'wait': 3}, {'release': 'left'}])
+        e.call(cmd='input', steps=[{'move': [cx - px, cy]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx + px, cy], 'ms': frames * 1000 // 60}}, {'wait': 3}, {'release': 'left'}])
         while e.call(cmd='status')['input_pending']:
             time.sleep(0.05)
         e.settle(8)
@@ -126,6 +126,11 @@ try:
     check(d == 0 and tt['ask'] == [DTEX, GTEX], f'both textures show: asked {tt["ask"]}, no undo step ({d})')
     rects = e.ui()['rects']
     check('paint:replace:a' in rects and 'paint:replace:b' in rects and 'paint:keep' in rects, 'the answer buttons')
+    # the square the answer changes is outlined on the ground while the question is up
+    vs = patch(VMF, MIX)[2]
+    sq = [min(v[0] for v in vs), min(v[1] for v in vs), max(v[0] for v in vs), max(v[1] for v in vs)]
+    got = tt.get('ask_square')
+    check(got and all(abs(a - b) < 1 for a, b in zip(got, sq)), f'the square of the question outlined: {got} = {sq}')
     print(e.shot('ask'))
     def above(c, name):
         e.call(cmd='camera', pos=[c[0] - 260, c[1], tr.height(*c) + 760], ang=[71, 0])
@@ -175,7 +180,7 @@ try:
     e.click('paint:hard')
     look(DIRT)
     _, da0, dv = patch(VMF, DIRT)
-    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'wait': 12}, {'release': 'left'}])
+    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'sleep': 200}, {'release': 'left'}])
     while e.call(cmd='status')['input_pending']:
         time.sleep(0.05)
     e.settle(8)

@@ -337,7 +337,7 @@ fn lay(world: &mut World) {
     let id = Some(crate::tools::seed_now());
     crate::sculpt::write_as(world, &touched, id, "Тропа");
     if follow && !before.is_empty() {
-        crate::sculpt::follow_ground(world, &before, id);
+        crate::sculpt::follow_ground(world, &before, id, "Тропа");
     }
     world.resource_mut::<Trails>().laid += 1;
     let t = &mut world.resource_mut::<UiState>().terrain;

@@ -337,7 +337,7 @@ pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize, f64)> {
 pub fn op(world: &mut World, r: DispReq) -> ActionResult {
     match r.op.as_str() {
         "info" => Ok(info(world, &r)),
-        "draw" | "new" => crate::disp_new::op(world, &r),
+        "draw" | "new" | "replace" => crate::disp_new::op(world, &r),
         "palette" => crate::paint::op(world, &r),
         "auto" => Ok(crate::autopaint::report(world)),
         "shapes" => Ok(crate::shapes::report(world)),

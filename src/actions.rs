@@ -2306,6 +2306,11 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
             edit_vmf.display()
         ));
     }
+    // the build reads the working copy and records the owner edits itself: a save in the middle would
+    // hand it another revision and race it on the same owner_edits.json
+    if crate::buildjob::running(world) {
+        return Err("идёт сборка: сохранить можно, когда она закончится".into());
+    }
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {

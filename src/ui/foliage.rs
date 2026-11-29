@@ -65,7 +65,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         for (k, (name, list)) in kits.iter().enumerate() {
             let on = u.foliage.own.as_deref() == Some(name.as_str());
             let r = ui
-                .add_enabled(!list.is_empty(), set_tile(name, on))
+                .add_enabled(!list.is_empty(), set_tile(&crate::names::capital(name), on))
                 .on_hover_text(format!("Мой набор\n{}\nПКМ — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", ")));
             theme::mark(ui.ctx(), format!("foliage:own:{k}"), r.rect);
             if r.clicked() {

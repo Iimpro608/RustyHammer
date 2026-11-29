@@ -39,7 +39,7 @@ def env(extra=None):
 def fresh_sandbox():
     """The generator's map as the base, the working copy made from it by edits.py, no owner edits."""
     E = env()
-    for d in (E['WF_EDIT_DIR'], E['WF_EDIT_BASE'], E['WF_OUT_DIR'], E['WF_AUTOSAVE_DIR'], SHOTS, W + '/maps'):
+    for d in (E['WF_EDIT_DIR'], E['WF_EDIT_BASE'], E['WF_OUT_DIR'], E['WF_AUTOSAVE_DIR'], W + '/maps'):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
     for f in (E['WF_OWNER_EDITS'],):

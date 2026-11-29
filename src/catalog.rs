@@ -344,7 +344,9 @@ impl Catalog {
     pub fn save_prefs(&mut self) {
         self.rev += 1;
         let p = Prefs { favorites: self.favorites.clone(), recent: self.recent.clone(), tag_fix: self.tag_fix.clone(), names: self.names.clone(), kits: self.kits.clone(), structures: self.structures.clone() };
-        let _ = std::fs::write(prefs_file(), serde_json::to_string_pretty(&p).unwrap_or_default());
+        if let Err(e) = crate::settings::write_atomic(&prefs_file(), &serde_json::to_string_pretty(&p).unwrap_or_default()) {
+            warn!("catalogue preferences not saved: {e}");
+        }
     }
 
     /// Adds models to a set (made if new) or takes them out; an emptied set stays until deleted.

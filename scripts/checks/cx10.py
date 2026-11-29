@@ -1,4 +1,4 @@
-"""review #10: headless, map searches and the problem scan work instead of killing the editor; commands that need
+"""Review #10: headless, map searches and the problem scan work instead of killing the editor; commands that need
 the window are refused with a reason. Runs on its own port and sandbox (sb9) so it can go beside other checks."""
 import os, shutil, sys
 sys.path.insert(0, os.path.dirname(__file__))
@@ -18,7 +18,7 @@ open(L.W + '/edit/.snapshot.json', 'w').write('{"_solids": {}, "_stale": []}')
 
 e = L.Ed('cx10', extra_env={'WF_EDIT_BASE': base}, args=['--headless'])
 try:
-    # review #28: asked before the map (and so the catalogue) has loaded
+    # Review #28: asked before the map (and so the catalogue) has loaded
     for c, kw in [('catalog', {'query': 'barrel'}), ('favorite', {'model': 'models/x.mdl', 'on': True})]:
         try:
             e.call(cmd=c, **kw)

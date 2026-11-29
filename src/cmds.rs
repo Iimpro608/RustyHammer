@@ -395,10 +395,15 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
     (ready, sel.ids.len(), props)
 }
 
+/// The verbs that also work on a brush selection.
+pub fn brush_verb(c: Cmd) -> bool {
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground)
+}
+
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.
 pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     let (ready, sel, props) = counts(world);
-    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground) {
+    if sel == 0 && brush_verb(c) {
         let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
         return (ready, brushes, props);
     }

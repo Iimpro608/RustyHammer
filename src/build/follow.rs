@@ -52,6 +52,7 @@ pub fn moved(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
         Part::Slab(s) => {
             let mut s = s.clone();
             s.poly = s.poly.iter().map(|v| f(*v)).collect();
+            s.holes = s.holes.iter().map(|h| h.iter().map(|v| f(*v)).collect()).collect();
             (s.z0, s.z1) = (z(s.z0), z(s.z1));
             Part::Slab(s)
         }

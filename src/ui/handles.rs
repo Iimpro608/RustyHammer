@@ -169,6 +169,10 @@ pub struct Drag {
     yaw: f32,
     /// A kit piece stands flush against a neighbour on its floor: not dropped onto the surface at the end.
     against: bool,
+    /// Alt was down when the drag began: copies go where it ends, the originals stay.
+    copy: bool,
+    /// Alt still held from that press: it lifts only once let go and pressed again.
+    alt_from_press: bool,
 }
 
 enum Target {
@@ -495,6 +499,10 @@ pub fn update(world: &mut World) {
             }
         }
     }
+    let on_grip = matches!(tool, Tool::Select | Tool::Move) && pointer.is_some_and(|p| world.resource::<UiState>().grips.near(p));
+    if on_grip {
+        hover = None;
+    }
     {
         let mut u = world.resource_mut::<UiState>();
         u.hd.shape = s;
@@ -517,7 +525,7 @@ pub fn update(world: &mut World) {
             start(world, part, r, None, pointer);
             world.resource_mut::<UiState>().press = None;
             return;
-        } else if matches!(tool, Tool::Select | Tool::Move) {
+        } else if matches!(tool, Tool::Select | Tool::Move) && !on_grip {
             if let (Some(p), Some(r)) = (pointer, ray) {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));
@@ -570,7 +578,12 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
     let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
-    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false };
+    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false, copy: false, alt_from_press: false };
+    if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
+        let k = world.resource::<ButtonInput<KeyCode>>();
+        d.copy = k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight);
+        d.alt_from_press = d.copy;
+    }
     match part {
         Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
@@ -646,7 +659,10 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             }
         }
         Part::Centre | Part::Body => {
-            if alt {
+            if !alt {
+                d.alt_from_press = false;
+            }
+            if alt && !d.alt_from_press {
                 if !d.lifting {
                     d.lifting = true;
                     d.lifted = true;
@@ -730,7 +746,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         // rounded before printing, so a hair below zero does not show as "-0"
         let s = to_source(d.t).map(|v| v.round() + 0.0);
         let len = d.t.length();
-        format!("сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
+        format!("{}сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", if d.copy { "копия · " } else { "" }, s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
     };
     let mut u = world.resource_mut::<UiState>();
     u.hd.readout = Some((p, readout));
@@ -826,7 +842,17 @@ fn end(world: &mut World, commit: bool) {
             if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
                 surface_snap(world, &mut out);
             }
-            world.resource_mut::<Actions>().push(Action::Transform { items: out });
+            if d.copy {
+                // the originals go back; copies stand where the drag ended
+                for (_, e, st) in &items {
+                    if let Some(mut tf) = world.get_mut::<Transform>(*e) {
+                        *tf = *st;
+                    }
+                }
+                world.resource_mut::<Actions>().push(Action::CopyTo { items: out });
+            } else {
+                world.resource_mut::<Actions>().push(Action::Transform { items: out });
+            }
         }
     }
 }
@@ -847,7 +873,7 @@ fn part_hint(p: Part) -> &'static str {
         Part::XY => "двигать по земле",
         Part::XZ => "двигать в стене X–Z",
         Part::YZ => "двигать в стене Y–Z",
-        Part::Centre | Part::Body => "двигать по земле за мышью · Alt — выше/ниже",
+        Part::Centre | Part::Body => "двигать по земле за мышью · Alt при нажатии — копия, Alt в пути — выше/ниже",
         Part::Ring => "повернуть",
     }
 }

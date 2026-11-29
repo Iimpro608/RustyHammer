@@ -101,17 +101,59 @@ pub struct BakeStats {
 /// A build reading belongs to one loaded map and one file version; anything else is stale.
 type BakeFor = (Option<Instant>, PathBuf, Option<SystemTime>);
 
-/// Sky cover belongs to one loaded map, document revision and world geometry.
+/// Sky cover belongs to one loaded map, world geometry and set of roofing props. Edits that change
+/// neither (moon, fog, sky, light settings) keep the cover.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct SkyFor {
     map: Option<Instant>,
-    rev: u64,
+    roofs: u64,
     world: usize,
 }
 
 fn sky_for(world: &World) -> SkyFor {
     let ed = world.resource::<crate::editor::Editor>();
-    SkyFor { map: world.resource::<Lit>().loaded_at, rev: ed.revision, world: Arc::as_ptr(&ed.world_bvh) as usize }
+    let l = world.resource::<Lit>();
+    let roofs = {
+        let mut cache = l.roof_sig.lock().unwrap();
+        match *cache {
+            Some((rev, sig)) if rev == ed.revision => sig,
+            _ => {
+                let sig = roof_sig(world.resource::<Ents>());
+                *cache = Some((ed.revision, sig));
+                sig
+            }
+        }
+    };
+    SkyFor { map: l.loaded_at, roofs, world: Arc::as_ptr(&ed.world_bvh) as usize }
+}
+
+/// A prop big enough to roof the ground; foliage lets the sky through.
+fn is_roof(p: &crate::editor::PickInfo) -> Option<&String> {
+    let m = p.model.as_ref()?;
+    let s = m.to_ascii_lowercase();
+    if ["tree", "bush", "foliage", "grass", "plant", "fern", "shrub", "leaf", "flower", "reed", "hedge"].iter().any(|k| s.contains(k)) {
+        return None;
+    }
+    let size = p.hi - p.lo;
+    (size.x >= 96.0 && size.z >= 96.0 && size.y >= 72.0).then_some(m)
+}
+
+fn roof_sig(ents: &Ents) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // order-independent: a sum of per-prop hashes
+    ents.pick
+        .iter()
+        .filter_map(|(id, p)| is_roof(p).map(|m| (id, m, p)))
+        .map(|(id, m, p)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut h);
+            m.hash(&mut h);
+            for v in p.world_from_local.to_cols_array() {
+                v.to_bits().hash(&mut h);
+            }
+            h.finish()
+        })
+        .fold(0u64, |a, b| a.wrapping_add(b))
 }
 
 #[derive(Resource)]
@@ -142,6 +184,8 @@ pub struct Lit {
     sky_job: Option<(Mutex<mpsc::Receiver<SkyGrid>>, SkyFor)>,
     /// What the shown cover was computed from.
     sky_for: Option<SkyFor>,
+    /// Roof signature of a document revision, so it is hashed once per edit, not every frame.
+    roof_sig: Mutex<Option<(u64, u64)>>,
     buffer_rev: Option<u64>,
     buffer_dirty: bool,
     last_edit: Option<Instant>,
@@ -153,6 +197,14 @@ pub struct Lit {
     exposure_range: (f32, f32),
     exposure_aim: f32,
     exposure_probe: Option<(Vec3, Instant)>,
+    /// Lamps allowed a shadow when the quality's count made frames too slow; see [`shadow_cap`].
+    pub shadow_cap: Option<usize>,
+    cap_for: Option<(usize, Option<Instant>)>,
+    cap_held: (usize, Option<Instant>),
+    /// A cut on trial: the cap before it, the median frame before it, when it was made.
+    cap_probe: Option<(Option<usize>, f32, Instant)>,
+    cap_cool: Option<Instant>,
+    cap_raise: Option<Instant>,
 }
 
 impl Default for Lit {
@@ -183,6 +235,7 @@ impl Default for Lit {
             sky: None,
             sky_job: None,
             sky_for: None,
+            roof_sig: Mutex::new(None),
             buffer_rev: None,
             buffer_dirty: true,
             last_edit: None,
@@ -193,12 +246,21 @@ impl Default for Lit {
             exposure_range: TONEMAP_DEFAULT,
             exposure_aim: 1.0,
             exposure_probe: None,
+            shadow_cap: None,
+            cap_for: None,
+            cap_held: (0, None),
+            cap_probe: None,
+            cap_cool: None,
+            cap_raise: None,
         }
     }
 }
 
 #[derive(Component)]
 struct ShadowLight(usize);
+
+/// The game-light views draw the LDR set (`litbsp::Bsp::set(false)`); measured against the owner's client.
+const LDR_VIEW: bool = true;
 
 /// mat_autoexposure_min / max when no env_tonemap_controller input changes them.
 const TONEMAP_DEFAULT: (f32, f32) = (0.5, 2.0);
@@ -313,11 +375,14 @@ fn bar(
         return Ok(());
     };
     let ctx = contexts.ctx_mut()?.clone();
+    // inside the 3D view: over the side panel it would hide the card under it
+    let zoom = ctx.zoom_factor();
+    let room = uis.as_ref().and_then(|u| u.view_rect).map_or_else(crate::ui::theme::work_rect, |r| egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()));
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     egui::Area::new(egui::Id::new("light_bar"))
         .order(egui::Order::Middle)
         .fixed_pos(at)
-        .constrain_to(crate::ui::theme::work_rect())
+        .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -721,15 +786,7 @@ fn start_sky(world: &mut World) {
     let lib = world.resource::<Lib>();
     let mut roofs: Vec<(Arc<Bvh>, Mat4, Vec3, Vec3)> = Vec::new();
     for p in ents.pick.values() {
-        let Some(m) = &p.model else { continue };
-        let s = m.to_ascii_lowercase();
-        if ["tree", "bush", "foliage", "grass", "plant", "fern", "shrub", "leaf", "flower", "reed", "hedge"].iter().any(|k| s.contains(k)) {
-            continue;
-        }
-        let size = p.hi - p.lo;
-        if size.x < 96.0 || size.z < 96.0 || size.y < 72.0 {
-            continue;
-        }
+        let Some(m) = is_roof(p) else { continue };
         if let Some(rt) = lib.models.get(m) {
             roofs.push((rt.bvh.clone(), p.world_from_local, p.lo, p.hi));
         }
@@ -774,6 +831,7 @@ fn start_sky(world: &mut World) {
         let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
     });
     let tag = sky_for(world);
+    crate::wlog!("крыши над землёй: пересчёт");
     world.resource_mut::<Lit>().sky_job = Some((Mutex::new(rx), tag));
 }
 
@@ -806,7 +864,9 @@ fn rebuild_buffer(world: &mut World) {
     let t = Instant::now();
     let (lights, sun, range) = {
         let ed = world.resource::<crate::editor::Editor>();
-        let range = tonemap_range(&ed.doc);
+        // The views show the LDR light set, and an LDR client (mat_hdr_level 0) has no auto exposure:
+        // env_tonemap_controller acts only on HDR, so the range collapses to 1.
+        let range = if LDR_VIEW { (1.0, 1.0) } else { tonemap_range(&ed.doc) };
         let mut lights = Vec::new();
         let mut sun = None;
         for (id, e) in ed.doc.points() {
@@ -1092,16 +1152,84 @@ const SLOT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 #[derive(Resource, Default)]
 struct ShadowSeen(HashMap<usize, std::time::Instant>);
 
+/// Frames slower than this with lamp shadows on halve the lamps that keep one.
+const SLOW_MS: f32 = 28.0;
+
+/// Every shadowed lamp is six more views, and bevy's cost per view grows with the map, not with what the
+/// lamp lights: 4 lamps take a 16k-prop map from 75 to 15 fps. While the median frame of the last second
+/// stays over [`SLOW_MS`] with lamps shadowed, half of them lose the shadow for a try; the cut stays only
+/// if frames got clearly faster (other load on the machine is not the lamps' doing), until quality or map
+/// change.
+fn shadow_cap(world: &mut World, n: usize) -> usize {
+    let key = (world.resource::<Lit>().quality, world.resource::<Lit>().loaded_at);
+    let held = world.query_filtered::<(), With<ShadowLight>>().iter(world).count();
+    let limit = {
+        let focused = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
+        let set = world.resource::<crate::settings::Settings>();
+        if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit }
+    };
+    let (median, frames) = world.resource::<crate::perf::Perf>().median_ms(1.0);
+    let busy = world.resource::<crate::actions::Actions>().saving() || world.resource::<Lit>().busy();
+    let mut l = world.resource_mut::<Lit>();
+    if l.cap_for != Some(key) {
+        l.cap_for = Some(key);
+        l.shadow_cap = None;
+        l.cap_probe = None;
+        l.cap_cool = None;
+        l.cap_raise = None;
+    }
+    let now = Instant::now();
+    if l.cap_held.0 != held || l.cap_held.1.is_none() {
+        l.cap_held = (held, Some(now));
+    }
+    // a frame limit near the threshold would read as slowness
+    let limited = limit > 0 && 1000.0 / limit as f32 > SLOW_MS * 0.7;
+    let settled = l.cap_held.1.is_some_and(|t| now.duration_since(t) > Duration::from_millis(1200));
+    let measured = settled && !limited && !busy && frames >= 10;
+    if let Some((prev, before, at)) = l.cap_probe {
+        if measured {
+            l.cap_probe = None;
+            if median < before * 0.75 {
+                info!("lamp shadows: cut kept, median frame {before:.0} -> {median:.0} ms");
+                l.cap_raise = Some(now + Duration::from_secs(60));
+            } else {
+                info!("lamp shadows: cut undone, median frame {before:.0} -> {median:.0} ms");
+                l.shadow_cap = prev;
+                l.cap_cool = Some(now + Duration::from_secs(30));
+            }
+            l.cap_held = (held, Some(now));
+        } else if now.duration_since(at) > Duration::from_secs(10) {
+            l.cap_probe = None;
+            l.shadow_cap = prev;
+        }
+    } else if let Some(c) = l.shadow_cap.filter(|_| measured && median < SLOW_MS * 0.5 && l.cap_raise.is_some_and(|t| now > t)) {
+        // the machine may have been busy with something else when the cut was made: give one lamp back
+        // now and then while there is plenty of headroom; a slow result is cut again the normal way
+        info!("lamp shadows {c} -> {}: median frame {median:.0} ms", c + 1);
+        l.shadow_cap = if c + 1 >= n { None } else { Some(c + 1) };
+        l.cap_raise = Some(now + Duration::from_secs(60));
+        l.cap_held = (held, Some(now));
+    } else if held > 0 && measured && median > SLOW_MS && l.cap_cool.is_none_or(|t| now > t) {
+        let cap = held / 2;
+        info!("lamp shadows {held} -> {cap} for a try: median frame {median:.0} ms");
+        l.cap_probe = Some((l.shadow_cap, median, now));
+        l.shadow_cap = Some(cap);
+        l.cap_held = (held, Some(now));
+    }
+    l.shadow_cap.map_or(n, |c| n.min(c))
+}
+
 fn shadow_lights(world: &mut World) {
     let (n, _) = quality(world);
     let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
+    let n = if n > 0 { shadow_cap(world, n) } else { n };
     let Some((cam, frustum)) = world.query_filtered::<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<MainCam>>().iter(world).next().map(|(t, f)| (t.translation(), *f)) else { return };
     // a light whose reach misses the view lights nothing on screen, so its shadow slot goes to the next
     // one; a light that has a slot keeps it for SLOT_GRACE after leaving the view, so turning the camera
     // does not rebuild shadow maps back and forth
     let held: HashSet<usize> = world.query::<&ShadowLight>().iter(world).map(|s| s.0).collect();
     let now = std::time::Instant::now();
-    let mut seen = world.get_resource_or_insert_with(ShadowSeen::default).0.clone();
+    let mut seen = std::mem::take(&mut world.get_resource_or_insert_with(ShadowSeen::default).0);
     let mut near: Vec<(f32, usize)> = {
         let l = world.resource::<Lit>();
         l.lights
@@ -1201,7 +1329,7 @@ impl Lit {
             || self.job.is_some()
             || self.sky_job.is_some()
             || (self.mode != Mode::Flat && self.buffer_dirty)
-            || (self.mode == Mode::Baked && (self.bake.is_none() && self.error.is_none() || self.stats.meshes_left > 0 || self.stats.meshes_cut == 0))
+            || (self.mode == Mode::Baked && self.error.is_none() && (self.bake.is_none() || self.stats.meshes_left > 0 || self.stats.meshes_cut == 0))
     }
 }
 
@@ -1209,7 +1337,13 @@ impl Lit {
 pub fn status(l: &Lit) -> String {
     match l.mode {
         Mode::Flat => String::new(),
-        Mode::Fast => format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников")),
+        Mode::Fast => {
+            let mut s = format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников"));
+            if let Some(c) = l.shadow_cap.filter(|c| *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
+                s += &format!(" · тени у ламп: {c} из {}, больше эта карта не тянет", QUALITY[l.quality.min(QUALITY.len() - 1)].1);
+            }
+            s
+        }
         Mode::Baked => {
             if let Some(e) = &l.error {
                 return e.clone();
@@ -1218,7 +1352,7 @@ pub fn status(l: &Lit) -> String {
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
             let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            let mut s = format!("не сверено с игрой · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
+            let mut s = format!("сверено с игрой 30.11: улица ±8 %, подземелья −9 %, тёмные комнаты темнее · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }

@@ -151,19 +151,32 @@ class Ed:
             raise RuntimeError(f'no rect {name}')
         return (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
 
-    def reveal(self, name, tries=60):
-        """Scrolls the «Мир» window with the wheel until the widget is wholly inside it."""
-        for _ in range(tries):
+    def reveal(self, name, tries=120):
+        """Scrolls the «Мир» tab with the wheel until the widget is wholly inside it."""
+        def look():
             rs = self.rects()
-            r, w = rs.get(name), rs.get('world:window')
-            if r is not None and (w is None or (r[1] >= w[1] + 40 and r[3] <= w[3] - 8)):
-                # egui eases the scroll in: wait for it to stop before aiming at the widget
+            # only the tab's own widgets scroll with it
+            r, w = rs.get(name), rs.get('world:window') if name.startswith('world:') else None
+            # the light bar floats over the left of the panel at large scales: keep the widget clear of it
+            over = [x for n, x in rs.items() if n.startswith('light:') or n.startswith('group:row:')]
+            hidden = r is not None and any(r[0] < o[2] + 8 and r[2] > o[0] - 8 and r[1] < o[3] + 8 and r[3] > o[1] - 8 for o in over)
+            fits = r is not None and (w is None or (r[1] >= w[1] + 2 and r[3] <= w[3] - 8 and not hidden))
+            return r, w, hidden, fits
+
+        for _ in range(tries):
+            r, w, hidden, fits = look()
+            if fits:
+                # egui eases the scroll in and may carry it past: only a widget that stays put counts
                 self.settle(20)
-                return self.rect(name)
+                r, w, hidden, fits = look()
+                if fits:
+                    return r
             if w is None:
                 return r
-            below = r is None or r[3] > w[3] - 8
-            self.inp({'move': [(w[0] + w[2]) / 2, (w[1] + w[3]) / 2]}, {'wheel': -2.0 if below else 2.0}, frames=4)
+            below = r is None or r[3] > w[3] - 8 or (hidden and r[1] > (w[1] + w[3]) / 2)
+            # one wheel notch moves about 60 points; far off widgets (under the open sky list) take bigger turns
+            far = 2.0 if r is None or hidden else max(2.0, min(20.0, (r[1] - w[3] if below else w[1] - r[1]) / 60))
+            self.inp({'move': [(w[0] + w[2]) / 2, (w[1] + w[3]) / 2]}, {'wheel': -far if below else far}, frames=4)
         return self.rect(name)
 
     def click(self, name, frames=6):

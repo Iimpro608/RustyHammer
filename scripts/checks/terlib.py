@@ -33,9 +33,14 @@ def install_copy(src=BUILT):
 
 
 class Ed:
-    def __init__(self, tag, extra_env=None, args=(), fresh_exe=True):
+    def __init__(self, tag, extra_env=None, args=(), fresh_exe=True, keep_autosave=False):
         if fresh_exe:
             install_copy()
+        # an autosave left by an earlier run opens the recovery window over the map and takes the clicks
+        if not keep_autosave and os.path.isdir(W + '/autosave'):
+            for f in os.listdir(W + '/autosave'):
+                if f.endswith('.autosave.vmf'):
+                    os.remove(W + '/autosave/' + f)
         self.tag = tag
         log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
         self.proc = subprocess.Popen([EXE, '--control', str(PORT), '--hidden', *args], env=env(extra_env), stdout=log[0], stderr=log[1])

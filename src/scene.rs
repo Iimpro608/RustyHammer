@@ -422,8 +422,10 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
 
     set_stage(p, "Чтение VMF", 1);
     let t = Instant::now();
+    let disk = crate::doc::stamp(&args.vmf);
     let text = std::fs::read_to_string(&args.vmf).map_err(|e| anyhow::anyhow!("{}: {e}", args.vmf.display()))?;
-    let doc = Doc::from_text(args.vmf.clone(), text.clone()).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
+    let mut doc = Doc::from_text(args.vmf.clone(), text.clone()).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
+    doc.disk = disk;
     let vmf = VmfFile::parse(&text).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
     st.vmf_parse_s = t.elapsed().as_secs_f32();
     st.entities = vmf.entities.len();

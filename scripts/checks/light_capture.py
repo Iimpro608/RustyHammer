@@ -28,6 +28,8 @@ GAME_FOV = 75.0     # wf_review.lua's CalcView, horizontal at 4:3
 EDITOR_VFOV = 62.0  # main.rs camera
 BELOW_NORMAL = 0x4000
 SHOT = (1600, 1000)
+LOAD_LIMIT = 300
+HARD_LIMIT = 900
 
 
 def views():
@@ -70,6 +72,18 @@ def review_lua():
             .replace('"wf_review"', f'"{NAME}"'))
 
 
+def error_window(pids):
+    """Title of a window of ours that looks like an engine error dialog."""
+    if not pids:
+        return None
+    ids = ','.join(pids)
+    out = ps(f"Get-Process -Id {ids} -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowTitle }} | ForEach-Object {{ $_.MainWindowTitle }}")
+    for t in out.splitlines():
+        if any(k in t.lower() for k in ('error', 'ошибка', 'crash', 'failed')):
+            return t.strip()
+    return None
+
+
 def game():
     others = game_procs()
     if others:
@@ -97,12 +111,22 @@ def game():
         body['nonce'] = time.time_ns()
         (data / f'{realm}_request.json').write_text(json.dumps(body))
 
+    hard = time.time() + HARD_LIMIT
+    last_look = [0.0]
+
     def wait(cond, timeout, step=0.25):
-        end = time.time() + timeout
+        end = min(time.time() + timeout, hard)
         while time.time() < end:
             if cond():
                 return True
+            if proc and time.time() - last_look[0] > 3:
+                last_look[0] = time.time()
+                t = error_window(sorted(tree(proc.pid)))
+                if t:
+                    raise RuntimeError(f'error dialog: {t}')
             time.sleep(step)
+        if time.time() >= hard:
+            raise RuntimeError(f'hard limit of {HARD_LIMIT} s reached')
         return False
 
     t0 = time.time()
@@ -110,13 +134,16 @@ def game():
         shutil.copyfile(BSP, bsp)
         lua.write_text(review_lua(), encoding='utf-8')
         data.mkdir()
+        late = game_procs()
+        if late:
+            raise RuntimeError(f'a game process appeared before launch: {[(r[0], r[2][:80]) for r in late]}')
         proc = subprocess.Popen([str(GAMEROOT / 'gmod.exe'), '-console', '-condebug', '-novid', '+gamemode', 'sandbox', '+map', NAME],
                                 cwd=str(GAMEROOT), creationflags=BELOW_NORMAL)
         mine = tree(proc.pid)
-        ok = wait(lambda: state('client').get('map') == NAME and state('server').get('map') == NAME, 600, 1)
+        ok = wait(lambda: state('client').get('map') == NAME and state('server').get('map') == NAME, LOAD_LIMIT, 1)
         report['load_seconds'] = round(time.time() - t0, 1)
         if not ok:
-            raise RuntimeError('the map did not load in 600 s')
+            raise RuntimeError(f'the map did not load in {LOAD_LIMIT} s')
         time.sleep(8)
         for sh in views():
             request('server', dict(action='view', position=sh['position'], angles=sh['angles']))
@@ -137,12 +164,23 @@ def game():
             report['shots'].append(sh['name'])
             print('shot', sh['name'], flush=True)
         report['client_state'] = state('client')
+    except RuntimeError as ex:
+        report['errors'].append(f'stopped: {ex}')
     finally:
         if proc:
             mine |= tree(proc.pid)
             mine |= {r[0] for r in game_procs() if f'+map {NAME}' in r[2]}
-            for p in sorted(mine):
-                subprocess.run(['taskkill', '/PID', p, '/T', '/F'], capture_output=True)
+            # the client starts browser helpers while it is being stopped: a later pass takes the children
+            # of what was already stopped
+            for _ in range(3):
+                for p in sorted(mine):
+                    subprocess.run(['taskkill', '/PID', p, '/T', '/F'], capture_output=True)
+                time.sleep(3)
+                late = {r[0] for r in game_procs() if r[1] in mine and r[0] not in mine}
+                if not late:
+                    break
+                mine |= late
+            proc = None
             wait(lambda: not [r for r in game_procs() if r[0] in mine], 60, 1)
         # the client may hold the map for a moment after it exits
         for _ in range(20):
@@ -156,6 +194,7 @@ def game():
             except OSError:
                 time.sleep(1)
         report['left_behind'] = [str(p) for p in (bsp, lua, data) if p.exists()]
+        report['still_running'] = [r[0] for r in game_procs() if r[0] in mine or NAME in r[2]]
         report['seconds'] = round(time.time() - t0, 1)
         if console.exists():
             with console.open('rb') as f:

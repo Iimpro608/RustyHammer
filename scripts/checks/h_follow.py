@@ -37,7 +37,7 @@ def ctrl(k):
 try:
     ed.wait_loaded()
     time.sleep(1)
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.house(op='room', a=[-256, -256], b=[128, 64])
     s = wall_at(-256)
     ed.house(op='opening', ent=s['ent'], u=128, kind='door', leaf=True)

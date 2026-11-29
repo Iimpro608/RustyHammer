@@ -12,6 +12,7 @@ use super::{Tool, UiState};
 use crate::actions::{Action, Actions};
 use crate::catalog::Catalog;
 use crate::foliage::{Density, StrokeTally, reason_words, static_limit};
+use crate::populate::{AreaKind, Layout, Row, recipe, recipes};
 
 fn kb(t: &str) -> egui::RichText {
     egui::RichText::new(t).size(12.0).color(theme::TEXT_DIM)
@@ -26,7 +27,16 @@ fn set_tile(label: &str, on: bool) -> egui::Button<'static> {
 }
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
+    let kits_all: Vec<(String, Vec<String>)> = cat.as_ref().map(|c| c.kits.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    if populate(ui, u, actions, &kits_all) {
+        return;
+    }
     theme::section(ui, "Кисть «Растения»");
+    let r = ui.button("Заселить область…").on_hover_text("Расставить растения по правилам на целой области: лес с опушкой, луг, берег…");
+    theme::mark(ui.ctx(), "foliage:populate", r.rect);
+    if r.clicked() {
+        u.populate = Some(PopUi::new());
+    }
     let presets = u.foliage_presets.clone();
     // the owner's name, else the catalogue's Russian noun; the file name only while the catalogue has neither
     let name_of = |cat: &Option<&mut Catalog>, m: &str| {
@@ -55,7 +65,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         for (k, (name, list)) in kits.iter().enumerate() {
             let on = u.foliage.own.as_deref() == Some(name.as_str());
             let r = ui
-                .add_enabled(!list.is_empty(), set_tile(name, on))
+                .add_enabled(!list.is_empty(), set_tile(&crate::names::capital(name), on))
                 .on_hover_text(format!("Мой набор\n{}\nПКМ — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", ")));
             theme::mark(ui.ctx(), format!("foliage:own:{k}"), r.rect);
             if r.clicked() {
@@ -203,6 +213,286 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     if let Some(w) = &t.refused {
         ui.colored_label(theme::WARN, w);
     }
+}
+
+/// «Заселить» while it is open in the card.
+#[derive(Clone, Debug)]
+pub struct PopUi {
+    pub area: AreaKind,
+    /// Source x0, y0, x1, y1 of the dragged rectangle.
+    pub rect: Option<[f32; 4]>,
+    /// Ground points of a drag in progress.
+    pub drag: Option<(Vec3, Vec3)>,
+    pub recipe: String,
+    /// The rows of «свой рецепт».
+    pub rows: Vec<Row>,
+    pub density: f32,
+    pub seed: u64,
+    /// What was last asked to be planned, so a change plans again.
+    pub asked: Option<String>,
+    /// «Применить» was pressed; then the map revision it left, so the card plans again once the map changes.
+    pub applying: bool,
+    pub applied_rev: Option<u64>,
+}
+
+impl PopUi {
+    fn new() -> Self {
+        PopUi { area: AreaKind::Rect, rect: None, drag: None, recipe: "forest_edge".into(), rows: Vec::new(), density: 1.0, seed: 1, asked: None, applying: false, applied_rev: None }
+    }
+    fn rows(&self) -> Vec<Row> {
+        if self.recipe == "own" { self.rows.clone() } else { recipe(&self.recipe).map(|r| r.rows).unwrap_or_default() }
+    }
+    fn ready(&self) -> bool {
+        self.area != AreaKind::Rect || self.rect.is_some()
+    }
+}
+
+fn set_name(key: &str, presets: &[crate::foliage::Preset]) -> String {
+    match key.strip_prefix("kit:") {
+        Some(k) => k.to_string(),
+        None => presets.iter().find(|p| p.key == key).map(|p| p.label.to_string()).unwrap_or_else(|| key.to_string()),
+    }
+}
+
+fn row_color(i: usize) -> egui::Color32 {
+    let c = crate::populate::ROW_COLORS[i % crate::populate::ROW_COLORS.len()];
+    egui::Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+}
+
+/// The row's colour as on the map dots (the UI font has no round bullet).
+fn dot(ui: &mut egui::Ui, i: usize) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 4.5, row_color(i));
+}
+
+fn chip(ui: &mut egui::Ui, on: &mut bool, label: &str, mark: String) {
+    let r = ui.selectable_label(*on, label);
+    theme::mark(ui.ctx(), mark, r.rect);
+    if r.clicked() {
+        *on = !*on;
+    }
+}
+
+fn opt_chip(ui: &mut egui::Ui, v: &mut Option<f32>, label: &str, unit: &str, def: f32, range: std::ops::RangeInclusive<f32>, mark: String) {
+    let mut on = v.is_some();
+    chip(ui, &mut on, label, mark.clone());
+    if on {
+        let x = v.get_or_insert(def);
+        let r = ui.add(egui::DragValue::new(x).range(range).speed(0.5).suffix(unit));
+        theme::mark(ui.ctx(), format!("{mark}:value"), r.rect);
+    } else {
+        *v = None;
+    }
+}
+
+/// The «Заселить» part of the card; returns false when it is closed (the brush shows instead).
+fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(String, Vec<String>)]) -> bool {
+    let Some(mut p) = u.populate.take() else { return false };
+    let presets = u.foliage_presets.clone();
+    let v = u.populate_view.clone();
+    let mut keep = true;
+    theme::section(ui, "Заселить");
+    ui.label(theme::dim("Расставит вещи по правилам рецепта. Сначала показывает точки, кладёт только по «Применить»"));
+    ui.horizontal(|ui| {
+        for (k, a, label) in [("rect", AreaKind::Rect, "Рамкой"), ("selected", AreaKind::Selected, "Выделенная земля"), ("map", AreaKind::Map, "Вся карта")] {
+            let r = ui.selectable_label(p.area == a, label);
+            theme::mark(ui.ctx(), format!("populate:area:{k}"), r.rect);
+            if r.clicked() {
+                p.area = a;
+            }
+        }
+    });
+    if p.area == AreaKind::Rect {
+        let t = match p.rect {
+            Some(r) => format!("рамка {} × {} ед. — тяните по земле, чтобы задать другую", crate::names::num((r[2] - r[0]).abs() as f64, 0), crate::names::num((r[3] - r[1]).abs() as f64, 0)),
+            None => "Тяните рамку по земле".into(),
+        };
+        ui.label(if p.rect.is_none() { egui::RichText::new(t).color(theme::ACCENT) } else { theme::dim(t) });
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for r in recipes() {
+            let b = ui.add(set_tile(r.label, p.recipe == r.key)).on_hover_text(r.hint);
+            theme::mark(ui.ctx(), format!("populate:recipe:{}", r.key), b.rect);
+            if b.clicked() {
+                p.recipe = r.key.to_string();
+            }
+        }
+        let b = ui.add(set_tile("свой рецепт", p.recipe == "own")).on_hover_text("Строки «что · где»: набор и правила");
+        theme::mark(ui.ctx(), "populate:recipe:own", b.rect);
+        if b.clicked() && p.recipe != "own" {
+            // starts from the recipe that was on
+            p.rows = p.rows();
+            p.recipe = "own".into();
+        }
+    });
+    if p.recipe == "own" {
+        let sets: Vec<String> = presets.iter().map(|x| x.key.to_string()).chain(kits.iter().map(|(k, _)| format!("kit:{k}"))).collect();
+        let mut drop = None;
+        for (i, row) in p.rows.iter_mut().enumerate() {
+            egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    dot(ui, i);
+                    let r = egui::ComboBox::from_id_salt(("pop_set", i)).selected_text(set_name(&row.set, &presets)).show_ui(ui, |ui| {
+                        for s in &sets {
+                            if ui.selectable_label(row.set == *s, set_name(s, &presets)).clicked() {
+                                row.set = s.clone();
+                                row.models.clear();
+                                if let Some(ps) = presets.iter().find(|x| x.key == s.as_str()) {
+                                    row.spacing = ps.spacing;
+                                    row.scale = ps.scale;
+                                    row.lean = ps.lean;
+                                }
+                            }
+                        }
+                    });
+                    theme::mark(ui.ctx(), format!("populate:row:{i}:set"), r.response.rect);
+                    let r = egui::ComboBox::from_id_salt(("pop_layout", i)).selected_text(row.layout.label()).show_ui(ui, |ui| {
+                        for l in Layout::ALL {
+                            ui.selectable_value(&mut row.layout, l, l.label());
+                        }
+                    });
+                    theme::mark(ui.ctx(), format!("populate:row:{i}:layout"), r.response.rect);
+                    let r = ui.add(egui::DragValue::new(&mut row.density).range(0.0005..=2.0).speed(0.001).max_decimals(4)).on_hover_text("штук на квадрат 100×100 единиц");
+                    theme::mark(ui.ctx(), format!("populate:row:{i}:density"), r.rect);
+                    let r = ui.small_button("×").on_hover_text("Убрать строку");
+                    theme::mark(ui.ctx(), format!("populate:row:{i}:remove"), r.rect);
+                    if r.clicked() {
+                        drop = Some(i);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    chip(ui, &mut row.rules.flat, "на ровном", format!("populate:row:{i}:flat"));
+                    chip(ui, &mut row.rules.slope, "на склоне", format!("populate:row:{i}:slope"));
+                    opt_chip(ui, &mut row.rules.near_water, "у воды до", " м", 5.0, 1.0..=60.0, format!("populate:row:{i}:water"));
+                    opt_chip(ui, &mut row.rules.above, "выше", " ед.", 0.0, -8000.0..=8000.0, format!("populate:row:{i}:above"));
+                    opt_chip(ui, &mut row.rules.below, "ниже", " ед.", 0.0, -8000.0..=8000.0, format!("populate:row:{i}:below"));
+                    opt_chip(ui, &mut row.rules.away, "подальше от построек и троп", " м", 3.0, 0.5..=60.0, format!("populate:row:{i}:away"));
+                    chip(ui, &mut row.rules.no_roof, "не под крышей", format!("populate:row:{i}:roof"));
+                });
+            });
+        }
+        if let Some(i) = drop {
+            p.rows.remove(i);
+        }
+        let r = ui.button("+ строка");
+        theme::mark(ui.ctx(), "populate:row_add", r.rect);
+        if r.clicked() {
+            let ps = presets.iter().find(|x| x.key == "bushes").or(presets.first());
+            p.rows.push(Row {
+                set: ps.map(|x| x.key.to_string()).unwrap_or_else(|| "bushes".into()),
+                models: Vec::new(),
+                density: 0.01,
+                spacing: ps.map(|x| x.spacing).unwrap_or(80.0),
+                scale: ps.map(|x| x.scale).unwrap_or([0.85, 1.2]),
+                lean: ps.is_some_and(|x| x.lean),
+                layout: Layout::Loose,
+                reach: 6.0 * crate::populate::METRE,
+                edge_of: 0,
+                rules: Default::default(),
+            });
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.label(kb("Густота"));
+        let r = ui.add(egui::Slider::new(&mut p.density, 0.25..=3.0).show_value(false));
+        theme::mark(ui.ctx(), "populate:density", r.rect);
+        ui.label(format!("{:.2}×", p.density));
+    });
+    let rev = v.get("rev").and_then(|x| x.as_u64());
+    if p.applying && v.get("applied").is_some_and(|x| !x.is_null()) {
+        p.applying = false;
+        p.applied_rev = rev;
+    }
+    if p.applied_rev.is_some() && rev != p.applied_rev {
+        // undone or edited since: plan again for what is there now
+        p.applied_rev = None;
+        p.asked = None;
+    }
+    // a change of what is asked plans again; the old plan is dropped
+    let rows = p.rows();
+    if p.ready() && !rows.is_empty() {
+        let sig = format!("{:?}{:?}{}{:?}{}{}", p.area, p.rect, p.recipe, rows, p.density, p.seed);
+        if p.asked.as_deref() != Some(sig.as_str()) {
+            p.asked = Some(sig);
+            actions.push(Action::Populate { op: "plan".into(), area: Some(p.area), rect: p.rect, recipe: Some(p.recipe.clone()), rows: Some(rows.clone()), density: Some(p.density), seed: Some(p.seed) });
+        }
+    }
+    let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("idle");
+    let fits = v.get("fits").and_then(|f| f.as_bool()).unwrap_or(true);
+    match state {
+        "planning" => {
+            let f = v.get("progress").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
+            let r = ui.add(egui::ProgressBar::new(f).text("считаю…").desired_width(260.0));
+            theme::mark(ui.ctx(), "populate:progress", r.rect);
+        }
+        "ready" => {
+            let n = v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let after = v.get("static_after").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let limit = v.get("static_limit").and_then(|x| x.as_u64()).unwrap_or(1).max(1) as usize;
+            let th = crate::names::thousands;
+            let line = format!(
+                "+{} {}, статичных моделей станет {} из {} ({:.0} %)",
+                th(n),
+                crate::names::plural(n, "вещь", "вещи", "вещей"),
+                th(after),
+                th(limit),
+                after as f64 / limit as f64 * 100.0
+            );
+            let r = ui.label(if fits { egui::RichText::new(line).color(theme::TEXT) } else { egui::RichText::new(line).color(theme::WARN) });
+            theme::mark(ui.ctx(), "populate:summary", r.rect);
+            if let Some(by) = v.get("by_row").and_then(|x| x.as_array()) {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, c) in by.iter().enumerate() {
+                        let name = rows.get(i).map(|r| set_name(&r.set, &presets)).unwrap_or_default();
+                        dot(ui, i);
+                        ui.label(egui::RichText::new(format!("{name} {}", crate::names::thousands(c.as_u64().unwrap_or(0) as usize))).size(12.0).color(row_color(i)));
+                    }
+                });
+            }
+            if n == 0 {
+                ui.colored_label(theme::WARN, "Здесь ничего не подходит под правила рецепта: другая область или рецепт");
+            } else if !fits {
+                ui.colored_label(theme::WARN, "Не влезает до предела статичных моделей: уменьшите густоту или область");
+            }
+        }
+        _ => {}
+    }
+    if let Some(w) = v.get("refused").and_then(|x| x.as_str()) {
+        ui.colored_label(theme::WARN, w);
+    }
+    if let Some(n) = v.get("applied").and_then(|x| x.as_u64()) {
+        let r = ui.label(theme::dim(format!("Положено: {} {}. Отменить — Ctrl+Z, одним шагом", crate::names::thousands(n as usize), crate::names::plural(n as usize, "вещь", "вещи", "вещей"))));
+        theme::mark(ui.ctx(), "populate:applied", r.rect);
+    }
+    ui.horizontal(|ui| {
+        let r = ui.add_enabled(state == "ready", egui::Button::new("Другой вариант")).on_hover_text("Те же правила, другая расстановка");
+        theme::mark(ui.ctx(), "populate:reseed", r.rect);
+        if r.clicked() {
+            p.seed = p.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 1;
+        }
+        let ok = state == "ready" && fits && v.get("count").and_then(|x| x.as_u64()).unwrap_or(0) > 0;
+        let r = ui.add_enabled(ok, egui::Button::new(egui::RichText::new("Применить").strong()));
+        theme::mark(ui.ctx(), "populate:apply", r.rect);
+        if r.clicked() {
+            actions.push(Action::Populate { op: "apply".into(), area: None, rect: None, recipe: None, rows: None, density: None, seed: None });
+            // the plan is used up; a new one once the map or the inputs change
+            p.applying = true;
+        }
+        let r = ui.button("Закрыть");
+        theme::mark(ui.ctx(), "populate:close", r.rect);
+        if r.clicked() {
+            keep = false;
+        }
+    });
+    if keep {
+        u.populate = Some(p);
+    } else {
+        actions.push(Action::Populate { op: "cancel".into(), area: None, rect: None, recipe: None, rows: None, density: None, seed: None });
+    }
+    true
 }
 
 fn stroke_words(t: &StrokeTally) -> String {

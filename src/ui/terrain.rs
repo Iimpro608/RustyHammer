@@ -140,11 +140,13 @@ pub fn label(
     mut wd: ResMut<crate::water::WaterDraw>,
     view: Res<crate::terrain::TerrainView>,
     stroke: Res<crate::sculpt::Stroke>,
-    brushes: Res<crate::brushes::Brushes>,
+    brushes: Option<Res<crate::brushes::Brushes>>,
     mut actions: ResMut<crate::actions::Actions>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
-    crate::disp_stale::modal(&ctx, &brushes, &mut actions);
+    if let Some(b) = &brushes {
+        crate::disp_stale::modal(&ctx, b, &mut actions);
+    }
     if actions.ui_report.is_object() {
         let t = &u.terrain;
         actions.ui_report["terrain_tool"] = serde_json::json!({

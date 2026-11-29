@@ -79,6 +79,9 @@ pub struct BrowserUi {
     /// Error of an expression typed in the map search.
     expr_error: Option<String>,
     kit_new: String,
+    /// The model a new kit is being named for.
+    pub kit_for: Option<String>,
+    kit_focus: bool,
 }
 
 impl Default for BrowserUi {
@@ -106,6 +109,8 @@ impl Default for BrowserUi {
             focus_search: false,
             expr_error: None,
             kit_new: String::new(),
+            kit_for: None,
+            kit_focus: false,
         }
     }
 }
@@ -217,9 +222,20 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
         }
     }
     if let Some(l) = label {
-        let max = ((size.x - 10.0) / 6.2) as usize;
-        let short: String = if l.chars().count() > max { l.chars().take(max.saturating_sub(1)).collect::<String>() + "…" } else { l.to_string() };
-        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 13.0), egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(11.5), if selected { TEXT } else { Color32::from_gray(205) });
+        // «бочка · barrel_1_oc»: the kind on the first line, the file name that tells copies apart under it
+        let (top, under) = match l.split_once(" · ") {
+            Some((a, b)) => (a, Some(b)),
+            None => (l, None),
+        };
+        let w = size.x - 8.0;
+        let col = if selected { TEXT } else { Color32::from_gray(205) };
+        let y = if under.is_some() { rect.bottom() - 24.0 } else { rect.bottom() - 15.0 };
+        let g = elided(ui, top, 11.5, w, col);
+        ui.painter().galley(egui::pos2(rect.center().x - g.size().x / 2.0, y - g.size().y / 2.0), g, col);
+        if let Some(b) = under {
+            let g = elided(ui, b, 10.5, w, TEXT_DIM);
+            ui.painter().galley(egui::pos2(rect.center().x - g.size().x / 2.0, rect.bottom() - 10.0 - g.size().y / 2.0), g, TEXT_DIM);
+        }
     }
     if fav {
         icons::paint(ui.painter(), Rect::from_center_size(img.right_top() + vec2(-9.0, 9.0), vec2(12.0, 12.0)), Icon::Favorite, ACCENT, set);
@@ -231,6 +247,27 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
         ui.painter().galley(br.min + vec2(4.0, 1.5), g, TEXT);
     }
     resp
+}
+
+/// One line of text cut with «…» to fit `w` points, by measured width.
+fn elided(ui: &egui::Ui, s: &str, size: f32, w: f32, col: Color32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(size);
+    let g = ui.painter().layout_no_wrap(s.to_string(), font.clone(), col);
+    if g.size().x <= w {
+        return g;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let t: String = chars[..mid].iter().collect::<String>() + "…";
+        if ui.painter().layout_no_wrap(t, font.clone(), col).size().x <= w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    ui.painter().layout_no_wrap(chars[..lo].iter().collect::<String>() + "…", font, col)
 }
 
 /// Tooltip body of a catalogue model: name, file, tags.
@@ -252,7 +289,7 @@ fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet,
     }
     if let Some(a) = cat.tags.get(path) {
         if !a.surfaceprop.is_empty() {
-            ui.label(theme::faint(format!("$surfaceprop {}", a.surfaceprop)));
+            ui.label(theme::faint(format!("материал (звук шагов и ударов): {}", surface_ru(&a.surfaceprop))));
         }
     }
     ui.label(theme::faint(action));
@@ -270,13 +307,20 @@ pub fn panel(
     sel: &Selection,
 ) {
     if u.simple {
-        // search and the kind of thing, nothing else
-        u.browser.source = Source::Catalog;
-        u.browser.quick.clear();
+        // search, the kind of thing, favourites and recent ones; kits stay in the full layout
+        if u.browser.quick.starts_with("kit:") {
+            u.browser.quick.clear();
+        }
         u.browser.show_hidden = false;
-        u.browser.filter.on.retain(|t| t.starts_with("kind_"));
+        // material and size picked in the full layout stay: they show as removable chips
     }
     let set = &u.icons;
+    if u.simple {
+        let cur = if u.browser.source == Source::Catalog { 0 } else { 1 };
+        if let Some(k) = theme::segmented(ui, set, &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте")], cur) {
+            u.browser.source = if k == 0 { Source::Catalog } else { Source::Map };
+        }
+    }
     // source and view
     if !u.simple {
     ui.horizontal(|ui| {
@@ -323,6 +367,7 @@ pub fn panel(
         }
         let tip = if active_filters > 0 { format!("Фильтры по меткам: включено {active_filters}") } else { "Фильтры по меткам: вид, материал, размер".into() };
         let r = theme::icon_button_sized(ui, set, Icon::Filter, &tip, u.browser.show_filters || active_filters > 0, true, 24.0);
+        theme::mark(ui.ctx(), "filter:toggle", r.rect);
         if active_filters > 0 {
             ui.painter().circle_filled(r.rect.right_top() + vec2(-3.0, 3.0), 6.0, ACCENT);
             ui.painter().text(r.rect.right_top() + vec2(-3.0, 3.0), egui::Align2::CENTER_CENTER, active_filters.to_string(), egui::FontId::proportional(9.5), Color32::BLACK);
@@ -353,6 +398,9 @@ pub fn panel(
             let r = ui.button("Повторить");
             theme::mark(ui.ctx(), "browser:retry", r.rect);
             retry = r.clicked();
+            egui::CollapsingHeader::new("Подробности").id_salt("cat_err").show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| ui.label(egui::RichText::new(e.as_str()).monospace().size(11.0)));
+            });
         }
         LoadState::Ready => {}
     }
@@ -363,9 +411,13 @@ pub fn panel(
         return;
     }
 
-    if u.simple {
+    if u.simple && u.browser.source == Source::Catalog {
+        if let Some(q) = quick_simple(ui, set, &u.browser.quick) {
+            u.browser.quick = q;
+        }
         if let Some(p) = kinds(ui, set, &u.browser) {
-            u.browser.filter.on.clear();
+            // a kind replaces the kind only; material and size picked in the full layout stay
+            u.browser.filter.on.retain(|t| !t.starts_with("kind_"));
             if let Some(t) = p {
                 u.browser.filter.on.insert(t);
             }
@@ -411,21 +463,26 @@ pub fn panel(
 
     if u.browser.replace_for {
         egui::Frame::new().fill(ACCENT_BG).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), Icon::Replace, ACCENT, set);
                 ui.add_space(20.0);
-                ui.label(format!("Выберите модель — она встанет вместо выбранного ({})", sel.ids.len()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::icon_button_sized(ui, set, Icon::Close, "Не менять", false, true, 22.0).clicked() {
-                        u.browser.replace_for = false;
-                    }
-                });
+                ui.add(egui::Label::new(format!("Щёлкните модель — она встанет вместо выбранного ({})", sel.ids.len())).wrap());
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let r = ui.button("Отмена").on_hover_text("Не менять (Esc)");
+                theme::mark(ui.ctx(), "replace:cancel", r.rect);
+                if r.clicked() {
+                    u.browser.replace_for = false;
+                }
+                ui.label(theme::faint("или Esc"));
             });
         });
     }
 
     let tags_ready = !cat.tags.is_empty();
-    if !u.simple && (u.browser.show_filters || active_filters > 0) {
+    if !u.simple && u.browser.show_filters {
         if !tags_ready {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -434,6 +491,9 @@ pub fn panel(
         } else {
             filters(ui, u, cat);
         }
+    } else if u.browser.filter.on.iter().any(|t| !u.simple || !t.starts_with("kind_")) {
+        // the simple layout shows kinds in their own row above
+        filter_summary(ui, u);
     }
 
     match u.browser.source {
@@ -442,12 +502,29 @@ pub fn panel(
     }
 }
 
+/// Favourites and recent models in the simple layout; a second click returns to the whole catalog.
+fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str) -> Option<String> {
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (code, icon, text) in [("fav", Icon::Favorite, "Избранное"), ("recent", Icon::Recent, "Недавние")] {
+            let on = cur == code;
+            let r = theme::chip(ui, set, Some(icon), text, None, on);
+            theme::mark(ui.ctx(), format!("quick:{code}"), r.rect);
+            if r.clicked() {
+                pick = Some(if on { String::new() } else { code.to_string() });
+            }
+        }
+    });
+    pick
+}
+
 /// One row of kinds: trees, stones, buildings… «Все» clears it.
 fn kinds(ui: &mut egui::Ui, set: &icons::IconSet, b: &BrowserUi) -> Option<Option<String>> {
     let mut pick: Option<Option<String>> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        if theme::chip(ui, set, None, "Все", None, b.filter.on.is_empty()).clicked() {
+        if theme::chip(ui, set, None, "Все", None, !b.filter.on.iter().any(|t| t.starts_with("kind_"))).clicked() {
             pick = Some(None);
         }
         for t in tagger::all_tags().into_iter().filter(|t| t.starts_with("kind_")) {
@@ -464,6 +541,37 @@ fn kinds(ui: &mut egui::Ui, set: &icons::IconSet, b: &BrowserUi) -> Option<Optio
         }
     });
     pick
+}
+
+/// The filters in force when their block is folded (or in the simple layout, which has no block): one
+/// line of chips, each removed by a click.
+fn filter_summary(ui: &mut egui::Ui, u: &mut UiState) {
+    let set = &u.icons;
+    let mut drop = None;
+    let mut open = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        ui.label(theme::faint("Фильтры:"));
+        let simple = u.simple;
+        for t in u.browser.filter.on.iter().filter(|t| !simple || !t.starts_with("kind_")) {
+            let r = theme::chip(ui, set, Some(Icon::Close), &tagger::label(t), None, true).on_hover_text("Щелчок — убрать этот фильтр");
+            theme::mark(ui.ctx(), format!("filter:off:{t}"), r.rect);
+            if r.clicked() {
+                drop = Some(t.clone());
+            }
+        }
+        if !u.simple {
+            let r = ui.small_button("изменить");
+            theme::mark(ui.ctx(), "filter:edit", r.rect);
+            open = r.clicked();
+        }
+    });
+    if let Some(t) = drop {
+        u.browser.filter.on.remove(&t);
+    }
+    if open {
+        u.browser.show_filters = true;
+    }
 }
 
 fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
@@ -523,7 +631,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     }
     let scatter = u.tool == Tool::Scatter;
     ui.horizontal(|ui| {
-        ui.label(theme::dim(format!("{} моделей", u.browser.cat_rows.len())));
+        ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
         if scatter {
             ui.label(theme::faint("щелчок — в кисть или из неё"));
         }
@@ -541,6 +649,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     let mut edit = None;
     let mut where_model: Option<String> = None;
     let mut kit_edit: Option<(String, String, bool)> = None;
+    let mut kit_new_for: Option<String> = None;
     let replace_for = u.browser.replace_for;
     egui::ScrollArea::vertical().id_salt("cat_scroll").auto_shrink([false, false]).show_rows(ui, row_h, rows, |ui, range| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -603,14 +712,17 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                                     ui.close();
                                 }
                             }
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut u.browser.kit_new).hint_text("новый набор").desired_width(120.0));
-                                if ui.add_enabled(!u.browser.kit_new.trim().is_empty(), egui::Button::new("Создать")).clicked() {
-                                    kit_edit = Some((u.browser.kit_new.trim().to_string(), path.clone(), true));
-                                    u.browser.kit_new.clear();
-                                    ui.close();
-                                }
-                            });
+                            if !cat.kits.is_empty() {
+                                ui.separator();
+                            }
+                            // the name is typed in a window of its own: a text field inside a submenu
+                            // loses the submenu as soon as it takes the keyboard
+                            let b = ui.button("Новый набор…");
+                            theme::mark(ui.ctx(), "kit:new", b.rect);
+                            if b.clicked() {
+                                kit_new_for = Some(path.clone());
+                                ui.close();
+                            }
                         });
                     });
                 }
@@ -646,6 +758,11 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     if let Some(m) = where_model {
         actions.push(Action::Where { ids: None, model: Some(m), class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None });
     }
+    if let Some(m) = kit_new_for {
+        u.browser.kit_new.clear();
+        u.browser.kit_for = Some(m);
+        u.browser.kit_focus = true;
+    }
     if let Some((k, m, add)) = kit_edit {
         let (a, r) = if add { (Some(vec![m]), None) } else { (None, Some(vec![m])) };
         actions.push(Action::Kit { name: Some(k), add: a, remove: r, delete: false });
@@ -654,11 +771,13 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
 
 fn grid_dims(ui: &egui::Ui, view: View) -> (egui::Vec2, usize) {
     let cell = match view {
-        View::Large => vec2(104.0, 126.0),
+        View::Large => vec2(104.0, 134.0),
         View::Small => vec2(60.0, 60.0),
         View::Rows => vec2(ui.available_width(), 40.0),
     };
     let cols = ((ui.available_width() + 4.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
+    // large tiles share the leftover width so their captions get it
+    let cell = if view == View::Large { vec2(((ui.available_width() + 4.0) / cols as f32 - 4.0).floor(), cell.y + (((ui.available_width() + 4.0) / cols as f32 - 4.0).floor() - cell.x)) } else { cell };
     (cell, cols)
 }
 
@@ -800,7 +919,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
     if let Some(e) = &u.browser.expr_error {
         ui.colored_label(theme::WARN, format!("Условие не понято: {e}"));
     }
-    ui.label(theme::dim(format!("{} видов, {} штук", u.browser.map_rows.len(), total)));
+    ui.label(theme::dim(format!("{}, {}", crate::names::count(u.browser.map_rows.len(), "вид", "вида", "видов"), crate::names::count(total, "штука", "штуки", "штук"))));
     let mut where_ids: Option<Vec<u64>> = None;
     let set = &u.icons;
     let mut select: Option<(Vec<u64>, bool)> = None;
@@ -989,7 +1108,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     let Some(path) = u.browser.tag_edit.clone() else { return };
     let mut open = true;
     let set = &u.icons;
-    egui::Window::new("Метки модели").id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+    egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
             match tex.get(&path) {
@@ -1009,7 +1128,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
                         info.push(format!("по имени: {}", a.noun));
                     }
                     if !a.surfaceprop.is_empty() {
-                        info.push(format!("$surfaceprop {}", a.surfaceprop));
+                        info.push(format!("материал: {}", surface_ru(&a.surfaceprop)));
                     }
                     if a.skins > 1 {
                         info.push(format!("окрасок {}", a.skins));
@@ -1059,4 +1178,53 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     if !open {
         u.browser.tag_edit = None;
     }
+}
+
+/// The small window that names a new kit for a model.
+pub fn kit_window(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&Catalog>) {
+    let Some(model) = u.browser.kit_for.clone() else { return };
+    let mut open = true;
+    let mut done = false;
+    egui::Window::new("Новый набор").constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -80.0)).show(ctx, |ui| {
+        let name = cat.map(|c| c.display(&model)).unwrap_or_else(|| model.clone());
+        ui.label(theme::dim(format!("Первая модель: {name}")));
+        let r = ui.add(egui::TextEdit::singleline(&mut u.browser.kit_new).hint_text("название набора").desired_width(220.0));
+        theme::mark(ui.ctx(), "kit:name", r.rect);
+        if u.browser.kit_focus {
+            r.request_focus();
+            u.browser.kit_focus = false;
+        }
+        let ok = !u.browser.kit_new.trim().is_empty();
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            let b = ui.add_enabled(ok, egui::Button::new("Создать"));
+            theme::mark(ui.ctx(), "kit:create", b.rect);
+            if b.clicked() || (enter && ok) {
+                actions.push(Action::Kit { name: Some(u.browser.kit_new.trim().to_string()), add: Some(vec![model.clone()]), remove: None, delete: false });
+                done = true;
+            }
+            if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                done = true;
+            }
+        });
+    });
+    if done || !open {
+        u.browser.kit_for = None;
+        u.browser.kit_new.clear();
+    }
+}
+
+/// Source surface properties in words; an unknown one is shown as written.
+fn surface_ru(s: &str) -> String {
+    let l = s.to_ascii_lowercase();
+    const WORDS: &[(&str, &str)] = &[
+        ("default", "обычный"), ("wood", "дерево"), ("metal", "металл"), ("chain", "металл"), ("grate", "металл"),
+        ("concrete", "бетон"), ("brick", "кирпич"), ("rock", "камень"), ("stone", "камень"), ("boulder", "камень"),
+        ("gravel", "гравий"), ("dirt", "земля"), ("mud", "грязь"), ("sand", "песок"), ("grass", "трава"),
+        ("foliage", "листва"), ("glass", "стекло"), ("ice", "лёд"), ("snow", "снег"), ("plastic", "пластик"),
+        ("rubber", "резина"), ("carpet", "ткань"), ("cloth", "ткань"), ("fabric", "ткань"), ("paper", "бумага"),
+        ("cardboard", "картон"), ("flesh", "плоть"), ("bone", "кость"), ("tile", "плитка"), ("ceramic", "керамика"),
+        ("pottery", "глина"), ("porcelain", "фарфор"), ("water", "вода"), ("slime", "слизь"), ("hay", "сено"),
+    ];
+    WORDS.iter().find(|(en, _)| l.contains(en)).map_or_else(|| s.to_string(), |(_, ru)| (*ru).to_string())
 }

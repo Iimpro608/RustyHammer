@@ -64,6 +64,13 @@ class Ed:
         except RuntimeError as e:
             return False, str(e)
 
+    def full(self):
+        """The «Полный» interface: «Простой» hides the light bar while the light is flat, and the Вид/Слои menus."""
+        if self.rect('menu:Вид'):
+            return
+        m = self.rect('mode')
+        self.click_at(m[0] + (m[2] - m[0]) * 0.75, (m[1] + m[3]) / 2, frames=8)
+
     def wait_loaded(self, timeout=300):
         t0 = time.time()
         while time.time() - t0 < timeout:

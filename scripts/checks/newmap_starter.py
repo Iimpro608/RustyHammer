@@ -41,7 +41,7 @@ def shown(e):
 e = Ed(tag, scale=scale)
 try:
     e.settle(5)
-    e.call(cmd='new_map', name='начало', size='small', dir=MAPS, force=True)
+    e.call(cmd='new_map', name='начало', size='small', time='dusk', dir=MAPS, force=True)
     e.wait_loaded()
     no_tour(e)
     e.wait_rect('starter:terrain')
@@ -74,6 +74,9 @@ try:
     e.click('starter:sky', frames=10)
     w = e.call(cmd='world', op='info')
     check(w.get('open') is True, f'«Настроить небо и туман» opens «Мир»: {w.get("open")}')
+    # «Сумерки» of the new map is the «Мир» weather of that name: sun 8° up, its fog colour
+    fog = next(p for p in w['parts'] if p['class'] == 'env_fog_controller')['keys']
+    check(round(w['moon']['height']) == 8 and fog.get('fogcolor') == '70 55 65', f'dusk is the «Мир» dusk: {w["moon"]} {fog.get("fogcolor")}')
     check(not e.rect('starter:terrain'), 'tiles step aside while «Мир» is open')
     print(e.shot('sky'))
     e.call(cmd='run', name='view.world')

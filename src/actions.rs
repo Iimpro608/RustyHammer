@@ -641,6 +641,13 @@ pub enum Action {
         #[serde(default)]
         at: Option<[f32; 2]>,
     },
+    /// A whole new map from nothing (name, size, ground, time; dir; dry), then opened (see app::newmap).
+    NewMap(crate::app::newmap::NewMapReq),
+    /// «Настройки сборки» of a plain map: what the build would use and what is missing; `show` opens or closes it.
+    BuildSettings {
+        #[serde(default)]
+        show: Option<bool>,
+    },
     Quit,
 }
 
@@ -747,7 +754,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -756,7 +763,7 @@ impl Action {
             Action::Status | Action::Perf { .. } | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
-                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_)
+                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. }
         )
     }
 }
@@ -1424,6 +1431,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::ExportVmf(r) => crate::app::history::export(world, r),
         Action::ImportVmf(r) => crate::app::history::import(world, r),
         Action::Explain { at } => crate::ui::explain::cmd(world, at),
+        Action::BuildSettings { show } => {
+            if let Some(s) = show {
+                crate::ui::buildset::set_open(s);
+            }
+            Ok(crate::plainbuild::settings_json(world))
+        }
+        Action::NewMap(r) => match crate::app::newmap::make(&r) {
+            Ok((_, info)) if r.dry => Ok(info),
+            Ok((path, _)) => {
+                world.resource_mut::<crate::app::Session>().new_map = false;
+                let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
+                return execute(world, Pending { action, reply: p.reply });
+            }
+            Err(e) => {
+                world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
+                Err(e)
+            }
+        },
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {

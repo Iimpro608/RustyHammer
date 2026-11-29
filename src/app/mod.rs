@@ -5,6 +5,7 @@
 pub mod data;
 pub mod files;
 pub mod history;
+pub mod newmap;
 pub mod project;
 pub mod recent;
 pub mod time;
@@ -129,6 +130,9 @@ pub struct Session {
     pub launched_empty: bool,
     /// The picture for the recent list is on its way; the close comes after it.
     closing_shot: bool,
+    /// The «Новая карта» card is up.
+    pub new_map: bool,
+    pub new_map_error: Option<String>,
 }
 
 impl Session {
@@ -744,6 +748,8 @@ pub fn state_json(world: &World) -> Value {
         "error": s.error,
         "asking": s.confirm.as_ref().map(|a| a.text()),
         "about": s.about,
+        "new_map": s.new_map,
+        "new_map_error": s.new_map_error,
         "dialog": s.dialog_kind.map(|k| format!("{k:?}").to_lowercase()),
         "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
         "data_dir": data::dir().display().to_string(),

@@ -54,6 +54,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
 - `scripts/checks/h2_room.py [1.0|1.5]`: 23 input checks pass at both scales: room, undo/redo, arrow move and undo, shared wall, right click, L-shaped floor and ceiling fill, a refused duplicate, a storey, save and reopen. vbsp++ on its map (24 parts): exit 0, no problems.
+- `scripts/checks/h_replay.py`: on a sandbox copy of Widows Field (WF_EDIT_* in sbhouse), build a room and a wall, save through edits.py, then replay with owner_edits.apply_text. Result: 7 add_solid records, each with rh_part in its entity; 7704 brushes, the same as the saved copy; nothing stale; the replayed map opens with the same 7 parts.
 - `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
 - Unit tests in `build::geom` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are counted with no extra hook.
@@ -63,5 +64,4 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - Openings are in the geometry and the key (doors, windows and arches split into convex pieces, unit-tested), but have no tool yet. That is item 3.
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
 - The thumbnail of milbeams003 in the card stays dark; it shows correctly in the 3D view.
-- Not driven on the Widows Field working copy, so the generator replay is not run yet.
 - New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_level_up`, `build_level_down`.

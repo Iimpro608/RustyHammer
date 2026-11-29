@@ -1295,11 +1295,17 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             commit(world, "Переместить браши", &m)
         }
         "duplicate" => {
-            let d = r.delta.unwrap_or_else(|| {
-                let v = world.resource::<BrushView>();
-                let g = world.resource::<ViewState>().grid.max(1.0) as f64;
-                [((v.hi[0] - v.lo[0] + 32.0) / g).ceil() * g, 0.0, 0.0]
-            });
+            let d = match r.delta {
+                Some(d) => d,
+                None => {
+                    let (lo, hi) = {
+                        let v = world.resource::<BrushView>();
+                        (v.lo, v.hi)
+                    };
+                    let (lo, hi) = (Vec3::from_array(crate::scene::to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32])), Vec3::from_array(crate::scene::to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32])));
+                    crate::actions::beside_offset(world, lo.min(hi), lo.max(hi)).map(|x| x as f64)
+                }
+            };
             let m = Rigid::translate(d);
             let (mut solids, mut ents) = moved_states(world, &m);
             let mut new_ids = Vec::new();

@@ -288,19 +288,23 @@ fn on_selected_brush(world: &World, o: Vec3, d: Vec3, t: f32) -> bool {
 const MENU_W: f32 = 290.0;
 
 fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys: &str, enabled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let col = if enabled { TEXT } else { TEXT_FAINT };
+    let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), col);
+    let keys = (!keys.is_empty()).then(|| ui.painter().layout_no_wrap(keys.to_string(), egui::FontId::proportional(11.5), TEXT_FAINT));
+    // a long name pushes the menu wider instead of running under its keys
+    let need = 30.0 + text.size().x + keys.as_ref().map_or(0.0, |k| 18.0 + k.size().x) + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W.max(need).max(ui.available_width()), 24.0), if enabled { Sense::click() } else { Sense::hover() });
     theme::mark(ui.ctx(), format!("ctx:{label}"), rect);
     let p = ui.painter();
     if resp.hovered() && enabled {
         p.rect_filled(rect, 3, SURFACE_HI);
     }
-    let col = if enabled { TEXT } else { TEXT_FAINT };
     if let Some(i) = icon {
         icons::paint(p, Rect::from_center_size(rect.left_center() + vec2(13.0, 0.0), vec2(15.0, 15.0)), i, if enabled { TEXT_DIM } else { TEXT_FAINT }, set);
     }
-    p.text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
-    if !keys.is_empty() {
-        p.text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(11.5), TEXT_FAINT);
+    p.galley(rect.left_center() + vec2(30.0, -text.size().y / 2.0), text, col);
+    if let Some(k) = keys {
+        p.galley(rect.right_center() - vec2(8.0 + k.size().x, k.size().y / 2.0), k, TEXT_FAINT);
     }
     resp.clicked()
 }
@@ -535,7 +539,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     let s = to_source(p);
                     ui.label(egui::RichText::new(format!("Земля · x {:.0}  y {:.0}  z {:.0}", s[0], s[1], s[2])).strong().size(13.0));
                     ui.add_space(4.0);
-                    ui.menu_button("Поставить сюда…", |ui| {
+                    // an empty button that opens the submenu; the row is painted like the others round it
+                    let place_btn = egui::Button::new("").frame(false).min_size(vec2(MENU_W.max(ui.available_width()), 24.0));
+                    let place_resp = egui::containers::menu::MenuButton::from_button(place_btn).ui(ui, |ui| {
                         ui.set_min_width(240.0);
                         let Some(cat) = cx.cat else {
                             ui.label(theme::dim("каталог ещё не готов"));
@@ -565,6 +571,14 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                             ui.label(theme::dim("Недавних и избранных пока нет — выберите модель в каталоге"));
                         }
                     });
+                    let r = place_resp.0.rect;
+                    if place_resp.0.hovered() || place_resp.1.is_some() {
+                        ui.painter().rect_filled(r, 3, SURFACE_HI);
+                    }
+                    icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(13.0, 0.0), vec2(15.0, 15.0)), Icon::Place, TEXT_DIM, icons);
+                    ui.painter().text(r.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, "Поставить сюда…", egui::FontId::proportional(13.0), TEXT);
+                    ui.painter().text(r.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "›", egui::FontId::proportional(14.0), TEXT_FAINT);
+                    theme::mark(ui.ctx(), "ctx:Поставить сюда…", r);
                     if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &cmds::keys_text(Cmd::Paste, set_ref), cx.clip) {
                         push.push(Action::Paste { pos: Some(s) });
                         close = true;
@@ -1083,7 +1097,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 ui.spinner();
                 ui.label(theme::dim("проверяю…"));
             } else {
-                ui.label(theme::dim(format!("{} на {} вещах", pr.items.len(), pr.by_id.len())));
+                ui.label(theme::dim(format!("{} на {} {}", crate::names::count(pr.items.len(), "проблема", "проблемы", "проблем"), pr.by_id.len(), crate::names::plural(pr.by_id.len(), "вещи", "вещах", "вещах"))));
             }
             if ui.button("Проверить заново").clicked() {
                 rescan = true;
@@ -1420,7 +1434,7 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         for v in &u.extra.variants {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&v.name).size(13.0));
-                ui.label(theme::faint(format!("{} · {} вещей", ago(v.time), v.count)));
+                ui.label(theme::faint(format!("{} · {}", ago(v.time), crate::names::count(v.count, "вещь", "вещи", "вещей"))));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::icon_button_sized(ui, &u.icons, Icon::Delete, "Удалить вариант", false, true, 20.0).clicked() {
                         del = Some(v.name.clone());

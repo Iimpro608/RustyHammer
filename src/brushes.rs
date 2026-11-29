@@ -890,7 +890,7 @@ fn refresh_view(world: &mut World) {
             continue;
         }
         let text = if st.op == "move_structure" {
-            format!("{} ×{} брашей: {} не найдены", if st.label.is_empty() { "постройка" } else { &st.label }, st.total, st.missing.len())
+            format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
         } else {
             format!("браш не найден ({})", match st.op.as_str() {
                 "remove_solid" => "удаление",
@@ -1685,7 +1685,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             };
             ui.label(egui::RichText::new(title).size(17.0).strong());
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
-            ui.label(theme::dim(format!("{} брашей · {:.0}×{:.0}×{:.0} ед. · {}", v.count, size[0], size[1], size[2], v.owners)));
+            ui.label(theme::dim(format!("{} · {:.0}×{:.0}×{:.0} ед. · {}", crate::names::count(v.count, "браш", "браша", "брашей"), size[0], size[1], size[2], v.owners)));
         });
     });
     if !v.mats.is_empty() {

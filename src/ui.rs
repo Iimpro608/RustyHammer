@@ -1362,7 +1362,8 @@ fn ui_system(
                     mm.show = !mm.show;
                 }
             } else {
-            let m = ui.menu_button("Слои", |ui| {
+            // ticking layers one after another should not close the menu each time
+            let m = egui::containers::menu::MenuButton::new("Слои").config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)).ui(ui, |ui| {
                 layers_list(ui, &view, &ents, &mut actions);
                 ui.separator();
                 if ui.button("Закрепить окном").on_hover_text("Слои останутся на экране, пока окно не закрыть").clicked() {
@@ -1370,7 +1371,7 @@ fn ui_system(
                     ui.close();
                 }
             });
-            theme::mark(ui.ctx(), "menu:Слои", m.response.rect);
+            theme::mark(ui.ctx(), "menu:Слои", m.0.rect);
             let m = ui.menu_button("Вид", |ui| {
                 ui.set_min_width(260.0);
                 theme::section(ui, "Растительность");
@@ -1737,7 +1738,8 @@ fn ui_system(
                     let mid = (a + b) * 0.5;
                     if let Ok(sp) = cam.world_to_viewport(gt, mid) {
                         let m = tools::measure(to_source(a), to_source(b));
-                        let txt = format!("{} ед. = {} м\nвысота {} ед. = {} м", m["distance"], m["distance_m"], m["height"], m["height_m"]);
+                        let n = |k: &str, p: usize| crate::names::num(m[k].as_f64().unwrap_or(0.0), p);
+                        let txt = format!("{} ед. = {} м\nвысота {} ед. = {} м", n("distance", 0), n("distance_m", 2), n("height", 0), n("height_m", 2));
                         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "measure".into()));
                         let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(255, 240, 150));
                         let rr = egui::Rect::from_center_size(egui::pos2(sp.x / zoom, sp.y / zoom - 18.0), g.size() + egui::vec2(12.0, 8.0));
@@ -1902,9 +1904,9 @@ fn ui_system(
     if let Some(r) = &restore {
         egui::Window::new("Найдена автокопия").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
             ui.label(format!(
-                "Автокопия от {} мин назад новее рабочей копии карты: в ней {} изменённых вещей, которых нет в файле.",
-                r.age_min,
-                r.count()
+                "Автокопия {} новее рабочей копии карты: в ней {}, которых нет в файле.",
+                if r.age_min == 0 { "минуту назад".to_string() } else { format!("от {} назад", crate::names::count(r.age_min as usize, "минуты", "минут", "минут")) },
+                crate::names::count(r.count(), "изменённая вещь", "изменённые вещи", "изменённых вещей")
             ));
             ui.label(kb("Так бывает, если редактор закрылся без сохранения или упал."));
             ui.horizontal(|ui| {
@@ -2248,7 +2250,8 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures) {
                         egui::Grid::new("measure").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
                             for (k, l) in [("distance", "Расстояние"), ("horizontal", "По земле"), ("height", "Высота")] {
                                 ui.label(kb(l));
-                                ui.label(format!("{} ед. · {} м", m[k], m[format!("{k}_m").as_str()]));
+                                let (u, mt) = (m[k].as_f64().unwrap_or(0.0), m[format!("{k}_m").as_str()].as_f64().unwrap_or(0.0));
+                                ui.label(format!("{} ед. · {} м", crate::names::num(u, 0), crate::names::num(mt, 2)));
                                 ui.end_row();
                             }
                         });

@@ -96,6 +96,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     }
     let Some(ed) = c.ed else { return };
     let sel = c.sel;
+    // the block above is about the next light; another thing's card under it reads as its settings
+    if u.tool == super::Tool::Light && sel.ids.iter().any(|id| ed.doc.get(*id).is_some_and(|e| !e.class().starts_with("light"))) {
+        ui.add_space(8.0);
+        ui.label(theme::faint("Свойства выбранной вещи — после Esc или в «Выбор»."));
+        return;
+    }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
         egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| crate::brushes::card(ui, &u.icons, actions, b));
         return;
@@ -286,7 +292,8 @@ fn header(ui: &mut egui::Ui, u: &UiState, e: &Ent, id: u64, groups: &Groups, cat
         let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         match thumb {
             Some(t) => {
-                ui.painter().rect_filled(r, theme::RADIUS, SURFACE);
+                // a light backdrop: dark models vanish on the panel colour
+                ui.painter().rect_filled(r, theme::RADIUS, Color32::from_gray(96));
                 ui.painter().image(t, r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             }
             None => {

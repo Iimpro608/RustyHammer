@@ -122,6 +122,9 @@ fn prune(dir: &Path, stem: &str, keep: usize) {
 pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value, String> {
     let (text, changed, changed_brushes) = {
         let ed = world.get_resource::<Editor>().ok_or("no map is open")?;
+        if ed.doc.path == target {
+            ed.doc.check_disk()?;
+        }
         (ed.doc.render(), ed.doc.changed_ids().len(), ed.doc.changed_solids().len())
     };
     let backup = backup(target, &backups_dir(target), keep)?;
@@ -129,6 +132,7 @@ pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value,
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(target);
         ed.doc.path = target.to_path_buf();
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;

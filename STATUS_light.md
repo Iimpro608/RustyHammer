@@ -57,28 +57,34 @@ same state reached by the shortest path in a fresh editor, moon shadows by a lit
   fixed 4–14 s, not each soundscape's own `time` range.
 - «Глазами игрока» does not collide sideways: walls are passed through, only the height follows.
 
-## Нужно от владельца
-Night frames of the current generator build at ten points from `maps_src/widows_field/build/shots.json`.
-With the game and the local server closed:
+## Сверка с игрой, 2026-11-30
+`scripts/checks/light_capture.py game|editor|compare`: the local client (one run with the owner's
+go-ahead, test map name `wf_light_1129`, nothing overwritten, all removed afterwards) and the editor's
+«Как в игре (запечённый)» at the same ten points of `build/shots.json`, same build
+`build/out/rp_widowsfield_a1.bsp`. Brightness per screen cell (8×5), median editor / game:
 
-    WF_SHOTS=b_field,camp_b_fire,wood_0,hamlet_street,hamlet_house_in,fort_yard,crypt_hall_mid,cave_hall1,ruins_hall,mill_inside python maps_src/widows_field/gen/capture.py light_1129
-
-The script installs `build/out/rp_widowsfield_a1.bsp` (the generator's build, not the editor's
-`rp_wf_edit.bsp`) and writes `maps_src/widows_field/shots/light_1129/night/*.png`. The same points by hand
-(console, `sv_cheats 1`):
-
-| name | setpos | setang |
+| point | before | after |
 |---|---|---|
-| b_field | -11264 -4608 -85.8 | -1 23 0 |
-| camp_b_fire | -11434 -4528 -89.8 | 4.9 -20.7 0 |
-| wood_0 | -8384 4416 263.3 | 2 45 0 |
-| hamlet_street | -1494.2 -10732.3 -36.5 | -1.2 2.4 0 |
-| hamlet_house_in | -770 -10776 -29.8 | 1.6 -148.7 0 |
-| fort_yard | -8404 11988 650 | -8.5 142.1 0 |
-| crypt_hall_mid | 1898 -8252 -564.9 | -8.7 41.6 0 |
-| cave_hall1 | 300 4534 -314.3 | 3 167.8 0 |
-| ruins_hall | 11344 -1116 -554.1 | -4.4 169.7 0 |
-| mill_inside | 9537 9190 -85 | -3.2 98.1 0 |
+| b_field | 1.18 | 1.08 |
+| camp_b_fire | 1.14 | 1.06 |
+| wood_0 | 1.11 | 1.03 |
+| hamlet_street | 1.07 | 0.99 |
+| hamlet_house_in | 0.55 | 0.52 |
+| fort_yard | 1.08 | 0.99 |
+| crypt_hall_mid | 1.00 | 0.91 |
+| cave_hall1 | 1.00 | 0.91 |
+| ruins_hall | 1.08 | 0.99 |
+| mill_inside | 0.81 | 0.80 |
+
+- The owner's client runs `mat_hdr_level 0`: it draws the LDR lightmaps with no auto exposure, so the
+  map's env_tonemap_controller (0.8–1.2) does nothing there. The editor drew the LDR set ×1.2; now ×1
+  (`LDR_VIEW` in lit.rs). Players with HDR on see the HDR set with exposure, which the editor does not show.
+- Still different: near-black rooms (house, mill) are 2 of 255 in the editor against 4–5 in the game,
+  walls about a third as bright; crypt and cave 9 % darker. Not a tone curve: a power-2.2 output fixes
+  the rooms but makes everything else 12–27 % too bright.
+- Not light: the game draws the fire particles and detail grass, the editor does not.
+- Sheets: `<WF_SB>/capture_1129/cmp_*.jpg`, numbers in `report.json`.
 
 ## Where to resume
-Compare the editor's baked view at these ten points with the owner's frames; until then the label stays.
+The dark-room difference: compare the lightmap texels of one house wall (litbsp decode) with what the
+game shows there before touching the shader.

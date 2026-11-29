@@ -101,17 +101,59 @@ pub struct BakeStats {
 /// A build reading belongs to one loaded map and one file version; anything else is stale.
 type BakeFor = (Option<Instant>, PathBuf, Option<SystemTime>);
 
-/// Sky cover belongs to one loaded map, document revision and world geometry.
+/// Sky cover belongs to one loaded map, world geometry and set of roofing props. Edits that change
+/// neither (moon, fog, sky, light settings) keep the cover.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct SkyFor {
     map: Option<Instant>,
-    rev: u64,
+    roofs: u64,
     world: usize,
 }
 
 fn sky_for(world: &World) -> SkyFor {
     let ed = world.resource::<crate::editor::Editor>();
-    SkyFor { map: world.resource::<Lit>().loaded_at, rev: ed.revision, world: Arc::as_ptr(&ed.world_bvh) as usize }
+    let l = world.resource::<Lit>();
+    let roofs = {
+        let mut cache = l.roof_sig.lock().unwrap();
+        match *cache {
+            Some((rev, sig)) if rev == ed.revision => sig,
+            _ => {
+                let sig = roof_sig(world.resource::<Ents>());
+                *cache = Some((ed.revision, sig));
+                sig
+            }
+        }
+    };
+    SkyFor { map: l.loaded_at, roofs, world: Arc::as_ptr(&ed.world_bvh) as usize }
+}
+
+/// A prop big enough to roof the ground; foliage lets the sky through.
+fn is_roof(p: &crate::editor::PickInfo) -> Option<&String> {
+    let m = p.model.as_ref()?;
+    let s = m.to_ascii_lowercase();
+    if ["tree", "bush", "foliage", "grass", "plant", "fern", "shrub", "leaf", "flower", "reed", "hedge"].iter().any(|k| s.contains(k)) {
+        return None;
+    }
+    let size = p.hi - p.lo;
+    (size.x >= 96.0 && size.z >= 96.0 && size.y >= 72.0).then_some(m)
+}
+
+fn roof_sig(ents: &Ents) -> u64 {
+    use std::hash::{Hash, Hasher};
+    // order-independent: a sum of per-prop hashes
+    ents.pick
+        .iter()
+        .filter_map(|(id, p)| is_roof(p).map(|m| (id, m, p)))
+        .map(|(id, m, p)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut h);
+            m.hash(&mut h);
+            for v in p.world_from_local.to_cols_array() {
+                v.to_bits().hash(&mut h);
+            }
+            h.finish()
+        })
+        .fold(0u64, |a, b| a.wrapping_add(b))
 }
 
 #[derive(Resource)]
@@ -142,6 +184,8 @@ pub struct Lit {
     sky_job: Option<(Mutex<mpsc::Receiver<SkyGrid>>, SkyFor)>,
     /// What the shown cover was computed from.
     sky_for: Option<SkyFor>,
+    /// Roof signature of a document revision, so it is hashed once per edit, not every frame.
+    roof_sig: Mutex<Option<(u64, u64)>>,
     buffer_rev: Option<u64>,
     buffer_dirty: bool,
     last_edit: Option<Instant>,
@@ -183,6 +227,7 @@ impl Default for Lit {
             sky: None,
             sky_job: None,
             sky_for: None,
+            roof_sig: Mutex::new(None),
             buffer_rev: None,
             buffer_dirty: true,
             last_edit: None,
@@ -199,6 +244,9 @@ impl Default for Lit {
 
 #[derive(Component)]
 struct ShadowLight(usize);
+
+/// The game-light views draw the LDR set (`litbsp::Bsp::set(false)`); measured against the owner's client.
+const LDR_VIEW: bool = true;
 
 /// mat_autoexposure_min / max when no env_tonemap_controller input changes them.
 const TONEMAP_DEFAULT: (f32, f32) = (0.5, 2.0);
@@ -721,15 +769,7 @@ fn start_sky(world: &mut World) {
     let lib = world.resource::<Lib>();
     let mut roofs: Vec<(Arc<Bvh>, Mat4, Vec3, Vec3)> = Vec::new();
     for p in ents.pick.values() {
-        let Some(m) = &p.model else { continue };
-        let s = m.to_ascii_lowercase();
-        if ["tree", "bush", "foliage", "grass", "plant", "fern", "shrub", "leaf", "flower", "reed", "hedge"].iter().any(|k| s.contains(k)) {
-            continue;
-        }
-        let size = p.hi - p.lo;
-        if size.x < 96.0 || size.z < 96.0 || size.y < 72.0 {
-            continue;
-        }
+        let Some(m) = is_roof(p) else { continue };
         if let Some(rt) = lib.models.get(m) {
             roofs.push((rt.bvh.clone(), p.world_from_local, p.lo, p.hi));
         }
@@ -774,6 +814,7 @@ fn start_sky(world: &mut World) {
         let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
     });
     let tag = sky_for(world);
+    crate::wlog!("крыши над землёй: пересчёт");
     world.resource_mut::<Lit>().sky_job = Some((Mutex::new(rx), tag));
 }
 
@@ -806,7 +847,9 @@ fn rebuild_buffer(world: &mut World) {
     let t = Instant::now();
     let (lights, sun, range) = {
         let ed = world.resource::<crate::editor::Editor>();
-        let range = tonemap_range(&ed.doc);
+        // The views show the LDR light set, and an LDR client (mat_hdr_level 0) has no auto exposure:
+        // env_tonemap_controller acts only on HDR, so the range collapses to 1.
+        let range = if LDR_VIEW { (1.0, 1.0) } else { tonemap_range(&ed.doc) };
         let mut lights = Vec::new();
         let mut sun = None;
         for (id, e) in ed.doc.points() {
@@ -1186,7 +1229,7 @@ pub fn status(l: &Lit) -> String {
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
             let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            let mut s = format!("не сверено с игрой · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
+            let mut s = format!("сверено с игрой 30.11: улица ±8 %, подземелья −9 %, тёмные комнаты темнее · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }

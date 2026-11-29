@@ -52,6 +52,26 @@ def main():
         print('without light_environment:', round(m2, 1), env2.get('moon'), env2.get('ambient'))
         check(m2 < m0 * 0.6 and (env2.get('moon') or [0])[:3] == [0, 0, 0], f'without a light_environment no sun and no ambient: {m0:.1f} -> {m2:.1f}, moon {env2.get("moon")} ({p2})')
         e.call(cmd='undo')
+        # the sky cover is recomputed for geometry and roofing props, not for atmosphere edits
+        log = f'{lm.W}/{r.tag}.err'
+        n0 = open(log, encoding='utf-8', errors='replace').read().count('крыши над землёй: пересчёт')
+        for b in (300, 400, 500):
+            e.call(cmd='set', ids=[lid], kv={'_light': f'170 185 215 {b}'})
+            time.sleep(0.2)
+        time.sleep(2)
+        r.settle()
+        n1 = open(log, encoding='utf-8', errors='replace').read().count('крыши над землёй: пересчёт')
+        check(n1 == n0, f'light_environment edits keep the sky cover: recomputed {n1 - n0} times')
+        for _ in range(3):
+            e.call(cmd='undo')
+        tent = next((x for x in e.call(cmd='list', **{'class': 'prop_static', 'limit': 20000}).get('entities', []) if 'tent' in (x.get('model') or '').lower()), None)
+        if tent:
+            e.call(cmd='move', ids=[tent['id']], delta=[0, 0, -5000])
+            time.sleep(2)
+            r.settle()
+            n2 = open(log, encoding='utf-8', errors='replace').read().count('крыши над землёй: пересчёт')
+            check(n2 > n1, f'moving a tent recomputes the sky cover: {n2 - n1}')
+            e.call(cmd='undo')
         # N: refused in the game view, works in the flat one
         n0 = r.env().get('night_choice')
         e.key('n', frames=6)

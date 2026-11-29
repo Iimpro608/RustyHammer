@@ -39,6 +39,8 @@ pub struct EnvState {
     pub sky: bool,
     /// A game-light view is on: night and sky are forced, the two switches are locked.
     pub game: bool,
+    /// The camera fog is off while it is set (world.rs «Весь мир» looks over the whole map).
+    pub no_fog: bool,
     day_clear: Color,
     sky_image: Option<Handle<Image>>,
     sky_error: Option<String>,
@@ -54,6 +56,7 @@ impl Default for EnvState {
             night: false,
             sky: false,
             game: false,
+            no_fog: false,
             day_clear: Color::srgb(0.47, 0.52, 0.57),
             sky_image: None,
             sky_error: None,
@@ -77,6 +80,7 @@ struct View {
     game: bool,
     sky: bool,
     moon_shadow: bool,
+    no_fog: bool,
 }
 
 pub fn main_layers() -> RenderLayers {
@@ -157,6 +161,7 @@ fn want(world: &mut World) -> View {
         game,
         sky: has_map && (game || st.sky),
         moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
+        no_fog: st.no_fog,
     }
 }
 
@@ -209,7 +214,7 @@ pub fn sync(world: &mut World) {
             info["ambient"] = json!(p.ambient);
             info["moon_shadow"] = json!(v.moon_shadow);
             clear = Color::srgb(0.05, 0.06, 0.08);
-            if let Some((c, start, end, dens)) = p.fog {
+            if let Some((c, start, end, dens)) = p.fog.filter(|_| !v.no_fog) {
                 fog = Some(DistanceFog { color: Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, dens), falloff: FogFalloff::Linear { start, end }, ..default() });
                 clear = Color::srgb(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0);
                 info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});

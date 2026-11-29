@@ -600,6 +600,8 @@ pub enum Action {
     /// name / select_named / forget_name (name), move (delta), rotate (deg, pivot), transform (r, t), duplicate
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
+    Water(crate::water::WaterReq),
+    Disp(crate::disp_make::DispReq),
     /// Build modes: op plan (time per mode), start (mode draft/area/full; box, around camera/selection,
     /// radius, spawn; install; launch), status, cancel, dialog.
     Compile(crate::buildjob::CompileReq),
@@ -741,7 +743,7 @@ impl Action {
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile", "foliage",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "input", "limits", "compile", "foliage",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
@@ -1292,6 +1294,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
+        Action::Water(req) => crate::water::op(world, req),
+        Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);

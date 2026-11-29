@@ -68,6 +68,8 @@ impl Brush {
 /// Brush settings, kept in the interface state so the tool card and the wheel reach them.
 #[derive(Clone, Debug)]
 pub struct SculptUi {
+    pub create_water: bool,
+    pub create_terrain: bool,
     pub brush: Brush,
     pub radius: f32,
     /// 1..100.
@@ -82,7 +84,7 @@ pub struct SculptUi {
 
 impl Default for SculptUi {
     fn default() -> Self {
-        Self { brush: Brush::Raise, radius: 256.0, strength: 35.0, follow: true, paint_second: true, pair: None }
+        Self { create_water: false, create_terrain: false, brush: Brush::Raise, radius: 256.0, strength: 35.0, follow: true, paint_second: true, pair: None }
     }
 }
 
@@ -99,17 +101,41 @@ pub struct Stroke {
     before: HashMap<usize, Vec<V3>>,
     last: Option<Instant>,
     pub dabs: u32,
+    /// Where the cursor rests and how far the centre has risen or sunk since it came to rest there.
+    hold: Option<(V3, f64)>,
+    /// Shift held: the stroke smooths whatever brush is chosen.
+    pub smoothing: bool,
 }
+
+/// Raise and lower: units per second at the centre per point of strength (35 gives 56 units/s).
+const RATE: f64 = 1.6;
+/// Holding the button without moving changes the centre by at most this much.
+const HOLD_CAP: f64 = 48.0;
 
 pub fn add(app: &mut App) {
     app.insert_gizmo_config(BrushRing, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
     app.init_resource::<Stroke>().add_systems(Update, ring);
 }
 
+/// A visible brush (a floor, a roof, a wall) is nearer along the ray than the terrain hit at `d`: the terrain
+/// there is out of sight and not sculpted. Water does not hide the bed under it.
+fn behind_brush(world: &World, r: Ray3d, d: f32) -> bool {
+    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return false };
+    let skip: std::collections::HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
+    let o = to_source(r.origin);
+    let dir = to_source(*r.direction);
+    b.ray([o[0] as f64, o[1] as f64, o[2] as f64], [dir[0] as f64, dir[1] as f64, dir[2] as f64], &skip, false)
+        .is_some_and(|(_, t)| t < d as f64 - 1.0)
+}
+
 /// The brush follows the cursor over the terrain; holding the left button applies it.
 pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: bool, just_pressed: bool) {
     let hit = match (ray, over_ui) {
-        (Some(r), false) => world.get_resource::<Terrain>().and_then(|t| t.pick(r.origin, *r.direction).map(|(i, d)| (i, to_source(r.origin + *r.direction * d)))),
+        (Some(r), false) => world
+            .get_resource::<Terrain>()
+            .and_then(|t| t.pick(r.origin, *r.direction))
+            .filter(|&(_, d)| !behind_brush(world, r, d))
+            .map(|(i, d)| (i, to_source(r.origin + *r.direction * d))),
         _ => None,
     };
     let at = hit.map(|(_, p)| [p[0] as f64, p[1] as f64, p[2] as f64]);
@@ -134,6 +160,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.before.clear();
         s.last = None;
         s.dabs = 0;
+        s.hold = None;
         world.resource_mut::<Terrain>().busy = true;
         let _s = info_span!("sculpt_start").entered();
     }
@@ -159,7 +186,32 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         st.dabs += 1;
         (st.flatten, std::mem::take(&mut st.before))
     };
-    let paint = ui.brush == Brush::Paint;
+    let shift = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::ShiftLeft) || k.pressed(KeyCode::ShiftRight));
+    let brush = if shift { Brush::Smooth } else { ui.brush };
+    let paint = brush == Brush::Paint;
+    // a press held in one place stops changing the height after HOLD_CAP: one long click cannot make a spike
+    let shaping = matches!(brush, Brush::Raise | Brush::Lower | Brush::Noise);
+    let capped = {
+        let mut st = world.resource_mut::<Stroke>();
+        st.smoothing = shift;
+        let moved = st.hold.is_none_or(|(at, _)| ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
+        if moved {
+            st.hold = Some((c, 0.0));
+        }
+        let (at, done) = st.hold.unwrap();
+        let step = if shaping { s * RATE * dt } else { 0.0 };
+        if done >= HOLD_CAP {
+            true
+        } else {
+            st.hold = Some((at, done + step));
+            false
+        }
+    };
+    if capped && shaping {
+        let mut st = world.resource_mut::<Stroke>();
+        st.before = before;
+        return;
+    }
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
         let ease = |rate: f64, w: f64| 1.0 - (-rate * dt * w).exp();
@@ -199,14 +251,14 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     continue;
                 }
                 let z = v[2];
-                let nz = match ui.brush {
-                    Brush::Raise => z + s * 6.0 * dt * w,
-                    Brush::Lower => z - s * 6.0 * dt * w,
+                let nz = match brush {
+                    Brush::Raise => z + s * RATE * dt * w,
+                    Brush::Lower => z - s * RATE * dt * w,
                     Brush::Smooth => z + (neighbour_mean(&old, p.n, k) - z) * ease(s / 100.0 * 8.0, w),
                     Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
                     Brush::Noise => {
                         let scale = (r / 2.5).max(24.0);
-                        z + s * 3.0 * dt * w * (value_noise(v[0] / scale, v[1] / scale) * 2.0 - 1.0)
+                        z + s * RATE * dt * w * (value_noise(v[0] / scale, v[1] / scale) * 2.0 - 1.0)
                     }
                     Brush::Paint => z,
                 };

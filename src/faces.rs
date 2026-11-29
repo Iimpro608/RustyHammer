@@ -306,7 +306,14 @@ fn face_poly(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
 /// The face a Source ray meets first.
 pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize)> {
     let b = world.get_resource::<Brushes>()?;
-    let (id, t) = b.pick_ray(o, d)?;
+    let hit = b.pick_ray(o, d);
+    // terrain is not in the brush picking: its face wins when it is nearer
+    if let Some((id, side, td)) = crate::disp_make::pick(world, o, d) {
+        if hit.is_none_or(|(_, t)| td < t) {
+            return Some((id, side));
+        }
+    }
+    let (id, t) = hit?;
     let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     let text = world.resource::<Editor>().doc.solid(id)?.to_string();
     let solid = brushedit::parse(&text)?;
@@ -762,6 +769,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
             });
         });
     });
+    crate::disp_make::card(ui, actions);
     let Some(m) = v.map.clone() else { return };
     ui.add_space(8.0);
     let mut out: Vec<FaceReq> = Vec::new();

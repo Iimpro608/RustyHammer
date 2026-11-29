@@ -80,6 +80,8 @@ pub enum DocKey {
     StaticProps,
     Brushes,
     Disp,
+    DispVerts,
+    DispTris,
     EntData,
     Models,
 }
@@ -184,10 +186,10 @@ pub const DEFS: &[Def] = &[
         est: Est::Delta(DocKey::Disp), attr: Attr::DispCells },
     Def { id: "dispverts", title: "Вершины рельефа", limit: Some(16_384 * 289), unit: Unit::Count, proof: Proof::Derived,
         what: "Вершины всех полотен рельефа: предел полотен × 289 (полотно степени 4).",
-        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Never, attr: Attr::DispCells },
+        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Delta(DocKey::DispVerts), attr: Attr::DispCells },
     Def { id: "disptris", title: "Треугольники рельефа", limit: Some(16_384 * 512), unit: Unit::Count, proof: Proof::Derived,
         what: "Треугольники всех полотен рельефа: предел полотен × 512.",
-        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Never, attr: Attr::DispCells },
+        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Delta(DocKey::DispTris), attr: Attr::DispCells },
     Def { id: "overlays", title: "Наклейки (info_overlay)", limit: Some(512), unit: Unit::Count, proof: Proof::Sdk,
         what: "info_overlay. Source SDK 2013 — 512; vbsp++ пишет до 8192, но что примет движок GMod, не проверено.",
         advice: "Объединяй соседние наклейки в одну.", est: Est::Never, attr: Attr::None },
@@ -370,6 +372,12 @@ pub struct DocCounts {
     pub brushes: usize,
     pub sides: usize,
     pub disp: usize,
+    /// Vertices and triangles of the displacements, (2^p+1)² and 2·4^p each; usize::MAX in a count saved before
+    /// these were counted.
+    #[serde(default = "not_counted")]
+    pub disp_verts: usize,
+    #[serde(default = "not_counted")]
+    pub disp_tris: usize,
     pub entdata: usize,
     pub models: usize,
 }
@@ -381,10 +389,29 @@ impl DocCounts {
             DocKey::StaticProps => self.static_props,
             DocKey::Brushes => self.brushes,
             DocKey::Disp => self.disp,
+            DocKey::DispVerts => self.disp_verts,
+            DocKey::DispTris => self.disp_tris,
             DocKey::EntData => self.entdata,
             DocKey::Models => self.models,
         }
     }
+}
+
+fn not_counted() -> usize {
+    usize::MAX
+}
+
+/// Vertices and triangles of the displacements of a brush text, from their powers.
+pub fn disp_size(text: &str) -> (usize, usize) {
+    let (mut v, mut t) = (0, 0);
+    for l in text.lines() {
+        if let Some(p) = l.trim_start().strip_prefix("\"power\" \"").and_then(|r| r.trim_end().strip_suffix('"')).and_then(|x| x.parse::<u32>().ok()) {
+            let n = (1usize << p.min(4)) + 1;
+            v += n * n;
+            t += 2 * (n - 1) * (n - 1);
+        }
+    }
+    (v, t)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -497,6 +524,9 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
         let key = ((mid[0] / CELL).floor() as i64, (mid[1] / CELL).floor() as i64);
         if disp > 0 {
             c.disp += disp;
+            let (v, t) = disp_size(text);
+            c.disp_verts += v;
+            c.disp_tris += t;
             let s = dcells.entry(key).or_default();
             s.0 += disp;
             s.1.push(sid);
@@ -599,6 +629,7 @@ pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&Doc
             }
             let est = match (d.est, now) {
                 (Est::Delta(k), Some(n)) => match (l, snap) {
+                    (_, Some(s)) if s.get(k) == usize::MAX => None,
                     (Some(lv), Some(s)) => Some((lv + n.get(k) as f64 - s.get(k) as f64).max(0.0)),
                     (_, None) => Some(n.get(k) as f64),
                     (None, Some(_)) => Some(n.get(k) as f64),
@@ -1047,6 +1078,22 @@ mod tests {
         assert_eq!(sp.est, Some(9186.0));
         let pl = r.iter().find(|r| r.def.id == "planes").unwrap();
         assert_eq!(pl.est, Some(44000.0));
+    }
+
+    #[test]
+    fn disp_estimate() {
+        // power 3: 81 vertices and 128 triangles, as vbsp++ wrote them for scripts/checks/disp_rules.py
+        let t = "side\n{\ndispinfo\n{\n\t\"power\" \"3\"\n}\n}\nside\n{\ndispinfo\n{\n\t\"power\" \"2\"\n}\n}\n";
+        assert_eq!(disp_size(t), (81 + 25, 128 + 32));
+        let mut lb = LastBuild::default();
+        lb.values.insert("dispverts", 1000.0);
+        let now = DocCounts { disp_verts: 1081, ..Default::default() };
+        let r = rows(Some(&lb), Some(&now), Some(&DocCounts { disp_verts: 1000, ..Default::default() }));
+        assert_eq!(r.iter().find(|r| r.def.id == "dispverts").unwrap().est, Some(1081.0));
+        // a count saved before vertices were counted gives no estimate
+        let old: DocCounts = serde_json::from_str(r#"{"entities":1,"static_props":0,"brushes":0,"sides":0,"disp":5,"entdata":0,"models":1}"#).unwrap();
+        let r = rows(Some(&lb), Some(&now), Some(&old));
+        assert_eq!(r.iter().find(|r| r.def.id == "dispverts").unwrap().est, None);
     }
 
     #[test]

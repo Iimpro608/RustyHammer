@@ -48,6 +48,10 @@ mod sound;
 mod tagger;
 mod terrain;
 mod sculpt;
+mod water;
+mod disp_stale;
+mod disp_make;
+mod disp_new;
 mod texture;
 mod idle;
 mod tools;
@@ -492,6 +496,9 @@ fn main() {
     faces::add(&mut app);
     terrain::add(&mut app);
     sculpt::add(&mut app);
+    water::add(&mut app);
+    disp_make::add(&mut app);
+    disp_new::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
     if !offscreen {

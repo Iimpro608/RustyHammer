@@ -214,6 +214,47 @@ try:
     e.call(cmd='camera', pos=[C2[0] - 520, C2[1] - 200, z2 + 90], ang=[8, 20])
     e.settle(20)
     print(e.shot('tjoint_low'))
+
+    # holding the button in one place stops at a capped height; Shift held smooths the bump away
+    C3 = (C[0], C[1] + 140)
+    z3 = T.Terrain(VMF).height(*C3)
+    e.call(cmd='camera', pos=[C3[0] - dist * math.cos(a), C3[1], z3 + dist * math.sin(a)], ang=[pitch, 0])
+    e.settle(10)
+    e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
+    t0 = time.time()
+    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'wait': 240}, {'release': 'left'}])
+    while e.call(cmd='status')['input_pending']:
+        time.sleep(0.05)
+    held = time.time() - t0
+    e.settle(10)
+    save(e)
+    z3h = T.Terrain(VMF).height(*C3)
+    print(f'held {held:.1f} s in one place: ground {z3:.1f} -> {z3h:.1f}')
+    check(30 < z3h - z3 <= 49, f'a long stationary press is capped near 48 units: +{z3h - z3:.1f} in {held:.1f} s')
+    e.call(cmd='camera', pos=[C3[0] - 560, C3[1] - 200, z3 + 70], ang=[6, 20])
+    e.settle(20)
+    print(e.shot('hold_low'))
+    e.call(cmd='camera', pos=[C3[0] - dist * math.cos(a), C3[1], z3 + dist * math.sin(a)], ang=[pitch, 0])
+    e.settle(10)
+    e.inp({'move': [cx, cy]}, frames=4)
+    e.call(cmd='input', steps=[{'key_down': 'Shift'}, {'move': [cx - 40, cy]}, {'wait': 2}, {'press': 'left'},
+                               {'drag': {'to': [cx + 40, cy], 'frames': 60}}, {'drag': {'to': [cx - 40, cy], 'frames': 60}},
+                               {'wait': 3}, {'release': 'left'}, {'key_up': 'Shift'}])
+    smooth_seen = False
+    while e.call(cmd='status')['input_pending']:
+        tt = e.ui()['terrain_tool']
+        smooth_seen |= bool(tt.get('stroking') and tt.get('smoothing'))
+        time.sleep(0.05)
+    e.settle(10)
+    check(smooth_seen and e.ui()['terrain_tool']['brush'] == 'raise', 'Shift held: the stroke smoothed, the chosen brush stayed «Поднять»')
+    save(e)
+    z3s = T.Terrain(VMF).height(*C3)
+    print(f'after the Shift stroke: {z3h:.1f} -> {z3s:.1f}')
+    check(z3s < z3h - 3, f'Shift stroke lowered the bump: {z3h - z3:.1f} -> {z3s - z3:.1f} above the old ground')
+    e.call(cmd='camera', pos=[C3[0] - 560, C3[1] - 200, z3 + 70], ang=[6, 20])
+    e.settle(20)
+    print(e.shot('smoothed_low'))
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

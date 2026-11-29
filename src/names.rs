@@ -113,13 +113,13 @@ pub fn icon_of(class: &str, has_model: bool) -> Icon {
     }
 }
 
-/// Last path element without folders and extension.
 /// The first letter up, for names the owner typed in lower case shown next to ready-made ones.
 pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
+/// Last path element without folders and extension.
 pub fn short(path: &str) -> String {
     let n = path.rsplit(['/', '\\']).next().unwrap_or(path);
     n.rsplit_once('.').map(|(a, _)| a).unwrap_or(n).to_string()

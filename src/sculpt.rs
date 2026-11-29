@@ -125,6 +125,8 @@ pub struct SculptUi {
     pub swatches: Vec<(String, String)>,
     /// Both textures of a face show and the swatch is neither: (first, second), until the owner answers.
     pub ask: Option<(String, String)>,
+    /// The edge of the square of ground the question is about, drawn while it is up: the answer changes all of it.
+    pub ask_rim: Vec<V3>,
     /// (swatch, texture it may replace), as answered.
     pub allow: Vec<(String, String)>,
     /// Why the last stroke left some ground as it was.
@@ -171,6 +173,7 @@ impl Default for SculptUi {
             hard: false,
             swatches: Vec::new(),
             ask: None,
+            ask_rim: Vec::new(),
             allow: Vec::new(),
             note: None,
             thumbs: Default::default(),
@@ -377,6 +380,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     };
     let mut paint_to = std::mem::take(&mut world.resource_mut::<Stroke>().paint_to);
     let mut ask: Option<(String, String)> = None;
+    let mut ask_rim: Vec<V3> = Vec::new();
     let mut note: Option<String> = None;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
@@ -430,6 +434,9 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         Some(to)
                     }
                     crate::paint::Plan::Ask { a, b } => {
+                        if ask.is_none() {
+                            ask_rim = rim(p);
+                        }
                         ask.get_or_insert((a, b));
                         None
                     }
@@ -508,6 +515,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let mut u = world.resource_mut::<UiState>();
         if ask.is_some() && u.terrain.ask.is_none() {
             u.terrain.ask = ask;
+            u.terrain.ask_rim = ask_rim;
         }
         if note.is_some() {
             u.terrain.note = note;
@@ -741,12 +749,13 @@ fn finish(world: &mut World) {
     world.resource_mut::<Terrain>().busy = false;
     let follow = world.resource::<UiState>().terrain.follow;
     if follow && !before.is_empty() {
-        follow_ground(world, &before, id);
+        follow_ground(world, &before, id, "Рельеф");
     }
 }
 
 /// Things whose base stood on the changed ground move up or down by as much as the ground did under them.
-pub(crate) fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>, stroke: Option<u64>) {
+/// `label` is the ground change's own: a history step joins only one of the same id and label.
+pub(crate) fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>, stroke: Option<u64>, label: &str) {
     let mut states = Vec::new();
     {
         let t = world.resource::<Terrain>();
@@ -796,7 +805,7 @@ pub(crate) fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>,
     if states.is_empty() {
         return;
     }
-    if let Err(e) = crate::editor::apply_mixed_stroke(world, "Рельеф", states, Vec::new(), stroke) {
+    if let Err(e) = crate::editor::apply_mixed_stroke(world, label, states, Vec::new(), stroke) {
         crate::wlog!("рельеф: вещи за землёй: {e}");
     }
 }
@@ -819,10 +828,31 @@ fn update_pair(world: &mut World, i: usize) {
 struct BrushRing;
 
 /// The brush circle laid on the ground, with a fainter one where its strength halves.
+/// [x0, y0, x1, y1] of the square the paint question is about, for the report.
+pub fn rim_box(rim: &[V3]) -> Option<[f64; 4]> {
+    (!rim.is_empty()).then(|| rim.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, v| [b[0].min(v[0]), b[1].min(v[1]), b[2].max(v[0]), b[3].max(v[1])]))
+}
+
+/// The patch's outer vertices in order around it, closed.
+fn rim(p: &Patch) -> Vec<V3> {
+    let n = p.n;
+    let mut k: Vec<usize> = (0..n).collect();
+    k.extend((1..n).map(|r| r * n + n - 1));
+    k.extend((0..n - 1).rev().map(|c| (n - 1) * n + c));
+    k.extend((0..n - 1).rev().map(|r| r * n));
+    k.into_iter().map(|i| p.pos[i]).collect()
+}
+
 fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, mut g: Gizmos<BrushRing>) {
     let (Some(ui), Some(t)) = (ui, t) else { return };
     if ui.tool != crate::ui::Tool::Terrain {
         return;
+    }
+    if ui.terrain.ask.is_some() && !ui.terrain.ask_rim.is_empty() {
+        let warn = Color::srgb(1.0, 0.55, 0.2);
+        for lift in [3.0, 10.0] {
+            g.linestrip(ui.terrain.ask_rim.iter().map(|v| Vec3::from_array(to_bevy([v[0], v[1], v[2] + lift]))), warn);
+        }
     }
     let Some(c) = stroke.at else { return };
     if matches!(ui.terrain.brush, Brush::Ramp | Brush::Trail) {

@@ -313,3 +313,33 @@ Each was reproduced first; each check fails on the code before the fix.
   - `rt_paint.py <py> sbter/pathed.vmf`: ALL OK.
   - vbsp++ cut: CUT OK.
   - t1, t2, t3, t4w, t5p, t5a, t7s pass; cargo test 73.
+
+## Checks at any frame rate; «Новый рельеф» over ground; paint question outline
+
+- Checks under the reactive frame loop (200+ fps, sleeps when idle):
+  - t2's "brush 70 units off" was the checks' window centre. They took it from the largest ui rect, and
+    clipped catalogue tiles report rects below the window (988 > 900). `terlib.Ed.window()` / `centre()`
+    now read the size from a window shot; all checks use them.
+  - The brush maths were already time-based (`s·RATE·dt`, dt ≤ 0.1 s).
+  - input.rs: `{"sleep": ms}` and `{"drag": {"to": …, "ms": …}}` count wall time; frame steps are unchanged.
+    t1 rests 600 ms, t2 holds 4 s.
+  - Reproduced on an integration build (133297e + this input.rs): t1, t2 fail before, ALL OK after, at 1.0 and 1.5.
+- Things on the ground now join the step of the shape that moved them. `follow_ground` takes the label: history
+  joins only the same id and label, so «Штамп», «Склон», «Тропа» under a thing made two undo steps.
+  t7s (barrel on the hill) failed before; t8p has a barrel on the path.
+- «Новый рельеф» over ground:
+  - Releasing over ground asks «Заменить её?» and keeps the red part drawn. «Заменить землю» (or Enter)
+    moves the vertices inside to the Coons blend of the border: what new land would start as. «Не надо»,
+    Esc or a new drag answer no; Esc does not also close the tool.
+  - Nothing is added; paint stays; border and outside stay; things follow; one undo step.
+  - Only the uppermost ground near the drag height moves. Where part of the rectangle has no ground, nothing
+    appears there and the question says to draw that part separately (tiles would cut across the edge).
+  - Goals are taken from the ground as it was, before any vertex moves: a moved twin on the next patch would
+    otherwise hide the vertex and the seam would be averaged half way.
+  - Handles no longer take presses while it is armed (a corner press dragged the selected barrel).
+  - `t9r.py`: ALL OK at 1.0 and 1.5. Inside within 0.000 of the blend computed from the file;
+    outside 0.0000; alphas unchanged; no seam opened; the barrel stays on the ground; Ctrl+Z byte for byte.
+    rt_paint on replaced.vmf ALL OK; vbsp++ cut CUT OK.
+  - t3n: the partly-empty rectangle asks, Esc keeps the drawing on.
+- «Красить» question: the square that the answer changes is outlined on the ground while it is up.
+  Report `ask_square`; t5p checks it against the face.

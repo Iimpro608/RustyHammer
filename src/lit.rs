@@ -331,6 +331,8 @@ fn bar(
                             }
                         });
                         theme::mark(ui.ctx(), "light:quality", r.response.rect);
+                    }
+                    if lit.mode != Mode::Flat {
                         let r = theme::icon_button(ui, set, Icon::Search, "Проверка света: щуп, самые тёмные места, источники, которые ничего не освещают", check.open, true);
                         theme::mark(ui.ctx(), "light:check", r.rect);
                         if r.clicked() {

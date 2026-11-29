@@ -590,7 +590,7 @@ impl Brushes {
 
     /// Height of the ground (terrain or other brushes) under a Source point, probing down from `from`. A start
     /// point inside a hill (terrain is the first surface above it within `reach`) gives the hill's surface.
-    fn ground_z(&self, x: f64, y: f64, from: f64, reach: f64, skip: &HashSet<u64>) -> Option<f64> {
+    pub fn ground_z(&self, x: f64, y: f64, from: f64, reach: f64, skip: &HashSet<u64>) -> Option<f64> {
         let o = Vec3::from_array(to_bevy32([x as f32, y as f32, from as f32]));
         if let Some(t) = &self.terrain {
             if let Some(up) = t.ray(o, Vec3::Y, reach as f32) {
@@ -748,6 +748,22 @@ fn start_bvh(b: &mut Brushes) {
     });
     b.bvh_job = Some(Mutex::new(rx));
     b.bvh_dirty = false;
+}
+
+/// Meshes of brush texts that are not in the map, by material: previews of parts being built.
+pub fn mesh_preview(world: &World, texts: &[String]) -> Vec<(String, Acc)> {
+    let Some(b) = world.get_resource::<Brushes>() else { return Vec::new() };
+    let mut map = HashMap::new();
+    for t in texts {
+        if let Some(s) = brushedit::parse(t) {
+            scene::mesh_solid(&s, &b.ctx, &mut map, &mut scene::MeshCount::default());
+        }
+    }
+    let mut by: BTreeMap<String, Acc> = BTreeMap::new();
+    for (k, a) in &map {
+        by.entry(k.0.clone()).or_default().append(a);
+    }
+    by.into_iter().collect()
 }
 
 /// Texture size of a brush material in texels (512 for an unknown one, as the mesher assumes).

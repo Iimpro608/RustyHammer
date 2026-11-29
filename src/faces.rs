@@ -624,6 +624,9 @@ pub struct FaceUi {
     rx: Option<Mutex<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>>,
     stroke: u64,
     dragging: Option<u64>,
+    /// Another tool asked for a material: a pick goes to `picked` instead of onto faces.
+    pub target: bool,
+    pub picked: Option<String>,
 }
 
 /// Folders of materials that never go on a brush.
@@ -649,7 +652,7 @@ impl FaceUi {
         &self.all
     }
 
-    fn thumb(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, name: &str) -> Option<egui::TextureId> {
+    pub fn thumb(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, name: &str) -> Option<egui::TextureId> {
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
             let (btx, brx) = mpsc::channel();
@@ -893,10 +896,18 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         });
     });
     if let Some(n) = pick {
-        actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+        if f.target {
+            f.remember(&n);
+            f.picked = Some(n);
+            f.target = false;
+            f.browser = false;
+        } else {
+            actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+        }
     }
     if !open {
         f.browser = false;
+        f.target = false;
     }
 }
 

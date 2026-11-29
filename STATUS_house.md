@@ -1,0 +1,169 @@
+# Строить (branch `house`): status
+
+## How built parts are stored
+
+Every part (one straight wall for now) is its own `func_detail` brush entity. Its key `rh_part` says what it is:
+
+    wall1 a=x,y b=x,y z=bottom,base,top t=12 mo=OUTER mi=INNER me=EDGE [g=GROUP] [o=kind,at,w,z0,h,arch[,leaf]|...]
+    slab1 k=floor|ceiling p=x,y;... z=z0,z1 mt= mb= mr= [g=]
+    roof1 k=gable|hip|shed|flat p=x,y;x,y;x,y;x,y s=SIDE z=ZB a=PITCH ov=OVER th=8 wt=WALL f=0|1 mr= mu= me= mo= mi= [g=]
+    stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=]
+    fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [g=]
+    (a foundation is slab1 with k=found)
+
+- The brushes are always made again from that line (`src/build/geom.rs`). An edit removes the old entity and adds a new one in one `apply_mixed` step, because edits.py does not record changed keys of an existing brush entity.
+- edits.py writes `add_solid` with `entity` = all keyvalues, and owner_edits.py replays it as a new brush entity with the same keys. No Python change was needed.
+- vbsp++ merges `func_detail` into the world and drops the entity: `h_vbsp.py` finds no `rh_part` in the BSP.
+- A part without the key is an ordinary brush entity: the tool simply does not see it.
+- A door, window or gate leaf is a prop with the key `rh_leaf` = `ax,ay;bx,by;at` (the wall's ends and the opening's place). Whenever a wall is written again its leaves are matched by that key: unchanged ones are left alone, moved ones replaced, gone ones removed, in the same undo step. vbsp++ drops the key (no warning, not in the BSP).
+
+## Done
+
+**Item 1, «Стена»** (93f04bd):
+- Tool «Строить» (K): in both strip layouts, and in the palette.
+- Drag on the ground draws a wall. The ghost shows the real textured brushes with an outline, and the cursor label shows length in m and units plus the angle.
+- Clicks chain corners; clicking back on the first point closes the loop. Double click or Enter ends the chain. Esc drops the chain, a second Esc leaves the tool. A right click drops the drag or the chain; the context menu is off in this tool. Undo and redo end the chain. A drag that starts away from the chain's end is a wall of its own.
+- Snapping, strongest first: ends and corners of built walls (a green marker, and the new wall takes that wall's base and top), the line of a built wall (blue, makes a T), 0/45/90° from the last point with the length on the grid, then the grid. Ctrl turns snapping off.
+- Joints:
+  - two walls at an end meet with a mitre on the bisector; each stays one convex prism, with no overlap and no gap;
+  - a wall ending on another wall's line stops at its face (butt);
+  - at three or more walls, the straight pair runs through and the rest butt against it;
+  - below 25° the ends stay square;
+  - neighbours are made again in the same undo step.
+- Faces: mitre and butt faces, and the buried bottom, are nodraw. The outer and inner faces use the card's materials, mapped along the wall and carried on along a chain round corners. The top, free ends and reveals use the edge material. Scale is 0.25.
+- Ground:
+  - the top is level: base = ground at the first point, or the snapped wall's base;
+  - the bottom goes to the lowest ground under the wall (sampled every 16 units on the axis and both faces), minus «в землю на»;
+  - one brush per piece, no steps, because floors and openings need a level top.
+- Card:
+  - height, thickness and depth, each with ready presets (nothing to type);
+  - three material slots that open the existing «Материалы» browser (`FaceUi.target`), which also shows recent picks;
+  - level: «Этаж выше / ниже / По земле» (the working level is a plane for the cursor).
+- A wall that would lie along another wall, or would come out degenerate, is refused while it is a ghost; the reason shows by the cursor.
+- Control port: `house` op `info | wall | delete | settings | cancel | screen` (screen gives window positions of points, for checks).
+
+**Item 2, «Комната», «Пол», «Потолок», «Этаж выше»:**
+- «Комната»: drag (or two clicks) a rectangle and get 4 walls, a floor and a ceiling. They share one group `g=rN` and form one undo step. Checkboxes on the card turn the floor and ceiling on or off. The readout reads «7,32 × 6,10 м · 384 × 320 ед.».
+- A side that already has a wall along it at the same height is left to that wall, so rooms side by side share walls. A side that only partly lies on a wall is refused, with the reason shown.
+- Arrows on the middle of room walls, at the top: drag one to move the wall along its normal on the grid (Ctrl = free). The room's walls that end on it stretch, the corners of its floors and ceilings on that side follow, and openings keep their place in the world. All of this is one undo step.
+- «Пол» and «Потолок»:
+  - a click inside a closed loop of walls fills it (loops are found in the plan graph; T-joints split the walls);
+  - the fill sits inside the faces, and a concave room is cut at its reflex corners into convex brushes (an L gives 2);
+  - a drag lays a rectangle;
+  - a second floor or ceiling in the same place is refused.
+- Floor: top at base + 4. On the ground it goes 12 down with a nodraw bottom; on an upper storey it is a 4-unit board with the ceiling material underneath.
+- Ceiling: 8 thick, its top flush with the wall tops, with the floor material on top.
+- «Этаж выше» sets the working level to the last top. Walls and rooms on a level stand on it (bottom = base, no foot into the ground), and walls of different storeys do not joint with each other.
+- New ops: `room`, `slab` (kind floor/ceiling; a,b or at), `move_wall` (ent, by). `info` also returns handles, grab and fill.
+
+**Item 3, «Проём»:**
+- Ready sizes:
+  - Дверь 56×112;
+  - Окно 40×48 at 48 above the floor;
+  - Арка 64×120 with a round top;
+  - Ворота 128×128 with a round top.
+- On the card: width, height and «от пола», each with chips, and «Полукруглый верх».
+- Hovering a built wall: the cursor's ray meets the wall's centre plane, so a hole already in the wall counts too. The ghost (the wall's new pieces as outlines) slides along the wall on half the grid (Ctrl = free), kept clear of the corners. The readout gives the distance left and right.
+- A click cuts the opening: the wall is made again from piers, a sill or threshold, and a lintel. An arch gets wedges whose bottoms are chord planes. The neighbours' joints are made again in the same step.
+- Hovering an opening outlines it. Dragging slides it along the wall. Delete fills it in, and the wall goes back to one brush when nothing is left in it.
+- Ops: `opening` (ent, u, kind door/window/arch/gate, w, h, z0, arch), `move_opening` (ent, idx, u), `remove_opening` (ent, idx).
+- Arches are rounder: up to 8 chords per quarter for openings wider than 96, fewer for narrow ones, each wedge at least 2 units high. The crown is closed: a unit test samples points above the curve, and h3 compares pixels over the crown with the wall beside it from outside, inside and low down. The «hole» in the earlier shot was the view through the opening over the far wall of a room with no ceiling.
+- «Со створкой» (off by default; not for an arch): a leaf model stands in the opening and the opening takes its size. Models are from the content the map mounts (hammer_game mount.cfg), because players would see a missing-model error for anything else:
+  - дверь `models/props/cs_italy/it_doora.mdl` (50×104);
+  - окно `models/props/de_dust/du_window_6x8_shutters.mdl`;
+  - ворота `models/props/cs_militia/sheddoor01.mdl`.
+  The Gothic, Skyrim and niridious models from the catalogue are not mounted for the map, so they cannot be used. The leaf slides with the opening, goes when the opening is filled in, and is one undo step with the wall. A model built as a static prop is placed as prop_static, otherwise prop_dynamic. The `opening` op takes `leaf`.
+
+**Item 4, «Крыша»:**
+- Shapes: Двускатная, Четырёхскатная, Односкатная, Плоская. Pitch chips 25/35/40/45/55°, overhang chips none/8/16/32, «Заложить фронтоны». Materials: Кровля (default WOOD/SHINGLES004), Изнанка, Торец и верх.
+- Hover a rectangular room of walls: the ghost shows the roof on the walls' top; a click builds it. R turns the ridge (for the single-pitch roof, the low side); in the build tool R no longer switches to «Линейка». A second roof on the same room is refused. A room that is not a rectangle is refused, with the reason shown.
+- Slopes are 8 thick, lifted so their underside rests on the outer top edge of the walls. Ridge and hip faces are nodraw; eaves and verges use the edge material.
+- Gable ends and the high wall of a single-pitch roof are filled with brushes over the wall ring, clipped under each slope, with the walls' outer and inner materials.
+- Brushes: gable 8, hip 8, single-pitch 5, flat 1 (46/42/29/6 sides on the test map).
+- The roof joins the room's group; moving a wall by its arrow drags the roof's edge with it, all in one undo step.
+- Wall arrows now show only on the room under the cursor (or the one whose wall it is next to), so arrows of a neighbouring room no longer catch a press at a corner. The «Строить» kinds sit in rows of three, so the card keeps its width.
+- Op: `house` `roof` (at, kind=shape, idx=side, by=pitch, w=overhang, floor=gables).
+
+**Item 5, «Лестница», «Ограда», «Фундамент»:**
+- The «Строить» kinds are now nine, in rows of three. Stairs and fences draw like a wall: drag, or two clicks; snapping to 0/45/90° from the start; a right click drops the drag; Esc backs out.
+- «Лестница»:
+  - drag from the bottom to the top end; rise chips 48 / 96 / «на этаж» (the wall height), width 32–96;
+  - the steps are solid boxes, one brush each; riser ≤ 12 units. Engine step height: a player walks up 18 units without jumping (sv_stepsize 18), which the hint and card state;
+  - a stair started on a floor or foundation starts on its top; on bare ground the steps go down under the lowest ground;
+  - shallower than a 6-unit tread is refused while dragging («слишком круто…»);
+  - the readout shows steps, riser, tread and length.
+- «Ограда»:
+  - «Жерди»: 6×6 posts at most 64 apart, plus two rails (posts + 2 brushes);
+  - «Частокол»: stakes about 10 wide, their tops cut on alternating slants so they read as points, plus a binding rail on the inner side (about one brush per 10 units of length);
+  - height chips 32–96; posts go under the lowest ground along the fence.
+- «Фундамент»:
+  - drag a rectangle: a stone block from under the lowest ground to its height (chips 8–48) above the highest ground under it;
+  - materials STONE/STONEFLOOR002 on top and STONE/STONEWALL013 on the sides;
+  - afterwards the working level is its top, so rooms and walls stand on it with no foot. A second foundation in the same place is refused.
+- Ops: `house` `stair` (a, b, h=rise, w), `fence` (a, b, kind, h), `slab` with kind `found` (a, b, h).
+
+**Map seams (t-junctions, BSP lump 39):** Widows Field uses 64 959 of 65 536 primindices.
+- Parts keep their corners off the edges of neighbouring faces (`geom::RECESS` = 0.5):
+  - sills, lintels and arch wedges stand 0.5 back from the piers' faces and top;
+  - floor and ceiling corners are bevelled 0.5 (`geom::clear_corners`);
+  - ceilings sit 1 under the wall tops;
+  - a wall in a T at both ends (between two rooms) is 0.5 short at top and bottom;
+  - gable fills skip the eave wedges.
+- Two roofs over a shared wall both stop on its centreline (roof key `st=` lists those rect edges); the second roof rewrites the first.
+- Cost on a copy of Widows Field (`h_cost.py`, full vbsp++, primindices):
+
+  | Step | Before | After |
+  |---|---|---|
+  | foundation | −210 | −210 |
+  | 2 rooms | +42 | +63 |
+  | 2 doors + 4 windows | +201 | −33 |
+  | 2 gable roofs | +255 | +69 |
+  | stair | 0 | 0 |
+  | 512 palisade | 0 | 0 |
+  | whole house | +288 | −111 |
+
+  - Vertexes: the palisade adds 416 (lump at 80 %).
+- Where the generator's own patches sit (`bsp_tjunc.py --grid 2048` on the real build; it counts 57 165 of the lump on faces):
+  - **by material:**
+    - `WOOD/MILBEAMS003`: 15 432, mostly sides, then tops; the generated houses' timber frames.
+    - `CS_ITALY/STONEWALL02`: 5 829.
+    - `DARKSOULS/DS_BRICKS12` and `DS_BRICKS03`: 8 193 together.
+    - `DE_CBBLE/OUTWALL01BMOSS`: 3 138.
+    - `DE_PIRANESI/CASTLE02A`: 2 904.
+    - `STONE/STONEWALL013`: 3 105.
+    - `METAL/METALWALL061F`: 2 604.
+  - **by place (2048 cells):**
+    - the village cells x −2048…2048, y −12288…−8192 hold about 22 000, half of it milbeams003;
+    - x 8192, y 8192: 5 364, of which 3 654 is milbeams003;
+    - x −10240, y 12288: 3 741, castle02a;
+    - x 10240, y −2048: 3 669, stonewall013 and ds_bricks12;
+    - x 4096, y 10240: 3 294, metalwall061f.
+  - Cutting the beams' Ts in the generator would free the most; that is the owner's call.
+- Built parts as world brushes instead of func_detail: see below once measured.
+- Card: «Швы карты: N %. Места примерно на … комнат или … крыш» from the last build plus `seam_cost` of parts since: wall/slab 6, opening 1, roof 40. The «Лимиты» primindices row shows the same estimate. Check: `scripts/checks/h_seams.py` (after `h_cost.py`).
+
+## Checks
+
+- `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
+- `scripts/checks/h2_room.py [1.0|1.5]`: 23 input checks pass at both scales: room, undo/redo, arrow move and undo, shared wall, right click, L-shaped floor and ceiling fill, a refused duplicate, a storey, save and reopen. vbsp++ on its map (24 parts): exit 0, no problems.
+- `scripts/checks/h3_open.py [1.0|1.5]`: 12 input checks at both scales: door, window, ghost sliding, near a corner, drag, undo/redo, Delete, arch, save and reopen. vbsp++ on its map: exit 0, no problems.
+- `scripts/checks/h4_roof.py [1.0|1.5]`: 15 input checks at both scales: four rooms; gable, hip, single-pitch, flat by clicks; R turns the ridge; duplicate refused; wall arrow carries the roof; one undo; save and reopen. vbsp++ on its map: exit 0, no problems.
+- `scripts/checks/h5_site.py [1.0|1.5]`: 20 input checks at both scales: foundation and level, room on it, undo, a stair from a floor up 144 in 12 steps, the step-height hint, the too-steep refusal, the readout, a ground stair by two clicks, rail fence (7 brushes), right click, palisade by clicks, save and reopen. vbsp++ on its map: exit 0, no problems; brushes: stair 12 (72 sides) and 4 (24), rails 7 (42), palisade 27 (162).
+- `scripts/checks/h_replay.py`: on a sandbox copy of Widows Field (WF_EDIT_* in sbhouse), build a room and a wall, save through edits.py, then replay with owner_edits.apply_text. Result: 7 add_solid records, each with rh_part in its entity; 7704 brushes, the same as the saved copy; nothing stale; the replayed map opens with the same 7 parts.
+- `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
+- Unit tests in `build::geom`, `build::room`, `build::roof` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
+- `scripts/checks/h3b_leaf.py [1.0|1.5]`: 11 input checks at both scales: leaf off by default, door with a leaf cut to the model, the leaf in the opening, window leaf, dragging the door carries its leaf and one undo puts both back, Delete takes the leaf, a plain door has none, save and reopen. vbsp++: exit 0, no warnings, no `rh_` in the BSP.
+- `scripts/checks/h_resave.py`: three sessions on a sandbox copy of Widows Field through edits.py. Session 1 builds a room with a door and its leaf; sessions 2 and 3 move a wall and the door. The owner edits file stays at 1 `add` + 9 `add_solid` every time, with no remove or replace records; the replay gives the saved brushes (7706) and the same parts and leaf.
+- `scripts/checks/h_stats.py [1.0|1.5]`: statistics list built parts by kind and their brushes; the limits estimate names their parts, brushes and sides, which are already inside the brush and side counts; the leaf counts as a static prop; clicking the limits line selects exactly the built brushes.
+- Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are in the counts; it also returns `built` (parts, brushes, sides), shown as a line in «Лимиты движка». «Статистика карты» → «Мои правки» lists built parts by kind with their brushes. Parts are found by `rh_part`, so they show after reopening too.
+
+## Not yet / known limits
+
+- A stair up a storey inside a room goes through the ceiling: there is no opening in a floor or ceiling yet (planned with item 6, editing).
+- Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.
+- Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined. Deleting one of two roofs over a shared wall leaves the other without its overhang there (undo restores both).
+- The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).
+
+- Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
+- The milbeams003 thumbnail is dark because the texture is: the map ships its own `content-build/iobi_map/materials/wood/milbeams003` (plain LightmappedGeneric, opaque DXT1, mean colour 67,63,52) instead of the HL2 one. Not a thumbnail bug.
+- New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_roof`, `build_stairs`, `build_fence`, `build_found`, `build_level_up`, `build_level_down`.

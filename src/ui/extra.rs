@@ -118,6 +118,19 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolFigure => u.tool = Tool::Figure,
         Cmd::ToolFaces => u.tool = Tool::Faces,
         Cmd::ToolTerrain => u.tool = Tool::Terrain,
+        Cmd::ToolBuild => u.tool = Tool::Build,
+        c if super::toolgroups::build_kind(c).is_some() => {
+            u.tool = Tool::Build;
+            drop(u);
+            let kind = super::toolgroups::build_kind(c).unwrap_or_default();
+            let mut b = world.resource_mut::<crate::build::BuildUi>();
+            if b.kind != kind {
+                b.kind = kind;
+                b.draw = None;
+                b.grab = None;
+                b.slide = None;
+            }
+        }
         Cmd::ToolScatter | Cmd::ToolPlace => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -1400,6 +1413,13 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     find = Some(where_q(None, None, None, None, None, None, Some("mine=false".into())));
                 }
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
+                if !st.built.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(theme::dim("Постройки «Строить» (браши, в «вещи» не входят)"));
+                    for (k, n, b) in &st.built {
+                        row(ui, k, *n, Some(format!("{b} бр.")));
+                    }
+                }
             }
         });
     });

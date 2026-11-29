@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use bevy_egui::egui;
 
 use super::{more, theme, Tool};
+use crate::build::Kind;
 use crate::cmds::{self, Cmd};
 use crate::icons::{Icon, IconSet};
 use crate::settings::Settings;
@@ -95,8 +96,19 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
+    t("build.wall", Group::Build, Cmd::BuildWall, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, false),
+    t("build.room", Group::Build, Cmd::BuildRoom, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, false),
+    t("build.floor", Group::Build, Cmd::BuildFloor, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, false),
+    t("build.ceiling", Group::Build, Cmd::BuildCeiling, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, false),
+    t("build.opening", Group::Build, Cmd::BuildOpening, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, false),
+    t("build.roof", Group::Build, Cmd::BuildRoof, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, false),
+    t("build.stairs", Group::Build, Cmd::BuildStairs, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", false, false),
+    t("build.fence", Group::Build, Cmd::BuildFence, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, false),
+    t("build.found", Group::Build, Cmd::BuildFound, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, false),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
     t("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, покрасить; колесо — размер", true, false),
+    t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
+    t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
 ];
 
@@ -111,13 +123,34 @@ pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
 }
 
+/// The «Строить» kind a command takes.
+pub fn build_kind(c: Cmd) -> Option<Kind> {
+    Some(match c {
+        Cmd::BuildWall => Kind::Wall,
+        Cmd::BuildRoom => Kind::Room,
+        Cmd::BuildFloor => Kind::Floor,
+        Cmd::BuildCeiling => Kind::Ceiling,
+        Cmd::BuildOpening => Kind::Opening,
+        Cmd::BuildRoof => Kind::Roof,
+        Cmd::BuildStairs => Kind::Stairs,
+        Cmd::BuildFence => Kind::Fence,
+        Cmd::BuildFound => Kind::Found,
+        _ => return None,
+    })
+}
+
+/// The row is the tool in hand; a «Строить» row also needs its kind.
+fn is_held(d: &ToolDef, tool: &Tool, kind: Kind) -> bool {
+    more::tool_of(d.cmd).is_some_and(|t| same(&t, tool)) && build_kind(d.cmd).is_none_or(|k| k == kind)
+}
+
 fn same(a: &Tool, b: &Tool) -> bool {
     matches!((a, b), (Tool::Place(_), Tool::Place(_))) || a == b
 }
 
 /// The group tool in hand, if the current tool is one.
-pub fn holding(tool: &Tool) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|d| more::tool_of(d.cmd).is_some_and(|t| same(&t, tool)))
+pub fn holding(tool: &Tool, kind: Kind) -> Option<&'static ToolDef> {
+    TOOLS.iter().find(|d| is_held(d, tool, kind))
 }
 
 #[derive(Default)]
@@ -136,13 +169,16 @@ pub struct Groups {
     /// Where the light bar goes: after the tools of the open «Свет» row.
     pub light_at: Option<egui::Pos2>,
     pub tiles: HashMap<Group, egui::Rect>,
+    /// The «Строить» kind as of the last `follow`.
+    build_kind: Kind,
 }
 
 impl Groups {
     /// Keeps the open row in step with the tool in hand: taking a group's tool opens its row, putting
     /// it down (Esc, «Двигать») closes it.
-    pub fn follow(&mut self, tool: &Tool) {
-        let d = holding(tool);
+    pub fn follow(&mut self, tool: &Tool, kind: Kind) {
+        self.build_kind = kind;
+        let d = holding(tool, kind);
         let now = d.map(|d| d.group);
         if let Some(d) = d {
             self.last.insert(d.group, d.id);
@@ -214,7 +250,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, stri
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
                     for d in shown {
-                        let on = more::tool_of(d.cmd).is_some_and(|t| same(&t, tool));
+                        let on = is_held(d, tool, g.build_kind);
                         let tip = format!("{}\n{}", cmds::tip(d.cmd, st), d.hint);
                         let clicked = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
                         if clicked {

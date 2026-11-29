@@ -655,6 +655,8 @@ pub enum Action {
     },
     /// «Границы мира»: the playable box against the engine's limit; show, or move its edges (see bounds).
     Bounds(crate::bounds::BoundsReq),
+    /// «Рельеф из карты высот»: a picture laid over the ground squares, or the ground saved as one (see heightmap).
+    Heightmap(crate::heightmap::HeightmapReq),
     Quit,
 }
 
@@ -761,7 +763,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1456,6 +1458,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::ImportVmf(r) => crate::app::history::import(world, r),
         Action::Explain { at } => crate::ui::explain::cmd(world, at),
         Action::Bounds(r) => crate::bounds::op(world, r),
+        Action::Heightmap(r) => crate::heightmap::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -1466,6 +1469,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok((_, info)) if r.dry => Ok(info),
             Ok((path, _)) => {
                 world.resource_mut::<crate::app::Session>().new_map = false;
+                if r.relief.as_deref() == Some("image") {
+                    crate::heightmap::open_after_load();
+                }
                 let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
                 return execute(world, Pending { action, reply: p.reply });
             }

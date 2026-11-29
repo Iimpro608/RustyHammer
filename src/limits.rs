@@ -394,6 +394,17 @@ pub struct DocScan {
     pub disp_cells: Vec<Group>,
     pub props: Vec<Group>,
     pub classes: Vec<Group>,
+    /// Parts of the build tool (brush entities with `rh_part`): parts, brushes, sides; already in `counts`.
+    pub built: BuiltCount,
+}
+
+#[derive(Default, Clone, Debug, serde::Serialize)]
+pub struct BuiltCount {
+    pub parts: usize,
+    pub brushes: usize,
+    pub sides: usize,
+    #[serde(skip)]
+    pub solids: Vec<u64>,
 }
 
 /// Classes vbsp folds away: they never reach the entity lump.
@@ -473,6 +484,8 @@ pub fn scan(doc: &Doc) -> DocScan {
         s.1.push(id);
     }
     let mut owners: HashMap<u64, ()> = HashMap::new();
+    let mut built = BuiltCount::default();
+    let mut is_built: HashMap<u64, bool> = HashMap::new();
     let mut cells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     let mut dcells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     for (sid, owner) in doc.solids() {
@@ -490,6 +503,20 @@ pub fn scan(doc: &Doc) -> DocScan {
             let s = cells.entry(key).or_default();
             s.0 += sides;
             s.1.push(sid);
+            if let Some(eid) = owner.entity() {
+                let b = *is_built.entry(eid).or_insert_with(|| {
+                    let has = |kv: &[(String, String)]| kv.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::build::parts::KEY));
+                    match owner {
+                        SolidOwner::New { kv, .. } => has(kv),
+                        _ => doc.get(eid).is_some_and(|e| has(&e.kv)),
+                    }
+                });
+                if b {
+                    built.brushes += 1;
+                    built.sides += sides;
+                    built.solids.push(sid);
+                }
+            }
         }
         if let Some(eid) = owner.entity() {
             if owners.insert(eid, ()).is_none() {
@@ -513,7 +540,8 @@ pub fn scan(doc: &Doc) -> DocScan {
     }
     let cells = cells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
     let dcells = dcells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
-    DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10) }
+    built.parts = is_built.values().filter(|b| **b).count();
+    DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10), built }
 }
 
 // ---------------------------------------------------------------- rows
@@ -833,6 +861,15 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 ui.label(egui::RichText::new(format!("{}: {}", if st.snap.is_some() { "После сборки" } else { "С открытия редактора" }, parts.join(", "))).color(theme::ACCENT));
             }
         }
+        if let Some(b) = st.scan.as_ref().map(|s| s.built.clone()).filter(|b| b.parts > 0) {
+            let r = ui
+                .add(egui::Label::new(theme::dim(format!("Из них постройки «Строить»: {} частей · {} брашей · {} сторон", b.parts, b.brushes, b.sides))).sense(egui::Sense::click()))
+                .on_hover_text("Щелчок — выделить их браши");
+            theme::mark(ui.ctx(), "limits:built", r.rect);
+            if r.clicked() {
+                select_group(&mut actions, &Group { label: String::new(), amount: b.brushes, ids: b.solids.clone(), brushes: true });
+            }
+        }
         if let Some(b) = last.as_deref() {
             for n in &b.notes {
                 ui.colored_label(theme::WARN, n);
@@ -983,6 +1020,7 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
         "bsp_error": last.and_then(|b| b.error.clone()),
         "notes": last.map(|b| b.notes.clone()).unwrap_or_default(),
         "doc": st.scan.as_ref().map(|s| serde_json::to_value(&s.counts).unwrap_or(Value::Null)),
+        "built": st.scan.as_ref().map(|s| serde_json::to_value(&s.built).unwrap_or(Value::Null)),
         "doc_at_build": st.base().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
         "baseline": if st.snap.is_some() { "build" } else if st.snap_mem.is_some() { "editor_open" } else { "none" },
         "over": rows.iter().filter(|r| r.level == Level::Over).map(|r| r.def.id).collect::<Vec<_>>(),

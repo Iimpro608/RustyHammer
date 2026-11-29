@@ -369,9 +369,11 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     }
     // edits.py records the edits itself before compiling, so the file only has to be current
     if world.resource::<Editor>().doc.is_dirty() {
+        world.resource::<Editor>().doc.check_disk()?;
         let text = world.resource::<Editor>().doc.render();
         crate::doc::write_atomic(&edit_vmf, &text, Some(&backups))?;
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = crate::doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }

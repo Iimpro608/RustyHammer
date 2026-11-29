@@ -46,6 +46,7 @@ mod tagger;
 mod terrain;
 mod sculpt;
 mod water;
+mod disp_stale;
 mod texture;
 mod tools;
 mod ui;

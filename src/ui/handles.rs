@@ -5,7 +5,7 @@
 //! part nearest the pointer wins. Positions here are window pixels (logical); egui draws in points, window
 //! pixels divided by the interface scale. Every size is also multiplied by the handle size setting.
 
-use std::collections::HashSet;
+
 use std::f32::consts::TAU;
 
 use bevy::prelude::*;
@@ -26,6 +26,8 @@ const PLANE_LO: f32 = 30.0;
 const PLANE_HI: f32 = 56.0;
 const CENTRE: f32 = 13.0;
 const RING: f32 = 125.0;
+/// Around an arrow's tip the arrow keeps the press even over the selected thing's body, points.
+const TIP_GRAB: f32 = 30.0;
 /// A press that travels less than this is a click, not a drag.
 const MOVE_PX: f32 = 5.0;
 
@@ -143,7 +145,6 @@ pub struct Drag {
     lifting: bool,
     phi: f32,
     yaw: f32,
-    skip: HashSet<u64>,
 }
 
 enum Target {
@@ -322,16 +323,6 @@ fn plane_normal(p: Part) -> Vec3 {
     }
 }
 
-/// The ground under the cursor for a body drag, ignoring what is being dragged.
-fn ground(world: &World, ray: Ray3d, skip: &HashSet<u64>, brushes: bool, fallback: Vec3) -> Option<Vec3> {
-    if !brushes {
-        if let Some(h) = editor::cast(world, ray.origin, *ray.direction, skip, true) {
-            return Some(ray.origin + *ray.direction * h.t);
-        }
-    }
-    ray_plane(ray, fallback, Vec3::Y)
-}
-
 fn snap(v: f32, step: f32) -> f32 {
     (v / step).round() * step
 }
@@ -389,12 +380,30 @@ pub fn update(world: &mut World) {
         if let Some(p) = pointer {
             world.resource_mut::<UiState>().hd.last_press = Some((p, hover));
         }
-        if let (Some(part), Some(r)) = (hover, ray) {
+        // an arrow shaft drawn across the selected thing's own body: the press grabs the body, only
+        // the end of the arrow still takes the axis
+        let shaft_over_body = match (hover, pointer, ray, &world.resource::<UiState>().hd.shape) {
+            (Some(part @ (Part::X | Part::Y | Part::Z)), Some(p), Some(r), Some(s)) => {
+                let i = AXES.iter().position(|a| *a == part).unwrap();
+                let near_tip = s.tips[i].is_some_and(|t| p.distance(t) <= TIP_GRAB * k);
+                if near_tip {
+                    None
+                } else {
+                    editor::cast(world, r.origin, *r.direction, &Default::default(), true)
+                        .and_then(|h| h.id)
+                        .filter(|id| world.resource::<Selection>().ids.contains(id))
+                }
+            }
+            _ => None,
+        };
+        if let (Some(id), Some(p)) = (shaft_over_body, pointer) {
+            world.resource_mut::<UiState>().hd.press = Some((p, id));
+            world.resource_mut::<UiState>().hd.last_press = Some((p, Some(Part::Body)));
+        } else if let (Some(part), Some(r)) = (hover, ray) {
             start(world, part, r, None);
             world.resource_mut::<UiState>().press = None;
             return;
-        }
-        if matches!(tool, Tool::Select | Tool::Move) {
+        } else if matches!(tool, Tool::Select | Tool::Move) {
             if let (Some(p), Some(r)) = (pointer, ray) {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));
@@ -442,11 +451,7 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
         Target::Ents(v) if part == Part::Body => v.iter().map(|x| x.2.translation).sum::<Vec3>() / v.len().max(1) as f32,
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
-    let skip: HashSet<u64> = match &target {
-        Target::Ents(v) => v.iter().map(|x| x.0).collect(),
-        Target::Brushes => HashSet::new(),
-    };
-    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, phi: 0.0, yaw: 0.0, skip };
+    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, phi: 0.0, yaw: 0.0 };
     match part {
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == part).unwrap();
@@ -476,7 +481,6 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         (v.grid.max(1.0), v.snap || ctrl, if ctrl { 15.0 } else if v.snap { v.angle_snap } else { 0.0 })
     };
     let Some(mut d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
-    let brushes = matches!(d.target, Target::Brushes);
     match d.part {
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == d.part).unwrap();

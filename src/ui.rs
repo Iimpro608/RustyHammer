@@ -1749,7 +1749,8 @@ fn ui_system(
 
     // the map from above
     if mm.show {
-        if ready && mm.image.is_none() && !mm.busy && !mm.queued {
+        // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
+        if ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
             actions.push(Action::Minimap { show: None, refresh: true, path: None });
             mm.queued = true;
         }
@@ -1758,7 +1759,14 @@ fn ui_system(
             ui.horizontal(|ui| {
                 if mm.busy || mm.queued {
                     ui.spinner();
-                    ui.label("рисую…");
+                    ui.label(if mm.image.is_some() { "рисую заново…" } else { "рисую…" });
+                } else if let Some(e) = mm.error.clone() {
+                    ui.colored_label(theme::WARN, format!("Не нарисовалась: {e}"));
+                    if ui.button("Ещё раз").clicked() {
+                        mm.error = None;
+                        actions.push(Action::Minimap { show: None, refresh: true, path: None });
+                        mm.queued = true;
+                    }
                 } else if mm.stale(rev) {
                     if ui.button("Перерисовать").on_hover_text("Карта изменилась с тех пор, как картинка нарисована").clicked() {
                         actions.push(Action::Minimap { show: None, refresh: true, path: None });

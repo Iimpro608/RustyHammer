@@ -34,6 +34,8 @@ pub enum Step {
     Click(String),
     /// Cursor there and the left button down in the same frame, up in the next: a quick hand.
     ClickAt([f32; 2]),
+    /// Cursor there and the left button up in the same frame: the end of a quick drag.
+    ReleaseAt([f32; 2]),
     KeyDown(String),
     KeyUp(String),
     Key(String),
@@ -232,6 +234,10 @@ fn feed(
             mv(Vec2::from_array(to), &mut p, &mut ev);
             btn(MouseButton::Left, ButtonState::Pressed, &mut ev);
             s.steps.push_front(Step::Release("left".into()));
+        }
+        Step::ReleaseAt(to) => {
+            mv(Vec2::from_array(to), &mut p, &mut ev);
+            btn(MouseButton::Left, ButtonState::Released, &mut ev);
         }
         Step::KeyDown(n) => k(&n, ButtonState::Pressed, &mut ev),
         Step::KeyUp(n) => k(&n, ButtonState::Released, &mut ev),

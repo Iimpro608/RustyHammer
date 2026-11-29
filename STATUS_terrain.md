@@ -24,3 +24,206 @@
 - Command `view.terrain` «Показать рельеф» (Ctrl+K, «Ещё» → Вид → Рельеф). New icons (vector placeholders):
   `kind_terrain`, `kind_water`, `kind_block`, `view_terrain`.
 - Check `scripts/checks/t1.py` (input: cursor moves, rest, click, Ctrl+K): passes at 1.0 and 1.5.
+
+## Item 2: the «Рельеф» brush and disp_edit (editor done; Python waiting for wf-rust, 2026-11-29)
+- Tool «Рельеф» (`src/sculpt.rs`, `src/ui/terrain.rs`, icon `tool_terrain`): Поднять, Опустить, Сгладить, Выровнять,
+  Шум, Краска (towards «a» or «b» of the patch's blend, names shown). Wheel: radius ×1.15; Shift+wheel: strength ±5.
+  Ring at r and r/2 draped on the ground. A stroke is one undo step; «вещи идут за землёй» (on) moves point things
+  standing on the changed ground in the same step.
+- Which ground: floors (normal z ≥ 0.5) joined to the hit patch by shared borders inside the circle; walls and cave
+  ceilings stop the walk; a vertex under another floor of the same surface (hill over a cave mouth) is left alone.
+- Seams: border vertices at one spot (XY 0.05, Z 16) take one height; a finer border vertex inside a coarser edge
+  is put back on that edge (T-junction), around the touched patches only. Gaps the generator left (up to ~15 units)
+  are closed only where a stroke reaches.
+- Writing: only the changed tokens of the touched rows, in the generator's format (distances 3 decimals, normals 6,
+  alphas 2); untouched brushes byte for byte.
+- disp_edit (`scripts/py/disp_edit_owner_edits.py`, `scripts/py/disp_edit_edits.py` patch the two Python files):
+  one record per sculpted brush, each side by material + plane, the generator's dispinfo fingerprint `base` and the
+  owner's full dispinfo. Replay splices it when the fingerprint matches; otherwise stale ('changed', 'power',
+  'missing'), the record and its text kept, `force` on a side applies it (same power). Shaped back to the base: the
+  side and then the record are dropped. Other disp changes keep the warning («Рельеф изменён не только кистью»).
+  The editor lists such a record as «рельеф не наложен: …». «применить всё равно сюда» (`src/disp_stale.rs`) asks
+  first («Наложить рельеф из правки?», says the generator's new ground and paint there are replaced and edges may
+  not meet), then lays the stored dispinfo on the matching sides (same power, or a Russian refusal) in one undo
+  step. A record none of whose sides lay on is forgotten on save, and the save writes a fresh record on the new
+  ground. A partly laid record is kept, and brush_diff rebases each re-laid side. The stale view carries the
+  stored sides and `partial`. Undo past a save that forgot it is refused, like any saved «забыть».
+- Brush rate: Поднять/Опустить/Шум 1.6×strength units/s at the centre (56/s at 35) with cosine falloff. A press held
+  without moving more than r/4 stops after 48 units. Shift held while sculpting = Сгладить (the chosen brush stays).
+- Checks: `t2.py` (plateau strokes, undo, paint, follow, save; cave-mouth stroke; a 7 s stationary press: +44.5;
+  Shift stroke takes the bump from 44.5 to 15), `t2t.py` (made map, 64 against 32 spacing: T-junctions stay on the
+  edge), `t2s.py` (stale record: confirm, cancel, apply, undo byte-exact, save), `rt.py <tools dir>` (round trip
+  on the patched copies, apply-anyway then replay on the reshaped generator output), `cut.py` (vbsp++ of a cut: sculpted, pristine and the T-junction map compile, no
+  displacement errors, no leak). t2/t2t/t2s pass at 1.0 and 1.5; rt passes on the patched copies.
+- Limits: the partly-laid path is not exercised (no brush of this map has two displaced sides).
+
+## Item 4: water (done in the editor, 2026-11-29)
+- `src/water.rs`. A click on water (Move tool) takes the whole body: water brushes whose boxes touch (1 unit). Card
+  «Вода»: «Уровень воды» (drag or type; −16/+16) moves every top and keeps the bottoms, one undo step per drag or
+  per typed value; «Размер» for a one-piece rectangular body; copy, delete; moving uses the structure handles.
+- «Создать воду» (Ctrl+K, «Ещё» → Вода, the «Рельеф» card, the water card): drag a rectangle on the ground; the
+  outline and hatched surface show through the ground while dragging. Level = lowest point of the rectangle's edge
+  (so it does not spill), or typed; bottom = level − depth (128), lowered under the deepest ground inside (ground
+  more than 576 under the probe, a cave mouth or a gap, does not count: the box would fill it). Top side
+  gets the map's water material (most used on its water brushes), the other five nodraw.
+- Warnings in the card, worded only as far as checked: parts of one body at different heights; other open-air water
+  at another height within 6000 units (cave pools under ground are left out); edge points where the ground is below
+  the level («гладь висит над землёй»), with a count. Each says the build lets it through.
+- Water rules, what was checked locally (`scripts/checks/water_rules.py`, three sealed test rooms through vbsp++ and
+  vvis++ -fast): two pools 64 apart in one room, a pool running through the hull into the void, a pool with an open
+  edge. All three compile with exit 0, no leak, no warning but «no water_lod_control»; the BSP keeps one
+  leafwaterdata per level (-96 and -32 in the first). No water rule is among the strings of vbsp++/vvis++/vrad++
+  besides overlays and `-nowater`. No Source SDK sources on this disk. The generator keeps one level per area: the
+  surface water is boxes over the cells below level+10, so their edges sink into the bank, and the cave lake is one box.
+- НЕ ПРОВЕРЕНО ПО ДОКУМЕНТАЦИИ (the Valve wiki refuses automated reads): what two water heights in one view do in
+  the game (one reflection per view is the usual rule) and how a hanging edge looks in the game. The card does not
+  claim either.
+- Round trip (`t4w.py` in the editor, then `rt_water.py <tools dir>` offline):
+  - Editor steps: river up 32, a pool made and moved by its X arrow through real input, a cave pool deleted.
+  - Records: 99 replace_solid (158 KB of JSON, 1.6 KB per brush), 1 add_solid, 1 remove_solid.
+  - The replay on the untouched map gives the saved file byte for byte.
+  - If the generator changes one river brush, its record goes stale and the other 98 land, so the river is split
+    into two levels (-215 and -183). That is the case for a compact record per body level.
+  - vbsp++ cuts of the raised river and of the pool compile without a leak. Their BSP water levels are -183 and 56.
+- Check `scripts/checks/t4.py` (river body of 99 brushes, level drag/type/undo byte-exact, pool in a dip,
+  spill warning after +16×2, size drag, delete, history of exactly five steps, Ctrl+Z×5 byte-exact): 1.0 and 1.5.
+- The generator's river has 166 of 1270 edge points over lower ground (its east end runs off at x=14720); the card
+  says so when the river is selected.
+
+## Item 3: faces into terrain (editor done; Python patch waiting for wf-rust, 2026-11-29)
+- `src/disp_make.rs`; hooks: `Action::Disp` / port command `disp` (ops info, power, make, remove, sew) in
+  actions.rs, `disp_make::card` at the top of the faces card (faces.rs), terrain faces now pickable with «Грани»
+  (faces.rs `pick` asks the terrain first when it is nearer), `WF_EDITS_PY` env override in scene.rs (sandbox only).
+- Card block «Рельеф» in «Грани»: «Густота» 5×5 / 9×9 / 17×17 (power 2/3/4), «Сделать рельефом» (a box face longer
+  than 512 is cut into squares of ≤512 first; the button says how many), «Сшить», «Убрать рельеф». One undo step each.
+  New terrain is flat, start corner at min x+y+z like the generator, so rows run the generator's way.
+- Refused in Russian (button hidden, reason shown, the port refuses too): a brush of an entity (func_detail etc.),
+  TOOLS/* faces (nodraw), non-quad faces, a face that is already terrain, power outside 2..4.
+- What the compiler does (`scripts/checks/disp_rules.py`, vbsp++ on a sealed room): a box whose top is a displacement
+  compiles with exit 0, one displacement, and the box's other faces are gone (32 → 17 faces). The hover text says
+  the other faces of that brush are not seen in the game.
+- «Сшить»: border vertices of the chosen terrain meet neighbours within 32 units of height (same spot → mean; a
+  vertex inside another patch's edge → onto that edge). Ground farther than 32 away is left alone.
+- Saving needs `scripts/py/disp_solids.py` on edits.py + owner_edits.py (on top of the disp_edit patches): brush
+  records keep each side's dispinfo; a brush from a replace_solid/add_solid record goes through that record even with
+  terrain on it (without this, saving such a brush failed with KeyError 'sides' and undoing a made square left a
+  duplicate add_solid). A face of a generator brush made into terrain becomes a replace_solid.
+- Checks: `t3.py` (through input: refusals for a triangle, nodraw and func_detail face; a 1024×512 top → two squares
+  of power 3; a second top power 4; «Сшить» closes all 17 meetings and changes only the two sewn squares; «Убрать
+  рельеф» gives the brush back byte for byte; Ctrl+Z×4 byte-exact, Ctrl+Y×4), `rt_disp.py <tools dir>` (fold and
+  replay byte for byte: 2 replace_solid + 1 add_solid, all carrying terrain).
+- Not done: «Новый рельеф» by drawing a rectangle on the ground (use «Создать воду»-style drawing later); a
+  replace_solid record whose brush came back to the generator's text stays (replays the same brush).
+
+## Item 6: terrain in the limits window (done, 2026-11-29)
+- `src/limits.rs`: the document scan counts displacement vertices (2^p+1)² and triangles 2·4^p from each power;
+  «Вершины рельефа» and «Треугольники рельефа» now get an estimate like «Displacement-поверхности» (last build +
+  change since). A count saved before this has no vertex numbers: those two rows then show no estimate.
+- The formula matches vbsp++: one power-3 displacement wrote 81 vertices and 128 triangles (disp_rules.py BSP).
+- Check `scripts/checks/t6.py`: a power-4 face made through input adds 1 / 289 / 512, Ctrl+Z takes them back, the
+  window opened from the status chip; 1.0 and 1.5. Unit test `limits::tests::disp_estimate`.
+
+## Water level as one record; replace_solid back to the generator (Python patches waiting for wf-rust, 2026-11-29)
+- `scripts/py/water_level.py <edits.py> <owner_edits.py>`: a level change of a water body is one `water_level`
+  record (key of its largest brush, a point inside it, old and new level; 360 bytes for the river instead of 99
+  replace_solid, 158 KB). Replay after the other brush records: body found by the key, else by the point at the old
+  level, else the nearest water at the old level within 512; every touching water brush gets its top moved by
+  new − old. Water already at the new level there = applied; nothing at either = stale, record kept, the editor
+  lists it («уровень воды не применён…», no «применить»). Later saves fold into the same record; back at the
+  generator's level drops it; a body brush changed in another way becomes a replace_solid keyed by its generator
+  shape. Old per-brush records replay as before.
+- `scripts/py/replace_back.py <edits.py>`: a replace_solid whose brush is back to the generator's base text is
+  dropped.
+- `scripts/py/disp_edit_force.py <edits.py>`: the «применить всё равно» delta of item 2, separate because
+  disp_edit_edits.py does not run twice. Real main lacks it.
+- `rt_water.py <tools dir>`: compact record byte-exact; per-brush records byte-exact; one river brush changed by the
+  generator (one level with water_level, split with per-brush); river reshaped (key brush cut back past the point,
+  another longer; found 64 units away); generator already at the new level (applied); river gone (stale, kept,
+  in the editor's list); five saves in a row (+32, +48, back, +32, +32 with one brush longer) each replay
+  byte-exact. `rt_disp.py`: B made into terrain then back → record dropped.
+
+## «Новый рельеф» (done in the editor, 2026-11-29)
+- `src/disp_new.rs`; `Cmd::TerrainNew` («Новый рельеф», id `terrain.new`, Ctrl+K, «Ещё», button in the «Рельеф»
+  panel; for wf-ux's «Земля» group), port `disp` ops `draw` (on/off) and `new` (rect, at).
+- Drag a rectangle on the ground (snapped to the grid): squares of ≤512 of the chosen density (5×5/9×9/17×17 in the
+  floating panel), each a world brush 64 deep, top a displacement, other sides nodraw. Border vertices take the
+  terrain height on the border line itself (exact, so they lie on the neighbour's edge), else the ground just
+  outside, else the drag height; the inside is a Coons blend of the four borders. Material: the one most of the
+  terrain just outside has. One undo step; the new squares are selected for «Грани».
+- While dragging the panel shows the squares, the added vertices and the dispinfo count against 16 384; over the
+  limit the release is refused.
+- Over existing ground: the part over the uppermost floor terrain is hatched red while dragging, with the line
+  «здесь уже есть земля — лепите её кистью (красное)»; the release is refused (replacing that ground waits).
+- Check `t3n.py`: first a drag that runs 256 onto the neighbour (red part exactly that strip, refused, no undo
+  step); then the hole drawn over through Ctrl+K and a real drag: on the grid exactly over the hole, power 3, all
+  32 border vertices on the neighbour surface with no gap (no size filter; a vertex lifted 20 on a copy is
+  caught), one undo step, Ctrl+Z gives the file back in raw bytes with one entity in CRLF; 1.0 and 1.5.
+
+## Review 2 (CODEX_REVIEW_2.md), terrain items (2026-11-29)
+Each was reproduced first; each check fails on the code before the fix.
+- N20: see t3n above. `src/doc.rs`: new blocks take the line ends most of the file has (one CRLF block made them
+  all CRLF before). rt_disp/rt_water compare raw bytes. Replay always writes LF; the generator's output is LF with
+  no blank lines between blocks (counted), so that is not a loss in practice.
+- N21: every terrain check exits 1 on a failure (rt_disp and rt_water exited 0 with FAIL lines).
+- N04 + N05: `scripts/py/disp_whole.py` (edits.py + owner_edits.py, after disp_solids, water_level,
+  replace_back). Generator terrain taken off, re-sided or deleted is a whole-brush record with `disp_base`, replayed
+  only onto the same generator terrain, else stale 'changed'; nothing is skipped and then saved past. A face cut
+  into several squares is one replace_solid with `parts`, added only when the source resolves. Checks
+  `rt_whole.py` (fixtures incl. source moved/gone, part reshaped/deleted), `t3r.py` (through input).
+- N06: `scripts/py/water_check.py` (after water_level.py). Key brush, then water over the point, then near it;
+  water at the new level wins; two old-level bodies are ambiguous; another material, members rewritten to another
+  level by other records, tops below bottoms: stale, nothing moves. Check `rt_water2.py`.
+- N09 (sculpt part): a visible non-water brush nearer than the terrain hides it from the «Рельеф» brush. `t2b.py`.
+  The carry/hidden-chair and openings parts are not terrain code.
+- N10: `src/ground.rs` buried only in an up-facing displacement whose brush reaches the probe; the normal is the
+  terrain's. `g1.py` (floor under a displaced ceiling; sunk into the hill). `brushes.rs ground_z` has the same
+  upward rule and was left (wf-rust's).
+- N14: one `disp_new::budget` for «Сделать рельефом» and «Новый рельеф», before any id is taken. `t3b.py` fills a
+  sandbox map to 2 under 16 384: 3 squares refused, 2 fill it exactly, then a new rectangle is refused.
+
+## «Красить»: palette of the map's blends (done in the editor, 2026-11-29)
+
+- `src/paint.rs`: the palette comes from the WorldVertexTransition materials in the folders the map's terrain
+  materials live in (10 blends, 8 textures on Вдовье поле). Swatch names come from the file name; textures that
+  share a name get a colour word from their mean colour; «grass» that is not green is «лесная подстилка».
+- Painting a swatch: if the face's blend has it, the alpha moves toward it. If only one of the face's textures
+  shows, the face takes another blend of the map that pairs the swatch with the shown texture. If both show, the card
+  asks which to replace (the swap is per face, and the question says so). If the map has no such blend, a one-line
+  note. Soft/hard edge; Alt+click takes the texture under the cursor. One stroke = one undo step.
+- `terrain.rs weld_alpha` now averages alpha only between faces of the same two textures (turned over when their
+  order is swapped).
+- Fixed on the way:
+  - `sculpt.rs`: alpha painted toward its own value moved off it (`f64::signum(0.0)` is 1.0); unit test
+    `paint_stops_at_its_target`.
+  - `scene.rs` (wf-rust's file): terrain brushes had no per-brush pieces, so an edited terrain brush was drawn
+    over its stale merged chunk. Lowered ground and a changed blend did not show until reload (seen in the
+    `palface_lowered_low` shot before the fix, a pit after).
+- Checks:
+  - `t5p.py` drives everything through input; ALL OK at 1.0 and 1.5, ×2 each.
+  - `rt_paint.py <py>`: ALL OK with the patched Python; fails with `py_pre_whole` (a blend change needs disp_whole).
+  - vbsp++ cut over the three painted faces: CUT OK.
+  - Regression after the change: t1, t2, t3, t3n, t4, t4w, t6, g0, g1, t2b, t3r all pass; cargo test 63.
+
+## «Авто-краска» (done in the editor, 2026-11-30)
+
+- `src/autopaint.rs`, a seventh brush «Авто-краска» in «Рельеф». Three roles, each a texture of the map's palette
+  chosen on the card (by default: «камень» on slopes, «земля зелёная» on flat ground, «земля тёмная» by water).
+  Slope comes from vertex normals (rock from cos 0.90 to 0.74); «by water» means within 192 units of a water brush's
+  box, up to 64 above its surface, or anywhere on the bed under it.
+- Each face takes the map blend whose two textures best cover what its vertices want, with alpha set from the
+  weights and faded by the brush falloff. Vertices outside the circle keep showing what they showed.
+- Hovering shows the result over the ground before anything is written (rock grey, flat green, water brown, faded
+  by the falloff). A click paints the circle as one undo step.
+- «Покрасить выделенную землю…» plans for the selected faces and shows «Применить» / «Отмена»: Apply is one step;
+  Cancel writes nothing.
+- Writes use `sculpt::write_as` (material and alpha, as «Красить» does): a blend change needs the disp_whole patch.
+- Checks:
+  - `t5a.py`: ALL OK at 1.0 and 1.5.
+    - Roles from the palette; hovering shows a plan with nothing written; a click is one step.
+    - By the river 18/18 vertices show dark earth; on the mountain side 24/24 show rock (roles worked out in the
+      check from grid slope, apart from the editor).
+    - Role chooser; selection with Cancel and Apply; 162/162 vertices show the chosen flat texture; undo returns
+      the file byte for byte.
+  - `rt_paint.py <py> sbter/autopainted_sel.vmf`: ALL OK with the patched Python; fails with `py_pre_whole`.
+  - vbsp++ cuts at the river, the mountain side and the selection: CUT OK.
+  - t1, t3, t4w and t5p (1.0/1.5) pass again; cargo test 66.

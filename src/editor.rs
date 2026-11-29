@@ -30,6 +30,11 @@ pub struct Editor {
     pub unrecorded: Option<String>,
     /// Brush records (or rec:hash) to drop from the owner edits on the next save.
     pub forget: Vec<String>,
+    /// Entities with a record in the owner edits that already had one when the map was opened; a record made
+    /// this session counts through `touched`, so an undo past the save takes the thing back off «моё».
+    pub recorded: HashSet<u64>,
+    /// The records found at open; `None` until the first read.
+    pub opened_recorded: Option<HashSet<u64>>,
 }
 
 impl Editor {
@@ -113,6 +118,8 @@ pub struct Group {
     pub stroke: Option<u64>,
     /// Brush records this step queued for dropping at save.
     pub forget: Vec<String>,
+    /// World keyvalues (the sky): key, before, after.
+    pub world: Vec<(String, Option<String>, Option<String>)>,
 }
 
 #[derive(Resource, Default)]
@@ -121,6 +128,8 @@ pub struct History {
     pub redo: Vec<Group>,
     /// Why the last undo/redo could not be applied; the step stays where it was.
     pub failed: Option<String>,
+    /// Bumped by every new step: what was undone before it can no longer be redone.
+    pub branch: u64,
 }
 
 #[derive(Resource)]
@@ -234,6 +243,12 @@ pub fn kind_of(e: &Ent) -> Kind {
 /// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
+    spawn_model_with(world, path, skin, (tf, Visibility::default()), layers)
+}
+
+/// [`spawn_model`] with the root's own components given at once, so the root is not moved between
+/// archetypes as they are added one by one.
+fn spawn_model_with(world: &mut World, path: &str, skin: usize, root: impl Bundle, layers: Option<RenderLayers>) -> Entity {
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
@@ -247,7 +262,7 @@ pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, la
             .iter()
             .map(|(m, aabb, skins)| (m.clone(), *aabb, skins.get(skin).or_else(|| skins.first()).cloned().unwrap()))
             .collect();
-        let root = world.spawn((tf, Visibility::default())).id();
+        let root = world.spawn(root).id();
         if let Some(l) = &layers {
             world.entity_mut(root).insert(l.clone());
         }
@@ -264,16 +279,13 @@ pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, la
 fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
     let tf = ent_transform(e);
     let kind = kind_of(e);
+    let vis = if world.resource::<ViewState>().hidden.contains(&id) { Visibility::Hidden } else { Visibility::default() };
+    let bundle = (tf, vis, EntRoot { id }, kind.clone());
     let root = match &kind {
-        Kind::Model { path, skin } => spawn_model(world, path, *skin, tf, None),
+        Kind::Model { path, skin } => spawn_model_with(world, path, *skin, bundle, None),
         // drawn as icons over the view; the pick box stands in for the body
-        Kind::Marker(_) => world.spawn((tf, Visibility::default())).id(),
+        Kind::Marker(_) => world.spawn(bundle).id(),
     };
-    world.entity_mut(root).insert((EntRoot { id }, kind.clone()));
-    let hidden = world.resource::<ViewState>().hidden.contains(&id);
-    if hidden {
-        world.entity_mut(root).insert(Visibility::Hidden);
-    }
     update_pick(world, id, &tf, &kind);
     root
 }
@@ -293,7 +305,7 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id)),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id)),
             None => (Layer::Other, false),
         }
     };
@@ -366,6 +378,43 @@ pub fn sync(world: &mut World, id: u64) {
     }
 }
 
+/// Reads which entities have a record in the owner edits (the id map edits.py keeps next to the working
+/// copy) and marks them as mine; other documents have none.
+pub fn read_recorded(world: &mut World) {
+    let file = {
+        let paths = &world.resource::<crate::AppPaths>().0;
+        let ed = world.resource::<Editor>();
+        crate::app::recent::same_path(&ed.doc.path, &paths.edit_vmf()).then(|| paths.edit_dir.join(".snapshot.json"))
+    };
+    let ids: HashSet<u64> = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+        .map(|m| m.keys().filter_map(|k| k.parse().ok()).collect())
+        .unwrap_or_default();
+    let ids: HashSet<u64> = {
+        let mut ed = world.resource_mut::<Editor>();
+        let at_open = ed.opened_recorded.get_or_insert_with(|| ids.clone());
+        ids.intersection(at_open).copied().collect()
+    };
+    let mine: Vec<(u64, bool)> = {
+        let ed = world.resource::<Editor>();
+        let all: HashSet<u64> = ed.recorded.union(&ids).copied().collect();
+        all.into_iter().map(|id| (id, ids.contains(&id) || ed.touched.contains(&id) || ed.doc.get(id).is_some_and(|e| e.get(crate::owner::MARK).is_some()))).collect()
+    };
+    world.resource_mut::<Editor>().recorded = ids;
+    let mut ents = world.resource_mut::<Ents>();
+    for (id, m) in mine {
+        if !ents.pick.contains_key(&id) {
+            continue;
+        }
+        if m {
+            ents.mine.insert(id);
+        } else {
+            ents.mine.remove(&id);
+        }
+    }
+}
+
 pub fn spawn_all(world: &mut World) {
     let list: Vec<(u64, Ent)> = world.resource::<Editor>().doc.points().map(|(id, e)| (id, e.clone())).collect();
     for (id, e) in list {
@@ -419,9 +468,10 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
     if !changes.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
+        h.branch += 1;
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.changes.extend(changes),
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new() }),
         }
     }
     Ok(ids)
@@ -480,7 +530,10 @@ pub fn apply_mixed_stroke(
         sync(world, c.id);
     }
     let sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
-    crate::brushes::changed(world, &sids);
+    {
+        let _s = info_span!("brushes_changed", n = sids.len()).entered();
+        crate::brushes::changed(world, &sids);
+    }
     {
         let mut sel = world.resource_mut::<Selection>();
         for c in &changes {
@@ -492,6 +545,7 @@ pub fn apply_mixed_stroke(
     if !changes.is_empty() || !sch.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
+        h.branch += 1;
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
@@ -502,9 +556,28 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new() }),
         }
     }
+    Ok(())
+}
+
+/// A world keyvalue (the sky) changed as one undo step.
+pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String) -> Result<(), String> {
+    let before = {
+        let mut ed = world.resource_mut::<Editor>();
+        let before = ed.doc.world_key(key);
+        if before.as_deref() == Some(value.as_str()) {
+            return Ok(());
+        }
+        ed.doc.set_world_key(key, Some(value.clone()))?;
+        ed.revision += 1;
+        before
+    };
+    let mut h = world.resource_mut::<History>();
+    h.redo.clear();
+    h.branch += 1;
+    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))] });
     Ok(())
 }
 
@@ -522,7 +595,8 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         Some(g) if join_last => g.forget.extend(keys),
         _ => {
             h.redo.clear();
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys });
+            h.branch += 1;
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new() });
         }
     }
 }
@@ -564,6 +638,10 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             let prev = ed.doc.get(c.id).cloned();
             let _ = ed.doc.put(c.id, state);
             ed.retouch(c.id, &prev);
+        }
+        let order: Box<dyn Iterator<Item = &(String, Option<String>, Option<String>)>> = if redo { Box::new(g.world.iter()) } else { Box::new(g.world.iter().rev()) };
+        for (k, before, after) in order {
+            let _ = ed.doc.set_world_key(k, if redo { after.clone() } else { before.clone() });
         }
         let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
         for c in order {

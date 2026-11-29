@@ -36,7 +36,7 @@ try:
     time.sleep(2)
     ed.call(cmd='camera', pos=[-300, -1000, 560], ang=[35, 75])
     ed.settle(10)
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     # these checks are about walls in the ground; the plinth has h_plinth.py
     ed.house(op='settings', plinth=False)
     check(ed.ui().get('tool') == 'Build', 'tool strip tile switches to the build tool')
@@ -64,7 +64,7 @@ try:
     check(i['drawing'] is None, 'closing on the first point ends the chain')
     ed.key('Escape')
     check(ed.ui().get('tool') == 'Select', 'Esc with no chain leaves the tool')
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.call(cmd='camera', pos=[-560, -560, 330], ang=[22, 45])
     ed.settle(6)
     ed.shot('3_room_corner')

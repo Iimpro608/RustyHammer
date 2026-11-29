@@ -93,7 +93,12 @@ class Ed:
         return self.call(cmd='ui')
 
     def rect(self, name):
-        return ((self.ui() or {}).get('rects') or {}).get(name)
+        r = ((self.ui() or {}).get('rects') or {}).get(name)
+        if r is None and name.startswith(('light:', 'listen:')) and (lambda s: s[0] and s[1].get('loaded'))(self.try_call(cmd='status')):
+            # the light bar sits in the «Свет» row of the tool strip: key 4 opens it
+            self.key('4', frames=6)
+            r = ((self.ui() or {}).get('rects') or {}).get(name)
+        return r
 
     def click_at(self, x, y, frames=4):
         self.inp({'move': [x, y]}, {'wait': 2}, {'click': 'left'}, frames=frames)
@@ -119,7 +124,8 @@ class Ed:
             pass
         if self.proc.poll() is None:
             self.proc.kill()
-            self.proc.wait(10)
+            # a loaded machine can take a while to tear the process down; the port stays held until then
+            self.proc.wait(60)
 
 
 FAILS = []

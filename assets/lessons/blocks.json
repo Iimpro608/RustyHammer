@@ -1,0 +1,13 @@
+{
+  "id": "blocks",
+  "title": "Блоки с нуля",
+  "about": "«Блок», грани, вершины, резать, полый, материал на грань",
+  "minutes": 15,
+  "picture": "blocks",
+  "map": {
+    "size": "small",
+    "ground": "dirt",
+    "time": "day"
+  },
+  "steps": []
+}

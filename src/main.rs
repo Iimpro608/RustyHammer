@@ -17,6 +17,7 @@ mod brushedit;
 mod brushes;
 mod build;
 mod buildjob;
+mod lessons;
 mod catalog;
 mod cmds;
 mod control;
@@ -506,6 +507,7 @@ fn main() {
     brushes::add(&mut app);
     faces::add(&mut app);
     build::add(&mut app);
+    lessons::add(&mut app);
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);

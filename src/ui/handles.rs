@@ -354,6 +354,10 @@ pub fn update(world: &mut World) {
         if keys.just_pressed(KeyCode::Escape) || buttons.just_pressed(MouseButton::Right) {
             end(world, false);
         } else if !buttons.pressed(MouseButton::Left) {
+            // a move or a modifier change in the release frame is part of the drag: take it before committing
+            if let (Some(r), Some(p)) = (ray, pointer) {
+                drag_to(world, r, p, &keys);
+            }
             end(world, true);
         } else if let (Some(r), Some(p)) = (ray, pointer) {
             drag_to(world, r, p, &keys);

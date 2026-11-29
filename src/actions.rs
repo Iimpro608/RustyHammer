@@ -2127,8 +2127,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Some(patch) => match cur.merged(&patch) {
                     Ok(n) => {
                         let v = n.json();
-                        *world.resource_mut::<crate::settings::Settings>() = n;
-                        Ok(json!({"settings": v, "file": crate::settings::file()}))
+                        match n.save() {
+                            Ok(()) => {
+                                *world.resource_mut::<crate::settings::Settings>() = n;
+                                Ok(json!({"settings": v, "file": crate::settings::file()}))
+                            }
+                            Err(e) => Err(format!("настройки не записаны: {e}")),
+                        }
                     }
                     Err(e) => Err(e),
                 },
@@ -2196,7 +2201,16 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             (_, _, Some(n)) => crate::work::variant_delete(world, &n),
             _ => Ok(crate::work::variants_json(world)),
         },
-        Action::Bookmark { save, go, delete } => crate::work::bookmark(world, save, go, delete),
+        Action::Bookmark { save, go, delete } => {
+            let changed = save.is_some() || delete.is_some();
+            let r = crate::work::bookmark(world, save, go, delete);
+            if changed {
+                if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+                    u.refresh_lists();
+                }
+            }
+            r
+        }
         Action::Kit { name, add, remove, delete } => (|| {
             let mut c = world.get_resource_mut::<Catalog>().ok_or("the catalogue is not loaded")?;
             let Some(n) = name else {
@@ -2435,10 +2449,15 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
     if p.reply.is_none() {
         let mut a = world.resource_mut::<Actions>();
         a.last_ui = Some(match &r {
-            Ok(v) => match v.get("path").and_then(|x| x.as_str()) {
-                Some(path) => format!("Снимок сохранён: {path}"),
-                None => "Готово".into(),
-            },
+            Ok(v) => {
+                let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map_or(0, |a| a.len());
+                match v.get("path").and_then(|x| x.as_str()) {
+                    Some(path) => format!("Снимок сохранён: {path}"),
+                    None if n("no_ground_below") > 0 => format!("Сделано не со всем: нет земли внизу, не сдвинуто: {}", n("no_ground_below")),
+                    None if n("skipped") > 0 => format!("Сделано не со всем, пропущено: {}", n("skipped")),
+                    None => "Готово".into(),
+                }
+            }
             Err(e) => format!("Не вышло: {}", crate::log::ru_ui(e)),
         });
         if let Err(e) = &r {
@@ -2519,6 +2538,7 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                     }
                     if ok {
                         world.resource_mut::<Editor>().unrecorded = None;
+                        editor::read_recorded(world);
                         if quit {
                             world.resource_mut::<Actions>().push(Action::Quit);
                         }

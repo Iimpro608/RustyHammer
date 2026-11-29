@@ -75,6 +75,9 @@ pub struct Stale {
     pub transform: Option<TfRec>,
     #[serde(default)]
     pub solid: Option<Value>,
+    /// disp_edit: why the terrain shape was not laid on (changed, power, missing)
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -763,7 +766,10 @@ pub fn changed(world: &mut World, ids: &[u64]) {
             }
         }
         b.adj = None;
-        b.bvh_dirty = true;
+        // terrain is in the picking mesh through static_tris, which the terrain module replaces itself
+        if !states.iter().all(|(id, _, _)| b.info.get(id).is_some_and(|i| i.geo.disp)) {
+            b.bvh_dirty = true;
+        }
         b.rev += 1;
     }
     let live: Vec<u64> = ids.to_vec();
@@ -793,6 +799,23 @@ pub fn changed(world: &mut World, ids: &[u64]) {
     };
     world.resource_mut::<BrushSel>().ids = alive.into_iter().collect();
     refresh_boxes(world);
+    crate::terrain::changed(world, ids);
+}
+
+/// The terrain surface changed (a sculpt): the ground probe and the picking mesh are rebuilt from these
+/// triangles, by material; see-through materials stay out as at load.
+pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) {
+    let Some(mut b) = world.get_resource_mut::<Brushes>() else { return };
+    let tris: Vec<[Vec3; 3]> = parts.into_iter().filter(|(m, _)| !b.ctx.blend.contains(m)).flat_map(|(_, t)| t).collect();
+    let tris = Arc::new(tris);
+    let (tx, rx) = mpsc::channel();
+    let st = tris.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Bvh::new(st.as_ref().clone()));
+    });
+    b.static_tris = tris;
+    b.terrain_job = Some(Mutex::new(rx));
+    b.bvh_dirty = true;
 }
 
 fn refresh_boxes(world: &mut World) {
@@ -927,7 +950,13 @@ fn refresh_view(world: &mut World) {
         if forget.iter().any(|f| f == &st.id || f.starts_with(&format!("{}:", st.id))) {
             continue;
         }
-        let text = if st.op == "move_structure" {
+        let text = if st.op == "disp_edit" {
+            match st.reason.as_str() {
+                "changed" => "рельеф не наложен: генератор переделал эту землю (правка хранится)".to_string(),
+                "power" => "рельеф не наложен: генератор сменил густоту этой земли (правка хранится)".to_string(),
+                _ => "рельеф не наложен: этой земли больше нет (правка хранится)".to_string(),
+            }
+        } else if st.op == "move_structure" {
             format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
         } else {
             format!("браш не найден ({})", match st.op.as_str() {
@@ -937,7 +966,7 @@ fn refresh_view(world: &mut World) {
             })
         };
         let at = st.missing.first().map(|m| m.target).unwrap_or([0.0; 3]);
-        let can_apply = st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some());
+        let can_apply = st.op != "disp_edit" && (st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some()));
         v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply });
         for m in &st.missing {
             // the box of the moved brush: extents through the absolute rotation
@@ -1498,6 +1527,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
             let mut forget = Vec::new();
             match st.op.as_str() {
+                // its shape is in the edits file, not in the map: putting the brush back would only forget it
+                "disp_edit" => return Err("рельеф из правки пока не накладывается из редактора".into()),
                 "replace_solid" | "add_solid" => {
                     let sides = st.solid.as_ref().ok_or("the record has no brush to put back")?;
                     let n = sides.get("sides").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);

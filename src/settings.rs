@@ -19,6 +19,8 @@ pub struct Settings {
     pub vsync: bool,
     /// Limit while the window is not in front; 0 — same as in front.
     pub background_fps: u32,
+    /// Lamp shadows are cut while the map is too heavy for them (status line says so); off — never.
+    pub shadow_auto_cut: bool,
     /// Camera far plane, units.
     pub draw_distance: f32,
     /// Trees and bushes beyond this are not drawn; 0 — all.
@@ -82,6 +84,7 @@ impl Default for Settings {
             fps_limit: 0,
             vsync: true,
             background_fps: 15,
+            shadow_auto_cut: true,
             draw_distance: 60000.0,
             foliage_distance: 0.0,
             preset: 0,

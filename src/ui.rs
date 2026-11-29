@@ -107,6 +107,7 @@ impl Tool {
 enum Tab {
     Browser,
     Props,
+    World,
 }
 
 #[derive(Component)]
@@ -232,11 +233,6 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
-    /// The 3D view between the panels as of the last frame, in interface points.
-    pub fn view_area(&self) -> Option<egui::Rect> {
-        self.extra.marks.get("view").copied()
-    }
-
     /// Bookmarks and variants are read again in a couple of frames.
     pub fn refresh_lists(&mut self) {
         self.extra.refresh_in = 2;
@@ -997,6 +993,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if crate::disp_new::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
         return;
     }
+    let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
+    if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
+        return;
+    }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
@@ -1698,7 +1698,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths, explain): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>),
+    (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1769,7 +1769,9 @@ fn ui_system(
     u.was_placing = placing;
     if sel_vec != u.last_sel {
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !u.browser.replace_for {
+        // zones picked in the «Мир» tab are edited right there
+        let zones = u.tab == Tab::World && world_ui.zones_on;
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -2211,11 +2213,24 @@ fn ui_system(
 
     // right panel
     let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
-        let cur = if u.tab == Tab::Browser { 0 } else { 1 };
+        let cur = match u.tab {
+            Tab::Browser => 0,
+            Tab::Props => 1,
+            Tab::World => 2,
+        };
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
-        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного")], cur) {
-            u.tab = if k == 0 { Tab::Browser } else { Tab::Props };
+        let was = u.tab;
+        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
+            u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
         }
+        let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
+        if let Some(r) = seg {
+            theme::mark(ui.ctx(), "tab:world", r);
+        }
+        if u.tab == Tab::World && was != Tab::World && !env.game {
+            actions.push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
+        }
+        world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
         if u.tool == Tool::Build {
@@ -2236,6 +2251,7 @@ fn ui_system(
                 &mut actions,
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
+            Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
         }
     });
 
@@ -2605,7 +2621,8 @@ fn ui_system(
             groups: &groups,
             brush: brush_view,
         };
-        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| b.0.as_slice()).unwrap_or(&[]), view_rect);
+        let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
+        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| b.0.as_slice()).unwrap_or(&[]), view_rect, top.as_mut());
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);

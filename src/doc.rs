@@ -315,7 +315,9 @@ pub fn fmt_vec3(v: [f32; 3]) -> String {
 
 impl Doc {
     pub fn from_text(path: PathBuf, text: String) -> Result<Doc, String> {
-        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        // new blocks take the line ends most of the file has: one CRLF block in an LF map must not make them CRLF
+        let crlf = text.matches("\r\n").count();
+        let nl = if crlf * 2 > text.matches('\n').count() { "\r\n" } else { "\n" };
         let blocks = top_blocks(&text)?;
         let mut segs = Vec::new();
         let mut slots = BTreeMap::new();

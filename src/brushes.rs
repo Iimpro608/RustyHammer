@@ -78,6 +78,12 @@ pub struct Stale {
     /// disp_edit: why the terrain shape was not laid on (changed, power, missing)
     #[serde(default)]
     pub reason: String,
+    /// disp_edit: the stored sides that did not lie on, {side, dispinfo}
+    #[serde(default)]
+    pub sides: Vec<Value>,
+    /// disp_edit: other sides of the record did lie on, so the record stays and is rebased on save
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -165,6 +171,7 @@ pub struct BrushView {
     pub lo: [f64; 3],
     pub hi: [f64; 3],
     pub mats: Vec<(String, usize)>,
+    pub water: Option<crate::water::WaterView>,
     pub owners: String,
     pub height: Option<Height>,
     pub names: Vec<(String, usize, usize)>,
@@ -214,6 +221,8 @@ pub struct BProblem {
     pub ids: Vec<u64>,
     pub at: [f64; 3],
     pub can_apply: bool,
+    /// asks before applying: it overwrites what the generator made
+    pub confirm: bool,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -983,6 +992,7 @@ fn refresh_view(world: &mut World) {
         v.lo = lo;
         v.hi = hi;
         v.height = b.height(&s.ids);
+        v.water = crate::water::view(b, &s.ids);
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
@@ -1017,6 +1027,8 @@ fn refresh_view(world: &mut World) {
                 "power" => "рельеф не наложен: генератор сменил густоту этой земли (правка хранится)".to_string(),
                 _ => "рельеф не наложен: этой земли больше нет (правка хранится)".to_string(),
             }
+        } else if st.op == "water_level" {
+            "уровень воды не применён: этой воды больше нет на её месте (правка хранится)".to_string()
         } else if st.op == "move_structure" {
             format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
         } else {
@@ -1027,8 +1039,15 @@ fn refresh_view(world: &mut World) {
             })
         };
         let at = st.missing.first().map(|m| m.target).unwrap_or([0.0; 3]);
-        let can_apply = st.op != "disp_edit" && (st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some()));
-        v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply });
+        let can_apply = if st.op == "disp_edit" {
+            crate::disp_stale::can_apply(b, st)
+        } else if st.op == "water_level" {
+            // the water is gone from where it was: there is nothing to move
+            false
+        } else {
+            st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some())
+        };
+        v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply, confirm: st.op == "disp_edit" });
         for m in &st.missing {
             // the box of the moved brush: extents through the absolute rotation
             let size = match &st.transform {
@@ -1053,6 +1072,7 @@ fn refresh_view(world: &mut World) {
                     ids: ids.into_iter().collect(),
                     at: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]],
                     can_apply: true,
+                    confirm: false,
                 });
             }
         }
@@ -1263,7 +1283,12 @@ fn solid_from_sides(sides: &Value, sid: u64, side_ids: &[u64], nl: &str) -> Opti
     for (side, i) in arr.iter().zip(side_ids) {
         t.push_str(&format!("\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{i}\"{nl}"));
         for (k, v) in side.as_object()? {
-            t.push_str(&format!("\t\t\t\"{k}\" \"{}\"{nl}", v.as_str()?));
+            // a side's terrain comes as a block record
+            if v.is_object() {
+                crate::disp_stale::render(k, v, 3, nl, &mut t)?;
+            } else {
+                t.push_str(&format!("\t\t\t\"{k}\" \"{}\"{nl}", v.as_str()?));
+            }
         }
         t.push_str(&format!("\t\t}}{nl}"));
     }
@@ -1596,8 +1621,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
             let mut forget = Vec::new();
             match st.op.as_str() {
-                // its shape is in the edits file, not in the map: putting the brush back would only forget it
-                "disp_edit" => return Err("рельеф из правки пока не накладывается из редактора".into()),
+                "disp_edit" => {
+                    let (id, t, o) = crate::disp_stale::apply(world, &st)?;
+                    solids.push((id, Some(t), o));
+                    // a record no side of which lay on is replaced by the one this save makes from the new shape;
+                    // a partly laid one is kept and rebased side by side
+                    if !st.partial {
+                        forget.push(rec.clone());
+                    }
+                }
                 "replace_solid" | "add_solid" => {
                     let sides = st.solid.as_ref().ok_or("the record has no brush to put back")?;
                     let n = sides.get("sides").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -1631,9 +1663,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err("nothing like the missing brushes is near their last place".into());
             }
             let n = solids.len();
-            editor::apply_mixed(world, "Применить правку браша", vec![], solids)?;
+            let label = if st.op == "disp_edit" { "Наложить рельеф из правки" } else { "Применить правку браша" };
+            editor::apply_mixed(world, label, vec![], solids)?;
             // one step: undoing the move also takes back dropping the old record
-            editor::queue_forget(world, "Применить правку браша", forget, true);
+            editor::queue_forget(world, label, forget, true);
             world.resource_mut::<Brushes>().rev += 1;
             let mut v = info(world)?;
             v["applied"] = json!(n);
@@ -1720,6 +1753,13 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
         return false;
     }
     let split = world.resource::<BrushSel>().split_next;
+    // water is taken as the whole body it belongs to
+    if !split && !shift && !ctrl {
+        if let Some(ids) = crate::water::body(world.resource::<Brushes>(), id) {
+            let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
+            return true;
+        }
+    }
     if split {
         let _ = op(world, BrushReq { op: "split".into(), brush: Some(id), ..Default::default() });
         return true;
@@ -1823,6 +1863,9 @@ use bevy_egui::egui;
 
 /// The card of a brush selection.
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
+    if crate::water::card(ui, set, actions, v.water.as_ref()) {
+        return;
+    }
     let req = |op: &str| Action::Brush(BrushReq { op: op.into(), ..Default::default() });
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
@@ -1958,7 +2001,11 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
                     let r = ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий браш у старого места (или браш из правки встанет туда)");
                     theme::mark(ui.ctx(), format!("stale:apply:{}", p.key), r.rect);
                     if r.clicked() {
-                        actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
+                        if p.confirm {
+                            crate::disp_stale::ask(ui.ctx(), &p.key);
+                        } else {
+                            actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
+                        }
                     }
                     let r = ui.button("забыть").on_hover_text("Убрать эту правку из файла правок при сохранении; отменяется как любая правка");
                     theme::mark(ui.ctx(), format!("stale:forget:{}", p.key), r.rect);

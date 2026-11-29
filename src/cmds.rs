@@ -52,6 +52,7 @@ pub enum Cmd {
     Minimap,
     Night,
     Sky,
+    LitGame,
     Legend,
     Settings,
     Help,
@@ -174,6 +175,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Minimap, id: "view.minimap", label: "Карта сверху", words: "миникарта план", icon: Icon::Minimap, need: Need::Map, keys: &[k(K::KeyM)], hammer: None },
     Def { cmd: Cmd::Night, id: "view.night", label: "Ночь", words: "темнота луна night", icon: Icon::Night, need: Need::Map, keys: &[k(K::KeyN)], hammer: None },
     Def { cmd: Cmd::Sky, id: "view.sky", label: "Небо карты", words: "skybox", icon: Icon::Sky, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::LitGame, id: "view.lit_game", label: "Свет как в игре", words: "освещение тени луна лампы lighting", icon: Icon::EntLight, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Legend, id: "view.legend", label: "Легенда значков", words: "значки что это", icon: Icon::Legend, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::Settings, id: "view.settings", label: "Настройки", words: "параметры кадры мышь settings", icon: Icon::Settings, need: Need::Always, keys: &[ctrl(K::Comma)], hammer: None },
     Def { cmd: Cmd::Help, id: "view.help", label: "Справка", words: "помощь как help", icon: Icon::Help, need: Need::Always, keys: &[k(K::F1)], hammer: None },
@@ -330,6 +332,11 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Minimap => Action::Minimap { show: Some(!world.resource::<crate::minimap::Minimap>().show), refresh: false, path: None },
         Cmd::Night => Action::Env { night: Some(!world.resource::<crate::env::EnvState>().night), sky: None },
         Cmd::Sky => Action::Env { night: None, sky: Some(!world.resource::<crate::env::EnvState>().sky) },
+        Cmd::LitGame => {
+            let mut lit = world.resource_mut::<crate::lit::Lit>();
+            lit.want = Some(if lit.mode == crate::lit::Mode::Flat { crate::lit::Mode::Fast } else { crate::lit::Mode::Flat });
+            return None;
+        }
         Cmd::Paste => {
             let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(to_source);
             Action::Paste { pos: at }

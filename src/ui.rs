@@ -1615,12 +1615,14 @@ fn ui_system(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
-                ui.label(theme::faint(format!("{fps:.0} к/с")));
+                if !simple {
+                    ui.label(theme::faint(format!("{fps:.0} к/с")));
+                }
                 if let Some(t) = autosave.last_written {
                     ui.label(theme::faint(format!("автокопия {} мин назад", t.elapsed().as_secs() / 60)));
                 }
                 crate::limits::status_chip(ui);
-                if let Some(port) = cli.control_port {
+                if let Some(port) = cli.control_port.filter(|_| !simple) {
                     ui.label(theme::faint(format!("порт {port}")));
                 }
                 start::mode_badge(ui, &session);

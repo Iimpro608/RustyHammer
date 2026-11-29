@@ -577,7 +577,8 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
             ui.close();
         }
-        if item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
+        let full = !settings.simple;
+        if full && item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
             actions.push(Action::SaveVersion(app::history::VersionReq {}));
             ui.close();
         }
@@ -585,18 +586,20 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
             ui.close();
         }
-        ui.separator();
-        if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
-            ui.close();
-        }
-        if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
-            ui.close();
-        }
-        if item(ui, Cmd::Project, "Проект…", ready) {
-            actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
-            ui.close();
+        if full {
+            ui.separator();
+            if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
+                ui.close();
+            }
+            if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
+                ui.close();
+            }
+            if item(ui, Cmd::Project, "Проект…", ready) {
+                actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
+                ui.close();
+            }
         }
         ui.separator();
         if wf {
@@ -606,9 +609,12 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
                 ui.close();
             }
-            let r = ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена");
-            theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
-            if r.clicked() {
+            // a beginner meets it on the start screen when the copy fails to open
+            let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
+            if let Some(r) = &r {
+                theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
+            }
+            if r.is_some_and(|r| r.clicked()) {
                 actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
                 ui.close();
             }

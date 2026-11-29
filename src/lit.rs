@@ -248,11 +248,16 @@ fn bar(
     mut check: ResMut<crate::litcheck::Check>,
     mut icons: Local<Option<crate::icons::IconSet>>,
     ed: Option<Res<crate::editor::Editor>>,
+    settings: Res<crate::settings::Settings>,
 ) -> Result {
     use crate::icons::Icon;
     use crate::ui::theme;
     use bevy_egui::egui;
     if ed.is_none() {
+        return Ok(());
+    }
+    // the simple layout turns game light on from «Ещё»; the bar shows only while it is on, to go back
+    if settings.simple && lit.mode == Mode::Flat && lit.want.is_none() {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?.clone();
@@ -280,7 +285,7 @@ fn bar(
                     if let Some(k) = r.inner {
                         lit.want = Some([Mode::Flat, Mode::Fast, Mode::Baked][k]);
                     }
-                    if lit.mode != Mode::Flat {
+                    if lit.mode != Mode::Flat && !settings.simple {
                         let mut ov = lit.overlay;
                         let r = ui.checkbox(&mut ov, "Освещённость").on_hover_text("Ложные цвета: сколько света падает на поверхность, без её цвета");
                         theme::mark(ui.ctx(), "light:overlay", r.rect);

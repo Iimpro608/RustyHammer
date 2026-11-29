@@ -28,6 +28,11 @@ pub enum CtxTarget {
 pub struct CtxMenu {
     pub at: egui::Pos2,
     pub target: CtxTarget,
+    /// Everything under the right click, front first.
+    pub here: Vec<u64>,
+    /// Shown for the first time this frame: the release of the right button that opened it is not a click
+    /// elsewhere, even though the menu has no size yet.
+    pub fresh: bool,
 }
 
 #[derive(Default)]
@@ -77,6 +82,8 @@ pub struct ExtraUi {
     pub brush_seen: usize,
     /// Widgets marked last frame, for the control port.
     pub rects: Vec<(String, egui::Rect)>,
+    /// The problem whose fix is under the mouse, previewed in the 3D view.
+    pub problem_hover: Option<(u64, Trouble)>,
 }
 
 // ------------------------------------------------------------------------------------------ commands
@@ -232,6 +239,7 @@ fn open_ctx(world: &mut World, p: Vec2) {
         r
     };
     let hit = editor::cast(world, ray.origin, *ray.direction, &std::collections::HashSet::new(), true);
+    let here = super::overlay::candidates(world, p, Some(ray));
     let zoom = world.resource::<UiState>().zoom;
     let at = egui::pos2(p.x / zoom, p.y / zoom);
     let target = match hit {
@@ -246,7 +254,7 @@ fn open_ctx(world: &mut World, p: Vec2) {
         Some(h) => CtxTarget::Ground(ray.origin + *ray.direction * h.t),
         None => return,
     };
-    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target });
+    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, fresh: true });
 }
 
 // ------------------------------------------------------------------------------------------ menus
@@ -255,6 +263,7 @@ const MENU_W: f32 = 290.0;
 
 fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys: &str, enabled: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    theme::mark(ui.ctx(), format!("ctx:{label}"), rect);
     let p = ui.painter();
     if resp.hovered() && enabled {
         p.rect_filled(rect, 3, SURFACE_HI);
@@ -374,6 +383,8 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let set_ref = &*cx.settings;
     let (base_yaw, jitter) = (u.place_yaw, u.extra.jitter);
     let mut bookmark = false;
+    let here = menu.here.clone();
+    let mut list_here = false;
     let resp = egui::Area::new(egui::Id::new("ctx_menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
         egui::Frame::menu(ui.style()).show(ui, |ui| {
             ui.set_max_width(MENU_W);
@@ -390,6 +401,10 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     };
                     ui.label(egui::RichText::new(title).strong().size(13.0));
                     ui.add_space(4.0);
+                    if here.len() > 1 && item(ui, icons, Some(Icon::Select), &format!("Что здесь… ({})", here.len()), "", true) {
+                        list_here = true;
+                        close = true;
+                    }
                     for c in [Cmd::Focus, Cmd::Where] {
                         close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
                     }
@@ -528,8 +543,17 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     if let Some(p) = light_at {
         cx.actions.push(Action::Place { model: None, class: Some("light".into()), pos: Some(to_source(p + Vec3::Y * 48.0)), angles: None, skin: None, ground: false, color: Some(u.light_color), brightness: Some(u.light_brightness), kv: None });
     }
+    if list_here {
+        let cur = here.iter().position(|id| cx.sel.ids.len() == 1 && cx.sel.ids.contains(id)).unwrap_or(0);
+        if cx.sel.ids.len() != 1 || !cx.sel.ids.contains(&here[cur]) {
+            cx.actions.push(super::select_one(Some(here[cur]), false));
+        }
+        u.overlay.cycle = Some(super::overlay::PickList { at, ids: here.clone(), cur });
+        u.overlay.pick = Some(super::overlay::PickList { at, ids: here, cur });
+    }
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    if close || esc || resp.response.clicked_elsewhere() {
+    let fresh = u.extra.ctx.as_mut().is_some_and(|m| std::mem::replace(&mut m.fresh, false));
+    if close || esc || (!fresh && resp.response.clicked_elsewhere()) {
         u.extra.ctx = None;
     }
 }
@@ -738,7 +762,58 @@ fn view_corner(u: &UiState, right: bool) -> egui::Pos2 {
     if right { v.right_top() + vec2(-12.0, 56.0) } else { v.left_top() + vec2(12.0, 56.0) }
 }
 
-pub fn problem_marks(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &Ents, cam: &Camera, gt: &GlobalTransform, view_rect: Rect, range: f32) {
+const SEVERE: Color32 = Color32::from_rgb(235, 92, 80);
+
+fn severity_color(k: Trouble) -> Color32 {
+    match k.severity() {
+        2 => SEVERE,
+        1 => WARN,
+        _ => TEXT_DIM,
+    }
+}
+
+fn severity_word(k: Trouble) -> &'static str {
+    match k.severity() {
+        2 => "мешает в игре",
+        1 => "заметно",
+        _ => "мелочь",
+    }
+}
+
+/// What the fix button will do to this one thing, in a sentence.
+fn fix_sentence(p: &work::Problem) -> String {
+    match (p.kind, p.lift) {
+        (Trouble::Floating, Some(l)) => format!("Опустит вещь на {:.0} ед. — до земли под ней.", -l),
+        (Trouble::Sunk, Some(l)) => format!("Поднимет вещь на {:.0} ед. — на поверхность.", l),
+        (Trouble::Twin, _) => "Удалит эту копию; вторая, такая же, останется на месте.".into(),
+        (Trouble::Outside, _) => "Удалит вещь.".into(),
+        (Trouble::NotStatic, _) => "Сменит класс на prop_dynamic; модель и место не меняются.".into(),
+        _ => match p.kind.fix() {
+            Some(f) => format!("Кнопка: {f}."),
+            None => "Одной кнопкой не исправить.".into(),
+        },
+    }
+}
+
+fn first_upper(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn ignore_one(s: &mut Settings, p: &work::Problem) {
+    let k = work::ignore_key(p.id, p.kind);
+    if !s.problems_ignored.contains(&k) {
+        s.problems_ignored.push(k);
+    }
+}
+
+/// Small marks over things with problems. In the simple layout only the owner's own things get them;
+/// the selected thing gets [`problem_callout`] instead.
+#[allow(clippy::too_many_arguments)]
+pub fn problem_marks(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &Ents, cam: &Camera, gt: &GlobalTransform, view_rect: Rect, range: f32, simple: bool) {
     if pr.items.is_empty() {
         return;
     }
@@ -748,8 +823,12 @@ pub fn problem_marks(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &Ent
     let fwd = gt.forward().as_vec3();
     let mut drawn = 0;
     for (id, kinds) in &pr.by_id {
-        let kinds: Vec<&Trouble> = kinds.iter().filter(|k| !pr.off.contains(k)).collect();
+        let mut kinds: Vec<&Trouble> = kinds.iter().filter(|k| !pr.off.contains(k)).collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.severity()));
         let Some(k) = kinds.first() else { continue };
+        if simple && !ents.mine.contains(id) {
+            continue;
+        }
         let Some(pi) = ents.pick.get(id) else { continue };
         let top = Vec3::new((pi.lo.x + pi.hi.x) * 0.5, pi.hi.y, (pi.lo.z + pi.hi.z) * 0.5);
         let d = top - eye;
@@ -761,14 +840,148 @@ pub fn problem_marks(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &Ent
         if !view_rect.contains(q) {
             continue;
         }
+        let col = severity_color(**k);
         let r = Rect::from_center_size(q, vec2(16.0, 16.0));
         p.circle_filled(q, 9.0, Color32::from_rgba_unmultiplied(40, 20, 10, 220));
-        p.circle_stroke(q, 9.0, egui::Stroke::new(1.0, WARN));
-        icons::paint(&p, r.shrink(2.0), k.icon(), WARN, &u.icons);
+        p.circle_stroke(q, 9.0, egui::Stroke::new(1.0, col));
+        icons::paint(&p, r.shrink(2.0), k.icon(), col, &u.icons);
         drawn += 1;
         if drawn > 400 {
             break;
         }
+    }
+}
+
+/// The twelve edges of a world box on screen, points.
+fn box_lines(cam: &Camera, gt: &GlobalTransform, lo: Vec3, hi: Vec3, z: f32) -> Option<Vec<[egui::Pos2; 2]>> {
+    let fwd = gt.forward().as_vec3();
+    let c = |i: usize| Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+    let mut pts = [egui::Pos2::ZERO; 8];
+    for (i, p) in pts.iter_mut().enumerate() {
+        let w = c(i);
+        if (w - gt.translation()).dot(fwd) < 1.0 {
+            return None;
+        }
+        let s = cam.world_to_viewport(gt, w).ok()?;
+        *p = egui::pos2(s.x / z, s.y / z);
+    }
+    let mut out = Vec::new();
+    for a in 0..8usize {
+        for bit in [1usize, 2, 4] {
+            if a & bit == 0 {
+                out.push([pts[a], pts[a | bit]]);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// In the 3D view: what the fix under the mouse will do — the box where the thing goes, or a cross over
+/// what will be deleted.
+pub fn problem_preview(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &Ents, cam: &Camera, gt: &GlobalTransform, view_rect: Rect) {
+    let Some((id, kind)) = u.extra.problem_hover else { return };
+    let Some(p) = pr.items.iter().find(|p| p.id == id && p.kind == kind) else { return };
+    let Some(pi) = ents.pick.get(&id) else { return };
+    let z = u.zoom;
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, "problem_preview".into())).with_clip_rect(view_rect);
+    let Some(now) = box_lines(cam, gt, pi.lo, pi.hi, z) else { return };
+    let cur = severity_color(kind);
+    for l in &now {
+        painter.line_segment(*l, egui::Stroke::new(1.5, cur));
+    }
+    let label_at = now.iter().flat_map(|l| l.iter()).fold(egui::pos2(f32::MAX, f32::MAX), |a, p| egui::pos2(a.x.min(p.x), a.y.min(p.y)));
+    let mut say = fix_sentence(p);
+    match (kind, p.lift) {
+        (Trouble::Floating | Trouble::Sunk, Some(l)) => {
+            let ok = Color32::from_rgb(110, 220, 120);
+            let d = Vec3::Y * l;
+            if let Some(after) = box_lines(cam, gt, pi.lo + d, pi.hi + d, z) {
+                for (k, seg) in after.iter().enumerate() {
+                    // dashed, so the old and new place are told apart
+                    let n = 6;
+                    for i in (0..n).step_by(2) {
+                        let a = seg[0] + (seg[1] - seg[0]) * (i as f32 / n as f32);
+                        let b = seg[0] + (seg[1] - seg[0]) * ((i + 1) as f32 / n as f32);
+                        painter.line_segment([a, b], egui::Stroke::new(2.0, ok));
+                    }
+                    let _ = k;
+                }
+            }
+            let base = Vec3::new((pi.lo.x + pi.hi.x) * 0.5, pi.lo.y, (pi.lo.z + pi.hi.z) * 0.5);
+            if let (Ok(a), Ok(b)) = (cam.world_to_viewport(gt, base), cam.world_to_viewport(gt, base + d)) {
+                let (a, b) = (egui::pos2(a.x / z, a.y / z), egui::pos2(b.x / z, b.y / z));
+                painter.arrow(a, b - a, egui::Stroke::new(2.0, ok));
+            }
+        }
+        (Trouble::Twin | Trouble::Outside, _) => {
+            let r = now.iter().flat_map(|l| l.iter().copied()).fold(Rect::NOTHING, |r, p| r.union(Rect::from_pos(p)));
+            painter.line_segment([r.left_top(), r.right_bottom()], egui::Stroke::new(3.0, SEVERE));
+            painter.line_segment([r.right_top(), r.left_bottom()], egui::Stroke::new(3.0, SEVERE));
+        }
+        _ => {}
+    }
+    if kind.fix().is_none() {
+        say = kind.why().to_string();
+    }
+    let g = painter.layout(say, egui::FontId::proportional(13.0), TEXT, 320.0);
+    let at = egui::pos2(label_at.x.max(view_rect.left() + 6.0), (label_at.y - g.size().y - 12.0).max(view_rect.top() + 6.0));
+    let r = Rect::from_min_size(at, g.size()).expand2(vec2(8.0, 4.0));
+    painter.rect(r, 5, Color32::from_rgba_unmultiplied(20, 21, 24, 235), egui::Stroke::new(1.0, cur), egui::StrokeKind::Inside);
+    painter.galley(at, g, TEXT);
+}
+
+/// A note at the one selected thing when it has a problem, with its fix a click away.
+#[allow(clippy::too_many_arguments)]
+pub fn problem_callout(ctx: &egui::Context, u: &mut UiState, pr: &Problems, ents: &Ents, sel: &Selection, settings: &mut Settings, actions: &mut Actions, cam: &Camera, gt: &GlobalTransform, view_rect: Rect) {
+    if sel.ids.len() != 1 || u.drag.is_some() || u.extra.ctx.is_some() || !matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) {
+        return;
+    }
+    let id = *sel.ids.iter().next().unwrap();
+    let Some(p) = pr.items.iter().filter(|p| p.id == id && !pr.off.contains(&p.kind)).max_by_key(|p| p.kind.severity()).cloned() else { return };
+    let Some(pi) = ents.pick.get(&id) else { return };
+    let Some(lines) = box_lines(cam, gt, pi.lo, pi.hi, u.zoom) else { return };
+    let r = lines.iter().flat_map(|l| l.iter().copied()).fold(Rect::NOTHING, |r, p| r.union(Rect::from_pos(p)));
+    if !view_rect.intersects(r) {
+        return;
+    }
+    // under the thing and its handles: the bar beside the selection sits above it
+    let bottom = u.hd.screen_box(u.zoom).map_or(r.bottom(), |h| h.bottom().max(r.bottom()));
+    let at = egui::pos2(r.center().x - 150.0, bottom + 10.0).clamp(view_rect.left_top() + vec2(6.0, 6.0), view_rect.right_bottom() - vec2(310.0, 90.0));
+    let mut fix = false;
+    let mut ignore = false;
+    let mut hover = false;
+    let col = severity_color(p.kind);
+    egui::Area::new(egui::Id::new("problem_callout")).order(egui::Order::Middle).fixed_pos(at).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).inner_margin(8).stroke(egui::Stroke::new(1.0, col)).show(ui, |ui| {
+            ui.set_max_width(300.0);
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                icons::paint(ui.painter(), ir, p.kind.icon(), col, &u.icons);
+                ui.label(egui::RichText::new(format!("{} {}", first_upper(p.kind.label()), p.detail)).strong().color(TEXT));
+            });
+            ui.label(theme::dim(p.kind.why()));
+            ui.horizontal(|ui| {
+                if let Some(f) = p.kind.fix() {
+                    let b = ui.add(egui::Button::new(egui::RichText::new(first_upper(f)).color(Color32::BLACK)).fill(ACCENT)).on_hover_text(format!("{} Отменить — Ctrl+Z", fix_sentence(&p)));
+                    theme::mark(ui.ctx(), "problem:fix", b.rect);
+                    hover |= b.hovered();
+                    fix = b.clicked();
+                }
+                let b = ui.small_button("Это не проблема").on_hover_text("Больше не отмечать эту вещь за это");
+                theme::mark(ui.ctx(), "problem:ignore", b.rect);
+                ignore = b.clicked();
+            });
+        });
+    });
+    if hover {
+        u.extra.problem_hover = Some((p.id, p.kind));
+    }
+    if fix {
+        actions.push(Action::Problems { fix: Some(vec![p.id]), kind: Some(p.kind.code().to_string()) });
+    }
+    if ignore {
+        ignore_one(settings, &p);
+        actions.push(Action::Problems { fix: None, kind: None });
     }
 }
 
@@ -781,7 +994,11 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let mut fix: Option<(Vec<u64>, Option<Trouble>)> = None;
     let mut rescan = false;
     let mut toggle = None;
-    egui::Window::new("Проблемы").id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([460.0, 420.0]).resizable(true).show(ctx, |ui| {
+    let mut hover: Option<(u64, Trouble)> = None;
+    let mut ignore_kind: Option<Trouble> = None;
+    let mut ignore_item: Option<work::Problem> = None;
+    let mut restore = false;
+    egui::Window::new("Проблемы").id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([500.0, 480.0]).resizable(true).show(ctx, |ui| {
         let pr = cx.problems;
         let icons = &u.icons;
         ui.horizontal(|ui| {
@@ -789,79 +1006,139 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 ui.spinner();
                 ui.label(theme::dim("проверяю…"));
             } else {
-                ui.label(theme::dim(format!("{} на {} вещах · проверка {:.0} мс", pr.items.len(), pr.by_id.len(), pr.ms)));
+                ui.label(theme::dim(format!("{} на {} вещах", pr.items.len(), pr.by_id.len())));
             }
             if ui.button("Проверить заново").clicked() {
                 rescan = true;
             }
         });
+        ui.label(theme::faint("То, что в игре будет выглядеть или работать неправильно. Наведите на кнопку — в 3D-виде видно, что она сделает. Любое исправление отменяется Ctrl+Z."));
         ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
-        let mut count: HashMap<Trouble, Vec<u64>> = HashMap::new();
+        let mut by_kind: HashMap<Trouble, Vec<&work::Problem>> = HashMap::new();
         for p in &pr.items {
-            count.entry(p.kind).or_default().push(p.id);
+            by_kind.entry(p.kind).or_default().push(p);
         }
+        let mut kinds: Vec<Trouble> = Trouble::ALL.to_vec();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.severity()));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            for k in Trouble::ALL {
-                let n = count.get(&k).map(|v| v.len()).unwrap_or(0);
-                if theme::chip(ui, icons, Some(k.icon()), k.label(), Some(n), !pr.off.contains(&k) && n > 0).on_hover_text("Щелчок — показывать или прятать этот вид").clicked() {
-                    toggle = Some(k);
+            for k in &kinds {
+                let n = by_kind.get(k).map(|v| v.len()).unwrap_or(0);
+                if theme::chip(ui, icons, Some(k.icon()), k.label(), Some(n), !pr.off.contains(k) && n > 0).on_hover_text("Щелчок — показывать или прятать этот вид").clicked() {
+                    toggle = Some(*k);
                 }
             }
         });
-        for k in Trouble::ALL {
-            let Some(ids) = count.get(&k) else { continue };
-            if pr.off.contains(&k) || k.fix().is_none() {
-                continue;
-            }
-            if ui.button(format!("{}: {} — все {}", k.label(), k.fix().unwrap(), ids.len())).clicked() {
-                fix = Some((ids.clone(), Some(k)));
-            }
-        }
         ui.separator();
-        let rows: Vec<&work::Problem> = pr.items.iter().filter(|p| !pr.off.contains(&p.kind)).collect();
-        if rows.is_empty() && pr.at_rev.is_some() {
+        if pr.items.is_empty() && pr.at_rev.is_some() {
             ui.label(theme::dim("Ничего не найдено."));
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(320.0).show_rows(ui, 26.0, rows.len(), |ui, range| {
-            for p in &rows[range] {
-                ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match p.kind.fix() {
-                        Some(f) => {
-                            if theme::icon_button_sized(ui, icons, Icon::Fix, &format!("Исправить: {f}"), false, true, 20.0).clicked() {
-                                fix = Some((vec![p.id], Some(p.kind)));
-                            }
-                        }
-                        None => {
-                            ui.add_space(22.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(360.0).show(ui, |ui| {
+            for k in &kinds {
+                let Some(list) = by_kind.get(k) else { continue };
+                if pr.off.contains(k) {
+                    continue;
+                }
+                let col = severity_color(*k);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    icons::paint(ui.painter(), ir, k.icon(), col, icons);
+                    ui.label(egui::RichText::new(format!("{} — {}", first_upper(k.label()), list.len())).strong().color(TEXT));
+                    ui.label(egui::RichText::new(severity_word(*k)).small().color(col));
+                });
+                ui.label(theme::dim(k.why()));
+                ui.horizontal(|ui| {
+                    if let Some(f) = k.fix() {
+                        let b = ui.button(format!("{} — все {}", first_upper(f), list.len())).on_hover_text("Одним шагом; отменить — Ctrl+Z");
+                        if b.clicked() {
+                            fix = Some((list.iter().map(|p| p.id).collect(), Some(*k)));
                         }
                     }
-                    if theme::icon_button_sized(ui, icons, Icon::Focus, "Показать", false, true, 20.0).clicked() {
-                        focus = Some(p.id);
+                    if ui.small_button("Не считать это проблемой").on_hover_text("Этот вид больше не проверяется; вернуть — внизу окна").clicked() {
+                        ignore_kind = Some(*k);
                     }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        icons::paint(ui.painter(), r, p.kind.icon(), WARN, icons);
+                });
+                for p in list.iter().take(200) {
+                    let row = ui.horizontal(|ui| {
+                        ui.add_space(22.0);
                         let name = super::overlay::title(cx.ed, cx.cat, p.id);
-                        let name = name.strip_prefix("Вещь: ").unwrap_or(&name);
-                        let resp = ui.add(egui::Label::new(format!("{name} — {}", p.detail)).truncate().sense(Sense::click())).on_hover_text(format!("№{} · {}: {}\nщелчок — показать", p.id, p.kind.label(), p.detail));
+                        let name = name.strip_prefix("Вещь: ").unwrap_or(&name).to_string();
+                        let resp = ui.add(egui::Label::new(format!("{name} — {}", p.detail)).truncate().sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
                         if resp.clicked() {
                             focus = Some(p.id);
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_button_sized(ui, icons, Icon::Close, "Это не проблема — больше не отмечать эту вещь", false, true, 18.0).clicked() {
+                                ignore_item = Some((*p).clone());
+                            }
+                            if theme::icon_button_sized(ui, icons, Icon::Focus, "Показать", false, true, 18.0).clicked() {
+                                focus = Some(p.id);
+                            }
+                            if let Some(f) = p.kind.fix_short() {
+                                let b = ui.small_button(f).on_hover_text(format!("{} Отменить — Ctrl+Z", fix_sentence(p)));
+                                if b.hovered() {
+                                    hover = Some((p.id, p.kind));
+                                }
+                                if b.clicked() {
+                                    fix = Some((vec![p.id], Some(p.kind)));
+                                }
+                            }
+                        });
                     });
-                });
+                    if row.response.hovered() && hover.is_none() {
+                        hover = Some((p.id, p.kind));
+                    }
+                }
+                if list.len() > 200 {
+                    ui.label(theme::faint(format!("и ещё {}", list.len() - 200)));
+                }
             }
         });
         if let Some(b) = cx.brush {
             crate::brushes::problems_section(ui, icons, cx.actions, b);
         }
-        ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); двойник — та же модель ближе 2 ед.; за краем — дальше 512 ед. от брашей карты. Лампы, флаги, верёвки и подобное висеть могут."));
+        let ignored = cx.settings.problems_ignored_kinds.len() + cx.settings.problems_ignored.len();
+        if ignored > 0 {
+            ui.horizontal(|ui| {
+                let kinds: Vec<&str> = cx.settings.problems_ignored_kinds.iter().filter_map(|c| Trouble::from_code(c)).map(|k| k.label()).collect();
+                let mut t = format!("Не считаются проблемой: {} вещ.", cx.settings.problems_ignored.len());
+                if !kinds.is_empty() {
+                    t += &format!(", виды: {}", kinds.join(", "));
+                }
+                ui.label(theme::faint(t));
+                if ui.small_button("Вернуть всё").clicked() {
+                    restore = true;
+                }
+            });
+        }
+        ui.collapsing("Как проверяется", |ui| {
+            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи: генератор закапывает камни и руины нарочно. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от брашей карты."));
+        });
     });
+    if hover.is_some() {
+        u.extra.problem_hover = hover;
+    }
     if !open {
         u.extra.problems_open = false;
     }
     if let Some(k) = toggle {
         cx.actions.push(Action::Ui(crate::actions::UiReq { problems_off: Some(vec![k.code().to_string()]), ..Default::default() }));
+    }
+    if let Some(k) = ignore_kind {
+        if !cx.settings.problems_ignored_kinds.iter().any(|c| c == k.code()) {
+            cx.settings.problems_ignored_kinds.push(k.code().to_string());
+        }
+        rescan = true;
+    }
+    if let Some(p) = ignore_item {
+        ignore_one(cx.settings, &p);
+        rescan = true;
+    }
+    if restore {
+        cx.settings.problems_ignored.clear();
+        cx.settings.problems_ignored_kinds.clear();
+        rescan = true;
     }
     if rescan {
         cx.actions.push(Action::Problems { fix: None, kind: None });

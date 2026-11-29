@@ -503,6 +503,12 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
         y += 96.0;
     }
     p.text(egui::pos2(area.left(), y + 4.0), egui::Align2::LEFT_TOP, "Начните с кнопки слева — выделенная подходит для первого раза.", egui::FontId::proportional(13.0), TEXT_FAINT);
+    let r = egui::Rect::from_min_size(egui::pos2(area.left(), y + 30.0), egui::vec2(320.0, 28.0));
+    let b = ui.put(r, egui::Button::new("Или пройдите «Обучение» — дом по шагам"));
+    theme::mark(ui.ctx(), "start:first:lessons", b.rect);
+    if b.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
+    }
 }
 
 /// The whole window while no map is open.

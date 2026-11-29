@@ -201,6 +201,11 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// Bookmarks and variants are read again in a couple of frames.
+    pub fn refresh_lists(&mut self) {
+        self.extra.refresh_in = 2;
+    }
+
     fn new() -> Self {
         Self {
             tool: Tool::Select,
@@ -765,7 +770,27 @@ fn select_one(id: Option<u64>, toggle: bool) -> Action {
     }
 }
 
-fn viewport_input(world: &mut World) {
+/// What the cursor ray last met and under which state: a still cursor over an unchanged scene casts nothing.
+#[derive(Default)]
+struct HoverMemo {
+    key: Option<HoverKey>,
+    hit: Option<(Vec3, Vec3)>,
+    hover: Vec<u64>,
+}
+
+#[derive(PartialEq)]
+struct HoverKey {
+    at: [u32; 2],
+    ray: [u32; 6],
+    revs: [u64; 3],
+    /// The world index published in the background replaces the Arc, not the revision.
+    bvh: usize,
+    view: [usize; 3],
+    only_mine: bool,
+    brush_tool: bool,
+}
+
+fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
     }
@@ -784,20 +809,50 @@ fn viewport_input(world: &mut World) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    // the ground under the cursor, for brushes, the ruler, figures and paste
-    let hit = match (ray, over_ui) {
-        (Some((_, r)), false) => {
-            let with_ents = !tool.is_brush();
-            editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !buttons.pressed(MouseButton::Right);
+    let key = match (ray, over_ui) {
+        (Some((p, r)), false) => {
+            let v = world.resource::<ViewState>();
+            let (o, d) = (r.origin, *r.direction);
+            Some(HoverKey {
+                at: [p.x.to_bits(), p.y.to_bits()],
+                ray: [o.x.to_bits(), o.y.to_bits(), o.z.to_bits(), d.x.to_bits(), d.y.to_bits(), d.z.to_bits()],
+                revs: [
+                    world.resource::<editor::Editor>().revision,
+                    world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.rev),
+                    world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.rev),
+                ],
+                bvh: std::sync::Arc::as_ptr(&world.resource::<editor::Editor>().world_bvh) as usize,
+                view: [v.hidden.len(), v.layers_off.len(), v.culled.len()],
+                only_mine: v.only_mine,
+                brush_tool: tool.is_brush(),
+            })
         }
         _ => None,
     };
-    world.resource_mut::<UiState>().hit = hit;
-    // what is under the cursor, for the hover label
-    let hover = match (&tool, ray, over_ui) {
-        (Tool::Select | Tool::Move | Tool::Rotate, Some((p, r)), false) if !gizmo_busy && !buttons.pressed(MouseButton::Right) => overlay::candidates(world, p, Some(r)),
-        _ => Vec::new(),
+    let (hit, hover) = if key.is_some() && key == memo.key {
+        (memo.hit, if want_hover { memo.hover.clone() } else { Vec::new() })
+    } else {
+        // the ground under the cursor, for brushes, the ruler, figures and paste
+        let hit = match (ray, over_ui) {
+            (Some((_, r)), false) => {
+                let with_ents = !tool.is_brush();
+                editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+            }
+            _ => None,
+        };
+        // what is under the cursor, for the hover label
+        let hover = match ray {
+            Some((p, r)) if want_hover && !over_ui => overlay::candidates(world, p, Some(r)),
+            _ => Vec::new(),
+        };
+        // kept only with its hover list, or a tool that shows it would come back to an empty one
+        memo.key = if want_hover { key } else { None };
+        memo.hover = hover.clone();
+        memo.hit = hit;
+        (hit, hover)
     };
+    world.resource_mut::<UiState>().hit = hit;
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);

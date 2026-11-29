@@ -479,6 +479,90 @@ pub fn hollow(text: &str, t: f64, mut new_id: impl FnMut() -> u64) -> Result<Vec
     Ok(walls)
 }
 
+/// Edges of the convex hull of `pts`, as index pairs: two points that share two of its planes.
+pub fn point_edges(pts: &[V3]) -> Vec<(usize, usize)> {
+    let planes = hull(pts);
+    let on = |p: V3| -> Vec<usize> { planes.iter().enumerate().filter(|(_, pl)| (dot(pl.n, p) - pl.d).abs() < EPS).map(|(i, _)| i).collect() };
+    let sets: Vec<Vec<usize>> = pts.iter().map(|p| on(*p)).collect();
+    let mut out = Vec::new();
+    for i in 0..pts.len() {
+        for j in i + 1..pts.len() {
+            if sets[i].iter().filter(|k| sets[j].contains(k)).count() >= 2 {
+                out.push((i, j));
+            }
+        }
+    }
+    out
+}
+
+/// Shapes the «Блок» tool can draw besides a plain block.
+pub const SHAPES: [(&str, &str); 4] = [("block", "Блок"), ("wedge", "Клин"), ("cylinder", "Цилиндр"), ("spike", "Пирамида")];
+
+/// Corners of a shape filling the box `lo`..`hi`: a wedge rises towards +y, a cylinder of `sides` stands
+/// in the base's ellipse, a spike has its tip over the middle. Coordinates are whole units.
+pub fn shape_points(shape: &str, lo: V3, hi: V3, sides: u32) -> Option<Vec<V3>> {
+    let (x0, y0, z0, x1, y1, z1) = (lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+    let base = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]];
+    Some(match shape {
+        "block" => base.iter().flat_map(|p| [*p, [p[0], p[1], z1]]).collect(),
+        "wedge" => {
+            let mut v = base.to_vec();
+            v.extend([[x0, y1, z1], [x1, y1, z1]]);
+            v
+        }
+        "spike" => {
+            let mut v = base.to_vec();
+            v.push([((x0 + x1) / 2.0).round(), ((y0 + y1) / 2.0).round(), z1]);
+            v
+        }
+        "cylinder" => {
+            let n = sides.clamp(3, 64) as usize;
+            let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+            let mut ring: Vec<[f64; 2]> = Vec::new();
+            for k in 0..n {
+                // a flat side faces -y, as Hammer starts them
+                let a = std::f64::consts::TAU * (k as f64 + 0.5) / n as f64 - std::f64::consts::FRAC_PI_2;
+                let p = [(cx + rx * a.cos()).round(), (cy + ry * a.sin()).round()];
+                if !ring.iter().any(|q| (q[0] - p[0]).abs() < 0.5 && (q[1] - p[1]).abs() < 0.5) {
+                    ring.push(p);
+                }
+            }
+            if ring.len() < 3 {
+                return None;
+            }
+            ring.iter().flat_map(|p| [[p[0], p[1], z0], [p[0], p[1], z1]]).collect()
+        }
+        _ => return None,
+    })
+}
+
+/// A solid wrapped round `pts`, every side in `material` with texture axes lined up with the world.
+/// None when the points do not span a volume or one of them would not be a corner.
+pub fn solid_from_points(pts: &[V3], material: &str, mut fresh: impl FnMut() -> u64) -> Option<String> {
+    let planes = hull(pts);
+    if planes.len() < 4 {
+        return None;
+    }
+    // a point rounded off its ring onto a neighbour's side would leave a face that vbsp splits
+    if pts.iter().any(|p| planes.iter().filter(|pl| (dot(pl.n, *p) - pl.d).abs() < EPS).count() < 3) {
+        return None;
+    }
+    let mut t = format!("\tsolid\n\t{{\n\t\t\"id\" \"{}\"\n", fresh());
+    for pl in &planes {
+        let [a, b, c] = plane_points(pl, pts)?;
+        let plane = format!("({} {} {}) ({} {} {}) ({} {} {})", num(a[0]), num(a[1]), num(a[2]), num(b[0]), num(b[1]), num(b[2]), num(c[0]), num(c[1]), num(c[2]));
+        let (u, v) = world_axes(pl.n, "0.25", "0.25");
+        t += &format!(
+            "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"{plane}\"\n\t\t\t\"material\" \"{material}\"\n\t\t\t\"uaxis\" \"{u}\"\n\t\t\t\"vaxis\" \"{v}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}\n",
+            fresh()
+        );
+    }
+    t += "\t\teditor\n\t\t{\n\t\t\t\"color\" \"0 180 0\"\n\t\t\t\"visgroupshown\" \"1\"\n\t\t\t\"visgroupautoshown\" \"1\"\n\t\t}\n\t}\n";
+    let solid = brushedit::parse(&t)?;
+    let (faces, _) = brush::solid_faces(&solid);
+    (faces.len() == planes.len() && faces.iter().all(|f| f.verts.len() >= 3)).then_some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +648,26 @@ mod tests {
         assert_eq!((corners(&l).len(), corners(&r).len()), (6, 6));
         assert_eq!(clip(&t, [100.0, 0.0, 0.0], [100.0, 64.0, 0.0], 779, || 5).unwrap_err(), Refusal::Miss);
         assert_eq!(clip(&t, [64.0, 0.0, 0.0], [64.0, 64.0, 0.0], 779, || 5).unwrap_err(), Refusal::Miss);
+    }
+
+    #[test]
+    fn shapes_close() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [128.0, 96.0, 64.0]);
+        let mut n = 0;
+        let mut f = || {
+            n += 1;
+            n
+        };
+        for (shape, sides, faces, cs) in [("block", 8, 6, 8), ("wedge", 8, 5, 6), ("spike", 8, 5, 5), ("cylinder", 8, 10, 16), ("cylinder", 12, 14, 24), ("cylinder", 3, 5, 6)] {
+            let pts = shape_points(shape, lo, hi, sides).unwrap();
+            let t = solid_from_points(&pts, "DEV/DEV_MEASUREGENERIC01B", &mut f).unwrap_or_else(|| panic!("{shape} {sides}"));
+            assert_eq!(brushedit::side_kvs(&t).len(), faces, "{shape} {sides}: {t}");
+            assert_eq!(corners(&t).len(), cs, "{shape} {sides}");
+            for c in corners(&t) {
+                assert!(c.iter().all(|x| (x - x.round()).abs() < 1e-6), "{shape}: whole units {c:?}");
+            }
+        }
+        assert!(shape_points("arch", lo, hi, 8).is_none());
     }
 
     #[test]

@@ -262,6 +262,11 @@ pub struct BrushReq {
     pub material: Option<String>,
     #[serde(default)]
     pub detail: Option<bool>,
+    /// «box»: block, wedge, cylinder or spike, and the cylinder's sides.
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub sides: Option<u32>,
     /// «face_move»: the side and how far along its outward normal.
     #[serde(default)]
     pub side: Option<usize>,
@@ -1407,7 +1412,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let (sid, text, owner) = {
                 let mut ed = world.resource_mut::<Editor>();
-                let text = brushedit::box_solid(a, b, &mat, || ed.doc.alloc_id());
+                let shape = r.shape.as_deref().unwrap_or("block");
+                let text = if shape == "block" {
+                    brushedit::box_solid(a, b, &mat, || ed.doc.alloc_id())
+                } else {
+                    let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+                    let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+                    let pts = crate::reshape::shape_points(shape, lo, hi, r.sides.unwrap_or(8)).ok_or_else(|| format!("box: shape is one of {}", crate::reshape::SHAPES.map(|s| s.0).join(", ")))?;
+                    crate::reshape::solid_from_points(&pts, &mat, || ed.doc.alloc_id()).ok_or("Фигура не вышла: основание слишком мало для стольких сторон")?
+                };
                 let sid = brushedit::key_id(&text).ok_or("box: no id")?;
                 let owner = if r.detail.unwrap_or(true) {
                     SolidOwner::New { id: ed.doc.alloc_id(), kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }
@@ -1416,7 +1429,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 };
                 (sid, text, owner)
             };
-            editor::apply_mixed(world, "Новый блок", Vec::new(), vec![(sid, Some(text), owner)])?;
+            let label = match r.shape.as_deref() {
+                Some(s) if s != "block" => format!("Новый браш: {}", crate::reshape::SHAPES.iter().find(|x| x.0 == s).map_or(s, |x| x.1).to_lowercase()),
+                _ => "Новый блок".to_string(),
+            };
+            editor::apply_mixed(world, &label, Vec::new(), vec![(sid, Some(text), owner)])?;
             select(world, vec![sid], false, Some(sid), None);
             let mut v = info(world)?;
             v["created"] = json!(sid);

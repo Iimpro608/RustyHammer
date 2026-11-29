@@ -120,6 +120,41 @@ pub struct Group {
     pub forget: Vec<String>,
 }
 
+impl Group {
+    /// Text the step holds, about what it costs in memory.
+    pub fn bytes(&self) -> usize {
+        let ent = |e: &Option<Ent>| e.as_ref().map_or(0, |e| e.subs.len() + e.kv.iter().map(|(k, v)| k.len() + v.len() + 48).sum::<usize>());
+        let s = |t: &Option<String>| t.as_ref().map_or(0, |t| t.len());
+        self.changes.iter().map(|c| ent(&c.before) + ent(&c.after) + 32).sum::<usize>() + self.solids.iter().map(|c| s(&c.before) + s(&c.after) + 48).sum::<usize>()
+    }
+}
+
+/// Undo keeps steps until together they pass this; the oldest go first, the newest
+/// [`HISTORY_MIN_STEPS`] always stay. One move of all 1200 Widows Field world brushes holds ~20 MB.
+pub const HISTORY_BYTES: usize = 320 << 20;
+pub const HISTORY_MIN_STEPS: usize = 20;
+
+/// Drops the oldest undo steps over [`HISTORY_BYTES`], and the hide steps counted against them.
+pub fn trim_history(mut h: ResMut<History>, mut hide: ResMut<crate::hidden::HideSteps>, mut seen: Local<(usize, usize)>) {
+    let at = (h.undo.len(), h.redo.len());
+    if *seen == at || !h.is_changed() {
+        return;
+    }
+    let sizes: Vec<usize> = h.undo.iter().map(Group::bytes).collect();
+    let mut total: usize = sizes.iter().sum::<usize>() + h.redo.iter().map(Group::bytes).sum::<usize>();
+    let mut drop = 0;
+    while total > HISTORY_BYTES && h.undo.len() - drop > HISTORY_MIN_STEPS {
+        total -= sizes[drop];
+        drop += 1;
+    }
+    if drop > 0 {
+        h.undo.drain(..drop);
+        hide.forget_oldest(drop);
+        info!("undo: dropped the {drop} oldest steps, {} MB kept", total >> 20);
+    }
+    *seen = (h.undo.len(), h.redo.len());
+}
+
 #[derive(Resource, Default)]
 pub struct History {
     pub undo: Vec<Group>,

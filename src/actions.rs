@@ -1096,7 +1096,8 @@ fn status(world: &mut World) -> Value {
         v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
-        v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
+        v["undo_mb"] = json!(((h.undo.iter().chain(h.redo.iter()).map(crate::editor::Group::bytes).sum::<usize>() as f64) / 1048576.0 * 10.0).round() / 10.0);
+        v["selection"] =json!(sel.ids.iter().take(500).collect::<Vec<_>>());
         v["selection_count"] = json!(sel.ids.len());
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
@@ -1113,7 +1114,7 @@ fn status(world: &mut World) -> Value {
         });
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);

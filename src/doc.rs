@@ -120,11 +120,17 @@ fn solid_spans(block: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// The `id` of a solid block.
+/// The number of an `"id"` line, however key and value are spaced.
+fn line_id(line: &str) -> Option<u64> {
+    match crate::brushedit::kv_parts(line) {
+        Some((_, "id", v, _)) => v.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The `id` of a solid block: its first id line (the sides' ids come after it).
 pub fn solid_id(text: &str) -> Option<u64> {
-    let i = text.find("\"id\" \"")? + 6;
-    let j = text[i..].find('"')? + i;
-    text[i..j].parse().ok()
+    text.lines().find_map(line_id)
 }
 
 pub struct Doc {
@@ -283,14 +289,9 @@ impl Doc {
         let mut slots = BTreeMap::new();
         let mut order = Vec::new();
         let mut pos = 0;
-        let mut max_id = 0u64;
-        for cap in text.match_indices("\"id\" \"") {
-            let s = &text[cap.0 + 6..];
-            if let Some(end) = s.find('"') {
-                if let Ok(n) = s[..end].parse::<u64>() {
-                    max_id = max_id.max(n);
-                }
-            }
+        let max_id = text.lines().filter_map(line_id).max().unwrap_or(0);
+        if max_id == u64::MAX {
+            return Err("в карте id = 18446744073709551615, новым вещам не останется номеров".into());
         }
         let mut solids = BTreeMap::new();
         let mut world_close = None;
@@ -301,7 +302,7 @@ impl Doc {
             pos = r.end;
             let block_owner = match name.as_str() {
                 "world" => Some(SolidOwner::World),
-                "entity" => text[r.clone()].find("\"id\" \"").and_then(|_| solid_id(&text[r.clone()])).map(SolidOwner::Entity),
+                "entity" => solid_id(&text[r.clone()]).map(SolidOwner::Entity),
                 _ => None,
             };
             if let Some(owner) = &block_owner {
@@ -382,6 +383,12 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        // a VMF string has no escapes: a quote or a line break would end it early and break the file
+        if let Some(e) = &ent {
+            if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
+                return Err(format!("«{k}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
+            }
+        }
         match self.slots.get_mut(&id) {
             Some(s) if !s.point => Err(format!("entity {id} is a brush entity and cannot be edited")),
             Some(s) => {
@@ -731,6 +738,25 @@ mod tests {
         assert_eq!(d.render(), SAMPLE);
         assert!(d.is_point(5));
         assert!(!d.is_point(9));
+    }
+
+    #[test]
+    fn tabbed_ids_are_counted() {
+        let t = SAMPLE.replace("\"id\" \"10\"", "\"id\"\t\t\"40\"").replace("\"id\" \"9\"", "\"id\"   \"39\"");
+        let mut d = Doc::from_text("x.vmf".into(), t).unwrap();
+        assert_eq!(d.solid_owner(40), Some(&SolidOwner::Entity(39)));
+        assert_eq!(d.alloc_id(), 41);
+    }
+
+    #[test]
+    fn quotes_and_line_breaks_are_refused() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let mut e = d.get(5).unwrap().clone();
+        e.set("targetname", "a\"b".to_string());
+        assert!(d.put(5, Some(e.clone())).is_err());
+        e.set("targetname", "a\nb".to_string());
+        assert!(d.put(5, Some(e)).is_err());
+        assert_eq!(d.render(), SAMPLE);
     }
 
     #[test]

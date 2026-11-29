@@ -502,6 +502,8 @@ fn main() {
         .init_resource::<Selection>()
         .init_resource::<History>()
         .init_resource::<ViewState>()
+        .init_resource::<work::Finder>()
+        .init_resource::<work::Problems>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
@@ -602,6 +604,8 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     if first {
         app::retarget_autosave(world, &vmf);
     }
+    // an offer was worked out against the map being replaced
+    world.remove_resource::<Restore>();
     let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
@@ -713,6 +717,8 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
+    world.insert_resource(work::Finder::default());
+    world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);
@@ -801,6 +807,7 @@ fn check_autosave(world: &mut World) {
     let ed = world.resource::<editor::Editor>();
     let mut states = Vec::new();
     let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
+    let cur_total = cur.len();
     for (id, e) in auto.points() {
         if ed.doc.get(id) != Some(e) {
             if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
@@ -835,6 +842,13 @@ fn check_autosave(world: &mut World) {
         }
     }
     if states.is_empty() && solids.is_empty() {
+        return;
+    }
+    // ids are only comparable within one generation of the file: an autosave of a rebuilt or another
+    // map would turn into mass deletions and additions by id
+    let (removed, total) = (states.iter().filter(|(_, e)| e.is_none()).count(), cur_total.max(1));
+    if removed * 10 > total || states.len() * 4 > total {
+        wlog!("автокопия {} не от этой карты ({} вещей удалила бы, {} изменила бы из {}): не предлагаю, файл оставлен", file.display(), removed, states.len(), total);
         return;
     }
     let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);

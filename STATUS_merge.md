@@ -1,0 +1,73 @@
+# Integration state, 2026-11-30 night
+
+## Published dev folders (`tools/map-editor/RustyHammer/dev`)
+- `20261130-034442-114f1cf`: batch 4. **current**.
+- `20261130-031809-d0e3ac2`: batch 3. prev.
+- `20261130-022608-312eeea`: batch 2.
+- `20261130-000413-0b7b2b0`: batch 1.
+- Launch: `maps_src/widows_field/build_hammer/open_rusty_hammer.bat` (current) and `open_rusty_hammer_prev.bat` (prev).
+
+## Branch `integration` = 114f1cf (`batch` points at the same commit)
+Batch 3 merges: light 7541146, main fac2468, ux b3961ba, terrain dd675f7, house 3a1165a, world 4c061b9,
+newmap f2b4038, opt 61518fa, app fc84860, assets c662441 (d0e3ac2).
+
+Batch 4 merges: light 910c9ee, house 6a69e4b, ux a55f272, opt 4f4411d, terrain 6d81ec8 + 1869e2d (the last is checks only).
+The published exe is built from a65118d; 114f1cf adds only t7s.py and STATUS_terrain.md.
+- fa1f98f (the app merge before assets) does not compile. Since then, batch work is done on `batch` and
+  `integration` is fast-forwarded only after the build passes.
+- The one tool mechanism is ux's mode rows: one `Cmd::ToolBuild` / `Cmd::ToolTerrain` + `tg.mode_req`. The per-kind
+  Build commands are gone. The Build arm in ui/extra.rs also clears `BuildUi.plain` (house).
+
+## Checks (sandbox, below normal, 1.0)
+Batch 4 (exe a65118d): cargo test 132; review1 4, brush_rt 20, carry 14, rt 18, h6b_hole 11, h6c_adopt 11,
+h6_edit 25, opt_heavy_area 3, t5p 19, t9r 15, assets_a2 29. Smoke open of the published exe: 1.8 s.
+- t7s: 1 FAIL «blur takes the bumps off: roughness 10.85 -> 7.86». This was the check's stroke length (wf-terrain); the fix is in 1869e2d.
+  The rerun result is in `scratchpad/sbmerge/res/t7s_1.0.txt`. If the scratchpad is gone, run t7s first in the morning.
+- ux_lesson_house: 1 FAIL «step 15 counts itself: trees behind the house». It is the foliage step on a new map. Owner: wf-assets.
+
+Batch 3 (d0e3ac2): the suite's fails were t5p, t7s, rt_paint and assets_a2. They ran without a scale argument, and on the
+branches' own exes at 1.0 they all pass. On batch 4 at 1.0, t5p and a2 pass. The cause was frame-counted strokes
+(fixed by terrain 6d81ec8). ux_walk had 2 fails:
+- «hidden:plate:back» on screen (wf-ux);
+- item 7 «Проверка света». This is check timing, not light (wf-light). The fix goes in ux_walk.py on ux: wait on
+  `status.light_check.dark_busy` instead of a frame count.
+
+## Queued, not merged (take in this order)
+- assets 9986f3c (ready, already merged on top of integration d0e3ac2; it includes caf3e0b): B3/B4 build strip, Alt-copy, ux_lift's
+  Alt after the press, and models with prop_data and no allowstatic placed as prop_physics (vbsp used to delete them as statics).
+  Checks: assets_a2, src, b1–b3, altcopy, assets_phys, ux_handles, ux_lift, ux_deck.
+- house d9666db (on top of 6a69e4b; it includes 997420d): default materials come from the game's archives, chosen per map
+  (base hl2/garrysmod; the Widows Field set only for `*widowsfield*`), plus `info` builds `card` separately. Also h7_exact.
+  Checks: h2, h_plinth, h4 + vbsp, h7_exact.
+- ux 81f103c (on top of a55f272): «Обучение» opened from «Как пользоваться» and from «С чего начать»; long titles wrap.
+- main: wf-rust's next merge hash was not delivered.
+
+## Rig notes (scratchpad/sbmerge)
+- `setup_checks.py` builds the check copies; run it without `| Select -Last 1` once, since an assert there leaves stale copies
+  (this happened when house's hlib changed proc.wait to 90).
+- rt.py takes the Python dir as its first argument (`run.ps1 rt.py 1500 '' <py dir>`).
+- `sbmerge/py` currently holds byte copies of the real edits/owner_edits/buildmodes. The sandbox chain with
+  `-threads 6` is in `py_chainS`.
+
+## Python (outside git)
+Applied to the real files on 11-30 at 03:20. The copies from before the write are `tools/map-editor/py_history/*.2026-11-30_before-batch3-chain`
+(edits, owner_edits, hcommon, regen).
+- edits.py 678FB4D8270A → A5D3E9E59E5A. Changes: world_key (sbworld/world_key_patch.py), a status line for world_key,
+  sbopt/to_entity_edits.diff (with `check`), wfedit-app save_speed_edits.py, vpk_index_edits.py.
+- owner_edits.py 9EED8D412338 → 022786F72265. Changes: world_key, sbopt/to_entity_owner_edits.diff.
+- buildmodes.py, hcommon.py and regen.py are unchanged.
+- Proof before the write: the sandbox ran these exact contents (edits differs only by the sandbox `-threads 6` line).
+  review1, opt_fix, brush_rt, carry and rt* all passed. After the write, byte copies of the real files gave review1 4,
+  brush_rt 20, carry 14 and rt 18, all with 0 fails. The batch 4 round trip ran on them too.
+- Not applied. Take them in this order, through `scratchpad/sbmerge/py_chain.ps1 -Out <dir>`, which applies the chain to copies
+  and refuses on the first failed anchor:
+  1. wfedit-app scripts/py/save_speed_hcommon.py → build_hammer/tools/hcommon.py
+  2. save_speed_regen.py → regen.py
+
+     Both are untested in place: hcommon resolves paths from `__file__`, so the sandbox never ran them. Test them
+     in place after a py_history copy.
+  3. sbopt/build_pack.diff → pack.py and sbopt/build_buildmodes.diff → buildmodes.py (opt; check opt_build.py)
+  4. sbassets/pipeline_project_content.patch → pipeline.py (WF_PROJECT_CONTENT)
+
+  There are copies of the patches and the chain script in `tools/map-editor/py_history/pending_2026-11-30/`, in case the scratchpad is cleared.
+  The save_speed scripts live in the wfedit-app worktree.

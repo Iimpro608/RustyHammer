@@ -1,4 +1,4 @@
-"""Codex #16 and the brush-layer item: what a switched-off layer hides is not picked by a 3D click (brushes)
+"""Review #16 and the brush-layer item: what a switched-off layer hides is not picked by a 3D click (brushes)
 or a 2D box (things); the 2D top view draws its own background on a cold cache. Real input."""
 import os, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))

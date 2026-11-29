@@ -1,4 +1,4 @@
-"""review #18: a new brush entity of several solids, with an output, is recorded by edits.py save and replayed by
+"""Review #18: a new brush entity of several solids, with an output, is recorded by edits.py save and replayed by
 owner_edits.apply_text as one entity; a solid added to it in a later save joins it. Scratch copy only."""
 import json, os, re, shutil, subprocess, sys
 SB = r'C:/rh_sandbox'

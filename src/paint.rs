@@ -1,0 +1,510 @@
+//! «Красить»: the terrain textures the map can blend, as a palette of swatches. A Source terrain face shows two
+//! textures (a WorldVertexTransition material: $basetexture and $basetexture2) mixed by per-vertex alpha; a swatch
+//! is one such texture, and painting it onto a face either moves the alpha toward it (it is one of the face's two)
+//! or swaps the face to another blend material of the map that pairs it with the texture already there.
+
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc, Mutex};
+
+use bevy::prelude::*;
+use bevy_egui::egui;
+use serde_json::{json, Value};
+
+/// A blend material of the map: its name as written in the VMF and its two textures (paths under materials/,
+/// without .vtf).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pair {
+    pub mat: String,
+    pub a: String,
+    pub b: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Swatch {
+    pub tex: String,
+    pub name: String,
+    /// Mean colour, 0..1; grey when the texture could not be read.
+    pub rgb: [f32; 3],
+}
+
+#[derive(Resource, Default)]
+pub struct Palette {
+    pub built: bool,
+    pub pairs: Vec<Pair>,
+    pub swatches: Vec<Swatch>,
+}
+
+pub fn add(app: &mut App) {
+    app.init_resource::<Palette>();
+}
+
+fn tex_of(p: &str) -> String {
+    p.trim_start_matches("materials/").trim_end_matches(".vtf").to_ascii_lowercase()
+}
+
+/// A short Russian name from the texture's file name; the file name itself when nothing matches.
+pub fn name_of(tex: &str) -> String {
+    let stem = tex.rsplit('/').next().unwrap_or(tex).to_ascii_lowercase();
+    const WORDS: &[(&str, &str)] = &[
+        ("grass", "трава"),
+        ("moss", "мох"),
+        ("gravel", "гравий"),
+        ("pebble", "галька"),
+        ("sand", "песок"),
+        ("mud", "грязь"),
+        ("clay", "глина"),
+        ("snow", "снег"),
+        ("ash", "пепел"),
+        ("leaf", "листва"),
+        ("leaves", "листва"),
+        ("needle", "хвоя"),
+        ("road", "дорога"),
+        ("path", "тропа"),
+        ("trail", "тропа"),
+        ("cobble", "булыжник"),
+        ("cave", "камень пещеры"),
+        ("cliff", "скала"),
+        ("rock", "камень"),
+        ("stone", "камень"),
+        ("dirt", "земля"),
+        ("soil", "земля"),
+        ("ground", "земля"),
+        ("field", "поле"),
+    ];
+    WORDS.iter().find(|(w, _)| stem.contains(w)).map_or(stem.clone(), |(_, n)| n.to_string())
+}
+
+/// A colour word for an RGBA picture, from its mean colour.
+pub fn tone(px: &[u8]) -> &'static str {
+    let n = (px.len() / 4).max(1) as f64;
+    let mut m = [0.0f64; 3];
+    for p in px.chunks_exact(4) {
+        for k in 0..3 {
+            m[k] += p[k] as f64 / n;
+        }
+    }
+    let (r, g, b) = (m[0], m[1], m[2]);
+    let hi = r.max(g).max(b);
+    let lo = r.min(g).min(b);
+    let sat = if hi > 0.0 { (hi - lo) / hi } else { 0.0 };
+    if sat < 0.12 {
+        return if hi > 150.0 { "светлая" } else if hi < 70.0 { "тёмная" } else { "серая" };
+    }
+    if g >= r && g > b {
+        "зелёная"
+    } else if r > g * 1.25 {
+        "рыжая"
+    } else if hi < 80.0 {
+        "тёмная"
+    } else {
+        "бурая"
+    }
+}
+
+fn names_now(s: &[Swatch]) -> impl Iterator<Item = &str> {
+    s.iter().map(|x| x.name.as_str())
+}
+
+/// The colour word (feminine, as `tone` gives it) agreeing with the noun the name starts with.
+fn agree(name: &str, t: &str) -> String {
+    let noun = name.split(' ').next().unwrap_or(name);
+    let stem = t.trim_end_matches("ая");
+    match noun {
+        "камень" | "гравий" | "мох" | "песок" | "снег" | "пепел" | "булыжник" => format!("{stem}{}", if stem.ends_with('ж') { "ий" } else { "ый" }),
+        "поле" => format!("{stem}ое"),
+        _ => t.to_string(),
+    }
+}
+
+/// Every blend material in the folders the map's terrain materials come from, and the terrain materials themselves.
+pub fn build(world: &mut World) {
+    if world.resource::<Palette>().built {
+        return;
+    }
+    let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+    let used: Vec<String> = world.get_resource::<crate::terrain::Terrain>().map_or(vec![], |t| {
+        let mut n: std::collections::HashMap<String, usize> = Default::default();
+        for p in &t.patches {
+            *n.entry(p.material.to_ascii_uppercase()).or_default() += 1;
+        }
+        let mut v: Vec<(String, usize)> = n.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.into_iter().map(|x| x.0).collect()
+    });
+    let mut names: Vec<String> = used.clone();
+    let mut dirs: Vec<String> = Vec::new();
+    for m in &used {
+        if let Some((d, _)) = m.to_ascii_lowercase().rsplit_once('/') {
+            let d = format!("materials/{d}/");
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    for d in &dirs {
+        for f in vfs.list(d) {
+            if let Some(n) = f.strip_suffix(".vmt") {
+                let n = n.trim_start_matches("materials/").to_ascii_uppercase();
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    for n in names {
+        let d = crate::material::resolve(&vfs, &n);
+        if !d.shader.contains("worldvertextransition") {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (&d.base, &d.base2) {
+            let (a, b) = (tex_of(a), tex_of(b));
+            if a != b {
+                pairs.push(Pair { mat: n, a, b });
+            }
+        }
+    }
+    let mut swatches: Vec<Swatch> = Vec::new();
+    for p in &pairs {
+        for t in [&p.a, &p.b] {
+            if !swatches.iter().any(|s| &s.tex == t) {
+                swatches.push(Swatch { tex: t.clone(), name: name_of(t), rgb: [0.5; 3] });
+            }
+        }
+    }
+    // texture file names are often generic or wrong («grass» that is leaf litter): textures sharing a name are told
+    // apart by their colour, and a numeral is the last resort
+    let mut tones: Vec<Option<&str>> = Vec::new();
+    for s in swatches.iter_mut() {
+        let px = vfs.read(&format!("materials/{}.vtf", s.tex)).and_then(|b| crate::texture::load_small_rgba(&b, 16)).map(|(_, _, px, _)| px);
+        tones.push(px.as_ref().map(|p| tone(p)));
+        if let Some(p) = px {
+            let n = (p.len() / 4).max(1) as f32;
+            let mut m = [0.0f32; 3];
+            for q in p.chunks_exact(4) {
+                for k in 0..3 {
+                    m[k] += q[k] as f32 / 255.0 / n;
+                }
+            }
+            s.rgb = m;
+        }
+    }
+    let names: Vec<String> = swatches.iter().map(|s| s.name.clone()).collect();
+    for (i, s) in swatches.iter_mut().enumerate() {
+        let shared = names.iter().filter(|n| **n == names[i]).count() > 1;
+        if names[i] == "трава" && tones[i].is_some_and(|t| t != "зелёная") {
+            s.name = "лесная подстилка".into();
+        } else if let (true, Some(t)) = (shared, tones[i]) {
+            s.name = format!("{} {}", names[i], agree(&names[i], t));
+        }
+    }
+    for i in 0..swatches.len() {
+        let same = names_now(&swatches[..i]).filter(|n| *n == swatches[i].name || n.strip_prefix(swatches[i].name.as_str()).is_some_and(|r| r.starts_with(' ') && r[1..].parse::<u32>().is_ok())).count();
+        if same > 0 {
+            swatches[i].name = format!("{} {}", swatches[i].name, same + 1);
+        }
+    }
+    let mut p = world.resource_mut::<Palette>();
+    p.pairs = pairs;
+    p.swatches = swatches;
+    p.built = true;
+}
+
+/// What painting swatch `s` does to a face of material `mat` with these alphas.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plan {
+    /// Move the alpha toward this value (0: first texture, 255: second).
+    Alpha(f64),
+    /// Take another blend material first; `flip` turns the alphas over so the kept texture stays where it was.
+    Swap { mat: String, flip: bool, to: f64 },
+    /// Both textures show here and neither may go: ask which one the swatch replaces.
+    Ask { a: String, b: String },
+    /// Nothing to do, with the reason for the owner.
+    No(String),
+}
+
+/// Alpha below this shows only the first texture, above 255 minus it only the second.
+const SHOWS: f64 = 8.0;
+
+pub fn pair_of<'a>(pairs: &'a [Pair], mat: &str) -> Option<&'a Pair> {
+    pairs.iter().find(|p| p.mat.eq_ignore_ascii_case(mat))
+}
+
+/// `allow`: (swatch, texture it may replace) the owner agreed to.
+pub fn plan(pairs: &[Pair], mat: &str, alpha: &[f64], s: &str, allow: &[(String, String)]) -> Plan {
+    let Some(p) = pair_of(pairs, mat) else {
+        return Plan::No(format!("у этой земли нет второй текстуры ({mat})"));
+    };
+    if s == p.a {
+        return Plan::Alpha(0.0);
+    }
+    if s == p.b {
+        return Plan::Alpha(255.0);
+    }
+    let shows_a = alpha.iter().any(|&x| x < 255.0 - SHOWS);
+    let shows_b = alpha.iter().any(|&x| x > SHOWS);
+    let may = |t: &str| allow.iter().any(|(w, r)| w == s && r == t);
+    // the texture that stays
+    let keep = match (shows_a, shows_b) {
+        (true, false) => &p.a,
+        (false, true) => &p.b,
+        _ if may(&p.b) => &p.a,
+        _ if may(&p.a) => &p.b,
+        _ => return Plan::Ask { a: p.a.clone(), b: p.b.clone() },
+    };
+    let Some(q) = pairs.iter().find(|q| (q.a == *keep && q.b == s) || (q.b == *keep && q.a == s)) else {
+        // texture paths: the card shows them by their swatch names
+        return Plan::No(format!("в материалах карты нет смеси «{keep}» и «{s}» — здесь эта текстура не ляжет"));
+    };
+    let was_first = *keep == p.a;
+    let now_first = q.a == *keep;
+    Plan::Swap { mat: q.mat.clone(), flip: was_first != now_first, to: if q.a == s { 0.0 } else { 255.0 } }
+}
+
+/// The texture showing most at the vertex of patch `p` nearest to (x, y): the eyedropper.
+pub fn texture_at(pairs: &[Pair], p: &crate::terrain::Patch, x: f64, y: f64) -> Option<String> {
+    let q = pair_of(pairs, &p.material)?;
+    let k = (0..p.pos.len()).min_by(|&i, &j| {
+        let d = |k: usize| (p.pos[k][0] - x).powi(2) + (p.pos[k][1] - y).powi(2);
+        d(i).total_cmp(&d(j))
+    })?;
+    Some(if p.alpha[k] < 127.5 { q.a.clone() } else { q.b.clone() })
+}
+
+/// The brush text with side `side`'s material set to `mat`.
+pub fn set_material(text: &str, side: usize, mat: &str) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split(nl).map(|l| l.to_string()).collect();
+    let spans = {
+        let v: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
+        crate::disp_make::side_spans(&v)
+    };
+    let Some(s) = spans.get(side) else { return text.to_string() };
+    if s.material.eq_ignore_ascii_case(mat) {
+        return text.to_string();
+    }
+    for l in &mut lines[s.start..=s.end] {
+        if crate::disp_make::kv(l).is_some_and(|(k, _)| k == "material") {
+            let indent = &l[..l.len() - l.trim_start().len()];
+            *l = format!("{indent}\"material\" \"{mat}\"");
+            break;
+        }
+    }
+    lines.join(nl)
+}
+
+/// Swatch pictures, loaded off the main thread from the textures themselves. Shared (cheap to clone) so the brush
+/// settings can carry it into the tool card.
+#[derive(Clone, Default)]
+pub struct Thumbs(Arc<Mutex<ThumbCache>>);
+
+impl std::fmt::Debug for Thumbs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Thumbs")
+    }
+}
+
+type Img = Option<(u32, u32, Vec<u8>)>;
+
+#[derive(Default)]
+struct ThumbCache {
+    vfs: Option<Arc<crate::vfs::Vfs>>,
+    tx: Option<mpsc::Sender<String>>,
+    rx: Option<mpsc::Receiver<(String, Img)>>,
+    have: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl Thumbs {
+    pub fn set_vfs(&self, vfs: Arc<crate::vfs::Vfs>) {
+        if let Ok(mut c) = self.0.lock() {
+            if c.vfs.is_none() {
+                c.vfs = Some(vfs);
+            }
+        }
+    }
+
+    pub fn get(&self, ctx: &egui::Context, tex: &str) -> Option<egui::TextureId> {
+        let mut c = self.0.lock().ok()?;
+        if c.tx.is_none() {
+            let vfs = c.vfs.clone()?;
+            let (tx, rx) = mpsc::channel::<String>();
+            let (btx, brx) = mpsc::channel();
+            std::thread::spawn(move || {
+                while let Ok(t) = rx.recv() {
+                    let img = vfs.read(&format!("materials/{t}.vtf")).and_then(|b| crate::texture::load_small_rgba(&b, 128)).map(|(w, h, px, _)| (w, h, px));
+                    if btx.send((t, img)).is_err() {
+                        break;
+                    }
+                }
+            });
+            c.tx = Some(tx);
+            c.rx = Some(brx);
+        }
+        let got: Vec<(String, Img)> = c.rx.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
+        for (t, img) in got {
+            let h = img.map(|(w, h, px)| ctx.load_texture(format!("swatch:{t}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR));
+            c.have.insert(t, h);
+        }
+        match c.have.get(tex) {
+            Some(h) => h.as_ref().map(|h| h.id()),
+            None => {
+                if let Some(tx) = &c.tx {
+                    let _ = tx.send(tex.to_string());
+                }
+                c.have.insert(tex.to_string(), None);
+                None
+            }
+        }
+    }
+}
+
+/// Fills the swatch list of the brush settings from the palette (once).
+pub fn share(world: &mut World) {
+    if !world.resource::<crate::ui::UiState>().terrain.swatches.is_empty() {
+        return;
+    }
+    build(world);
+    let sw: Vec<(String, String)> = world.resource::<Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
+    let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+    let mut u = world.resource_mut::<crate::ui::UiState>();
+    u.terrain.thumbs.set_vfs(vfs);
+    u.terrain.swatches = sw;
+}
+
+/// The «Красить» part of the tool card: big swatches, soft or hard edge, and the question when a face already
+/// has two textures.
+pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
+    use crate::ui::theme;
+    if t.swatches.is_empty() {
+        ui.label(theme::dim("Наведите кисть на землю — здесь появятся её текстуры"));
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    // four to a row, the name in up to two lines under the picture
+    let side = ((ui.available_width() - 3.0 * 6.0) / 4.0).floor().clamp(56.0, 96.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (i, (tex, name)) in t.swatches.clone().iter().enumerate() {
+            let on = t.swatch.as_deref() == Some(tex.as_str());
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side + 34.0), egui::Sense::click());
+            let img = egui::Rect::from_min_size(r.min, egui::vec2(side, side));
+            match t.thumbs.get(&ctx, tex) {
+                Some(id) => ui.painter().image(id, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE),
+                None => ui.painter().rect_filled(img, 4.0, theme::BG),
+            };
+            let edge = if on { egui::Stroke::new(3.0, theme::ACCENT) } else { egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }) };
+            ui.painter().rect_stroke(img, 4.0, edge, egui::StrokeKind::Inside);
+            let mut job = egui::text::LayoutJob::simple(name.clone(), egui::FontId::proportional(12.5), if on { theme::ACCENT } else { theme::TEXT }, side);
+            job.halign = egui::Align::Center;
+            job.wrap.max_rows = 2;
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(egui::pos2(r.center().x, img.bottom() + 3.0), g, theme::TEXT);
+            theme::mark(&ctx, format!("paint:swatch:{i}"), r);
+            if resp.on_hover_text(format!("Красить: {name}")).clicked() {
+                t.swatch = Some(tex.clone());
+                t.ask = None;
+                t.note = None;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        for (hard, label, mark) in [(false, "Мягкий край", "paint:soft"), (true, "Жёсткий край", "paint:hard")] {
+            let r = ui.selectable_label(t.hard == hard, label);
+            theme::mark(ui.ctx(), mark, r.rect);
+            if r.clicked() {
+                t.hard = hard;
+            }
+        }
+    });
+    if let (Some((a, b)), Some(s)) = (t.ask.clone(), t.swatch.clone()) {
+        let (na, nb, ns) = (name_of_in(t, &a), name_of_in(t, &b), name_of_in(t, &s));
+        ui.colored_label(theme::WARN, format!("Здесь уже две текстуры: {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате земли."));
+        ui.horizontal_wrapped(|ui| {
+            for (tex, label, mark) in [(&a, format!("Вместо «{na}»"), "paint:replace:a"), (&b, format!("Вместо «{nb}»"), "paint:replace:b")] {
+                let r = ui.button(label);
+                theme::mark(ui.ctx(), mark, r.rect);
+                if r.clicked() {
+                    t.allow.retain(|(w, _)| *w != s);
+                    t.allow.push((s.clone(), tex.clone()));
+                    t.ask = None;
+                }
+            }
+            let r = ui.button("Не менять");
+            theme::mark(ui.ctx(), "paint:keep", r.rect);
+            if r.clicked() {
+                t.ask = None;
+            }
+        });
+    } else if let Some(n) = &t.note {
+        let mut n = n.clone();
+        for (tex, name) in &t.swatches {
+            n = n.replace(&format!("«{tex}»"), &format!("«{name}»"));
+        }
+        ui.label(theme::dim(n));
+    }
+    ui.label(theme::dim("Alt+щелчок по земле — взять её текстуру"));
+}
+
+fn name_of_in(t: &crate::sculpt::SculptUi, tex: &str) -> String {
+    t.swatches.iter().find(|(x, _)| x == tex).map_or_else(|| name_of(tex), |(_, n)| n.clone())
+}
+
+pub fn report(world: &World) -> Value {
+    let p = world.resource::<Palette>();
+    json!({
+        "pairs": p.pairs.iter().map(|x| json!([x.mat, x.a, x.b])).collect::<Vec<_>>(),
+        "swatches": p.swatches.iter().map(|s| json!([s.tex, s.name])).collect::<Vec<_>>(),
+    })
+}
+
+pub fn op(world: &mut World, r: &crate::disp_make::DispReq) -> crate::actions::ActionResult {
+    match r.op.as_str() {
+        "palette" => {
+            build(world);
+            Ok(report(world))
+        }
+        o => Err(format!("unknown paint op {o}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs() -> Vec<Pair> {
+        let p = |m: &str, a: &str, b: &str| Pair { mat: m.into(), a: a.into(), b: b.into() };
+        vec![p("FIELD_G", "dirt", "ground"), p("FOREST_G", "grass", "ground"), p("ROCK_G", "rock", "ground")]
+    }
+
+    #[test]
+    fn plans() {
+        let ps = pairs();
+        assert_eq!(plan(&ps, "field_g", &[0.0, 0.0], "ground", &[]), Plan::Alpha(255.0));
+        // only the ground shows: grass takes the dirt's place, alphas stay
+        assert_eq!(plan(&ps, "FIELD_G", &[255.0, 250.0], "grass", &[]), Plan::Swap { mat: "FOREST_G".into(), flip: false, to: 0.0 });
+        // only the dirt shows: there is no dirt + grass blend
+        assert!(matches!(plan(&ps, "FIELD_G", &[0.0, 3.0], "grass", &[]), Plan::No(_)));
+        // both show: ask, then follow the answer
+        assert_eq!(plan(&ps, "FIELD_G", &[0.0, 255.0], "rock", &[]), Plan::Ask { a: "dirt".into(), b: "ground".into() });
+        assert_eq!(plan(&ps, "FIELD_G", &[0.0, 255.0], "rock", &[("rock".into(), "dirt".into())]), Plan::Swap { mat: "ROCK_G".into(), flip: false, to: 0.0 });
+        assert!(matches!(plan(&ps, "NOPE", &[0.0], "rock", &[]), Plan::No(_)));
+    }
+
+    #[test]
+    fn colour_words() {
+        assert_eq!(agree("камень", "серая"), "серый");
+        assert_eq!(agree("камень пещеры", "рыжая"), "рыжий");
+        assert_eq!(agree("поле", "бурая"), "бурое");
+        assert_eq!(agree("земля", "зелёная"), "зелёная");
+        assert_eq!(tone(&[40, 120, 30, 255]), "зелёная");
+        assert_eq!(tone(&[128, 128, 126, 255]), "серая");
+    }
+
+    #[test]
+    fn material_line() {
+        let t = "\tsolid\n\t{\n\t\t\"id\" \"1\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"2\"\n\t\t\t\"plane\" \"(0 0 0) (1 0 0) (1 1 0)\"\n\t\t\t\"material\" \"A/B\"\n\t\t}\n\t}";
+        let n = set_material(t, 0, "C/D");
+        assert_eq!(n, t.replace("A/B", "C/D"));
+        assert_eq!(set_material(&n, 0, "c/d"), n);
+    }
+}

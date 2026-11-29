@@ -33,14 +33,17 @@ def fresh(cam=CAM):
 
 
 def find_prop(cls='prop_static'):
-    for fy in (0.55, 0.65, 0.45, 0.75, 0.35):
-        for fx in (0.25, 0.3, 0.2, 0.6, 0.75, 0.85, 0.4, 0.5):
-            p = vp(fx, fy)
-            e.inp({'move': p}, frames=4)
-            for i in e.ui().get('hover_ids') or []:
-                ent = e.ent(i)
-                if ent and ent.get('class', '') == cls and 'tree' in (ent.get('model') or ''):
-                    return p, i
+    # models stream in after the camera jumps: hovering finds nothing until they are drawn
+    for _ in range(4):
+        for fy in (0.55, 0.65, 0.45, 0.75, 0.35):
+            for fx in (0.25, 0.3, 0.2, 0.6, 0.75, 0.85, 0.4, 0.5):
+                p = vp(fx, fy)
+                e.inp({'move': p}, frames=4)
+                for i in e.ui().get('hover_ids') or []:
+                    ent = e.ent(i)
+                    if ent and ent.get('class', '') == cls and 'tree' in (ent.get('model') or ''):
+                        return p, i
+        e.settle(60)
     return None, None
 
 
@@ -103,6 +106,14 @@ p, pid = find_prop()
 if pid:
     e.call(cmd='settings', set={'handle_size': 2.0})
     e.click(p)
+    # the Z arrow wins over the thing along all of its drawn length (lifting is never out of reach):
+    # the click spot is taken off it
+    for dx, dy in ((0, 0), (40, 0), (-40, 0), (0, 40), (60, 30), (-60, 30), (0, -40)):
+        q = [p[0] + dx, p[1] + dy]
+        e.inp({'move': q}, frames=3)
+        if e.ui()['handles'].get('hover') is None and pid in (e.ui().get('hover_ids') or []):
+            p = q
+            break
     o0 = e.ent(pid)['origin']
     e.drag(p, [p[0] + 100, p[1] + 30], frames=12)
     o1 = e.ent(pid)['origin']
@@ -206,19 +217,24 @@ c0 = e.ui()['handles']['centre'] or vp(0.6, 0.5)
 e.call(cmd='select', clear=True)
 e.settle(4)
 stack = None
-for dy in range(-10, -200, -8):
-    for dx in (0, -6, 6):
-        q = [c0[0] + dx, c0[1] + dy]
-        e.inp({'move': q}, frames=3)
-        ids = e.ui().get('hover_ids') or []
-        if len(ids) > 1:
-            # the press a little right and below must land on the same thing
-            e.inp({'move': [q[0] + 30, q[1] + 22]}, frames=3)
-            if (e.ui().get('hover_ids') or [None])[0] == ids[0]:
-                stack = q
-                break
+for _ in range(4):
+    for dy in range(-10, -200, -8):
+        for dx in (0, -6, 6):
+            q = [c0[0] + dx, c0[1] + dy]
+            e.inp({'move': q}, frames=3)
+            ids = e.ui().get('hover_ids') or []
+            if len(ids) > 1:
+                # the press a little right and below must land on the same thing
+                e.inp({'move': [q[0] + 30, q[1] + 22]}, frames=3)
+                if (e.ui().get('hover_ids') or [None])[0] == ids[0]:
+                    stack = q
+                    break
+        if stack:
+            break
     if stack:
         break
+    # the just-placed model may not be drawn yet
+    e.settle(60)
 e.check(stack is not None, f'29 a spot with several things under it {stack}')
 if stack:
     e.click(stack)

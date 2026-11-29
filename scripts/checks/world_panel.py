@@ -1,0 +1,196 @@
+"""«Мир»: the atmosphere panel on a sandbox copy of Widows Field, driven by real input.
+
+Opens the panel from the «Свет» row, reads what the map has, then by mouse: a weather preset, the moon
+dragged on the sky dome, the fog's far edge dragged, another sky picked, «Весь мир» there and back. Each
+change must land in the entity (or world) keys, show in the 3D view's light at once, be one undo step,
+and undo all the way back to the file byte for byte. The save goes through edits.py into a sandbox owner
+edits file; owner_edits.apply_text must replay it onto the generator base, and the saved map must open
+again with the same atmosphere. Run at UI scale 1.0 and 1.5 (argument), window shots under sbworld/shots.
+usage: world_panel.py [scale]"""
+import json, os, shutil, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from worldlib import *
+
+scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+tag = f'wp{int(scale * 10)}'
+fresh_sandbox()
+install_copy()
+orig_text = open(EDIT, encoding='utf-8').read()
+orig_bytes = open(EDIT, 'rb').read()
+
+ed = Ed(tag, EDIT, scale)
+try:
+    ed.wait_loaded()
+    time.sleep(1)
+    info0 = ed.world(op='info')
+    check(info0['sky'] == 'widowsfield_overcast', f'sky read from worldspawn: {info0["sky"]}')
+    present = {p['code']: p['present'] for p in info0['parts']}
+    check(present['moon'] and present['fog'] and present['disc'] and present['shadow'] and present['sky3d'], f'moon, fog, disc, shadows, 3D sky found: {present}')
+    check(not present['tint'], 'color_correction reported missing')
+    check(part(info0, 'sound')['count'] > 100, f'soundscapes counted: {part(info0, "sound")["count"]}')
+    check(not info0['open'], 'panel closed at start')
+
+    # open it the way the owner does: key 4 opens «Свет», then the «Мир» tile
+    ed.key('4')
+    check(ed.rect('tool:Мир') is not None, 'the «Мир» tile is in the «Свет» row')
+    ed.click('tool:Мир', frames=10)
+    info = ed.world(op='info')
+    check(info['open'] and ed.rect('world:window') is not None, 'the tile opens the «Мир» window')
+    st = ed.call(cmd='status')
+    check(bool(st['env'].get('fog')), f'opening the panel brings night and fog into the view: {st["env"].get("fog")}')
+    ed.shot('open')
+
+    # preset tile
+    ed.click('world:preset:dead_night', frames=10)
+    info = ed.world(op='info')
+    le, fog = keys(info, 'moon'), keys(info, 'fog')
+    check(le.get('_light') == '90 100 130 70' and fog.get('fogcolor') == '14 16 22', f'«Глухая ночь» sets moon and fog: {le.get("_light")} / {fog.get("fogcolor")}')
+    st = ed.call(cmd='status')
+    check(st['env'].get('fog', {}).get('color') == [14, 16, 22], f'the 3D view fog follows at once: {st["env"].get("fog")}')
+    check(st['env'].get('moon') == [90, 100, 130, 70], f'the 3D view moon follows at once: {st["env"].get("moon")}')
+    ed.shot('preset_dead_night')
+    ed.key('z', ctrl=True)
+    info = ed.world(op='info')
+    check(keys(info, 'moon') == keys(info0, 'moon') and keys(info, 'fog') == keys(info0, 'fog') and keys(info, 'disc') == keys(info0, 'disc'), 'one Ctrl+Z takes the whole preset back')
+    ed.key('y', ctrl=True)
+    check(keys(ed.world(op='info'), 'fog').get('fogcolor') == '14 16 22', 'Ctrl+Y brings it again')
+    ed.key('z', ctrl=True)
+
+    # the moon on the sky dome
+    h0, b0 = info0['moon']['height'], info0['moon']['bearing']
+    r = ed.reveal('world:dome')
+    cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+    rad = (r[2] - r[0]) / 2 - 12 * scale
+    # from the middle towards the east rim: low in the east
+    ed.drag((cx, cy), (cx + rad * 0.8, cy), steps=10)
+    info = ed.world(op='info')
+    h1, b1 = info['moon']['height'], info['moon']['bearing']
+    check(abs(b1 - 0) < 6 or abs(b1 - 360) < 6, f'moon dragged to the east: bearing {b1:.1f}')
+    check(10 < h1 < 30, f'moon dragged low: height {h1:.1f}')
+    le, sun, sh = keys(info, 'moon'), keys(info, 'disc'), keys(info, 'shadow')
+    yaw = float(le['angles'].split()[1])
+    check(abs(float(sun['angles'].split()[1]) - yaw) < 0.01 and abs(float(sh['angles'].split()[1]) - yaw) < 0.01, f'disc and shadows turned with the light: {le["angles"]} / {sun["angles"]} / {sh["angles"]}')
+    check(abs(float(le['pitch']) + h1) < 0.2 and abs(float(sh['angles'].split()[0]) - h1) < 0.2, f'heights agree: pitch {le["pitch"]}, shadow {sh["angles"]}')
+    st = ed.call(cmd='status')
+    d = st['env'].get('moon_dir_source')
+    check(d is not None and d[0] > 0.8, f'the 3D view moon now shines from the east: {d}')
+    ed.shot('moon_east')
+    ed.key('z', ctrl=True)
+    info = ed.world(op='info')
+    check(keys(info, 'moon') == keys(info0, 'moon') and keys(info, 'shadow') == keys(info0, 'shadow'), 'the whole drag is one undo step')
+
+    # fog far edge, dragged to the left end
+    r = ed.reveal('world:fog_end')
+    y = (r[1] + r[3]) / 2
+    ed.drag((r[0] + (r[2] - r[0]) * 0.6, y), (r[0] + 4, y), steps=8)
+    info = ed.world(op='info')
+    e1 = float(keys(info, 'fog')['fogend'])
+    check(e1 < float(keys(info0, 'fog')['fogend']) * 0.6, f'fog drawn in close: fogend {e1}')
+    st = ed.call(cmd='status')
+    check(abs(st['env'].get('fog', {}).get('end', 0) - e1) < 1, f'the 3D view fog end follows: {st["env"].get("fog")}')
+    ed.shot('fog_close')
+    ed.key('z', ctrl=True)
+    check(keys(ed.world(op='info'), 'fog') == keys(info0, 'fog'), 'the fog drag is one undo step')
+
+    # another sky from the pictures
+    ed.click('world:sky_pick', frames=10)
+    skies = ed.world(op='skies')
+    other = 'widowsfield_night' if 'widowsfield_night' in skies else next((s for s in skies if s != 'widowsfield_overcast'), None)
+    check(other is not None, f'skies of the game content listed: {len(skies)}')
+    for _ in range(40):
+        ed.settle(4)
+        if ed.reveal(f'world:sky:{other}'):
+            break
+    ed.shot('sky_pick')
+    if other:
+        ed.click(f'world:sky:{other}', frames=12)
+        info = ed.world(op='info')
+        check(info['sky'] == other, f'sky changed to {other}: {info["sky"]}')
+        st = ed.call(cmd='status')
+        check(st['env'].get('sky') is True, f'the new sky is drawn: {st["env"].get("sky")}')
+        ed.shot('sky_new')
+        ed.key('z', ctrl=True)
+        check(ed.world(op='info')['sky'] == 'widowsfield_overcast', 'the sky change is one undo step')
+
+    # «Весь мир» and back
+    cam0 = ed.call(cmd='camera')
+    ed.click('world:overview', frames=10)
+    cam1 = ed.call(cmd='camera')
+    st = ed.call(cmd='status')
+    check(cam1['pos'][2] > cam0['pos'][2] + 3000, f'«Весь мир» flies up: {cam0["pos"]} -> {cam1["pos"]}')
+    check(not st['env'].get('fog'), f'fog off over the whole map: {st["env"].get("fog")}')
+    ed.shot('whole_world')
+    ed.click('world:overview', frames=10)
+    cam2 = ed.call(cmd='camera')
+    st = ed.call(cmd='status')
+    check(all(abs(a - b) < 1 for a, b in zip(cam2['pos'], cam0['pos'])), f'and back to the same place: {cam2["pos"]}')
+    check(bool(st['env'].get('fog')), 'fog back after it')
+
+    # everything undone: the file comes out byte for byte
+    copy = W + '/maps/undone.vmf'
+    ed.call(cmd='save', path=copy)
+    check(open(copy, 'rb').read() == orig_bytes, 'after undoing every change the map saves byte for byte as it was')
+
+    # final edits to keep: a preset, the moon moved, another sky, then Ctrl+S (records through edits.py)
+    ed.click('world:preset:misty_morning', frames=10)
+    r = ed.reveal('world:dome')
+    cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+    ed.drag((cx, cy), (cx, cy - rad * 0.5), steps=8)
+    if other:
+        ed.click(f'world:sky:{other}', frames=12)
+    want = ed.world(op='info')
+    ed.key('s', ctrl=True, frames=30)
+    for _ in range(120):
+        if os.path.exists(W + '/owner_edits.json') and not ed.call(cmd='status').get('unsaved'):
+            break
+        time.sleep(0.5)
+    time.sleep(2)
+    ed.shot('saved')
+finally:
+    ed.stop()
+
+saved = open(EDIT, encoding='utf-8').read()
+check(f'"skyname" "{want["sky"]}"' in saved, f'saved file has the new sky {want["sky"]}')
+check('"_light" "220 210 190 260"' in saved and '"fogcolor" "150 155 160"' in saved, 'saved file has the preset keys')
+data = json.load(open(W + '/owner_edits.json', encoding='utf-8'))
+ops = {}
+for x in data['edits']:
+    ops[x['op']] = ops.get(x['op'], 0) + 1
+check(ops.get('change', 0) >= 4, f'edits.py recorded the atmosphere entities as changes: {ops}')
+
+sys.path[:0] = [GEN, TOOLS]
+import owner_edits as OE
+base = open(W + '/base/rp_widowsfield_a1.gen.vmf', encoding='utf-8').read()
+out, rep = OE.apply_text(base, data['edits'])
+check(not rep.get('stale'), f'nothing stale on replay: {rep.get("stale")}')
+
+
+def atmos(text):
+    got = {}
+    for name, raw in OE.split_top(text):
+        if name == 'world':
+            got['sky'] = OE.parse_entity(raw).get('skyname')
+        elif name == 'entity':
+            e = OE.parse_entity(raw)
+            c = e.get('classname')
+            if c in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control'):
+                got[c] = sorted((a, b) for a, b in e.kv if a not in ('id', OE.MARK))
+    return got
+
+
+a, b = atmos(out), atmos(saved)
+for k in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control'):
+    check(a.get(k) == b.get(k), f'replay gives the saved {k}')
+check(a.get('sky') == b.get('sky'), f'replay gives the saved sky: {a.get("sky")} vs {b.get("sky")}')
+RP = W + '/maps/world_replay.vmf'
+open(RP, 'w', encoding='utf-8', newline='\n').write(out)
+
+# the saved map opens again with the same atmosphere
+ed = Ed(tag + 'b', EDIT, scale)
+try:
+    ed.wait_loaded()
+    again = ed.world(op='info')
+    check(again['sky'] == want['sky'] and all(keys(again, c) == keys(want, c) for c in ('moon', 'fog', 'disc', 'shadow')), 'reopened map has the same sky, moon, fog, disc and shadows')
+finally:
+    ed.stop()
+done()

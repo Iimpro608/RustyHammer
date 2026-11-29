@@ -133,12 +133,47 @@ pub fn hover(world: &mut World) {
 }
 
 /// The label next to the cursor, when no thing is under it.
-pub fn label(mut contexts: EguiContexts, u: Res<UiState>, h: Res<SurfaceHover>, view: Res<crate::terrain::TerrainView>, mut actions: ResMut<crate::actions::Actions>) -> Result {
+pub fn label(
+    mut contexts: EguiContexts,
+    mut u: ResMut<UiState>,
+    h: Res<SurfaceHover>,
+    mut wd: ResMut<crate::water::WaterDraw>,
+    view: Res<crate::terrain::TerrainView>,
+    stroke: Res<crate::sculpt::Stroke>,
+    brushes: Option<Res<crate::brushes::Brushes>>,
+    mut actions: ResMut<crate::actions::Actions>,
+    mut td: ResMut<crate::disp_new::TerrainDraw>,
+    disp: Res<crate::disp_make::DispUi>,
+) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
+    if let Some(b) = &brushes {
+        crate::disp_stale::modal(&ctx, b, &mut actions);
+    }
     if actions.ui_report.is_object() {
+        let t = &u.terrain;
+        actions.ui_report["terrain_tool"] = serde_json::json!({
+            "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow,
+            "paint_second": t.paint_second, "pair": t.pair.as_ref().map(|p| serde_json::json!([p.1, p.2])),
+            "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
+            "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "allow": t.allow, "note": t.note, "auto_roles": t.auto_roles,
+        });
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
         actions.ui_report["surface_label"] = serde_json::json!(false);
+        actions.ui_report["terrain_new"] = serde_json::json!({"drawing": td.armed, "start": td.start, "cur": td.cur, "rect": td.rect, "last": td.last, "overlap": td.overlap});
+        actions.ui_report["water_draw"] = serde_json::json!({"drawing": wd.armed, "start": wd.start, "cur": wd.cur, "depth": wd.depth, "level": wd.level, "rim": wd.rim, "last": wd.last});
+    }
+    if std::mem::take(&mut u.terrain.create_terrain) {
+        actions.push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+    }
+    if std::mem::take(&mut u.terrain.create_water) {
+        actions.push(crate::actions::Action::Water(crate::water::WaterReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+    }
+    let vr = u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / u.zoom).to_pos2(), (v.max.to_vec2() / u.zoom).to_pos2()));
+    crate::water::overlay(&ctx, &mut wd, &mut actions, vr);
+    crate::disp_new::overlay(&ctx, &mut td, disp.power, &mut actions, vr);
+    if wd.armed || td.armed {
+        return Ok(());
     }
     if !u.overlay.hover.is_empty() || u.overlay.pick.is_some() || u.over_ui {
         return Ok(());
@@ -161,6 +196,82 @@ pub fn label(mut contexts: EguiContexts, u: Res<UiState>, h: Res<SurfaceHover>, 
         actions.ui_report["surface_label"] = serde_json::json!(true);
     }
     Ok(())
+}
+
+/// The card of the «Рельеф» tool above the panel.
+pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
+    use crate::sculpt::{Brush, RADIUS, STRENGTH};
+    theme::section(ui, "Кисть «Рельеф»");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for b in Brush::ALL {
+            let r = theme::chip(ui, &u.icons, None, b.label(), None, u.terrain.brush == b).on_hover_text(b.tip());
+            theme::mark(ui.ctx(), format!("terrain:brush:{}", b.code()), r.rect);
+            if r.clicked() {
+                u.terrain.brush = b;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    egui::Grid::new("terrain_brush").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Радиус"));
+        let r = ui.add(egui::DragValue::new(&mut u.terrain.radius).range(RADIUS).speed(4.0).suffix(" ед.")).on_hover_text("Колесо над картой");
+        theme::mark(ui.ctx(), "terrain:radius", r.rect);
+        ui.end_row();
+        ui.label(super::kb("Сила"));
+        let r = ui.add(egui::Slider::new(&mut u.terrain.strength, STRENGTH).step_by(1.0)).on_hover_text("Shift+колесо над картой");
+        theme::mark(ui.ctx(), "terrain:strength", r.rect);
+        ui.end_row();
+    });
+    if u.terrain.brush == Brush::Paint {
+        ui.add_space(2.0);
+        crate::paint::card(ui, &mut u.terrain);
+    }
+    if u.terrain.brush == Brush::Auto {
+        ui.add_space(2.0);
+        let planned = u.terrain.auto_planned;
+        crate::autopaint::card(ui, &mut u.terrain, planned);
+    }
+    if u.terrain.brush == Brush::Paint && u.terrain.swatch.is_none() {
+        match &u.terrain.pair {
+            Some((_, a, Some(b))) => {
+                let (a, b) = (a.clone(), b.clone());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    let r = theme::chip(ui, &u.icons, None, &format!("к «{a}»"), None, !u.terrain.paint_second).on_hover_text("Красить первой текстурой участка");
+                    theme::mark(ui.ctx(), "terrain:paint:first", r.rect);
+                    if r.clicked() {
+                        u.terrain.paint_second = false;
+                    }
+                    let r = theme::chip(ui, &u.icons, None, &format!("к «{b}»"), None, u.terrain.paint_second).on_hover_text("Красить второй текстурой участка");
+                    theme::mark(ui.ctx(), "terrain:paint:second", r.rect);
+                    if r.clicked() {
+                        u.terrain.paint_second = true;
+                    }
+                });
+            }
+            Some((_, a, None)) => {
+                ui.colored_label(theme::WARN, format!("Здесь одна текстура («{a}») — смешивать не с чем"));
+            }
+            None => {
+                ui.label(super::kb("Наведите кисть на землю — здесь появятся её две текстуры"));
+            }
+        }
+    }
+    let r = ui.checkbox(&mut u.terrain.follow, "вещи идут за землёй").on_hover_text("То, что стояло на изменённой земле, поднимается и опускается вместе с ней");
+    theme::mark(ui.ctx(), "terrain:follow", r.rect);
+    ui.label(super::kb("Мазок — один шаг отмены · Shift — сгладить"));
+    ui.add_space(6.0);
+    let n = ui.button("Новый рельеф…").on_hover_text("Нарисовать прямоугольник новой земли, которую можно лепить");
+    theme::mark(ui.ctx(), "terrain:new", n.rect);
+    if n.clicked() {
+        u.terrain.create_terrain = true;
+    }
+    let b = ui.button("Создать воду…").on_hover_text("Нарисовать озеро или пруд прямоугольником на земле");
+    theme::mark(ui.ctx(), "terrain:water", b.rect);
+    if b.clicked() {
+        u.terrain.create_water = true;
+    }
 }
 
 pub fn kind_tint(k: Kind) -> egui::Color32 {

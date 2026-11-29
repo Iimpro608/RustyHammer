@@ -23,6 +23,10 @@ pub struct Settings {
     pub draw_distance: f32,
     /// Trees and bushes beyond this are not drawn; 0 — all.
     pub foliage_distance: f32,
+    /// Picture preset last picked, index into PRESETS plus one; 0 — none picked.
+    pub preset: u8,
+    /// The first-start pick of the preset is done, or a preset was picked by hand before it.
+    pub preset_auto: bool,
     pub mouse_sens: f32,
     pub invert_y: bool,
     /// Flying speed at start, units per second.
@@ -80,6 +84,8 @@ impl Default for Settings {
             background_fps: 15,
             draw_distance: 60000.0,
             foliage_distance: 0.0,
+            preset: 0,
+            preset_auto: false,
             mouse_sens: 1.0,
             invert_y: false,
             fly_speed: 600.0,
@@ -111,7 +117,33 @@ impl Default for Settings {
     }
 }
 
+/// Writes beside the target and renames over it, so a failed write leaves the old file whole.
+pub fn write_atomic(f: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let tmp = f.with_extension("tmp-write");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, f).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", f.display())
+    })
+}
+
 pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
+
+/// Picture presets: name, draw distance, trees and bushes up to (0 — all), shadow setting of
+/// «Как в игре (быстро)» (index into `lit::QUALITY`).
+pub const PRESETS: [(&str, f32, f32, usize); 3] = [("Низко", 20000.0, 3000.0, 0), ("Средне", 40000.0, 6000.0, 1), ("Высоко", 60000.0, 0.0, 2)];
+
+impl Settings {
+    /// The preset whose figures the settings still have.
+    pub fn preset_on(&self) -> Option<usize> {
+        let i = (self.preset as usize).checked_sub(1)?;
+        let p = PRESETS.get(i)?;
+        (self.draw_distance == p.1 && self.foliage_distance == p.2).then_some(i)
+    }
+}
 
 pub fn file() -> PathBuf {
     std::env::var_os("WF_SETTINGS").map(PathBuf::from).unwrap_or_else(|| crate::catalog::cache_dir().join("settings.json"))
@@ -122,12 +154,8 @@ impl Settings {
         std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped()
     }
 
-    pub fn save(&self) {
-        let f = file();
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(&f, serde_json::to_string_pretty(self).unwrap_or_default());
+    pub fn save(&self) -> Result<(), String> {
+        write_atomic(&file(), &serde_json::to_string_pretty(self).unwrap_or_default())
     }
 
     pub fn clamped(mut self) -> Settings {
@@ -179,6 +207,9 @@ pub fn apply(
     mut view: ResMut<ViewState>,
     mut ctl: ResMut<CamCtl>,
     mut autosave: ResMut<Autosave>,
+    mut brush: Option<ResMut<crate::brushes::BrushSel>>,
+    mut brushes: Option<ResMut<crate::brushes::Brushes>>,
+    lit: Option<ResMut<crate::lit::Lit>>,
 ) {
     let first = last.is_none();
     if !first && last.as_ref() == Some(&*set) {
@@ -203,18 +234,113 @@ pub fn apply(
     if first || prev.fly_speed != set.fly_speed {
         ctl.speed = set.fly_speed;
     }
+    // a preset sets the light's shadows once when picked; the light panel may change them after
+    if !first && prev.preset != set.preset {
+        if let (Some(mut lit), Some(p)) = (lit, (set.preset as usize).checked_sub(1).and_then(|i| PRESETS.get(i))) {
+            lit.set_quality(p.3);
+        }
+    }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
+    if !first && prev.take_along != set.take_along {
+        if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
+            b.take_along = set.take_along;
+            if let Some(bs) = brushes.as_mut() {
+                bs.rev += 1;
+            }
+        }
+    }
     if !first {
-        set.save();
+        if let Err(e) = set.save() {
+            warn!("settings not saved: {e}");
+        }
     }
     *last = Some(set.clone());
+}
+
+/// True while the first-start preset pick counts frames; keeps the editor drawing.
+pub static PICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Below this at Средне the first start falls back to Низко; 50 leaves room for 60 Hz vsync.
+const PICK_MIN_FPS: f32 = 50.0;
+
+#[derive(Default)]
+pub struct Pick {
+    from: Option<Instant>,
+    last: Option<Instant>,
+    frames: Vec<f32>,
+}
+
+/// First start: Средне, then 2 seconds of frames once the map is up; a machine whose median frame
+/// is slower than PICK_MIN_FPS there gets Низко (the median, so a stray hitch does not decide it). Высоко is never picked by itself: «Как в игре (быстро)» at Высоко
+/// costs several times Средне. Rigs with a fixed light quality or a hidden window are left alone
+/// unless WF_AUTO_PRESET=1.
+pub fn auto_preset(
+    mut st: Local<Pick>,
+    mut set: ResMut<Settings>,
+    loaded: Res<crate::Loaded>,
+    lit: Option<Res<crate::lit::Lit>>,
+    win: Query<&Window, With<PrimaryWindow>>,
+) {
+    use std::sync::atomic::Ordering;
+    if set.preset_auto {
+        return;
+    }
+    let allowed = match std::env::var("WF_AUTO_PRESET").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => std::env::var_os("WF_LIGHT_QUALITY").is_none() && win.single().is_ok_and(|w| w.visible),
+    };
+    if !allowed {
+        return;
+    }
+    if set.preset != 0 && st.from.is_none() {
+        set.preset_auto = true;
+        return;
+    }
+    let Some(at) = loaded.at else { return };
+    if !loaded.done || at.elapsed() < Duration::from_secs(1) || lit.as_ref().is_some_and(|l| l.busy()) {
+        return;
+    }
+    let Some(from) = st.from else {
+        let p = PRESETS[1];
+        set.preset = 2;
+        set.draw_distance = p.1;
+        set.foliage_distance = p.2;
+        st.from = Some(Instant::now() + Duration::from_millis(500));
+        PICKING.store(true, Ordering::Relaxed);
+        return;
+    };
+    if Instant::now() < from {
+        return;
+    }
+    let now = Instant::now();
+    if let Some(t) = st.last.replace(now) {
+        st.frames.push(now.duration_since(t).as_secs_f32());
+    }
+    if from.elapsed() < Duration::from_secs(2) || st.frames.is_empty() {
+        return;
+    }
+    st.frames.sort_by(f32::total_cmp);
+    let fps = 1.0 / st.frames[st.frames.len() / 2].max(1e-4);
+    let min = std::env::var("WF_AUTO_PRESET_MIN_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(PICK_MIN_FPS);
+    if fps < min {
+        let p = PRESETS[0];
+        set.preset = 1;
+        set.draw_distance = p.1;
+        set.foliage_distance = p.2;
+    }
+    set.preset_auto = true;
+    PICKING.store(false, Ordering::Relaxed);
+    info!("first-start preset: {} at {fps:.0} fps", PRESETS[set.preset as usize - 1].0);
 }
 
 /// Sleeps out the rest of the frame when a limit is set: in front the FPS limit, behind other windows
 /// or minimised the background one.
 pub fn limit(set: Res<Settings>, win: Query<&Window, With<PrimaryWindow>>, mut last: Local<Option<Instant>>) {
     let focused = win.single().map(|w| w.focused).unwrap_or(true);
-    let fps = if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit };
+    // the first-start pick measures the machine, not the limit
+    let picking = PICKING.load(std::sync::atomic::Ordering::Relaxed);
+    let fps = if picking { 0 } else if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit };
     let now = Instant::now();
     if fps > 0 {
         if let Some(t) = *last {

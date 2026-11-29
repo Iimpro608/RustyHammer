@@ -175,6 +175,13 @@ class Run:
         self.e.settle(10)
 
     def frame(self, name):
+        # the pointer left on the light bar keeps its tooltip over the compared area
+        v = self.e.ui().get('view_rect') or [88, 38, 1246, 872]
+        self.e.inp({'move': [v[0] + 4, v[1] + 4]}, frames=3)
+        # a refusal (night in a game view) shows a notice over the view for 4 s
+        t0 = time.time()
+        while self.e.rect('toast') and time.time() - t0 < 6:
+            time.sleep(0.5)
         self.settle()
         p = self.e.shot(name)
         return p, np.asarray(Image.open(p).convert('RGB')).astype(np.float32)
@@ -468,7 +475,10 @@ def main():
         judge('after plain VMF, fast', fx)
 
     if BUILD:
-        # a finished build replaces the light of the baked view
+        # a finished build replaces the light of the baked view; an earlier run's build would be reused as up to date
+        for f in ('rp_wf_edit.bsp', 'final/rp_wf_edit.bsp', '.buildstate.json'):
+            if os.path.exists(f'{W}/out/{f}'):
+                os.remove(f'{W}/out/{f}')
         r = Run('lm_build')
         try:
             r.mode(2)

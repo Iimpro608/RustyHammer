@@ -1,4 +1,4 @@
-"""review #1 and the replay insertion point: class change survives record + replay; remove-last + add keeps the add."""
+"""Review #1 and the replay insertion point: class change survives record + replay; remove-last + add keeps the add."""
 import sys, tempfile, os, json
 sys.path.insert(0, 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools')
 sys.path.insert(0, 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/gen')

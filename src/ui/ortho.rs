@@ -188,7 +188,9 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     ui.horizontal(|ui| {
         let v = &mut u.extra.ortho.v[ai];
         ui.checkbox(&mut v.follow, "за камерой").on_hover_text("Середина вида идёт за 3D-камерой");
-        if ui.small_button("К выбранному").clicked() {
+        let b = ui.small_button("К выбранному");
+        super::theme::mark(ui.ctx(), format!("ortho:fit:{}", a.code()), b.rect);
+        if b.clicked() {
             fit_sel = true;
         }
         if a != Axis::Top {

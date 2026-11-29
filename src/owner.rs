@@ -31,7 +31,7 @@ impl Proc {
 fn no_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    c.creation_flags(CREATE_NO_WINDOW);
+    c.creation_flags(CREATE_NO_WINDOW | crate::bg::BELOW_NORMAL_PRIORITY_CLASS);
 }
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
@@ -50,19 +50,19 @@ pub fn spawn(python: &Path, script: &Path, args: &[&str]) -> Result<Proc, String
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let s1 = state.clone();
-    let t1 = std::thread::spawn(move || {
+    let t1 = crate::bg::spawn(move || {
         for l in BufReader::new(out).lines().map_while(Result::ok) {
             s1.lock().unwrap().lines.push(l);
         }
     });
     let s2 = state.clone();
-    let t2 = std::thread::spawn(move || {
+    let t2 = crate::bg::spawn(move || {
         for l in BufReader::new(err).lines().map_while(Result::ok) {
             s2.lock().unwrap().lines.push(l);
         }
     });
     let s3 = state.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = t1.join();
         let _ = t2.join();

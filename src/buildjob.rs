@@ -118,11 +118,13 @@ pub struct BuildUi {
     pub job: Option<Job>,
     pub show_job: bool,
     pub copied: Option<Instant>,
+    /// The open map is not the working copy: built by plainbuild, without area and install.
+    pub plain: bool,
 }
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false }
     }
 }
 
@@ -188,7 +190,7 @@ fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
 #[cfg(windows)]
 fn no_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
-    c.creation_flags(0x0800_0000);
+    c.creation_flags(0x0800_0000 | crate::bg::BELOW_NORMAL_PRIORITY_CLASS);
 }
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
@@ -207,19 +209,19 @@ fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String]) ->
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let s1 = state.clone();
-    let t1 = std::thread::spawn(move || {
+    let t1 = crate::bg::spawn(move || {
         for l in BufReader::new(out).lines().map_while(Result::ok) {
             take_line(&s1, l);
         }
     });
     let s2 = state.clone();
-    let t2 = std::thread::spawn(move || {
+    let t2 = crate::bg::spawn(move || {
         for l in BufReader::new(err).lines().map_while(Result::ok) {
             s2.lock().unwrap().lines.push(l);
         }
     });
     let s3 = state.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = t1.join();
         let _ = t2.join();
@@ -352,6 +354,9 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     if !MODES.iter().any(|m| m.0 == mode) {
         return Err(format!("mode: draft, area, full (not {mode})"));
     }
+    if crate::app::is_plain(world) {
+        return crate::plainbuild::start(world, &req);
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let (python, script) = (paths.python.clone(), paths.edits_py.clone());
@@ -402,6 +407,18 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
 }
 
 fn plan(world: &mut World) -> Result<Value, String> {
+    let plain = crate::app::is_plain(world);
+    world.resource_mut::<BuildUi>().plain = plain;
+    if plain {
+        let v = crate::plainbuild::plan(world);
+        let mut b = world.resource_mut::<BuildUi>();
+        if b.mode == "area" {
+            b.mode = "draft".into();
+        }
+        b.install = false;
+        b.plan = Some(Arc::new(Mutex::new(PlanState { result: Some(Ok(v.clone())) })));
+        return Ok(v);
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let (python, script) = (paths.python.clone(), paths.edits_py.clone());
     let out = crate::limits::out_dir(paths);
@@ -412,7 +429,7 @@ fn plan(world: &mut World) -> Result<Value, String> {
     std::fs::write(&tmp, ed.doc.render()).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let slot = Arc::new(Mutex::new(PlanState::default()));
     let s2 = slot.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let r = crate::owner::run(&python, &script, &["plan", &tmp.display().to_string()]).and_then(|(code, lines)| {
             let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
             if code != 0 {
@@ -462,7 +479,11 @@ pub fn action(world: &mut World, req: CompileReq) -> Result<Value, String> {
                 return Err("the build is not running".into());
             }
             j.state.lock().unwrap().cancelled = true;
-            kill_tree(j.pid);
+            if j.pid == 0 {
+                crate::plainbuild::cancel();
+            } else {
+                kill_tree(j.pid);
+            }
             Ok(json!({"cancelled": true}))
         }
         "dialog" => {
@@ -503,8 +524,12 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
     let mut go = false;
+    let mut close_for_settings = false;
     egui::Window::new("Собрать карту").constrain_to(crate::ui::theme::work_rect()).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         for (id, label, about) in MODES {
+            if b.plain && id == "area" {
+                continue;
+            }
             let est = match &plan {
                 Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
                 Some(Err(_)) => None,
@@ -557,11 +582,30 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             ui.colored_label(theme::WARN, format!("Время не посчитать: {}", crate::log::ru(e)));
         }
         theme::rule(ui);
-        let r = ui.checkbox(&mut b.install, "Положить в игру как rp_wf_edit");
-        theme::mark(ui.ctx(), "build:install", r.rect);
-        ui.add_enabled_ui(b.install, |ui| {
-            ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
-        });
+        let missing: Vec<String> = match (&plan, b.plain) {
+            (Some(Ok(p)), true) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if b.plain {
+            for x in &missing {
+                ui.colored_label(theme::ERROR, x);
+            }
+            if !missing.is_empty() {
+                let r = ui.button("Настройки сборки…");
+                theme::mark(ui.ctx(), "build:settings", r.rect);
+                if r.clicked() {
+                    crate::ui::buildset::open();
+                    close_for_settings = true;
+                }
+            }
+            ui.label(theme::faint("Готовая карта ляжет в папку сборки проекта, в игру она не кладётся."));
+        } else {
+            let r = ui.checkbox(&mut b.install, "Положить в игру как rp_wf_edit");
+            theme::mark(ui.ctx(), "build:install", r.rect);
+            ui.add_enabled_ui(b.install, |ui| {
+                ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
+            });
+        }
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
@@ -578,7 +622,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };
-            let r = ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0)));
+            let r = ui.add_enabled(missing.is_empty(), egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0)));
             theme::mark(ui.ctx(), "build:go", r.rect);
             if r.clicked() {
                 go = true;
@@ -587,14 +631,14 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         });
     });
     if go {
-        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle});
+        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install && !b.plain, "launch": b.launch && !b.plain, "gentle": b.gentle});
         if b.mode == "area" {
             v["around"] = json!(if b.around_selection { "selection" } else { "camera" });
             v["radius"] = json!(b.radius);
         }
         push(actions, v);
     }
-    if !open {
+    if !open || close_for_settings {
         b.dialog = false;
     }
 }
@@ -739,6 +783,8 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         copy = Some(format!("map {map}"));
                     }
                 });
+            } else if job.pid == 0 {
+                ui.label(theme::dim(format!("Готовый файл: {}", f.get("out").and_then(|x| x.as_str()).unwrap_or(""))));
             } else {
                 ui.label(theme::faint(format!("Не положена в игру: {}", f.get("out").and_then(|x| x.as_str()).unwrap_or(""))));
             }
@@ -798,7 +844,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     if cancel {
         if let Some(j) = b.job.as_ref() {
             j.state.lock().unwrap().cancelled = true;
-            kill_tree(j.pid);
+            if j.pid == 0 {
+                crate::plainbuild::cancel();
+            } else {
+                kill_tree(j.pid);
+            }
         }
     }
     if close || !open {

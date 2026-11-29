@@ -330,7 +330,7 @@ pub fn drive(world: &mut World) {
             let meta = json!({"map": path.display().to_string(), "map_mtime": stamp, "min": [min.x, min.y], "max": [max.x, max.y]});
             let flag = Arc::new(Mutex::new(None));
             let f2 = flag.clone();
-            std::thread::spawn(move || *f2.lock().unwrap() = Some(write_cache(&png, img, &meta)));
+            crate::bg::spawn(move || *f2.lock().unwrap() = Some(write_cache(&png, img, &meta)));
             if let Some(j) = world.resource_mut::<Minimap>().job.as_mut() {
                 j.writing = Some(flag);
             }

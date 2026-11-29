@@ -36,7 +36,7 @@ def wait_est(pred, what):
 try:
     ed.wait_loaded(timeout=900)
     time.sleep(2)
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     s0, l0 = wait_est(lambda s: True, 'start')
     check(s0 is not None and abs(s0 - 64959) < 1, f'card starts from the last build: {s0} «{l0}»')
     ed.house(op='slab', kind='found', a=[-13152, -384], b=[-12512, 0], h=16)

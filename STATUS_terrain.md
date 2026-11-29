@@ -203,3 +203,27 @@ Each was reproduced first; each check fails on the code before the fix.
   - `rt_paint.py <py>`: ALL OK with the patched Python; fails with `py_pre_whole` (a blend change needs disp_whole).
   - vbsp++ cut over the three painted faces: CUT OK.
   - Regression after the change: t1, t2, t3, t3n, t4, t4w, t6, g0, g1, t2b, t3r all pass; cargo test 63.
+
+## «Авто-краска» (done in the editor, 2026-11-30)
+
+- `src/autopaint.rs`, a seventh brush «Авто-краска» in «Рельеф». Three roles, each a texture of the map's palette
+  chosen on the card (by default: «камень» on slopes, «земля зелёная» on flat ground, «земля тёмная» by water).
+  Slope comes from vertex normals (rock from cos 0.90 to 0.74); «by water» means within 192 units of a water brush's
+  box, up to 64 above its surface, or anywhere on the bed under it.
+- Each face takes the map blend whose two textures best cover what its vertices want, with alpha set from the
+  weights and faded by the brush falloff. Vertices outside the circle keep showing what they showed.
+- Hovering shows the result over the ground before anything is written (rock grey, flat green, water brown, faded
+  by the falloff). A click paints the circle as one undo step.
+- «Покрасить выделенную землю…» plans for the selected faces and shows «Применить» / «Отмена»: Apply is one step;
+  Cancel writes nothing.
+- Writes use `sculpt::write_as` (material and alpha, as «Красить» does): a blend change needs the disp_whole patch.
+- Checks:
+  - `t5a.py`: ALL OK at 1.0 and 1.5.
+    - Roles from the palette; hovering shows a plan with nothing written; a click is one step.
+    - By the river 18/18 vertices show dark earth; on the mountain side 24/24 show rock (roles worked out in the
+      check from grid slope, apart from the editor).
+    - Role chooser; selection with Cancel and Apply; 162/162 vertices show the chosen flat texture; undo returns
+      the file byte for byte.
+  - `rt_paint.py <py> sbter/autopainted_sel.vmf`: ALL OK with the patched Python; fails with `py_pre_whole`.
+  - vbsp++ cuts at the river, the mountain side and the selection: CUT OK.
+  - t1, t3, t4w and t5p (1.0/1.5) pass again; cargo test 66.

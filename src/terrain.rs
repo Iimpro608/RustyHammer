@@ -14,6 +14,7 @@ use crate::editor::Editor;
 use crate::scene::{to_bevy, to_source};
 use crate::MainCam;
 
+#[derive(Clone, Debug, Default)]
 pub struct Patch {
     pub solid: u64,
     /// Index of the displaced side in the brush text.

@@ -146,6 +146,7 @@ pub enum Refusal {
     Merged,
     Flat,
     Concave,
+    Miss,
 }
 
 impl Refusal {
@@ -155,6 +156,7 @@ impl Refusal {
             Refusal::Merged => "вершины слились бы в одну",
             Refusal::Flat => "браш стал бы плоским",
             Refusal::Concave => "браш стал бы вогнутым: вершина ушла бы внутрь",
+            Refusal::Miss => "линия не проходит через браш",
         }
     }
 }
@@ -285,6 +287,109 @@ fn with_sides(text: &str, sides: &[Vec<(String, String)>]) -> String {
     out
 }
 
+/// Texture axes lined up with the world for a face facing `n`, at the scale of `like` ("[x y z shift] scale").
+fn world_axes(n: V3, like_u: &str, like_v: &str) -> (String, String) {
+    let scale = |s: &str| s.rsplit(' ').next().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.25);
+    let (su, sv) = (scale(like_u), scale(like_v));
+    let (u, v) = if n[2].abs() >= n[0].abs().max(n[1].abs()) {
+        ("1 0 0", "0 -1 0")
+    } else if n[0].abs() >= n[1].abs() {
+        ("0 1 0", "0 0 -1")
+    } else {
+        ("1 0 0", "0 0 -1")
+    };
+    (format!("[{u} 0] {}", num(su)), format!("[{v} 0] {}", num(sv)))
+}
+
+/// The solid with one more side, sides left without a face dropped. None when less than a solid is left.
+fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
+    let mut sides = brushedit::side_kvs(text);
+    sides.push(extra);
+    let t = with_sides(text, &sides);
+    let solid = brushedit::parse(&t)?;
+    let (faces, _) = brush::solid_faces(&solid);
+    let keep: Vec<Vec<(String, String)>> = sides.into_iter().enumerate().filter(|(i, _)| faces.iter().any(|f| f.side_index == *i && f.verts.len() >= 3)).map(|(_, s)| s).collect();
+    if keep.len() < 4 {
+        return None;
+    }
+    Some(with_sides(text, &keep))
+}
+
+/// The solid's own id set to `id` and every side given a fresh one.
+fn renumbered(text: &str, id: u64, mut fresh: impl FnMut() -> u64) -> String {
+    let mut depth = 0i32;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t == "{" {
+            depth += 1;
+        } else if t == "}" {
+            depth -= 1;
+        } else if t.starts_with("\"id\"") && (depth == 1 || depth == 2) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let nl = if line.ends_with("\r\n") { "\r\n" } else if line.ends_with('\n') { "\n" } else { "" };
+            let v = if depth == 1 { id } else { fresh() };
+            out.push_str(&format!("{indent}\"id\" \"{v}\"{nl}"));
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// The solid cut by the upright plane through `a` and `b` (Source units; their heights do not matter):
+/// the part left of a→b seen from above keeps the solid's id, the right part gets `new_id`. Err(Miss) when
+/// the line does not cross the solid.
+pub fn clip(text: &str, a: V3, b: V3, new_id: u64, mut fresh: impl FnMut() -> u64) -> Result<(String, String), Refusal> {
+    if brushedit::has_disp(text) {
+        return Err(Refusal::NoBrush);
+    }
+    let solid = brushedit::parse(text).ok_or(Refusal::NoBrush)?;
+    let (_, planes) = brush::solid_faces(&solid);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l = (dx * dx + dy * dy).sqrt();
+    if l < 1.0 {
+        return Err(Refusal::Miss);
+    }
+    let n: V3 = [dy / l, -dx / l, 0.0];
+    let sides = brushedit::side_kvs(text);
+    let up = [a[0], a[1], a[2] + 64.0];
+    let mut side_for = |n: V3, flip: bool| -> Vec<(String, String)> {
+        let like = planes.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, dot(p.n, n)))).max_by(|x, y| x.1.total_cmp(&y.1)).map(|(i, _)| i).unwrap_or(0);
+        let mut kv = sides[like].clone();
+        let get = |k: &str| kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (u, v) = world_axes(n, &get("uaxis"), &get("vaxis"));
+        // Source's normal is (p2 - p0) x (p1 - p0): a, up, b faces +n
+        let pts = if flip { [a, b, up] } else { [a, up, b] };
+        let plane = pts.iter().map(|p| format!("({} {} {})", num(p[0]), num(p[1]), num(p[2]))).collect::<Vec<_>>().join(" ");
+        let id = fresh().to_string();
+        for (k, val) in kv.iter_mut() {
+            match k.as_str() {
+                "id" => *val = id.clone(),
+                "plane" => *val = plane.clone(),
+                "uaxis" => *val = u.clone(),
+                "vaxis" => *val = v.clone(),
+                "rotation" => *val = "0".into(),
+                _ => {}
+            }
+        }
+        kv
+    };
+    let left_side = side_for(n, false);
+    let right_side = side_for([-n[0], -n[1], 0.0], true);
+    let left = with_extra_side(text, left_side).ok_or(Refusal::Miss)?;
+    let right = with_extra_side(text, right_side).ok_or(Refusal::Miss)?;
+    // a line along a face leaves one side whole: nothing was cut
+    let whole = |t: &str| {
+        let (c, o) = (corners(t), corners(text));
+        c.len() == o.len() && c.iter().all(|p| o.iter().any(|q| near(*p, *q)))
+    };
+    if whole(&left) || whole(&right) {
+        return Err(Refusal::Miss);
+    }
+    Ok((left, renumbered(&right, new_id, fresh)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +448,32 @@ mod tests {
         .expect("valid");
         assert_eq!(corners(&out).len(), 8);
         assert_eq!(edges(&out).len(), 12);
+    }
+
+    #[test]
+    fn clip_halves_a_cube() {
+        let t = cube();
+        let mut n = 900;
+        let (l, r) = clip(&t, [32.0, -10.0, 0.0], [32.0, 80.0, 0.0], 777, || {
+            n += 1;
+            n
+        })
+        .expect("cut");
+        let xs = |t: &str| {
+            let c = corners(t);
+            (c.iter().map(|p| p[0]).fold(f64::MAX, f64::min), c.iter().map(|p| p[0]).fold(f64::MIN, f64::max), c.len())
+        };
+        // a->b runs along +y: left of it is -x
+        assert_eq!(xs(&l), (0.0, 32.0, 8));
+        assert_eq!(xs(&r), (32.0, 64.0, 8));
+        assert!(r.contains("\"id\" \"777\""));
+        assert!(!r.contains("\"id\" \"101\""), "the right part has its own id: {r}");
+        assert!(l.contains("\"id\" \"101\""));
+        assert_eq!(brushedit::side_kvs(&l).len(), 6);
+        // a diagonal cut makes two wedges
+        let (l, r) = clip(&t, [0.0, 0.0, 0.0], [64.0, 64.0, 0.0], 778, || 5).expect("diagonal");
+        assert_eq!((corners(&l).len(), corners(&r).len()), (6, 6));
+        assert_eq!(clip(&t, [100.0, 0.0, 0.0], [100.0, 64.0, 0.0], 779, || 5).unwrap_err(), Refusal::Miss);
+        assert_eq!(clip(&t, [64.0, 0.0, 0.0], [64.0, 64.0, 0.0], 779, || 5).unwrap_err(), Refusal::Miss);
     }
 }

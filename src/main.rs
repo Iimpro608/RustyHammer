@@ -48,6 +48,7 @@ mod tagger;
 mod terrain;
 mod sculpt;
 mod texture;
+mod idle;
 mod tools;
 mod ui;
 mod vfs;
@@ -491,6 +492,9 @@ fn main() {
     sculpt::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
+    if !offscreen {
+        idle::add(&mut app);
+    }
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
     app.init_resource::<brushes::BrushViewRev>();

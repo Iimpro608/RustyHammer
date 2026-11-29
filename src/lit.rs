@@ -1069,6 +1069,12 @@ impl Lit {
     }
 
     /// Still reading the build, cutting meshes or tracing the sky cover.
+    /// Shadow setting from outside the light panel (the picture presets).
+    pub fn set_quality(&mut self, q: usize) {
+        self.quality = q.min(QUALITY.len() - 1);
+        self.buffer_dirty = true;
+    }
+
     pub fn busy(&self) -> bool {
         self.want.is_some()
             || self.job.is_some()

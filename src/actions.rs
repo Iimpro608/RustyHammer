@@ -836,6 +836,11 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
+    pub fn working(&self) -> bool {
+        self.busy() || self.side.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
+    }
+
     pub fn saving(&self) -> bool {
         matches!(self.job, Some(Job::Script { kind: ScriptKind::Save { .. }, .. })) || self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
     }

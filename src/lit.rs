@@ -1101,7 +1101,7 @@ fn shadow_lights(world: &mut World) {
     // does not rebuild shadow maps back and forth
     let held: HashSet<usize> = world.query::<&ShadowLight>().iter(world).map(|s| s.0).collect();
     let now = std::time::Instant::now();
-    let mut seen = world.get_resource_or_insert_with(ShadowSeen::default).0.clone();
+    let mut seen = std::mem::take(&mut world.get_resource_or_insert_with(ShadowSeen::default).0);
     let mut near: Vec<(f32, usize)> = {
         let l = world.resource::<Lit>();
         l.lights

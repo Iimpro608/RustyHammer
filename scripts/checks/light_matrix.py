@@ -178,6 +178,10 @@ class Run:
         # the pointer left on the light bar keeps its tooltip over the compared area
         v = self.e.ui().get('view_rect') or [88, 38, 1246, 872]
         self.e.inp({'move': [v[0] + 4, v[1] + 4]}, frames=3)
+        # a refusal (night in a game view) shows a notice over the view for 4 s
+        t0 = time.time()
+        while self.e.rect('toast') and time.time() - t0 < 6:
+            time.sleep(0.5)
         self.settle()
         p = self.e.shot(name)
         return p, np.asarray(Image.open(p).convert('RGB')).astype(np.float32)

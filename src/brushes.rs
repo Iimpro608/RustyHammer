@@ -123,6 +123,8 @@ pub struct Brushes {
     bvh_dirty: bool,
     adj: Option<HashMap<u64, Vec<u64>>>,
     pub hidden: HashSet<u64>,
+    /// Layer switches of the view: «Браши мира» off, «Вода» off. What is not drawn is not picked.
+    off: (bool, bool),
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
     pub stale: Vec<Stale>,
@@ -313,6 +315,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         bvh_dirty: false,
         adj: None,
         hidden: HashSet::new(),
+        off: (false, false),
         moved: Vec::new(),
         stale,
         forget: Vec::new(),
@@ -402,7 +405,17 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 
 impl Brushes {
     fn pickable(&self, id: u64) -> bool {
-        self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id))
+        self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id) && self.shown(i))
+    }
+
+    fn shown(&self, i: &Info) -> bool {
+        !(if i.geo.water { self.off.1 } else { self.off.0 })
+    }
+
+    /// The nearest brush under a click: like [`Self::ray`], without the layers switched off.
+    pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
+        let off: HashSet<u64> = if self.off == (false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
+        self.ray(o, d, &off, false)
     }
 
     /// The nearest pickable brush on a Source ray.
@@ -788,6 +801,13 @@ fn update(world: &mut World) {
     if !world.contains_resource::<Brushes>() || !world.contains_resource::<Editor>() {
         return;
     }
+    let off = {
+        let v = world.resource::<ViewState>();
+        (v.layers_off.contains(&crate::layers::Layer::Brushes), v.layers_off.contains(&crate::layers::Layer::Water))
+    };
+    if world.resource::<Brushes>().off != off {
+        world.resource_mut::<Brushes>().off = off;
+    }
     // a point entity picked elsewhere ends the brush selection
     if !world.resource::<Selection>().ids.is_empty() && !world.resource::<BrushSel>().ids.is_empty() {
         let mut s = world.resource_mut::<BrushSel>();
@@ -1149,7 +1169,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "select" => {
             let id = match (r.brush, r.ray, r.at) {
                 (Some(id), _, _) => Some(id),
-                (_, Some(v), _) => world.resource::<Brushes>().ray([v[0] as f64, v[1] as f64, v[2] as f64], [v[3] as f64, v[4] as f64, v[5] as f64], &HashSet::new(), false).map(|h| h.0),
+                (_, Some(v), _) => world.resource::<Brushes>().pick_ray([v[0] as f64, v[1] as f64, v[2] as f64], [v[3] as f64, v[4] as f64, v[5] as f64]).map(|h| h.0),
                 (_, _, Some(p)) => {
                     let b = world.resource::<Brushes>();
                     b.info
@@ -1570,7 +1590,7 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     }
     let os = to_source(o);
     let ds = to_source(d);
-    let hit = world.resource::<Brushes>().ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64], &HashSet::new(), false);
+    let hit = world.resource::<Brushes>().pick_ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
     // a displacement or other ground in front of the brush wins
     let ground = world.resource::<Editor>().world_bvh.ray(o, d, 1e7).map(|h| h.t as f64);
     let Some((id, t)) = hit else { return false };

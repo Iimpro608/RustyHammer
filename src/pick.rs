@@ -134,13 +134,21 @@ impl Bvh {
 
 /// Entry distance of a ray into a box, or `None` when it misses.
 pub fn slab(o: Vec3, inv: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
-    let t1 = (min - o) * inv;
-    let t2 = (max - o) * inv;
-    let tmin = t1.min(t2);
-    let tmax = t1.max(t2);
-    let enter = tmin.x.max(tmin.y).max(tmin.z).max(0.0);
-    let exit = tmax.x.min(tmax.y).min(tmax.z);
-    (exit >= enter && !exit.is_nan()).then_some(enter)
+    let (mut enter, mut exit) = (0.0f32, f32::INFINITY);
+    for k in 0..3 {
+        if inv[k].is_infinite() {
+            // parallel to this pair of planes: inside or on them it never leaves, outside it never enters
+            if o[k] < min[k] || o[k] > max[k] {
+                return None;
+            }
+            continue;
+        }
+        let a = (min[k] - o[k]) * inv[k];
+        let b = (max[k] - o[k]) * inv[k];
+        enter = enter.max(a.min(b));
+        exit = exit.min(a.max(b));
+    }
+    (exit >= enter).then_some(enter)
 }
 
 fn tri_hit(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<f32> {
@@ -196,6 +204,18 @@ pub fn transform_aabb(m: &Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_ray_on_the_box_edge() {
+        let tri = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 100.0)];
+        let b = Bvh::new(vec![tri]);
+        for x in [0.0, 0.01, 50.0] {
+            assert!(b.ray(Vec3::new(x, 50.0, 5.0), Vec3::NEG_Y, 1e5).is_some(), "x {x}");
+        }
+        assert!(b.ray(Vec3::new(-0.01, 50.0, 5.0), Vec3::NEG_Y, 1e5).is_none());
+        let inv = Vec3::new(f32::INFINITY, -1.0, f32::INFINITY);
+        assert_eq!(slab(Vec3::new(0.0, 5.0, 0.0), inv, Vec3::ZERO, Vec3::ZERO), Some(5.0), "flat box hit on its corner");
+    }
 
     #[test]
     fn hits_floor() {

@@ -206,7 +206,7 @@ if stage(4):
         hid = e.call(cmd='layers').get('hidden', 0)
         e.check(hid == 1, f'4 H hides it ({hid})')
         # on the plate first: it keeps waiting under the pointer, however slow the shot is
-        r = wait_mark('hidden:plate:back', tries=4, frames=2)
+        r = wait_mark('hidden:plate:back', tries=20, frames=1)
         if r:
             e.inp({'move': centre(r)}, frames=3)
         shot('hidden')
@@ -433,8 +433,12 @@ if stage(7):
         if click('light:check', frames=8):
             shot('light_check')
             if click('light:dark', frames=10):
+                # the search runs in the background; slow machines need longer than a frame count
+                t0 = time.time()
+                while time.time() - t0 < 90 and (e.call(cmd='status').get('light_check') or {}).get('dark_busy'):
+                    time.sleep(0.5)
                 d = wait_mark('light:dark:0', tries=20, frames=10)
-                e.check(d is not None, '7 «Проверка света» lists dark places')
+                e.check(d is not None, f"7 «Проверка света» lists dark places ({e.call(cmd='status').get('light_check')})")
                 if d:
                     cam0 = e.call(cmd='camera')
                     click('light:dark:0', frames=12)

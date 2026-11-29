@@ -190,7 +190,7 @@ e.settle(6)
 if True:
     # the kit tile is greyed on a map with no trees yet; the catalogue tree is the way that works
     NOTES.append('«Растения» on a new map: kit «Лес» is greyed until a tree is on the map; a catalogue tree is used')
-    e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'text': 'tree'}, frames=20)
+    e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'tree'}, frames=20)
     e.settle(20)
     if wait_mark('model:0', tries=4):
         click('model:0')
@@ -216,6 +216,12 @@ print('build:', {x: job.get(x) for x in ('mode', 'exit', 'why')})
 e.check(job.get('exit') == 0, f'the lesson map builds ({job.get("exit")})')
 step_done(16, 'built', wait=20)
 e.shot('lesson_done')
+# second way in: «Как пользоваться» (F1) inside the editor opens the same picker and closes itself
+e.inp({'key': 'F1'}, frames=10)
+e.check(click('help:lessons', frames=10), '«Как пользоваться» has «Обучение»')
+e.check(wait_mark('lesson:picker', tries=10) is not None and 'help:lessons' not in rects(), 'it opens the lesson picker in place of the help')
+e.shot('lesson_from_help')
+e.inp({'key': 'Escape'}, frames=6)
 for x in NOTES:
     print('NOTE', x)
 sys.exit(1 if e.done() else 0)

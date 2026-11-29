@@ -3,7 +3,7 @@
 //! brushes into the world and drops the entity with its keys.
 //!
 //! `rh_part` holds space-separated `key=value` tokens after a kind word:
-//!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch|...]
+//!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch[,leaf]|...]
 //!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [g=GROUP]
 //!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
 //!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
@@ -78,7 +78,11 @@ pub fn format(b: &Built) -> String {
                 clean(&w.mats.edge)
             );
             if !w.openings.is_empty() {
-                let o: Vec<String> = w.openings.iter().map(|o| format!("{},{},{},{},{},{}", clean(&o.kind).replace(',', ""), fmt(o.at), fmt(o.w), fmt(o.z0), fmt(o.h), o.arch as u8)).collect();
+                let o: Vec<String> = w
+                    .openings
+                    .iter()
+                    .map(|o| format!("{},{},{},{},{},{}{}", clean(&o.kind).replace(',', ""), fmt(o.at), fmt(o.w), fmt(o.z0), fmt(o.h), o.arch as u8, if o.leaf { ",1" } else { "" }))
+                    .collect();
                 t.push_str(&format!(" o={}", o.join("|")));
             }
             t
@@ -155,11 +159,11 @@ pub fn parse(s: &str) -> Option<Built> {
             if let Some(o) = get("o") {
                 for x in o.split('|') {
                     let f: Vec<&str> = x.split(',').collect();
-                    if f.len() != 6 {
+                    if f.len() != 6 && f.len() != 7 {
                         return None;
                     }
                     let n = |i: usize| f[i].parse::<f64>().ok();
-                    openings.push(Opening { kind: f[0].to_string(), at: n(1)?, w: n(2)?, z0: n(3)?, h: n(4)?, arch: f[5] == "1" });
+                    openings.push(Opening { kind: f[0].to_string(), at: n(1)?, w: n(2)?, z0: n(3)?, h: n(4)?, arch: f[5] == "1", leaf: f.get(6) == Some(&"1") });
                 }
             }
             Part::Wall(Wall {
@@ -234,7 +238,10 @@ mod tests {
             top: 144.0,
             t: 12.0,
             mats: Mats { out: "CS_ITALY/STONEWALL02".into(), inn: "WOOD/WOOD_INT_04".into(), edge: "WOOD/MILBEAMS002".into() },
-            openings: vec![Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: true }],
+            openings: vec![
+                Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: true, leaf: false },
+                Opening { kind: "window".into(), at: 160.0, w: 40.0, z0: 48.0, h: 48.0, arch: false, leaf: true },
+            ],
         };
         let b = Built { part: Part::Wall(w), group: Some("r3".into()) };
         let t = format(&b);

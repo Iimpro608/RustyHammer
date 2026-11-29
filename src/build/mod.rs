@@ -3,6 +3,7 @@
 //! (parts.rs); its brushes are always regenerated from that, so an edit replaces the entity.
 
 pub mod geom;
+pub mod leaf;
 pub mod parts;
 pub mod roof;
 pub mod site;
@@ -143,6 +144,8 @@ pub struct BuildUi {
     pub op_arch: bool,
     pub slide: Option<Slide>,
     pub hover_op: Option<(u64, usize)>,
+    /// New doors, windows and gates get a leaf model.
+    pub op_leaf: bool,
     /// The room whose wall arrows are shown.
     pub active_room: Option<String>,
     place: Option<HouseReq>,
@@ -206,6 +209,7 @@ impl Default for BuildUi {
             op_arch: OPENINGS[0].5,
             slide: None,
             hover_op: None,
+            op_leaf: false,
             active_room: None,
             place: None,
             roof_shape: 0,
@@ -505,9 +509,51 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
             }
         }
     }
-    editor::apply_mixed(world, label, vec![], solids)?;
+    let leaves = leaf_changes(world, &p);
+    editor::apply_mixed(world, label, leaves, solids)?;
     refresh(world);
     Ok(ents)
+}
+
+/// Leaf props after the plan: those of walls written again are matched by their key, so an unchanged
+/// leaf is not touched.
+fn leaf_changes(world: &mut World, p: &Plan) -> Vec<(u64, Option<crate::doc::Ent>)> {
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return vec![] };
+    let mut want: HashMap<String, crate::doc::Ent> = HashMap::new();
+    for (b, _) in &p.add {
+        if let Part::Wall(w) = &b.part {
+            for o in w.openings.iter().filter(|o| o.leaf) {
+                if let Some(e) = leaf::leaf_ent(&vfs, w, o) {
+                    want.insert(leaf::tag(w, o), e);
+                }
+            }
+        }
+    }
+    let mut old: HashSet<String> = HashSet::new();
+    {
+        let cache = world.resource::<BuiltCache>();
+        for e in &p.remove {
+            if let Some(Part::Wall(w)) = cache.parts.iter().find(|f| f.ent == *e).map(|f| &f.built.part) {
+                old.extend(w.openings.iter().filter(|o| o.leaf).map(|o| leaf::tag(w, o)));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut ed = world.resource_mut::<Editor>();
+    let have: Vec<(u64, String, crate::doc::Ent)> =
+        ed.doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| (id, t.to_string(), e.clone()))).filter(|(_, t, _)| old.contains(t) || want.contains_key(t)).collect();
+    for (id, t, e) in have {
+        match want.remove(&t) {
+            Some(n) if n.get("origin") == e.get("origin") && n.get("angles") == e.get("angles") && n.get("model") == e.get("model") => {}
+            Some(n) => out.push((id, Some(n))),
+            None => out.push((id, None)),
+        }
+    }
+    for (_, e) in want {
+        let id = ed.doc.alloc_id();
+        out.push((id, Some(e)));
+    }
+    out
 }
 
 /// The ground under a plan point: displacements and brushes that are not built parts.
@@ -603,12 +649,14 @@ pub struct HouseReq {
     pub z0: Option<f64>,
     #[serde(default)]
     pub arch: Option<bool>,
+    #[serde(default)]
+    pub leaf: Option<bool>,
 }
 
 fn part_json(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
-            "brushes": f.solids.len(), "openings": w.openings.len(), "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
+            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "brushes": f.solids.len(), "group": f.built.group}),
@@ -642,6 +690,8 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "grab": u.grab.as_ref().map(|g| json!({"ent": g.ent, "by": g.by})),
                 "handles": u.handles.iter().map(|(e, p)| json!({"ent": e, "px": p})).collect::<Vec<_>>(),
                 "slide": u.slide.as_ref().map(|s| json!({"ent": s.ent, "idx": s.idx, "at": s.at})), "hover_op": u.hover_op,
+                "op_leaf": u.op_leaf,
+                "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
                 "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
             }))
         }
@@ -955,7 +1005,16 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 "opening" => {
                     let id = r.kind.clone().unwrap_or_else(|| "door".into());
                     let p = OPENINGS.iter().find(|p| p.0 == id).copied().unwrap_or(OPENINGS[0]);
-                    let o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5) };
+                    let mut o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5), leaf: false };
+                    // a leaf brings its own size: the opening is cut to the model
+                    if r.leaf.unwrap_or(u.op_leaf) {
+                        if let Some(m) = leaf::model_for(&o.kind) {
+                            let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("модели не загружены")?;
+                            let b = leaf::model_box(&vfs, m).ok_or_else(|| format!("нет модели створки {m}{}", if vfs.exists(m) { " (файл есть, не читается)" } else { "" }))?;
+                            let (lw, lh) = leaf::leaf_size(&b);
+                            (o.w, o.h, o.arch, o.leaf) = (lw.round(), lh.round(), false, true);
+                        }
+                    }
                     w.openings.push(o);
                 }
                 "move_opening" => {
@@ -1398,10 +1457,10 @@ fn opening_frame(world: &mut World, f: Frame) {
         _ => None,
     };
     let slide = world.resource::<BuildUi>().slide.clone();
-    let (ow, oh, oz, oarch, okind) = {
+    let (ow, oh, oz, oarch, oleaf, okind) = {
         let u = world.resource::<BuildUi>();
         let p = OPENINGS[u.op_kind.min(OPENINGS.len() - 1)];
-        (u.op_w, u.op_h, u.op_z0, u.op_arch, (p.0.to_string(), p.1.to_string()))
+        (u.op_w, u.op_h, u.op_z0, u.op_arch, u.op_leaf, (p.0.to_string(), p.1.to_string()))
     };
     // what a release or click would do
     let mut hover: Option<(u64, usize)> = None;
@@ -1424,7 +1483,7 @@ fn opening_frame(world: &mut World, f: Frame) {
                 let lim = w.t + geom::MIN_PIECE + ow / 2.0;
                 let at = snap_along(*u, f.grid, f.free);
                 let at = if w.len() > 2.0 * lim { at.clamp(lim, w.len() - lim) } else { w.len() / 2.0 };
-                Some(HouseReq { op: "opening".into(), ent: Some(*e), u: Some(at), kind: Some(okind.0.clone()), w: Some(ow), h: Some(oh), z0: Some(oz), arch: Some(oarch), ..Default::default() })
+                Some(HouseReq { op: "opening".into(), ent: Some(*e), u: Some(at), kind: Some(okind.0.clone()), w: Some(ow), h: Some(oh), z0: Some(oz), arch: Some(oarch), leaf: Some(oleaf), ..Default::default() })
             }
         },
         (None, None) => None,

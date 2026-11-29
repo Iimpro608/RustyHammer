@@ -15,6 +15,23 @@ install_copy()
 ed = Ed(tag, {'WF_SCALE': scale}, args=(MAP,))
 
 
+def patch(path, p, scale):
+    from PIL import Image
+    im = Image.open(path).convert('RGB')
+    k = float(scale)
+    x, y = int(p[0] * k), int(p[1] * k)
+    px_ = [im.getpixel((x + dx, y + dy)) for dx in range(-2, 3) for dy in range(-2, 3)]
+    return tuple(sum(c[i] for c in px_) // len(px_) for i in range(3))
+
+
+def avg(cs):
+    return tuple(sum(c[i] for c in cs) // len(cs) for i in range(3))
+
+
+def cdist(a, b):
+    return sum((a[i] - b[i]) ** 2 for i in range(3)) ** 0.5
+
+
 def px(*pts):
     return ed.house(op='screen', pts=[list(p) for p in pts])['px']
 
@@ -121,6 +138,27 @@ try:
     ed.inp({'move': px((400, 300, 300))[0]}, {'wait': 3}, frames=3)
     cam([420, -96, 90], [4, 180])
     ed.shot('3_arch')
+    # the wall right over the crown must look like the wall beside the arch, not like what is seen
+    # through the opening; from outside, from inside, and from low down
+    east = next(p for p in info()['parts'] if p['kind'] == 'wall' and p['a'][0] == 128 and p['b'][0] == 128)
+    o = east['ops'][0]
+    ay, by = east['a'][1], east['b'][1]
+    yc = ay + (1 if by > ay else -1) * o['at']
+    zh = east['base'] + o['z0'] + o['h']
+    for name, pos, ang, x in [('3c_arch_out', [420, -96, 90], [4, 180], 128 + east['t'] / 2 + 0.5),
+                              ('3d_arch_in', [-180, -96, 60], [-6, 0], 128 - east['t'] / 2 - 0.5),
+                              ('3e_arch_low', [300, -40, 10], [-14, 190], 128 + east['t'] / 2 + 0.5)]:
+        cam(pos, ang)
+        shot = ed.shot(name)
+        # strips of patches, so the mortar between stones averages out
+        dz = [4, 8, 12, 16, 20]
+        zt = east['base'] + o['z0'] + o['h'] * 0.45
+        crown = px(*[(x, yc, zh + z) for z in dz])
+        side = px(*[(x, yc + o['w'] / 2 + 24, zh + z) for z in dz])
+        thru = px(*[(x, yc + k, zt) for k in (-12, -6, 0, 6, 12)])
+        cp, sp, tp = (avg([patch(shot, p, scale) for p in strip]) for strip in (crown, side, thru))
+        check(cdist(cp, sp) < cdist(cp, tp) and cdist(sp, tp) > 12,
+              f'{name}: wall over the crown {cp} like the wall beside {sp}, not the view through {tp}')
 
     # 6. save and reopen
     before = south()

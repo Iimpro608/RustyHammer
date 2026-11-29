@@ -193,6 +193,9 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             });
             let r = ui.checkbox(&mut b.op_arch, "Полукруглый верх");
             theme::mark(ui.ctx(), "build:op_arch", r.rect);
+            let has = crate::build::leaf::model_for(OPENINGS[b.op_kind.min(OPENINGS.len() - 1)].0).is_some();
+            let r = ui.add_enabled(has, egui::Checkbox::new(&mut b.op_leaf, "Со створкой")).on_hover_text("Модель двери, ставня или створки ворот; проём берёт её размер");
+            theme::mark(ui.ctx(), "build:op_leaf", r.rect);
             ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
         }
         let walls = matches!(b.kind, Kind::Wall | Kind::Room);

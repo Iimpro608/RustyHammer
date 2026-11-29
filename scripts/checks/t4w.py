@@ -27,7 +27,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
 
     w = e.call(cmd='water', op='select', brush=RIVER)
     body = w['ids']
@@ -54,7 +54,7 @@ try:
     n = math.hypot(ux, uy)
     p1 = [p0[0] + ux / n * 90, p0[1] + uy / n * 90]
     u0 = e.call(cmd='status')['undo']
-    e.inp({'press': 'left'}, {'drag': {'to': p1, 'frames': 15}}, frames=2)
+    e.inp({'press': 'left'}, {'drag': {'to': p1, 'ms': 250}}, frames=2)
     mid = e.ui()['handles']['drag']
     e.inp({'release': 'left'}, frames=8)
     e.settle(10)

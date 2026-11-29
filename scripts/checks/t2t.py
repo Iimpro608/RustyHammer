@@ -80,7 +80,7 @@ try:
     e.wait_loaded()
     e.settle(30)
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
     C = (1024.0, 500.0)
     z = f(*C)
     a = math.radians(45)

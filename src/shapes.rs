@@ -191,7 +191,7 @@ fn reshape(world: &mut World, under: usize, c: V3, reach: f64, band: f64, label:
     let id = Some(crate::tools::seed_now());
     crate::sculpt::write_as(world, &touched, id, label);
     if world.resource::<UiState>().terrain.follow {
-        crate::sculpt::follow_ground(world, &before, id);
+        crate::sculpt::follow_ground(world, &before, id, label);
     }
     moved
 }

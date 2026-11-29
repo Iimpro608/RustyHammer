@@ -560,10 +560,10 @@ fn hotkeys(
     set: Res<Settings>,
     finder: Res<Finder>,
     bsel: Option<Res<crate::brushes::BrushSel>>,
-    faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>),
+    faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
 ) {
-    let (mut face_ui, face_sel) = faces;
+    let (mut face_ui, face_sel, mut build) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
         return;
     }
@@ -581,6 +581,8 @@ fn hotkeys(
             ui.extra.palette = None;
         } else if ui.more_open {
             ui.more_open = false;
+        } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
+            b.dialog = false;
         } else if face_ui.browser {
             face_ui.browser = false;
         } else if ui.tool == Tool::Faces && (face_sel.eyedrop || !face_sel.faces.is_empty()) {

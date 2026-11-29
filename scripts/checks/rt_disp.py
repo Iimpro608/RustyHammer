@@ -25,6 +25,15 @@ def check(ok, what):
         FAILS.append(what)
 
 
+def raw(path):
+    return open(path, 'rb').read()
+
+
+def same(text, path):
+    """What owner_edits.apply() would write for `text` (it writes str as UTF-8, LF untouched) against the file's bytes."""
+    return text.encode('utf-8') == raw(path)
+
+
 BASE, OWN = S + '/made_base.vmf', S + '/made.vmf'
 base_text, own_text = open(BASE, encoding='utf-8').read(), open(OWN, encoding='utf-8').read()
 data = dict(version=1, next=1, edits=[])
@@ -35,7 +44,7 @@ check(ops == {'replace_solid': 2, 'add_solid': 1}, 'two boxes changed, one squar
 check(all(any('dispinfo' in s for s in r['solid']['sides']) for r in data['edits']), 'every record carries its terrain')
 new, r = OE.apply_text(base_text, data['edits'])
 check(not r['stale'], f'replay: nothing stale ({r["applied"]})')
-check(new == own_text, 'replay: the file byte for byte')
+check(same(new, OWN), 'replay: the file byte for byte (raw bytes)')
 
 # box B made into terrain and saved, then its terrain taken off and saved: with the generator's base at hand the
 # replace_solid record goes away instead of holding a copy of the generator's brush
@@ -63,3 +72,4 @@ check([r['op'] for r in inc['edits']] == ['replace_solid'], 'B with terrain: one
 ED.diff(one, back, rp['idmap'], inc)
 check(inc['edits'] == [], f'B back to the generator\'s brush: the record is dropped ({[r["op"] for r in inc["edits"]]})')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

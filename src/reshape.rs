@@ -147,6 +147,7 @@ pub enum Refusal {
     Flat,
     Concave,
     Miss,
+    Thin,
 }
 
 impl Refusal {
@@ -157,6 +158,7 @@ impl Refusal {
             Refusal::Flat => "браш стал бы плоским",
             Refusal::Concave => "браш стал бы вогнутым: вершина ушла бы внутрь",
             Refusal::Miss => "линия не проходит через браш",
+            Refusal::Thin => "стены такой толщины заполнят браш целиком",
         }
     }
 }
@@ -315,6 +317,11 @@ fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
     Some(with_sides(text, &keep))
 }
 
+/// The solid under a new id, with new side ids.
+pub fn with_new_ids(text: &str, id: u64, fresh: impl FnMut() -> u64) -> String {
+    renumbered(text, id, fresh)
+}
+
 /// The solid's own id set to `id` and every side given a fresh one.
 fn renumbered(text: &str, id: u64, mut fresh: impl FnMut() -> u64) -> String {
     let mut depth = 0i32;
@@ -388,6 +395,88 @@ pub fn clip(text: &str, a: V3, b: V3, new_id: u64, mut fresh: impl FnMut() -> u6
         return Err(Refusal::Miss);
     }
     Ok((left, renumbered(&right, new_id, fresh)))
+}
+
+/// Walls `t` thick in place of the solid: every face becomes a slab cut from the solid by the face's plane
+/// moved `t` inward. Slabs meet with overlapping corners, as Hammer makes them. The first keeps the solid's
+/// id, the rest take `new_id()` and fresh side ids. Err(Thin) when the walls would fill the solid.
+pub fn hollow(text: &str, t: f64, mut new_id: impl FnMut() -> u64) -> Result<Vec<String>, Refusal> {
+    if brushedit::has_disp(text) {
+        return Err(Refusal::NoBrush);
+    }
+    if t < 1.0 {
+        return Err(Refusal::Thin);
+    }
+    let solid = brushedit::parse(text).ok_or(Refusal::NoBrush)?;
+    let (faces, planes) = brush::solid_faces(&solid);
+    let sides = brushedit::side_kvs(text);
+    let shifted = |i: usize, flip: bool| -> Option<String> {
+        let n = planes.get(i)?.as_ref()?.n;
+        let plane = sides[i].iter().find(|(k, _)| k == "plane")?.1.clone();
+        let mut p = brushedit::plane_points(&format!("\"plane\" \"{plane}\""));
+        if p.len() != 3 {
+            return None;
+        }
+        for q in p.iter_mut() {
+            *q = [q[0] - n[0] * t, q[1] - n[1] * t, q[2] - n[2] * t];
+        }
+        if flip {
+            p.swap(1, 2);
+        }
+        Some(p.iter().map(|q| format!("({} {} {})", num(q[0]), num(q[1]), num(q[2]))).collect::<Vec<_>>().join(" "))
+    };
+    // the space left inside must still be a solid, or there is nothing to hollow
+    let inner: Vec<Vec<(String, String)>> = (0..sides.len())
+        .map(|i| {
+            let mut kv = sides[i].clone();
+            if let (Some(p), Some(slot)) = (shifted(i, false), kv.iter_mut().find(|(k, _)| k == "plane")) {
+                slot.1 = p;
+            }
+            kv
+        })
+        .collect();
+    let inside = with_sides(text, &inner);
+    if corners(&inside).len() < 4 || !brushedit::parse(&inside).is_some_and(|s| brush::solid_faces(&s).0.len() >= 4) {
+        return Err(Refusal::Thin);
+    }
+    let lo = |c: &[V3], k: usize| c.iter().map(|p| p[k]).fold(f64::MAX, f64::min);
+    let hi = |c: &[V3], k: usize| c.iter().map(|p| p[k]).fold(f64::MIN, f64::max);
+    let ci = corners(&inside);
+    if (0..3).any(|k| hi(&ci, k) - lo(&ci, k) < 1.0) {
+        return Err(Refusal::Thin);
+    }
+    let mut out = Vec::new();
+    for f in &faces {
+        let i = f.side_index;
+        if f.verts.len() < 3 {
+            continue;
+        }
+        let Some(plane) = shifted(i, true) else { continue };
+        let mut kv = sides[i].clone();
+        for (k, v) in kv.iter_mut() {
+            if k == "plane" {
+                *v = plane.clone();
+            }
+        }
+        let Some(wall) = with_extra_side(text, kv) else { continue };
+        out.push(wall);
+    }
+    if out.len() < 4 {
+        return Err(Refusal::Thin);
+    }
+    // ids: the first wall is the solid itself, every other one is new and so are its sides
+    let first_id = brushedit::key_id(text).unwrap_or(0);
+    let mut walls = Vec::new();
+    for (k, w) in out.into_iter().enumerate() {
+        let id = if k == 0 { first_id } else { new_id() };
+        let mut side_ids = Vec::new();
+        for _ in 0..brushedit::side_kvs(&w).len() {
+            side_ids.push(new_id());
+        }
+        let mut it = side_ids.into_iter();
+        walls.push(renumbered(&w, id, || it.next().unwrap_or(0)));
+    }
+    Ok(walls)
 }
 
 #[cfg(test)]
@@ -475,5 +564,31 @@ mod tests {
         assert_eq!((corners(&l).len(), corners(&r).len()), (6, 6));
         assert_eq!(clip(&t, [100.0, 0.0, 0.0], [100.0, 64.0, 0.0], 779, || 5).unwrap_err(), Refusal::Miss);
         assert_eq!(clip(&t, [64.0, 0.0, 0.0], [64.0, 64.0, 0.0], 779, || 5).unwrap_err(), Refusal::Miss);
+    }
+
+    #[test]
+    fn hollow_makes_six_walls() {
+        let t = cube();
+        let mut n = 2000;
+        let walls = hollow(&t, 16.0, || {
+            n += 1;
+            n
+        })
+        .expect("walls");
+        assert_eq!(walls.len(), 6);
+        assert!(walls[0].contains("\"id\" \"101\""));
+        let mut ids = std::collections::HashSet::new();
+        for w in &walls {
+            assert_eq!(corners(w).len(), 8, "{w}");
+            for kv in brushedit::side_kvs(w) {
+                let id = kv.iter().find(|(k, _)| k == "id").unwrap().1.clone();
+                assert!(ids.insert(id.clone()), "side id {id} twice");
+            }
+        }
+        // the top wall is the upper 16 units
+        let top = walls.iter().find(|w| corners(w).iter().all(|c| c[2] >= 48.0 - 1e-6)).expect("top wall");
+        assert!(corners(top).iter().any(|c| c[2] == 48.0));
+        assert_eq!(hollow(&t, 32.0, || 1).unwrap_err(), Refusal::Thin);
+        assert_eq!(hollow(&t, 40.0, || 1).unwrap_err(), Refusal::Thin);
     }
 }

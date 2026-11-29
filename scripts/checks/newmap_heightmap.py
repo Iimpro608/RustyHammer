@@ -189,6 +189,25 @@ try:
     diff = max(abs(a - b) for a, b in zip(z, z2))
     check(diff < 2.0, f'round trip through the picture: worst {diff:.2f}')
     e.key('Escape', frames=4)
+    hm(e, on=False)
+
+    # «Границы мира» east by two squares: the new ground carries the east edge's heights, no step
+    e.click('menu:Файл', frames=6)
+    e.click('file:bounds', frames=8)
+    we, ea = e.wait_rect('bounds:edge:west'), e.wait_rect('bounds:edge:east')
+    upp = SIDE / (((ea[0] + ea[2]) - (we[0] + we[2])) / 2)
+    x, y = (ea[0] + ea[2]) / 2, (ea[1] + ea[3]) / 2
+    e.inp({'move': [x, y]}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': [x + 1024 / upp, y], 'frames': 24}}, {'wait': 4}, {'release': 'left'}, frames=10)
+    bx = e.call(cmd='bounds')
+    check(bx['box']['hi'][0] == 3072 and bx['tiles'] == 80, f'map grew east: {bx["box"]["hi"]} {bx["tiles"]} squares')
+    ys = [-1500, -300, 0, 900]
+    zz = hm(e, op='sample', at=[[x, y] for y in ys for x in (2040, 2056, 2600, 3060)])['z']
+    rows = [zz[k * 4:(k + 1) * 4] for k in range(len(ys))]
+    steps = [max(abs(v - r[0]) for v in r if v is not None) if None not in r else None for r in rows]
+    check(all(s is not None and s < 1.0 for s in steps), f'new squares continue the edge, no step: {steps} at {[round(r[0]) for r in rows]}')
+    print(e.shot('grown'))
+    e.call(cmd='bounds', show=False)
+    e.settle(4)
 
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=10)
     check(not e.call(cmd='status').get('dirty'), 'saved')
@@ -206,7 +225,7 @@ try:
         text = open(log, encoding='utf-8', errors='replace').read() if os.path.exists(log) else ''
         check('leaked' not in text.lower(), 'no leak in vbsp.log')
         b = B.read(o)
-        check(b['dispinfo'] == 64, f'every square built: {b["dispinfo"]}')
+        check(b['dispinfo'] == bx['tiles'], f'every square built: {b["dispinfo"]} of {bx["tiles"]}')
 finally:
     e.stop()
 finish()

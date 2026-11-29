@@ -110,7 +110,7 @@ def box(x1, y1, z1, x2, y2, z2, mat, sid):
 WALL = 'BRICK/BRICKWALL001A'
 
 
-def make_map(name='rhtest', extra=''):
+def make_map(name='rhtest', extra='', roof=True):
     """A closed room 512×512×256 with a spawn and a light, and its own project file beside it. `extra` is more VMF
     entity text."""
     d = f'{MAPS}/{name}'
@@ -119,12 +119,13 @@ def make_map(name='rhtest', extra=''):
     t = 16
     solids = [
         box(-t, -t, -t, 512 + t, 512 + t, 0, WALL, 2),
-        box(-t, -t, 256, 512 + t, 512 + t, 256 + t, WALL, 3),
         box(-t, -t, 0, 0, 512 + t, 256, WALL, 4),
         box(512, -t, 0, 512 + t, 512 + t, 256, WALL, 5),
         box(0, -t, 0, 512, 0, 256, WALL, 6),
         box(0, 512, 0, 512, 512 + t, 256, WALL, 7),
     ]
+    if roof:
+        solids.insert(1, box(-t, -t, 256, 512 + t, 512 + t, 256 + t, WALL, 3))
     vmf = ('versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
            'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n'
            + ''.join(solids) + '}\n'

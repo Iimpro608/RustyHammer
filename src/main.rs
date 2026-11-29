@@ -19,6 +19,7 @@ mod build;
 mod buildjob;
 mod catalog;
 mod content;
+mod kit;
 mod cmds;
 mod control;
 mod doc;
@@ -564,6 +565,7 @@ fn main() {
         opt::add(&mut app);
         buildjob::add(&mut app);
     content::add(&mut app);
+    kit::add(&mut app);
     }
     app.run();
 }

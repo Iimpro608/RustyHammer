@@ -53,6 +53,7 @@ mod disp_new;
 mod paint;
 mod autopaint;
 mod shapes;
+mod trail;
 mod texture;
 mod tools;
 mod ui;
@@ -501,6 +502,7 @@ fn main() {
     paint::add(&mut app);
     autopaint::add(&mut app);
     shapes::add(&mut app);
+    trail::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));

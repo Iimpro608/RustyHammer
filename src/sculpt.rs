@@ -27,10 +27,11 @@ pub enum Brush {
     Plateau,
     Ramp,
     Stamp,
+    Trail,
 }
 
 impl Brush {
-    pub const ALL: [Brush; 11] = [
+    pub const ALL: [Brush; 12] = [
         Brush::Raise,
         Brush::Lower,
         Brush::Smooth,
@@ -40,6 +41,7 @@ impl Brush {
         Brush::Noise,
         Brush::Ramp,
         Brush::Stamp,
+        Brush::Trail,
         Brush::Paint,
         Brush::Auto,
     ];
@@ -55,6 +57,7 @@ impl Brush {
             Brush::Plateau => "Площадка",
             Brush::Ramp => "Склон",
             Brush::Stamp => "Штамп",
+            Brush::Trail => "Тропа",
             Brush::Paint => "Краска",
             Brush::Auto => "Авто-краска",
         }
@@ -71,6 +74,7 @@ impl Brush {
             Brush::Plateau => "Ровная площадка на высоте, где мазок начался; края уходят откосом",
             Brush::Ramp => "Щелчок — начало, второй щелчок — конец: ровный склон между ними",
             Brush::Stamp => "Холм, яма, воронка… щелчком; R — повернуть, колесо — размер",
+            Brush::Trail => "Точки по земле — тропа: ровная поперёк, своей текстурой",
             Brush::Paint => "Смешивает две текстуры участка",
             Brush::Auto => "Камень на склонах, трава на ровном, грязь у воды; что получится, видно до щелчка",
         }
@@ -87,6 +91,7 @@ impl Brush {
             Brush::Plateau => "plateau",
             Brush::Ramp => "ramp",
             Brush::Stamp => "stamp",
+            Brush::Trail => "path",
             Brush::Paint => "paint",
             Brush::Auto => "auto",
         }
@@ -139,6 +144,16 @@ pub struct SculptUi {
     /// «Штамп»: the shape and how far it is turned, degrees.
     pub stamp: crate::shapes::Stamp,
     pub stamp_yaw: f32,
+    /// «Тропа»: its points, width, texture (None: picked for the ground under it), the point being dragged, the
+    /// texture chooser open, and the card's requests.
+    pub path_pts: Vec<V3>,
+    pub path_width: f32,
+    pub path_swatch: Option<String>,
+    pub path_drag: Option<usize>,
+    pub path_pick: bool,
+    pub path_apply: bool,
+    pub path_pop: bool,
+    pub path_clear: bool,
 }
 
 impl Default for SculptUi {
@@ -169,6 +184,14 @@ impl Default for SculptUi {
             ramp_a: None,
             stamp: crate::shapes::Stamp::Hill,
             stamp_yaw: 0.0,
+            path_pts: Vec::new(),
+            path_width: 160.0,
+            path_swatch: None,
+            path_drag: None,
+            path_pick: false,
+            path_apply: false,
+            path_pop: false,
+            path_clear: false,
         }
     }
 }
@@ -231,12 +254,16 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     let under = hit.map(|(i, _)| i);
     if let Some((i, _)) = hit {
         update_pair(world, i);
-        if matches!(world.resource::<UiState>().terrain.brush, Brush::Paint | Brush::Auto) {
+        if matches!(world.resource::<UiState>().terrain.brush, Brush::Paint | Brush::Auto | Brush::Trail) {
             crate::paint::share(world);
         }
     }
     if world.resource::<UiState>().terrain.brush == Brush::Auto && world.resource::<Stroke>().id.is_none() {
         crate::autopaint::viewport(world, hit.map(|(i, _)| i), at, over_ui, just_pressed);
+        return;
+    }
+    if world.resource::<UiState>().terrain.brush == Brush::Trail && world.resource::<Stroke>().id.is_none() {
+        crate::trail::viewport(world, at, over_ui, pressed, just_pressed);
         return;
     }
     if matches!(world.resource::<UiState>().terrain.brush, Brush::Ramp | Brush::Stamp) && world.resource::<Stroke>().id.is_none() {
@@ -452,7 +479,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         let goal = base + (flat_z - base) * f;
                         if (flat_z - goal).abs() < (flat_z - z).abs() { goal } else { z }
                     }
-                    Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp => z,
+                    Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp | Brush::Trail => z,
                 };
                 if (nz - z).abs() > 1e-9 {
                     if !before.contains_key(&pi) {
@@ -798,7 +825,7 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
         return;
     }
     let Some(c) = stroke.at else { return };
-    if ui.terrain.brush == Brush::Ramp {
+    if matches!(ui.terrain.brush, Brush::Ramp | Brush::Trail) {
         return;
     }
     let r = ui.terrain.radius as f64;

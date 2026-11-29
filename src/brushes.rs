@@ -753,7 +753,10 @@ pub fn changed(world: &mut World, ids: &[u64]) {
             }
         }
         b.adj = None;
-        b.bvh_dirty = true;
+        // terrain is in the picking mesh through static_tris, which the terrain module replaces itself
+        if !states.iter().all(|(id, _, _)| b.info.get(id).is_some_and(|i| i.geo.disp)) {
+            b.bvh_dirty = true;
+        }
         b.rev += 1;
     }
     let live: Vec<u64> = ids.to_vec();
@@ -783,6 +786,23 @@ pub fn changed(world: &mut World, ids: &[u64]) {
     };
     world.resource_mut::<BrushSel>().ids = alive.into_iter().collect();
     refresh_boxes(world);
+    crate::terrain::changed(world, ids);
+}
+
+/// The terrain surface changed (a sculpt): the ground probe and the picking mesh are rebuilt from these
+/// triangles, by material; see-through materials stay out as at load.
+pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) {
+    let Some(mut b) = world.get_resource_mut::<Brushes>() else { return };
+    let tris: Vec<[Vec3; 3]> = parts.into_iter().filter(|(m, _)| !b.ctx.blend.contains(m)).flat_map(|(_, t)| t).collect();
+    let tris = Arc::new(tris);
+    let (tx, rx) = mpsc::channel();
+    let st = tris.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Bvh::new(st.as_ref().clone()));
+    });
+    b.static_tris = tris;
+    b.terrain_job = Some(Mutex::new(rx));
+    b.bvh_dirty = true;
 }
 
 fn refresh_boxes(world: &mut World) {

@@ -16,6 +16,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::ToolScatter, "Рассыпать", "Кисть раскладывает деревья, траву, камни"),
             (Cmd::ToolErase, "Стереть", "Кисть убирает вещи выбранных видов"),
             (Cmd::ToolFaces, "Грани", "Материал и текстура граней построек, пипетка"),
+            (Cmd::ToolTerrain, "Рельеф", "Кисть: поднять, опустить, сгладить, выровнять, шум, краска"),
             (Cmd::ToolMeasure, "Линейка", "Расстояние между двумя точками, в метрах"),
             (Cmd::ToolFigure, "Фигура", "Человек в полный рост — для масштаба"),
             (Cmd::ToolMove, "Стрелки", "Двигать только стрелками, без рамки выбора"),
@@ -72,6 +73,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolMeasure => Tool::Measure,
         Cmd::ToolFigure => Tool::Figure,
         Cmd::ToolFaces => Tool::Faces,
+        Cmd::ToolTerrain => Tool::Terrain,
         Cmd::ToolMove => Tool::Move,
         _ => return None,
     })

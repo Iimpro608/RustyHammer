@@ -26,6 +26,7 @@ mod hidden;
 mod env;
 mod eyes;
 mod foliage;
+mod populate;
 mod listen;
 mod icons;
 mod input;
@@ -483,6 +484,7 @@ fn main() {
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);
+    populate::add(&mut app);
     foliage::add(&mut app);
     listen::add(&mut app);
     outline::add(&mut app);

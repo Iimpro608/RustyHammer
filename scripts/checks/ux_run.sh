@@ -8,7 +8,7 @@ EXE=$2
 shift 2
 PY=${PY:-python}
 C=$(dirname "$0")
-CHECKS=${*:-"ux_menus.py ux_handles.py ux_cosmetic.py ux_windows.py ux_scale.py ux_more.py ux_simple.py ux_hidden.py ux_lift.py ux_groups.py ux_slope.py"}
+CHECKS=${*:-"ux_menus.py ux_handles.py ux_cosmetic.py ux_windows.py ux_scale.py ux_more.py ux_simple.py ux_hidden.py ux_lift.py ux_groups.py ux_slope.py ux_deck.py ux_hidecarry.py"}
 PORT=${UX_PORT:-27760}
 fails=0
 for sc in 1.0 1.5; do
@@ -23,6 +23,8 @@ for sc in 1.0 1.5; do
       WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json \
       "$EXE" --control $PORT --hidden > "$SB/$tag.log" 2>&1 &
     pid=$!
+    # the owner works on this machine: the editor under test yields the CPU
+    powershell -NoProfile -Command "(Get-Process -Id $(cat /proc/$pid/winpid)).PriorityClass='BelowNormal'" 2>/dev/null
     sleep 3
     PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_SHOTS=$SB/shots WF_TAG=$tag timeout 900 $PY "$C/$t" > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
     echo "== $tag"; grep -E "^FAIL|FAILS|Traceback" "$SB/res_$tag.txt"

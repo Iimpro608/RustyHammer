@@ -299,6 +299,10 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
 
 /// Layers again once the catalogue knows the models.
 pub fn relayer(world: &mut World) {
+    // the catalogue may finish while the start screen is up and no map is open
+    if !world.contains_resource::<Editor>() || !world.contains_resource::<Ents>() {
+        return;
+    }
     let list: Vec<(u64, Layer)> = {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());

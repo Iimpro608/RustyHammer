@@ -81,6 +81,8 @@ pub struct Opening {
     pub z0: f64,
     pub h: f64,
     pub arch: bool,
+    /// A door, window or gate leaf model stands in it.
+    pub leaf: bool,
 }
 
 impl Opening {
@@ -616,7 +618,7 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
             let ru = o.w / 2.0;
             let rz = ru.min(o.h);
             let spring = head - rz;
-            let segs = if o.w > 64.0 { 8 } else { 6 };
+            let segs = 2 * arch_chords(ru);
             let pt = |k: usize| {
                 let th = std::f64::consts::PI * (1.0 - k as f64 / segs as f64);
                 (o.at + ru * th.cos(), spring + rz * th.sin())
@@ -639,6 +641,13 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
     out.push(Piece { poly: span(from, None), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
     out.retain(|p| p.poly.len() >= 3 && area(&p.poly) > 0.5);
     Ok(out)
+}
+
+/// Chords per side of an arch of half-width `ru`: 6–8 over openings wider than 96, 4 on narrower ones,
+/// fewer when the piece by the springing would come out under 2 units wide.
+pub fn arch_chords(ru: f64) -> usize {
+    let most = if ru > 48.0 { 8 } else { 4 };
+    (2..=most).rev().find(|n| ru * (1.0 - (std::f64::consts::FRAC_PI_2 / *n as f64).cos()) >= 2.0).unwrap_or(2)
 }
 
 /// Sides of every piece of wall `w`; `uoff` is its texture offset along the chain.
@@ -768,8 +777,8 @@ mod tests {
     #[test]
     fn door_and_window_split_into_boxes() {
         let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false });
-        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false });
+        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false });
+        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false, leaf: false });
         let j = joints(std::slice::from_ref(&w));
         let p = wall_pieces(&w, &j[0]).unwrap();
         // 3 piers, door: threshold + lintel, window: sill + lintel
@@ -777,7 +786,7 @@ mod tests {
         for s in wall_sides(&w, &j[0], 0.0).unwrap() {
             corners(&s);
         }
-        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false };
+        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false };
         w.openings.push(bad);
         assert!(wall_pieces(&w, &j[0]).is_err());
     }
@@ -785,12 +794,49 @@ mod tests {
     #[test]
     fn arch_wedges_are_valid_brushes() {
         let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true });
+        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true, leaf: false });
         let j = joints(std::slice::from_ref(&w));
         let sides = wall_sides(&w, &j[0], 0.0).unwrap();
-        assert_eq!(sides.len(), 2 + 1 + 6);
+        assert_eq!(sides.len(), 2 + 1 + 2 * arch_chords(32.0));
+        assert_eq!(arch_chords(32.0), 4);
+        assert!((6..=8).contains(&arch_chords(64.0)), "gate: {}", arch_chords(64.0));
+        assert!((6..=8).contains(&arch_chords(60.0)));
         for s in &sides {
             corners(s);
+        }
+    }
+
+    /// Every point of the wall above the arch's curve is inside one of its brushes.
+    #[test]
+    fn arch_crown_is_closed() {
+        for (ow, oh) in [(64.0, 100.0), (56.0, 112.0), (128.0, 112.0), (200.0, 120.0)] {
+            let mut w = wall([0.0, 0.0], [256.0, 0.0]);
+            w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: ow, z0: 0.0, h: oh, arch: true, leaf: false });
+            let j = joints(std::slice::from_ref(&w));
+            let solids: Vec<Vec<crate::brush::Face>> = wall_sides(&w, &j[0], 0.0)
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let mut nl = 0;
+                    let (_, t) = solid_text(s, "\n", &mut || {
+                        nl += 1;
+                        nl
+                    });
+                    crate::brush::solid_faces(&crate::brushedit::parse(&t).unwrap()).0
+                })
+                .collect();
+            let inside = |p: V3| solids.iter().any(|fs| fs.iter().all(|f| dot3(f.normal, sub3(p, f.verts[0])) <= 0.01));
+            let (ru, rz) = (ow / 2.0, (ow / 2.0f64).min(oh));
+            for i in 0..=40 {
+                let u = 128.0 - ru + ow * i as f64 / 40.0;
+                let x = (u - 128.0) / ru;
+                let curve = oh - rz + rz * (1.0 - x * x).max(0.0).sqrt();
+                for z in [curve + 1.5, (curve + w.top) / 2.0, w.top - 0.5] {
+                    if z < w.top {
+                        assert!(inside([u, 0.0, z]), "{ow}x{oh}: hole at u {u:.1} z {z:.1}");
+                    }
+                }
+            }
         }
     }
 

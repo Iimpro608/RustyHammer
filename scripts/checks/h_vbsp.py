@@ -1,5 +1,6 @@
 """Compiles a map saved by the build-tool checks with vbsp++ into the sandbox and reports problems:
-leaks, invalid or bad brushes, and whether the editor-only rh_part keys reach the BSP's entities.
+leaks, invalid or bad brushes, any line naming an rh_ key, warnings and model loading, and whether the
+editor-only rh_part / rh_leaf keys reach the BSP.
 Also counts brushes and sides per built part (the engine-limits cost).
 usage: h_vbsp.py <saved vmf>"""
 import re, shutil, subprocess, sys
@@ -30,7 +31,8 @@ log = r.stdout + r.stderr
 (SB / (out.stem + '.vbsp.txt')).write_text(log, encoding='utf-8')
 print('vbsp++ exit', r.returncode)
 bad = 0
-for pat in ['LEAK', 'leaked', r'Brush \d+: ', 'invalid', 'Bad ', 'mixed face', 'duplicate plane', 'MAX_MAP', 'outside world', 'Coplanar', 'tiny', 'Error']:
+for pat in ['LEAK', 'leaked', r'Brush \d+: ', 'invalid', 'Bad ', 'mixed face', 'duplicate plane', 'MAX_MAP', 'outside world', 'Coplanar', 'tiny', 'Error',
+            'rh_', '[Ww]arning', 'unknown', 'not a static prop', 'Unable to load', "can't load", 'missing']:
     for line in log.splitlines():
         if re.search(pat, line):
             print('  !', line.strip())
@@ -38,7 +40,9 @@ for pat in ['LEAK', 'leaked', r'Brush \d+: ', 'invalid', 'Bad ', 'mixed face', '
 bsp = out.with_suffix('.bsp')
 if bsp.exists():
     data = bsp.read_bytes()
-    print('bsp', len(data), 'bytes; rh_part in entity lump:', b'rh_part' in data, '; func_detail entities:', data.count(b'"func_detail"'))
+    print('bsp', len(data), 'bytes; rh_part in entity lump:', b'rh_part' in data, '; rh_leaf:', b'rh_leaf' in data, '; func_detail entities:', data.count(b'"func_detail"'))
+    if b'rh_' in data:
+        bad += 1
 else:
     print('no bsp')
     bad += 1

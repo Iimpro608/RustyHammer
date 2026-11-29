@@ -1410,12 +1410,17 @@ fn ui_system(
                     settings.foliage_distance = d;
                 }
                 theme::section(ui, "Свет и небо");
-                let mut night = env.night;
-                if ui.checkbox(&mut night, "Ночь (N)").on_hover_text("Луна и туман карты").changed() {
+                // the game-light views show the map as the game does: always night, always the sky
+                let mut night = env.night || env.game;
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
+                theme::mark(ui.ctx(), "view:night", r.rect);
+                if r.changed() {
                     actions.push(Action::Env { night: Some(night), sky: None });
                 }
-                let mut sky = env.sky;
-                if ui.checkbox(&mut sky, "Небо карты").changed() {
+                let mut sky = env.sky || env.game;
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut sky, "Небо карты")).on_disabled_hover_text(crate::env::GAME_LOCK);
+                theme::mark(ui.ctx(), "view:sky", r.rect);
+                if r.changed() {
                     actions.push(Action::Env { night: None, sky: Some(sky) });
                 }
                 theme::section(ui, "Значки");
@@ -1485,7 +1490,10 @@ fn ui_system(
                 if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
                     c = Some(Cmd::Legend);
                 }
-                if theme::icon_button(ui, set, Icon::Night, &cmds::tip(Cmd::Night, s), env.night, ready).clicked() {
+                let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
+                let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
+                theme::mark(ui.ctx(), "tool:night", r.rect);
+                if r.clicked() {
                     c = Some(Cmd::Night);
                 }
                 if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
@@ -2106,6 +2114,7 @@ fn ui_system(
             "legend": settings.legend,
             "more": u.card.more,
             "zoom": zoom,
+            "view_rect": u.view_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),
             "pointer": u.cursor.map(|p| [p.x, p.y]),
             "over_ui": u.over_ui,
             "handles": u.hd.json(),

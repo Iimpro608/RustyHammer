@@ -723,7 +723,6 @@ fn poll_loader(world: &mut World) {
     let ents = world.resource::<Ents>().roots.len();
     wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
     tools::load_groups(world);
-    env::on_map_loaded(world);
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();

@@ -110,8 +110,9 @@ def box(x1, y1, z1, x2, y2, z2, mat, sid):
 WALL = 'BRICK/BRICKWALL001A'
 
 
-def make_map(name='rhtest'):
-    """A closed room 512×512×256 with a spawn and a light, and its own project file beside it."""
+def make_map(name='rhtest', extra=''):
+    """A closed room 512×512×256 with a spawn and a light, and its own project file beside it. `extra` is more VMF
+    entity text."""
     d = f'{MAPS}/{name}'
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
@@ -128,10 +129,46 @@ def make_map(name='rhtest'):
            'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n'
            + ''.join(solids) + '}\n'
            'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "256 256 8"\n}\n'
-           'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 240 220 400"\n\t"origin" "256 256 200"\n}\n')
+           'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 240 220 400"\n\t"origin" "256 256 200"\n}\n' + extra)
     open(f'{d}/{name}.vmf', 'w', newline='\r\n').write(vmf)
     json.dump({'format': 1, 'name': name, 'game_content': True, 'mounts': [], 'output': 'out'}, open(f'{d}/{name}.rhproj', 'w'), indent=1)
     return f'{d}/{name}.vmf'
+
+
+def wav(path, rate, seconds=0.3, bits=16):
+    n = int(rate * seconds)
+    import math
+    if bits == 16:
+        data = b''.join(struct.pack('<h', int(9000 * math.sin(k * 2 * math.pi * 440 / rate))) for k in range(n))
+    else:
+        data = bytes(128 + int(60 * math.sin(k * 2 * math.pi * 440 / rate)) for k in range(n))
+    ba = bits // 8
+    fmt = struct.pack('<HHIIHH', 1, 1, rate, rate * ba, ba, bits)
+    body = b'WAVE' + b'fmt ' + struct.pack('<I', len(fmt)) + fmt + b'data' + struct.pack('<I', len(data)) + data
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, 'wb').write(b'RIFF' + struct.pack('<I', len(body)) + body)
+    return path
+
+
+def model_copy(src, dst_dir, stem, internal, cdmat, parts=('mdl', 'vvd', 'dx90.vtx', 'dx80.vtx', 'sw.vtx', 'phy')):
+    """An HL2 model copied out of the VPK under a new internal path (`internal`, like 'rhkit/cleat.mdl') and a new
+    material folder (`cdmat`, like 'models\\rhkit/')."""
+    os.makedirs(dst_dir, exist_ok=True)
+    out = {}
+    for ext in parts:
+        b = bytearray(hl2_file(f'{src}.{ext}'))
+        if ext == 'mdl':
+            b[12:76] = internal.encode().ljust(64, b'\0')
+            nc, ci = struct.unpack_from('<ii', b, 212)
+            for k in range(nc):
+                o = struct.unpack_from('<i', b, ci + k * 4)[0]
+                old = b.index(b'\0', o) - o
+                assert len(cdmat) <= old, 'material folder must not grow'
+                b[o:o + old] = cdmat.encode().ljust(old, b'\0')
+        p = f'{dst_dir}/{stem}.{ext}'
+        open(p, 'wb').write(b)
+        out[ext] = p
+    return out
 
 
 # ------------------------------------------------------------------------------------------ the editor
@@ -291,6 +328,70 @@ def finish():
         print(f'{len(FAILS)} FAILED:', *FAILS, sep='\n  ')
         sys.exit(1)
     print('all ok')
+
+
+# ------------------------------------------------------------------------------------------ game files, read only
+
+HL2 = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/sourceengine'
+
+
+class Vpk:
+    """A VPK directory (v1/v2), read only: path -> bytes."""
+
+    def __init__(self, dir_path):
+        self.dir = dir_path
+        b = open(dir_path, 'rb').read()
+        sig, ver, tree = struct.unpack_from('<III', b, 0)
+        assert sig == 0x55AA1234, dir_path
+        at = 12 if ver == 1 else 28
+        self.data_start = at + tree
+        self.raw = b
+        self.files = {}
+        p = at
+
+        def cs():
+            nonlocal p
+            e = b.index(b'\0', p)
+            s = b[p:e].decode('latin1')
+            p = e + 1
+            return s
+
+        while True:
+            ext = cs()
+            if not ext:
+                break
+            while True:
+                d = cs()
+                if not d:
+                    break
+                while True:
+                    n = cs()
+                    if not n:
+                        break
+                    crc, pre, arc, ofs, ln, term = struct.unpack_from('<IHHIIH', b, p)
+                    p += 18
+                    small = b[p:p + pre]
+                    p += pre
+                    path = (n + '.' + ext) if d == ' ' else (d + '/' + n + '.' + ext)
+                    self.files[path.lower()] = (arc, ofs, ln, small)
+
+    def read(self, path):
+        arc, ofs, ln, small = self.files[path.lower()]
+        if arc == 0x7fff:
+            body = self.raw[self.data_start + ofs:self.data_start + ofs + ln]
+        else:
+            f = open(self.dir.replace('_dir.vpk', f'_{arc:03d}.vpk'), 'rb')
+            f.seek(ofs)
+            body = f.read(ln)
+        return small + body
+
+
+def hl2_file(path):
+    for n in ('hl2_misc', 'hl2_textures', 'hl2_sound_misc'):
+        v = Vpk(f'{HL2}/{n}_dir.vpk')
+        if path.lower() in v.files:
+            return v.read(path)
+    raise KeyError(path)
 
 
 # ------------------------------------------------------------------------------------------ BSP

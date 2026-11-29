@@ -304,16 +304,18 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                         }
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Показать в папке").clicked() {
+                        let b = ui.button("Показать в папке");
+                        theme::mark(ui.ctx(), "res:menu:reveal", b.rect);
+                        if b.clicked() {
                             push(actions, json!({"cmd": "assets", "op": "reveal", "rel": e.rel}));
                             ui.close();
                         }
-                        if e.kind == Kind::Sound && ui.button("Послушать").clicked() {
+                        if e.kind == Kind::Sound && mark_btn(ui, "Послушать", "res:menu:listen").clicked() {
                             push(actions, json!({"cmd": "sound", "play": e.rel.trim_start_matches("sound/")}));
                             ui.close();
                         }
                         if let Some(ids) = used.filter(|v| !v.is_empty()) {
-                            if ui.button(format!("Выбрать на карте ({})", ids.len())).clicked() {
+                            if mark_btn(ui, &format!("Выбрать на карте ({})", ids.len()), "res:menu:select").clicked() {
                                 if let Some(a) = select_json(ids) {
                                     actions.push(a);
                                 }
@@ -321,6 +323,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                             }
                         }
                         let b = ui.add_enabled(used.is_none(), egui::Button::new("Убрать из проекта")).on_disabled_hover_text("Стоит на карте — сначала уберите его оттуда");
+                        theme::mark(ui.ctx(), "res:menu:remove", b.rect);
                         if b.clicked() {
                             push(actions, json!({"cmd": "assets", "op": "remove", "rel": e.rel}));
                             ui.close();
@@ -346,6 +349,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
             push(actions, json!({"cmd": "face", "op": "material", "material": m}));
         }
     }
+}
+
+fn mark_btn(ui: &mut egui::Ui, text: &str, name: &str) -> egui::Response {
+    let b = ui.button(text);
+    theme::mark(ui.ctx(), name.to_string(), b.rect);
+    b
 }
 
 fn missing_list(ui: &mut egui::Ui, actions: &mut Actions, missing: &[content::Missing], q: &str) {

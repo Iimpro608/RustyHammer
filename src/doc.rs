@@ -81,6 +81,8 @@ struct SolidSlot {
     range: Option<Range<usize>>,
     orig: Option<String>,
     cur: Option<String>,
+    /// Bumped on every change of `cur`, for caches of per-brush figures.
+    ver: u32,
 }
 
 /// A brush's state for the crash copy: id, text, owner.
@@ -155,6 +157,8 @@ pub fn solid_id(text: &str) -> Option<u64> {
     text.lines().find_map(line_id)
 }
 
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -172,6 +176,8 @@ pub struct Doc {
     dirty: std::sync::atomic::AtomicU8,
     /// Changed brushes counted, cached the same way; `usize::MAX` is unknown.
     solid_changes: std::sync::atomic::AtomicUsize,
+    /// Different for every Doc made in this run, so a per-brush cache never mixes two documents.
+    pub epoch: u64,
 }
 
 /// Top-level blocks as byte ranges: (name, range including the trailing line break). Gaps are not returned.
@@ -340,7 +346,7 @@ impl Doc {
                             continue;
                         }
                         let t = text[abs.clone()].to_string();
-                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t) });
+                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t), ver: 0 });
                     }
                 }
                 if name == "world" {
@@ -368,7 +374,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, dirty: Default::default(), solid_changes: std::sync::atomic::AtomicUsize::new(usize::MAX) })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, dirty: Default::default(), solid_changes: std::sync::atomic::AtomicUsize::new(usize::MAX), epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -447,6 +453,11 @@ impl Doc {
         self.solids.iter().filter(|(_, s)| s.cur.is_some()).map(|(id, s)| (*id, &s.owner))
     }
 
+    /// Version of a brush's text: changes whenever the text does (with `epoch`, a cache key).
+    pub fn solid_ver(&self, id: u64) -> u32 {
+        self.solids.get(&id).map(|s| s.ver).unwrap_or(0)
+    }
+
     pub fn solid(&self, id: u64) -> Option<&str> {
         self.solids.get(&id).and_then(|s| s.cur.as_deref())
     }
@@ -497,6 +508,7 @@ impl Doc {
         self.touch();
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
         s.cur = text;
+        s.ver += 1;
         Ok(())
     }
 
@@ -510,7 +522,7 @@ impl Doc {
             self.next_id = self.next_id.max(e + 1);
         }
         self.next_id = self.next_id.max(id + 1);
-        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text) });
+        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
         Ok(())
     }
 

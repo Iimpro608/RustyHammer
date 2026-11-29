@@ -125,6 +125,8 @@ pub struct Brushes {
     bvh_job: Option<Mutex<mpsc::Receiver<Bvh>>>,
     bvh_dirty: bool,
     adj: Option<HashMap<u64, Vec<u64>>>,
+    /// Brushes by 512-unit column, for vertical rays (ground probes); rebuilt after brush changes.
+    cols: std::sync::OnceLock<HashMap<(i64, i64), Vec<u64>>>,
     pub hidden: HashSet<u64>,
     /// Layer switches of the view: «Браши мира» off, «Вода» off. What is not drawn is not picked.
     off: (bool, bool),
@@ -315,6 +317,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         bvh_job: None,
         bvh_dirty: false,
         adj: None,
+        cols: std::sync::OnceLock::new(),
         hidden: HashSet::new(),
         off: (false, false),
         moved: Vec::new(),
@@ -421,7 +424,16 @@ impl Brushes {
     /// The nearest pickable brush on a Source ray.
     pub fn ray(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool) -> Option<(u64, f64)> {
         let mut best: Option<(u64, f64)> = None;
-        for (id, i) in &self.info {
+        // a vertical ray only meets the brushes of its column; the height check fires hundreds of them
+        let all: Box<dyn Iterator<Item = (&u64, &Info)>> = if d[0] == 0.0 && d[1] == 0.0 {
+            match self.columns().get(&Self::col(o[0], o[1])) {
+                Some(c) => Box::new(c.iter().filter_map(|id| self.info.get_key_value(id))),
+                None => Box::new(self.columns().get(&(i64::MIN, i64::MIN)).into_iter().flatten().filter_map(|id| self.info.get_key_value(id))),
+            }
+        } else {
+            Box::new(self.info.iter())
+        };
+        for (id, i) in all {
             if skip.contains(id) || i.geo.disp || self.hidden.contains(id) || (!any_kind && i.geo.tools) {
                 continue;
             }
@@ -436,6 +448,43 @@ impl Brushes {
             }
         }
         best
+    }
+
+    const COL: f64 = 512.0;
+
+    fn col(x: f64, y: f64) -> (i64, i64) {
+        ((x / Self::COL).floor() as i64, (y / Self::COL).floor() as i64)
+    }
+
+    fn columns(&self) -> &HashMap<(i64, i64), Vec<u64>> {
+        self.cols.get_or_init(|| {
+            let mut grid: HashMap<(i64, i64), Vec<u64>> = HashMap::new();
+            let mut huge = Vec::new();
+            for (id, i) in &self.info {
+                if i.geo.disp {
+                    continue;
+                }
+                let (a, b) = (Self::col(i.geo.lo[0], i.geo.lo[1]), Self::col(i.geo.hi[0], i.geo.hi[1]));
+                // a map-sized brush (sky walls) would fill thousands of cells; it joins every column instead
+                if (b.0 - a.0 + 1) * (b.1 - a.1 + 1) > 4096 {
+                    huge.push(*id);
+                    continue;
+                }
+                for x in a.0..=b.0 {
+                    for y in a.1..=b.1 {
+                        grid.entry((x, y)).or_default().push(*id);
+                    }
+                }
+            }
+            if !huge.is_empty() {
+                for v in grid.values_mut() {
+                    v.extend(huge.iter().copied());
+                }
+            }
+            // columns with no small brush: only the huge ones can be hit there
+            grid.insert((i64::MIN, i64::MIN), huge);
+            grid
+        })
     }
 
     fn adjacency(&mut self) -> &HashMap<u64, Vec<u64>> {
@@ -766,6 +815,7 @@ pub fn changed(world: &mut World, ids: &[u64]) {
             }
         }
         b.adj = None;
+        b.cols = std::sync::OnceLock::new();
         // terrain is in the picking mesh through static_tris, which the terrain module replaces itself
         if !states.iter().all(|(id, _, _)| b.info.get(id).is_some_and(|i| i.geo.disp)) {
             b.bvh_dirty = true;
@@ -853,9 +903,11 @@ fn update(world: &mut World) {
     }
     let sel: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
     if !sel.is_empty() && sel.iter().any(|id| !world.resource::<Brushes>().detached.contains(id)) {
+        let _s = info_span!("brushes_detach", n = sel.len()).entered();
         detach(world, &sel);
     }
     if !world.resource::<Brushes>().dirty_chunks.is_empty() {
+        let _s = info_span!("brushes_rebuild_chunks", n = world.resource::<Brushes>().dirty_chunks.len()).entered();
         rebuild_chunks(world);
     }
     {
@@ -885,6 +937,7 @@ fn update(world: &mut World) {
     let seen = world.resource::<BrushViewRev>().0;
     if seen != rev {
         world.resource_mut::<BrushViewRev>().0 = rev;
+        let _s = info_span!("brushes_refresh_view").entered();
         refresh_view(world);
     }
 }
@@ -901,6 +954,7 @@ fn refresh_view(world: &mut World) {
         let ed = world.resource::<Editor>();
         world.resource::<BrushSel>().carried.iter().copied().filter(|id| ed.doc.get(*id).is_some()).collect()
     } else {
+        let _s = info_span!("brushes_carried").entered();
         carried(world)
     };
     {
@@ -1133,7 +1187,10 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     if world.resource::<BrushSel>().ids.is_empty() {
         return Err("no brushes selected".into());
     }
-    let (solids, ents) = moved_states(world, m);
+    let (solids, ents) = {
+        let _s = info_span!("brushes_moved_states").entered();
+        moved_states(world, m)
+    };
     let n = solids.len();
     let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let ints_before = {
@@ -1142,7 +1199,10 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     };
     let ints = count(&mut solids.iter().filter_map(|(_, t, _)| t.as_deref()).map(brushedit::integer_coords));
     let ids: Vec<u64> = solids.iter().map(|x| x.0).collect();
-    editor::apply_mixed(world, label, ents.clone(), solids)?;
+    {
+        let _s = info_span!("brushes_apply_mixed").entered();
+        editor::apply_mixed(world, label, ents.clone(), solids)?;
+    }
     {
         let mut b = world.resource_mut::<Brushes>();
         b.moved.retain(|g| !g.iter().any(|id| ids.contains(id)));

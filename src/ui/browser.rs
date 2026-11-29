@@ -434,7 +434,7 @@ pub fn panel(
     }
 
     if u.simple && u.browser.source == Source::Catalog {
-        if let Some(q) = quick_simple(ui, set, &u.browser.quick) {
+        if let Some(q) = quick_simple(ui, set, &u.browser.quick, cat.kits.keys().next().map(|s| s.as_str())) {
             u.browser.quick = q;
         }
         if let Some(p) = kinds(ui, set, &u.browser) {
@@ -455,11 +455,18 @@ pub fn panel(
             for (name, list) in &cat.kits {
                 let code = format!("kit:{name}");
                 let on = u.browser.quick == code;
-                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — рассыпать кистью или удалить набор");
+                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — строить из него, рассыпать кистью или удалить");
+                theme::mark(ui.ctx(), format!("kit:set:{name}"), r.rect);
                 if r.clicked() {
                     u.browser.quick = if on { String::new() } else { code.clone() };
                 }
                 r.context_menu(|ui| {
+                    let b = ui.button("Строить из набора (клавиши 1–9)");
+                    theme::mark(ui.ctx(), "kit:menu:bar", b.rect);
+                    if b.clicked() {
+                        super::kitbar::open(Some(name.clone()));
+                        ui.close();
+                    }
                     if ui.button("Рассыпать весь набор кистью").clicked() {
                         u.scatter.models = list.clone();
                         u.tool = Tool::Scatter;
@@ -525,8 +532,9 @@ pub fn panel(
     }
 }
 
-/// Favourites and recent models in the simple layout; a second click returns to the whole catalog.
-fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str) -> Option<String> {
+/// Favourites and recent models in the simple layout; a second click returns to the whole catalog. With a set made,
+/// a chip opens the build strip on it.
+fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str, first_kit: Option<&str>) -> Option<String> {
     let mut pick = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -536,6 +544,13 @@ fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str) -> Option<St
             theme::mark(ui.ctx(), format!("quick:{code}"), r.rect);
             if r.clicked() {
                 pick = Some(if on { String::new() } else { code.to_string() });
+            }
+        }
+        if let Some(k) = first_kit {
+            let r = theme::chip(ui, set, Some(Icon::Kit), "Строить из набора", None, false).on_hover_text("Полоса внизу вида: клавиши 1–9 берут модели набора");
+            theme::mark(ui.ctx(), "quick:bar", r.rect);
+            if r.clicked() {
+                super::kitbar::open(Some(k.to_string()));
             }
         }
     });

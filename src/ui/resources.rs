@@ -205,6 +205,13 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
             }
         }
     });
+    if count(Some(Kind::Model)) > 0 {
+        let b = ui.button("Строить из своих моделей (1–9)").on_hover_text("Полоса внизу вида: клавиши 1–9 берут модель, она прилипает к соседним");
+        theme::mark(ui.ctx(), "res:bar", b.rect);
+        if b.clicked() {
+            super::kitbar::open(None);
+        }
+    }
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);

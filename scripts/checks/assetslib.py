@@ -3,6 +3,10 @@ under scratchpad/sbassets, a small test map with its own project, driven through
 events, stopped by its own PID."""
 import glob, json, os, shutil, socket, struct, subprocess, sys, time, zlib
 
+# python -I ignores PYTHONIOENCODING; the checks print Russian names
+sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
 SB = 'C:/rh_sandbox'
 W = SB + '/sbassets'
 SHOTS = W + '/shots'

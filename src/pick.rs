@@ -1,6 +1,9 @@
 //! Ray casts against the world brushes and the prop models, on the CPU.
 //! Each model and the world get a bounding volume hierarchy over their triangles.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use bevy::math::{Mat4, Vec3};
 
 #[derive(Clone, Copy)]
@@ -12,9 +15,21 @@ struct Node {
     count: u32,
 }
 
-pub struct Bvh {
+struct Core {
     nodes: Vec<Node>,
     tris: Vec<[Vec3; 3]>,
+    /// The brush each triangle came from, 0 for the rest; empty when the triangles were not tagged.
+    ids: Vec<u64>,
+}
+
+/// A hierarchy over triangles, optionally patched: the triangles of brushes in `skip` are passed over and
+/// `extra` holds those brushes as they are now. A rebuild of the whole world runs in the background; the
+/// patch keeps picking in step with the edits meanwhile.
+#[derive(Clone)]
+pub struct Bvh {
+    core: Arc<Core>,
+    skip: Arc<HashSet<u64>>,
+    extra: Option<Arc<Core>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -26,10 +41,71 @@ pub struct Hit {
 const LEAF: usize = 4;
 
 impl Bvh {
-    pub fn new(mut tris: Vec<[Vec3; 3]>) -> Bvh {
+    pub fn new(tris: Vec<[Vec3; 3]>) -> Bvh {
+        Bvh::plain(Core::build(tris, Vec::new()))
+    }
+
+    /// Triangles tagged with the brush they belong to, so a patch can pass over them later.
+    pub fn tagged(tris: Vec<[Vec3; 3]>, ids: Vec<u64>) -> Bvh {
+        debug_assert_eq!(tris.len(), ids.len());
+        Bvh::plain(Core::build(tris, ids))
+    }
+
+    fn plain(core: Core) -> Bvh {
+        Bvh { core: Arc::new(core), skip: Arc::new(HashSet::new()), extra: None }
+    }
+
+    /// The same triangles without the brushes in `skip`, plus `extra`. Replaces any earlier patch.
+    pub fn patched(&self, skip: HashSet<u64>, extra: Vec<[Vec3; 3]>) -> Bvh {
+        if skip.is_empty() && extra.is_empty() {
+            return Bvh { core: self.core.clone(), skip: Arc::new(HashSet::new()), extra: None };
+        }
+        Bvh { core: self.core.clone(), skip: Arc::new(skip), extra: (!extra.is_empty()).then(|| Arc::new(Core::build(extra, Vec::new()))) }
+    }
+
+    /// Whether brushes can be passed over: false for an untagged hierarchy.
+    pub fn is_tagged(&self) -> bool {
+        !self.core.ids.is_empty() || self.core.tris.is_empty()
+    }
+
+    /// Box around all triangles; `None` when empty.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        match (self.core.bounds(), self.extra.as_ref().and_then(|e| e.bounds())) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn from_indexed(pos: &[[f32; 3]], idx: &[u32]) -> Bvh {
+        let tris = idx
+            .chunks_exact(3)
+            .filter_map(|t| {
+                let g = |i: u32| pos.get(i as usize).map(|p| Vec3::from_array(*p));
+                Some([g(t[0])?, g(t[1])?, g(t[2])?])
+            })
+            .collect();
+        Bvh::new(tris)
+    }
+
+    /// Closest hit along `o + t * d` with `t` in `(0, max_t)`; both sides of a triangle count.
+    pub fn ray(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<Hit> {
+        let skip = (!self.skip.is_empty() && !self.core.ids.is_empty()).then_some(self.skip.as_ref());
+        let a = self.core.ray(o, d, max_t, skip);
+        let Some(e) = &self.extra else { return a };
+        let b = e.ray(o, d, a.map_or(max_t, |h| h.t), None);
+        b.or(a)
+    }
+}
+
+impl Core {
+    fn build(mut tris: Vec<[Vec3; 3]>, mut ids: Vec<u64>) -> Core {
         let mut nodes = Vec::with_capacity(tris.len() / LEAF * 2 + 1);
         if tris.is_empty() {
-            return Bvh { nodes, tris };
+            return Core { nodes, tris, ids };
+        }
+        let tagged = ids.len() == tris.len();
+        if !tagged {
+            ids.clear();
         }
         let mut cent: Vec<Vec3> = tris.iter().map(|t| (t[0] + t[1] + t[2]) / 3.0).collect();
         nodes.push(Node { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: tris.len() as u32 });
@@ -64,6 +140,10 @@ impl Bvh {
             let c2: Vec<Vec3> = idx.iter().map(|&i| cent[i]).collect();
             tris[s..s + c].copy_from_slice(&t2);
             cent[s..s + c].copy_from_slice(&c2);
+            if tagged {
+                let i2: Vec<u64> = idx.iter().map(|&i| ids[i]).collect();
+                ids[s..s + c].copy_from_slice(&i2);
+            }
             let left = nodes.len();
             nodes.push(Node { min: Vec3::ZERO, max: Vec3::ZERO, start: s as u32, count: mid as u32 });
             nodes.push(Node { min: Vec3::ZERO, max: Vec3::ZERO, start: (s + mid) as u32, count: (c - mid) as u32 });
@@ -72,11 +152,10 @@ impl Bvh {
             stack.push(left);
             stack.push(left + 1);
         }
-        Bvh { nodes, tris }
+        Core { nodes, tris, ids }
     }
 
-    /// Box around all triangles; `None` when empty.
-    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+    fn bounds(&self) -> Option<(Vec3, Vec3)> {
         let n = self.nodes.first()?;
         if self.tris.is_empty() {
             return None;
@@ -84,19 +163,7 @@ impl Bvh {
         Some((n.min, n.max))
     }
 
-    pub fn from_indexed(pos: &[[f32; 3]], idx: &[u32]) -> Bvh {
-        let tris = idx
-            .chunks_exact(3)
-            .filter_map(|t| {
-                let g = |i: u32| pos.get(i as usize).map(|p| Vec3::from_array(*p));
-                Some([g(t[0])?, g(t[1])?, g(t[2])?])
-            })
-            .collect();
-        Bvh::new(tris)
-    }
-
-    /// Closest hit along `o + t * d` with `t` in `(0, max_t)`; both sides of a triangle count.
-    pub fn ray(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<Hit> {
+    fn ray(&self, o: Vec3, d: Vec3, max_t: f32, skip: Option<&HashSet<u64>>) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -113,7 +180,11 @@ impl Bvh {
                 _ => continue,
             }
             if n.count > 0 {
-                for tri in &self.tris[n.start as usize..(n.start + n.count) as usize] {
+                for i in n.start as usize..(n.start + n.count) as usize {
+                    if skip.is_some_and(|s| s.contains(&self.ids[i])) {
+                        continue;
+                    }
+                    let tri = &self.tris[i];
                     if let Some(t) = tri_hit(o, d, tri) {
                         if t < best_t && t > 1e-4 {
                             best_t = t;
@@ -129,6 +200,39 @@ impl Bvh {
             }
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    fn quad(z: f32) -> [[Vec3; 3]; 2] {
+        let p = |x: f32, y: f32| Vec3::new(x, y, z);
+        [[p(-10.0, -10.0), p(10.0, -10.0), p(10.0, 10.0)], [p(-10.0, -10.0), p(10.0, 10.0), p(-10.0, 10.0)]]
+    }
+
+    #[test]
+    fn a_patch_hides_a_brush_and_shows_its_new_place() {
+        let (floor, lid) = (quad(0.0), quad(50.0));
+        let mut tris = floor.to_vec();
+        tris.extend(lid);
+        let mut more: Vec<[Vec3; 3]> = (0..40).map(|k| quad(-100.0 - k as f32)[0]).collect();
+        let n = more.len();
+        tris.append(&mut more);
+        let ids: Vec<u64> = [vec![0, 0, 7, 7], vec![0; n]].concat();
+        let b = Bvh::tagged(tris, ids);
+        assert!(b.is_tagged());
+        let (o, d) = (Vec3::new(0.0, 0.0, 100.0), Vec3::NEG_Z);
+        assert_eq!(b.ray(o, d, 1e6).unwrap().t, 50.0);
+        // brush 7 moved up to z 80
+        let p = b.patched([7].into_iter().collect(), quad(80.0).to_vec());
+        assert_eq!(p.ray(o, d, 1e6).unwrap().t, 20.0);
+        // and then deleted
+        let p = b.patched([7].into_iter().collect(), Vec::new());
+        assert_eq!(p.ray(o, d, 1e6).unwrap().t, 100.0);
+        assert_eq!(b.ray(o, d, 1e6).unwrap().t, 50.0, "the base stays as it was");
+        assert!(!Bvh::new(quad(0.0).to_vec()).is_tagged());
     }
 }
 

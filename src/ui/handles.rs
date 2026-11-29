@@ -273,7 +273,10 @@ fn hit(s: &Shape, p: Vec2, k: f32) -> Option<Part> {
             best = Some((d, rank, part));
         }
     };
-    offer((p.distance(s.centre) - CENTRE * k).max(0.0), 0, Part::Centre);
+    // inside the centre disc or a plane square that part wins outright: the Z arrow
+    // often projects across the XY square and would otherwise steal it
+    let c = p.distance(s.centre) - CENTRE * k;
+    offer(if c <= 0.0 { -2.0 } else { c }, 0, Part::Centre);
     for (i, t) in s.tips.iter().enumerate() {
         let Some(t) = t else { continue };
         let (a, b) = arrow_span(s, *t, k);
@@ -282,7 +285,8 @@ fn hit(s: &Shape, p: Vec2, k: f32) -> Option<Part> {
     }
     for (n, q) in s.planes.iter().enumerate() {
         if let Some(q) = q {
-            offer(quad_dist(p, q), 2, PLANES[n].0);
+            let d = quad_dist(p, q);
+            offer(if d <= 0.0 { -1.0 } else { d }, 2, PLANES[n].0);
         }
     }
     best.map(|b| b.2)
@@ -845,6 +849,15 @@ mod tests {
         // just past the tip still takes the arrow
         assert_eq!(hit(&s, c + Vec2::new(ARM + 20.0, 0.0), 1.0), Some(Part::X));
         assert_eq!(hit(&s, c + Vec2::new(300.0, 300.0), 1.0), None);
+    }
+
+    #[test]
+    fn square_beats_arrow_across_it() {
+        let mut s = flat();
+        let c = s.centre;
+        s.tips[2] = Some(c + Vec2::new(90.0, -90.0));
+        assert_eq!(hit(&s, c + Vec2::new(43.0, -43.0), 1.0), Some(Part::XY));
+        assert_eq!(hit(&s, c + Vec2::new(85.0, -85.0), 1.0), Some(Part::Z));
     }
 
     #[test]

@@ -268,7 +268,7 @@ fn floor_level(b: &Brushes, r: [f64; 4], from: f64) -> Option<f64> {
     low
 }
 
-fn is_box(g: &crate::scene::SolidGeo) -> bool {
+pub fn is_box(g: &crate::scene::SolidGeo) -> bool {
     g.planes.len() == 6 && g.planes.iter().all(|(n, _)| n.iter().filter(|c| c.abs() > 1e-6).count() == 1)
 }
 
@@ -282,7 +282,7 @@ fn num(v: f64) -> String {
 }
 
 /// The solid text with every plane-point coordinate `axis` equal to `from` (within 0.01) set to `to`.
-fn move_coord(text: &str, axis: usize, pairs: &[(f64, f64)]) -> Option<String> {
+pub fn move_coord(text: &str, axis: usize, pairs: &[(f64, f64)]) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let Some(at) = line.find("\"plane\" \"") else {

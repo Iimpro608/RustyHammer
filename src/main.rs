@@ -48,6 +48,7 @@ mod terrain;
 mod sculpt;
 mod water;
 mod disp_stale;
+mod disp_make;
 mod texture;
 mod tools;
 mod ui;
@@ -491,6 +492,7 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);
+    disp_make::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));

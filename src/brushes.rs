@@ -1209,7 +1209,12 @@ fn solid_from_sides(sides: &Value, sid: u64, side_ids: &[u64], nl: &str) -> Opti
     for (side, i) in arr.iter().zip(side_ids) {
         t.push_str(&format!("\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{i}\"{nl}"));
         for (k, v) in side.as_object()? {
-            t.push_str(&format!("\t\t\t\"{k}\" \"{}\"{nl}", v.as_str()?));
+            // a side's terrain comes as a block record
+            if v.is_object() {
+                crate::disp_stale::render(k, v, 3, nl, &mut t)?;
+            } else {
+                t.push_str(&format!("\t\t\t\"{k}\" \"{}\"{nl}", v.as_str()?));
+            }
         }
         t.push_str(&format!("\t\t}}{nl}"));
     }

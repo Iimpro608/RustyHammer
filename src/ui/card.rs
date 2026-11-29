@@ -187,49 +187,55 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
     let n = c.sel.ids.len();
     let grouped = c.sel.ids.iter().any(|id| c.groups.of.contains_key(id));
     let mut more = u.card.more;
+    // every button says what it does: an icon row read only by those who already know it
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-        let b = |ui: &mut egui::Ui, icon: Icon, tip: &str, on: bool| theme::icon_button_sized(ui, set, icon, tip, false, on, 24.0).clicked();
-        if b(ui, Icon::Focus, "Показать — подлететь (F)", true) {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, on: bool, active: bool| {
+            // a scope here would start its own row and stop the wrapping
+            let r = theme::chip(ui, set, Some(icon), text, None, active).on_hover_text(tip);
+            theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            on && r.clicked()
+        };
+        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", true, false) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю (End)", true) {
+        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", true, false) {
             actions.push(Action::Ground { ids: None });
         }
-        if b(ui, Icon::Align, "По склону: встать по наклону земли, поворот сохраняется", true) {
+        if b(ui, Icon::Align, "По склону", "Встать по наклону земли, поворот вокруг вертикали сохраняется", true, false) {
             actions.push(Action::Align { ids: None });
         }
-        if b(ui, Icon::Hide, "Скрыть в редакторе (H); Alt+H — показать всё", true) {
-            actions.push(Action::Hide { ids: None });
-        }
-        if b(ui, Icon::Copy, "Копия рядом (Ctrl+D); Shift при перетаскивании — тоже копия", true) {
+        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D); Shift при перетаскивании — тоже копия", true, false) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
+        if b(ui, Icon::Hide, "Скрыть", "Скрыть в редакторе (H); Alt+H — показать всё", true, false) {
+            actions.push(Action::Hide { ids: None });
+        }
         if grouped {
-            if b(ui, Icon::Ungroup, "Разгруппировать (Ctrl+Shift+G)", true) {
+            if b(ui, Icon::Ungroup, "Разгруппировать", "Ctrl+Shift+G", true, false) {
                 actions.push(Action::Group { ids: None, ungroup: true });
             }
-        } else if b(ui, Icon::Group, "Сгруппировать: двигаются вместе (Ctrl+G)", n > 1) {
+        } else if n > 1 && b(ui, Icon::Group, "Сгруппировать", "Двигаются вместе (Ctrl+G)", true, false) {
             actions.push(Action::Group { ids: None, ungroup: false });
         }
-        if b(ui, Icon::RandomYaw, "Случайный поворот вокруг вертикали", true) {
+        if b(ui, Icon::RandomYaw, "Поворот наугад", "Случайный поворот вокруг вертикали", true, false) {
             actions.push(Action::Randomize { ids: None, yaw: Some(180.0), tilt: None, scale: None, seed: None });
         }
         let rs = u.rand_scale;
-        if b(ui, Icon::RandomScale, &format!("Случайный размер {:.2}–{:.2} (пределы — в «Ещё»)", rs[0], rs[1]), true) {
+        if b(ui, Icon::RandomScale, "Размер наугад", &format!("Случайный размер {:.2}–{:.2} (пределы — в «Ещё»)", rs[0], rs[1]), true, false) {
             actions.push(Action::Randomize { ids: None, yaw: Some(0.0), tilt: None, scale: Some(rs), seed: None });
         }
-        if b(ui, Icon::SameModel, "Выбрать по всей карте такие же модели", true) {
+        if b(ui, Icon::SameModel, "Такие же", "Выбрать по всей карте такие же модели", true, false) {
             actions.push(Action::SelectLike { same_model: true, radius: None, center: None, layers: None, add: false });
         }
         let r = u.sel_radius;
-        if b(ui, Icon::InRadius, &format!("Выбрать всё видимое в {:.0} ед. ({:.1} м) вокруг", r, r / UNITS_PER_M), true) {
+        if b(ui, Icon::InRadius, "Всё вокруг", &format!("Выбрать всё видимое в {:.0} ед. ({:.1} м) вокруг", r, r / UNITS_PER_M), true, false) {
             actions.push(Action::SelectLike { same_model: false, radius: Some(r), center: None, layers: None, add: false });
         }
-        if theme::icon_button_sized(ui, set, Icon::More, "Ещё: буфер, пределы, класс, все ключи", more, true, 24.0).clicked() {
+        if b(ui, Icon::More, "Ещё", "Буфер, пределы, класс, все ключи", true, more) {
             more = !more;
         }
-        if b(ui, Icon::Delete, "Удалить (Delete)", true) {
+        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)", true, false) {
             actions.push(Action::Delete { ids: None });
         }
     });

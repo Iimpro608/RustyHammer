@@ -1305,6 +1305,7 @@ fn ui_system(
         }
     }
 
+    let brush_hidden = brush_view.as_ref().map(|b| b.hidden).unwrap_or(0);
     let brush_count = brush_view.map(|b| b.count).unwrap_or(0);
     if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter) {
         u.tab = Tab::Props;
@@ -1414,6 +1415,11 @@ fn ui_system(
                 if r.clicked() {
                     mm.show = !mm.show;
                 }
+                // what is shown: trees off to work on the ground, and back
+                let m = egui::containers::menu::MenuButton::new("Слои").config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)).ui(ui, |ui| {
+                    layers_list(ui, &view, &ents, &mut actions);
+                });
+                theme::mark(ui.ctx(), "menu:Слои", m.0.rect);
             } else {
             // ticking layers one after another should not close the menu each time
             let m = egui::containers::menu::MenuButton::new("Слои").config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)).ui(ui, |ui| {
@@ -1440,6 +1446,10 @@ fn ui_system(
                 let mut sky = env.sky;
                 if ui.checkbox(&mut sky, "Небо карты").changed() {
                     actions.push(Action::Env { night: None, sky: Some(sky) });
+                    if sky {
+                        // the first frames with the sky are slow; without a word it looks like a hang
+                        u.toast = Some(("Небо карты включается — несколько секунд вид может идти рывками".into(), std::time::Instant::now()));
+                    }
                 }
                 theme::section(ui, "Значки");
                 ui.checkbox(&mut settings.markers, "Значки сущностей");
@@ -1778,7 +1788,7 @@ fn ui_system(
             u.tab = if k == 0 { Tab::Browser } else { Tab::Props };
         }
         ui.add_space(6.0);
-        tool_options(ui, u, &figs);
+        tool_options(ui, u, &figs, &mut actions);
         if u.tool == Tool::Faces {
             if let Some(lib) = lib.as_deref() {
                 egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
@@ -1820,6 +1830,18 @@ fn ui_system(
                 });
             });
         }
+    }
+    // hidden things leave no trace in the view; a chip says how many and brings them back
+    let hidden_n = view.hidden.len() + brush_hidden;
+    if hidden_n > 0 && ready {
+        egui::Area::new(egui::Id::new("hidden_chip")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view_rect.left() + 12.0, view_rect.bottom() - 12.0)).show(&ctx, |ui| {
+            let text = format!("Скрыто {} — показать", crate::names::count(hidden_n, "вещь", "вещи", "вещей"));
+            let r = theme::chip(ui, &u.icons, Some(Icon::Show), &text, None, false).on_hover_text(cmds::tip(Cmd::ShowAll, &settings));
+            theme::mark(ui.ctx(), "hidden:show", r.rect);
+            if r.clicked() {
+                actions.push(Action::Show { ids: None });
+            }
+        });
     }
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
@@ -2244,7 +2266,7 @@ fn ui_system(
             "problems": problems.items.len(),
             "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete},
             "tour": u.extra.tour,
-            "views": ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots})).collect::<Vec<_>>(),
+            "views": ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>(),
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
@@ -2293,7 +2315,7 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
 }
 
 /// Settings of the brush, ruler and figure tools above the panel.
-fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures) {
+fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions) {
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
     match u.tool {
         Tool::Scatter => {
@@ -2397,6 +2419,13 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures) {
             frame.show(ui, |ui| {
                 theme::section(ui, "Фигура игрока");
                 ui.label(kb(&format!("поставлено {} · 32 × 32 × 72 ед. · в карту не пишется", figs.0.len())));
+                if !figs.0.is_empty() {
+                    let r = ui.button("Убрать все фигуры");
+                    theme::mark(ui.ctx(), "figure:clear", r.rect);
+                    if r.clicked() {
+                        actions.push(Action::Figure { pos: None, clear: true });
+                    }
+                }
             });
         }
         _ => return,

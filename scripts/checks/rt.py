@@ -179,3 +179,4 @@ old = dict(version=1, next=3, edits=[dict(id='e1', op='remove', key=dict(classna
 new6, r6 = OE.apply_text(base_text, old['edits'])
 check(new6 == base_text and len(r6['stale']) == 1, 'an edits file without terrain records replays as before')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

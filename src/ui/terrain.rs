@@ -148,7 +148,7 @@ pub fn label(
         actions.ui_report["terrain_tool"] = serde_json::json!({
             "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow,
             "paint_second": t.paint_second, "pair": t.pair.as_ref().map(|p| serde_json::json!([p.1, p.2])),
-            "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs,
+            "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
         });
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
@@ -240,7 +240,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     }
     let r = ui.checkbox(&mut u.terrain.follow, "вещи идут за землёй").on_hover_text("То, что стояло на изменённой земле, поднимается и опускается вместе с ней");
     theme::mark(ui.ctx(), "terrain:follow", r.rect);
-    ui.label(super::kb("Мазок — один шаг отмены"));
+    ui.label(super::kb("Мазок — один шаг отмены · Shift — сгладить"));
     ui.add_space(6.0);
     let b = ui.button("Создать воду…").on_hover_text("Нарисовать озеро или пруд прямоугольником на земле");
     theme::mark(ui.ctx(), "terrain:water", b.rect);

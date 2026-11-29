@@ -183,12 +183,13 @@ fn poll(mut c: ResMut<Check>) {
 
 // ------------------------------------------------------------------------------------------ darkest places
 
-/// Upward faces with a player's height of room above them, every `STEP` units, top to bottom of each column.
-fn ground(bvh: &Bvh) -> Vec<Vec3> {
-    let Some((lo, hi)) = bvh.bounds() else { return Vec::new() };
+/// Upward faces with a player's height of room above them, every `STEP` units, top to bottom of each column,
+/// with the column index.
+fn ground(bvh: &Bvh) -> (Vec<(usize, Vec3)>, usize) {
+    let Some((lo, hi)) = bvh.bounds() else { return (Vec::new(), 1) };
     let w = ((hi.x - lo.x) / STEP).ceil() as usize;
     let h = ((hi.z - lo.z) / STEP).ceil() as usize;
-    (0..w * h)
+    let pts = (0..w * h)
         .into_par_iter()
         .flat_map_iter(|i| {
             let x = lo.x + (i % w) as f32 * STEP + STEP * 0.5;
@@ -200,18 +201,75 @@ fn ground(bvh: &Bvh) -> Vec<Vec3> {
                 let Some(hit) = bvh.ray(o, Vec3::NEG_Y, o.y - lo.y + 64.0) else { break };
                 let p = o - Vec3::Y * hit.t;
                 if hit.normal.y > 0.7 && above - p.y >= 72.0 {
-                    out.push(p);
+                    out.push((i, p));
                 }
                 above = p.y;
                 o = p - Vec3::Y * 0.5;
             }
             out.into_iter()
         })
-        .collect()
+        .collect();
+    (pts, w)
 }
 
-fn dark_report(s: Sampler) -> DarkReport {
-    let pts = ground(&s.bvh);
+/// Samples a player can walk to from the spawns: neighbouring columns joined when the step between them is
+/// small enough to climb or slide. Drops the hull floor under the terrain, sealed voids and most roofs.
+fn reachable(pts: &[(usize, Vec3)], w: usize, seeds: &[Vec3]) -> Vec<bool> {
+    let mut by_col: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (k, (c, _)) in pts.iter().enumerate() {
+        by_col.entry(*c).or_default().push(k);
+    }
+    let mut seen = vec![false; pts.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for s in seeds {
+        if let Some(k) = (0..pts.len()).min_by(|a, b| pts[*a].1.distance_squared(*s).total_cmp(&pts[*b].1.distance_squared(*s))) {
+            if !seen[k] {
+                seen[k] = true;
+                queue.push_back(k);
+            }
+        }
+    }
+    if queue.is_empty() {
+        return vec![true; pts.len()];
+    }
+    while let Some(k) = queue.pop_front() {
+        let (c, p) = pts[k];
+        let (cx, cz) = ((c % w) as i64, (c / w) as i64);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let (nx, nz) = (cx + dx, cz + dz);
+                if nx < 0 || nz < 0 || nx >= w as i64 {
+                    continue;
+                }
+                for &j in by_col.get(&((nz * w as i64 + nx) as usize)).into_iter().flatten() {
+                    if !seen[j] && (pts[j].1.y - p.y).abs() <= STEP * 0.75 {
+                        seen[j] = true;
+                        queue.push_back(j);
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// The first thing straight above is displacement ground: the point is under the terrain.
+fn under_terrain(world: &Bvh, terrain: &Bvh, p: Vec3) -> bool {
+    let o = p + Vec3::Y;
+    match (terrain.ray(o, Vec3::Y, 1e5), world.ray(o, Vec3::Y, 1e5)) {
+        (Some(t), Some(w)) => (t.t - w.t).abs() < 0.5,
+        _ => false,
+    }
+}
+
+fn dark_report(s: Sampler, spawns: Vec<Vec3>, terrain: Option<Arc<Bvh>>) -> DarkReport {
+    let (pts, w) = ground(&s.bvh);
+    let pts: Vec<(usize, Vec3)> = match &terrain {
+        Some(t) => pts.into_par_iter().filter(|(_, p)| !under_terrain(&s.bvh, t, *p)).collect(),
+        None => pts,
+    };
+    let ok = reachable(&pts, w, &spawns);
+    let pts: Vec<Vec3> = pts.into_iter().zip(ok).filter(|(_, ok)| *ok).map(|((_, p), _)| p).collect();
     let levels: Vec<(Vec3, f32)> = pts.par_iter().filter_map(|p| s.player(*p).map(|l| (*p, l))).collect();
     let dark = levels.iter().filter(|(_, l)| *l < DARK).count();
     let mut best: std::collections::HashMap<(i32, i32), (Vec3, f32)> = std::collections::HashMap::new();
@@ -242,9 +300,8 @@ fn fib_dirs(n: usize) -> Vec<Vec3> {
 }
 
 /// `buried`: lights inside a brush, found on the main thread from the brush planes.
-fn bad_report(lights: Vec<(DocLight, String)>, buried: Vec<u64>, bvh: Arc<Bvh>) -> Vec<BadLight> {
+fn bad_report(lights: Vec<(DocLight, String)>, buried: Vec<u64>, bvh: Arc<Bvh>, terrain: Option<Arc<Bvh>>) -> Vec<BadLight> {
     let dirs = fib_dirs(160);
-    let top = bvh.bounds().map(|b| b.1.y + 64.0).unwrap_or(30000.0);
     let mut out: Vec<BadLight> = lights
         .par_iter()
         .filter_map(|(l, name)| {
@@ -252,13 +309,10 @@ fn bad_report(lights: Vec<(DocLight, String)>, buried: Vec<u64>, bvh: Arc<Bvh>) 
                 "внутри браша: свет не выходит наружу".to_string()
             } else {
                 let o = bv(l.origin);
-                // under a sheet (displacement ground): the first thing above is the top surface of the column
-                let up = bvh.ray(o, Vec3::Y, 1e5).map(|h| o.y + h.t);
-                let from = Vec3::new(o.x, top, o.z);
-                let surface = bvh.ray(from, Vec3::NEG_Y, top - o.y + 1.0).map(|h| top - h.t);
-                if let (Some(a), Some(b)) = (up, surface) {
-                    if (a - b).abs() < 0.5 && a - o.y < 4096.0 {
-                        return Some(BadLight { id: l.id, name: name.clone(), why: format!("под землёй, на {:.0} ед. ниже поверхности", a - o.y) });
+                if let Some(t) = &terrain {
+                    if under_terrain(&bvh, t, o) {
+                        let depth = t.ray(o, Vec3::Y, 1e5).map(|h| h.t).unwrap_or(0.0);
+                        return Some(BadLight { id: l.id, name: name.clone(), why: format!("под землёй, на {depth:.0} ед. ниже поверхности") });
                     }
                 }
                 let reach = l.reach();
@@ -313,9 +367,10 @@ fn start_bad(world: &mut World) {
             }
         }
     }
+    let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(bad_report(named, buried, bvh));
+        let _ = tx.send(bad_report(named, buried, bvh, terrain));
     });
     let mut c = world.resource_mut::<Check>();
     c.bad_job = Some(Mutex::new(rx));
@@ -326,10 +381,21 @@ fn start_dark(world: &mut World) {
     let rev = world.resource::<Editor>().revision;
     let Some(s) = Sampler::new(world.resource::<Lit>(), world.resource::<Editor>()) else { return };
     let mode = world.resource::<Lit>().mode;
+    let spawns: Vec<Vec3> = world
+        .resource::<Editor>()
+        .doc
+        .points()
+        .filter(|(_, e)| e.class().eq_ignore_ascii_case("info_player_start") || e.class().eq_ignore_ascii_case("info_player_deathmatch"))
+        .filter_map(|(_, e)| {
+            let v: Vec<f32> = e.get("origin")?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            (v.len() >= 3).then(|| bv(Vec3::new(v[0], v[1], v[2])))
+        })
+        .collect();
+    let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let t = std::time::Instant::now();
-        let r = dark_report(s);
+        let r = dark_report(s, spawns, terrain);
         crate::wlog!("тёмные места: {} точек у ног, темно в {}, {:.1} с", r.samples, r.dark, t.elapsed().as_secs_f32());
         let _ = tx.send(r);
     });
@@ -397,7 +463,7 @@ fn window(world: &mut World) {
                 });
                 if let Some((_, r)) = &c.dark {
                     ui.label(theme::dim(format!(
-                        "Мест у ног проверено {}, темно в {} ({:.0}%). Свет на игроке, по клеткам {} ед.:",
+                        "Проверено мест, куда можно дойти от точек появления: {}, темно в {} ({:.0}%). Свет на игроке, по одному месту на клетку {} ед.:",
                         r.samples,
                         r.dark,
                         100.0 * r.dark as f32 / r.samples.max(1) as f32,

@@ -507,6 +507,11 @@ impl Brushes {
         self.info.get(&id)?.cur.as_ref().or_else(|| self.orig.get(&id))
     }
 
+    /// Displacement triangles, once their tree is built.
+    pub fn terrain(&self) -> Option<Arc<Bvh>> {
+        self.terrain.clone()
+    }
+
     /// Height of the ground (terrain, then other brushes) under a Source point, looking down from `top`.
     fn ground_z(&self, x: f64, y: f64, top: f64, skip: &HashSet<u64>) -> Option<f64> {
         let mut best: Option<f64> = None;

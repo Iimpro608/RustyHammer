@@ -296,7 +296,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
 }
 
 /// `ui` commands from the control port: panel switches and the stand-in pointer.
-fn ui_requests(mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: ResMut<Settings>, mut problems: ResMut<Problems>, mut script: ResMut<crate::input::Script>) {
+fn ui_requests(sel: Res<Selection>, mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: ResMut<Settings>, mut problems: ResMut<Problems>, mut script: ResMut<crate::input::Script>) {
     for r in std::mem::take(&mut actions.ui_req) {
         if let Some(q) = &r.palette {
             u.extra.palette = Some(extra::Palette { query: q.clone(), fresh: true, ..Default::default() });
@@ -351,7 +351,7 @@ fn ui_requests(mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: Re
             u.hd.debug = b;
         }
         if let Some(b) = r.confirm_delete {
-            u.extra.confirm_delete = b.then_some(0);
+            u.extra.confirm_delete = b.then(|| sel.ids.iter().copied().collect());
         }
         if let Some(s) = &r.source {
             u.browser.source = if s == "map" { browser::Source::Map } else { browser::Source::Catalog };
@@ -916,7 +916,19 @@ fn viewport_input(world: &mut World) {
                 let press = world.resource_mut::<UiState>().press.take();
                 let (Some(p0), Some((p1, r))) = (press, ray) else { return };
                 if p0.distance(p1) < 5.0 && alt && !world.resource::<Selection>().ids.is_empty() {
-                    if let Some((h, _)) = hit {
+                    // a click on a tree crown or grass puts the copy on the ground straight below, not up in it
+                    let sel: HashSet<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+                    let ground = ray.and_then(|(_, r)| {
+                        let h = editor::cast(world, r.origin, *r.direction, &sel, true)?;
+                        let at = r.origin + *r.direction * h.t;
+                        let foliage = |id: u64| world.resource::<Ents>().layer.get(&id).is_some_and(|l| l.is_foliage());
+                        if !h.id.is_some_and(foliage) {
+                            return Some(at);
+                        }
+                        let skip: HashSet<u64> = world.resource::<Ents>().layer.iter().filter(|(_, l)| l.is_foliage()).map(|(id, _)| *id).chain(sel.iter().copied()).collect();
+                        editor::cast(world, at, Vec3::NEG_Y, &skip, true).map(|d| at + Vec3::NEG_Y * d.t)
+                    });
+                    if let Some(h) = ground {
                         let vary = world.resource::<Settings>().place_vary;
                         world.resource_mut::<Actions>().push(Action::Stamp { pos: to_source(h), vary, seed: None });
                     }
@@ -1916,13 +1928,13 @@ fn ui_system(
         }
     }
 
-    // the map from above
+    // the map from above, and the 2D top view, which lays the same picture under its boxes:
+    // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
+    if (mm.show || u.extra.ortho.get(ortho::Axis::Top).on) && ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
+        actions.push(Action::Minimap { show: None, refresh: true, path: None });
+        mm.queued = true;
+    }
     if mm.show {
-        // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
-        if ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
-            actions.push(Action::Minimap { show: None, refresh: true, path: None });
-            mm.queued = true;
-        }
         let mut open = true;
         egui::Window::new("Карта сверху").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size([560.0, 560.0]).resizable(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
             ui.horizontal(|ui| {
@@ -2264,7 +2276,7 @@ fn ui_system(
             }),
             "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
             "problems": problems.items.len(),
-            "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete},
+            "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete.as_ref().map(|v| v.len())},
             "tour": u.extra.tour,
             "views": ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>(),
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),

@@ -1,0 +1,682 @@
+//! Move and turn handles over the 3D view, and dragging a thing straight by its body.
+//!
+//! The handles are drawn by egui above the markers and keep one size on screen. Their hit areas are wider
+//! than what is drawn, and a press on them always beats picking in the world. Positions here are window
+//! pixels (logical); egui draws in points, window pixels divided by the interface scale.
+
+use std::collections::HashSet;
+use std::f32::consts::TAU;
+
+use bevy::prelude::*;
+use bevy_egui::egui::{self, Color32, Stroke};
+
+use super::{Tool, UiState, overlay, select_one, surface_snap, theme};
+use crate::actions::{Action, Actions, TfItem};
+use crate::editor::{self, Ents, Selection, ViewState};
+use crate::scene::{quat_to_angles, to_source};
+use crate::settings::Settings;
+use crate::MainCam;
+
+/// Arrow length, interface points.
+const ARM: f32 = 110.0;
+/// Hit radius around arrows and the ring; the drawn line is much thinner.
+const GRAB: f32 = 14.0;
+const PLANE_LO: f32 = 30.0;
+const PLANE_HI: f32 = 56.0;
+const CENTRE: f32 = 13.0;
+const RING: f32 = 125.0;
+/// A press that travels less than this is a click, not a drag.
+const MOVE_PX: f32 = 5.0;
+
+const COL: [Color32; 3] = [Color32::from_rgb(232, 86, 76), Color32::from_rgb(98, 196, 98), Color32::from_rgb(82, 152, 245)];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    X,
+    Y,
+    Z,
+    XY,
+    XZ,
+    YZ,
+    Centre,
+    Ring,
+    Body,
+}
+
+impl Part {
+    pub fn code(self) -> &'static str {
+        match self {
+            Part::X => "x",
+            Part::Y => "y",
+            Part::Z => "z",
+            Part::XY => "xy",
+            Part::XZ => "xz",
+            Part::YZ => "yz",
+            Part::Centre => "centre",
+            Part::Ring => "ring",
+            Part::Body => "body",
+        }
+    }
+}
+
+const AXES: [Part; 3] = [Part::X, Part::Y, Part::Z];
+const PLANES: [(Part, usize, usize); 3] = [(Part::XY, 0, 1), (Part::XZ, 0, 2), (Part::YZ, 1, 2)];
+
+/// Source X, Y, Z in the 3D view's axes.
+fn axis(i: usize) -> Vec3 {
+    [Vec3::X, Vec3::NEG_Z, Vec3::Y][i]
+}
+
+#[derive(Default)]
+pub struct Handles {
+    pub shape: Option<Shape>,
+    pub hover: Option<Part>,
+    pub drag: Option<Drag>,
+    /// A press on a thing, until it is known whether it is a click or the start of a drag.
+    press: Option<(Vec2, u64)>,
+    pub readout: Option<(Vec2, String)>,
+}
+
+impl Handles {
+    /// Whether the pointer belongs to the handles this frame: the 3D view leaves its press alone.
+    pub fn busy(&self) -> bool {
+        self.hover.is_some() || self.drag.is_some()
+    }
+
+    /// Where the handles are on screen, points; the bar beside the selection keeps out of it.
+    pub fn screen_box(&self, zoom: f32) -> Option<egui::Rect> {
+        let s = self.shape.as_ref()?;
+        let mut r = egui::Rect::from_center_size(egui::pos2(s.centre.x, s.centre.y), egui::vec2(2.0 * CENTRE, 2.0 * CENTRE));
+        for p in s.tips.iter().flatten().chain(s.planes.iter().flatten().flatten()).chain(s.ring.iter()) {
+            r.extend_with(egui::pos2(p.x, p.y));
+        }
+        Some(egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()).expand(GRAB))
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        let v = |p: Vec2| serde_json::json!([p.x, p.y]);
+        serde_json::json!({
+            "hover": self.hover.map(Part::code),
+            "drag": self.drag.as_ref().map(|d| d.part.code()),
+            "readout": self.readout.as_ref().map(|r| r.1.clone()),
+            "pivot": self.shape.as_ref().map(|s| to_source(s.pivot)),
+            "centre": self.shape.as_ref().map(|s| v(s.centre)),
+            "tips": self.shape.as_ref().map(|s| s.tips.iter().map(|t| t.map(v)).collect::<Vec<_>>()),
+            "planes": self.shape.as_ref().map(|s| s.planes.iter().map(|q| q.map(|q| v((q[0] + q[1] + q[2] + q[3]) / 4.0))).collect::<Vec<_>>()),
+            "ring": self.shape.as_ref().filter(|s| !s.ring.is_empty()).map(|s| s.ring.iter().step_by(8).map(|p| v(*p)).collect::<Vec<_>>()),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Shape {
+    pub pivot: Vec3,
+    pub centre: Vec2,
+    /// Arrow tips of Source X, Y, Z; none when that axis points at the eye.
+    pub tips: [Option<Vec2>; 3],
+    /// XY, XZ, YZ squares; none when seen edge-on.
+    pub planes: [Option<[Vec2; 4]>; 3],
+    pub ring: Vec<Vec2>,
+}
+
+pub struct Drag {
+    pub part: Part,
+    pivot: Vec3,
+    target: Target,
+    /// Grab point: on the axis as a parameter `s0`, or in the world as `anchor`.
+    anchor: Vec3,
+    s0: f32,
+    /// Offset so far, and the offset when the grab point was last taken (modifiers re-take it).
+    t: Vec3,
+    base: Vec3,
+    lifting: bool,
+    phi: f32,
+    yaw: f32,
+    skip: HashSet<u64>,
+}
+
+enum Target {
+    Ents(Vec<(u64, Entity, Transform)>),
+    Brushes,
+}
+
+fn camera(world: &mut World) -> Option<(Camera, GlobalTransform)> {
+    let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
+    q.iter(world).next().map(|(c, g)| (c.clone(), *g))
+}
+
+fn pivot(world: &World) -> Option<Vec3> {
+    if let Some(p) = crate::brushes::handle_pivot(world) {
+        return Some(p);
+    }
+    let sel = world.resource::<Selection>();
+    let view = world.resource::<ViewState>();
+    let ents = world.resource::<Ents>();
+    let (mut sum, mut n) = (Vec3::ZERO, 0usize);
+    for id in sel.ids.iter().filter(|id| !view.hidden.contains(id) && ents.roots.contains_key(id)).take(4000) {
+        if let Some(p) = ents.pick.get(id) {
+            sum += p.world_from_local.w_axis.truncate();
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum / n as f32)
+}
+
+fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32) -> Option<Shape> {
+    let fwd = gt.forward().as_vec3();
+    if (pivot - gt.translation()).dot(fwd) < 8.0 {
+        return None;
+    }
+    let w2v = |p: Vec3| -> Option<Vec2> {
+        ((p - gt.translation()).dot(fwd) > 1.0).then(|| cam.world_to_viewport(gt, p).ok()).flatten()
+    };
+    let c = w2v(pivot)?;
+    let px = (w2v(pivot + gt.right().as_vec3())? - c).length();
+    if px < 1e-5 {
+        return None;
+    }
+    // world units for one window pixel at the pivot
+    let unit = 1.0 / px;
+    let k = zoom * unit;
+    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new() };
+    if rotate {
+        let r = RING * k;
+        s.ring = (0..=64).filter_map(|i| {
+            let a = i as f32 / 64.0 * TAU;
+            w2v(pivot + Vec3::new(a.sin(), 0.0, a.cos()) * r)
+        }).collect();
+        if s.ring.len() < 65 {
+            s.ring.clear();
+        }
+        return Some(s);
+    }
+    for i in 0..3 {
+        if let Some(t) = w2v(pivot + axis(i) * ARM * k) {
+            // an axis pointing at the eye is too short to aim at
+            if (t - c).length() > 0.28 * ARM * zoom {
+                s.tips[i] = Some(t);
+            }
+        }
+    }
+    for (n, (_, i, j)) in PLANES.iter().enumerate() {
+        let (lo, hi) = (PLANE_LO * k, PLANE_HI * k);
+        let (a, b) = (axis(*i), axis(*j));
+        let q = [w2v(pivot + a * lo + b * lo), w2v(pivot + a * hi + b * lo), w2v(pivot + a * hi + b * hi), w2v(pivot + a * lo + b * hi)];
+        if let [Some(p0), Some(p1), Some(p2), Some(p3)] = q {
+            let area = ((p2 - p0).perp_dot(p3 - p1)).abs() * 0.5;
+            let full = ((PLANE_HI - PLANE_LO) * zoom).powi(2);
+            if area > 0.12 * full {
+                s.planes[n] = Some([p0, p1, p2, p3]);
+            }
+        }
+    }
+    Some(s)
+}
+
+fn seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+fn in_quad(p: Vec2, q: &[Vec2; 4]) -> bool {
+    let mut sign = 0.0f32;
+    for i in 0..4 {
+        let c = (q[(i + 1) % 4] - q[i]).perp_dot(p - q[i]);
+        if c.abs() < 1e-6 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = c.signum();
+        } else if c.signum() != sign {
+            return false;
+        }
+    }
+    true
+}
+
+fn hit(s: &Shape, p: Vec2, zoom: f32) -> Option<Part> {
+    if !s.ring.is_empty() {
+        let d = s.ring.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f32::MAX, f32::min);
+        return (d <= GRAB * zoom).then_some(Part::Ring);
+    }
+    if p.distance(s.centre) <= CENTRE * zoom + 2.0 {
+        return Some(Part::Centre);
+    }
+    let mut best: Option<(f32, Part)> = None;
+    for (i, t) in s.tips.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let from = s.centre + (*t - s.centre) * 0.22;
+        let d = seg_dist(p, from, *t + (*t - s.centre).normalize_or_zero() * 6.0 * zoom);
+        if d <= GRAB * zoom && best.is_none_or(|b| d < b.0) {
+            best = Some((d, AXES[i]));
+        }
+    }
+    // on the drawn arrow the arrow wins; inside a square the square wins over the arrow's wider margin
+    if let Some(b) = best.filter(|b| b.0 <= 6.0 * zoom) {
+        return Some(b.1);
+    }
+    for (n, q) in s.planes.iter().enumerate() {
+        if q.as_ref().is_some_and(|q| in_quad(p, q)) {
+            return Some(PLANES[n].0);
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Closest point on the line through `o` along `a` to the ray, as a distance along `a`.
+fn axis_param(ray: Ray3d, o: Vec3, a: Vec3) -> Option<f32> {
+    let d = *ray.direction;
+    let w = ray.origin - o;
+    let b = a.dot(d);
+    let den = 1.0 - b * b;
+    if den < 1e-4 {
+        return None;
+    }
+    Some((a.dot(w) - b * d.dot(w)) / den)
+}
+
+fn ray_plane(ray: Ray3d, o: Vec3, n: Vec3) -> Option<Vec3> {
+    let d = *ray.direction;
+    let den = n.dot(d);
+    if den.abs() < 1e-4 {
+        return None;
+    }
+    let t = n.dot(o - ray.origin) / den;
+    (t > 0.0).then(|| ray.origin + d * t)
+}
+
+fn plane_normal(p: Part) -> Vec3 {
+    match p {
+        Part::XY => Vec3::Y,
+        Part::XZ => Vec3::NEG_Z,
+        _ => Vec3::X,
+    }
+}
+
+/// The ground under the cursor for a body drag, ignoring what is being dragged.
+fn ground(world: &World, ray: Ray3d, skip: &HashSet<u64>, brushes: bool, fallback: Vec3) -> Option<Vec3> {
+    if !brushes {
+        if let Some(h) = editor::cast(world, ray.origin, *ray.direction, skip, true) {
+            return Some(ray.origin + *ray.direction * h.t);
+        }
+    }
+    ray_plane(ray, fallback, Vec3::Y)
+}
+
+fn snap(v: f32, step: f32) -> f32 {
+    (v / step).round() * step
+}
+
+pub fn update(world: &mut World) {
+    let tool = world.resource::<UiState>().tool.clone();
+    let pointer = world.resource::<crate::input::Pointer>().pos;
+    let over_ui = world.resource::<UiState>().over_ui;
+    let zoom = world.resource::<UiState>().zoom.max(0.1);
+    let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    let cam = camera(world);
+    let ray = match (pointer, cam.as_ref()) {
+        (Some(p), Some((c, gt))) => c.viewport_to_world(gt, p).ok(),
+        _ => None,
+    };
+    let rotate = tool == Tool::Rotate;
+
+    if world.resource::<UiState>().hd.drag.is_some() {
+        if keys.just_pressed(KeyCode::Escape) || buttons.just_pressed(MouseButton::Right) {
+            end(world, false);
+        } else if !buttons.pressed(MouseButton::Left) {
+            end(world, true);
+        } else if let (Some(r), Some(p)) = (ray, pointer) {
+            drag_to(world, r, p, &keys);
+        }
+        let piv = world.resource::<UiState>().hd.drag.as_ref().map(|d| d.pivot + d.t);
+        let s = match (piv.or_else(|| pivot(world)), cam.as_ref()) {
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, zoom),
+            _ => None,
+        };
+        world.resource_mut::<UiState>().hd.shape = s;
+        return;
+    }
+
+    let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
+    let s = match (on.then(|| pivot(world)).flatten(), cam.as_ref()) {
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, zoom),
+        _ => None,
+    };
+    let hover = match (&s, pointer, over_ui) {
+        (Some(s), Some(p), false) => hit(s, p, zoom),
+        _ => None,
+    };
+    {
+        let mut u = world.resource_mut::<UiState>();
+        u.hd.shape = s;
+        u.hd.hover = hover;
+    }
+
+    if buttons.just_pressed(MouseButton::Left) && !over_ui {
+        if let (Some(part), Some(r)) = (hover, ray) {
+            start(world, part, r, None);
+            world.resource_mut::<UiState>().press = None;
+            return;
+        }
+        if matches!(tool, Tool::Select | Tool::Move) {
+            if let (Some(p), Some(r)) = (pointer, ray) {
+                let under = overlay::candidates(world, p, Some(r)).first().copied();
+                world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));
+            }
+        }
+    }
+    let Some((p0, id)) = world.resource::<UiState>().hd.press else { return };
+    if !buttons.pressed(MouseButton::Left) {
+        world.resource_mut::<UiState>().hd.press = None;
+        return;
+    }
+    let (Some(p), Some((c, gt))) = (pointer, cam.as_ref()) else { return };
+    if p.distance(p0) < MOVE_PX {
+        return;
+    }
+    // the press became a drag: the thing under it moves, with the rest of the selection if it was part of it
+    world.resource_mut::<UiState>().hd.press = None;
+    world.resource_mut::<UiState>().press = None;
+    let selected = world.resource::<Selection>().ids.contains(&id);
+    let ids: Vec<u64> = if selected { world.resource::<Selection>().ids.iter().copied().collect() } else { vec![id] };
+    if !selected {
+        let a = select_one(Some(id), false);
+        world.resource_mut::<Actions>().push(a);
+    }
+    let Ok(r0) = c.viewport_to_world(gt, p0) else { return };
+    start(world, Part::Body, r0, Some(ids));
+    if let Some(r) = ray {
+        drag_to(world, r, p, &keys);
+    }
+}
+
+fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
+    let brushes = ids.is_none() && crate::brushes::handle_pivot(world).is_some();
+    let target = if brushes {
+        crate::brushes::drag_begin(world);
+        Target::Brushes
+    } else {
+        let ids: Vec<u64> = ids.unwrap_or_else(|| world.resource::<Selection>().ids.iter().copied().collect());
+        let ents = world.resource::<Ents>();
+        let view = world.resource::<ViewState>();
+        let items: Vec<(u64, Entity)> = ids.iter().filter(|id| !view.hidden.contains(id)).filter_map(|id| ents.roots.get(id).map(|e| (*id, *e))).collect();
+        Target::Ents(items.into_iter().filter_map(|(id, e)| world.get::<Transform>(e).map(|t| (id, e, *t))).collect())
+    };
+    let pivot = match &target {
+        Target::Ents(v) if part == Part::Body => v.iter().map(|x| x.2.translation).sum::<Vec3>() / v.len().max(1) as f32,
+        _ => pivot(world).unwrap_or(Vec3::ZERO),
+    };
+    let skip: HashSet<u64> = match &target {
+        Target::Ents(v) => v.iter().map(|x| x.0).collect(),
+        Target::Brushes => HashSet::new(),
+    };
+    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, phi: 0.0, yaw: 0.0, skip };
+    match part {
+        Part::X | Part::Y | Part::Z => {
+            let i = AXES.iter().position(|a| *a == part).unwrap();
+            d.s0 = axis_param(ray, pivot, axis(i)).unwrap_or(0.0);
+        }
+        Part::XY | Part::XZ | Part::YZ => d.anchor = ray_plane(ray, pivot, plane_normal(part)).unwrap_or(pivot),
+        Part::Centre | Part::Body => d.anchor = ground(world, ray, &d.skip, brushes, pivot).unwrap_or(pivot),
+        Part::Ring => {
+            let h = ray_plane(ray, pivot, Vec3::Y).unwrap_or(pivot + Vec3::Z);
+            d.phi = (h.x - pivot.x).atan2(h.z - pivot.z);
+        }
+    }
+    let mut u = world.resource_mut::<UiState>();
+    u.drag = Some(false);
+    u.hd.hover = None;
+    u.hd.drag = Some(d);
+}
+
+fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) {
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let (grid, snap_on, angle_snap) = {
+        let v = world.resource::<ViewState>();
+        (v.grid.max(1.0), v.snap || ctrl, if ctrl { 15.0 } else if v.snap { v.angle_snap } else { 0.0 })
+    };
+    let Some(mut d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
+    let brushes = matches!(d.target, Target::Brushes);
+    match d.part {
+        Part::X | Part::Y | Part::Z => {
+            let i = AXES.iter().position(|a| *a == d.part).unwrap();
+            if let Some(s) = axis_param(ray, d.pivot, axis(i)) {
+                let mut v = s - d.s0;
+                if snap_on {
+                    v = snap(v, grid);
+                }
+                d.t = axis(i) * v;
+            }
+        }
+        Part::XY | Part::XZ | Part::YZ => {
+            if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part)) {
+                let mut t = h - d.anchor;
+                if snap_on {
+                    t = Vec3::new(snap(t.x, grid), snap(t.y, grid), snap(t.z, grid));
+                }
+                d.t = t;
+            }
+        }
+        Part::Centre | Part::Body => {
+            if alt {
+                if !d.lifting {
+                    d.lifting = true;
+                    d.base = d.t;
+                    d.s0 = axis_param(ray, d.pivot + d.base, Vec3::Y).unwrap_or(0.0);
+                }
+                if let Some(s) = axis_param(ray, d.pivot + d.base, Vec3::Y) {
+                    let mut v = s - d.s0;
+                    if snap_on {
+                        v = snap(v, grid);
+                    }
+                    d.t = d.base + Vec3::Y * v;
+                }
+            } else {
+                if d.lifting {
+                    d.lifting = false;
+                    d.base = d.t;
+                    d.anchor = ground(world, ray, &d.skip, brushes, d.pivot + d.t).unwrap_or(d.anchor);
+                }
+                if let Some(h) = ground(world, ray, &d.skip, brushes, d.anchor) {
+                    let mut m = h - d.anchor;
+                    if shift {
+                        // along whichever ground axis the drag has gone further
+                        let full = d.base + m;
+                        if full.x.abs() >= full.z.abs() {
+                            m.z = -d.base.z;
+                        } else {
+                            m.x = -d.base.x;
+                        }
+                    }
+                    let mut t = d.base + m;
+                    if snap_on {
+                        t.x = snap(t.x, grid);
+                        t.z = snap(t.z, grid);
+                    }
+                    d.t = t;
+                }
+            }
+        }
+        Part::Ring => {
+            if let Some(h) = ray_plane(ray, d.pivot, Vec3::Y) {
+                let phi = (h.x - d.pivot.x).atan2(h.z - d.pivot.z);
+                let mut dp = phi - d.phi;
+                if dp > TAU / 2.0 {
+                    dp -= TAU;
+                } else if dp < -TAU / 2.0 {
+                    dp += TAU;
+                }
+                d.phi = phi;
+                d.yaw += dp;
+            }
+        }
+    }
+    let yaw = shown_yaw(&d, angle_snap);
+    apply(world, &d, yaw);
+    let readout = if d.part == Part::Ring {
+        format!("поворот {:+.0}°", yaw.to_degrees())
+    } else {
+        // rounded before printing, so a hair below zero does not show as "-0"
+        let s = to_source(d.t).map(|v| v.round() + 0.0);
+        let len = d.t.length();
+        format!("сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
+    };
+    let mut u = world.resource_mut::<UiState>();
+    u.hd.readout = Some((p, readout));
+    u.hd.drag = Some(d);
+}
+
+fn shown_yaw(d: &Drag, step_deg: f32) -> f32 {
+    if step_deg > 0.0 {
+        snap(d.yaw.to_degrees(), step_deg).to_radians()
+    } else {
+        d.yaw
+    }
+}
+
+fn apply(world: &mut World, d: &Drag, yaw: f32) {
+    let rot = Quat::from_rotation_y(yaw);
+    match &d.target {
+        Target::Brushes => crate::brushes::drag_apply(world, d.pivot, rot, d.t),
+        Target::Ents(items) => {
+            for (_, e, st) in items {
+                if let Some(mut tf) = world.get_mut::<Transform>(*e) {
+                    tf.translation = rot * (st.translation - d.pivot) + d.pivot + d.t;
+                    tf.rotation = rot * st.rotation;
+                }
+            }
+        }
+    }
+}
+
+fn end(world: &mut World, commit: bool) {
+    let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
+    {
+        let mut u = world.resource_mut::<UiState>();
+        u.drag = None;
+        u.hd.readout = None;
+    }
+    let angle_snap = {
+        let keys = world.resource::<ButtonInput<KeyCode>>();
+        let v = world.resource::<ViewState>();
+        if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) { 15.0 } else if v.snap { v.angle_snap } else { 0.0 }
+    };
+    let yaw = shown_yaw(&d, angle_snap);
+    match d.target {
+        Target::Brushes => crate::brushes::drag_end(world, d.pivot, Quat::from_rotation_y(yaw), d.t, commit),
+        Target::Ents(items) => {
+            if !commit {
+                for (_, e, st) in &items {
+                    if let Some(mut tf) = world.get_mut::<Transform>(*e) {
+                        *tf = *st;
+                    }
+                }
+                return;
+            }
+            let mut out = Vec::new();
+            for (id, e, _) in &items {
+                let Some(tf) = world.get::<Transform>(*e).copied() else { continue };
+                let Some(ent) = world.resource::<editor::Editor>().doc.get(*id).cloned() else { continue };
+                let old = editor::ent_transform(&ent);
+                let pos_changed = old.translation.distance(tf.translation) > 0.01;
+                let rot_changed = old.rotation.angle_between(tf.rotation) > 1e-4;
+                if !(pos_changed || rot_changed) {
+                    continue;
+                }
+                out.push(TfItem { id: *id, origin: pos_changed.then(|| to_source(tf.translation)), angles: rot_changed.then(|| quat_to_angles(tf.rotation)), scale: None });
+            }
+            if out.is_empty() {
+                return;
+            }
+            // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
+            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) {
+                surface_snap(world, &mut out);
+            }
+            world.resource_mut::<Actions>().push(Action::Transform { items: out });
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ drawing
+
+fn lighten(c: Color32) -> Color32 {
+    let f = |v: u8| v.saturating_add(((255 - v) as f32 * 0.45) as u8);
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
+    let Some(s) = &h.shape else { return };
+    // the ring can be wider than the view; the panels stay on top of it
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("wf_handles"))).with_clip_rect(view);
+    let pt = |p: Vec2| egui::pos2(p.x / zoom, p.y / zoom);
+    let active = h.drag.as_ref().map(|d| d.part).or(h.hover);
+    let shadow = Color32::from_black_alpha(150);
+    let c = pt(s.centre);
+    if !s.ring.is_empty() {
+        let on = active == Some(Part::Ring);
+        let pts: Vec<egui::Pos2> = s.ring.iter().map(|p| pt(*p)).collect();
+        painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 9.0 } else { 7.0 }, shadow)));
+        painter.add(egui::Shape::line(pts, Stroke::new(if on { 6.0 } else { 4.0 }, if on { lighten(theme::ACCENT) } else { theme::ACCENT })));
+        if let Some(d) = h.drag.as_ref().filter(|d| d.part == Part::Ring) {
+            // where the turn started and where it is now
+            let n = s.ring.len() - 1;
+            let at = |a: f32| {
+                let i = ((a.rem_euclid(TAU) / TAU) * n as f32).round() as usize % n;
+                pt(s.ring[i])
+            };
+            let a0 = d.phi - d.yaw;
+            painter.line_segment([c, at(a0)], Stroke::new(1.5, theme::TEXT_DIM));
+            painter.line_segment([c, at(d.phi)], Stroke::new(2.5, theme::ACCENT));
+        }
+        painter.circle_filled(c, 4.0, theme::ACCENT);
+    } else {
+        for (n, q) in s.planes.iter().enumerate() {
+            let Some(q) = q else { continue };
+            let (part, i, j) = PLANES[n];
+            let k = 3 - i - j;
+            let on = active == Some(part);
+            let col = COL[k];
+            let fill = if on { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 190) } else { Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 90) };
+            painter.add(egui::Shape::convex_polygon(q.iter().map(|p| pt(*p)).collect(), fill, Stroke::new(if on { 2.0 } else { 1.0 }, col)));
+        }
+        let mut order: Vec<usize> = (0..3).filter(|i| s.tips[*i].is_some()).collect();
+        // the active arrow last, on top
+        order.sort_by_key(|i| active == Some(AXES[*i]));
+        for i in order {
+            let tip = pt(s.tips[i].unwrap());
+            let dir = (tip - c).normalized();
+            let on = active == Some(AXES[i]);
+            let col = if on { lighten(COL[i]) } else { COL[i] };
+            let w = if on { 6.0 } else { 4.5 };
+            let cone = 17.0;
+            let from = c + dir * (CENTRE + 3.0);
+            let base = tip - dir * cone;
+            painter.line_segment([from, base], Stroke::new(w + 3.0, shadow));
+            painter.line_segment([from, base], Stroke::new(w, col));
+            let side = egui::vec2(-dir.y, dir.x) * (if on { 8.5 } else { 7.0 });
+            let tri = vec![tip + dir * 1.5, base + side * 1.25, base - side * 1.25];
+            painter.add(egui::Shape::convex_polygon(tri.clone(), shadow, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(vec![tip, base + side, base - side], col, Stroke::NONE));
+        }
+        let on = active == Some(Part::Centre) || active == Some(Part::Body);
+        painter.circle(c, CENTRE, if on { theme::ACCENT } else { Color32::from_rgba_unmultiplied(20, 21, 24, 200) }, Stroke::new(2.5, if on { Color32::WHITE } else { Color32::from_gray(225) }));
+    }
+    if let Some((p, text)) = &h.readout {
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("wf_handles_readout")));
+        let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(14.0), theme::TEXT);
+        let mut at = pt(*p) + egui::vec2(18.0, 20.0);
+        if at.x + galley.size().x + 10.0 > view.max.x {
+            at.x = pt(*p).x - 18.0 - galley.size().x;
+        }
+        if at.y + galley.size().y + 6.0 > view.max.y {
+            at.y = pt(*p).y - 20.0 - galley.size().y;
+        }
+        let r = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(8.0, 4.0));
+        painter.rect_filled(r, 5.0, Color32::from_rgba_unmultiplied(20, 21, 24, 235));
+        painter.galley(at, galley, theme::TEXT);
+    }
+}

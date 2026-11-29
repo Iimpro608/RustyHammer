@@ -1,0 +1,239 @@
+//! Night preview and the 2D sky. The map shader lights evenly until a directional light is visible
+//! to the view: then it takes that light, the ambient colour and the distance fog of the camera.
+//! The moon sits on its own render layer, so thumbnails and the top-down map stay in daylight.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::RenderLayers;
+use bevy::light::Skybox;
+use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
+use serde_json::{Value, json};
+
+use crate::assets::Lib;
+use crate::editor::Editor;
+use crate::scene;
+use crate::MainCam;
+
+pub const MOON_LAYER: usize = 31;
+
+#[derive(Component)]
+pub struct Moon;
+
+#[derive(Resource)]
+pub struct EnvState {
+    pub night: bool,
+    pub sky: bool,
+    day_clear: Color,
+    sky_image: Option<Handle<Image>>,
+    sky_error: Option<String>,
+    pub info: Value,
+}
+
+impl Default for EnvState {
+    fn default() -> Self {
+        Self { night: false, sky: false, day_clear: Color::srgb(0.47, 0.52, 0.57), sky_image: None, sky_error: None, info: json!({"night": false, "sky": false}) }
+    }
+}
+
+pub fn main_layers() -> RenderLayers {
+    RenderLayers::from_layers(&[0, MOON_LAYER])
+}
+
+fn rgb(v: Option<String>, def: [f32; 4]) -> [f32; 4] {
+    let n: Vec<f32> = v.unwrap_or_default().split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    if n.len() < 3 {
+        return def;
+    }
+    [n[0], n[1], n[2], n.get(3).copied().unwrap_or(def[3])]
+}
+
+struct NightParams {
+    ray: Vec3,
+    moon: [f32; 4],
+    ambient: [f32; 4],
+    fog: Option<([f32; 3], f32, f32, f32)>,
+}
+
+fn read_params(world: &World) -> NightParams {
+    let ed = world.resource::<Editor>();
+    let find = |cls: &str| ed.doc.points().find(|(_, e)| e.class().eq_ignore_ascii_case(cls)).map(|(_, e)| e.clone());
+    let le = find("light_environment");
+    let fogc = find("env_fog_controller");
+    let get = |e: &Option<crate::doc::Ent>, k: &str| e.as_ref().and_then(|e| e.get(k).map(|s| s.to_string()));
+    let ang = le.as_ref().and_then(|e| e.vec3("angles")).unwrap_or([0.0, 35.0, 0.0]);
+    // light_environment: negative pitch points down; the separate pitch key wins over angles
+    let pitch = get(&le, "pitch").and_then(|p| p.trim().parse::<f32>().ok()).unwrap_or(ang[0]);
+    let ray = scene::view_dir(-pitch, ang[1]);
+    let moon = rgb(get(&le, "_light"), [170.0, 185.0, 215.0, 180.0]);
+    let ambient = rgb(get(&le, "_ambient"), [105.0, 120.0, 150.0, 50.0]);
+    let fog = fogc.as_ref().filter(|e| e.get("fogenable").map(|v| v.trim() != "0").unwrap_or(true)).map(|e| {
+        let c = rgb(e.get("fogcolor").map(|s| s.to_string()), [33.0, 38.0, 48.0, 0.0]);
+        let num = |k: &str, d: f32| e.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
+        ([c[0], c[1], c[2]], num("fogstart", 650.0), num("fogend", 5200.0), num("fogmaxdensity", 1.0).clamp(0.0, 1.0))
+    });
+    NightParams { ray, moon, ambient, fog }
+}
+
+fn lin(c: f32) -> f32 {
+    (c / 255.0).clamp(0.0, 1.0).powf(2.2)
+}
+
+pub fn set_night(world: &mut World, on: bool) -> Value {
+    let old: Vec<Entity> = world.query_filtered::<Entity, With<Moon>>().iter(world).collect();
+    for e in old {
+        world.entity_mut(e).despawn();
+    }
+    let cam = world.query_filtered::<Entity, With<MainCam>>().iter(world).next();
+    if !on || !world.contains_resource::<Editor>() {
+        if let Some(c) = cam {
+            world.entity_mut(c).remove::<DistanceFog>();
+        }
+        let day = world.resource::<EnvState>().day_clear;
+        world.insert_resource(ClearColor(day));
+        let mut st = world.resource_mut::<EnvState>();
+        st.night = false;
+        st.info = json!({"night": false});
+        let sky = st.sky;
+        apply_sky(world, sky);
+        return world.resource::<EnvState>().info.clone();
+    }
+    let p = read_params(world);
+    // moon and ambient in the shader's linear units; Source keeps the ambient far weaker than the sun
+    let moon = Vec3::new(lin(p.moon[0]), lin(p.moon[1]), lin(p.moon[2])) * 0.85;
+    let amb = Vec3::new(lin(p.ambient[0]), lin(p.ambient[1]), lin(p.ambient[2])) * 0.9;
+    world.spawn((
+        DirectionalLight { color: Color::linear_rgb(moon.x, moon.y, moon.z), illuminance: 1.0, shadow_maps_enabled: false, ..default() },
+        Transform::IDENTITY.looking_to(p.ray, if p.ray.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }),
+        RenderLayers::layer(MOON_LAYER),
+        Moon,
+    ));
+    world.insert_resource(GlobalAmbientLight { color: Color::linear_rgb(amb.x, amb.y, amb.z), brightness: 1.0, affects_lightmapped_meshes: true });
+    let mut info = json!({
+        "night": true,
+        "moon_dir_source": scene::to_source(-p.ray).map(|v| (v * 1000.0).round() / 1000.0),
+        "moon": p.moon, "ambient": p.ambient,
+    });
+    match (p.fog, cam) {
+        (Some((c, start, end, dens)), Some(cam)) => {
+            let col = Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, dens);
+            world.entity_mut(cam).insert(DistanceFog { color: col, falloff: FogFalloff::Linear { start, end }, ..default() });
+            world.insert_resource(ClearColor(Color::srgb(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0)));
+            info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});
+        }
+        (None, Some(cam)) => {
+            world.entity_mut(cam).remove::<DistanceFog>();
+            world.insert_resource(ClearColor(Color::srgb(0.05, 0.06, 0.08)));
+            info["fog"] = Value::Null;
+        }
+        _ => {}
+    }
+    let mut st = world.resource_mut::<EnvState>();
+    st.night = true;
+    st.info = info;
+    let sky = st.sky;
+    apply_sky(world, sky);
+    world.resource::<EnvState>().info.clone()
+}
+
+/// Source sky faces as a cubemap. Source names them rt=+X, bk=-X, lf=+Y, ft=-Y, up=+Z, dn=-Z; the side
+/// faces line up with the cube faces as they are, up and down need a quarter turn.
+fn build_sky(world: &mut World) -> Result<Handle<Image>, String> {
+    let name = world.resource::<Editor>().doc.world_key("skyname").ok_or("the map has no skyname")?;
+    let vfs = world.resource::<Lib>().vfs.clone();
+    let face = |suf: &str| -> Result<(u32, u32, Vec<u8>), String> {
+        let vmt = format!("skybox/{name}{suf}");
+        let d = crate::material::resolve(&vfs, &vmt);
+        let path = d.base.unwrap_or_else(|| crate::material::vtf_path(&vmt));
+        let bytes = vfs.read(&path).ok_or_else(|| format!("{path}: not found"))?;
+        crate::texture::load_rgba(&bytes).ok_or_else(|| format!("{path}: unsupported format"))
+    };
+    // wgpu face order +X -X +Y -Y +Z -Z in the cube's frame; Bevy samples with z negated, which makes
+    // that frame Source x, z, y
+    let order: [(&str, u8); 6] = [("rt", 0), ("bk", 0), ("up", 1), ("dn", 2), ("lf", 0), ("ft", 0)];
+    let faces: Vec<(u32, u32, Vec<u8>)> = order.iter().map(|(s, _)| face(s)).collect::<Result<_, _>>()?;
+    let n = faces.iter().map(|f| f.0.max(f.1)).max().unwrap_or(256).clamp(16, 1024);
+    let mut data = Vec::with_capacity((n * n * 4 * 6) as usize);
+    for ((w, h, px), (_, turn)) in faces.iter().zip(order.iter()) {
+        for j in 0..n {
+            for i in 0..n {
+                let up = (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                let vp = (j as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                let (u, v) = match turn {
+                    1 => (-vp, up),
+                    2 => (vp, -up),
+                    _ => (up, vp),
+                };
+                let x = (((u + 1.0) * 0.5 * *w as f32) as u32).min(w - 1);
+                let y = (((v + 1.0) * 0.5 * *h as f32) as u32).min(h - 1);
+                let k = ((y * w + x) * 4) as usize;
+                data.extend_from_slice(&[px[k], px[k + 1], px[k + 2], 255]);
+            }
+        }
+    }
+    let mut img = Image::new(
+        Extent3d { width: n, height: n, depth_or_array_layers: 6 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    img.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..default() });
+    Ok(world.resource_mut::<Assets<Image>>().add(img))
+}
+
+pub fn apply_sky(world: &mut World, on: bool) {
+    let cam = world.query_filtered::<Entity, With<MainCam>>().iter(world).next();
+    world.resource_mut::<EnvState>().sky = on;
+    let Some(cam) = cam else { return };
+    if !on {
+        world.entity_mut(cam).remove::<Skybox>();
+        world.resource_mut::<EnvState>().info["sky"] = json!(false);
+        return;
+    }
+    if world.resource::<EnvState>().sky_image.is_none() && world.contains_resource::<Editor>() {
+        match build_sky(world) {
+            Ok(h) => world.resource_mut::<EnvState>().sky_image = Some(h),
+            Err(e) => {
+                crate::wlog!("небо не собрано: {e}");
+                world.resource_mut::<EnvState>().sky_error = Some(e);
+            }
+        }
+    }
+    let night = world.resource::<EnvState>().night;
+    let st = world.resource::<EnvState>();
+    let err = st.sky_error.clone();
+    if let Some(h) = st.sky_image.clone() {
+        world.entity_mut(cam).insert(Skybox { image: Some(h), brightness: sky_brightness(night), ..default() });
+        world.resource_mut::<EnvState>().info["sky"] = json!(true);
+    } else {
+        world.resource_mut::<EnvState>().info["sky"] = json!({"error": err});
+    }
+}
+
+/// A new map has another sky and maybe other night settings.
+pub fn on_map_loaded(world: &mut World) {
+    world.resource_mut::<EnvState>().sky_image = None;
+    world.resource_mut::<EnvState>().sky_error = None;
+    let (night, sky) = {
+        let s = world.resource::<EnvState>();
+        (s.night, s.sky)
+    };
+    if night {
+        set_night(world, true);
+    } else if sky {
+        apply_sky(world, true);
+    }
+}
+
+/// A shot camera sees what the main view sees.
+pub fn copy_view_env(world: &World, from: Entity) -> (Option<DistanceFog>, Option<Skybox>) {
+    (world.get::<DistanceFog>(from).cloned(), world.get::<Skybox>(from).cloned())
+}
+
+/// The skybox pass multiplies by the camera exposure (default EV100 9.7); the rest of the scene is
+/// drawn unlit and ignores it, so the sky is scaled back to its own texture colours.
+pub fn sky_brightness(night: bool) -> f32 {
+    let k = 1.0 / bevy::camera::Exposure::default().exposure();
+    if night { k * 0.22 } else { k }
+}

@@ -1,0 +1,757 @@
+//! The VMF as text. Every top-level block keeps its exact bytes; only point entities that were changed,
+//! removed or added are written anew, and brushes are spliced in and out of their blocks, so an unedited
+//! file saves byte for byte and an edited one differs only in the touched blocks.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ent {
+    /// Keyvalues in file order, `id` included.
+    pub kv: Vec<(String, String)>,
+    /// Child blocks (connections, editor, solids) exactly as they were written, with their indentation.
+    pub subs: String,
+}
+
+impl Ent {
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.kv.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn set(&mut self, k: &str, v: impl Into<String>) {
+        let v = v.into();
+        match self.kv.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(k)) {
+            Some(slot) => slot.1 = v,
+            None => self.kv.push((k.to_string(), v)),
+        }
+    }
+
+    pub fn remove(&mut self, k: &str) {
+        self.kv.retain(|(a, _)| !a.eq_ignore_ascii_case(k));
+    }
+
+    pub fn class(&self) -> &str {
+        self.get("classname").unwrap_or("")
+    }
+
+    pub fn has_solids(&self) -> bool {
+        self.subs.lines().any(|l| l.trim() == "solid")
+    }
+
+    pub fn vec3(&self, k: &str) -> Option<[f32; 3]> {
+        let v: Vec<f32> = self.get(k)?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+    }
+}
+
+struct Slot {
+    orig: Option<Ent>,
+    cur: Option<Ent>,
+    /// Point entities can be edited; brush entities and worldspawn are read-only.
+    point: bool,
+}
+
+enum Seg {
+    Raw(Range<usize>),
+    Entity { range: Range<usize>, id: u64 },
+}
+
+/// Where a brush lives: the world, an entity of the file, or a brush entity made for it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolidOwner {
+    World,
+    Entity(u64),
+    New { id: u64, kv: Vec<(String, String)> },
+}
+
+impl SolidOwner {
+    pub fn entity(&self) -> Option<u64> {
+        match self {
+            SolidOwner::World => None,
+            SolidOwner::Entity(id) | SolidOwner::New { id, .. } => Some(*id),
+        }
+    }
+}
+
+struct SolidSlot {
+    owner: SolidOwner,
+    /// Range in the file text; none for brushes added since.
+    range: Option<Range<usize>>,
+    orig: Option<String>,
+    cur: Option<String>,
+}
+
+/// A brush's state for the crash copy: id, text, owner.
+pub type SolidState = (u64, Option<String>, SolidOwner);
+
+/// Solid blocks directly inside a top-level block: ranges relative to it.
+fn solid_spans(block: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut pos = 0;
+    let mut name: Option<(usize, bool)> = None;
+    let mut start = None;
+    for line in block.split_inclusive('\n') {
+        let t = line.trim();
+        if t == "{" {
+            depth += 1;
+            if depth == 2 {
+                if let Some((p, true)) = name {
+                    start = Some(p);
+                }
+            }
+            name = None;
+        } else if t == "}" {
+            if depth == 2 {
+                if let Some(a) = start.take() {
+                    out.push(a..pos + line.len());
+                }
+            }
+            depth -= 1;
+            name = None;
+        } else if !t.is_empty() && !t.starts_with('"') {
+            name = Some((pos, t == "solid"));
+        } else {
+            name = None;
+        }
+        pos += line.len();
+    }
+    out
+}
+
+/// The `id` of a solid block.
+pub fn solid_id(text: &str) -> Option<u64> {
+    let i = text.find("\"id\" \"")? + 6;
+    let j = text[i..].find('"')? + i;
+    text[i..j].parse().ok()
+}
+
+pub struct Doc {
+    pub path: PathBuf,
+    text: String,
+    segs: Vec<Seg>,
+    slots: BTreeMap<u64, Slot>,
+    /// Order of ids as they appear, new ones appended.
+    order: Vec<u64>,
+    next_id: u64,
+    nl: &'static str,
+    solids: BTreeMap<u64, SolidSlot>,
+    /// Byte offset of the world block's closing brace, where added world brushes go.
+    world_close: Option<usize>,
+}
+
+/// Top-level blocks as byte ranges: (name, range including the trailing line break). Gaps are not returned.
+fn top_blocks(text: &str) -> Result<Vec<(String, Range<usize>)>, String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let line_of = |pos: usize| text[..pos].bytes().filter(|&c| c == b'\n').count() + 1;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'{' {
+            i += 1;
+        }
+        let name = text[start..i].to_string();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'{' {
+            return Err(format!("line {}: '{{' expected after {name}", line_of(i.min(b.len()))));
+        }
+        let mut depth = 0i32;
+        let mut quoted = false;
+        while i < b.len() {
+            match b[i] {
+                b'"' => quoted = !quoted,
+                b'\n' => quoted = false,
+                b'{' if !quoted => depth += 1,
+                b'}' if !quoted => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return Err(format!("line {}: block {name} is not closed", line_of(start)));
+        }
+        if i < b.len() && b[i] == b'\r' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'\n' {
+            i += 1;
+        }
+        out.push((name, start..i));
+    }
+    Ok(out)
+}
+
+fn kv_line(line: &str) -> Option<(String, String)> {
+    let t = line.trim();
+    let rest = t.strip_prefix('"')?;
+    let k_end = rest.find('"')?;
+    let k = &rest[..k_end];
+    let rest = rest[k_end + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let v_end = rest.rfind('"')?;
+    Some((k.to_string(), rest[..v_end].to_string()))
+}
+
+/// Body of `entity { ... }`: keyvalues at depth 1, child blocks kept verbatim.
+fn parse_entity(block: &str) -> Ent {
+    let mut kv = Vec::new();
+    let mut subs = String::new();
+    let mut depth = 0i32;
+    let mut pending_name: Option<&str> = None;
+    for line in block.split_inclusive('\n') {
+        let t = line.trim();
+        if depth == 0 {
+            if t == "{" {
+                depth = 1;
+            }
+            continue;
+        }
+        if depth == 1 {
+            if t == "}" {
+                depth = 0;
+                continue;
+            }
+            if let Some(p) = kv_line(line) {
+                if pending_name.is_none() {
+                    kv.push(p);
+                    continue;
+                }
+            }
+            if t == "{" {
+                if let Some(n) = pending_name.take() {
+                    subs.push_str(n);
+                }
+                subs.push_str(line);
+                depth = 2;
+                continue;
+            }
+            if !t.is_empty() {
+                if let Some(n) = pending_name.replace(line) {
+                    subs.push_str(n);
+                }
+            }
+            continue;
+        }
+        subs.push_str(line);
+        if t == "{" {
+            depth += 1;
+        } else if t == "}" {
+            depth -= 1;
+        }
+    }
+    Ent { kv, subs }
+}
+
+pub fn fmt_num(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".into();
+    }
+    let r = (v as f64 * 100.0).round() / 100.0;
+    if r == r.trunc() {
+        format!("{}", r as i64)
+    } else {
+        let s = format!("{r:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+pub fn fmt_vec3(v: [f32; 3]) -> String {
+    format!("{} {} {}", fmt_num(v[0]), fmt_num(v[1]), fmt_num(v[2]))
+}
+
+impl Doc {
+    pub fn from_text(path: PathBuf, text: String) -> Result<Doc, String> {
+        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let blocks = top_blocks(&text)?;
+        let mut segs = Vec::new();
+        let mut slots = BTreeMap::new();
+        let mut order = Vec::new();
+        let mut pos = 0;
+        let mut max_id = 0u64;
+        for cap in text.match_indices("\"id\" \"") {
+            let s = &text[cap.0 + 6..];
+            if let Some(end) = s.find('"') {
+                if let Ok(n) = s[..end].parse::<u64>() {
+                    max_id = max_id.max(n);
+                }
+            }
+        }
+        let mut solids = BTreeMap::new();
+        let mut world_close = None;
+        for (name, r) in blocks {
+            if r.start > pos {
+                segs.push(Seg::Raw(pos..r.start));
+            }
+            pos = r.end;
+            let block_owner = match name.as_str() {
+                "world" => Some(SolidOwner::World),
+                "entity" => text[r.clone()].find("\"id\" \"").and_then(|_| solid_id(&text[r.clone()])).map(SolidOwner::Entity),
+                _ => None,
+            };
+            if let Some(owner) = &block_owner {
+                for sp in solid_spans(&text[r.clone()]) {
+                    let abs = r.start + sp.start..r.start + sp.end;
+                    if let Some(sid) = solid_id(&text[abs.clone()]) {
+                        if solids.contains_key(&sid) {
+                            continue;
+                        }
+                        let t = text[abs.clone()].to_string();
+                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t) });
+                    }
+                }
+                if name == "world" {
+                    world_close = text[r.clone()].trim_end().rfind('}').map(|i| r.start + i);
+                }
+            }
+            if name != "entity" {
+                segs.push(Seg::Raw(r));
+                continue;
+            }
+            let e = parse_entity(&text[r.clone()]);
+            let id = match e.get("id").and_then(|v| v.parse::<u64>().ok()) {
+                Some(id) if !slots.contains_key(&id) => id,
+                // entities without a usable id stay as text
+                _ => {
+                    segs.push(Seg::Raw(r));
+                    continue;
+                }
+            };
+            let point = !e.has_solids() && e.class() != "worldspawn";
+            slots.insert(id, Slot { orig: Some(e.clone()), cur: Some(e), point });
+            order.push(id);
+            segs.push(Seg::Entity { range: r, id });
+        }
+        if pos < text.len() {
+            segs.push(Seg::Raw(pos..text.len()));
+        }
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close })
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Ent> {
+        self.slots.get(&id).and_then(|s| s.cur.as_ref())
+    }
+
+    /// The entity as it was when the file was read or last saved.
+    pub fn orig(&self, id: u64) -> Option<&Ent> {
+        self.slots.get(&id).and_then(|s| s.orig.as_ref())
+    }
+
+    /// A keyvalue of the `world` block (skyname and the like), read from the file text.
+    pub fn world_key(&self, key: &str) -> Option<String> {
+        let start = self.text.find("\nworld")?;
+        let end = self.text[start..].find("\n\tsolid").map(|e| start + e).unwrap_or(self.text.len().min(start + 8192));
+        let pat = format!("\"{key}\" \"");
+        let i = self.text[start..end].find(&pat)? + start + pat.len();
+        let j = self.text[i..].find('"')? + i;
+        Some(self.text[i..j].to_string())
+    }
+
+    pub fn is_point(&self, id: u64) -> bool {
+        self.slots.get(&id).map(|s| s.point).unwrap_or(false)
+    }
+
+    /// Live point entities in file order.
+    pub fn points(&self) -> impl Iterator<Item = (u64, &Ent)> {
+        self.order.iter().filter_map(|id| {
+            let s = &self.slots[id];
+            if s.point { s.cur.as_ref().map(|e| (*id, e)) } else { None }
+        })
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
+    pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        match self.slots.get_mut(&id) {
+            Some(s) if !s.point => Err(format!("entity {id} is a brush entity and cannot be edited")),
+            Some(s) => {
+                s.cur = ent.map(|mut e| {
+                    e.set("id", id.to_string());
+                    e
+                });
+                Ok(())
+            }
+            None => {
+                let Some(mut e) = ent else { return Ok(()) };
+                // Hammer writes the id first
+                e.remove("id");
+                e.kv.insert(0, ("id".to_string(), id.to_string()));
+                if e.has_solids() {
+                    return Err("new entities cannot carry brushes".into());
+                }
+                self.slots.insert(id, Slot { orig: None, cur: Some(e), point: true });
+                self.order.push(id);
+                self.next_id = self.next_id.max(id + 1);
+                Ok(())
+            }
+        }
+    }
+
+    /// Live brushes with their owners.
+    #[cfg(test)]
+    pub fn solids(&self) -> impl Iterator<Item = (u64, &SolidOwner)> {
+        self.solids.iter().filter(|(_, s)| s.cur.is_some()).map(|(id, s)| (*id, &s.owner))
+    }
+
+    pub fn solid(&self, id: u64) -> Option<&str> {
+        self.solids.get(&id).and_then(|s| s.cur.as_deref())
+    }
+
+    #[cfg(test)]
+    pub fn solid_orig(&self, id: u64) -> Option<&str> {
+        self.solids.get(&id).and_then(|s| s.orig.as_deref())
+    }
+
+    pub fn solid_owner(&self, id: u64) -> Option<&SolidOwner> {
+        self.solids.get(&id).map(|s| &s.owner)
+    }
+
+    /// Keyvalues of the brush entity a brush belongs to; none for the world.
+    pub fn owner_kv(&self, owner: &SolidOwner) -> Option<Vec<(String, String)>> {
+        match owner {
+            SolidOwner::World => None,
+            SolidOwner::Entity(id) => self.slots.get(id).and_then(|s| s.cur.as_ref()).map(|e| e.kv.clone()),
+            SolidOwner::New { kv, .. } => Some(kv.clone()),
+        }
+    }
+
+    /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
+    pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
+        let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
+        s.cur = text;
+        Ok(())
+    }
+
+    /// A new brush; its text must carry `id`. A new brush entity takes its id from the owner.
+    pub fn add_solid(&mut self, id: u64, text: String, owner: SolidOwner) -> Result<(), String> {
+        if self.solids.contains_key(&id) || self.slots.contains_key(&id) {
+            return Err(format!("id {id} is taken"));
+        }
+        if let SolidOwner::New { id: e, .. } = &owner {
+            self.next_id = self.next_id.max(e + 1);
+        }
+        self.next_id = self.next_id.max(id + 1);
+        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text) });
+        Ok(())
+    }
+
+    /// Brushes that differ from the file.
+    pub fn changed_solids(&self) -> Vec<u64> {
+        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, _)| *id).collect()
+    }
+
+    pub fn solid_states(&self) -> Vec<SolidState> {
+        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, s)| (*id, s.cur.clone(), s.owner.clone())).collect()
+    }
+
+    pub fn restore_solids(&mut self, states: &[SolidState]) -> Result<(), String> {
+        for (id, text, owner) in states {
+            if self.solids.contains_key(id) {
+                self.put_solid(*id, text.clone())?;
+            } else if let Some(t) = text {
+                self.add_solid(*id, t.clone(), owner.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn line_break(&self) -> &'static str {
+        self.nl
+    }
+
+    pub fn changed_ids(&self) -> Vec<u64> {
+        self.order.iter().copied().filter(|id| {
+            let s = &self.slots[id];
+            s.orig != s.cur
+        }).collect()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.slots.values().any(|s| s.orig != s.cur) || self.solids.values().any(|s| s.orig != s.cur)
+    }
+
+    fn ent_text(&self, e: &Ent) -> String {
+        let nl = self.nl;
+        let mut s = String::with_capacity(64 + e.kv.len() * 32 + e.subs.len());
+        s.push_str("entity");
+        s.push_str(nl);
+        s.push('{');
+        s.push_str(nl);
+        for (k, v) in &e.kv {
+            s.push_str(&format!("\t\"{k}\" \"{v}\"{nl}"));
+        }
+        s.push_str(&e.subs);
+        s.push('}');
+        s.push_str(nl);
+        s
+    }
+
+    /// Brush edits as replacements of file ranges, sorted; added world brushes go in before the world's brace.
+    fn splices(&self) -> Vec<(usize, usize, String)> {
+        let mut v: Vec<(usize, usize, String)> = Vec::new();
+        let mut world_add = String::new();
+        for s in self.solids.values() {
+            match (&s.range, &s.owner) {
+                (Some(r), _) if s.orig != s.cur => v.push((r.start, r.end, s.cur.clone().unwrap_or_default())),
+                (None, SolidOwner::World) => {
+                    if let Some(t) = &s.cur {
+                        world_add.push_str(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (false, Some(at)) = (world_add.is_empty(), self.world_close) {
+            v.push((at, at, world_add));
+        }
+        v.sort_by_key(|x| (x.0, x.1));
+        v
+    }
+
+    fn copy_spliced(&self, out: &mut String, r: Range<usize>, sp: &[(usize, usize, String)]) {
+        let mut pos = r.start;
+        let first = sp.partition_point(|x| x.0 < r.start);
+        for (a, b, t) in &sp[first..] {
+            if *a >= r.end {
+                break;
+            }
+            out.push_str(&self.text[pos..*a]);
+            out.push_str(t);
+            pos = *b;
+        }
+        out.push_str(&self.text[pos..r.end]);
+    }
+
+    /// Brush entities made for added brushes, as text.
+    fn new_brush_entities(&self) -> String {
+        let nl = self.nl;
+        let mut by: BTreeMap<u64, (&Vec<(String, String)>, String)> = BTreeMap::new();
+        for s in self.solids.values() {
+            if let (None, SolidOwner::New { id, kv }, Some(t)) = (&s.range, &s.owner, &s.cur) {
+                by.entry(*id).or_insert_with(|| (kv, String::new())).1.push_str(t);
+            }
+        }
+        let mut out = String::new();
+        for (id, (kv, solids)) in by {
+            out.push_str(&format!("entity{nl}{{{nl}\t\"id\" \"{id}\"{nl}"));
+            for (k, v) in kv.iter().filter(|(k, _)| k != "id") {
+                out.push_str(&format!("\t\"{k}\" \"{v}\"{nl}"));
+            }
+            out.push_str(&solids);
+            out.push('}');
+            out.push_str(nl);
+        }
+        out
+    }
+
+    /// A brush entity of the file whose brushes were all taken out is dropped with them.
+    fn emptied(&self, id: u64) -> bool {
+        let mut any = false;
+        for s in self.solids.values() {
+            if s.owner == SolidOwner::Entity(id) && s.range.is_some() {
+                if s.cur.is_some() {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub fn render(&self) -> String {
+        let last_entity = self.segs.iter().rposition(|s| matches!(s, Seg::Entity { .. }));
+        let sp = self.splices();
+        let mut out = String::with_capacity(self.text.len() + 4096);
+        let added: Vec<&Ent> = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let s = &self.slots[id];
+                if s.orig.is_none() { s.cur.as_ref() } else { None }
+            })
+            .collect();
+        for (i, seg) in self.segs.iter().enumerate() {
+            match seg {
+                Seg::Raw(r) => self.copy_spliced(&mut out, r.clone(), &sp),
+                Seg::Entity { range, id } => {
+                    let s = &self.slots[id];
+                    if !s.point && self.emptied(*id) {
+                    } else if s.orig == s.cur {
+                        self.copy_spliced(&mut out, range.clone(), &sp);
+                    } else if let Some(e) = &s.cur {
+                        out.push_str(&self.ent_text(e));
+                    }
+                }
+            }
+            if Some(i) == last_entity {
+                for e in &added {
+                    out.push_str(&self.ent_text(e));
+                }
+                out.push_str(&self.new_brush_entities());
+            }
+        }
+        if last_entity.is_none() {
+            for e in &added {
+                out.push_str(&self.ent_text(e));
+            }
+            out.push_str(&self.new_brush_entities());
+        }
+        out
+    }
+
+    /// After a successful save the written text is the new original.
+    pub fn rebase(&mut self, text: String) -> Result<(), String> {
+        let fresh = Doc::from_text(self.path.clone(), text)?;
+        *self = fresh;
+        Ok(())
+    }
+}
+
+/// Writes through a temporary file and a rename; the previous file goes to `backup_dir` first.
+pub fn write_atomic(path: &Path, text: &str, backup_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let mut backup = None;
+    if let (Some(dir), true) = (backup_dir, path.exists()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let stamp = chrono_stamp();
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let b = dir.join(format!("{stem}.{stamp}.vmf"));
+        std::fs::copy(path, &b).map_err(|e| format!("backup {}: {e}", b.display()))?;
+        prune_backups(dir, &stem, 30);
+        backup = Some(b);
+    }
+    let tmp = path.with_extension("vmf.wfedit-tmp");
+    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })?;
+    Ok(backup)
+}
+
+fn prune_backups(dir: &Path, stem: &str, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut v: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&format!("{stem}."))).unwrap_or(false))
+        .collect();
+    v.sort();
+    while v.len() > keep {
+        let _ = std::fs::remove_file(v.remove(0));
+    }
+}
+
+/// Local time as YYYYMMDD-HHMMSS without pulling in a date crate.
+pub fn chrono_stamp() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            y: u16,
+            m: u16,
+            dow: u16,
+            d: u16,
+            h: u16,
+            mi: u16,
+            s: u16,
+            ms: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(t: *mut SystemTime);
+        }
+        let mut t = SystemTime { y: 0, m: 0, dow: 0, d: 0, h: 0, mi: 0, s: 0, ms: 0 };
+        unsafe { GetLocalTime(&mut t) };
+        format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.y, t.m, t.d, t.h, t.mi, t.s)
+    }
+    #[cfg(not(windows))]
+    {
+        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        format!("{s}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n\tsolid\n\t{\n\t\t\"id\" \"2\"\n\t}\n}\nentity\n{\n\t\"id\" \"5\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"1 2 3\"\n\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n}\nentity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n}\ncameras\n{\n\t\"activecamera\" \"-1\"\n}\n";
+
+    #[test]
+    fn unchanged_is_identical() {
+        let d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        assert_eq!(d.render(), SAMPLE);
+        assert!(d.is_point(5));
+        assert!(!d.is_point(9));
+    }
+
+    #[test]
+    fn brushes_spliced() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        assert_eq!(d.solids().count(), 2);
+        assert_eq!(d.solid_owner(10), Some(&SolidOwner::Entity(9)));
+        let t = d.solid(2).unwrap().replace("\"id\" \"2\"", "\"id\" \"2\"\n\t\t\"x\" \"1\"");
+        d.put_solid(2, Some(t)).unwrap();
+        let out = d.render();
+        assert!(out.contains("\"x\" \"1\""));
+        assert_eq!(out.replace("\n\t\t\"x\" \"1\"", ""), SAMPLE);
+        let id = d.alloc_id();
+        d.add_solid(id, format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t}}\n"), SolidOwner::World).unwrap();
+        let out = d.render();
+        let w = out.find("world").unwrap();
+        let e = out.find("entity").unwrap();
+        assert!(out[w..e].contains(&format!("\"id\" \"{id}\"")));
+        d.put_solid(10, None).unwrap();
+        let out = d.render();
+        assert!(!out.contains("func_detail"), "an emptied brush entity goes with its last brush");
+        let nid = d.alloc_id();
+        let sid = d.alloc_id();
+        d.add_solid(sid, format!("\tsolid\n\t{{\n\t\t\"id\" \"{sid}\"\n\t}}\n"), SolidOwner::New { id: nid, kv: vec![("classname".into(), "func_detail".into())] }).unwrap();
+        let out = d.render();
+        assert!(out.contains(&format!("\"id\" \"{nid}\"\n\t\"classname\" \"func_detail\"")));
+        d.put_solid(2, d.solid_orig(2).map(|s| s.to_string())).unwrap();
+        d.put_solid(id, None).unwrap();
+        d.put_solid(sid, None).unwrap();
+        d.put_solid(10, d.solid_orig(10).map(|s| s.to_string())).unwrap();
+        assert_eq!(d.render(), SAMPLE);
+        assert!(!d.is_dirty());
+    }
+
+    #[test]
+    fn edit_add_remove() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let mut e = d.get(5).unwrap().clone();
+        e.set("origin", "4 5 6");
+        d.put(5, Some(e.clone())).unwrap();
+        let out = d.render();
+        assert!(out.contains("\"origin\" \"4 5 6\""));
+        assert!(out.contains("\"OnUser1\" \"a,b,,0,-1\""));
+        let id = d.alloc_id();
+        assert_eq!(id, 11);
+        d.put(id, Some(e)).unwrap();
+        let out = d.render();
+        let cams = out.find("cameras").unwrap();
+        assert!(out[..cams].contains("\"id\" \"11\""));
+        d.put(5, None).unwrap();
+        assert!(!d.render().contains("\"id\" \"5\""));
+        assert!(d.put(9, None).is_err());
+    }
+}

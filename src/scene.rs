@@ -1,0 +1,903 @@
+//! Loads a VMF and everything it references into CPU-side buffers in Bevy space.
+//! Source is Z-up (x forward, y left); Bevy is Y-up: (x, y, z) -> (x, z, -y), units unchanged.
+//! Assets are keyed by their content path, so later loads (a model placed from the catalogue) only
+//! bring what is not on the GPU yet.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bevy::math::{EulerRot, Mat3, Quat, Vec3};
+use rayon::prelude::*;
+use source_vmf::VmfFile;
+
+use crate::brush;
+use crate::doc::Doc;
+use crate::material::{self, MatDesc};
+use crate::model;
+use crate::pick::Bvh;
+use crate::texture::{self, TexData};
+use crate::vfs::{Vfs, normalize};
+
+pub fn to_bevy(p: [f64; 3]) -> [f32; 3] {
+    [p[0] as f32, p[2] as f32, -p[1] as f32]
+}
+pub fn to_bevy32(p: [f32; 3]) -> [f32; 3] {
+    [p[0], p[2], -p[1]]
+}
+pub fn to_source(v: Vec3) -> [f32; 3] {
+    [v.x, -v.z, v.y]
+}
+pub fn src_basis() -> Mat3 {
+    Mat3::from_cols(Vec3::X, Vec3::NEG_Z, Vec3::Y)
+}
+
+/// Source `angles` (pitch yaw roll, degrees) as a rotation in Bevy space.
+pub fn angles_to_quat(pitch: f32, yaw: f32, roll: f32) -> Quat {
+    let m = Mat3::from_rotation_z(yaw.to_radians()) * Mat3::from_rotation_y(pitch.to_radians()) * Mat3::from_rotation_x(roll.to_radians());
+    let c = src_basis();
+    Quat::from_mat3(&(c * m * c.transpose())).normalize()
+}
+
+/// Inverse of [`angles_to_quat`]: Source pitch yaw roll in degrees.
+pub fn quat_to_angles(q: Quat) -> [f32; 3] {
+    let c = src_basis();
+    let m = c.transpose() * Mat3::from_quat(q) * c;
+    let m = Quat::from_mat3(&m);
+    let (yaw, pitch, roll) = m.to_euler(EulerRot::ZYX);
+    let w = |a: f32| {
+        let d = a.to_degrees();
+        let d = (d * 100.0).round() / 100.0;
+        if d == -0.0 { 0.0 } else { d }
+    };
+    [w(pitch), w(yaw), w(roll)]
+}
+
+/// View direction in Bevy space for Source camera angles.
+pub fn view_dir(pitch: f32, yaw: f32) -> Vec3 {
+    let (p, y) = (pitch.to_radians(), yaw.to_radians());
+    let f = [(p.cos() * y.cos()) as f64, (p.cos() * y.sin()) as f64, (-p.sin()) as f64];
+    Vec3::from_array(to_bevy(f))
+}
+
+#[derive(Default, Clone)]
+pub struct Progress {
+    pub stage: String,
+    pub done: usize,
+    pub total: usize,
+    pub lines: Vec<String>,
+    pub finished: bool,
+    pub failed: Option<String>,
+}
+
+pub type SharedProgress = Arc<Mutex<Progress>>;
+
+fn set_stage(p: Option<&SharedProgress>, stage: &str, total: usize) {
+    let Some(p) = p else { return };
+    let mut g = p.lock().unwrap();
+    g.stage = stage.to_string();
+    g.done = 0;
+    g.total = total;
+    eprintln!("[wfedit] {stage}");
+}
+fn log(p: Option<&SharedProgress>, line: String) {
+    let Some(p) = p else { return };
+    eprintln!("[wfedit] {line}");
+    p.lock().unwrap().lines.push(line);
+}
+fn tick(p: Option<&SharedProgress>, n: usize) {
+    if let Some(p) = p {
+        p.lock().unwrap().done += n;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Opaque,
+    Mask(f32),
+    Blend,
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TexRef {
+    Checker,
+    White,
+    Path(String),
+}
+
+pub struct MatCpu {
+    pub tex1: TexRef,
+    pub tex2: Option<String>,
+    pub tint: [f32; 4],
+    pub mode: Mode,
+    pub xf1: [f32; 6],
+    pub xf2: [f32; 6],
+}
+
+pub struct MeshCpu {
+    pub pos: Vec<[f32; 3]>,
+    pub nrm: Vec<[f32; 3]>,
+    pub uv: Vec<[f32; 2]>,
+    pub color: Option<Vec<[f32; 4]>>,
+    pub idx: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub ok: bool,
+    pub static_prop: bool,
+    pub skins: usize,
+    /// Bevy-space bounds of the rest pose.
+    pub min: Vec3,
+    pub max: Vec3,
+    pub tris: usize,
+    pub error: Option<String>,
+}
+
+pub struct ModelEntry {
+    /// One mesh per part with the material key for each skin.
+    pub parts: Vec<(MeshCpu, Vec<String>)>,
+    pub info: ModelInfo,
+    pub bvh: Arc<Bvh>,
+}
+
+pub const MISSING_MODEL_MAT: &str = "__missing_model";
+
+#[derive(Default)]
+pub struct AssetBatch {
+    pub textures: Vec<(String, TexData)>,
+    pub tex_sizes: HashMap<String, (u32, u32)>,
+    pub materials: Vec<(String, MatCpu)>,
+    pub models: Vec<(String, ModelEntry)>,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Stats {
+    pub vmf_parse_s: f32,
+    pub vfs_s: f32,
+    pub models_s: f32,
+    pub materials_s: f32,
+    pub textures_s: f32,
+    pub brushes_s: f32,
+    pub total_s: f32,
+    pub vfs_files: usize,
+    pub vfs_roots: usize,
+    pub vfs_vpks: usize,
+    pub missing_roots: Vec<String>,
+    pub entities: usize,
+    pub solids: usize,
+    pub brush_faces: usize,
+    pub disp_faces: usize,
+    pub bad_disp: usize,
+    pub skipped_tool_faces: usize,
+    pub props: usize,
+    pub props_by_class: BTreeMap<String, usize>,
+    pub models_unique: usize,
+    pub models_ok: usize,
+    pub models_missing: Vec<String>,
+    pub models_failed: Vec<String>,
+    pub models_no_staticprop_as_static: Vec<String>,
+    pub prop_tris: usize,
+    pub materials_unique: usize,
+    pub materials_missing: Vec<String>,
+    pub textures_unique: usize,
+    pub textures_ok: usize,
+    pub textures_missing: Vec<String>,
+    pub textures_unsupported: Vec<String>,
+    pub texture_formats: BTreeMap<String, usize>,
+    pub texture_bytes: usize,
+    pub world_tris: usize,
+}
+
+/// Brush faces of one material in one 4096-unit cell; displacements in cells of their own.
+pub type ChunkKey = (String, i32, i32, bool);
+
+#[derive(Default, Clone)]
+pub struct Acc {
+    pub pos: Vec<[f32; 3]>,
+    pub nrm: Vec<[f32; 3]>,
+    pub uv: Vec<[f32; 2]>,
+    pub col: Vec<[f32; 4]>,
+    pub idx: Vec<u32>,
+}
+
+impl Acc {
+    pub fn append(&mut self, a: &Acc) {
+        let base = self.pos.len() as u32;
+        self.pos.extend_from_slice(&a.pos);
+        self.nrm.extend_from_slice(&a.nrm);
+        self.uv.extend_from_slice(&a.uv);
+        self.col.extend_from_slice(&a.col);
+        self.idx.extend(a.idx.iter().map(|i| i + base));
+    }
+
+    pub fn into_mesh(self, disp: bool) -> MeshCpu {
+        MeshCpu { pos: self.pos, nrm: self.nrm, uv: self.uv, color: disp.then_some(self.col), idx: self.idx }
+    }
+}
+
+/// What meshing a brush needs to know about materials.
+#[derive(Clone, Default)]
+pub struct BrushCtx {
+    pub sizes: HashMap<String, (u32, u32)>,
+    pub known: HashSet<String>,
+    /// Translucent materials: drawn, but not ground for picking.
+    pub blend: HashSet<String>,
+}
+
+#[derive(Default)]
+pub struct MeshCount {
+    pub faces: usize,
+    pub disp: usize,
+    pub bad_disp: usize,
+    pub skipped: usize,
+}
+
+pub fn cell_of(p: [f64; 3]) -> (i32, i32) {
+    ((p[0] / 4096.0).floor() as i32, (p[1] / 4096.0).floor() as i32)
+}
+
+/// The drawn faces of one solid, by chunk. Tool faces are left out; on a displacement brush only the
+/// displaced side is drawn.
+pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut HashMap<ChunkKey, Acc>, n: &mut MeshCount) {
+    let has_disp = solid.sides.iter().any(|s| s.dispinfo.is_some());
+    let (faces, _) = brush::solid_faces(solid);
+    for f in faces {
+        let side = &solid.sides[f.side_index];
+        let mname = normalize(&side.material);
+        if has_disp && side.dispinfo.is_none() {
+            continue;
+        }
+        if mname.starts_with("tools/") {
+            n.skipped += 1;
+            continue;
+        }
+        if !ctx.known.contains(mname.as_str()) {
+            continue;
+        }
+        let (tw, th) = ctx.sizes.get(&mname).copied().unwrap_or((512, 512));
+        let tw = tw.max(1) as f64;
+        let th = th.max(1) as f64;
+        let uvf = |p: [f64; 3]| {
+            let t = brush::texel_uv(side, p);
+            [(t[0] / tw) as f32, (t[1] / th) as f32]
+        };
+        let nb = to_bevy(f.normal);
+        if let Some(info) = &side.dispinfo {
+            let Some(d) = brush::build_disp(&f, info) else {
+                n.bad_disp += 1;
+                continue;
+            };
+            n.disp += 1;
+            let c = cell_of(d.flat[d.flat.len() / 2]);
+            let acc = out.entry((mname.clone(), c.0, c.1, true)).or_default();
+            let base = acc.pos.len() as u32;
+            let mut normals = vec![[0.0f64; 3]; d.pos.len()];
+            for t in &d.tris {
+                let nn = brush::tri_normal(d.pos[t[0] as usize], d.pos[t[1] as usize], d.pos[t[2] as usize]);
+                for &k in t {
+                    let a = &mut normals[k as usize];
+                    a[0] += nn[0];
+                    a[1] += nn[1];
+                    a[2] += nn[2];
+                }
+            }
+            for k in 0..d.pos.len() {
+                acc.pos.push(to_bevy(d.pos[k]));
+                acc.nrm.push(to_bevy(brush::normalize3(normals[k])));
+                acc.uv.push(uvf(d.flat[k]));
+                acc.col.push([1.0, 1.0, 1.0, d.alpha[k]]);
+            }
+            for t in &d.tris {
+                acc.idx.extend_from_slice(&[base + t[0], base + t[1], base + t[2]]);
+            }
+        } else {
+            n.faces += 1;
+            let ctr = f.verts.iter().fold([0.0; 3], |a, v| [a[0] + v[0], a[1] + v[1], a[2] + v[2]]);
+            let k = f.verts.len() as f64;
+            let c = cell_of([ctr[0] / k, ctr[1] / k, 0.0]);
+            let acc = out.entry((mname.clone(), c.0, c.1, false)).or_default();
+            let base = acc.pos.len() as u32;
+            for v in &f.verts {
+                acc.pos.push(to_bevy(*v));
+                acc.nrm.push(nb);
+                acc.uv.push(uvf(*v));
+            }
+            for i in 1..f.verts.len() as u32 - 1 {
+                acc.idx.extend_from_slice(&[base, base + i, base + i + 1]);
+            }
+        }
+    }
+}
+
+/// Shape of a brush for picking and the structure search: vertex box (Source units) and planes.
+#[derive(Clone, Debug)]
+pub struct SolidGeo {
+    pub id: u64,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    /// Outward normal and distance of each side.
+    pub planes: Vec<([f64; 3], f64)>,
+    pub disp: bool,
+    /// Every side a tool texture (clips, nodraw, skybox): not drawn, not pickable.
+    pub tools: bool,
+}
+
+pub fn solid_geo(s: &source_vmf::prelude::Solid) -> SolidGeo {
+    let (faces, planes) = brush::solid_faces(s);
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    for v in faces.iter().flat_map(|f| f.verts.iter()) {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    if lo[0] > hi[0] {
+        lo = [0.0; 3];
+        hi = [0.0; 3];
+    }
+    SolidGeo {
+        id: s.id,
+        lo,
+        hi,
+        planes: planes.into_iter().flatten().map(|p| (p.n, p.d)).collect(),
+        disp: s.sides.iter().any(|d| d.dispinfo.is_some()),
+        tools: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")),
+    }
+}
+
+/// Brushes kept apart from the merged chunks so they can be edited: their faces by chunk.
+pub struct BrushSet {
+    pub ctx: BrushCtx,
+    pub pieces: Vec<(u64, Vec<(ChunkKey, Acc)>)>,
+    /// Picking triangles that never change: the displacements.
+    pub static_tris: Vec<[Vec3; 3]>,
+    pub geo: Vec<SolidGeo>,
+}
+
+pub struct Scene {
+    pub doc: Doc,
+    pub vfs: Arc<Vfs>,
+    pub batch: AssetBatch,
+    /// World-space draws: mesh and chunk key (material first).
+    pub world: Vec<(MeshCpu, ChunkKey)>,
+    pub world_bvh: Arc<Bvh>,
+    /// Water surfaces only, so brushes can leave them out.
+    pub water_bvh: Arc<Bvh>,
+    pub spawn: Option<(Vec3, f32, f32)>,
+    pub stats: Stats,
+    /// Source-space box of every solid brush except displacements and tool-only ones, for the flat views.
+    pub brush_boxes: Vec<([f32; 3], [f32; 3])>,
+    pub brushes: BrushSet,
+}
+
+pub struct LoadArgs {
+    pub vmf: PathBuf,
+    pub mount_cfg: PathBuf,
+    pub gmod: PathBuf,
+}
+
+const SKIP_BRUSH_CLASSES: &[&str] =
+    &["func_areaportal", "func_areaportalwindow", "func_viscluster", "func_occluder", "func_ladder", "func_clip_vphysics"];
+
+pub const IDENT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+pub fn is_prop_class(class: &str) -> bool {
+    class.to_ascii_lowercase().starts_with("prop_")
+}
+
+/// Model path of a point entity that is drawn as a model.
+pub fn prop_model(e: &crate::doc::Ent) -> Option<String> {
+    if !is_prop_class(e.class()) {
+        return None;
+    }
+    let m = e.get("model")?;
+    m.to_ascii_lowercase().ends_with(".mdl").then(|| normalize(m))
+}
+
+pub fn open_vfs(mount_cfg: &Path, gmod: &Path) -> Vfs {
+    let roots = crate::vfs::read_mount_cfg(mount_cfg);
+    Vfs::new(&roots, gmod)
+}
+
+pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> anyhow::Result<Scene> {
+    let t0 = Instant::now();
+    let p = Some(&prog);
+    let mut st = Stats::default();
+
+    set_stage(p, "Чтение VMF", 1);
+    let t = Instant::now();
+    let text = std::fs::read_to_string(&args.vmf).map_err(|e| anyhow::anyhow!("{}: {e}", args.vmf.display()))?;
+    let doc = Doc::from_text(args.vmf.clone(), text.clone()).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
+    let vmf = VmfFile::parse(&text).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
+    st.vmf_parse_s = t.elapsed().as_secs_f32();
+    st.entities = vmf.entities.len();
+    log(p, format!("VMF: {} сущностей, {} брашей мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
+
+    let vfs = match vfs {
+        Some(v) => v,
+        None => {
+            set_stage(p, "Индекс контента (mount.cfg + Garry's Mod)", 1);
+            let t = Instant::now();
+            let v = Arc::new(open_vfs(&args.mount_cfg, &args.gmod));
+            st.vfs_s = t.elapsed().as_secs_f32();
+            v
+        }
+    };
+    st.vfs_files = vfs.file_count();
+    st.vfs_roots = vfs.roots.len();
+    st.vfs_vpks = vfs.vpk_paths.len();
+    st.missing_roots = vfs.missing_roots.iter().map(|p| p.display().to_string()).collect();
+    log(p, format!("Контент: {} корней, {} VPK, {} файлов, {:.1} с", st.vfs_roots, st.vfs_vpks, st.vfs_files, st.vfs_s));
+
+    let mut solids: Vec<&source_vmf::prelude::Solid> = vmf.world.solids.iter().collect();
+    for e in vmf.entities.iter() {
+        let class = e.classname().unwrap_or("").to_ascii_lowercase();
+        if let Some(ss) = &e.solids {
+            if !class.starts_with("trigger_") && !SKIP_BRUSH_CLASSES.contains(&class.as_str()) {
+                solids.extend(ss.iter());
+            }
+        }
+    }
+    st.solids = solids.len();
+    let geo: Vec<SolidGeo> = solids.par_iter().map(|s| solid_geo(s)).collect();
+    let brush_boxes: Vec<([f32; 3], [f32; 3])> = geo
+        .iter()
+        .filter(|g| !g.disp && !g.tools && g.lo != g.hi)
+        .map(|g| ([g.lo[0] as f32, g.lo[1] as f32, g.lo[2] as f32], [g.hi[0] as f32, g.hi[1] as f32, g.hi[2] as f32]))
+        .collect();
+
+    let mut spawn = None;
+    let mut model_set: HashSet<String> = HashSet::new();
+    let mut static_users: HashSet<String> = HashSet::new();
+    for (_, e) in doc.points() {
+        let class = e.class().to_ascii_lowercase();
+        if class == "info_player_start" && spawn.is_none() {
+            if let Some(o) = e.vec3("origin") {
+                let a = e.vec3("angles").unwrap_or([0.0; 3]);
+                spawn = Some((o, a));
+            }
+        }
+        if let Some(m) = prop_model(e) {
+            *st.props_by_class.entry(class.clone()).or_default() += 1;
+            st.props += 1;
+            if class == "prop_static" {
+                static_users.insert(m.clone());
+            }
+            model_set.insert(m);
+        }
+    }
+    let mut model_paths: Vec<String> = model_set.into_iter().collect();
+    model_paths.sort();
+
+    let mut brush_mats: HashSet<String> = HashSet::new();
+    for s in &solids {
+        for side in &s.sides {
+            brush_mats.insert(normalize(&side.material));
+        }
+    }
+    let mut brush_mats: Vec<String> = brush_mats.into_iter().collect();
+    brush_mats.sort();
+
+    let batch = build_assets(&vfs, &model_paths, &brush_mats, &HashSet::new(), &HashSet::new(), p, &mut st);
+    for (path, m) in &batch.models {
+        if m.info.ok && !m.info.static_prop && static_users.contains(path) {
+            st.models_no_staticprop_as_static.push(path.clone());
+        }
+    }
+
+    // brushes and displacements, merged per material and 4096-unit cell
+    set_stage(p, "Браши и дисплейсменты", solids.len());
+    let t = Instant::now();
+    let mat_size = |name: &str| -> (u32, u32) {
+        batch
+            .materials
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, m)| match &m.tex1 {
+                TexRef::Path(p) => batch.tex_sizes.get(p).copied(),
+                _ => None,
+            })
+            .unwrap_or((512, 512))
+    };
+    let sizes: HashMap<String, (u32, u32)> = brush_mats.iter().map(|n| (n.clone(), mat_size(n))).collect();
+    let known: HashSet<String> = batch.materials.iter().map(|(n, _)| n.clone()).collect();
+    let blend: HashSet<String> = batch.materials.iter().filter(|(_, m)| m.mode == Mode::Blend).map(|(n, _)| n.clone()).collect();
+    let ctx = BrushCtx { sizes, known, blend };
+    type Key = ChunkKey;
+    struct Partial {
+        map: HashMap<Key, Acc>,
+        pieces: Vec<(u64, Vec<(Key, Acc)>)>,
+        n: MeshCount,
+    }
+    let partials: Vec<Partial> = solids
+        .par_chunks(256)
+        .map(|chunk| {
+            let mut out = Partial { map: HashMap::new(), pieces: Vec::new(), n: MeshCount::default() };
+            for solid in chunk {
+                if solid.sides.iter().any(|s| s.dispinfo.is_some()) {
+                    mesh_solid(solid, &ctx, &mut out.map, &mut out.n);
+                } else {
+                    let mut own = HashMap::new();
+                    mesh_solid(solid, &ctx, &mut own, &mut out.n);
+                    let mut v: Vec<(Key, Acc)> = own.into_iter().collect();
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    out.pieces.push((solid.id, v));
+                }
+            }
+            tick(Some(&prog), chunk.len());
+            out
+        })
+        .collect();
+
+    let mut merged: HashMap<Key, Acc> = HashMap::new();
+    let mut pieces = Vec::new();
+    for p in partials {
+        st.brush_faces += p.n.faces;
+        st.disp_faces += p.n.disp;
+        st.bad_disp += p.n.bad_disp;
+        st.skipped_tool_faces += p.n.skipped;
+        for (k, a) in p.map {
+            merged.entry(k).or_default().append(&a);
+        }
+        for (_, v) in &p.pieces {
+            for (k, a) in v {
+                merged.entry(k.clone()).or_default().append(a);
+            }
+        }
+        pieces.extend(p.pieces);
+    }
+    let mut world = Vec::new();
+    let mut keys: Vec<Key> = merged.keys().cloned().collect();
+    keys.sort();
+    let mut world_tris = Vec::new();
+    let mut water_tris = Vec::new();
+    let mut static_tris = Vec::new();
+    for k in keys {
+        let a = merged.remove(&k).unwrap();
+        st.world_tris += a.idx.len() / 3;
+        let blend = batch.materials.iter().find(|(n, _)| *n == k.0).map(|(_, m)| m.mode == Mode::Blend).unwrap_or(false);
+        // water and other see-through surfaces are not ground
+        let water = crate::layers::of_world(&k.0) == crate::layers::Layer::Water;
+        if water {
+            for t in a.idx.chunks_exact(3) {
+                water_tris.push([Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])]);
+            }
+        }
+        if !blend {
+            for t in a.idx.chunks_exact(3) {
+                let tri = [Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])];
+                if k.3 {
+                    static_tris.push(tri);
+                }
+                world_tris.push(tri);
+            }
+        }
+        let disp = k.3;
+        world.push((a.into_mesh(disp), k));
+    }
+    let world_bvh = Arc::new(Bvh::new(world_tris));
+    let water_bvh = Arc::new(Bvh::new(water_tris));
+    st.brushes_s = t.elapsed().as_secs_f32();
+    log(p, format!("Браши: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
+
+    let spawn = spawn.map(|(o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
+    st.total_s = t0.elapsed().as_secs_f32();
+    st.models_missing.sort();
+    st.models_failed.sort();
+    st.materials_missing.sort();
+    st.textures_missing.sort();
+    st.textures_unsupported.sort();
+    log(p, format!("Готово за {:.1} с", st.total_s));
+    let brushes = BrushSet { ctx, pieces, static_tris, geo };
+    Ok(Scene { doc, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
+}
+
+/// Models, the materials they and `extra_mats` need, and those materials' textures, minus what is
+/// already loaded (`have_mats`, `have_tex`).
+pub fn build_assets(
+    vfs: &Vfs,
+    model_paths: &[String],
+    extra_mats: &[String],
+    have_mats: &HashSet<String>,
+    have_tex: &HashSet<String>,
+    prog: Option<&SharedProgress>,
+    st: &mut Stats,
+) -> AssetBatch {
+    let mut out = AssetBatch::default();
+    st.models_unique += model_paths.len();
+    set_stage(prog, "Модели", model_paths.len());
+    let t = Instant::now();
+    let loaded: Vec<(String, Result<model::ModelData, model::ModelError>)> = model_paths
+        .par_iter()
+        .map(|p| {
+            let r = model::load(vfs, p);
+            tick(prog, 1);
+            (p.clone(), r)
+        })
+        .collect();
+    st.models_s += t.elapsed().as_secs_f32();
+
+    let mut mat_names: HashSet<String> = extra_mats.iter().cloned().collect();
+    let mut choice: HashMap<Vec<String>, String> = HashMap::new();
+    for (_, r) in &loaded {
+        if let Ok(m) = r {
+            for sm in &m.meshes {
+                for cands in &sm.materials {
+                    if choice.contains_key(cands) {
+                        continue;
+                    }
+                    let pick = cands
+                        .iter()
+                        .find(|c| vfs.exists(&material::vmt_path(c)))
+                        .cloned()
+                        .unwrap_or_else(|| cands.first().cloned().unwrap_or_default());
+                    let pick = normalize(&pick);
+                    mat_names.insert(pick.clone());
+                    choice.insert(cands.clone(), pick);
+                }
+            }
+        }
+    }
+    let mut mat_names: Vec<String> = mat_names.into_iter().filter(|n| !have_mats.contains(n)).collect();
+    mat_names.sort();
+    set_stage(prog, "Материалы", mat_names.len());
+    let t = Instant::now();
+    let descs: Vec<(String, MatDesc)> = mat_names
+        .par_iter()
+        .map(|n| {
+            let d = material::resolve(vfs, n);
+            tick(prog, 1);
+            (n.clone(), d)
+        })
+        .collect();
+    st.materials_s += t.elapsed().as_secs_f32();
+    st.materials_unique += descs.len();
+
+    let mut tex_paths: HashSet<String> = HashSet::new();
+    for (_, d) in &descs {
+        for b in [&d.base, &d.base2].into_iter().flatten() {
+            if !have_tex.contains(b) {
+                tex_paths.insert(b.clone());
+            }
+        }
+    }
+    let mut tex_paths: Vec<String> = tex_paths.into_iter().collect();
+    tex_paths.sort();
+    st.textures_unique += tex_paths.len();
+    set_stage(prog, "Текстуры", tex_paths.len());
+    let t = Instant::now();
+    enum TexRes {
+        Ok(TexData),
+        Missing,
+        Bad(String),
+    }
+    let tex_loaded: Vec<(String, TexRes)> = tex_paths
+        .par_iter()
+        .map(|p| {
+            let r = match vfs.read(p) {
+                None => TexRes::Missing,
+                Some(b) => match texture::load(&b) {
+                    Ok(t) => TexRes::Ok(t),
+                    Err(texture::TexError::Unsupported(f)) => TexRes::Bad(format!("{f:?}")),
+                    Err(texture::TexError::Parse(e)) => TexRes::Bad(e),
+                },
+            };
+            tick(prog, 1);
+            (p.clone(), r)
+        })
+        .collect();
+    st.textures_s += t.elapsed().as_secs_f32();
+    let mut tex_ok: HashSet<String> = have_tex.clone();
+    for (p, r) in tex_loaded {
+        match r {
+            TexRes::Ok(t) => {
+                *st.texture_formats.entry(format!("{:?}", t.src_format)).or_default() += 1;
+                st.texture_bytes += t.data.len();
+                st.textures_ok += 1;
+                out.tex_sizes.insert(p.clone(), (t.src_width, t.src_height));
+                tex_ok.insert(p.clone());
+                out.textures.push((p, t));
+            }
+            TexRes::Missing => st.textures_missing.push(p),
+            TexRes::Bad(e) => {
+                if let Some(b) = vfs.read(&p) {
+                    if let Some(sz) = texture::header_size(&b) {
+                        out.tex_sizes.insert(p.clone(), sz);
+                    }
+                }
+                st.textures_unsupported.push(format!("{p} ({e})"));
+            }
+        }
+    }
+    if prog.is_some() {
+        log(prog, format!("Текстуры: {} из {} загружены, {:.1} с, {} МБ", st.textures_ok, st.textures_unique, st.textures_s, st.texture_bytes / 1_048_576));
+    }
+
+    for (name, d) in &descs {
+        if !d.found {
+            st.materials_missing.push(name.clone());
+        }
+        let mode = if d.additive {
+            Mode::Add
+        } else if let Some(r) = d.alphatest {
+            Mode::Mask(r)
+        } else if d.translucent {
+            Mode::Blend
+        } else {
+            Mode::Opaque
+        };
+        let tex1 = match &d.base {
+            Some(b) if tex_ok.contains(b) => TexRef::Path(b.clone()),
+            None if d.found => TexRef::White,
+            _ => TexRef::Checker,
+        };
+        let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
+        out.materials.push((
+            name.clone(),
+            MatCpu { tex1, tex2, tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha], mode, xf1: d.xf1.unwrap_or(IDENT), xf2: d.xf2.unwrap_or(IDENT) },
+        ));
+    }
+
+    set_stage(prog, "Сборка моделей", loaded.len());
+    let built: Vec<(String, ModelEntry, Option<String>)> = loaded
+        .into_par_iter()
+        .map(|(path, r)| match r {
+            Ok(m) => {
+                let mut parts = Vec::new();
+                let mut lo = Vec3::splat(f32::MAX);
+                let mut hi = Vec3::splat(f32::MIN);
+                let mut tris = Vec::new();
+                for sm in m.meshes {
+                    let mats: Vec<String> = sm.materials.iter().map(|c| choice.get(c).cloned().unwrap_or_default()).collect();
+                    let pos: Vec<[f32; 3]> = sm.pos.iter().map(|p| to_bevy32(*p)).collect();
+                    for v in &pos {
+                        lo = lo.min(Vec3::from_array(*v));
+                        hi = hi.max(Vec3::from_array(*v));
+                    }
+                    for t in sm.idx.chunks_exact(3) {
+                        tris.push([Vec3::from_array(pos[t[0] as usize]), Vec3::from_array(pos[t[1] as usize]), Vec3::from_array(pos[t[2] as usize])]);
+                    }
+                    let mesh = MeshCpu { pos, nrm: sm.nrm.iter().map(|p| to_bevy32(*p)).collect(), uv: sm.uv, color: None, idx: sm.idx };
+                    parts.push((mesh, mats));
+                }
+                if lo.x > hi.x {
+                    lo = Vec3::ZERO;
+                    hi = Vec3::ZERO;
+                }
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, skins: m.skins, min: lo, max: hi, tris: m.tris, error: None };
+                (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
+            }
+            Err(e) => {
+                let msg = match e {
+                    model::ModelError::Missing(what) => format!("нет файла {what}"),
+                    model::ModelError::Parse(err) => err,
+                };
+                let cube = cube_mesh(24.0);
+                let bvh = Arc::new(Bvh::from_indexed(&cube.pos, &cube.idx));
+                let info = ModelInfo {
+                    ok: false,
+                    static_prop: true,
+                    skins: 1,
+                    min: Vec3::new(-24.0, 0.0, -24.0),
+                    max: Vec3::new(24.0, 48.0, 24.0),
+                    tris: 12,
+                    error: Some(msg.clone()),
+                };
+                (path, ModelEntry { parts: vec![(cube, vec![MISSING_MODEL_MAT.to_string()])], info, bvh }, Some(msg))
+            }
+        })
+        .collect();
+    for (path, entry, err) in built {
+        match err {
+            None => {
+                st.models_ok += 1;
+                st.prop_tris += entry.info.tris;
+            }
+            Some(e) if e.starts_with("нет файла") => st.models_missing.push(format!("{path} ({e})")),
+            Some(e) => st.models_failed.push(format!("{path}: {e}")),
+        }
+        out.models.push((path, entry));
+    }
+    out
+}
+
+pub fn checker() -> TexData {
+    let n = 64usize;
+    let mut data = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let on = ((x / 8) + (y / 8)) % 2 == 0;
+            data.extend_from_slice(if on { &[255, 0, 255, 255] } else { &[20, 20, 20, 255] });
+        }
+    }
+    TexData {
+        width: n as u32,
+        height: n as u32,
+        src_width: n as u32,
+        src_height: n as u32,
+        format: texture::GpuFormat::Rgba8,
+        mip_count: 1,
+        data,
+        src_format: source_vtf::ImageFormat::Rgba8888,
+    }
+}
+
+pub fn cube_mesh(h: f32) -> MeshCpu {
+    let mut m = MeshCpu { pos: vec![], nrm: vec![], uv: vec![], color: None, idx: vec![] };
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    for (n, a, b) in faces {
+        let base = m.pos.len() as u32;
+        for (s, t) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let p = [(n[0] + a[0] * s + b[0] * t) * h, (n[1] + a[1] * s + b[1] * t) * h + h, (n[2] + a[2] * s + b[2] * t) * h];
+            m.pos.push(p);
+            m.nrm.push(n);
+            m.uv.push([(s + 1.0) * 0.5, (t + 1.0) * 0.5]);
+        }
+        m.idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    m
+}
+
+pub struct Paths {
+    pub wf: PathBuf,
+    pub vmf: PathBuf,
+    pub mount_cfg: PathBuf,
+    pub gmod: PathBuf,
+    pub python: PathBuf,
+    pub edits_py: PathBuf,
+    pub edit_dir: PathBuf,
+    pub map_name: String,
+    pub shots_json: PathBuf,
+}
+
+impl Paths {
+    pub fn edit_vmf(&self) -> PathBuf {
+        self.edit_dir.join(format!("{}.vmf", self.map_name))
+    }
+}
+
+pub fn default_paths() -> Paths {
+    let wf = PathBuf::from("C:/Users/user/Desktop/gmod-server/maps_src/widows_field");
+    let hb = wf.join("build_hammer");
+    let edit_dir = std::env::var_os("WF_EDIT_DIR").map(PathBuf::from).unwrap_or_else(|| hb.join("edit"));
+    let map_name = "rp_widowsfield_a1".to_string();
+    Paths {
+        vmf: edit_dir.join(format!("{map_name}.vmf")),
+        mount_cfg: hb.join("hammer_game/cfg/mount.cfg"),
+        gmod: PathBuf::from("C:/Program Files (x86)/Steam/steamapps/common/GarrysMod"),
+        python: PathBuf::from("C:/Users/user/AppData/Local/Microsoft/WindowsApps/python.exe"),
+        edits_py: hb.join("tools/edits.py"),
+        shots_json: wf.join("build/shots.json"),
+        edit_dir,
+        map_name,
+        wf,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angles_round_trip() {
+        for a in [[0.0, 0.0, 0.0], [0.0, 90.0, 0.0], [10.0, -135.0, 5.0], [-30.0, 270.0, 0.0], [45.0, 12.5, -80.0]] {
+            let q = angles_to_quat(a[0], a[1], a[2]);
+            let b = quat_to_angles(q);
+            let q2 = angles_to_quat(b[0], b[1], b[2]);
+            assert!(q.angle_between(q2) < 1e-3, "{a:?} -> {b:?}");
+        }
+        let b = quat_to_angles(angles_to_quat(0.0, 90.0, 0.0));
+        assert!((b[1] - 90.0).abs() < 0.01 && b[0].abs() < 0.01 && b[2].abs() < 0.01, "{b:?}");
+    }
+}

@@ -1,0 +1,512 @@
+//! Flat views like Hammer's: from above, from the front, from the side. Each is an optional window with
+//! a grid, pan and zoom, picking, box selection and dragging things along the view's plane. Things are
+//! drawn as their boxes, or as dots once they are smaller than a few pixels.
+
+use bevy::prelude::*;
+use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
+
+use super::extra::Cx;
+use super::theme::{self, ACCENT};
+use super::UiState;
+use crate::actions::Action;
+use crate::layers::Layer;
+use crate::minimap::{self, Minimap};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Axis {
+    Top,
+    Front,
+    Side,
+}
+
+impl Axis {
+    pub const ALL: [Axis; 3] = [Axis::Top, Axis::Front, Axis::Side];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Axis::Top => "2D: сверху",
+            Axis::Front => "2D: спереди",
+            Axis::Side => "2D: сбоку",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Axis::Top => "top",
+            Axis::Front => "front",
+            Axis::Side => "side",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Source point to the view's (across, up).
+    fn flat(self, s: [f32; 3]) -> (f32, f32) {
+        match self {
+            Axis::Top => (s[0], s[1]),
+            Axis::Front => (s[0], s[2]),
+            Axis::Side => (s[1], s[2]),
+        }
+    }
+
+    /// The coordinate the view looks along.
+    fn depth(self, s: [f32; 3]) -> f32 {
+        match self {
+            Axis::Top => s[2],
+            Axis::Front => s[1],
+            Axis::Side => s[0],
+        }
+    }
+
+    fn lift(self, h: f32, v: f32) -> [f32; 3] {
+        match self {
+            Axis::Top => [h, v, 0.0],
+            Axis::Front => [h, 0.0, v],
+            Axis::Side => [0.0, h, v],
+        }
+    }
+
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Axis::Top => ("x", "y"),
+            Axis::Front => ("x", "z"),
+            Axis::Side => ("y", "z"),
+        }
+    }
+}
+
+enum Drag {
+    Pan,
+    Move { start: egui::Pos2, ids: Vec<u64> },
+    Boxed { start: egui::Pos2 },
+}
+
+pub struct View {
+    pub on: bool,
+    pub center: (f32, f32),
+    /// Pixels per unit.
+    pub scale: f32,
+    pub follow: bool,
+    /// Front and side views show only a slab this deep (each way) around `at`: the whole forest would
+    /// be one green wall.
+    pub depth: f32,
+    pub at: f32,
+    drag: Option<Drag>,
+    arrange: bool,
+    /// Things drawn last frame, for the `ui` report.
+    pub drawn: usize,
+    pub dots: usize,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { on: false, center: (0.0, 0.0), scale: 0.06, follow: true, depth: 1500.0, at: 0.0, drag: None, arrange: false, drawn: 0, dots: 0 }
+    }
+}
+
+#[derive(Default)]
+pub struct Views {
+    pub v: [View; 3],
+}
+
+impl Views {
+    pub fn toggle(&mut self, a: Axis) {
+        let v = &mut self.v[a.index()];
+        v.on = !v.on;
+    }
+
+    pub fn set(&mut self, a: Axis, on: bool) {
+        self.v[a.index()].on = on;
+    }
+
+    pub fn get(&self, a: Axis) -> &View {
+        &self.v[a.index()]
+    }
+
+    /// Puts the open views side by side along the bottom of the 3D view.
+    pub fn arrange(&mut self) {
+        for v in self.v.iter_mut() {
+            v.arrange = true;
+        }
+    }
+}
+
+fn layer_color(l: Option<&Layer>) -> Color32 {
+    match l {
+        Some(Layer::Trees) => Color32::from_rgb(96, 170, 96),
+        Some(Layer::Plants) => Color32::from_rgb(140, 200, 110),
+        Some(Layer::Rocks) => Color32::from_rgb(150, 150, 150),
+        Some(Layer::Buildings) => Color32::from_rgb(200, 170, 120),
+        Some(Layer::Furniture) => Color32::from_rgb(180, 130, 90),
+        Some(Layer::Lights) => Color32::from_rgb(250, 220, 110),
+        _ => Color32::from_rgb(120, 160, 230),
+    }
+}
+
+/// Source box of an entity from its Bevy box.
+fn src_box(lo: Vec3, hi: Vec3) -> ([f32; 3], [f32; 3]) {
+    ([lo.x, -hi.z, lo.y], [hi.x, -lo.z, hi.y])
+}
+
+pub struct CamInfo {
+    pub pos: [f32; 3],
+    /// Bevy forward.
+    pub dir: Vec3,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], view_rect: Rect) {
+    let open_n = u.extra.ortho.v.iter().filter(|v| v.on).count();
+    let mut slot = 0;
+    for a in Axis::ALL {
+        if !u.extra.ortho.v[a.index()].on {
+            continue;
+        }
+        let k = slot;
+        slot += 1;
+        let w = ((view_rect.width() - 24.0) / open_n.max(1) as f32 - 8.0).clamp(240.0, 520.0);
+        let h = (view_rect.height() * 0.42).clamp(200.0, 420.0);
+        let pos = egui::pos2(view_rect.left() + 12.0 + k as f32 * (w + 8.0), view_rect.bottom() - h - 44.0);
+        let mut open = true;
+        let mut win = egui::Window::new(a.title()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size([w, h]).default_pos(pos).collapsible(true);
+        if std::mem::take(&mut u.extra.ortho.v[a.index()].arrange) {
+            win = win.current_pos(pos);
+        }
+        win.show(ctx, |ui| view_ui(ui, u, cx, a, cam.as_ref(), mm, mm_tex, brushes));
+        if !open {
+            u.extra.ortho.v[a.index()].on = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])]) {
+    let ai = a.index();
+    let mut fit_sel = false;
+    ui.horizontal(|ui| {
+        let v = &mut u.extra.ortho.v[ai];
+        ui.checkbox(&mut v.follow, "за камерой").on_hover_text("Середина вида идёт за 3D-камерой");
+        if ui.small_button("К выбранному").clicked() {
+            fit_sel = true;
+        }
+        if a != Axis::Top {
+            ui.add(egui::DragValue::new(&mut v.depth).range(64.0..=40000.0).speed(20.0).prefix("± ").suffix(" ед.")).on_hover_text("Какую толщу показывать: столько в обе стороны от камеры или выбранного");
+        }
+    });
+    let size = (ui.available_size() - vec2(2.0, 2.0)).max(vec2(160.0, 120.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(17, 18, 20));
+
+    // where the view looks
+    if u.extra.ortho.v[ai].follow {
+        if let Some(c) = cam {
+            u.extra.ortho.v[ai].center = a.flat(c.pos);
+            u.extra.ortho.v[ai].at = a.depth(c.pos);
+        }
+    }
+    if fit_sel {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for id in &cx.sel.ids {
+            if let Some(p) = cx.ents.pick.get(id) {
+                let (l, h) = src_box(p.lo, p.hi);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(l[k]);
+                    hi[k] = hi[k].max(h[k]);
+                }
+            }
+        }
+        if lo[0] <= hi[0] {
+            let (l0, l1) = a.flat(lo);
+            let (h0, h1) = a.flat(hi);
+            let v = &mut u.extra.ortho.v[ai];
+            v.follow = false;
+            v.center = ((l0 + h0) * 0.5, (l1 + h1) * 0.5);
+            v.at = (a.depth(lo) + a.depth(hi)) * 0.5;
+            let span = (h0 - l0).max(h1 - l1).max(64.0);
+            v.scale = (rect.width().min(rect.height()) * 0.7 / span).clamp(0.002, 8.0);
+        }
+    }
+    // zoom about the cursor, pan with the middle or right button
+    let hover = resp.hover_pos();
+    if let Some(hp) = hover {
+        let sd = ui.input(|i| i.smooth_scroll_delta.y);
+        if sd != 0.0 {
+            let v = &mut u.extra.ortho.v[ai];
+            let before = to_world(v, rect, hp);
+            v.scale = (v.scale * 1.0015f32.powf(sd)).clamp(0.002, 8.0);
+            let after = to_world(v, rect, hp);
+            v.center.0 += before.0 - after.0;
+            v.center.1 += before.1 - after.1;
+            v.follow = false;
+        }
+    }
+    if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) {
+        let d = resp.drag_delta();
+        let v = &mut u.extra.ortho.v[ai];
+        v.center.0 -= d.x / v.scale;
+        v.center.1 += d.y / v.scale;
+        v.follow = false;
+        v.drag = Some(Drag::Pan);
+    }
+    let v = &u.extra.ortho.v[ai];
+    let (wl, wt) = to_world(v, rect, rect.left_top());
+    let (wr, wb) = to_world(v, rect, rect.right_bottom());
+    let s = v.scale;
+
+    // grid
+    let mut step = cx.view.grid.max(1.0);
+    while step * s < 8.0 {
+        step *= 4.0;
+    }
+    let major = step * 8.0;
+    let line = |major_line: bool| if major_line { egui::Stroke::new(1.0, Color32::from_rgb(44, 47, 52)) } else { egui::Stroke::new(1.0, Color32::from_rgb(28, 30, 33)) };
+    let mut x = (wl / step).floor() * step;
+    while x <= wr {
+        let px = to_screen(v, rect, (x, 0.0)).x;
+        painter.line_segment([egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())], line((x / major).fract().abs() < 1e-4));
+        x += step;
+    }
+    let mut y = (wb / step).floor() * step;
+    while y <= wt {
+        let py = to_screen(v, rect, (0.0, y)).y;
+        painter.line_segment([egui::pos2(rect.left(), py), egui::pos2(rect.right(), py)], line((y / major).fract().abs() < 1e-4));
+        y += step;
+    }
+
+    // the picture from above under the top view
+    if a == Axis::Top {
+        if let (Some(t), true) = (mm_tex, mm.size.0 > 0) {
+            let c0 = minimap::to_source(mm, 0.0, 0.0);
+            let c1 = minimap::to_source(mm, 1.0, 1.0);
+            let r = Rect::from_two_pos(to_screen(v, rect, (c0[0], c0[1])), to_screen(v, rect, (c1[0], c1[1])));
+            painter.image(t, r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::from_white_alpha(110));
+        }
+    }
+
+    // brushes: grey boxes, filled faintly so walls read as walls
+    let mut nb = 0;
+    for (lo, hi) in brushes {
+        let (l0, l1) = a.flat(*lo);
+        let (h0, h1) = a.flat(*hi);
+        if h0 < wl || l0 > wr || h1 < wb || l1 > wt {
+            continue;
+        }
+        if a != Axis::Top && (a.depth(*hi) < v.at - v.depth || a.depth(*lo) > v.at + v.depth) {
+            continue;
+        }
+        let r = Rect::from_two_pos(to_screen(v, rect, (l0, l1)), to_screen(v, rect, (h0, h1)));
+        if r.width() < 1.5 && r.height() < 1.5 {
+            continue;
+        }
+        painter.rect(r, 0.0, Color32::from_rgba_unmultiplied(150, 150, 160, 14), egui::Stroke::new(1.0, Color32::from_rgb(92, 94, 102)), egui::StrokeKind::Middle);
+        nb += 1;
+    }
+
+    // things
+    let mut drawn = 0;
+    let mut dots = 0;
+    let drag_off = match (&v.drag, resp.interact_pointer_pos()) {
+        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s)),
+        _ => None,
+    };
+    let moving: std::collections::HashSet<u64> = match &v.drag {
+        Some(Drag::Move { ids, .. }) => ids.iter().copied().collect(),
+        _ => Default::default(),
+    };
+    let mut best: Option<(f32, f32, u64)> = None;
+    for (id, pi) in &cx.ents.pick {
+        if cx.view.hidden.contains(id) {
+            continue;
+        }
+        let layer = cx.ents.layer.get(id);
+        if layer.is_some_and(|l| cx.view.layers_off.contains(l)) {
+            continue;
+        }
+        let (lo, hi) = src_box(pi.lo, pi.hi);
+        let (l0, l1) = a.flat(lo);
+        let (h0, h1) = a.flat(hi);
+        if h0 < wl || l0 > wr || h1 < wb || l1 > wt {
+            continue;
+        }
+        if a != Axis::Top && (a.depth(hi) < v.at - v.depth || a.depth(lo) > v.at + v.depth) {
+            continue;
+        }
+        let mut r = Rect::from_two_pos(to_screen(v, rect, (l0, l1)), to_screen(v, rect, (h0, h1)));
+        let sel = cx.sel.ids.contains(id);
+        let col = if sel { ACCENT } else { layer_color(layer) };
+        if let (Some(off), true) = (drag_off, moving.contains(id)) {
+            r = r.translate(vec2(off.0 * s, -off.1 * s));
+        }
+        let plant = matches!(layer, Some(Layer::Trees | Layer::Plants)) && !sel;
+        if r.width() < 3.0 && r.height() < 3.0 {
+            painter.rect_filled(Rect::from_center_size(r.center(), vec2(2.0, 2.0)), 0.0, col);
+            dots += 1;
+        } else if plant {
+            // crowns overlap into a wall; a trunk mark keeps the forest readable
+            let c = col.gamma_multiply(0.7);
+            if a == Axis::Top {
+                painter.circle_stroke(r.center(), (r.width().min(r.height()) * 0.18).clamp(1.5, 8.0), egui::Stroke::new(1.0, c));
+            } else {
+                painter.line_segment([r.center_bottom(), r.center_top()], egui::Stroke::new(1.0, c));
+                painter.circle_filled(r.center_bottom(), 1.5, c);
+            }
+        } else {
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(if sel { 1.6 } else { 1.0 }, col.gamma_multiply(if sel { 1.0 } else { 0.8 })), egui::StrokeKind::Middle);
+        }
+        drawn += 1;
+        if let Some(hp) = hover {
+            let rr = r.expand(4.0);
+            if rr.contains(hp) {
+                let area = r.width() * r.height();
+                let d = r.center().distance(hp);
+                if best.is_none_or(|b| area < b.0 || (area == b.0 && d < b.1)) {
+                    best = Some((area, d, *id));
+                }
+            }
+        }
+    }
+    for id in cx.finder.ids.iter().take(4000) {
+        if let Some(pi) = cx.ents.pick.get(id) {
+            let (lo, hi) = src_box(pi.lo, pi.hi);
+            let c = a.flat([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]);
+            let q = to_screen(v, rect, c);
+            if rect.contains(q) {
+                painter.circle_stroke(q, 4.0, egui::Stroke::new(1.5, Color32::from_rgb(255, 150, 60)));
+            }
+        }
+    }
+    // the camera
+    if let Some(c) = cam {
+        let q = to_screen(v, rect, a.flat(c.pos));
+        let d = c.dir;
+        let fd = a.flat([d.x, -d.z, d.y]);
+        let dir = vec2(fd.0, -fd.1);
+        painter.circle_filled(q, 4.0, Color32::from_rgb(255, 90, 60));
+        if dir.length() > 0.05 {
+            painter.line_segment([q, q + dir.normalized() * 18.0], egui::Stroke::new(2.0, Color32::from_rgb(255, 90, 60)));
+        }
+    }
+    // axis names and the cursor's coordinates
+    let (hn, vn) = a.names();
+    let mut tip = format!("{hn} → · {vn} ↑");
+    if let Some(hp) = hover {
+        let w = to_world(v, rect, hp);
+        tip = format!("{hn} {:.0}  {vn} {:.0}", w.0, w.1);
+    }
+    painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, tip, egui::FontId::proportional(11.5), theme::TEXT_DIM);
+    painter.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, format!("сетка {step:.0} · 1 px = {:.0} ед.", 1.0 / s), egui::FontId::proportional(11.0), theme::TEXT_FAINT);
+    if a != Axis::Top {
+        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("браши — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
+    }
+    let hovered_id = best.map(|b| b.2);
+
+    // picking and dragging with the left button
+    let shift = ui.input(|i| i.modifiers.shift);
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        let start = resp.interact_pointer_pos().unwrap_or(rect.center());
+        let d = match hovered_id {
+            Some(id) => {
+                let ids = if cx.sel.ids.contains(&id) { cx.sel.ids.iter().copied().collect() } else { cx.groups.expand(&[id]) };
+                if !cx.sel.ids.contains(&id) {
+                    cx.actions.push(Action::Select { ids: Some(ids.clone()), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
+                }
+                Drag::Move { start, ids }
+            }
+            None => Drag::Boxed { start },
+        };
+        u.extra.ortho.v[ai].drag = Some(d);
+    }
+    if let (Some(Drag::Boxed { start }), Some(p)) = (&u.extra.ortho.v[ai].drag, resp.interact_pointer_pos()) {
+        let r = Rect::from_two_pos(*start, p);
+        painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(226, 176, 92, 26));
+        painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+    }
+    if resp.drag_stopped() {
+        let end = resp.interact_pointer_pos().or(hover);
+        let v = &u.extra.ortho.v[ai];
+        match (v.drag.as_ref(), end) {
+            (Some(Drag::Move { start, ids }), Some(p)) => {
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s);
+                if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
+                    cx.actions.push(Action::Move { ids: Some(ids.clone()), delta: Some(a.lift(off.0, off.1)), to: None });
+                }
+            }
+            (Some(Drag::Boxed { start }), Some(p)) => {
+                let r = Rect::from_two_pos(*start, p);
+                let mut ids = Vec::new();
+                for (id, pi) in &cx.ents.pick {
+                    if cx.view.hidden.contains(id) {
+                        continue;
+                    }
+                    let (lo, hi) = src_box(pi.lo, pi.hi);
+                    if a != Axis::Top && (a.depth(hi) < v.at - v.depth || a.depth(lo) > v.at + v.depth) {
+                        continue;
+                    }
+                    let c = a.flat([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]);
+                    if r.contains(to_screen(v, rect, c)) {
+                        ids.push(*id);
+                    }
+                }
+                cx.actions.push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: !shift, min: None, max: None, exact: false });
+            }
+            _ => {}
+        }
+        u.extra.ortho.v[ai].drag = None;
+    }
+    if resp.clicked() {
+        match hovered_id {
+            Some(id) => cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: shift, clear: false, min: None, max: None, exact: false }),
+            None if !shift => cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true }),
+            None => {}
+        }
+    }
+    if resp.double_clicked() {
+        if let Some(hp) = hover {
+            let w = to_world(&u.extra.ortho.v[ai], rect, hp);
+            match a {
+                Axis::Top => cx.actions.push(Action::Goto { x: w.0, y: w.1, height: None }),
+                _ => {
+                    if let Some(c) = cam {
+                        let mut p = c.pos;
+                        if a == Axis::Front {
+                            p[0] = w.0;
+                        } else {
+                            p[1] = w.0;
+                        }
+                        p[2] = w.1;
+                        cx.actions.push(Action::Camera { pos: Some(p), ang: None });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(id) = hovered_id {
+        if u.extra.ortho.v[ai].drag.is_none() {
+            resp.on_hover_text(format!("{}\nщелчок — выбрать, тянуть — сдвинуть; колесо — масштаб; средняя или правая кнопка — двигать вид; двойной щелчок — камеру сюда", super::overlay::title(cx.ed, cx.cat, id)));
+        }
+    }
+    let v = &mut u.extra.ortho.v[ai];
+    v.drawn = drawn;
+    v.dots = dots;
+}
+
+fn snap_off(cx: &Cx, h: f32, v: f32) -> (f32, f32) {
+    if cx.view.snap {
+        let g = cx.view.grid.max(1.0);
+        ((h / g).round() * g, (v / g).round() * g)
+    } else {
+        (h.round(), v.round())
+    }
+}
+
+fn to_screen(v: &View, rect: Rect, p: (f32, f32)) -> egui::Pos2 {
+    rect.center() + vec2((p.0 - v.center.0) * v.scale, -(p.1 - v.center.1) * v.scale)
+}
+
+fn to_world(v: &View, rect: Rect, p: egui::Pos2) -> (f32, f32) {
+    (v.center.0 + (p.x - rect.center().x) / v.scale, v.center.1 - (p.y - rect.center().y) / v.scale)
+}

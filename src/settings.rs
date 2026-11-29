@@ -1,0 +1,239 @@
+//! Editor settings: kept in `settings.json` beside the other caches (or where WF_SETTINGS points),
+//! applied to the window, camera and autosave whenever they change.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use bevy::prelude::*;
+use bevy::window::{PresentMode, PrimaryWindow};
+use serde::{Deserialize, Serialize};
+
+use crate::editor::ViewState;
+use crate::{Autosave, CamCtl, MainCam};
+
+#[derive(Resource, Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Settings {
+    /// Frames per second at most; 0 — no limit.
+    pub fps_limit: u32,
+    pub vsync: bool,
+    /// Limit while the window is not in front; 0 — same as in front.
+    pub background_fps: u32,
+    /// Camera far plane, units.
+    pub draw_distance: f32,
+    /// Trees and bushes beyond this are not drawn; 0 — all.
+    pub foliage_distance: f32,
+    pub mouse_sens: f32,
+    pub invert_y: bool,
+    /// Flying speed at start, units per second.
+    pub fly_speed: f32,
+    /// Seconds to reach full speed; 0 — at once.
+    pub fly_accel: f32,
+    pub fov: f32,
+    pub ui_scale: f32,
+    pub autosave_min: u32,
+    pub markers: bool,
+    /// Multiplier on the size of entity markers.
+    pub marker_size: f32,
+    /// Markers further than this are not drawn, units.
+    pub marker_range: f32,
+    pub legend: bool,
+    /// "default" or "hammer".
+    pub hotkeys: String,
+    /// Buttons beside the selection in the 3D view.
+    pub float_bar: bool,
+    /// Hints in the status line that follow what is going on.
+    pub hints: bool,
+    /// The guided tour was seen (finished or skipped).
+    pub tour_done: bool,
+    /// Each placed copy gets its own turn and size.
+    pub place_vary: bool,
+    /// Up to this many degrees either way.
+    pub vary_yaw: f32,
+    /// Size spread, share: 0.1 = 0.9 to 1.1.
+    pub vary_scale: f32,
+    /// A dragged thing slides over the surface under it instead of moving in the air.
+    pub surface_snap: bool,
+    /// Problem markers over the 3D view.
+    pub problem_marks: bool,
+    /// A moved or copied building takes the things inside and on it along.
+    pub take_along: bool,
+    /// The simple layout: the few everyday tools; the rest under «Ещё инструменты» and Ctrl+K.
+    pub simple: bool,
+    /// Command ids pinned to the tool strip from «Ещё инструменты».
+    pub pinned: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            fps_limit: 0,
+            vsync: true,
+            background_fps: 15,
+            draw_distance: 60000.0,
+            foliage_distance: 0.0,
+            mouse_sens: 1.0,
+            invert_y: false,
+            fly_speed: 600.0,
+            fly_accel: 0.0,
+            fov: 62.0,
+            ui_scale: 1.0,
+            autosave_min: 3,
+            markers: true,
+            marker_size: 1.0,
+            marker_range: 3500.0,
+            legend: false,
+            hotkeys: "default".into(),
+            float_bar: true,
+            hints: true,
+            tour_done: false,
+            place_vary: false,
+            vary_yaw: 180.0,
+            vary_scale: 0.1,
+            surface_snap: false,
+            problem_marks: true,
+            take_along: true,
+            simple: true,
+            pinned: Vec::new(),
+        }
+    }
+}
+
+pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
+
+pub fn file() -> PathBuf {
+    std::env::var_os("WF_SETTINGS").map(PathBuf::from).unwrap_or_else(|| crate::catalog::cache_dir().join("settings.json"))
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped()
+    }
+
+    pub fn save(&self) {
+        let f = file();
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&f, serde_json::to_string_pretty(self).unwrap_or_default());
+    }
+
+    pub fn clamped(mut self) -> Settings {
+        self.draw_distance = self.draw_distance.clamp(2000.0, 200000.0);
+        self.foliage_distance = self.foliage_distance.clamp(0.0, 30000.0);
+        self.mouse_sens = self.mouse_sens.clamp(0.1, 5.0);
+        self.fly_speed = self.fly_speed.clamp(25.0, 20000.0);
+        self.fly_accel = self.fly_accel.clamp(0.0, 2.0);
+        self.fov = self.fov.clamp(30.0, 110.0);
+        self.ui_scale = self.ui_scale.clamp(0.75, 2.0);
+        self.autosave_min = self.autosave_min.clamp(1, 60);
+        self.marker_size = self.marker_size.clamp(0.5, 2.5);
+        self.marker_range = self.marker_range.clamp(500.0, 20000.0);
+        self.background_fps = self.background_fps.min(144);
+        self.vary_yaw = self.vary_yaw.clamp(0.0, 180.0);
+        self.vary_scale = self.vary_scale.clamp(0.0, 0.5);
+        if self.hotkeys != "hammer" {
+            self.hotkeys = "default".into();
+        }
+        self
+    }
+
+    /// The whole set as JSON for the control port.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_default()
+    }
+
+    /// Fields from JSON over this set; unknown keys are an error so a typo does not pass silently.
+    pub fn merged(&self, patch: &serde_json::Map<String, serde_json::Value>) -> Result<Settings, String> {
+        let mut v = self.json();
+        let obj = v.as_object_mut().unwrap();
+        for (k, x) in patch {
+            if !obj.contains_key(k) {
+                return Err(format!("нет настройки {k}"));
+            }
+            obj.insert(k.clone(), x.clone());
+        }
+        serde_json::from_value::<Settings>(v).map(|s| s.clamped()).map_err(|e| e.to_string())
+    }
+}
+
+/// Pushes changed settings into the window, camera, view and autosave.
+pub fn apply(
+    set: Res<Settings>,
+    mut last: Local<Option<Settings>>,
+    mut win: Query<&mut Window, With<PrimaryWindow>>,
+    mut cam: Query<&mut Projection, With<MainCam>>,
+    mut view: ResMut<ViewState>,
+    mut ctl: ResMut<CamCtl>,
+    mut autosave: ResMut<Autosave>,
+) {
+    let first = last.is_none();
+    if !first && last.as_ref() == Some(&*set) {
+        return;
+    }
+    let prev = last.clone().unwrap_or_default();
+    if let Ok(mut w) = win.single_mut() {
+        let pm = if set.vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync };
+        if w.present_mode != pm {
+            w.present_mode = pm;
+        }
+    }
+    for mut p in cam.iter_mut() {
+        if let Projection::Perspective(pp) = &mut *p {
+            pp.fov = set.fov.to_radians();
+            pp.far = set.draw_distance;
+        }
+    }
+    if first || prev.foliage_distance != set.foliage_distance {
+        view.foliage_distance = set.foliage_distance;
+    }
+    if first || prev.fly_speed != set.fly_speed {
+        ctl.speed = set.fly_speed;
+    }
+    autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
+    if !first {
+        set.save();
+    }
+    *last = Some(set.clone());
+}
+
+/// Sleeps out the rest of the frame when a limit is set: in front the FPS limit, behind other windows
+/// or minimised the background one.
+pub fn limit(set: Res<Settings>, win: Query<&Window, With<PrimaryWindow>>, mut last: Local<Option<Instant>>) {
+    let focused = win.single().map(|w| w.focused).unwrap_or(true);
+    let fps = if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit };
+    let now = Instant::now();
+    if fps > 0 {
+        if let Some(t) = *last {
+            let want = Duration::from_secs_f64(1.0 / fps as f64);
+            let spent = now.duration_since(t);
+            if spent < want {
+                std::thread::sleep(want - spent);
+            }
+        }
+    }
+    *last = Some(Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_rejects_unknown() {
+        let s = Settings::default();
+        let mut m = serde_json::Map::new();
+        m.insert("fps_limt".into(), 60.into());
+        assert!(s.merged(&m).is_err());
+        let mut m = serde_json::Map::new();
+        m.insert("fov".into(), 500.0.into());
+        assert_eq!(s.merged(&m).unwrap().fov, 110.0);
+    }
+
+    #[test]
+    fn old_file_without_fields_loads() {
+        let s: Settings = serde_json::from_str(r#"{"fps_limit": 60}"#).unwrap();
+        assert_eq!(s.fps_limit, 60);
+        assert_eq!(s.fov, 62.0);
+    }
+}

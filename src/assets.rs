@@ -1,0 +1,134 @@
+//! GPU-side asset library: images, materials and models by content path, filled from [`AssetBatch`]es.
+//! Models not on the map yet are loaded on demand when they are placed or previewed.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bevy::camera::primitives::Aabb;
+use bevy::prelude::*;
+
+use crate::pick::Bvh;
+use crate::render::{self, WfMaterial, WfParams};
+use crate::scene::{self, AssetBatch, MatCpu, Mode, ModelInfo, TexRef};
+use crate::vfs::Vfs;
+
+pub struct ModelRt {
+    pub parts: Vec<(Handle<Mesh>, Aabb, Vec<Handle<WfMaterial>>)>,
+    pub info: ModelInfo,
+    pub bvh: Arc<Bvh>,
+}
+
+#[derive(Resource)]
+pub struct Lib {
+    pub vfs: Arc<Vfs>,
+    pub tex: HashMap<String, Handle<Image>>,
+    pub mats: HashMap<String, Handle<WfMaterial>>,
+    pub models: HashMap<String, ModelRt>,
+    pub checker: Handle<Image>,
+    pub white: Handle<Image>,
+    /// Plain colour materials for entity markers, by RGB.
+    pub stats: scene::Stats,
+}
+
+fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
+    let (mode, cutoff) = match m.mode {
+        Mode::Opaque => (AlphaMode::Opaque, 0.0),
+        Mode::Mask(r) => (AlphaMode::Mask(r), r),
+        Mode::Blend => (AlphaMode::Blend, 0.0),
+        Mode::Add => (AlphaMode::Add, 0.0),
+    };
+    // VMT colours are gamma-space; the shader works in linear light
+    let lin = |c: f32| c.max(0.0).powf(2.2);
+    let p = WfParams {
+        tint: Vec4::new(lin(m.tint[0]), lin(m.tint[1]), lin(m.tint[2]), m.tint[3]),
+        xf1a: Vec4::new(m.xf1[0], m.xf1[1], m.xf1[2], 0.0),
+        xf1b: Vec4::new(m.xf1[3], m.xf1[4], m.xf1[5], 0.0),
+        xf2a: Vec4::new(m.xf2[0], m.xf2[1], m.xf2[2], 0.0),
+        xf2b: Vec4::new(m.xf2[3], m.xf2[4], m.xf2[5], 0.0),
+        flags: Vec4::new(cutoff, if textured { 1.0 } else { 0.0 }, if two { 1.0 } else { 0.0 }, 0.0),
+    };
+    (p, mode)
+}
+
+impl Lib {
+    pub fn new(vfs: Arc<Vfs>, images: &mut Assets<Image>, _meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) -> Lib {
+        let white = images.add({
+            let mut i = Image::new(
+                bevy::render::render_resource::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                bevy::render::render_resource::TextureDimension::D2,
+                vec![255, 255, 255, 255],
+                bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+                bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            );
+            i.sampler = render::sampler();
+            i
+        });
+        let checker = images.add(render::make_image(scene::checker()));
+        let mut lib = Lib {
+            vfs,
+            tex: HashMap::new(),
+            mats: HashMap::new(),
+            models: HashMap::new(),
+            checker,
+            white,
+            stats: scene::Stats::default(),
+        };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT };
+        let h = lib.make_mat(&missing, mats);
+        lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
+        lib
+    }
+
+    fn make_mat(&self, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+        let (tex1, textured) = match &m.tex1 {
+            TexRef::Path(p) => (self.tex.get(p).cloned().unwrap_or_else(|| self.checker.clone()), true),
+            TexRef::Checker => (self.checker.clone(), true),
+            TexRef::White => (self.white.clone(), false),
+        };
+        let tex2 = m.tex2.as_ref().and_then(|p| self.tex.get(p).cloned());
+        let (p, mode) = params(m, textured, tex2.is_some());
+        mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), mode })
+    }
+
+    pub fn have_mats(&self) -> HashSet<String> {
+        self.mats.keys().cloned().collect()
+    }
+
+    pub fn have_tex(&self) -> HashSet<String> {
+        self.tex.keys().cloned().collect()
+    }
+
+    pub fn upload(&mut self, batch: AssetBatch, images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) {
+        for (p, t) in batch.textures {
+            let h = images.add(render::make_image(t));
+            self.tex.insert(p, h);
+        }
+        for (name, m) in &batch.materials {
+            let h = self.make_mat(m, mats);
+            self.mats.insert(name.clone(), h);
+        }
+        for (path, entry) in batch.models {
+            let mut parts = Vec::new();
+            for (mesh, mat_names) in entry.parts {
+                let (mesh, aabb) = render::make_mesh(mesh);
+                let handles: Vec<Handle<WfMaterial>> = mat_names
+                    .iter()
+                    .map(|n| self.mats.get(n).cloned().unwrap_or_else(|| self.mats[scene::MISSING_MODEL_MAT].clone()))
+                    .collect();
+                parts.push((meshes.add(mesh), aabb, handles));
+            }
+            self.models.insert(path, ModelRt { parts, info: entry.info, bvh: entry.bvh });
+        }
+    }
+
+    /// Loads models that are not in the library yet, on the calling thread.
+    pub fn ensure(&mut self, paths: &[String], images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) {
+        let need: Vec<String> = paths.iter().filter(|p| !self.models.contains_key(*p)).cloned().collect();
+        if need.is_empty() {
+            return;
+        }
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&self.vfs, &need, &[], &self.have_mats(), &self.have_tex(), None, &mut st);
+        self.upload(batch, images, meshes, mats);
+    }
+}

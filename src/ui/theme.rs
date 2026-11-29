@@ -1,0 +1,263 @@
+//! Look of the interface: colours, spacing and the few widgets every panel uses.
+
+use std::sync::Arc;
+
+use bevy_egui::egui::{self, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, Ui, vec2};
+
+use crate::icons::{self, Icon, IconSet};
+
+pub const BG: Color32 = Color32::from_rgb(24, 25, 28);
+pub const PANEL: Color32 = Color32::from_rgb(29, 31, 34);
+pub const SURFACE: Color32 = Color32::from_rgb(36, 38, 42);
+pub const SURFACE_HI: Color32 = Color32::from_rgb(45, 48, 53);
+pub const LINE: Color32 = Color32::from_rgb(52, 55, 61);
+pub const TEXT: Color32 = Color32::from_rgb(222, 222, 218);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(150, 151, 150);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(105, 107, 108);
+/// The one accent: selection, the active tool, switched-on chips.
+pub const ACCENT: Color32 = Color32::from_rgb(226, 176, 92);
+pub const ACCENT_BG: Color32 = Color32::from_rgb(68, 56, 36);
+pub const WARN: Color32 = Color32::from_rgb(230, 160, 80);
+pub const ERROR: Color32 = Color32::from_rgb(232, 110, 100);
+pub const AXIS: [Color32; 3] = [Color32::from_rgb(226, 104, 96), Color32::from_rgb(134, 190, 104), Color32::from_rgb(98, 150, 230)];
+
+pub const GAP: f32 = 8.0;
+pub const RADIUS: u8 = 5;
+
+pub fn setup(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("fira".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/FiraSans-Regular.ttf"))));
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(fam).or_default().insert(0, "fira".into());
+    }
+    ctx.set_fonts(fonts);
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = SURFACE;
+    v.window_stroke = Stroke::new(1.0, LINE);
+    v.window_corner_radius = CornerRadius::same(8);
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.extreme_bg_color = BG;
+    v.faint_bg_color = SURFACE;
+    v.selection.bg_fill = ACCENT_BG;
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.override_text_color = Some(TEXT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    v.widgets.inactive.bg_fill = SURFACE_HI;
+    v.widgets.inactive.weak_bg_fill = SURFACE;
+    v.widgets.hovered.bg_fill = Color32::from_rgb(56, 59, 65);
+    v.widgets.hovered.weak_bg_fill = SURFACE_HI;
+    v.widgets.active.bg_fill = ACCENT_BG;
+    v.widgets.active.weak_bg_fill = ACCENT_BG;
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.corner_radius = CornerRadius::same(RADIUS);
+    }
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(78, 82, 90));
+    v.slider_trailing_fill = true;
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = vec2(6.0, 6.0);
+        s.spacing.button_padding = vec2(8.0, 4.0);
+        s.spacing.interact_size.y = 24.0;
+        s.spacing.window_margin = egui::Margin::same(12);
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
+        s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
+        s.text_styles.insert(egui::TextStyle::Heading, FontId::proportional(17.0));
+    });
+}
+
+pub fn dim(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).color(TEXT_DIM).size(12.5)
+}
+
+pub fn faint(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).color(TEXT_FAINT).size(12.0)
+}
+
+/// Small capitals over a block of controls.
+pub fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(GAP * 0.5);
+    ui.label(egui::RichText::new(title.to_uppercase()).size(11.0).color(TEXT_FAINT).extra_letter_spacing(0.8));
+}
+
+/// Thin line between blocks, with breathing room.
+pub fn rule(ui: &mut Ui) {
+    ui.add_space(GAP * 0.5);
+    let r = ui.available_rect_before_wrap();
+    let y = r.top();
+    ui.painter().hline(r.left()..=r.right(), y, Stroke::new(1.0, LINE));
+    ui.add_space(GAP * 0.5 + 1.0);
+}
+
+/// Square icon button; the tooltip says what it does and its key.
+pub fn icon_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool) -> Response {
+    icon_button_sized(ui, set, icon, tip, active, enabled, 28.0)
+}
+
+/// Remembers where a widget was this frame, so the checks over the control port can aim the mouse at it.
+pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects")).push((name.into(), r)));
+}
+
+pub fn take_marks(ctx: &egui::Context) -> Vec<(String, Rect)> {
+    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects"))))
+}
+
+pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
+    let hovered = resp.hovered() && enabled;
+    let bg = if active {
+        ACCENT_BG
+    } else if hovered {
+        SURFACE_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        TEXT_FAINT.gamma_multiply(0.7)
+    } else if active {
+        ACCENT
+    } else if hovered {
+        TEXT
+    } else {
+        Color32::from_gray(190)
+    };
+    ui.painter().rect_filled(rect, RADIUS, bg);
+    let isz = (size * 0.62).round();
+    let ir = Rect::from_center_size(rect.center(), vec2(isz, isz));
+    if !icons::paint(ui.painter(), ir, icon, fg, set) {
+        // ids without art: their first letters
+        let t: String = icon.meaning().chars().take(2).collect();
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t, FontId::proportional(12.0), fg);
+    }
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+}
+
+/// Icon with a caption under it, for the tool strip.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, h: f32) -> bool {
+    let size = vec2(ui.available_width(), h);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    mark(ui.ctx(), format!("tool:{label}"), rect);
+    let bg = if active {
+        ACCENT_BG
+    } else if resp.hovered() && enabled {
+        SURFACE_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        TEXT_FAINT.gamma_multiply(0.7)
+    } else if active {
+        ACCENT
+    } else {
+        Color32::from_gray(205)
+    };
+    ui.painter().rect_filled(rect.shrink2(vec2(4.0, 1.0)), RADIUS, bg);
+    if active {
+        let bar = Rect::from_min_size(rect.left_top() + vec2(4.0, 10.0), vec2(2.5, rect.height() - 20.0));
+        ui.painter().rect_filled(bar, 1, ACCENT);
+    }
+    let big = h >= 56.0;
+    let isz = if big { 28.0 } else { 24.0 };
+    let ir = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + isz / 2.0 + if big { 2.0 } else { 1.0 }), vec2(isz, isz));
+    icons::paint(ui.painter(), ir, icon, fg, set);
+    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, label, FontId::proportional(if big { 12.5 } else { 11.5 }), fg);
+    let resp = if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) };
+    enabled && resp.clicked()
+}
+
+/// Rounded chip that switches on and off; an icon goes in front when it has art.
+pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool) -> Response {
+    let font = FontId::proportional(12.5);
+    let label = match count {
+        Some(n) => format!("{text}  {n}"),
+        None => text.to_string(),
+    };
+    let galley = ui.painter().layout_no_wrap(label, font, if on { TEXT } else { Color32::from_gray(195) });
+    let has_icon = icon.is_some_and(|i| icons::has_art(i, set));
+    let w = galley.size().x + 18.0 + if has_icon { 18.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    let bg = if on {
+        ACCENT_BG
+    } else if resp.hovered() {
+        SURFACE_HI
+    } else {
+        SURFACE
+    };
+    ui.painter().rect(rect, 12, bg, Stroke::new(1.0, if on { ACCENT.gamma_multiply(0.7) } else { LINE }), egui::StrokeKind::Inside);
+    let mut x = rect.left() + 9.0;
+    if let (true, Some(i)) = (has_icon, icon) {
+        let ir = Rect::from_center_size(egui::pos2(x + 7.0, rect.center().y), vec2(14.0, 14.0));
+        icons::paint(ui.painter(), ir, i, if on { ACCENT } else { TEXT_DIM }, set);
+        x += 18.0;
+    }
+    ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    resp
+}
+
+/// Segmented switch: icon + text pieces side by side; returns the clicked index.
+pub fn segmented(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)], current: usize) -> Option<usize> {
+    let mut out = None;
+    let h = 28.0;
+    let font = FontId::proportional(13.0);
+    let widths: Vec<f32> = items.iter().map(|(_, t, _)| ui.painter().layout_no_wrap(t.to_string(), font.clone(), TEXT).size().x + 40.0).collect();
+    let total: f32 = widths.iter().sum();
+    let (rect, _) = ui.allocate_exact_size(vec2(total, h), Sense::hover());
+    ui.painter().rect(rect, RADIUS, SURFACE, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let mut x = rect.left();
+    for (k, ((icon, text, tip), w)) in items.iter().zip(widths).enumerate() {
+        let r = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, h));
+        let resp = ui.interact(r, ui.id().with(("seg", k, *text)), Sense::click()).on_hover_text(*tip);
+        let on = k == current;
+        if on {
+            ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, ACCENT_BG);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, SURFACE_HI);
+        }
+        let fg = if on { ACCENT } else { Color32::from_gray(190) };
+        icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(r.left() + 17.0, r.center().y), vec2(15.0, 15.0)), *icon, fg, set);
+        ui.painter().text(egui::pos2(r.left() + 30.0, r.center().y), egui::Align2::LEFT_CENTER, *text, font.clone(), if on { TEXT } else { Color32::from_gray(190) });
+        if resp.clicked() {
+            out = Some(k);
+        }
+        x += w;
+    }
+    out
+}
+
+/// One row of three numbers with axis-coloured letters. True when a value was committed.
+pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], speed: f64, suffix: &str) -> bool {
+    let mut commit = false;
+    ui.horizontal(|ui| {
+        ui.add_sized([62.0, 22.0], egui::Label::new(egui::RichText::new(label).color(TEXT_DIM).size(12.5)));
+        // label, three letters and the gaps between seven items must fit, or the panel grows every frame
+        let gap = ui.spacing().item_spacing.x;
+        let w = ((ui.available_width() - 3.0 * 14.0 - 6.0 * gap) / 3.0).floor().max(40.0);
+        for k in 0..3 {
+            let (r, _) = ui.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letters[k], FontId::proportional(12.5), AXIS[k]);
+            let resp = ui.add_sized([w, 22.0], egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix));
+            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                commit = true;
+            }
+        }
+    });
+    commit
+}
+
+/// Small coloured square, as a swatch.
+pub fn swatch(ui: &mut Ui, c: Color32, size: f32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    ui.painter().rect(r, 3, c, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    resp
+}
+
+/// Rounded icon disc in an entity's colour, for the card header and the hover label.
+pub fn ent_badge(p: &egui::Painter, set: &IconSet, center: egui::Pos2, size: f32, icon: Icon, tint: Color32) {
+    p.circle_filled(center, size * 0.5, Color32::from_black_alpha(150));
+    p.circle_stroke(center, size * 0.5, Stroke::new(1.0, tint.gamma_multiply(0.5)));
+    icons::paint(p, Rect::from_center_size(center, vec2(size * 0.62, size * 0.62)), icon, tint, set);
+}

@@ -1,0 +1,1711 @@
+//! Brushes in the editor: picking, selection, whole structures, and the edits on them (move, turn,
+//! copy, delete, hide, set down). A brush that is selected or edited is drawn on its own; the merged
+//! chunk it came from is rebuilt without it. Displacements stay read-only.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+
+use bevy::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, ActionResult};
+use crate::assets::Lib;
+use crate::brushedit::{self, Rigid};
+use crate::doc::{Ent, SolidOwner};
+use crate::editor::{self, Editor, Ents, Selection, ViewState, WorldPart};
+use crate::layers;
+use crate::pick::Bvh;
+use crate::render::{self, WfMaterial};
+use crate::scene::{self, Acc, BrushCtx, BrushSet, ChunkKey, SolidGeo, to_bevy32, to_source};
+
+/// A chunk mesh of the merged world, by its key.
+#[derive(Component)]
+pub struct WorldChunk(pub ChunkKey);
+
+/// A brush drawn on its own.
+#[derive(Component)]
+pub struct BrushLive;
+
+/// Brushes bigger than this across are ground shells and slabs: never part of a structure.
+const HUGE: f64 = 1500.0;
+/// Boxes this close count as touching.
+const TOUCH: f64 = 1.0;
+/// How far the structure search reaches from the clicked brush, by step of [ and ].
+pub const REACH: [f64; 9] = [0.0, 256.0, 512.0, 768.0, 1024.0, 1536.0, 2048.0, 3072.0, f64::INFINITY];
+pub const REACH_DEFAULT: usize = 3;
+/// A first pick that would take more brushes than this steps the reach down (not below 256): a hall of
+/// a dungeon, not the whole dungeon. [ and ] still go anywhere.
+const FIRST_PICK_MAX: usize = 120;
+/// A point entity this close to a brush of the structure goes with it.
+const CARRY_MARGIN: f64 = 8.0;
+/// A structure's bottom this far above the ground under it all round is hanging; this deep is sunk.
+const HANG_GAP: f64 = 4.0;
+const SINK_DEPTH: f64 = 48.0;
+/// Classes that belong to the whole map, never to a building.
+const GLOBAL_CLASSES: &[&str] = &["light_environment", "env_sun", "shadow_control", "env_fog_controller", "env_skypaint", "env_tonemap_controller", "sky_camera", "env_wind", "info_player_start"];
+
+pub struct Info {
+    pub geo: SolidGeo,
+    pub owner: SolidOwner,
+    pub key: brushedit::SolidKey,
+    /// Current faces when they differ from the file's; the file's are in `Brushes::orig`.
+    cur: Option<Vec<(ChunkKey, Acc)>>,
+}
+
+impl Info {
+    pub fn huge(&self) -> bool {
+        (0..3).any(|k| self.geo.hi[k] - self.geo.lo[k] > HUGE)
+    }
+}
+
+/// A brush record of the edits file that found nothing in this generation.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Stale {
+    pub id: String,
+    pub op: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub missing: Vec<Miss>,
+    #[serde(default)]
+    pub transform: Option<TfRec>,
+    #[serde(default)]
+    pub solid: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Miss {
+    pub hash: String,
+    pub center: [f64; 3],
+    pub size: [f64; 3],
+    pub target: [f64; 3],
+    #[serde(default)]
+    pub mats: Vec<String>,
+    #[serde(default)]
+    pub sides: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct TfRec {
+    pub r: [[f64; 3]; 3],
+    pub t: [f64; 3],
+    #[serde(default = "yes")]
+    pub lock: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl TfRec {
+    fn rigid(&self) -> Rigid {
+        Rigid { r: self.r, t: self.t, lock: self.lock }
+    }
+}
+
+#[derive(Resource)]
+pub struct Brushes {
+    pub info: HashMap<u64, Info>,
+    ctx: BrushCtx,
+    orig: HashMap<u64, Vec<(ChunkKey, Acc)>>,
+    chunks: HashMap<ChunkKey, (Entity, Vec<u64>)>,
+    detached: HashSet<u64>,
+    live: HashMap<u64, Entity>,
+    dirty_chunks: HashSet<ChunkKey>,
+    static_tris: Arc<Vec<[Vec3; 3]>>,
+    terrain: Option<Arc<Bvh>>,
+    terrain_job: Option<Mutex<mpsc::Receiver<Bvh>>>,
+    bvh_job: Option<Mutex<mpsc::Receiver<Bvh>>>,
+    bvh_dirty: bool,
+    adj: Option<HashMap<u64, Vec<u64>>>,
+    pub hidden: HashSet<u64>,
+    /// Structures moved this session, for the height check.
+    moved: Vec<Vec<u64>>,
+    pub stale: Vec<Stale>,
+    /// Records (or rec:hash) to drop on the next save.
+    pub forget: Vec<String>,
+    pub rev: u64,
+}
+
+#[derive(Resource, Default)]
+pub struct BrushSel {
+    pub ids: BTreeSet<u64>,
+    pub seed: Option<u64>,
+    /// Index into REACH; none for brushes picked one by one.
+    pub reach: Option<usize>,
+    pub take_along: bool,
+    pub carried: Vec<u64>,
+    pub name: Option<String>,
+    pub split_next: bool,
+    last_click: Option<(Instant, u64)>,
+    drag: Option<(Transform, Vec<(Entity, Transform)>)>,
+}
+
+/// What the interface shows about brushes; rebuilt when they change.
+#[derive(Resource, Default, Clone)]
+pub struct BrushView {
+    pub count: usize,
+    pub structure: bool,
+    pub reach: Option<usize>,
+    pub carried: usize,
+    pub take_along: bool,
+    pub name: Option<String>,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    pub mats: Vec<(String, usize)>,
+    pub owners: String,
+    pub height: Option<Height>,
+    pub names: Vec<(String, usize, usize)>,
+    pub problems: Vec<BProblem>,
+    pub ghosts: Vec<([f64; 3], [f64; 3])>,
+    pub boxes: Vec<([f64; 3], [f64; 3])>,
+    pub hidden: usize,
+    pub split_next: bool,
+    pub forget: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Height {
+    /// Smallest and largest bottom-minus-ground under the footprint.
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Height {
+    pub fn text(&self) -> String {
+        if self.min > HANG_GAP {
+            format!("висит: низ выше земли на {:.0}–{:.0} ед.", self.min, self.max)
+        } else if -self.min > SINK_DEPTH {
+            format!("утоплена: до {:.0} ед. в земле", -self.min)
+        } else {
+            format!("стоит на земле (от {:+.0} до {:+.0} ед.)", self.min, self.max)
+        }
+    }
+
+    pub fn bad(&self) -> bool {
+        self.min > HANG_GAP || -self.min > SINK_DEPTH
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum BKind {
+    Stale,
+    Height,
+}
+
+#[derive(Clone, Debug)]
+pub struct BProblem {
+    pub kind: BKind,
+    /// Record id for stale ones, the first brush for height ones.
+    pub key: String,
+    pub text: String,
+    pub ids: Vec<u64>,
+    pub at: [f64; 3],
+    pub can_apply: bool,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BrushReq {
+    pub op: String,
+    #[serde(default)]
+    pub brush: Option<u64>,
+    #[serde(default)]
+    pub ids: Option<Vec<u64>>,
+    /// Source origin and direction of a pick ray.
+    #[serde(default)]
+    pub ray: Option<[f32; 6]>,
+    /// A Source point: the smallest brush around it.
+    #[serde(default)]
+    pub at: Option<[f64; 3]>,
+    #[serde(default)]
+    pub add: bool,
+    #[serde(default)]
+    pub structure: bool,
+    #[serde(default)]
+    pub delta: Option<[f64; 3]>,
+    #[serde(default)]
+    pub deg: Option<f64>,
+    #[serde(default)]
+    pub pivot: Option<[f64; 3]>,
+    #[serde(default)]
+    pub r: Option<[[f64; 3]; 3]>,
+    #[serde(default)]
+    pub t: Option<[f64; 3]>,
+    #[serde(default)]
+    pub lock: Option<bool>,
+    #[serde(default)]
+    pub on: Option<bool>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub rec: Option<String>,
+    #[serde(default)]
+    pub reach: Option<usize>,
+}
+
+pub fn add(app: &mut App) {
+    app.init_resource::<BrushSel>().init_resource::<BrushView>().add_systems(Update, (update, draw));
+}
+
+// ------------------------------------------------------------------------------------------ set-up
+
+/// After the map is on screen: the brush index, the chunk entities and the stale records.
+pub fn install(world: &mut World, set: BrushSet) {
+    let BrushSet { ctx, pieces, static_tris, geo } = set;
+    let mut chunks: HashMap<ChunkKey, (Entity, Vec<u64>)> = {
+        let mut q = world.query::<(Entity, &WorldChunk)>();
+        q.iter(world).map(|(e, c)| (c.0.clone(), (e, Vec::new()))).collect()
+    };
+    let mut orig = HashMap::new();
+    for (id, v) in pieces {
+        for (k, _) in &v {
+            if let Some(c) = chunks.get_mut(k) {
+                c.1.push(id);
+            }
+        }
+        orig.insert(id, v);
+    }
+    let info: HashMap<u64, Info> = {
+        let ed = world.resource::<Editor>();
+        geo.into_iter()
+            .filter_map(|g| {
+                let text = ed.doc.solid(g.id)?;
+                let owner = ed.doc.solid_owner(g.id)?.clone();
+                Some((g.id, Info { key: brushedit::key(text), geo: g, owner, cur: None }))
+            })
+            .collect()
+    };
+    let static_tris = Arc::new(static_tris);
+    let (tx, rx) = mpsc::channel();
+    let st = static_tris.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(Bvh::new(st.as_ref().clone()));
+    });
+    let stale = read_stale(world);
+    if !stale.is_empty() {
+        crate::wlog!("правки брашей без своего браша: {}", stale.len());
+    }
+    world.insert_resource(Brushes {
+        info,
+        ctx,
+        orig,
+        chunks,
+        detached: HashSet::new(),
+        live: HashMap::new(),
+        dirty_chunks: HashSet::new(),
+        static_tris,
+        terrain: None,
+        terrain_job: Some(Mutex::new(rx)),
+        bvh_job: None,
+        bvh_dirty: false,
+        adj: None,
+        hidden: HashSet::new(),
+        moved: Vec::new(),
+        stale,
+        forget: Vec::new(),
+        rev: 1,
+    });
+    let take = world.resource::<crate::settings::Settings>().take_along;
+    *world.resource_mut::<BrushSel>() = BrushSel { take_along: take, ..Default::default() };
+}
+
+fn read_stale(world: &World) -> Vec<Stale> {
+    let paths = &world.resource::<crate::AppPaths>().0;
+    let ed = world.resource::<Editor>();
+    let same = match (ed.doc.path.canonicalize(), paths.edit_vmf().canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        return Vec::new();
+    }
+    let p = paths.edit_dir.join(".snapshot.json");
+    let Ok(t) = std::fs::read_to_string(&p) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
+    v.get("_stale").and_then(|s| serde_json::from_value::<Vec<Stale>>(s.clone()).ok()).unwrap_or_default()
+}
+
+// ------------------------------------------------------------------------------------------ geometry
+
+fn src_box_dist(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> f64 {
+    let mut d = 0.0;
+    for k in 0..3 {
+        let e = (lo[k] - p[k]).max(0.0).max(p[k] - hi[k]);
+        d += e * e;
+    }
+    d.sqrt()
+}
+
+fn boxes_touch(a: &SolidGeo, b: &SolidGeo) -> bool {
+    (0..3).all(|k| a.lo[k] <= b.hi[k] + TOUCH && b.lo[k] <= a.hi[k] + TOUCH)
+}
+
+/// Entry distance of a ray into a convex brush, Source units; none when it misses.
+fn convex_ray(planes: &[([f64; 3], f64)], o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let mut t0 = f64::MIN;
+    let mut t1 = f64::MAX;
+    for (n, dist) in planes {
+        let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+        let num = dist - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2]);
+        if den.abs() < 1e-12 {
+            if num < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = num / den;
+        if den < 0.0 {
+            t0 = t0.max(t);
+        } else {
+            t1 = t1.min(t);
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    (t1 >= 0.0 && planes.len() >= 4).then_some(t0.max(0.0))
+}
+
+fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
+    let mut t0 = 0.0f64;
+    let mut t1 = f64::MAX;
+    for k in 0..3 {
+        if d[k].abs() < 1e-12 {
+            if o[k] < lo[k] || o[k] > hi[k] {
+                return None;
+            }
+            continue;
+        }
+        let a = (lo[k] - o[k]) / d[k];
+        let b = (hi[k] - o[k]) / d[k];
+        t0 = t0.max(a.min(b));
+        t1 = t1.min(a.max(b));
+        if t0 > t1 {
+            return None;
+        }
+    }
+    Some(t0)
+}
+
+impl Brushes {
+    fn pickable(&self, id: u64) -> bool {
+        self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id))
+    }
+
+    /// The nearest pickable brush on a Source ray.
+    pub fn ray(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool) -> Option<(u64, f64)> {
+        let mut best: Option<(u64, f64)> = None;
+        for (id, i) in &self.info {
+            if skip.contains(id) || i.geo.disp || self.hidden.contains(id) || (!any_kind && i.geo.tools) {
+                continue;
+            }
+            let Some(t0) = slab(o, d, i.geo.lo, i.geo.hi) else { continue };
+            if best.is_some_and(|b| t0 > b.1) {
+                continue;
+            }
+            if let Some(t) = convex_ray(&i.geo.planes, o, d) {
+                if best.is_none_or(|b| t < b.1) {
+                    best = Some((*id, t));
+                }
+            }
+        }
+        best
+    }
+
+    fn adjacency(&mut self) -> &HashMap<u64, Vec<u64>> {
+        if self.adj.is_none() {
+            let g = 512.0;
+            let mut grid: HashMap<(i64, i64), Vec<u64>> = HashMap::new();
+            for (id, i) in &self.info {
+                if i.geo.disp || i.huge() {
+                    continue;
+                }
+                for x in (i.geo.lo[0] / g).floor() as i64..=(i.geo.hi[0] / g).floor() as i64 {
+                    for y in (i.geo.lo[1] / g).floor() as i64..=(i.geo.hi[1] / g).floor() as i64 {
+                        grid.entry((x, y)).or_default().push(*id);
+                    }
+                }
+            }
+            let mut adj: HashMap<u64, Vec<u64>> = HashMap::new();
+            for cell in grid.values() {
+                for (a, ia) in cell.iter().enumerate() {
+                    for ib in &cell[a + 1..] {
+                        if boxes_touch(&self.info[ia].geo, &self.info[ib].geo) {
+                            adj.entry(*ia).or_default().push(*ib);
+                            adj.entry(*ib).or_default().push(*ia);
+                        }
+                    }
+                }
+            }
+            for v in adj.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+            self.adj = Some(adj);
+        }
+        self.adj.as_ref().unwrap()
+    }
+
+    /// The touching brushes around `seed` within `reach` of its centre, the hidden ones left out.
+    pub fn structure(&mut self, seed: u64, reach: f64, cut: &HashSet<u64>) -> Vec<u64> {
+        let Some(s) = self.info.get(&seed) else { return vec![] };
+        let c = [(s.geo.lo[0] + s.geo.hi[0]) / 2.0, (s.geo.lo[1] + s.geo.hi[1]) / 2.0, (s.geo.lo[2] + s.geo.hi[2]) / 2.0];
+        if s.huge() || reach <= 0.0 {
+            return vec![seed];
+        }
+        let hidden = self.hidden.clone();
+        let adj = self.adjacency().clone();
+        let mut seen: BTreeSet<u64> = BTreeSet::from([seed]);
+        let mut todo = vec![seed];
+        while let Some(a) = todo.pop() {
+            for b in adj.get(&a).into_iter().flatten() {
+                if seen.contains(b) || cut.contains(b) || hidden.contains(b) {
+                    continue;
+                }
+                let i = &self.info[b];
+                if src_box_dist(i.geo.lo, i.geo.hi, c) <= reach {
+                    seen.insert(*b);
+                    todo.push(*b);
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    fn bounds(&self, ids: &BTreeSet<u64>) -> Option<([f64; 3], [f64; 3])> {
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for id in ids {
+            let Some(i) = self.info.get(id) else { continue };
+            for k in 0..3 {
+                lo[k] = lo[k].min(i.geo.lo[k]);
+                hi[k] = hi[k].max(i.geo.hi[k]);
+            }
+        }
+        (lo[0] <= hi[0]).then_some((lo, hi))
+    }
+
+    fn faces(&self, id: u64) -> Option<&Vec<(ChunkKey, Acc)>> {
+        self.info.get(&id)?.cur.as_ref().or_else(|| self.orig.get(&id))
+    }
+
+    /// Height of the ground (terrain, then other brushes) under a Source point, looking down from `top`.
+    fn ground_z(&self, x: f64, y: f64, top: f64, skip: &HashSet<u64>) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        if let Some(t) = &self.terrain {
+            let o = Vec3::from_array(to_bevy32([x as f32, y as f32, top as f32]));
+            if let Some(h) = t.ray(o, Vec3::NEG_Y, 1e6) {
+                best = Some(top - h.t as f64);
+            }
+        }
+        if let Some((_, t)) = self.ray([x, y, top], [0.0, 0.0, -1.0], skip, false) {
+            let z = top - t;
+            best = Some(best.map_or(z, |b: f64| b.max(z)));
+        }
+        best
+    }
+
+    /// Bottom of the brushes against the ground under their lowest layer.
+    pub fn height(&self, ids: &BTreeSet<u64>) -> Option<Height> {
+        let (lo, hi) = self.bounds(ids)?;
+        let bottom = lo[2];
+        let skip: HashSet<u64> = ids.iter().copied().collect();
+        let top = hi[2].max(bottom + 256.0) + 64.0;
+        let mut diffs = Vec::new();
+        for id in ids {
+            let i = &self.info[id];
+            if i.geo.lo[2] > bottom + 8.0 || i.geo.tools {
+                continue;
+            }
+            for fx in [0.1, 0.5, 0.9] {
+                for fy in [0.1, 0.5, 0.9] {
+                    let x = i.geo.lo[0] + (i.geo.hi[0] - i.geo.lo[0]) * fx;
+                    let y = i.geo.lo[1] + (i.geo.hi[1] - i.geo.lo[1]) * fy;
+                    if let Some(g) = self.ground_z(x, y, top, &skip) {
+                        diffs.push(bottom - g);
+                    }
+                }
+            }
+        }
+        if diffs.is_empty() {
+            return None;
+        }
+        let min = diffs.iter().copied().fold(f64::MAX, f64::min);
+        let max = diffs.iter().copied().fold(f64::MIN, f64::max);
+        Some(Height { min, max })
+    }
+}
+
+// ------------------------------------------------------------------------------------------ drawing
+
+fn live_mesh(b: &Brushes, id: u64) -> Vec<(String, Acc)> {
+    let mut by: BTreeMap<String, Acc> = BTreeMap::new();
+    for (k, a) in b.faces(id).into_iter().flatten() {
+        by.entry(k.0.clone()).or_default().append(a);
+    }
+    by.into_iter().collect()
+}
+
+fn respawn(world: &mut World, id: u64) {
+    if let Some(e) = world.resource_mut::<Brushes>().live.remove(&id) {
+        if let Ok(e) = world.get_entity_mut(e) {
+            e.despawn();
+        }
+    }
+    let parts = {
+        let b = world.resource::<Brushes>();
+        if b.hidden.contains(&id) || !b.info.contains_key(&id) {
+            return;
+        }
+        live_mesh(b, id)
+    };
+    let root = world.spawn((Transform::IDENTITY, Visibility::Inherited, BrushLive)).id();
+    for (mat, acc) in parts {
+        let Some(m) = world.resource::<Lib>().mats.get(&mat).cloned() else { continue };
+        let (mesh, aabb) = render::make_mesh(acc.into_mesh(false));
+        let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root)));
+    }
+    world.resource_mut::<Brushes>().live.insert(id, root);
+}
+
+/// Takes brushes out of their merged chunks and draws them on their own.
+fn detach(world: &mut World, ids: &[u64]) {
+    let fresh: Vec<u64> = {
+        let mut b = world.resource_mut::<Brushes>();
+        let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
+        for id in &fresh {
+            b.detached.insert(*id);
+            let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+            b.dirty_chunks.extend(keys);
+        }
+        fresh
+    };
+    for id in fresh {
+        respawn(world, id);
+    }
+}
+
+fn rebuild_chunks(world: &mut World) {
+    let keys: Vec<ChunkKey> = world.resource_mut::<Brushes>().dirty_chunks.drain().collect();
+    for k in keys {
+        let (ent, acc) = {
+            let b = world.resource::<Brushes>();
+            let Some((ent, members)) = b.chunks.get(&k) else { continue };
+            let mut acc = Acc::default();
+            for m in members {
+                if b.detached.contains(m) {
+                    continue;
+                }
+                for (kk, a) in b.orig.get(m).into_iter().flatten() {
+                    if *kk == k {
+                        acc.append(a);
+                    }
+                }
+            }
+            (*ent, acc)
+        };
+        let (mesh, aabb) = render::make_mesh(acc.into_mesh(k.3));
+        let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        if let Ok(mut e) = world.get_entity_mut(ent) {
+            e.insert((Mesh3d(h), aabb));
+        }
+    }
+}
+
+fn start_bvh(b: &mut Brushes) {
+    let mut tris: Vec<[Vec3; 3]> = b.static_tris.as_ref().clone();
+    for (id, i) in &b.info {
+        if i.geo.disp || b.hidden.contains(id) {
+            continue;
+        }
+        for (k, a) in b.faces(*id).into_iter().flatten() {
+            if b.ctx.blend.contains(&k.0) {
+                continue;
+            }
+            for t in a.idx.chunks_exact(3) {
+                tris.push([Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])]);
+            }
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Bvh::new(tris));
+    });
+    b.bvh_job = Some(Mutex::new(rx));
+    b.bvh_dirty = false;
+}
+
+/// After the document's brushes changed: their index, their drawing, the picking mesh and names.
+pub fn changed(world: &mut World, ids: &[u64]) {
+    if !world.contains_resource::<Brushes>() {
+        return;
+    }
+    let states: Vec<(u64, Option<String>, Option<SolidOwner>)> = {
+        let ed = world.resource::<Editor>();
+        ids.iter().map(|id| (*id, ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned())).collect()
+    };
+    let mut renames: Vec<(String, String)> = Vec::new();
+    {
+        let mut b = world.resource_mut::<Brushes>();
+        let ctx = b.ctx.clone();
+        for (id, text, owner) in &states {
+            let old = b.info.get(id).map(|i| i.key.hash.clone());
+            match (text, owner) {
+                (Some(t), Some(o)) => {
+                    let Some(solid) = brushedit::parse(t) else { continue };
+                    let geo = scene::solid_geo(&solid);
+                    let mut map = HashMap::new();
+                    scene::mesh_solid(&solid, &ctx, &mut map, &mut scene::MeshCount::default());
+                    let mut v: Vec<(ChunkKey, Acc)> = map.into_iter().collect();
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    let key = brushedit::key(t);
+                    if let Some(o) = &old {
+                        if *o != key.hash {
+                            renames.push((o.clone(), key.hash.clone()));
+                        }
+                    }
+                    b.info.insert(*id, Info { geo, owner: o.clone(), key, cur: Some(v) });
+                }
+                _ => {
+                    b.info.remove(id);
+                }
+            }
+        }
+        b.adj = None;
+        b.bvh_dirty = true;
+        b.rev += 1;
+    }
+    let live: Vec<u64> = ids.to_vec();
+    detach(world, &live);
+    for id in &live {
+        respawn(world, *id);
+    }
+    if !renames.is_empty() {
+        if let Some(mut cat) = world.get_resource_mut::<crate::catalog::Catalog>() {
+            let mut touched = false;
+            for list in cat.structures.values_mut() {
+                for h in list.iter_mut() {
+                    if let Some((_, n)) = renames.iter().find(|(o, _)| o == h) {
+                        *h = n.clone();
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                cat.save_prefs();
+            }
+        }
+    }
+    let alive: Vec<u64> = {
+        let b = world.resource::<Brushes>();
+        world.resource::<BrushSel>().ids.iter().copied().filter(|id| b.info.contains_key(id)).collect()
+    };
+    world.resource_mut::<BrushSel>().ids = alive.into_iter().collect();
+    refresh_boxes(world);
+}
+
+fn refresh_boxes(world: &mut World) {
+    let v: Vec<([f32; 3], [f32; 3])> = {
+        let b = world.resource::<Brushes>();
+        b.info
+            .iter()
+            .filter(|(id, i)| !i.geo.disp && !i.geo.tools && !b.hidden.contains(id) && i.geo.lo != i.geo.hi)
+            .map(|(_, i)| ([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32], [i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]))
+            .collect()
+    };
+    world.insert_resource(crate::work::BrushBoxes(v));
+}
+
+// ------------------------------------------------------------------------------------------ frame
+
+fn update(world: &mut World) {
+    if !world.contains_resource::<Brushes>() || !world.contains_resource::<Editor>() {
+        return;
+    }
+    // a point entity picked elsewhere ends the brush selection
+    if !world.resource::<Selection>().ids.is_empty() && !world.resource::<BrushSel>().ids.is_empty() {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.ids.clear();
+        s.seed = None;
+        s.carried.clear();
+        world.resource_mut::<Brushes>().rev += 1;
+    }
+    let sel: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+    if !sel.is_empty() && sel.iter().any(|id| !world.resource::<Brushes>().detached.contains(id)) {
+        detach(world, &sel);
+    }
+    if !world.resource::<Brushes>().dirty_chunks.is_empty() {
+        rebuild_chunks(world);
+    }
+    {
+        let mut b = world.resource_mut::<Brushes>();
+        if let Some(rx) = &b.terrain_job {
+            let got = rx.lock().ok().and_then(|r| r.try_recv().ok());
+            if let Some(t) = got {
+                b.terrain = Some(Arc::new(t));
+                b.terrain_job = None;
+                b.rev += 1;
+            }
+        }
+        if let Some(rx) = &b.bvh_job {
+            let got = rx.lock().ok().and_then(|r| r.try_recv().ok());
+            if let Some(t) = got {
+                b.bvh_job = None;
+                drop(b);
+                world.resource_mut::<Editor>().world_bvh = Arc::new(t);
+                b = world.resource_mut::<Brushes>();
+            }
+        }
+        if b.bvh_dirty && b.bvh_job.is_none() {
+            start_bvh(&mut b);
+        }
+    }
+    let rev = world.resource::<Brushes>().rev;
+    let seen = world.resource::<BrushViewRev>().0;
+    if seen != rev {
+        world.resource_mut::<BrushViewRev>().0 = rev;
+        refresh_view(world);
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct BrushViewRev(u64);
+
+fn refresh_view(world: &mut World) {
+    let carried = carried(world);
+    world.resource_mut::<BrushSel>().carried = carried.clone();
+    let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    let s = world.resource::<BrushSel>();
+    let b = world.resource::<Brushes>();
+    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name: s.name.clone(), split_next: s.split_next, hidden: b.hidden.len(), forget: b.forget.len(), ..Default::default() };
+    if let Some((lo, hi)) = b.bounds(&s.ids) {
+        v.lo = lo;
+        v.hi = hi;
+        v.height = b.height(&s.ids);
+    }
+    let mut mats: HashMap<String, usize> = HashMap::new();
+    let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+    let ed = world.resource::<Editor>();
+    for id in &s.ids {
+        let Some(i) = b.info.get(id) else { continue };
+        for m in &i.key.mats {
+            if !m.starts_with("TOOLS/") {
+                *mats.entry(m.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+        let o = match &i.owner {
+            SolidOwner::World => "мир".to_string(),
+            o => ed.doc.owner_kv(o).and_then(|kv| kv.iter().find(|(k, _)| k == "classname").map(|(_, c)| c.clone())).unwrap_or_else(|| "сущность".into()),
+        };
+        *owners.entry(o).or_default() += 1;
+        v.boxes.push((i.geo.lo, i.geo.hi));
+    }
+    let mut mats: Vec<(String, usize)> = mats.into_iter().collect();
+    mats.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.mats = mats;
+    v.owners = owners.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ");
+    let hashes: HashSet<&str> = b.info.values().map(|i| i.key.hash.as_str()).collect();
+    v.names = names.iter().map(|(n, l)| (n.clone(), l.iter().filter(|h| hashes.contains(h.as_str())).count(), l.len())).collect();
+    for st in &b.stale {
+        if b.forget.iter().any(|f| f == &st.id || f.starts_with(&format!("{}:", st.id))) {
+            continue;
+        }
+        let text = if st.op == "move_structure" {
+            format!("{} ×{} брашей: {} не найдены", if st.label.is_empty() { "постройка" } else { &st.label }, st.total, st.missing.len())
+        } else {
+            format!("браш не найден ({})", match st.op.as_str() {
+                "remove_solid" => "удаление",
+                "replace_solid" => "замена",
+                _ => "правка",
+            })
+        };
+        let at = st.missing.first().map(|m| m.target).unwrap_or([0.0; 3]);
+        let can_apply = st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some());
+        v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply });
+        for m in &st.missing {
+            // the box of the moved brush: extents through the absolute rotation
+            let size = match &st.transform {
+                Some(t) => [0, 1, 2].map(|i| (0..3).map(|j| t.r[i][j].abs() * m.size[j]).sum::<f64>()),
+                None => m.size,
+            };
+            v.ghosts.push((m.target, size));
+        }
+    }
+    for g in &b.moved {
+        let ids: BTreeSet<u64> = g.iter().copied().filter(|id| b.info.contains_key(id)).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        if let Some(h) = b.height(&ids) {
+            if h.bad() {
+                let (lo, hi) = b.bounds(&ids).unwrap();
+                v.problems.push(BProblem {
+                    kind: BKind::Height,
+                    key: format!("{}", ids.iter().next().unwrap()),
+                    text: format!("постройка ×{}: {}", ids.len(), h.text()),
+                    ids: ids.into_iter().collect(),
+                    at: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]],
+                    can_apply: true,
+                });
+            }
+        }
+    }
+    world.insert_resource(v);
+}
+
+fn draw(mut g: Gizmos, v: Option<Res<BrushView>>) {
+    let Some(v) = v else { return };
+    let ghost = Color::srgba(0.9, 0.55, 0.35, 0.9);
+    for (c, s) in &v.ghosts {
+        let cb = Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32]));
+        let sb = Vec3::new(s[0] as f32, s[2] as f32, s[1] as f32);
+        g.cube(Transform::from_translation(cb).with_scale(sb.max(Vec3::splat(2.0))), ghost);
+    }
+    if v.count > 0 && v.count <= 400 {
+        let c = Color::srgba(0.886, 0.69, 0.36, 0.35);
+        for (lo, hi) in &v.boxes {
+            let a = Vec3::from_array(to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
+            let b = Vec3::from_array(to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
+            g.cube(Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0))), c);
+        }
+    }
+}
+
+/// Selected brushes' live roots, for the outline: (key that cannot clash with an entity id, root).
+pub fn outline_targets(world: &World) -> Vec<(u64, Entity)> {
+    let (Some(b), Some(s)) = (world.get_resource::<Brushes>(), world.get_resource::<BrushSel>()) else { return vec![] };
+    s.ids.iter().filter_map(|id| b.live.get(id).map(|e| (*id | (1 << 63), *e))).collect()
+}
+
+// ------------------------------------------------------------------------------------------ carried things
+
+/// Point entities inside or resting on the selected brushes.
+fn carried(world: &mut World) -> Vec<u64> {
+    let s = world.resource::<BrushSel>();
+    if s.ids.is_empty() || !s.take_along {
+        return vec![];
+    }
+    let b = world.resource::<Brushes>();
+    let Some((lo, hi)) = b.bounds(&s.ids) else { return vec![] };
+    let boxes: Vec<([f64; 3], [f64; 3])> = s.ids.iter().filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+    let ed = world.resource::<Editor>();
+    let mut out = Vec::new();
+    for (id, e) in ed.doc.points() {
+        if GLOBAL_CLASSES.contains(&e.class()) {
+            continue;
+        }
+        let Some(o) = e.vec3("origin") else { continue };
+        let p = [o[0] as f64, o[1] as f64, o[2] as f64];
+        if (0..3).any(|k| p[k] < lo[k] - CARRY_MARGIN || p[k] > hi[k] + CARRY_MARGIN) {
+            continue;
+        }
+        let near = boxes.iter().any(|(a, c)| src_box_dist(*a, *c, p) <= CARRY_MARGIN);
+        // inside: walls on at least three of the four sides
+        let enclosed = || {
+            let dirs = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
+            dirs.iter().filter(|d| boxes.iter().any(|(a, c)| p[2] >= a[2] - 1.0 && p[2] <= c[2] + 1.0 && slab(p, **d, *a, *c).is_some())).count() >= 3
+        };
+        if near || enclosed() {
+            out.push(id);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------------------------------ edits
+
+fn src_m3_to_bevy_quat(r: &[[f64; 3]; 3]) -> Quat {
+    // bevy = (x, z, -y) of Source
+    let b = |i: usize, j: usize| -> f32 {
+        let map = [(0usize, 1.0f64), (2, 1.0), (1, -1.0)];
+        let (si, sa) = map[i];
+        let (sj, sb) = map[j];
+        (r[si][sj] * sa * sb) as f32
+    };
+    let m = Mat3::from_cols(Vec3::new(b(0, 0), b(1, 0), b(2, 0)), Vec3::new(b(0, 1), b(1, 1), b(2, 1)), Vec3::new(b(0, 2), b(1, 2), b(2, 2)));
+    Quat::from_mat3(&m).normalize()
+}
+
+fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
+    let m = Mat3::from_quat(q);
+    let map = [(0usize, 1.0f64), (2, -1.0), (1, 1.0)];
+    let mut r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let (bi, sa) = map[i];
+            let (bj, sb) = map[j];
+            let v = m.col(bj)[bi] as f64 * sa * sb;
+            let rv = v.round();
+            r[i][j] = if (v - rv).abs() < 1e-4 { rv } else { v };
+        }
+    }
+    r
+}
+
+/// The selection moved: new brush texts and carried entity states.
+fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
+    let s = world.resource::<BrushSel>();
+    let ed = world.resource::<Editor>();
+    let mut solids = Vec::new();
+    for id in &s.ids {
+        let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { continue };
+        if brushedit::has_disp(t) {
+            continue;
+        }
+        solids.push((*id, Some(brushedit::transform(t, m)), o.clone()));
+    }
+    let q = src_m3_to_bevy_quat(&m.r);
+    let mut ents = Vec::new();
+    for id in &s.carried {
+        let Some(e) = ed.doc.get(*id) else { continue };
+        let mut e = e.clone();
+        let mut tf = editor::ent_transform(&e);
+        let p = to_source(tf.translation);
+        let np = m.point([p[0] as f64, p[1] as f64, p[2] as f64]);
+        tf.translation = Vec3::from_array(to_bevy32([np[0] as f32, np[1] as f32, np[2] as f32]));
+        tf.rotation = q * tf.rotation;
+        editor::set_transform(&mut e, &tf);
+        ents.push((*id, Some(e)));
+    }
+    (solids, ents)
+}
+
+fn pivot_of(world: &World, grid: bool) -> [f64; 3] {
+    let s = world.resource::<BrushSel>();
+    let b = world.resource::<Brushes>();
+    let Some((lo, hi)) = b.bounds(&s.ids) else { return [0.0; 3] };
+    let step = if grid { world.resource::<ViewState>().grid.max(1.0) as f64 } else { 1.0 };
+    let r = |v: f64| (v / step).round() * step;
+    [r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()]
+}
+
+fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
+    if world.resource::<BrushSel>().ids.is_empty() {
+        return Err("no brushes selected".into());
+    }
+    let (solids, ents) = moved_states(world, m);
+    let n = solids.len();
+    let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let ints_before = {
+        let ed = world.resource::<Editor>();
+        count(&mut solids.iter().filter_map(|(id, _, _)| ed.doc.solid(*id)).map(brushedit::integer_coords))
+    };
+    let ints = count(&mut solids.iter().filter_map(|(_, t, _)| t.as_deref()).map(brushedit::integer_coords));
+    let ids: Vec<u64> = solids.iter().map(|x| x.0).collect();
+    editor::apply_mixed(world, label, ents.clone(), solids)?;
+    {
+        let mut b = world.resource_mut::<Brushes>();
+        b.moved.retain(|g| !g.iter().any(|id| ids.contains(id)));
+        b.moved.push(ids.clone());
+        b.rev += 1;
+    }
+    let h = {
+        let b = world.resource::<Brushes>();
+        b.height(&ids.iter().copied().collect())
+    };
+    Ok(json!({"brushes": n, "whole_coords_before": [ints_before.0, ints_before.1], "whole_coords": [ints.0, ints.1], "carried": ents.len(), "height": h.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()}))}))
+}
+
+fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach: Option<usize>) {
+    if !ids.is_empty() {
+        world.resource_mut::<Selection>().ids.clear();
+    }
+    let mut s = world.resource_mut::<BrushSel>();
+    if !add {
+        s.ids.clear();
+        s.name = None;
+    }
+    s.ids.extend(ids);
+    s.seed = seed;
+    s.reach = reach;
+    s.split_next = false;
+    world.resource_mut::<Brushes>().rev += 1;
+}
+
+/// A brush that a stale record's missing brush most likely became: same sides and materials, nearest.
+fn candidate(b: &Brushes, m: &Miss, taken: &HashSet<u64>) -> Option<u64> {
+    if m.sides == 0 {
+        return None;
+    }
+    let mut mats = m.mats.clone();
+    mats.sort();
+    b.info
+        .iter()
+        .filter(|(id, i)| !taken.contains(id) && !i.geo.disp && i.key.sides == m.sides && i.key.mats == mats)
+        .map(|(id, i)| (*id, (0..3).map(|k| (i.key.center[k] - m.center[k]).powi(2)).sum::<f64>().sqrt()))
+        .filter(|(_, d)| *d <= 128.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+}
+
+fn solid_from_sides(sides: &Value, sid: u64, side_ids: &[u64], nl: &str) -> Option<String> {
+    let arr = sides.get("sides")?.as_array()?;
+    let mut t = format!("\tsolid{nl}\t{{{nl}\t\t\"id\" \"{sid}\"{nl}");
+    for (side, i) in arr.iter().zip(side_ids) {
+        t.push_str(&format!("\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{i}\"{nl}"));
+        for (k, v) in side.as_object()? {
+            t.push_str(&format!("\t\t\t\"{k}\" \"{}\"{nl}", v.as_str()?));
+        }
+        t.push_str(&format!("\t\t}}{nl}"));
+    }
+    t.push_str(&format!("\t}}{nl}"));
+    Some(t)
+}
+
+pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
+    if !world.contains_resource::<Brushes>() {
+        return Err("the map is not loaded".into());
+    }
+    let snap = world.resource::<ViewState>().snap;
+    match r.op.as_str() {
+        "select" => {
+            let id = match (r.brush, r.ray, r.at) {
+                (Some(id), _, _) => Some(id),
+                (_, Some(v), _) => world.resource::<Brushes>().ray([v[0] as f64, v[1] as f64, v[2] as f64], [v[3] as f64, v[4] as f64, v[5] as f64], &HashSet::new(), false).map(|h| h.0),
+                (_, _, Some(p)) => {
+                    let b = world.resource::<Brushes>();
+                    b.info
+                        .iter()
+                        .filter(|(id, i)| b.pickable(**id) && src_box_dist(i.geo.lo, i.geo.hi, p) < 1e-6)
+                        .min_by(|x, y| {
+                            let v = |i: &Info| (0..3).map(|k| i.geo.hi[k] - i.geo.lo[k]).product::<f64>();
+                            v(x.1).total_cmp(&v(y.1))
+                        })
+                        .map(|(id, _)| *id)
+                }
+                _ => None,
+            };
+            if let Some(ids) = r.ids {
+                select(world, ids, r.add, None, None);
+                return info(world);
+            }
+            let Some(id) = id else { return Err("no brush there".into()) };
+            if !world.resource::<Brushes>().info.get(&id).is_some_and(|i| !i.geo.disp) {
+                return Err(format!("{id}: not an editable brush (displacements are read-only)"));
+            }
+            if r.structure {
+                let mut reach = r.reach.unwrap_or(REACH_DEFAULT).min(REACH.len() - 1);
+                let mut ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
+                while r.reach.is_none() && ids.len() > FIRST_PICK_MAX && reach > 1 {
+                    reach -= 1;
+                    ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
+                }
+                select(world, ids, r.add, Some(id), Some(reach));
+            } else {
+                select(world, vec![id], r.add, Some(id), None);
+            }
+            info(world)
+        }
+        "clear" => {
+            select(world, vec![], false, None, None);
+            info(world)
+        }
+        "grow" | "shrink" => {
+            let (seed, reach) = {
+                let s = world.resource::<BrushSel>();
+                (s.seed, s.reach.unwrap_or(0))
+            };
+            let Some(seed) = seed else { return Err("select a brush first".into()) };
+            let reach = if r.op == "grow" { (reach + 1).min(REACH.len() - 1) } else { reach.saturating_sub(1) };
+            let ids = world.resource_mut::<Brushes>().structure(seed, REACH[reach], &HashSet::new());
+            select(world, ids, false, Some(seed), Some(reach));
+            info(world)
+        }
+        "split_mode" => {
+            world.resource_mut::<BrushSel>().split_next = r.on.unwrap_or(true);
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
+        }
+        "split" => {
+            // the structure loses the clicked brush and everything that only hangs on through it
+            let Some(cut) = r.brush else { return Err("brush: the brush to split at".into()) };
+            let (ids, seed) = {
+                let s = world.resource::<BrushSel>();
+                (s.ids.clone(), s.seed)
+            };
+            if !ids.contains(&cut) {
+                return Err(format!("{cut} is not in the selection"));
+            }
+            let mut b = world.resource_mut::<Brushes>();
+            let adj = b.adjacency().clone();
+            let start = seed.filter(|s| *s != cut).or_else(|| ids.iter().copied().find(|i| *i != cut));
+            let Some(start) = start else { return Err("nothing left after the split".into()) };
+            let mut keep = BTreeSet::from([start]);
+            let mut todo = vec![start];
+            while let Some(a) = todo.pop() {
+                for n in adj.get(&a).into_iter().flatten() {
+                    if *n != cut && ids.contains(n) && keep.insert(*n) {
+                        todo.push(*n);
+                    }
+                }
+            }
+            b.rev += 1;
+            drop(b);
+            let n_out = ids.len() - keep.len();
+            let reach = world.resource::<BrushSel>().reach;
+            select(world, keep.into_iter().collect(), false, Some(start), reach);
+            let mut v = info(world)?;
+            v["split_off"] = json!(n_out);
+            Ok(v)
+        }
+        "take_along" => {
+            let on = r.on.unwrap_or(true);
+            world.resource_mut::<BrushSel>().take_along = on;
+            world.resource_mut::<crate::settings::Settings>().take_along = on;
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
+        }
+        "name" => {
+            let Some(name) = r.name.filter(|n| !n.trim().is_empty()) else { return Err("name".into()) };
+            let hashes: Vec<String> = {
+                let b = world.resource::<Brushes>();
+                world.resource::<BrushSel>().ids.iter().filter_map(|id| b.info.get(id)).map(|i| i.key.hash.clone()).collect()
+            };
+            if hashes.is_empty() {
+                return Err("no brushes selected".into());
+            }
+            let mut cat = world.get_resource_mut::<crate::catalog::Catalog>().ok_or("no catalogue")?;
+            cat.structures.insert(name.trim().to_string(), hashes);
+            cat.save_prefs();
+            world.resource_mut::<BrushSel>().name = Some(name.trim().to_string());
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
+        }
+        "select_named" => {
+            let Some(name) = r.name else { return Err("name".into()) };
+            let list = world.get_resource::<crate::catalog::Catalog>().and_then(|c| c.structures.get(&name).cloned()).ok_or_else(|| format!("no structure named {name}"))?;
+            let set: HashSet<&str> = list.iter().map(|s| s.as_str()).collect();
+            let ids: Vec<u64> = world.resource::<Brushes>().info.iter().filter(|(_, i)| set.contains(i.key.hash.as_str())).map(|(id, _)| *id).collect();
+            let found = ids.len();
+            let seed = ids.first().copied();
+            select(world, ids, false, seed, None);
+            world.resource_mut::<BrushSel>().name = Some(name);
+            let mut v = info(world)?;
+            v["found"] = json!(found);
+            v["total"] = json!(list.len());
+            Ok(v)
+        }
+        "forget_name" => {
+            let Some(name) = r.name else { return Err("name".into()) };
+            if let Some(mut cat) = world.get_resource_mut::<crate::catalog::Catalog>() {
+                cat.structures.remove(&name);
+                cat.save_prefs();
+            }
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
+        }
+        "move" => {
+            let d = r.delta.ok_or("delta")?;
+            let mut m = Rigid::translate(d);
+            m.lock = r.lock.unwrap_or(true);
+            commit(world, "Сдвинуть браши", &m)
+        }
+        "rotate" => {
+            let deg = r.deg.ok_or("deg")?;
+            let pivot = r.pivot.unwrap_or_else(|| pivot_of(world, snap));
+            let mut m = Rigid::rot_z(deg, pivot);
+            m.lock = r.lock.unwrap_or(true);
+            commit(world, "Повернуть браши", &m)
+        }
+        "transform" => {
+            let m = Rigid { r: r.r.ok_or("r")?, t: r.t.unwrap_or([0.0; 3]), lock: r.lock.unwrap_or(true) };
+            commit(world, "Переместить браши", &m)
+        }
+        "duplicate" => {
+            let d = r.delta.unwrap_or_else(|| {
+                let v = world.resource::<BrushView>();
+                let g = world.resource::<ViewState>().grid.max(1.0) as f64;
+                [((v.hi[0] - v.lo[0] + 32.0) / g).ceil() * g, 0.0, 0.0]
+            });
+            let m = Rigid::translate(d);
+            let (mut solids, mut ents) = moved_states(world, &m);
+            let mut new_ids = Vec::new();
+            let mut new_owner: HashMap<u64, u64> = HashMap::new();
+            {
+                let mut ed = world.resource_mut::<Editor>();
+                for (_, t, o) in solids.iter_mut() {
+                    let Some(text) = t.take() else { continue };
+                    let (fresh, first) = brushedit::renumber(&text, || ed.doc.alloc_id());
+                    *t = Some(fresh);
+                    new_ids.push(first);
+                    *o = match o.clone() {
+                        SolidOwner::World => SolidOwner::World,
+                        own => {
+                            let src = own.entity().unwrap();
+                            let kv = ed.doc.owner_kv(&own).unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect();
+                            let id = *new_owner.entry(src).or_insert_with(|| ed.doc.alloc_id());
+                            SolidOwner::New { id, kv }
+                        }
+                    };
+                }
+                for (id, e) in ents.iter_mut() {
+                    *id = ed.doc.alloc_id();
+                    *e = e.take().map(|x| editor::clone_for_copy(&x));
+                }
+            }
+            let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
+            editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
+            select(world, new_ids.clone(), false, new_ids.first().copied(), None);
+            let mut v = info(world)?;
+            v["copies"] = json!(new_ids.len());
+            v["carried_copies"] = json!(ents.len());
+            Ok(v)
+        }
+        "delete" => {
+            let (ids, carried) = {
+                let s = world.resource::<BrushSel>();
+                (s.ids.clone(), s.carried.clone())
+            };
+            if ids.is_empty() {
+                return Err("no brushes selected".into());
+            }
+            let solids: Vec<(u64, Option<String>, SolidOwner)> = {
+                let ed = world.resource::<Editor>();
+                ids.iter().filter_map(|id| ed.doc.solid_owner(*id).map(|o| (*id, None, o.clone()))).collect()
+            };
+            let ents: Vec<(u64, Option<Ent>)> = carried.iter().map(|id| (*id, None)).collect();
+            let n = solids.len();
+            editor::apply_mixed(world, "Удалить браши", ents.clone(), solids)?;
+            select(world, vec![], false, None, None);
+            Ok(json!({"deleted": n, "carried_deleted": ents.len()}))
+        }
+        "hide" => {
+            let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+            {
+                let mut b = world.resource_mut::<Brushes>();
+                b.hidden.extend(ids.iter().copied());
+                b.bvh_dirty = true;
+                b.rev += 1;
+            }
+            detach(world, &ids);
+            for id in &ids {
+                respawn(world, *id);
+            }
+            select(world, vec![], false, None, None);
+            refresh_boxes(world);
+            Ok(json!({"hidden": world.resource::<Brushes>().hidden.len()}))
+        }
+        "show_all" => {
+            let ids: Vec<u64> = world.resource_mut::<Brushes>().hidden.drain().collect();
+            {
+                let mut b = world.resource_mut::<Brushes>();
+                b.bvh_dirty = true;
+                b.rev += 1;
+            }
+            for id in &ids {
+                respawn(world, *id);
+            }
+            refresh_boxes(world);
+            Ok(json!({"shown": ids.len()}))
+        }
+        "ground" => {
+            if let Some(ids) = r.ids {
+                select(world, ids, false, None, None);
+            }
+            let ids: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
+            let (bottom, ground) = {
+                let b = world.resource::<Brushes>();
+                let (lo, hi) = b.bounds(&ids).ok_or("no brushes selected")?;
+                let skip: HashSet<u64> = ids.iter().copied().collect();
+                let top = hi[2].max(lo[2] + 256.0) + 64.0;
+                let mut g = f64::MIN;
+                for id in &ids {
+                    let i = &b.info[id];
+                    if i.geo.lo[2] > lo[2] + 8.0 || i.geo.tools {
+                        continue;
+                    }
+                    for fx in [0.1, 0.5, 0.9] {
+                        for fy in [0.1, 0.5, 0.9] {
+                            let x = i.geo.lo[0] + (i.geo.hi[0] - i.geo.lo[0]) * fx;
+                            let y = i.geo.lo[1] + (i.geo.hi[1] - i.geo.lo[1]) * fy;
+                            if let Some(z) = b.ground_z(x, y, top, &skip) {
+                                g = g.max(z);
+                            }
+                        }
+                    }
+                }
+                if g == f64::MIN {
+                    return Err("no ground under the brushes".into());
+                }
+                (lo[2], g)
+            };
+            let dz = (ground - bottom).round();
+            let mut v = commit(world, "Поставить постройку на землю", &Rigid::translate([0.0, 0.0, dz]))?;
+            v["dz"] = json!(dz);
+            Ok(v)
+        }
+        "stale_forget" => {
+            let rec = r.rec.ok_or("rec")?;
+            let mut b = world.resource_mut::<Brushes>();
+            let st = b.stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
+            if st.op == "move_structure" {
+                for m in &st.missing {
+                    b.forget.push(format!("{rec}:{}", m.hash));
+                }
+            } else {
+                b.forget.push(rec.clone());
+            }
+            b.rev += 1;
+            drop(b);
+            world.resource_mut::<Editor>().revision += 1;
+            info(world)
+        }
+        "stale_apply" => {
+            let rec = r.rec.ok_or("rec")?;
+            let st = world.resource::<Brushes>().stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
+            let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
+            let mut forget = Vec::new();
+            match st.op.as_str() {
+                "replace_solid" | "add_solid" => {
+                    let sides = st.solid.as_ref().ok_or("the record has no brush to put back")?;
+                    let n = sides.get("sides").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
+                    let mut ed = world.resource_mut::<Editor>();
+                    let sid = ed.doc.alloc_id();
+                    let side_ids: Vec<u64> = (0..n).map(|_| ed.doc.alloc_id()).collect();
+                    let nl = ed.doc.line_break();
+                    let t = solid_from_sides(sides, sid, &side_ids, nl).ok_or("bad brush in the record")?;
+                    solids.push((sid, Some(t), SolidOwner::World));
+                    forget.push(rec.clone());
+                }
+                _ => {
+                    let b = world.resource::<Brushes>();
+                    let ed = world.resource::<Editor>();
+                    let mut taken = HashSet::new();
+                    let m = st.transform.map(|t| t.rigid());
+                    for miss in &st.missing {
+                        let Some(c) = candidate(b, miss, &taken) else { continue };
+                        taken.insert(c);
+                        let (Some(t), Some(o)) = (ed.doc.solid(c), ed.doc.solid_owner(c)) else { continue };
+                        let new = match &m {
+                            Some(m) => Some(brushedit::transform(t, m)),
+                            None => None,
+                        };
+                        solids.push((c, new, o.clone()));
+                        forget.push(if st.op == "move_structure" { format!("{rec}:{}", miss.hash) } else { rec.clone() });
+                    }
+                }
+            }
+            if solids.is_empty() {
+                return Err("nothing like the missing brushes is near their last place".into());
+            }
+            let n = solids.len();
+            editor::apply_mixed(world, "Применить правку браша", vec![], solids)?;
+            {
+                let mut b = world.resource_mut::<Brushes>();
+                b.forget.extend(forget);
+                b.rev += 1;
+            }
+            let mut v = info(world)?;
+            v["applied"] = json!(n);
+            Ok(v)
+        }
+        "info" => info(world),
+        other => Err(format!("unknown brush op {other}")),
+    }
+}
+
+/// The brush selection and problems, as the control port reports them.
+pub fn info(world: &mut World) -> ActionResult {
+    refresh_view(world);
+    let v = world.resource::<BrushView>().clone();
+    let s = world.resource::<BrushSel>();
+    let b = world.resource::<Brushes>();
+    let ids: Vec<u64> = s.ids.iter().copied().collect();
+    Ok(json!({
+        "selected": v.count,
+        "ids": if ids.len() <= 64 { json!(ids) } else { json!(ids[..64]) },
+        "structure": v.structure,
+        "reach": v.reach.map(|r| if REACH[r].is_finite() { json!(REACH[r]) } else { json!("all") }),
+        "take_along": v.take_along,
+        "carried": v.carried,
+        "carried_ids": s.carried.iter().take(64).collect::<Vec<_>>(),
+        "name": v.name,
+        "bounds": [v.lo, v.hi],
+        "materials": v.mats.iter().take(6).map(|(m, n)| json!([m, n])).collect::<Vec<_>>(),
+        "owners": v.owners,
+        "height": v.height.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()})),
+        "names": v.names.iter().map(|(n, f, t)| json!({"name": n, "found": f, "total": t})).collect::<Vec<_>>(),
+        "problems": v.problems.iter().map(|p| json!({"kind": format!("{:?}", p.kind), "key": p.key, "text": p.text, "at": p.at, "can_apply": p.can_apply, "ids": p.ids.len()})).collect::<Vec<_>>(),
+        "hidden": v.hidden,
+        "forget": b.forget,
+        "detached": b.detached.len(),
+        "brushes": b.info.len(),
+        "split_next": v.split_next,
+    }))
+}
+
+/// Records to drop, passed to `edits.py save`; cleared once the save went through.
+pub fn take_forget(world: &mut World) -> Vec<String> {
+    let Some(mut b) = world.get_resource_mut::<Brushes>() else { return vec![] };
+    let f = std::mem::take(&mut b.forget);
+    for st in b.stale.iter_mut() {
+        st.missing.retain(|m| !f.iter().any(|x| *x == st.id || *x == format!("{}:{}", st.id, m.hash)));
+    }
+    b.stale.retain(|st| !st.missing.is_empty() && !f.contains(&st.id));
+    b.rev += 1;
+    f
+}
+
+// ------------------------------------------------------------------------------------------ mouse
+
+/// A click that found no point entity: the brush under it. Double click or Ctrl selects its structure.
+pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bool {
+    if !world.contains_resource::<Brushes>() {
+        return false;
+    }
+    let os = to_source(o);
+    let ds = to_source(d);
+    let hit = world.resource::<Brushes>().ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64], &HashSet::new(), false);
+    // a displacement or other ground in front of the brush wins
+    let ground = world.resource::<Editor>().world_bvh.ray(o, d, 1e7).map(|h| h.t as f64);
+    let Some((id, t)) = hit else { return false };
+    if ground.is_some_and(|g| g + 1.0 < t) {
+        return false;
+    }
+    let split = world.resource::<BrushSel>().split_next;
+    if split {
+        let _ = op(world, BrushReq { op: "split".into(), brush: Some(id), ..Default::default() });
+        return true;
+    }
+    let now = Instant::now();
+    let double = world.resource::<BrushSel>().last_click.is_some_and(|(at, last)| last == id && now.duration_since(at).as_secs_f32() < 0.5);
+    world.resource_mut::<BrushSel>().last_click = Some((now, id));
+    let _ = op(world, BrushReq { op: "select".into(), brush: Some(id), add: shift, structure: double || ctrl, ..Default::default() });
+    true
+}
+
+// ------------------------------------------------------------------------------------------ handles
+
+/// Where the move handles stand for the brush selection: the bottom centre. None when entities are selected,
+/// they take the handles then.
+pub fn handle_pivot(world: &World) -> Option<Vec3> {
+    let s = world.get_resource::<BrushSel>()?;
+    if s.ids.is_empty() || !world.resource::<Selection>().ids.is_empty() {
+        return None;
+    }
+    let v = world.resource::<BrushView>();
+    let c = [(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, v.lo[2]];
+    Some(Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32])))
+}
+
+pub fn drag_begin(world: &mut World) {
+    let ents: Vec<(Entity, Transform)> = {
+        let s = world.resource::<BrushSel>();
+        let roots = &world.resource::<Ents>().roots;
+        s.carried.iter().filter_map(|id| roots.get(id)).filter_map(|e| world.get::<Transform>(*e).map(|t| (*e, *t))).collect()
+    };
+    world.resource_mut::<BrushSel>().drag = Some((Transform::IDENTITY, ents));
+}
+
+/// The brushes and what they carry shown turned by `rot` about `pivot`, then moved by `t`.
+pub fn drag_apply(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3) {
+    let Some((_, ents)) = world.resource::<BrushSel>().drag.clone() else { return };
+    let delta = Transform { translation: pivot + t - rot * pivot, rotation: rot, scale: Vec3::ONE };
+    let roots: Vec<Entity> = {
+        let b = world.resource::<Brushes>();
+        world.resource::<BrushSel>().ids.iter().filter_map(|id| b.live.get(id).copied()).collect()
+    };
+    for e in roots {
+        world.entity_mut(e).insert(delta);
+    }
+    for (e, t0) in &ents {
+        let nt = Transform { translation: delta.transform_point(t0.translation), rotation: rot * t0.rotation, scale: t0.scale };
+        world.entity_mut(*e).insert(nt);
+    }
+}
+
+/// Puts the preview back; with `commit` the move becomes one edit.
+pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool) {
+    let Some((_, ents)) = world.resource_mut::<BrushSel>().drag.take() else { return };
+    let roots: Vec<Entity> = world.resource::<Brushes>().live.values().copied().collect();
+    for e in roots {
+        world.entity_mut(e).insert(Transform::IDENTITY);
+    }
+    for (e, t0) in &ents {
+        world.entity_mut(*e).insert(*t0);
+    }
+    if !commit {
+        return;
+    }
+    let view = world.resource::<ViewState>();
+    let (snap, grid) = (view.snap, view.grid.max(1.0) as f64);
+    let r = bevy_quat_to_src_m3(rot);
+    let pivot = {
+        let p = to_source(pivot);
+        let st = if snap { grid } else { 1.0 };
+        [(p[0] as f64 / st).round() * st, (p[1] as f64 / st).round() * st, (p[2] as f64).round()]
+    };
+    let mv = to_source(t);
+    let mv = [mv[0] as f64, mv[1] as f64, mv[2] as f64].map(|c| if snap { (c / grid).round() * grid } else { (c * 1000.0).round() / 1000.0 });
+    let rp = [
+        r[0][0] * pivot[0] + r[0][1] * pivot[1] + r[0][2] * pivot[2],
+        r[1][0] * pivot[0] + r[1][1] * pivot[1] + r[1][2] * pivot[2],
+        r[2][0] * pivot[0] + r[2][1] * pivot[1] + r[2][2] * pivot[2],
+    ];
+    let m = Rigid { r, t: [pivot[0] - rp[0] + mv[0], pivot[1] - rp[1] + mv[1], pivot[2] - rp[2] + mv[2]], lock: true };
+    if !m.is_identity() {
+        world.resource_mut::<crate::actions::Actions>().push(Action::Brush(BrushReq { op: "transform".into(), r: Some(m.r), t: Some(m.t), ..Default::default() }));
+    }
+}
+
+// ------------------------------------------------------------------------------------------ interface
+
+use crate::icons::{self, Icon, IconSet};
+use crate::ui::theme;
+use bevy_egui::egui;
+
+/// The card of a brush selection.
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
+    let req = |op: &str| Action::Brush(BrushReq { op: op.into(), ..Default::default() });
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+        if !icons::paint(ui.painter(), r, Icon::Brush, theme::ACCENT, set) {
+            icons::paint(ui.painter(), r, Icon::Select, theme::ACCENT, set);
+        }
+        ui.vertical(|ui| {
+            let title = match (&v.name, v.structure, v.count) {
+                (Some(n), _, _) => n.clone(),
+                (None, true, _) => "Постройка".into(),
+                (None, false, 1) => "Браш".into(),
+                _ => "Браши".into(),
+            };
+            ui.label(egui::RichText::new(title).size(17.0).strong());
+            let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
+            ui.label(theme::dim(format!("{} брашей · {:.0}×{:.0}×{:.0} ед. · {}", v.count, size[0], size[1], size[2], v.owners)));
+        });
+    });
+    if !v.mats.is_empty() {
+        ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", m.rsplit('/').next().unwrap_or(m))).collect::<Vec<_>>().join(" · ")));
+    }
+    ui.add_space(6.0);
+    theme::section(ui, "Охват");
+    ui.horizontal(|ui| {
+        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от щелчка", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| "отдельные браши".into());
+        if ui.button("−").on_hover_text("Меньше ( [ )").clicked() {
+            actions.push(req("shrink"));
+        }
+        if ui.button("+").on_hover_text("Больше ( ] )").clicked() {
+            actions.push(req("grow"));
+        }
+        ui.label(theme::dim(reach));
+    });
+    ui.horizontal(|ui| {
+        let txt = if v.split_next { "Щёлкните браш, где отделить…" } else { "Отделить отсюда" };
+        if ui.selectable_label(v.split_next, txt).on_hover_text("Следующий щелчок по брашу постройки отрезает его и всё, что держится только через него").clicked() {
+            actions.push(Action::Brush(BrushReq { op: "split_mode".into(), on: Some(!v.split_next), ..Default::default() }));
+        }
+    });
+    let mut take = v.take_along;
+    if ui.checkbox(&mut take, format!("вместе с вещами внутри ({})", v.carried)).on_hover_text("Вещи, свет и звуки внутри постройки и на ней едут, копируются и удаляются вместе с ней").changed() {
+        actions.push(Action::Brush(BrushReq { op: "take_along".into(), on: Some(take), ..Default::default() }));
+    }
+    ui.add_space(6.0);
+    theme::section(ui, "Действия");
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("⟲ 90°").on_hover_text("Повернуть на 90° влево").clicked() {
+            actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(90.0), ..Default::default() }));
+        }
+        if ui.button("⟳ 90°").on_hover_text("Повернуть на 90° вправо").clicked() {
+            actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(-90.0), ..Default::default() }));
+        }
+        if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
+            actions.push(req("duplicate"));
+        }
+        if theme::icon_button(ui, set, Icon::Ground, "Поставить на землю по нижней грани", false, true).clicked() {
+            actions.push(req("ground"));
+        }
+        if theme::icon_button(ui, set, Icon::Hide, "Скрыть в редакторе", false, true).clicked() {
+            actions.push(req("hide"));
+        }
+        if theme::icon_button(ui, set, Icon::Delete, "Удалить", false, true).clicked() {
+            actions.push(req("delete"));
+        }
+    });
+    if let Some(h) = v.height {
+        ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
+    }
+    ui.add_space(6.0);
+    theme::section(ui, "Своё имя");
+    let id = egui::Id::new("brush_name");
+    let mut name: String = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| v.name.clone().unwrap_or_default());
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Хижина у дороги").desired_width(170.0));
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить")).on_hover_text("Имя ищет те же браши и после пересборки карты").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty()) {
+            actions.push(Action::Brush(BrushReq { op: "name".into(), name: Some(name.clone()), ..Default::default() }));
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, name));
+    names_list(ui, actions, v);
+    ui.add_space(8.0);
+    ui.label(theme::faint("Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения."));
+}
+
+fn names_list(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &BrushView) {
+    for (n, found, total) in &v.names {
+        ui.horizontal(|ui| {
+            let t = if found == total { format!("{n} · {total}") } else { format!("{n} · найдено {found} из {total}") };
+            if ui.link(t).clicked() {
+                actions.push(Action::Brush(BrushReq { op: "select_named".into(), name: Some(n.clone()), ..Default::default() }));
+            }
+            if ui.small_button("×").on_hover_text("Забыть имя").clicked() {
+                actions.push(Action::Brush(BrushReq { op: "forget_name".into(), name: Some(n.clone()), ..Default::default() }));
+            }
+        });
+    }
+}
+
+/// Brush rows of the problems window.
+pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
+    if v.problems.is_empty() && v.forget == 0 {
+        return;
+    }
+    ui.separator();
+    ui.label(egui::RichText::new("Браши").strong());
+    for p in &v.problems {
+        ui.horizontal(|ui| {
+            let icon = match p.kind {
+                BKind::Stale => Icon::WarnStale,
+                BKind::Height => Icon::WarnHeight,
+            };
+            let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+            if !icons::paint(ui.painter(), r, icon, theme::WARN, set) {
+                icons::paint(ui.painter(), r, Icon::WarnFloating, theme::WARN, set);
+            }
+            ui.label(&p.text);
+            let pos = [p.at[0] as f32, p.at[1] as f32, p.at[2] as f32 + 160.0];
+            if theme::icon_button_sized(ui, set, Icon::Focus, "Показать место", false, true, 20.0).clicked() {
+                actions.push(Action::Camera { pos: Some([pos[0] - 300.0, pos[1] - 300.0, pos[2] + 200.0]), ang: Some([30.0, 45.0]) });
+                if !p.ids.is_empty() {
+                    actions.push(Action::Brush(BrushReq { op: "select".into(), ids: Some(p.ids.clone()), ..Default::default() }));
+                }
+            }
+            match p.kind {
+                BKind::Stale => {
+                    if ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий браш у старого места (или браш из правки встанет туда)").clicked() {
+                        actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
+                    }
+                    if ui.button("забыть").on_hover_text("Убрать эту правку из файла правок при сохранении").clicked() {
+                        actions.push(Action::Brush(BrushReq { op: "stale_forget".into(), rec: Some(p.key.clone()), ..Default::default() }));
+                    }
+                }
+                BKind::Height => {
+                    if ui.button("поставить на землю по нижней грани").clicked() {
+                        actions.push(Action::Brush(BrushReq { op: "ground".into(), ids: Some(p.ids.clone()), ..Default::default() }));
+                    }
+                }
+            }
+        });
+    }
+    if v.forget > 0 {
+        ui.label(theme::faint(format!("забыть при сохранении: {}", v.forget)));
+    }
+    if !v.ghosts.is_empty() {
+        ui.label(theme::faint("Призрачная рамка в 3D-виде — последнее место браша, которого нет в этой сборке карты."));
+    }
+}

@@ -1,0 +1,373 @@
+//! Named user commands: one list feeds the hotkeys, the command palette, context menus, tooltips and
+//! the control port (`run`). A command either switches the interface or turns into an [`Action`].
+
+use bevy::prelude::*;
+use serde_json::{Value, json};
+
+use crate::actions::Action;
+use crate::editor::{self, Selection};
+use crate::icons::Icon;
+use crate::scene::to_source;
+use crate::settings::Settings;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Cmd {
+    ToolSelect,
+    ToolMove,
+    ToolRotate,
+    ToolPlace,
+    ToolLight,
+    ToolScatter,
+    ToolErase,
+    ToolMeasure,
+    ToolFigure,
+    Undo,
+    Redo,
+    Save,
+    Build,
+    Focus,
+    Ground,
+    Align,
+    Hide,
+    ShowAll,
+    Isolate,
+    Duplicate,
+    Copy,
+    Paste,
+    Delete,
+    Group,
+    Ungroup,
+    RandomYaw,
+    RandomScale,
+    Natural,
+    SameModel,
+    InRadius,
+    Replace,
+    Where,
+    WhereNext,
+    WherePrev,
+    Deselect,
+    Props,
+    Minimap,
+    Night,
+    Sky,
+    Legend,
+    Settings,
+    Help,
+    Keys,
+    Palette,
+    Stats,
+    Problems,
+    History,
+    Checkpoint,
+    Bookmark,
+    Search,
+    Tour,
+    ViewTop,
+    ViewFront,
+    ViewSide,
+    GridSmaller,
+    GridBigger,
+    Snap,
+}
+
+/// A key with its modifiers; matched exactly (Ctrl+S does not fire S).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Key {
+    pub code: KeyCode,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+const fn k(code: KeyCode) -> Key {
+    Key { code, ctrl: false, shift: false, alt: false }
+}
+const fn ctrl(code: KeyCode) -> Key {
+    Key { code, ctrl: true, shift: false, alt: false }
+}
+const fn shift(code: KeyCode) -> Key {
+    Key { code, ctrl: false, shift: true, alt: false }
+}
+const fn alt(code: KeyCode) -> Key {
+    Key { code, ctrl: false, shift: false, alt: true }
+}
+const fn ctrl_shift(code: KeyCode) -> Key {
+    Key { code, ctrl: true, shift: true, alt: false }
+}
+
+/// When a command makes sense.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Need {
+    Always,
+    Map,
+    Sel,
+    SelProp,
+}
+
+pub struct Def {
+    pub cmd: Cmd,
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Extra words for the palette.
+    pub words: &'static str,
+    pub icon: Icon,
+    pub need: Need,
+    pub keys: &'static [Key],
+    /// The "Hammer" preset; `None` = same as the default.
+    pub hammer: Option<&'static [Key]>,
+}
+
+use KeyCode as K;
+
+pub static DEFS: &[Def] = &[
+    Def { cmd: Cmd::ToolSelect, id: "tool.select", label: "Инструмент «Выбор»", words: "выбрать указатель select", icon: Icon::Select, need: Need::Always, keys: &[k(K::KeyQ)], hammer: Some(&[shift(K::KeyS)]) },
+    Def { cmd: Cmd::ToolMove, id: "tool.move", label: "Инструмент «Переместить»", words: "двигать сдвинуть move", icon: Icon::Move, need: Need::Always, keys: &[k(K::KeyW)], hammer: None },
+    Def { cmd: Cmd::ToolRotate, id: "tool.rotate", label: "Инструмент «Повернуть»", words: "вращать поворот rotate", icon: Icon::Rotate, need: Need::Always, keys: &[k(K::KeyE)], hammer: None },
+    Def { cmd: Cmd::ToolPlace, id: "tool.place", label: "Поставить вещь из каталога", words: "добавить новая модель place entity", icon: Icon::Place, need: Need::Always, keys: &[k(K::KeyT)], hammer: Some(&[shift(K::KeyE)]) },
+    Def { cmd: Cmd::ToolLight, id: "tool.light", label: "Поставить свет", words: "лампа источник light", icon: Icon::Light, need: Need::Map, keys: &[k(K::KeyL)], hammer: None },
+    Def { cmd: Cmd::ToolScatter, id: "tool.scatter", label: "Кисть «Рассыпать»", words: "раскидать трава деревья лес scatter", icon: Icon::Scatter, need: Need::Map, keys: &[k(K::KeyB)], hammer: None },
+    Def { cmd: Cmd::ToolErase, id: "tool.erase", label: "Кисть «Стереть»", words: "ластик убрать erase", icon: Icon::Erase, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolMeasure, id: "tool.measure", label: "Линейка", words: "расстояние измерить метры measure", icon: Icon::Measure, need: Need::Map, keys: &[k(K::KeyR)], hammer: None },
+    Def { cmd: Cmd::ToolFigure, id: "tool.figure", label: "Фигура игрока", words: "рост человек масштаб", icon: Icon::Figure, need: Need::Map, keys: &[k(K::KeyP)], hammer: None },
+    Def { cmd: Cmd::Undo, id: "edit.undo", label: "Отменить", words: "назад undo", icon: Icon::Undo, need: Need::Map, keys: &[ctrl(K::KeyZ)], hammer: None },
+    Def { cmd: Cmd::Redo, id: "edit.redo", label: "Вернуть", words: "повторить redo", icon: Icon::Redo, need: Need::Map, keys: &[ctrl(K::KeyY), ctrl_shift(K::KeyZ)], hammer: None },
+    Def { cmd: Cmd::Save, id: "file.save", label: "Сохранить карту", words: "записать save", icon: Icon::Save, need: Need::Map, keys: &[ctrl(K::KeyS)], hammer: None },
+    Def { cmd: Cmd::Build, id: "file.build", label: "Собрать тестовую карту", words: "компиляция запустить build run", icon: Icon::Build, need: Need::Map, keys: &[k(K::F9)], hammer: None },
+    Def { cmd: Cmd::Focus, id: "sel.focus", label: "Показать выбранное", words: "подлететь камера фокус focus", icon: Icon::Focus, need: Need::Sel, keys: &[k(K::KeyF)], hammer: Some(&[ctrl(K::KeyE)]) },
+    Def { cmd: Cmd::Ground, id: "sel.ground", label: "Поставить на землю", words: "опустить уронить ground", icon: Icon::Ground, need: Need::Sel, keys: &[k(K::End)], hammer: None },
+    Def { cmd: Cmd::Align, id: "sel.align", label: "По склону", words: "наклон рельеф align", icon: Icon::Align, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::Hide, id: "sel.hide", label: "Скрыть выбранное", words: "спрятать hide", icon: Icon::Hide, need: Need::Sel, keys: &[k(K::KeyH)], hammer: None },
+    Def { cmd: Cmd::ShowAll, id: "view.show_all", label: "Показать всё скрытое", words: "вернуть unhide", icon: Icon::Show, need: Need::Map, keys: &[alt(K::KeyH)], hammer: Some(&[k(K::KeyU)]) },
+    Def { cmd: Cmd::Isolate, id: "sel.isolate", label: "Только выбранное (спрятать остальное)", words: "изолировать одно isolate", icon: Icon::Isolate, need: Need::Map, keys: &[shift(K::KeyH)], hammer: Some(&[ctrl(K::KeyH)]) },
+    Def { cmd: Cmd::Duplicate, id: "sel.duplicate", label: "Копия рядом", words: "дублировать клон duplicate", icon: Icon::Copy, need: Need::Sel, keys: &[ctrl(K::KeyD)], hammer: None },
+    Def { cmd: Cmd::Copy, id: "sel.copy", label: "Копировать", words: "буфер copy", icon: Icon::ClipCopy, need: Need::Sel, keys: &[ctrl(K::KeyC)], hammer: None },
+    Def { cmd: Cmd::Paste, id: "edit.paste", label: "Вставить у курсора", words: "буфер paste", icon: Icon::Paste, need: Need::Map, keys: &[ctrl(K::KeyV)], hammer: None },
+    Def { cmd: Cmd::Delete, id: "sel.delete", label: "Удалить", words: "убрать стереть delete", icon: Icon::Delete, need: Need::Sel, keys: &[k(K::Delete)], hammer: None },
+    Def { cmd: Cmd::Group, id: "sel.group", label: "Сгруппировать", words: "связать group", icon: Icon::Group, need: Need::Sel, keys: &[ctrl(K::KeyG)], hammer: None },
+    Def { cmd: Cmd::Ungroup, id: "sel.ungroup", label: "Разгруппировать", words: "развязать ungroup", icon: Icon::Ungroup, need: Need::Sel, keys: &[ctrl_shift(K::KeyG)], hammer: Some(&[ctrl(K::KeyU)]) },
+    Def { cmd: Cmd::RandomYaw, id: "sel.random_yaw", label: "Случайный поворот", words: "развернуть рандом", icon: Icon::RandomYaw, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::RandomScale, id: "sel.random_scale", label: "Случайный размер", words: "масштаб рандом", icon: Icon::RandomScale, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::Natural, id: "sel.natural", label: "Сделать естественно", words: "разнообразить натурально поворот размер склон", icon: Icon::Natural, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::SameModel, id: "sel.same_model", label: "Выбрать все такие же", words: "похожие одинаковые same", icon: Icon::SameModel, need: Need::SelProp, keys: &[], hammer: None },
+    Def { cmd: Cmd::InRadius, id: "sel.in_radius", label: "Выбрать всё вокруг", words: "радиус рядом", icon: Icon::InRadius, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::Replace, id: "sel.replace", label: "Заменить модель…", words: "подменить сменить replace", icon: Icon::Replace, need: Need::SelProp, keys: &[], hammer: None },
+    Def { cmd: Cmd::Where, id: "sel.where", label: "Где на карте такие же", words: "найти сколько все экземпляры поиск where", icon: Icon::Where, need: Need::Sel, keys: &[shift(K::KeyF)], hammer: None },
+    Def { cmd: Cmd::WhereNext, id: "where.next", label: "К следующему найденному", words: "дальше next", icon: Icon::Next, need: Need::Map, keys: &[k(K::Period)], hammer: None },
+    Def { cmd: Cmd::WherePrev, id: "where.prev", label: "К предыдущему найденному", words: "назад prev", icon: Icon::Prev, need: Need::Map, keys: &[k(K::Comma)], hammer: None },
+    Def { cmd: Cmd::Deselect, id: "sel.none", label: "Снять выбор", words: "сбросить ничего", icon: Icon::Close, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::Props, id: "sel.props", label: "Свойства выбранного", words: "карточка параметры properties", icon: Icon::Select, need: Need::Sel, keys: &[], hammer: Some(&[alt(K::Enter)]) },
+    Def { cmd: Cmd::Minimap, id: "view.minimap", label: "Карта сверху", words: "миникарта план", icon: Icon::Minimap, need: Need::Map, keys: &[k(K::KeyM)], hammer: None },
+    Def { cmd: Cmd::Night, id: "view.night", label: "Ночь", words: "темнота луна night", icon: Icon::Night, need: Need::Map, keys: &[k(K::KeyN)], hammer: None },
+    Def { cmd: Cmd::Sky, id: "view.sky", label: "Небо карты", words: "skybox", icon: Icon::Sky, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::Legend, id: "view.legend", label: "Легенда значков", words: "значки что это", icon: Icon::Legend, need: Need::Always, keys: &[], hammer: None },
+    Def { cmd: Cmd::Settings, id: "view.settings", label: "Настройки", words: "параметры кадры мышь settings", icon: Icon::Settings, need: Need::Always, keys: &[ctrl(K::Comma)], hammer: None },
+    Def { cmd: Cmd::Help, id: "view.help", label: "Справка", words: "помощь как help", icon: Icon::Help, need: Need::Always, keys: &[k(K::F1)], hammer: None },
+    Def { cmd: Cmd::Keys, id: "view.keys", label: "Шпаргалка клавиш", words: "горячие клавиши сочетания keys", icon: Icon::SetKeys, need: Need::Always, keys: &[shift(K::F1)], hammer: None },
+    Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
+    Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::Problems, id: "view.problems", label: "Проблемы", words: "ошибки проверка висит утонул check", icon: Icon::Problems, need: Need::Map, keys: &[alt(K::KeyP)], hammer: None },
+    Def { cmd: Cmd::History, id: "view.history", label: "История шагов и варианты", words: "отмена шаги вариант чекпоинт", icon: Icon::History, need: Need::Map, keys: &[ctrl(K::KeyH)], hammer: Some(&[]) },
+    Def { cmd: Cmd::Checkpoint, id: "edit.checkpoint", label: "Сохранить вариант…", words: "чекпоинт снимок версия", icon: Icon::Checkpoint, need: Need::Map, keys: &[ctrl_shift(K::KeyS)], hammer: None },
+    Def { cmd: Cmd::Bookmark, id: "view.bookmark", label: "Запомнить вид камеры", words: "закладка позиция камера", icon: Icon::Bookmark, need: Need::Map, keys: &[ctrl(K::KeyB)], hammer: None },
+    Def { cmd: Cmd::Search, id: "view.search", label: "Поиск вещей", words: "найти каталог", icon: Icon::Search, need: Need::Always, keys: &[ctrl(K::KeyF)], hammer: None },
+    Def { cmd: Cmd::Tour, id: "view.tour", label: "Знакомство с редактором", words: "обучение тур новичок", icon: Icon::Tour, need: Need::Always, keys: &[], hammer: None },
+    Def { cmd: Cmd::ViewTop, id: "view.2d_top", label: "2D-вид сверху", words: "план орто hammer top", icon: Icon::View2dTop, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ViewFront, id: "view.2d_front", label: "2D-вид спереди", words: "орто front", icon: Icon::View2dFront, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ViewSide, id: "view.2d_side", label: "2D-вид сбоку", words: "орто side", icon: Icon::View2dSide, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GridSmaller, id: "view.grid_smaller", label: "Сетка мельче", words: "шаг привязки", icon: Icon::GridSmaller, need: Need::Always, keys: &[k(K::BracketLeft)], hammer: None },
+    Def { cmd: Cmd::GridBigger, id: "view.grid_bigger", label: "Сетка крупнее", words: "шаг привязки", icon: Icon::GridBigger, need: Need::Always, keys: &[k(K::BracketRight)], hammer: None },
+    Def { cmd: Cmd::Snap, id: "view.snap", label: "Привязка к сетке", words: "snap", icon: Icon::Snap, need: Need::Always, keys: &[], hammer: Some(&[shift(K::KeyW)]) },
+];
+
+pub fn def(c: Cmd) -> &'static Def {
+    DEFS.iter().find(|d| d.cmd == c).expect("every command has a definition")
+}
+
+pub fn by_id(id: &str) -> Option<&'static Def> {
+    DEFS.iter().find(|d| d.id == id)
+}
+
+pub fn keys_of(c: Cmd, set: &Settings) -> &'static [Key] {
+    let d = def(c);
+    if set.hotkeys == "hammer" {
+        d.hammer.unwrap_or(d.keys)
+    } else {
+        d.keys
+    }
+}
+
+pub fn key_name(key: &Key) -> String {
+    let mut s = String::new();
+    if key.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if key.alt {
+        s.push_str("Alt+");
+    }
+    if key.shift {
+        s.push_str("Shift+");
+    }
+    let name = match key.code {
+        K::Delete => "Delete".to_string(),
+        K::End => "End".to_string(),
+        K::Enter => "Enter".to_string(),
+        K::Comma => ",".to_string(),
+        K::Period => ".".to_string(),
+        K::BracketLeft => "[".to_string(),
+        K::BracketRight => "]".to_string(),
+        K::Escape => "Esc".to_string(),
+        K::Tab => "Tab".to_string(),
+        c => {
+            let d = format!("{c:?}");
+            d.strip_prefix("Key").or_else(|| d.strip_prefix("Digit")).unwrap_or(&d).to_string()
+        }
+    };
+    s.push_str(&name);
+    s
+}
+
+/// "Ctrl+K или F3", or empty.
+pub fn keys_text(c: Cmd, set: &Settings) -> String {
+    keys_of(c, set).iter().map(key_name).collect::<Vec<_>>().join(" или ")
+}
+
+/// Tooltip text: the label and its keys.
+pub fn tip(c: Cmd, set: &Settings) -> String {
+    let k = keys_text(c, set);
+    if k.is_empty() { def(c).label.to_string() } else { format!("{} ({k})", def(c).label) }
+}
+
+/// What the command needs, checked against the current state.
+pub fn enabled(c: Cmd, ready: bool, sel: usize, sel_props: usize) -> bool {
+    match def(c).need {
+        Need::Always => true,
+        Need::Map => ready,
+        Need::Sel => ready && sel > 0,
+        Need::SelProp => ready && sel_props > 0,
+    }
+}
+
+/// Commands bound to this key press in the active preset.
+pub fn bound(set: &Settings, code: KeyCode, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
+    DEFS.iter().find_map(|d| {
+        let keys = if set.hotkeys == "hammer" { d.hammer.unwrap_or(d.keys) } else { d.keys };
+        keys.iter().any(|k| k.code == code && k.ctrl == ctrl && k.shift == shift && k.alt == alt).then_some(d.cmd)
+    })
+}
+
+/// Hammer preset clashes: the same key on two commands. Empty when the table is sound.
+#[cfg(test)]
+pub fn clashes(hammer: bool) -> Vec<String> {
+    let mut seen: Vec<(Key, &str)> = Vec::new();
+    let mut out = Vec::new();
+    for d in DEFS {
+        let keys = if hammer { d.hammer.unwrap_or(d.keys) } else { d.keys };
+        for k in keys {
+            if let Some((_, other)) = seen.iter().find(|(s, _)| s == k) {
+                out.push(format!("{}: {} и {}", key_name(k), other, d.id));
+            }
+            seen.push((*k, d.id));
+        }
+    }
+    out
+}
+
+/// The map-changing half of the commands; tools and windows are switched by `ui::ui_command`.
+pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
+    let sel: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+    Some(match c {
+        Cmd::Undo => Action::Undo,
+        Cmd::Redo => Action::Redo,
+        Cmd::Save => Action::Save { path: None },
+        Cmd::Build => Action::Build { install: true },
+        Cmd::Focus => Action::Focus { ids: None },
+        Cmd::Ground => Action::Ground { ids: None },
+        Cmd::Align => Action::Align { ids: None },
+        Cmd::Hide => Action::Hide { ids: None },
+        Cmd::ShowAll => Action::Show { ids: None },
+        Cmd::Duplicate => Action::Duplicate { ids: None, offset: None },
+        Cmd::Copy => Action::Copy { ids: None },
+        Cmd::Delete => Action::Delete { ids: None },
+        Cmd::Group => Action::Group { ids: None, ungroup: false },
+        Cmd::Ungroup => Action::Group { ids: None, ungroup: true },
+        Cmd::RandomYaw => Action::Randomize { ids: None, yaw: Some(180.0), tilt: None, scale: None, seed: None },
+        Cmd::RandomScale => Action::Randomize { ids: None, yaw: Some(0.0), tilt: None, scale: Some([0.85, 1.15]), seed: None },
+        Cmd::Natural => Action::Natural { ids: None, seed: None },
+        Cmd::Isolate => Action::Isolate,
+        Cmd::SameModel => Action::SelectLike { same_model: true, radius: None, center: None, layers: None, add: false },
+        Cmd::InRadius => Action::SelectLike { same_model: false, radius: Some(512.0), center: None, layers: None, add: false },
+        Cmd::Where => Action::Where { ids: Some(sel), model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None },
+        Cmd::WhereNext => Action::Where { ids: None, model: None, class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None },
+        Cmd::WherePrev => Action::Where { ids: None, model: None, class: None, step: Some(-1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None },
+        Cmd::Deselect => Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true },
+        Cmd::Minimap => Action::Minimap { show: Some(!world.resource::<crate::minimap::Minimap>().show), refresh: false, path: None },
+        Cmd::Night => Action::Env { night: Some(!world.resource::<crate::env::EnvState>().night), sky: None },
+        Cmd::Sky => Action::Env { night: None, sky: Some(!world.resource::<crate::env::EnvState>().sky) },
+        Cmd::Paste => {
+            let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(to_source);
+            Action::Paste { pos: at }
+        }
+        Cmd::Bookmark => Action::Bookmark { save: Some(String::new()), go: None, delete: None },
+        // with brushes selected, [ and ] change how much of the building is taken
+        Cmd::GridSmaller | Cmd::GridBigger if sel.is_empty() && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.seed.is_some()) => {
+            Action::Brush(crate::brushes::BrushReq { op: if c == Cmd::GridSmaller { "shrink" } else { "grow" }.into(), ..Default::default() })
+        }
+        Cmd::GridSmaller | Cmd::GridBigger => {
+            let g = world.resource::<editor::ViewState>().grid;
+            let steps = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
+            let i = steps.iter().position(|s| *s >= g).unwrap_or(4);
+            let j = if c == Cmd::GridSmaller { i.saturating_sub(1) } else { (i + 1).min(steps.len() - 1) };
+            Action::View { foliage: None, foliage_distance: None, snap: None, grid: Some(steps[j]), angle_snap: None }
+        }
+        Cmd::Snap => Action::View { foliage: None, foliage_distance: None, snap: Some(!world.resource::<editor::ViewState>().snap), grid: None, angle_snap: None },
+        _ => return None,
+    })
+}
+
+/// The command table for the `run` command and the cheat sheet.
+pub fn table(set: &Settings) -> Value {
+    json!(DEFS
+        .iter()
+        .map(|d| json!({"id": d.id, "label": d.label, "keys": keys_text(d.cmd, set), "icon": d.icon.id()}))
+        .collect::<Vec<_>>())
+}
+
+/// Whether the map is up, how much is selected and how many of those are props.
+pub fn counts(world: &World) -> (bool, usize, usize) {
+    let ready = world.resource::<crate::Loaded>().done && world.get_resource::<editor::Editor>().is_some();
+    let sel = world.resource::<Selection>();
+    let props = world.get_resource::<editor::Editor>().map(|ed| sel.ids.iter().filter(|id| ed.doc.get(**id).and_then(crate::scene::prop_model).is_some()).count()).unwrap_or(0);
+    (ready, sel.ids.len(), props)
+}
+
+pub fn need_text(n: Need) -> &'static str {
+    match n {
+        Need::Always => "nothing",
+        Need::Map => "a loaded map",
+        Need::Sel => "a selection",
+        Need::SelProp => "a selected prop",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_unique_and_no_clashes() {
+        let mut ids: Vec<&str> = DEFS.iter().map(|d| d.id).collect();
+        ids.sort();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(n, ids.len());
+        assert!(clashes(false).is_empty(), "{:?}", clashes(false));
+        assert!(clashes(true).is_empty(), "{:?}", clashes(true));
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(key_name(&ctrl_shift(K::KeyG)), "Ctrl+Shift+G");
+        assert_eq!(key_name(&k(K::BracketLeft)), "[");
+    }
+}

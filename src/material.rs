@@ -1,0 +1,180 @@
+//! VMT resolution: the few parameters a flat-lit preview needs.
+
+use crate::kv::{self, Node};
+use crate::vfs::{Vfs, normalize};
+
+#[derive(Clone, Debug, Default)]
+pub struct MatDesc {
+    pub shader: String,
+    pub base: Option<String>,
+    pub base2: Option<String>,
+    /// uv' = rot*scale*(uv - center) + center + translate, packed as [a b tx; c d ty]
+    pub xf1: Option<[f32; 6]>,
+    pub xf2: Option<[f32; 6]>,
+    pub alphatest: Option<f32>,
+    pub translucent: bool,
+    pub additive: bool,
+    pub tint: [f32; 3],
+    pub alpha: f32,
+    pub found: bool,
+    pub parse_failed: bool,
+}
+
+fn is_true(v: Option<&str>) -> bool {
+    match v {
+        Some(s) => {
+            let s = s.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.parse::<f32>().map(|f| f != 0.0).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
+fn parse_color(v: &str) -> Option<[f32; 3]> {
+    let t = v.trim();
+    let (inner, div) = if let Some(s) = t.strip_prefix('[') {
+        (s.trim_end_matches(']'), 1.0)
+    } else if let Some(s) = t.strip_prefix('{') {
+        (s.trim_end_matches('}'), 255.0)
+    } else {
+        (t, 1.0)
+    };
+    let p: Vec<f32> = inner.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    match p.len() {
+        1 => Some([p[0] / div; 3]),
+        n if n >= 3 => Some([p[0] / div, p[1] / div, p[2] / div]),
+        _ => None,
+    }
+}
+
+pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
+    let toks: Vec<&str> = v.split_whitespace().collect();
+    let mut center = [0.5f32, 0.5];
+    let mut scale = [1.0f32, 1.0];
+    let mut rot = 0.0f32;
+    let mut tr = [0.0f32, 0.0];
+    let mut i = 0;
+    let num = |s: &str| s.parse::<f32>().ok();
+    while i < toks.len() {
+        let k = toks[i].to_ascii_lowercase();
+        match k.as_str() {
+            "center" if i + 2 < toks.len() => {
+                center = [num(toks[i + 1])?, num(toks[i + 2])?];
+                i += 3;
+            }
+            "scale" if i + 2 < toks.len() => {
+                scale = [num(toks[i + 1])?, num(toks[i + 2])?];
+                i += 3;
+            }
+            "rotate" if i + 1 < toks.len() => {
+                rot = num(toks[i + 1])?;
+                i += 2;
+            }
+            "translate" if i + 2 < toks.len() => {
+                tr = [num(toks[i + 1])?, num(toks[i + 2])?];
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+    if scale == [1.0, 1.0] && rot == 0.0 && tr == [0.0, 0.0] {
+        return None;
+    }
+    let (s, c) = rot.to_radians().sin_cos();
+    let a = c * scale[0];
+    let b = -s * scale[1];
+    let cc = s * scale[0];
+    let d = c * scale[1];
+    let tx = center[0] - (a * center[0] + b * center[1]) + tr[0];
+    let ty = center[1] - (cc * center[0] + d * center[1]) + tr[1];
+    Some([a, b, tx, cc, d, ty])
+}
+
+/// Reads `materials/<name>.vmt` and follows `patch` includes. Returns the shader block.
+fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
+    if depth > 8 {
+        return None;
+    }
+    let bytes = vfs.read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let nodes = kv::parse(&text);
+    let root = nodes.into_iter().find(|n| matches!(n.value, kv::Value::Block(_)))?;
+    let shader = root.key.to_ascii_lowercase();
+    if shader == "patch" {
+        let inc = root.get("include")?;
+        let (sh, mut params) = load_vmt(vfs, &normalize(inc), depth + 1)?;
+        for sect in ["insert", "replace"] {
+            if let Some(b) = root.block(sect) {
+                for n in b.children() {
+                    params.retain(|p| !p.key.eq_ignore_ascii_case(&n.key));
+                    params.push(n.clone());
+                }
+            }
+        }
+        return Some((sh, params));
+    }
+    Some((shader, root.children().to_vec()))
+}
+
+pub fn vmt_path(name: &str) -> String {
+    let n = normalize(name);
+    let n = n.strip_suffix(".vmt").unwrap_or(&n).to_string();
+    if n.starts_with("materials/") { format!("{n}.vmt") } else { format!("materials/{n}.vmt") }
+}
+
+pub fn vtf_path(name: &str) -> String {
+    let n = normalize(name);
+    let n = n.strip_suffix(".vtf").unwrap_or(&n).to_string();
+    if n.starts_with("materials/") { format!("{n}.vtf") } else { format!("materials/{n}.vtf") }
+}
+
+pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
+    let path = vmt_path(name);
+    let mut d = MatDesc { tint: [1.0; 3], alpha: 1.0, ..Default::default() };
+    if !vfs.exists(&path) {
+        return d;
+    }
+    d.found = true;
+    let Some((shader, params)) = load_vmt(vfs, &path, 0) else {
+        d.parse_failed = true;
+        return d;
+    };
+    let get = |k: &str| {
+        params
+            .iter()
+            .rev()
+            .find(|n| n.key.eq_ignore_ascii_case(k))
+            .and_then(|n| n.str())
+    };
+    d.shader = shader;
+    d.base = get("$basetexture").filter(|s| !s.is_empty()).map(vtf_path);
+    if d.shader.contains("worldvertextransition") || d.shader.contains("lightmapped_4wayblend") {
+        d.base2 = get("$basetexture2").filter(|s| !s.is_empty()).map(vtf_path);
+    }
+    d.xf1 = get("$basetexturetransform").and_then(parse_transform);
+    d.xf2 = get("$basetexturetransform2").and_then(parse_transform);
+    if is_true(get("$alphatest")) {
+        d.alphatest = Some(get("$alphatestreference").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.5).clamp(0.01, 0.99));
+    }
+    d.translucent = is_true(get("$translucent"));
+    d.additive = is_true(get("$additive"));
+    if let Some(a) = get("$alpha").and_then(|v| v.trim().parse::<f32>().ok()) {
+        if a < 1.0 {
+            d.alpha = a.clamp(0.0, 1.0);
+            d.translucent = true;
+        }
+    }
+    let tint_key = if d.shader.contains("vertexlit") { "$color2" } else { "$color" };
+    if let Some(c) = get(tint_key).and_then(parse_color) {
+        d.tint = c;
+    }
+    if d.shader == "water" {
+        // the water $basetexture is usually a flow or normal map; the fog colour is what reads as water
+        d.base = None;
+        d.translucent = true;
+        d.alpha = 0.85;
+        let fog = get("$fogcolor").and_then(parse_color).unwrap_or([0.05, 0.07, 0.08]);
+        d.tint = [(fog[0] * 4.0).min(1.0), (fog[1] * 4.0).min(1.0), (fog[2] * 4.0).min(1.0)];
+    }
+    d
+}

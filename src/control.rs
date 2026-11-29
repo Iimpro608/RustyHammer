@@ -1,0 +1,81 @@
+//! Local control port: one JSON object per line in, one JSON object per line out.
+//! Each request is turned into an [`Action`] and goes through the same queue as the UI.
+//!
+//! request:  {"cmd": "status", "id": 1}
+//! reply:    {"id": 1, "ok": true, "result": {...}}  or  {"id": 1, "ok": false, "error": "..."}
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::actions::{Action, Pending};
+
+const MAX_LINE: u64 = 1 << 20;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub fn start(port: u16, tx: mpsc::Sender<Pending>) -> std::io::Result<u16> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let bound = listener.local_addr()?.port();
+    std::thread::Builder::new().name("wfedit-control".into()).spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new().name("wfedit-client".into()).spawn(move || serve(stream, tx));
+        }
+    })?;
+    Ok(bound)
+}
+
+fn serve(stream: TcpStream, tx: mpsc::Sender<Pending>) {
+    if !stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) {
+        return;
+    }
+    let Ok(read_half) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(read_half);
+    let mut out = stream;
+    loop {
+        let mut buf = Vec::new();
+        match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if buf.last() != Some(&b'\n') && buf.len() as u64 >= MAX_LINE {
+            let _ = writeln!(out, "{}", json!({"id": null, "ok": false, "error": "line too long"}));
+            return;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = handle(&line, &tx);
+        if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
+            return;
+        }
+    }
+}
+
+fn handle(line: &str, tx: &mpsc::Sender<Pending>) -> Value {
+    let mut v: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return json!({"id": null, "ok": false, "error": format!("bad json: {e}")}),
+    };
+    let id = v.as_object_mut().and_then(|o| o.remove("id")).unwrap_or(Value::Null);
+    let action: Action = match serde_json::from_value(v) {
+        Ok(a) => a,
+        Err(e) => {
+            return json!({"id": id, "ok": false, "error": format!("{e}; commands: {}", Action::NAMES.join(", "))});
+        }
+    };
+    let (rtx, rrx) = mpsc::channel();
+    if tx.send(Pending { action, reply: Some(rtx) }).is_err() {
+        return json!({"id": id, "ok": false, "error": "editor is shutting down"});
+    }
+    match rrx.recv_timeout(REPLY_TIMEOUT) {
+        Ok(Ok(result)) => json!({"id": id, "ok": true, "result": result}),
+        Ok(Err(e)) => json!({"id": id, "ok": false, "error": e}),
+        Err(_) => json!({"id": id, "ok": false, "error": "no reply from the editor"}),
+    }
+}

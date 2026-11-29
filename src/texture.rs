@@ -1,0 +1,244 @@
+//! VTF to GPU-ready pixel data. Block-compressed formats go to the GPU as they are;
+//! everything else is expanded to RGBA8 on the CPU.
+
+use source_vtf::{ImageFormat, Vtf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuFormat {
+    Bc1,
+    Bc2,
+    Bc3,
+    Bc4,
+    Bc5,
+    Rgba8,
+}
+
+pub struct TexData {
+    pub width: u32,
+    pub height: u32,
+    /// Size of the full-resolution image in the file, used for brush texture mapping.
+    pub src_width: u32,
+    pub src_height: u32,
+    pub format: GpuFormat,
+    pub mip_count: u32,
+    /// Mips from largest to smallest, tightly packed (wgpu mip-major order).
+    pub data: Vec<u8>,
+    pub src_format: ImageFormat,
+}
+
+/// Largest mip uploaded; bigger images drop their top levels.
+const MAX_DIM: u32 = 2048;
+
+pub enum TexError {
+    Parse(String),
+    Unsupported(ImageFormat),
+}
+
+pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let v = Vtf::from_bytes(bytes).ok()?;
+    Some((v.header.width as u32, v.header.height as u32))
+}
+
+pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
+    let vtf = Vtf::from_bytes(bytes).map_err(|e| TexError::Parse(e.to_string()))?;
+    let h = &vtf.header;
+    let fmt = h.image_format;
+    let mip_count = h.mip_count.max(1);
+    let src_w = h.width as u32;
+    let src_h = h.height as u32;
+
+    let gpu = match fmt {
+        ImageFormat::Dxt1 | ImageFormat::Dxt1OneBitAlpha => Some(GpuFormat::Bc1),
+        ImageFormat::Dxt3 => Some(GpuFormat::Bc2),
+        ImageFormat::Dxt5 => Some(GpuFormat::Bc3),
+        ImageFormat::Ati1n => Some(GpuFormat::Bc4),
+        ImageFormat::Ati2n => Some(GpuFormat::Bc5),
+        _ => None,
+    };
+
+    let mut first = 0u8;
+    while first + 1 < mip_count {
+        let (w, hh, _) = h.mip_dimensions(first);
+        if (w as u32) <= MAX_DIM && (hh as u32) <= MAX_DIM {
+            break;
+        }
+        first += 1;
+    }
+
+    let (w0, h0, _) = h.mip_dimensions(first);
+    let block_ok = w0 % 4 == 0 && h0 % 4 == 0;
+
+    let mut data = Vec::new();
+    let mut levels = 0u32;
+    match gpu {
+        Some(g) if block_ok => {
+            for m in first..mip_count {
+                let img = vtf.subresource(m, 0, 0, 0).map_err(|e| TexError::Parse(e.to_string()))?;
+                data.extend_from_slice(img.data);
+                levels += 1;
+            }
+            Ok(TexData {
+                width: w0 as u32,
+                height: h0 as u32,
+                src_width: src_w,
+                src_height: src_h,
+                format: g,
+                mip_count: levels,
+                data,
+                src_format: fmt,
+            })
+        }
+        _ => {
+            for m in first..mip_count {
+                let img = vtf.subresource(m, 0, 0, 0).map_err(|e| TexError::Parse(e.to_string()))?;
+                let rgba = to_rgba(fmt, img.width as usize, img.height as usize, img.data)
+                    .ok_or(TexError::Unsupported(fmt))?;
+                data.extend_from_slice(&rgba);
+                levels += 1;
+            }
+            Ok(TexData {
+                width: w0 as u32,
+                height: h0 as u32,
+                src_width: src_w,
+                src_height: src_h,
+                format: GpuFormat::Rgba8,
+                mip_count: levels,
+                data,
+                src_format: fmt,
+            })
+        }
+    }
+}
+
+fn expand565(v: u16) -> [u8; 3] {
+    let r = ((v >> 11) & 31) as u8;
+    let g = ((v >> 5) & 63) as u8;
+    let b = (v & 31) as u8;
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+}
+
+fn bc_decode(fmt: ImageFormat, w: usize, h: usize, d: &[u8]) -> Option<Vec<u8>> {
+    let mut px = vec![0u32; w * h];
+    let r = match fmt {
+        ImageFormat::Dxt1 => texture2ddecoder::decode_bc1(d, w, h, &mut px),
+        ImageFormat::Dxt1OneBitAlpha => texture2ddecoder::decode_bc1a(d, w, h, &mut px),
+        ImageFormat::Dxt3 => texture2ddecoder::decode_bc2(d, w, h, &mut px),
+        ImageFormat::Dxt5 => texture2ddecoder::decode_bc3(d, w, h, &mut px),
+        ImageFormat::Ati1n => texture2ddecoder::decode_bc4(d, w, h, &mut px),
+        ImageFormat::Ati2n => texture2ddecoder::decode_bc5(d, w, h, &mut px),
+        _ => return None,
+    };
+    r.ok()?;
+    let mut out = Vec::with_capacity(w * h * 4);
+    for p in px {
+        let [b, g, r, a] = p.to_le_bytes();
+        out.extend_from_slice(&[r, g, b, a]);
+    }
+    Some(out)
+}
+
+fn to_rgba(fmt: ImageFormat, w: usize, h: usize, d: &[u8]) -> Option<Vec<u8>> {
+    let n = w * h;
+    let mut out = Vec::with_capacity(n * 4);
+    let need = |bpp: usize| d.len() >= n * bpp;
+    use ImageFormat as F;
+    match fmt {
+        F::Dxt1 | F::Dxt1OneBitAlpha | F::Dxt3 | F::Dxt5 | F::Ati1n | F::Ati2n => {
+            return bc_decode(fmt, w, h, d);
+        }
+        F::Rgba8888 if need(4) => out.extend_from_slice(&d[..n * 4]),
+        F::Bgra8888 if need(4) => {
+            for c in d[..n * 4].chunks_exact(4) {
+                out.extend_from_slice(&[c[2], c[1], c[0], c[3]]);
+            }
+        }
+        F::Bgrx8888 if need(4) => {
+            for c in d[..n * 4].chunks_exact(4) {
+                out.extend_from_slice(&[c[2], c[1], c[0], 255]);
+            }
+        }
+        F::Rgbx8888 if need(4) => {
+            for c in d[..n * 4].chunks_exact(4) {
+                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        F::Abgr8888 if need(4) => {
+            for c in d[..n * 4].chunks_exact(4) {
+                out.extend_from_slice(&[c[3], c[2], c[1], c[0]]);
+            }
+        }
+        F::Argb8888 if need(4) => {
+            for c in d[..n * 4].chunks_exact(4) {
+                out.extend_from_slice(&[c[1], c[2], c[3], c[0]]);
+            }
+        }
+        F::Rgb888 | F::Rgb888Bluescreen if need(3) => {
+            for c in d[..n * 3].chunks_exact(3) {
+                let a = if fmt == F::Rgb888Bluescreen && c == [0, 0, 255] { 0 } else { 255 };
+                out.extend_from_slice(&[c[0], c[1], c[2], a]);
+            }
+        }
+        F::Bgr888 | F::Bgr888Bluescreen if need(3) => {
+            for c in d[..n * 3].chunks_exact(3) {
+                let a = if fmt == F::Bgr888Bluescreen && c == [255, 0, 0] { 0 } else { 255 };
+                out.extend_from_slice(&[c[2], c[1], c[0], a]);
+            }
+        }
+        F::I8 if need(1) => {
+            for &v in &d[..n] {
+                out.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        F::Ia88 if need(2) => {
+            for c in d[..n * 2].chunks_exact(2) {
+                out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+        }
+        F::A8 if need(1) => {
+            for &v in &d[..n] {
+                out.extend_from_slice(&[255, 255, 255, v]);
+            }
+        }
+        F::Rgb565 if need(2) => {
+            for c in d[..n * 2].chunks_exact(2) {
+                let [r, g, b] = expand565(u16::from_le_bytes([c[0], c[1]]));
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        F::Bgr565 if need(2) => {
+            for c in d[..n * 2].chunks_exact(2) {
+                let [b, g, r] = expand565(u16::from_le_bytes([c[0], c[1]]));
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        F::Bgra4444 if need(2) => {
+            for c in d[..n * 2].chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                let e = |x: u16| ((x & 15) as u8) * 17;
+                out.extend_from_slice(&[e(v >> 8), e(v >> 4), e(v), e(v >> 12)]);
+            }
+        }
+        F::Bgra5551 | F::Bgrx5551 if need(2) => {
+            for c in d[..n * 2].chunks_exact(2) {
+                let v = u16::from_le_bytes([c[0], c[1]]);
+                let e = |x: u16| {
+                    let x = (x & 31) as u8;
+                    (x << 3) | (x >> 2)
+                };
+                let a = if fmt == F::Bgrx5551 || v & 0x8000 != 0 { 255 } else { 0 };
+                out.extend_from_slice(&[e(v >> 10), e(v >> 5), e(v), a]);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Largest mip as RGBA8, whatever the stored format.
+pub fn load_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let vtf = Vtf::from_bytes(bytes).ok()?;
+    let img = vtf.subresource(0, 0, 0, 0).ok()?;
+    let (w, h) = (img.width as usize, img.height as usize);
+    let rgba = to_rgba(vtf.header.image_format, w, h, img.data)?;
+    Some((w as u32, h as u32, rgba))
+}

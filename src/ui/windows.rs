@@ -1,0 +1,246 @@
+//! Settings, the marker legend and the help window.
+
+use std::collections::HashMap;
+
+use bevy_egui::egui::{self, Color32, Rect, vec2};
+
+use super::theme::{self, ACCENT, TEXT_DIM};
+use super::{UiState, browser};
+use crate::editor::{self, Ents};
+use crate::icons::{self, Icon, IconSet};
+use crate::names;
+use crate::settings::{FPS_CHOICES, Settings};
+
+fn keys_grid(ui: &mut egui::Ui, s: &Settings) {
+    super::extra::sheet_grid(ui, s, "keys");
+}
+
+fn head(ui: &mut egui::Ui, set: &IconSet, icon: Icon, title: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+        if !icons::paint(ui.painter(), r, icon, ACCENT, set) {
+            ui.painter().circle_filled(r.center(), 3.0, ACCENT);
+        }
+        ui.label(egui::RichText::new(title).strong().size(14.5));
+    });
+}
+
+fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(190.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(190.0);
+            ui.label(egui::RichText::new(label).color(TEXT_DIM));
+        });
+        add(ui);
+    });
+}
+
+/// Returns true when the user asked to close it.
+pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool {
+    let mut open = true;
+    let set = &u.icons;
+    let mut tour = false;
+    let mut zoom = u.zoom_edit.unwrap_or(s.ui_scale);
+    egui::Window::new("Настройки").id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let h = ctx.content_rect().height() - 140.0;
+        ui.set_width(540.0);
+        egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
+            ui.set_width(524.0);
+            head(ui, set, Icon::SetDisplay, "Экран и кадры");
+            row(ui, "Кадров в секунду", |ui| {
+                for f in FPS_CHOICES {
+                    let t = if f == 0 { "без предела".to_string() } else { f.to_string() };
+                    if ui.selectable_label(s.fps_limit == f, t).clicked() {
+                        s.fps_limit = f;
+                    }
+                }
+            });
+            row(ui, "Вертикальная синхронизация", |ui| {
+                ui.checkbox(&mut s.vsync, "").on_hover_text("Без разрывов картинки; кадров не больше частоты монитора");
+            });
+            row(ui, "Когда окно в фоне", |ui| {
+                for (f, t) in [(0u32, "как обычно"), (15, "15 к/с"), (30, "30 к/с")] {
+                    if ui.selectable_label(s.background_fps == f, t).on_hover_text("За другими окнами и свёрнутый редактор не грузит видеокарту").clicked() {
+                        s.background_fps = f;
+                    }
+                }
+            });
+            row(ui, "Дальность прорисовки", |ui| {
+                ui.add(egui::Slider::new(&mut s.draw_distance, 4000.0..=120000.0).logarithmic(true).suffix(" ед.").max_decimals(0));
+            });
+            row(ui, "Деревья и кусты до", |ui| {
+                ui.add(egui::Slider::new(&mut s.foliage_distance, 0.0..=16000.0).step_by(250.0).suffix(" ед.")).on_hover_text("0 — рисовать все");
+            });
+
+            head(ui, set, Icon::SetCamera, "Камера и мышь");
+            row(ui, "Чувствительность мыши", |ui| {
+                ui.add(egui::Slider::new(&mut s.mouse_sens, 0.1..=5.0).logarithmic(true).max_decimals(2));
+            });
+            row(ui, "Инвертировать по вертикали", |ui| {
+                ui.checkbox(&mut s.invert_y, "");
+            });
+            row(ui, "Скорость полёта", |ui| {
+                ui.add(egui::Slider::new(&mut s.fly_speed, 25.0..=20000.0).logarithmic(true).suffix(" ед./с").max_decimals(0)).on_hover_text("С чего начинать; колесо меняет её на ходу");
+            });
+            row(ui, "Разгон", |ui| {
+                ui.add(egui::Slider::new(&mut s.fly_accel, 0.0..=1.0).suffix(" с").max_decimals(2)).on_hover_text("0 — сразу на полной скорости");
+            });
+            row(ui, "Поле зрения", |ui| {
+                ui.add(egui::Slider::new(&mut s.fov, 40.0..=100.0).suffix("°").max_decimals(0));
+            });
+
+            head(ui, set, Icon::SetInterface, "Интерфейс и значки");
+            row(ui, "Размер интерфейса", |ui| {
+                let r = ui.add(egui::Slider::new(&mut zoom, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    s.ui_scale = zoom;
+                }
+            });
+            row(ui, "Значки сущностей", |ui| {
+                ui.checkbox(&mut s.markers, "показывать");
+            });
+            row(ui, "Размер значков", |ui| {
+                ui.add(egui::Slider::new(&mut s.marker_size, 0.5..=2.5).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+            });
+            row(ui, "Значки видны до", |ui| {
+                ui.add(egui::Slider::new(&mut s.marker_range, 500.0..=20000.0).logarithmic(true).suffix(" ед.").max_decimals(0));
+            });
+            row(ui, "Легенда значков", |ui| {
+                ui.checkbox(&mut s.legend, "на экране");
+            });
+
+            head(ui, set, Icon::SetAutosave, "Автокопия");
+            row(ui, "Писать каждые", |ui| {
+                ui.add(egui::Slider::new(&mut s.autosave_min, 1..=30).suffix(" мин"));
+            });
+
+            head(ui, set, Icon::Natural, "Работа");
+            row(ui, "Кнопки над выбранным", |ui| {
+                ui.checkbox(&mut s.float_bar, "").on_hover_text("Двигать, вращать, на землю, копия, заменить, где ещё, удалить");
+            });
+            row(ui, "Подсказки внизу", |ui| {
+                ui.checkbox(&mut s.hints, "").on_hover_text("Строка состояния подсказывает, что можно сделать сейчас");
+            });
+            row(ui, "Разброс при расстановке", |ui| {
+                ui.checkbox(&mut s.place_vary, "").on_hover_text("Каждая следующая вещь «Поставить» и Alt+щелчок — с небольшим случайным поворотом и размером");
+            });
+            if s.place_vary {
+                row(ui, "    поворот до", |ui| {
+                    ui.add(egui::Slider::new(&mut s.vary_yaw, 0.0..=180.0).suffix("°").max_decimals(0));
+                });
+                row(ui, "    размер ±", |ui| {
+                    ui.add(egui::Slider::new(&mut s.vary_scale, 0.0..=0.3).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                });
+            }
+            row(ui, "Класть на поверхность", |ui| {
+                ui.checkbox(&mut s.surface_snap, "").on_hover_text("Сдвинутая стрелками вещь сама опускается или поднимается на то, что под ней");
+            });
+            row(ui, "Значки проблем", |ui| {
+                ui.checkbox(&mut s.problem_marks, "").on_hover_text("Висит, утонула, двойник, запрещённая, за краем карты — значок над вещью");
+            });
+            if ui.small_button("Показать знакомство ещё раз").clicked() {
+                tour = true;
+            }
+
+            head(ui, set, Icon::SetKeys, "Клавиши");
+            row(ui, "Набор клавиш", |ui| {
+                if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {
+                    s.hotkeys = "default".into();
+                }
+                if ui.selectable_label(s.hotkeys == "hammer", "Как в Hammer").clicked() {
+                    s.hotkeys = "hammer".into();
+                }
+            });
+            keys_grid(ui, s);
+            ui.add_space(6.0);
+            if ui.button("Вернуть всё как было").clicked() {
+                *s = Settings::default();
+                zoom = 1.0;
+            }
+            ui.add(egui::Label::new(theme::faint(crate::settings::file().display().to_string())).wrap());
+        });
+    });
+    if tour {
+        u.extra.tour = Some(0);
+    }
+    u.zoom_edit = if (zoom - s.ui_scale).abs() > 1e-4 { Some(zoom) } else { None };
+    !open
+}
+
+/// What each marker means, with how many of each stand on the map.
+pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>, ents: &Ents) {
+    let mut count: HashMap<Icon, usize> = HashMap::new();
+    if let Some(ed) = ed {
+        for id in &ents.markers {
+            if let Some(e) = ed.doc.get(*id) {
+                *count.entry(names::icon_of(e.class(), false)).or_default() += 1;
+            }
+        }
+    }
+    let rows: [(Icon, &str); 12] = [
+        (Icon::EntLight, "Свет (цвет значка — цвет света)"),
+        (Icon::EntSpot, "Прожектор"),
+        (Icon::EntSun, "Солнце и небо"),
+        (Icon::EntFire, "Огонь"),
+        (Icon::EntSound, "Звук"),
+        (Icon::EntSoundscape, "Звук окружения"),
+        (Icon::EntSprite, "Спрайт, ореол — рисуется и сам спрайт"),
+        (Icon::EntSpawn, "Точка появления"),
+        (Icon::EntRope, "Верёвка"),
+        (Icon::EntFog, "Туман"),
+        (Icon::EntParticles, "Частицы, дым"),
+        (Icon::EntGeneric, "Прочие сущности"),
+    ];
+    for (icon, text) in rows {
+        let n = count.get(&icon).copied().unwrap_or(0);
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+            theme::ent_badge(ui.painter(), set, r.center(), 22.0, icon, browser::kind_tint(icon));
+            ui.label(egui::RichText::new(text).size(13.0).color(if n > 0 { theme::TEXT } else { TEXT_DIM }));
+            if n > 0 {
+                ui.label(theme::faint(n.to_string()));
+            }
+        });
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 10.0, Color32::from_black_alpha(190));
+        ui.painter().circle_stroke(r.center(), 10.0, egui::Stroke::new(1.0, Color32::from_gray(120)));
+        let br = Rect::from_center_size(r.right_top() + vec2(-3.0, 4.0), vec2(14.0, 11.0));
+        ui.painter().rect_filled(br, 6, ACCENT);
+        ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, "9", egui::FontId::proportional(9.0), Color32::BLACK);
+        ui.label(egui::RichText::new("Много значков в одном месте: щелчок — список").size(13.0));
+    });
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+        ui.painter().circle_stroke(r.center(), 9.0, egui::Stroke::new(2.5, Color32::from_rgb(255, 200, 80)));
+        ui.label(egui::RichText::new("Выбрано; у моделей — обводка").size(13.0));
+    });
+    ui.label(theme::faint("Бледный значок — за стеной."));
+}
+
+pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, ents: &Ents, view_rect: Rect) -> bool {
+    let mut open = true;
+    egui::Window::new("Значки на карте").id(egui::Id::new("legend")).open(&mut open).collapsible(true).resizable(false).pivot(egui::Align2::RIGHT_TOP).default_pos(view_rect.right_top() + vec2(-12.0, 12.0)).default_width(280.0).show(ctx, |ui| {
+        legend_body(ui, set, ed, ents);
+    });
+    !open
+}
+
+pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, ents: &Ents, s: &Settings) -> bool {
+    let mut open = true;
+    egui::Window::new("Как пользоваться").id(egui::Id::new("help")).collapsible(false).resizable(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
+        ui.columns(2, |cols| {
+            cols[0].label(egui::RichText::new("Клавиши").strong());
+            egui::ScrollArea::vertical().id_salt("help_keys").max_height(460.0).show(&mut cols[0], |ui| keys_grid(ui, s));
+            cols[1].label(egui::RichText::new("Значки").strong());
+            legend_body(&mut cols[1], &u.icons, ed, ents);
+            cols[1].add_space(10.0);
+            cols[1].label(egui::RichText::new("Сохранность").strong());
+            cols[1].label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
+        });
+    });
+    !open
+}

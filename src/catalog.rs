@@ -1,0 +1,714 @@
+//! Model catalogue: the palette's sources and categories (exported by scripts/wf_export.py), favourites,
+//! recent picks, and thumbnails rendered offscreen once and kept on disk.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{ClearColorConfig, RenderTarget};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
+use bevy::prelude::*;
+use bevy::render::render_resource::{TextureFormat, TextureUsages};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk};
+use serde::{Deserialize, Serialize};
+
+use crate::assets::Lib;
+use crate::editor::{self, Ents};
+use crate::owner::{self, Proc};
+use crate::render::WfMaterial;
+use crate::scene::{self, AssetBatch};
+use crate::tagger;
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Item {
+    pub path: String,
+    pub pack: String,
+    pub pack_title: String,
+    pub cat: String,
+    pub cat_label: String,
+    pub banned: bool,
+    #[serde(rename = "static")]
+    pub static_prop: bool,
+    #[serde(default)]
+    pub on_map: bool,
+    #[serde(default)]
+    pub lo: [f32; 3],
+    #[serde(default)]
+    pub hi: [f32; 3],
+}
+
+#[derive(Deserialize)]
+struct CatFile {
+    items: Vec<Item>,
+    cats: Vec<CatLabel>,
+    bans: Vec<CatLabel>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct CatLabel {
+    pub code: String,
+    pub label: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Prefs {
+    favorites: BTreeSet<String>,
+    recent: Vec<String>,
+    #[serde(default)]
+    tag_fix: HashMap<String, tagger::Fix>,
+    #[serde(default)]
+    names: HashMap<String, String>,
+    #[serde(default)]
+    kits: BTreeMap<String, Vec<String>>,
+    /// The owner's names for sets of brushes, by brush hash.
+    #[serde(default)]
+    structures: BTreeMap<String, Vec<String>>,
+}
+
+pub enum ThumbState {
+    Waiting,
+    Ready(Handle<Image>),
+    Failed,
+}
+
+pub enum LoadState {
+    Exporting(Proc, Instant),
+    Ready,
+    Failed(String),
+}
+
+#[derive(Resource)]
+pub struct Catalog {
+    pub state: LoadState,
+    pub items: Vec<Item>,
+    index: HashMap<String, usize>,
+    pub cats: Vec<CatLabel>,
+    pub bans: Vec<CatLabel>,
+    pub favorites: BTreeSet<String>,
+    pub recent: Vec<String>,
+    pub thumbs: HashMap<String, ThumbState>,
+    queue: VecDeque<String>,
+    loading: HashSet<String>,
+    attempts: HashMap<String, u32>,
+    rx: Mutex<mpsc::Receiver<(Vec<String>, AssetBatch)>>,
+    tx: mpsc::Sender<(Vec<String>, AssetBatch)>,
+    slots: Vec<Option<Slot>>,
+    pub dir: PathBuf,
+    cache_json: PathBuf,
+    pub rendered: usize,
+    pub tags: HashMap<String, tagger::Auto>,
+    pub tag_fix: HashMap<String, tagger::Fix>,
+    /// The owner's Russian names for models.
+    pub names: HashMap<String, String>,
+    /// The owner's model sets ("деревня"), by name.
+    pub kits: BTreeMap<String, Vec<String>>,
+    pub structures: BTreeMap<String, Vec<String>>,
+    tag_rx: Option<Mutex<mpsc::Receiver<(HashMap<String, tagger::Auto>, usize, f32)>>>,
+    pub tag_state: TagState,
+    /// Goes up whenever tags, names or favourites change, so views can cache their lists.
+    pub rev: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TagState {
+    Idle,
+    Running,
+    /// Models tagged anew (the rest came from the cache) and seconds it took.
+    Done(usize, f32),
+}
+
+/// Filter for the browser: OR inside a tag group, AND across groups.
+#[derive(Default, Clone)]
+pub struct TagFilter {
+    pub on: BTreeSet<String>,
+}
+
+impl TagFilter {
+    pub fn passes(&self, tags: &[String]) -> bool {
+        for (g, _) in tagger::GROUPS {
+            let want: Vec<&String> = self.on.iter().filter(|t| t.starts_with(g)).collect();
+            if !want.is_empty() && !want.iter().any(|w| tags.contains(w)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct Slot {
+    path: String,
+    cam: Entity,
+    root: Entity,
+    image: Handle<Image>,
+    frames: u32,
+    requested: bool,
+    /// Set when the frame is captured: whether it came out as one flat colour.
+    captured: Arc<Mutex<Option<bool>>>,
+    file: PathBuf,
+}
+
+pub const THUMB: u32 = 96;
+const SLOTS: usize = 8;
+
+/// Name for per-copy cache files: the map name plus a hash of the file's full path, so a test copy
+/// and the working copy never share an autosave or a picture.
+pub fn copy_key(map: &str, file: &std::path::Path) -> String {
+    let s = file.to_string_lossy().replace('\\', "/").to_lowercase();
+    let mut h: u32 = 0x811c9dc5;
+    for b in s.bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    format!("{map}.{h:08x}")
+}
+
+/// Favourites, recent picks and the owner's tag fixes and names; WF_PREFS points elsewhere for test runs.
+pub fn prefs_file() -> PathBuf {
+    std::env::var_os("WF_PREFS").map(PathBuf::from).unwrap_or_else(|| cache_dir().join("prefs.json"))
+}
+
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("wfedit")
+}
+
+fn script_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts")
+}
+
+fn thumb_name(path: &str) -> String {
+    // FNV-1a keeps file names short and stable
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let stem = path.rsplit('/').next().unwrap_or("m").trim_end_matches(".mdl");
+    let stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect();
+    format!("{stem}_{h:016x}.png")
+}
+
+impl Catalog {
+    pub fn new(python: &std::path::Path, map_models: &HashSet<String>) -> Catalog {
+        let dir = cache_dir();
+        let _ = std::fs::create_dir_all(dir.join("thumbs"));
+        let cache_json = dir.join("catalog.json");
+        let (tx, rx) = mpsc::channel();
+        let mut c = Catalog {
+            state: LoadState::Failed(String::new()),
+            items: Vec::new(),
+            index: HashMap::new(),
+            cats: Vec::new(),
+            bans: Vec::new(),
+            favorites: BTreeSet::new(),
+            recent: Vec::new(),
+            thumbs: HashMap::new(),
+            queue: VecDeque::new(),
+            loading: HashSet::new(),
+            attempts: HashMap::new(),
+            rx: Mutex::new(rx),
+            tx,
+            slots: (0..SLOTS).map(|_| None).collect(),
+            dir,
+            cache_json,
+            rendered: 0,
+            tags: HashMap::new(),
+            tag_fix: HashMap::new(),
+            names: HashMap::new(),
+            kits: BTreeMap::new(),
+            structures: BTreeMap::new(),
+            tag_rx: None,
+            tag_state: TagState::Idle,
+            rev: 0,
+        };
+        if let Ok(t) = std::fs::read_to_string(prefs_file()) {
+            if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
+                c.favorites = p.favorites;
+                c.recent = p.recent;
+                c.tag_fix = p.tag_fix;
+                c.names = p.names;
+                c.kits = p.kits;
+                c.structures = p.structures;
+            }
+        }
+        // the export takes seconds; a cached copy younger than a day is used as is
+        let fresh = std::fs::metadata(&c.cache_json)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map(|e| e < Duration::from_secs(86400)).unwrap_or(false))
+            .unwrap_or(false);
+        if fresh && c.read_json(map_models).is_ok() {
+            c.state = LoadState::Ready;
+        } else {
+            let out = c.cache_json.display().to_string();
+            c.state = match owner::spawn(python, &script_dir().join("wf_export.py"), &[&out]) {
+                Ok(p) => LoadState::Exporting(p, Instant::now()),
+                Err(e) => LoadState::Failed(e),
+            };
+        }
+        c
+    }
+
+    fn read_json(&mut self, map_models: &HashSet<String>) -> Result<(), String> {
+        let t = std::fs::read_to_string(&self.cache_json).map_err(|e| e.to_string())?;
+        let f: CatFile = serde_json::from_str(&t).map_err(|e| e.to_string())?;
+        let mut on_map: HashSet<String> = f.items.iter().filter(|i| i.pack == "map").map(|i| i.path.clone()).collect();
+        on_map.extend(map_models.iter().cloned());
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        // a model the map already uses keeps its pack entry, flagged
+        for mut it in f.items.iter().filter(|i| i.pack != "map").cloned() {
+            if seen.insert(it.path.clone()) {
+                it.on_map = on_map.contains(&it.path);
+                items.push(it);
+            }
+        }
+        for mut it in f.items.into_iter().filter(|i| i.pack == "map") {
+            if seen.insert(it.path.clone()) {
+                it.on_map = true;
+                items.push(it);
+            }
+        }
+        self.index = items.iter().enumerate().map(|(k, i)| (i.path.clone(), k)).collect();
+        self.items = items;
+        self.cats = f.cats;
+        self.bans = f.bans;
+        Ok(())
+    }
+
+    pub fn poll_export(&mut self, map_models: &HashSet<String>) {
+        if let LoadState::Exporting(p, _) = &self.state {
+            if !p.done() {
+                return;
+            }
+            let code = p.exit();
+            let lines = p.lines();
+            self.state = match code {
+                Some(0) => match self.read_json(map_models) {
+                    Ok(()) => LoadState::Ready,
+                    Err(e) => LoadState::Failed(e),
+                },
+                _ => LoadState::Failed(lines.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join("\n")),
+            };
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(self.state, LoadState::Ready)
+    }
+
+    pub fn item(&self, path: &str) -> Option<&Item> {
+        self.index.get(path).and_then(|k| self.items.get(*k))
+    }
+
+    pub fn save_prefs(&mut self) {
+        self.rev += 1;
+        let p = Prefs { favorites: self.favorites.clone(), recent: self.recent.clone(), tag_fix: self.tag_fix.clone(), names: self.names.clone(), kits: self.kits.clone(), structures: self.structures.clone() };
+        let _ = std::fs::write(prefs_file(), serde_json::to_string_pretty(&p).unwrap_or_default());
+    }
+
+    /// Adds models to a set (made if new) or takes them out; an emptied set stays until deleted.
+    pub fn kit_edit(&mut self, name: &str, add: &[String], remove: &[String]) {
+        let k = self.kits.entry(name.to_string()).or_default();
+        for m in add {
+            if !k.contains(m) {
+                k.push(m.clone());
+            }
+        }
+        k.retain(|m| !remove.contains(m));
+        self.save_prefs();
+    }
+
+    pub fn kit_delete(&mut self, name: &str) -> bool {
+        let had = self.kits.remove(name).is_some();
+        self.save_prefs();
+        had
+    }
+
+    pub fn touch_recent(&mut self, path: &str) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_string());
+        self.recent.truncate(40);
+        self.save_prefs();
+    }
+
+    pub fn set_favorite(&mut self, path: &str, on: bool) {
+        if on {
+            self.favorites.insert(path.to_string());
+        } else {
+            self.favorites.remove(path);
+        }
+        self.save_prefs();
+    }
+
+    /// Tags of a model as shown: automatic ones, the owner's fix on top.
+    pub fn tags_of(&self, path: &str) -> Vec<String> {
+        let on_map = self.item(path).is_some_and(|i| i.on_map);
+        tagger::effective(self.tags.get(path), self.tag_fix.get(path), on_map)
+    }
+
+    /// The owner's name, else the precise noun with the file name.
+    pub fn display(&self, path: &str) -> String {
+        if let Some(n) = self.own_name(path) {
+            return n;
+        }
+        let short = crate::names::short(path);
+        match self.tags.get(path).map(|a| a.noun.as_str()).filter(|n| !n.is_empty()) {
+            Some(n) => format!("{n} · {short}"),
+            None => short,
+        }
+    }
+
+    pub fn own_name(&self, path: &str) -> Option<String> {
+        self.names.get(path).filter(|n| !n.trim().is_empty()).cloned()
+    }
+
+    pub fn set_tag(&mut self, path: &str, tag: &str, on: bool) {
+        let auto_has = self.tags.get(path).is_some_and(|a| a.tags.iter().any(|t| t == tag));
+        let f = self.tag_fix.entry(path.to_string()).or_default();
+        let g = tagger::group_of(tag);
+        if on {
+            f.remove.remove(tag);
+            if tagger::single(g) {
+                f.add.retain(|t| tagger::group_of(t) != g);
+            }
+            if !auto_has || tagger::single(g) {
+                f.add.insert(tag.to_string());
+            }
+        } else {
+            f.add.remove(tag);
+            if auto_has {
+                f.remove.insert(tag.to_string());
+            }
+        }
+        if f.add.is_empty() && f.remove.is_empty() {
+            self.tag_fix.remove(path);
+        }
+        self.save_prefs();
+    }
+
+    pub fn reset_tags(&mut self, path: &str) {
+        self.tag_fix.remove(path);
+        self.save_prefs();
+    }
+
+    pub fn rename(&mut self, path: &str, name: &str) {
+        if name.trim().is_empty() {
+            self.names.remove(path);
+        } else {
+            self.names.insert(path.to_string(), name.trim().to_string());
+        }
+        self.save_prefs();
+    }
+
+    /// What a search query is matched against: category, noun, the owner's name, tag labels.
+    pub fn haystack(&self, path: &str) -> String {
+        let mut h = path.to_string();
+        if let Some(i) = self.item(path) {
+            h.push(' ');
+            h.push_str(&i.cat_label.to_lowercase());
+        }
+        if let Some(a) = self.tags.get(path) {
+            h.push(' ');
+            h.push_str(&a.noun);
+        }
+        if let Some(n) = self.names.get(path) {
+            h.push(' ');
+            h.push_str(&n.to_lowercase());
+        }
+        for t in self.tags_of(path) {
+            h.push(' ');
+            h.push_str(&tagger::label(&t).to_lowercase());
+        }
+        h
+    }
+
+    pub fn start_tagging(&mut self, vfs: Arc<crate::vfs::Vfs>) {
+        if self.tag_state != TagState::Idle || !self.ready() {
+            return;
+        }
+        let inputs: Vec<tagger::Input> = self
+            .items
+            .iter()
+            .map(|i| tagger::Input { path: i.path.clone(), cat: i.cat.clone(), static_prop: i.static_prop, lo: i.lo, hi: i.hi })
+            .collect();
+        let file = self.dir.join("tags.json");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let (m, fresh) = tagger::run(&vfs, &inputs, &file);
+            let _ = tx.send((m, fresh, t.elapsed().as_secs_f32()));
+        });
+        self.tag_rx = Some(Mutex::new(rx));
+        self.tag_state = TagState::Running;
+    }
+
+    pub fn poll_tagging(&mut self) {
+        let got = self.tag_rx.as_ref().and_then(|r| r.lock().unwrap().try_recv().ok());
+        if let Some((m, fresh, secs)) = got {
+            crate::wlog!("метки каталога: {} моделей, заново {fresh}, {secs:.1} с", m.len());
+            self.tags = m;
+            self.tag_state = TagState::Done(fresh, secs);
+            self.rev += 1;
+            self.tag_rx = None;
+        }
+    }
+
+    /// Filtered view. `cat` is a category code, "fav", "recent", "map" or "" for all.
+    pub fn search<'a>(&'a self, query: &str, cat: &str, pack: &str, show_hidden: bool) -> Vec<&'a Item> {
+        self.search_tags(query, cat, pack, show_hidden, &TagFilter::default())
+    }
+
+    pub fn search_tags<'a>(&'a self, query: &str, cat: &str, pack: &str, show_hidden: bool, tf: &TagFilter) -> Vec<&'a Item> {
+        let q = query.trim().to_lowercase();
+        let base: Vec<&Item> = match cat {
+            "recent" => self.recent.iter().filter_map(|p| self.item(p)).collect(),
+            k if k.starts_with("kit:") => self.kits.get(&k[4..]).map(|v| v.iter().filter_map(|p| self.item(p)).collect()).unwrap_or_default(),
+            _ => self.items.iter().collect(),
+        };
+        base.into_iter()
+            .filter(|i| show_hidden || cat.starts_with("ban") || cat.starts_with("kit:") || !(i.banned || i.cat == "sky"))
+            .filter(|i| match cat {
+                "" | "recent" => true,
+                k if k.starts_with("kit:") => true,
+                "fav" => self.favorites.contains(&i.path),
+                "map" => i.on_map,
+                c => i.cat == c,
+            })
+            .filter(|i| pack.is_empty() || i.pack == pack)
+            .filter(|i| q.is_empty() || i.path.contains(&q) || self.haystack(&i.path).contains(&q))
+            .filter(|i| tf.on.is_empty() || tf.passes(&self.tags_of(&i.path)))
+            .collect()
+    }
+
+    /// Asks for a thumbnail; returns it when it is ready.
+    pub fn thumb(&mut self, path: &str) -> Option<Handle<Image>> {
+        match self.thumbs.get(path) {
+            Some(ThumbState::Ready(h)) => Some(h.clone()),
+            Some(_) => None,
+            None => {
+                self.thumbs.insert(path.to_string(), ThumbState::Waiting);
+                self.queue.push_back(path.to_string());
+                None
+            }
+        }
+    }
+
+    pub fn thumb_file(&self, path: &str) -> PathBuf {
+        self.dir.join("thumbs").join(thumb_name(path))
+    }
+
+    pub fn pending_thumbs(&self) -> usize {
+        self.queue.len() + self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+fn load_png(path: &std::path::Path) -> Option<Image> {
+    let bytes = std::fs::read(path).ok()?;
+    Image::from_buffer(&bytes, ImageType::Extension("png"), CompressedImageFormats::NONE, true, ImageSampler::linear(), RenderAssetUsages::RENDER_WORLD)
+        .ok()
+}
+
+/// Model path and skin of a thumbnail key (`path` or `path#skin`).
+pub fn thumb_key(key: &str) -> (&str, u32) {
+    match key.rsplit_once('#') {
+        Some((p, s)) => (p, s.parse().unwrap_or(0)),
+        None => (key, 0),
+    }
+}
+
+fn model_in_use(world: &World, path: &str) -> bool {
+    world.resource::<Ents>().pick.values().any(|p| p.model.as_deref() == Some(path))
+}
+
+/// Feeds thumbnail slots: cached PNGs are read, the rest are rendered on their own render layer.
+pub fn thumb_driver(world: &mut World) {
+    if !world.contains_resource::<Catalog>() || !world.contains_resource::<Lib>() {
+        return;
+    }
+    // finished background loads
+    let batches: Vec<(Vec<String>, AssetBatch)> = {
+        let cat = world.resource::<Catalog>();
+        cat.rx.lock().unwrap().try_iter().collect()
+    };
+    for (paths, batch) in batches {
+        world.resource_scope(|world, mut lib: Mut<Lib>| {
+            world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                    let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+                    lib.upload(batch, &mut images, &mut meshes, &mut mats);
+                })
+            })
+        });
+        let mut cat = world.resource_mut::<Catalog>();
+        for p in paths {
+            cat.loading.remove(&p);
+        }
+    }
+
+    for k in 0..SLOTS {
+        let slot = world.resource_mut::<Catalog>().slots[k].take();
+        match slot {
+            Some(mut s) => {
+                s.frames += 1;
+                if !s.requested && s.frames >= 6 {
+                    let flag = s.captured.clone();
+                    world
+                        .spawn(Screenshot::image(s.image.clone()))
+                        .observe(save_to_disk(s.file.clone()))
+                        .observe(move |ev: On<ScreenshotCaptured>| {
+                            let d = ev.image.data.as_deref().unwrap_or(&[]);
+                            let flat = d.chunks_exact(4).all(|px| px == &d[..4.min(d.len())]);
+                            *flag.lock().unwrap() = Some(flat);
+                        });
+                    s.requested = true;
+                }
+                let got = *s.captured.lock().unwrap();
+                // a model whose pipelines were not ready yet renders as plain background; try again later
+                if got == Some(true) {
+                    let n = {
+                        let mut cat = world.resource_mut::<Catalog>();
+                        let n = cat.attempts.entry(s.path.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    if n < 4 {
+                        world.entity_mut(s.cam).despawn();
+                        world.entity_mut(s.root).despawn();
+                        let _ = std::fs::remove_file(&s.file);
+                        world.resource_mut::<Catalog>().queue.push_back(s.path.clone());
+                        continue;
+                    }
+                }
+                let done = got.is_some();
+                if done || s.frames > 600 {
+                    world.entity_mut(s.cam).despawn();
+                    world.entity_mut(s.root).despawn();
+                    let model = thumb_key(&s.path).0.to_string();
+                    let busy = model_in_use(world, &model) || world.resource::<Catalog>().slots.iter().flatten().any(|o| thumb_key(&o.path).0 == model);
+                    if !busy {
+                        world.resource_mut::<Lib>().models.remove(&model);
+                    }
+                    let mut cat = world.resource_mut::<Catalog>();
+                    cat.rendered += done as usize;
+                    let st = if done { ThumbState::Ready(s.image.clone()) } else { ThumbState::Failed };
+                    cat.thumbs.insert(s.path.clone(), st);
+                } else {
+                    world.resource_mut::<Catalog>().slots[k] = Some(s);
+                }
+            }
+            None => start_slot(world, k),
+        }
+    }
+}
+
+fn start_slot(world: &mut World, k: usize) {
+    // take the next thumbnail that can start now; models still loading stay queued
+    let mut need_load = Vec::new();
+    let next = {
+        let mut cat = world.resource_mut::<Catalog>();
+        let mut picked = None;
+        let n = cat.queue.len();
+        for _ in 0..n {
+            let p = cat.queue.pop_front().unwrap();
+            let file = cat.thumb_file(&p);
+            // a cached flat image is about 500 bytes; render those again
+            let small = std::fs::metadata(&file).map(|m| m.len() < 800).unwrap_or(false);
+            if small {
+                let _ = std::fs::remove_file(&file);
+            }
+            if file.is_file() {
+                picked = Some((p, file, true));
+                break;
+            }
+            if cat.loading.contains(thumb_key(&p).0) {
+                cat.queue.push_back(p);
+                continue;
+            }
+            picked = Some((p, file, false));
+            break;
+        }
+        picked
+    };
+    let Some((path, file, cached)) = next else { return };
+    if cached {
+        let st = match load_png(&file) {
+            Some(img) => ThumbState::Ready(world.resource_mut::<Assets<Image>>().add(img)),
+            None => ThumbState::Failed,
+        };
+        world.resource_mut::<Catalog>().thumbs.insert(path, st);
+        return;
+    }
+    let model = thumb_key(&path).0.to_string();
+    let skin = thumb_key(&path).1 as usize;
+    if !world.resource::<Lib>().models.contains_key(&model) {
+        // load this one and a few more queued ones on a worker thread
+        need_load.push(model.clone());
+        {
+            let lib = world.resource::<Lib>();
+            let cat = world.resource::<Catalog>();
+            let more: Vec<String> = cat
+                .queue
+                .iter()
+                .filter(|p| !cat.thumb_file(p).is_file())
+                .map(|p| thumb_key(p).0.to_string())
+                .filter(|m| !cat.loading.contains(m) && !lib.models.contains_key(m) && *m != model)
+                .take(7)
+                .collect();
+            need_load.extend(more);
+        }
+        {
+            let mut cat = world.resource_mut::<Catalog>();
+            for p in &need_load {
+                cat.loading.insert(p.clone());
+            }
+            cat.queue.push_back(path);
+        }
+        let lib = world.resource::<Lib>();
+        let vfs = lib.vfs.clone();
+        let have_m = lib.have_mats();
+        let have_t = lib.have_tex();
+        let tx = world.resource::<Catalog>().tx.clone();
+        let paths = need_load;
+        std::thread::spawn(move || {
+            let mut st = scene::Stats::default();
+            let b = scene::build_assets(&vfs, &paths, &[], &have_m, &have_t, None, &mut st);
+            let _ = tx.send((paths, b));
+        });
+        return;
+    }
+    let info = world.resource::<Lib>().models[&model].info.clone();
+    let layer = RenderLayers::layer(k + 1);
+    let root = editor::spawn_model(world, &model, skin, Transform::IDENTITY, Some(layer.clone()));
+    let c = (info.min + info.max) * 0.5;
+    let r = ((info.max - info.min).length() * 0.5).max(4.0);
+    let fov = 30f32.to_radians();
+    let dist = r / (fov * 0.5).sin() * 1.02;
+    let dir = Vec3::new(1.0, 0.55, -0.75).normalize();
+    let eye = c + dir * dist;
+    let mut img = Image::new_target_texture(THUMB, THUMB, TextureFormat::Bgra8UnormSrgb, None);
+    img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    let image = world.resource_mut::<Assets<Image>>().add(img);
+    let cam = world
+        .spawn((
+            Camera3d::default(),
+            Camera { order: -10 - k as isize, clear_color: ClearColorConfig::Custom(Color::srgb(0.11, 0.12, 0.13)), ..default() },
+            Projection::Perspective(PerspectiveProjection { fov, near: (dist - r).max(0.5) * 0.5, far: dist + r * 2.0, ..default() }),
+            Tonemapping::None,
+            Transform::from_translation(eye).looking_at(c, Vec3::Y),
+            RenderTarget::Image(image.clone().into()),
+            layer,
+        ))
+        .id();
+    world.resource_mut::<Catalog>().slots[k] = Some(Slot {
+        path,
+        cam,
+        root,
+        image,
+        frames: 0,
+        requested: false,
+        captured: Arc::new(Mutex::new(None)),
+        file,
+    });
+}

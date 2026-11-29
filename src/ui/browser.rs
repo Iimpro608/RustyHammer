@@ -1,0 +1,1049 @@
+//! One panel for things: the model catalogue and what already stands on the map, with the same search,
+//! tag filters and three views.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
+
+use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM};
+use super::{Tool, UiState, select_one};
+use crate::actions::{Action, Actions};
+use crate::catalog::{Catalog, LoadState, TagFilter};
+use crate::editor::{self, Ents, Selection};
+use crate::icons::{self, Icon};
+use crate::names;
+use crate::tagger;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Catalog,
+    Map,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Large,
+    Small,
+    Rows,
+}
+
+impl View {
+    pub fn code(self) -> &'static str {
+        match self {
+            View::Large => "large",
+            View::Small => "small",
+            View::Rows => "rows",
+        }
+    }
+}
+
+/// Things standing on the map, one row per model (or per class for entities without a model).
+#[derive(Clone)]
+pub struct MapGroup {
+    pub key: String,
+    pub model: Option<String>,
+    pub title: String,
+    pub sub: String,
+    pub icon: Icon,
+    pub tint: Color32,
+    pub ids: Vec<u64>,
+    pub kind: Option<&'static str>,
+}
+
+pub struct BrowserUi {
+    pub source: Source,
+    pub view: View,
+    pub search: String,
+    /// "", "fav" or "recent".
+    pub quick: String,
+    pub show_hidden: bool,
+    pub filter: TagFilter,
+    pub show_filters: bool,
+    pub expanded: HashSet<String>,
+    /// Picking a model to put in place of the selected ones.
+    pub replace_for: bool,
+    /// Model whose tags and name are being edited.
+    pub tag_edit: Option<String>,
+    pub name_buf: String,
+    cat_key: Option<(String, String, bool, Vec<String>, u64)>,
+    cat_rows: Vec<String>,
+    counts: HashMap<String, usize>,
+    map_key: Option<(u64, usize, u64)>,
+    map_groups: Vec<MapGroup>,
+    map_view_key: Option<(String, Vec<String>, u64, u64)>,
+    map_rows: Vec<usize>,
+    /// Groups as shown: the expression filter keeps only the matching ids of each.
+    map_shown: Vec<MapGroup>,
+    /// The search field takes the keyboard on the next frame.
+    pub focus_search: bool,
+    /// Error of an expression typed in the map search.
+    expr_error: Option<String>,
+    kit_new: String,
+}
+
+impl Default for BrowserUi {
+    fn default() -> Self {
+        Self {
+            source: Source::Catalog,
+            view: View::Large,
+            search: String::new(),
+            quick: String::new(),
+            show_hidden: false,
+            filter: TagFilter::default(),
+            show_filters: false,
+            expanded: HashSet::new(),
+            replace_for: false,
+            tag_edit: None,
+            name_buf: String::new(),
+            cat_key: None,
+            cat_rows: Vec::new(),
+            counts: HashMap::new(),
+            map_key: None,
+            map_groups: Vec::new(),
+            map_view_key: None,
+            map_rows: Vec::new(),
+            map_shown: Vec::new(),
+            focus_search: false,
+            expr_error: None,
+            kit_new: String::new(),
+        }
+    }
+}
+
+/// Tint of an entity's icon: its own colour for lights and sprites, a fixed one per kind otherwise.
+pub fn ent_tint(e: &crate::doc::Ent) -> Color32 {
+    let c = e.class().to_ascii_lowercase();
+    let rgb = |k: &str, d: [u8; 3]| -> Color32 {
+        let v: Vec<f32> = e.get(k).unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if v.len() >= 3 {
+            let lift = |x: f32| (x.clamp(0.0, 255.0) * 0.75 + 64.0).min(255.0) as u8;
+            Color32::from_rgb(lift(v[0]), lift(v[1]), lift(v[2]))
+        } else {
+            Color32::from_rgb(d[0], d[1], d[2])
+        }
+    };
+    match c.as_str() {
+        "light" | "light_spot" | "light_dynamic" => rgb("_light", [255, 220, 150]),
+        "env_sprite" | "env_glow" => rgb("rendercolor", [255, 230, 190]),
+        _ => kind_tint(names::icon_of(&c, e.get("model").is_some())),
+    }
+}
+
+pub fn kind_tint(icon: Icon) -> Color32 {
+    match icon {
+        Icon::EntLight | Icon::EntSpot | Icon::EntSun => Color32::from_rgb(255, 214, 140),
+        Icon::EntFire => Color32::from_rgb(255, 150, 80),
+        Icon::EntSound => Color32::from_rgb(130, 184, 255),
+        Icon::EntSoundscape => Color32::from_rgb(120, 210, 220),
+        Icon::EntSprite => Color32::from_rgb(255, 232, 190),
+        Icon::EntSpawn => Color32::from_rgb(140, 220, 140),
+        Icon::EntParticles | Icon::EntFog => Color32::from_rgb(190, 196, 210),
+        _ => Color32::from_gray(205),
+    }
+}
+
+/// Kind tag that a model-less entity counts as, for the kind filter.
+fn class_kind(class: &str) -> Option<&'static str> {
+    let c = class.to_ascii_lowercase();
+    (c.starts_with("light") || c == "env_fire" || c == "env_sprite" || c == "env_glow").then_some("kind_light")
+}
+
+pub fn build_map_groups(ed: &editor::Editor, cat: Option<&Catalog>) -> Vec<MapGroup> {
+    let mut by: BTreeMap<String, MapGroup> = BTreeMap::new();
+    for (id, e) in ed.doc.points() {
+        let model = e.get("model").filter(|m| m.ends_with(".mdl")).map(crate::vfs::normalize);
+        let class = e.class().to_string();
+        let key = match &model {
+            Some(m) => m.clone(),
+            None => {
+                let (_, d) = names::title(e, |_| None);
+                let lc = class.to_ascii_lowercase();
+                // soundscapes and sprites differ by what they play or show; the rest by class only
+                if lc.starts_with("env_soundscape") || lc == "ambient_generic" || lc == "env_sprite" { format!("{class}:{d}") } else { class.clone() }
+            }
+        };
+        let g = by.entry(key.clone()).or_insert_with(|| {
+            let (kind, detail) = names::title(e, |m| cat.and_then(|c| c.own_name(m)));
+            let (title, sub) = match &model {
+                Some(m) => {
+                    let disp = cat.map(|c| c.display(m)).unwrap_or_else(|| names::short(m));
+                    (disp, m.clone())
+                }
+                None => {
+                    let lc = class.to_ascii_lowercase();
+                    if !detail.is_empty() && (lc.starts_with("env_soundscape") || lc == "ambient_generic" || lc == "env_sprite") {
+                        (format!("{kind}: {detail}"), class.clone())
+                    } else {
+                        (kind, class.clone())
+                    }
+                }
+            };
+            let icon = names::icon_of(&class, model.is_some());
+            MapGroup { key, model: model.clone(), title, sub, icon, tint: ent_tint(e), ids: Vec::new(), kind: if model.is_none() { class_kind(&class) } else { None } }
+        });
+        g.ids.push(id);
+    }
+    let mut v: Vec<MapGroup> = by.into_values().collect();
+    v.sort_by(|a, b| b.ids.len().cmp(&a.ids.len()).then(a.title.cmp(&b.title)));
+    v
+}
+
+fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback: Option<(Icon, Color32)>, label: Option<&str>, badge: Option<&str>, selected: bool, fav: bool, set: &icons::IconSet) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if selected {
+        ACCENT_BG
+    } else if resp.hovered() {
+        SURFACE_HI
+    } else {
+        SURFACE
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS, bg);
+    if selected {
+        ui.painter().rect_stroke(rect, theme::RADIUS, egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+    }
+    let side = if label.is_some() { size.x - 8.0 } else { size.x - 6.0 };
+    let img = Rect::from_min_size(rect.min + vec2((size.x - side) / 2.0, (size.x - side) / 2.0), vec2(side, side));
+    match (thumb, fallback) {
+        (Some(id), _) => {
+            ui.painter().image(id, img, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        (None, Some((icon, tint))) => {
+            ui.painter().rect_filled(img, 3, Color32::from_rgb(30, 32, 35));
+            let s = side * 0.42;
+            icons::paint(ui.painter(), Rect::from_center_size(img.center(), vec2(s, s)), icon, tint, set);
+        }
+        (None, None) => {
+            ui.painter().rect_filled(img, 3, Color32::from_rgb(30, 32, 35));
+        }
+    }
+    if let Some(l) = label {
+        let max = ((size.x - 10.0) / 6.2) as usize;
+        let short: String = if l.chars().count() > max { l.chars().take(max.saturating_sub(1)).collect::<String>() + "…" } else { l.to_string() };
+        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 13.0), egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(11.5), if selected { TEXT } else { Color32::from_gray(205) });
+    }
+    if fav {
+        icons::paint(ui.painter(), Rect::from_center_size(img.right_top() + vec2(-9.0, 9.0), vec2(12.0, 12.0)), Icon::Favorite, ACCENT, set);
+    }
+    if let Some(b) = badge {
+        let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::proportional(11.5), TEXT);
+        let br = Rect::from_min_size(img.left_top() + vec2(4.0, 4.0), g.size() + vec2(8.0, 3.0));
+        ui.painter().rect_filled(br, 8, Color32::from_black_alpha(190));
+        ui.painter().galley(br.min + vec2(4.0, 1.5), g, TEXT);
+    }
+    resp
+}
+
+/// Tooltip body of a catalogue model: name, file, tags.
+fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet, action: &str) {
+    ui.label(egui::RichText::new(cat.display(path)).strong());
+    ui.label(theme::dim(path));
+    if let Some(i) = cat.item(path) {
+        ui.label(theme::dim(format!("{} · {}", i.cat_label, if i.static_prop { "prop_static" } else { "prop_dynamic, нет $staticprop" })));
+    }
+    let tags = cat.tags_of(path);
+    if !tags.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for t in &tags {
+                let icon = Icon::from_id(t);
+                let _ = theme::chip(ui, set, icon, &tagger::label(t), None, false);
+            }
+        });
+    }
+    if let Some(a) = cat.tags.get(path) {
+        if !a.surfaceprop.is_empty() {
+            ui.label(theme::faint(format!("$surfaceprop {}", a.surfaceprop)));
+        }
+    }
+    ui.label(theme::faint(action));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn panel(
+    ui: &mut egui::Ui,
+    u: &mut UiState,
+    actions: &mut Actions,
+    cat: Option<&mut Catalog>,
+    tex: &HashMap<String, TextureId>,
+    ed: Option<&editor::Editor>,
+    ents: &Ents,
+    sel: &Selection,
+) {
+    if u.simple {
+        // search and the kind of thing, nothing else
+        u.browser.source = Source::Catalog;
+        u.browser.quick.clear();
+        u.browser.show_hidden = false;
+        u.browser.filter.on.retain(|t| t.starts_with("kind_"));
+    }
+    let set = &u.icons;
+    // source and view
+    if !u.simple {
+    ui.horizontal(|ui| {
+        let cur = if u.browser.source == Source::Catalog { 0 } else { 1 };
+        if let Some(k) = theme::segmented(
+            ui,
+            set,
+            &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте, по моделям")],
+            cur,
+        ) {
+            u.browser.source = if k == 0 { Source::Catalog } else { Source::Map };
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (v, icon, tip) in [(View::Rows, Icon::Rows, "Список с миниатюрой"), (View::Small, Icon::TilesSmall, "Плитка мелкая"), (View::Large, Icon::TilesLarge, "Плитка крупная")] {
+                if theme::icon_button_sized(ui, set, icon, tip, u.browser.view == v, true, 26.0).clicked() {
+                    u.browser.view = v;
+                }
+            }
+        });
+    });
+    }
+    ui.add_space(2.0);
+    // search and filter switch
+    let active_filters = u.browser.filter.on.len();
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);
+        let hint = if u.browser.source == Source::Catalog { "Поиск: бочка, дерево, barrel… (Ctrl+F)" } else { "Модель, класс, имя или z<0 & class=prop_static" };
+        let w = ui.available_width() - if u.simple { 34.0 } else { 66.0 };
+        let r = ui.add(egui::TextEdit::singleline(&mut u.browser.search).hint_text(hint).desired_width(w).min_size(vec2(0.0, if u.simple { 28.0 } else { 0.0 })));
+        if std::mem::take(&mut u.browser.focus_search) {
+            r.request_focus();
+        }
+        if u.browser.source == Source::Map {
+            r.on_hover_text("Условия: class, model, name, x, y, z, scale, skin, layer, mine или любой ключ;\nсравнения = != ~ (содержит) !~ > < >= <=; несколько — через & или «и».\nНапример: model~oak & scale>1.2");
+        }
+        if theme::icon_button_sized(ui, set, Icon::Clear, "Очистить поиск и фильтры", false, !u.browser.search.is_empty() || active_filters > 0, 24.0).clicked() {
+            u.browser.search.clear();
+            u.browser.filter.on.clear();
+        }
+        if u.simple {
+            return;
+        }
+        let tip = if active_filters > 0 { format!("Фильтры по меткам: включено {active_filters}") } else { "Фильтры по меткам: вид, материал, размер".into() };
+        let r = theme::icon_button_sized(ui, set, Icon::Filter, &tip, u.browser.show_filters || active_filters > 0, true, 24.0);
+        if active_filters > 0 {
+            ui.painter().circle_filled(r.rect.right_top() + vec2(-3.0, 3.0), 6.0, ACCENT);
+            ui.painter().text(r.rect.right_top() + vec2(-3.0, 3.0), egui::Align2::CENTER_CENTER, active_filters.to_string(), egui::FontId::proportional(9.5), Color32::BLACK);
+        }
+        if r.clicked() {
+            u.browser.show_filters = !u.browser.show_filters;
+        }
+    });
+
+    let Some(cat) = cat else {
+        ui.label(theme::dim("Каталог появится после загрузки карты."));
+        return;
+    };
+    match &cat.state {
+        LoadState::Exporting(_, t) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::dim(format!("Собираю каталог моделей… {:.0} с", t.elapsed().as_secs_f32())));
+            });
+            return;
+        }
+        LoadState::Failed(e) => {
+            ui.colored_label(theme::ERROR, format!("Каталог не собран: {}", crate::log::ru(e)));
+            return;
+        }
+        LoadState::Ready => {}
+    }
+
+    if u.simple {
+        if let Some(p) = kinds(ui, set, &u.browser) {
+            u.browser.filter.on.clear();
+            if let Some(t) = p {
+                u.browser.filter.on.insert(t);
+            }
+        }
+    } else if u.browser.source == Source::Catalog {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (code, icon, text) in [("", None, "Все"), ("fav", Some(Icon::Favorite), "Избранное"), ("recent", Some(Icon::Recent), "Недавние")] {
+                if theme::chip(ui, set, icon, text, None, u.browser.quick == code).clicked() {
+                    u.browser.quick = code.to_string();
+                }
+            }
+            for (name, list) in &cat.kits {
+                let code = format!("kit:{name}");
+                let on = u.browser.quick == code;
+                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — рассыпать кистью или удалить набор");
+                if r.clicked() {
+                    u.browser.quick = if on { String::new() } else { code.clone() };
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Рассыпать весь набор кистью").clicked() {
+                        u.scatter.models = list.clone();
+                        u.tool = Tool::Scatter;
+                        ui.close();
+                    }
+                    if ui.button("Удалить набор").clicked() {
+                        actions.push(Action::Kit { name: Some(name.clone()), add: None, remove: None, delete: true });
+                        if on {
+                            u.browser.quick.clear();
+                        }
+                        ui.close();
+                    }
+                });
+            }
+            if theme::chip(ui, set, Some(Icon::Hide), "Скрытые", None, u.browser.show_hidden)
+                .on_hover_text("То, что на карту не ставим: оружие, техника, ящики, сломанные модели, модели 3D-неба")
+                .clicked()
+            {
+                u.browser.show_hidden = !u.browser.show_hidden;
+            }
+        });
+    }
+
+    if u.browser.replace_for {
+        egui::Frame::new().fill(ACCENT_BG).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), Icon::Replace, ACCENT, set);
+                ui.add_space(20.0);
+                ui.label(format!("Выберите модель — она встанет вместо выбранного ({})", sel.ids.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button_sized(ui, set, Icon::Close, "Не менять", false, true, 22.0).clicked() {
+                        u.browser.replace_for = false;
+                    }
+                });
+            });
+        });
+    }
+
+    let tags_ready = !cat.tags.is_empty();
+    if !u.simple && (u.browser.show_filters || active_filters > 0) {
+        if !tags_ready {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::dim("Размечаю модели…"));
+            });
+        } else {
+            filters(ui, u, cat);
+        }
+    }
+
+    match u.browser.source {
+        Source::Catalog => catalog_list(ui, u, actions, cat, tex, sel),
+        Source::Map => map_list(ui, u, actions, cat, tex, ed, ents, sel),
+    }
+}
+
+/// One row of kinds: trees, stones, buildings… «Все» clears it.
+fn kinds(ui: &mut egui::Ui, set: &icons::IconSet, b: &BrowserUi) -> Option<Option<String>> {
+    let mut pick: Option<Option<String>> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        if theme::chip(ui, set, None, "Все", None, b.filter.on.is_empty()).clicked() {
+            pick = Some(None);
+        }
+        for t in tagger::all_tags().into_iter().filter(|t| t.starts_with("kind_")) {
+            let n = b.counts.get(t).copied().unwrap_or(0);
+            let on = b.filter.on.contains(t);
+            if n == 0 && !on {
+                continue;
+            }
+            let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), None, on);
+            theme::mark(ui.ctx(), format!("kind:{t}"), r.rect);
+            if r.clicked() {
+                pick = Some((!on).then(|| t.to_string()));
+            }
+        }
+    });
+    pick
+}
+
+fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
+    let set = &u.icons;
+    egui::Frame::new().fill(Color32::from_rgb(33, 35, 39)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+        for (g, label) in tagger::GROUPS {
+            ui.label(egui::RichText::new(label.to_uppercase()).size(10.5).color(theme::TEXT_FAINT).extra_letter_spacing(0.8));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for t in tagger::all_tags().into_iter().filter(|t| t.starts_with(g)) {
+                    let n = u.browser.counts.get(t).copied().unwrap_or(0);
+                    let on = u.browser.filter.on.contains(t);
+                    if n == 0 && !on {
+                        continue;
+                    }
+                    let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), Some(n), on);
+                    let r = r.on_hover_text(Icon::from_id(t).map(|i| i.meaning()).unwrap_or(t));
+                    if r.clicked() {
+                        if on {
+                            u.browser.filter.on.remove(t);
+                        } else {
+                            u.browser.filter.on.insert(t.to_string());
+                        }
+                    }
+                }
+            });
+        }
+        let _ = cat;
+    });
+}
+
+fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut Catalog, tex: &HashMap<String, TextureId>, sel: &Selection) {
+    let filt: Vec<String> = u.browser.filter.on.iter().cloned().collect();
+    let key = (u.browser.search.trim().to_lowercase(), u.browser.quick.clone(), u.browser.show_hidden, filt, cat.rev);
+    if u.browser.cat_key.as_ref() != Some(&key) {
+        let base: Vec<String> = cat.search(&key.0, &key.1, "", key.2).into_iter().map(|i| i.path.clone()).collect();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut rows = Vec::new();
+        for p in &base {
+            let tags = cat.tags_of(p);
+            // a chip counts what it would add in its own group while the other groups stay as set
+            for t in &tags {
+                let g = tagger::group_of(t);
+                let mut other = u.browser.filter.clone();
+                other.on.retain(|x| !x.starts_with(g));
+                if other.passes(&tags) {
+                    *counts.entry(t.clone()).or_default() += 1;
+                }
+            }
+            if u.browser.filter.passes(&tags) {
+                rows.push(p.clone());
+            }
+        }
+        u.browser.cat_rows = rows;
+        u.browser.counts = counts;
+        u.browser.cat_key = Some(key);
+    }
+    let scatter = u.tool == Tool::Scatter;
+    ui.horizontal(|ui| {
+        ui.label(theme::dim(format!("{} моделей", u.browser.cat_rows.len())));
+        if scatter {
+            ui.label(theme::faint("щелчок — в кисть или из неё"));
+        }
+    });
+    let set = &u.icons;
+    let (cell, cols) = grid_dims(ui, u.browser.view);
+    let n = u.browser.cat_rows.len();
+    let rows = if u.browser.view == View::Rows { n } else { n.div_ceil(cols) };
+    let row_h = if u.browser.view == View::Rows { 44.0 } else { cell.y + 4.0 };
+    let mut want = Vec::new();
+    let mut pick = None;
+    let mut fav_toggle = None;
+    let mut replace = None;
+    let mut to_brush = None;
+    let mut edit = None;
+    let mut where_model: Option<String> = None;
+    let mut kit_edit: Option<(String, String, bool)> = None;
+    let replace_for = u.browser.replace_for;
+    egui::ScrollArea::vertical().id_salt("cat_scroll").auto_shrink([false, false]).show_rows(ui, row_h, rows, |ui, range| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for r in range {
+            let idx: Vec<usize> = if u.browser.view == View::Rows { vec![r] } else { (r * cols..((r + 1) * cols).min(n)).collect() };
+            ui.horizontal(|ui| {
+                for k in idx {
+                    let path = &u.browser.cat_rows[k];
+                    let thumb = tex.get(path).copied();
+                    if thumb.is_none() {
+                        want.push(path.clone());
+                    }
+                    let selected = matches!(&u.tool, Tool::Place(m) if m == path) || (scatter && u.scatter.models.contains(path));
+                    let fav = cat.favorites.contains(path);
+                    let name = cat.display(path);
+                    let resp = if u.browser.view == View::Rows {
+                        row(ui, thumb, None, &name, path, None, selected, fav, set, &cat.tags_of(path))
+                    } else {
+                        let label = (u.browser.view == View::Large).then_some(name.as_str());
+                        tile(ui, cell, thumb, None, label, None, selected, fav, set)
+                    };
+                    let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
+                    let resp = resp.on_hover_ui(|ui| model_tip(ui, cat, path, set, what));
+                    if resp.clicked() {
+                        if replace_for {
+                            replace = Some(path.clone());
+                        } else if scatter {
+                            to_brush = Some(path.clone());
+                        } else {
+                            pick = Some(path.clone());
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(if fav { "Убрать из избранного" } else { "В избранное" }).clicked() {
+                            fav_toggle = Some((path.clone(), !fav));
+                            ui.close();
+                        }
+                        if ui.button("Метки и название…").clicked() {
+                            edit = Some(path.clone());
+                            ui.close();
+                        }
+                        if ui.add_enabled(!sel.ids.is_empty(), egui::Button::new("Заменить выбранное на эту модель")).clicked() {
+                            replace = Some(path.clone());
+                            ui.close();
+                        }
+                        if ui.button("Рассыпать кистью").clicked() {
+                            to_brush = Some(path.clone());
+                            ui.close();
+                        }
+                        let on_map = cat.item(path).map(|i| i.on_map).unwrap_or(false);
+                        if ui.add_enabled(on_map, egui::Button::new("Где на карте (Shift+F)")).on_disabled_hover_text("На карте её нет").clicked() {
+                            where_model = Some(path.clone());
+                            ui.close();
+                        }
+                        ui.menu_button("В набор", |ui| {
+                            for name in cat.kits.keys() {
+                                let has = cat.kits[name].contains(path);
+                                if ui.button(if has { format!("Убрать из «{name}»") } else { format!("В «{name}»") }).clicked() {
+                                    kit_edit = Some((name.clone(), path.clone(), !has));
+                                    ui.close();
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut u.browser.kit_new).hint_text("новый набор").desired_width(120.0));
+                                if ui.add_enabled(!u.browser.kit_new.trim().is_empty(), egui::Button::new("Создать")).clicked() {
+                                    kit_edit = Some((u.browser.kit_new.trim().to_string(), path.clone(), true));
+                                    u.browser.kit_new.clear();
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        }
+    });
+    for p in want.into_iter().take(64) {
+        cat.thumb(&p);
+    }
+    if let Some(p) = pick {
+        u.tool = Tool::Place(p);
+    }
+    if let Some(p) = to_brush {
+        if let Some(k) = u.scatter.models.iter().position(|m| *m == p) {
+            u.scatter.models.remove(k);
+        } else {
+            u.scatter.models.push(p);
+        }
+        u.tool = Tool::Scatter;
+    }
+    if let Some((p, on)) = fav_toggle {
+        actions.push(Action::Favorite { model: p, on });
+    }
+    if let Some(p) = replace {
+        actions.push(Action::Set { ids: None, model: Some(p), skin: None, class: None, kv: None });
+        u.browser.replace_for = false;
+    }
+    if let Some(p) = edit {
+        u.browser.name_buf = cat.own_name(&p).unwrap_or_default();
+        u.browser.tag_edit = Some(p);
+    }
+    if let Some(m) = where_model {
+        actions.push(Action::Where { ids: None, model: Some(m), class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None });
+    }
+    if let Some((k, m, add)) = kit_edit {
+        let (a, r) = if add { (Some(vec![m]), None) } else { (None, Some(vec![m])) };
+        actions.push(Action::Kit { name: Some(k), add: a, remove: r, delete: false });
+    }
+}
+
+fn grid_dims(ui: &egui::Ui, view: View) -> (egui::Vec2, usize) {
+    let cell = match view {
+        View::Large => vec2(104.0, 126.0),
+        View::Small => vec2(60.0, 60.0),
+        View::Rows => vec2(ui.available_width(), 40.0),
+    };
+    let cols = ((ui.available_width() + 4.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
+    (cell, cols)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row(
+    ui: &mut egui::Ui,
+    thumb: Option<TextureId>,
+    fallback: Option<(Icon, Color32)>,
+    title: &str,
+    sub: &str,
+    count: Option<String>,
+    selected: bool,
+    fav: bool,
+    set: &icons::IconSet,
+    tags: &[String],
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let bg = if selected {
+        ACCENT_BG
+    } else if resp.hovered() {
+        SURFACE_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, theme::RADIUS, bg);
+    let img = Rect::from_min_size(rect.min + vec2(3.0, 3.0), vec2(34.0, 34.0));
+    match (thumb, fallback) {
+        (Some(id), _) => {
+            ui.painter().image(id, img, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        (None, Some((icon, tint))) => {
+            ui.painter().rect_filled(img, 3, Color32::from_rgb(30, 32, 35));
+            icons::paint(ui.painter(), img.shrink(8.0), icon, tint, set);
+        }
+        _ => {
+            ui.painter().rect_filled(img, 3, Color32::from_rgb(30, 32, 35));
+        }
+    }
+    let x = img.right() + 9.0;
+    let right_pad = if count.is_some() { 54.0 } else { 8.0 };
+    let clip = Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(rect.right() - right_pad, rect.bottom()));
+    let p = ui.painter().with_clip_rect(clip);
+    p.text(egui::pos2(x, rect.top() + 13.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(13.5), TEXT);
+    p.text(egui::pos2(x, rect.top() + 29.0), egui::Align2::LEFT_CENTER, sub, egui::FontId::proportional(11.0), TEXT_DIM);
+    if fav {
+        icons::paint(ui.painter(), Rect::from_center_size(img.right_top() + vec2(-4.0, 4.0), vec2(10.0, 10.0)), Icon::Favorite, ACCENT, set);
+    }
+    if let Some(c) = count {
+        ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, c, egui::FontId::proportional(13.0), ACCENT);
+    } else {
+        // material and size as tiny icons on the right
+        let mut ix = rect.right() - 10.0;
+        for t in tags.iter().filter(|t| t.starts_with("mat_") || t.starts_with("size_")).take(3).collect::<Vec<_>>().into_iter().rev() {
+            if let Some(i) = Icon::from_id(t) {
+                if icons::has_art(i, set) {
+                    icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(ix - 6.0, rect.center().y), vec2(12.0, 12.0)), i, TEXT_DIM, set);
+                    ix -= 16.0;
+                }
+            }
+        }
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut Catalog, tex: &HashMap<String, TextureId>, ed: Option<&editor::Editor>, ents: &Ents, sel: &Selection) {
+    let Some(ed) = ed else { return };
+    let key = (ed.revision, ents.pick.len(), cat.rev);
+    if u.browser.map_key != Some(key) {
+        u.browser.map_groups = build_map_groups(ed, Some(cat));
+        u.browser.map_key = Some(key);
+        u.browser.map_view_key = None;
+    }
+    let filt: Vec<String> = u.browser.filter.on.iter().cloned().collect();
+    let vkey = (u.browser.search.trim().to_lowercase(), filt, ed.revision, cat.rev);
+    if u.browser.map_view_key.as_ref() != Some(&vkey) {
+        let q = vkey.0.clone();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut rows = Vec::new();
+        let expr = if crate::work::looks_like_expr(&q) {
+            match crate::work::parse_expr(&q) {
+                Ok(x) => {
+                    u.browser.expr_error = None;
+                    Some(x)
+                }
+                Err(e) => {
+                    u.browser.expr_error = Some(e);
+                    None
+                }
+            }
+        } else {
+            u.browser.expr_error = None;
+            None
+        };
+        u.browser.map_shown = match &expr {
+            Some(x) => u
+                .browser
+                .map_groups
+                .iter()
+                .filter_map(|g| {
+                    let ids: Vec<u64> = g.ids.iter().copied().filter(|id| ed.doc.get(*id).is_some_and(|e| crate::work::expr_match(x, *id, e, ents))).collect();
+                    (!ids.is_empty()).then(|| MapGroup { ids, ..g.clone() })
+                })
+                .collect(),
+            None => u.browser.map_groups.clone(),
+        };
+        let q = if expr.is_some() || u.browser.expr_error.is_some() { String::new() } else { q };
+        for (k, g) in u.browser.map_shown.iter().enumerate() {
+            let text_ok = q.is_empty()
+                || g.title.to_lowercase().contains(&q)
+                || g.sub.to_lowercase().contains(&q)
+                || g.model.as_ref().is_some_and(|m| cat.haystack(m).contains(&q))
+                || g.ids.iter().any(|id| id.to_string() == q);
+            if !text_ok {
+                continue;
+            }
+            let tags: Vec<String> = match &g.model {
+                Some(m) => cat.tags_of(m),
+                None => g.kind.map(|k| vec![k.to_string(), "flag_light_source".to_string()]).unwrap_or_default(),
+            };
+            for t in &tags {
+                let gr = tagger::group_of(t);
+                let mut other = u.browser.filter.clone();
+                other.on.retain(|x| !x.starts_with(gr));
+                if other.passes(&tags) {
+                    *counts.entry(t.clone()).or_default() += g.ids.len();
+                }
+            }
+            if u.browser.filter.on.is_empty() || u.browser.filter.passes(&tags) {
+                rows.push(k);
+            }
+        }
+        u.browser.map_rows = rows;
+        u.browser.counts = counts;
+        u.browser.map_view_key = Some(vkey);
+    }
+    let total: usize = u.browser.map_rows.iter().map(|k| u.browser.map_shown[*k].ids.len()).sum();
+    if let Some(e) = &u.browser.expr_error {
+        ui.colored_label(theme::WARN, format!("Условие не понято: {e}"));
+    }
+    ui.label(theme::dim(format!("{} видов, {} штук", u.browser.map_rows.len(), total)));
+    let mut where_ids: Option<Vec<u64>> = None;
+    let set = &u.icons;
+    let mut select: Option<(Vec<u64>, bool)> = None;
+    let mut toggle = None;
+    let mut want = Vec::new();
+    if u.browser.view == View::Rows {
+        // flattened: group rows, then instance rows of expanded groups
+        let mut lines: Vec<(usize, Option<u64>)> = Vec::new();
+        for k in &u.browser.map_rows {
+            lines.push((*k, None));
+            let g = &u.browser.map_shown[*k];
+            if u.browser.expanded.contains(&g.key) {
+                for id in g.ids.iter().take(2000) {
+                    lines.push((*k, Some(*id)));
+                }
+            }
+        }
+        // group rows and instance rows differ in height, so the visible slice is found by offsets
+        const GROUP_H: f32 = 40.0;
+        const INST_H: f32 = 26.0;
+        const GAP_Y: f32 = 2.0;
+        let mut tops = Vec::with_capacity(lines.len() + 1);
+        let mut y = 0.0;
+        for (_, inst) in &lines {
+            tops.push(y);
+            y += if inst.is_some() { INST_H } else { GROUP_H } + GAP_Y;
+        }
+        tops.push(y);
+        egui::ScrollArea::vertical().id_salt("map_scroll").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            ui.set_height(y);
+            ui.spacing_mut().item_spacing = vec2(4.0, GAP_Y);
+            let first = tops.partition_point(|t| *t <= vp.min.y).saturating_sub(1);
+            let last = tops.partition_point(|t| *t < vp.max.y).min(lines.len());
+            ui.add_space(tops[first]);
+            for li in first..last {
+                let (k, inst) = lines[li];
+                let g = &u.browser.map_shown[k];
+                match inst {
+                    None => {
+                        let thumb = g.model.as_ref().and_then(|m| tex.get(m).copied());
+                        if g.model.is_some() && thumb.is_none() {
+                            want.push(g.model.clone().unwrap());
+                        }
+                        let all_sel = g.ids.iter().all(|id| sel.ids.contains(id));
+                        let open = u.browser.expanded.contains(&g.key);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let tip = if open { "Свернуть" } else { "Показать по одной" };
+                            if theme::icon_button_sized(ui, set, if open { Icon::Expand } else { Icon::Collapse }, tip, false, true, 20.0).clicked() {
+                                toggle = Some(g.key.clone());
+                            }
+                            let resp = row(ui, thumb, Some((g.icon, g.tint)), &g.title, &g.sub, Some(format!("×{}", g.ids.len())), all_sel, false, set, &[]);
+                            let resp = resp.on_hover_text("Щелчок — выбрать все такие, Shift — добавить к выбору; ПКМ — ещё");
+                            if resp.clicked() {
+                                let shift = ui.input(|i| i.modifiers.shift);
+                                select = Some((g.ids.clone(), shift));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button(format!("Где на карте ({})", g.ids.len())).clicked() {
+                                    where_ids = Some(g.ids.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Выбрать все").clicked() {
+                                    select = Some((g.ids.clone(), false));
+                                    ui.close();
+                                }
+                                if ui.button(if open { "Свернуть" } else { "Показать по одной" }).clicked() {
+                                    toggle = Some(g.key.clone());
+                                    ui.close();
+                                }
+                            });
+                        });
+                    }
+                    Some(id) => {
+                        let on = sel.ids.contains(&id);
+                        let pos = ed.doc.get(id).and_then(|e| e.vec3("origin")).map(|o| format!("x {:.0}  y {:.0}  z {:.0}", o[0], o[1], o[2])).unwrap_or_default();
+                        let mine = ents.mine.contains(&id);
+                        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), INST_H), Sense::click());
+                        let bg = if on {
+                            ACCENT_BG
+                        } else if resp.hovered() {
+                            SURFACE_HI
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        ui.painter().rect_filled(rect.shrink2(vec2(0.0, 1.0)), theme::RADIUS, bg);
+                        ui.painter().text(rect.left_center() + vec2(32.0, 0.0), egui::Align2::LEFT_CENTER, format!("№{id}"), egui::FontId::proportional(12.5), TEXT);
+                        ui.painter().text(rect.left_center() + vec2(100.0, 0.0), egui::Align2::LEFT_CENTER, pos, egui::FontId::proportional(12.0), TEXT_DIM);
+                        if mine {
+                            ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "правка", egui::FontId::proportional(11.0), ACCENT);
+                        }
+                        let resp = resp.on_hover_text("Щелчок — выбрать и показать; ПКМ — ещё");
+                        if resp.clicked() {
+                            select = Some((vec![id], false));
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Показать (F)").clicked() {
+                                select = Some((vec![id], false));
+                                ui.close();
+                            }
+                            if ui.button("Где ещё такие (Shift+F)").clicked() {
+                                where_ids = Some(g.ids.clone());
+                                ui.close();
+                            }
+                            if ui.button("Скрыть").clicked() {
+                                actions.push(Action::Hide { ids: Some(vec![id]) });
+                                ui.close();
+                            }
+                            if ui.button("Удалить").clicked() {
+                                actions.push(Action::Delete { ids: Some(vec![id]) });
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    } else {
+        let (cell, cols) = grid_dims(ui, u.browser.view);
+        let n = u.browser.map_rows.len();
+        egui::ScrollArea::vertical().id_salt("map_scroll").auto_shrink([false, false]).show_rows(ui, cell.y + 4.0, n.div_ceil(cols), |ui, range| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for r in range {
+                ui.horizontal(|ui| {
+                    for k in (r * cols)..((r + 1) * cols).min(n) {
+                        let g = &u.browser.map_shown[u.browser.map_rows[k]];
+                        let thumb = g.model.as_ref().and_then(|m| tex.get(m).copied());
+                        if g.model.is_some() && thumb.is_none() {
+                            want.push(g.model.clone().unwrap());
+                        }
+                        let all_sel = g.ids.iter().all(|id| sel.ids.contains(id));
+                        let badge = format!("×{}", g.ids.len());
+                        let label = (u.browser.view == View::Large).then_some(g.title.as_str());
+                        let resp = tile(ui, cell, thumb, Some((g.icon, g.tint)), label, Some(&badge), all_sel, false, set);
+                        let resp = resp.on_hover_ui(|ui| {
+                            ui.label(egui::RichText::new(&g.title).strong());
+                            ui.label(theme::dim(&g.sub));
+                            ui.label(theme::faint(format!("{} на карте · щелчок — выбрать все, ПКМ — по одной", g.ids.len())));
+                        });
+                        if resp.clicked() {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            select = Some((g.ids.clone(), shift));
+                        }
+                        let key = g.key.clone();
+                        resp.context_menu(|ui| {
+                            if ui.button(format!("Где на карте ({})", g.ids.len())).clicked() {
+                                where_ids = Some(g.ids.clone());
+                                ui.close();
+                            }
+                            if ui.button("Показать по одной").clicked() {
+                                toggle = Some(key.clone());
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        if toggle.is_some() {
+            u.browser.view = View::Rows;
+        }
+    }
+    for p in want.into_iter().take(48) {
+        cat.thumb(&p);
+    }
+    if let Some(k) = toggle {
+        if !u.browser.expanded.remove(&k) {
+            u.browser.expanded.insert(k);
+        }
+    }
+    if let Some(ids) = where_ids {
+        actions.push(Action::Where { ids: Some(ids), model: None, class: None, step: Some(1), select_all: false, clear: false, exact: true, tag: None, site: None, layer: None, expr: None });
+    }
+    if let Some((ids, add)) = select {
+        if ids.len() == 1 {
+            actions.push(select_one(Some(ids[0]), false));
+            actions.push(Action::Focus { ids: Some(ids) });
+        } else {
+            actions.push(Action::Select { ids: Some(ids), add, remove: false, toggle: false, clear: false, min: None, max: None, exact: !add });
+        }
+    }
+}
+
+/// Window for fixing a model's tags by hand and giving it a Russian name.
+pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: &HashMap<String, TextureId>) {
+    let Some(path) = u.browser.tag_edit.clone() else { return };
+    let mut open = true;
+    let set = &u.icons;
+    egui::Window::new("Метки модели").id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+            match tex.get(&path) {
+                Some(id) => {
+                    ui.painter().image(*id, r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None => {
+                    ui.painter().rect_filled(r, 4, SURFACE);
+                }
+            }
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(cat.display(&path)).strong().size(15.0));
+                ui.label(theme::dim(&path));
+                if let Some(a) = cat.tags.get(&path) {
+                    let mut info = Vec::new();
+                    if !a.noun.is_empty() {
+                        info.push(format!("по имени: {}", a.noun));
+                    }
+                    if !a.surfaceprop.is_empty() {
+                        info.push(format!("$surfaceprop {}", a.surfaceprop));
+                    }
+                    if a.skins > 1 {
+                        info.push(format!("окрасок {}", a.skins));
+                    }
+                    ui.label(theme::faint(info.join(" · ")));
+                }
+            });
+        });
+        theme::rule(ui);
+        ui.horizontal(|ui| {
+            ui.label(theme::dim("Название"));
+            let r = ui.add(egui::TextEdit::singleline(&mut u.browser.name_buf).hint_text("по-русски, например «корыто»").desired_width(220.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if theme::icon_button_sized(ui, set, Icon::Rename, "Сохранить название", false, true, 24.0).clicked() || enter {
+                cat.rename(&path, &u.browser.name_buf);
+            }
+        });
+        let tags = cat.tags_of(&path);
+        let auto: Vec<String> = cat.tags.get(&path).map(|a| a.tags.clone()).unwrap_or_default();
+        for (g, label) in tagger::GROUPS {
+            theme::section(ui, label);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for t in tagger::all_tags().into_iter().filter(|t| t.starts_with(g) && *t != "flag_on_map") {
+                    let on = tags.iter().any(|x| x == t);
+                    let hand = on != auto.iter().any(|x| x == t);
+                    let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), None, on);
+                    if hand {
+                        ui.painter().circle_filled(r.rect.right_top() + vec2(-4.0, 4.0), 3.0, ACCENT);
+                    }
+                    let r = r.on_hover_text(if hand { "Поправлено вручную" } else { "Определено автоматически" });
+                    if r.clicked() {
+                        cat.set_tag(&path, t, !on);
+                    }
+                }
+            });
+        }
+        theme::rule(ui);
+        ui.horizontal(|ui| {
+            let fixed = cat.tag_fix.contains_key(&path);
+            if ui.add_enabled(fixed, egui::Button::new("Вернуть автоматические")).clicked() {
+                cat.reset_tags(&path);
+            }
+            ui.label(theme::faint("Точка у метки — поправлено вручную."));
+        });
+    });
+    if !open {
+        u.browser.tag_edit = None;
+    }
+}

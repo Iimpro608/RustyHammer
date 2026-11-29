@@ -1,0 +1,619 @@
+//! Point entities on screen, selection, picking and the undoable edit operations.
+//! Every change of the document goes through [`apply`], which records it for undo and redraws the
+//! touched entities.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use bevy::camera::visibility::RenderLayers;
+use bevy::prelude::*;
+
+use crate::assets::Lib;
+use crate::doc::{Doc, Ent, fmt_num, fmt_vec3};
+use crate::layers::{self, Layer};
+use crate::pick::{self, Bvh, Hit};
+use crate::render::WfMaterial;
+use crate::scene::{self, angles_to_quat, prop_model, quat_to_angles, to_bevy32, to_source};
+
+#[derive(Resource)]
+pub struct Editor {
+    pub doc: Doc,
+    pub world_bvh: std::sync::Arc<Bvh>,
+    pub water_bvh: std::sync::Arc<Bvh>,
+    /// Bumped on every change, so autosave and the UI know when to look again.
+    pub revision: u64,
+    pub saved_revision: u64,
+    /// Entities changed in this session, saved or not ("my edits" together with the edits mark).
+    pub touched: HashSet<u64>,
+}
+
+#[derive(Component)]
+pub struct EntRoot {
+    pub id: u64,
+}
+
+#[derive(Component, Clone, PartialEq, Debug)]
+pub enum Kind {
+    Model { path: String, skin: usize },
+    Marker([u8; 3]),
+}
+
+#[derive(Component)]
+pub struct WorldPart(pub Layer);
+
+#[derive(Clone)]
+pub struct PickInfo {
+    pub world_from_local: Mat4,
+    pub model: Option<String>,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub local_min: Vec3,
+    pub local_max: Vec3,
+}
+
+#[derive(Resource, Default)]
+pub struct Ents {
+    pub roots: HashMap<u64, Entity>,
+    pub pick: HashMap<u64, PickInfo>,
+    pub layer: HashMap<u64, Layer>,
+    /// Added or changed by the owner: the edits mark from the working copy, or touched this session.
+    pub mine: HashSet<u64>,
+    /// Point entities without a model, drawn as icons.
+    pub markers: HashSet<u64>,
+}
+
+#[derive(Resource, Default)]
+pub struct Selection {
+    pub ids: BTreeSet<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub id: u64,
+    pub before: Option<Ent>,
+    pub after: Option<Ent>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SolidChange {
+    pub id: u64,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub owner: crate::doc::SolidOwner,
+}
+
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub label: String,
+    pub changes: Vec<Change>,
+    pub solids: Vec<SolidChange>,
+    /// A brush stroke's dabs share one step.
+    pub stroke: Option<u64>,
+}
+
+#[derive(Resource, Default)]
+pub struct History {
+    pub undo: Vec<Group>,
+    pub redo: Vec<Group>,
+}
+
+#[derive(Resource)]
+pub struct ViewState {
+    pub hidden: HashSet<u64>,
+    pub layers_off: HashSet<Layer>,
+    pub only_mine: bool,
+    /// Not drawn because of a layer, the only-mine filter or the foliage distance; not pickable.
+    pub culled: HashSet<u64>,
+    /// Trees and bushes farther than this from the camera are not drawn; 0 = no limit.
+    pub foliage_distance: f32,
+    pub snap: bool,
+    pub grid: f32,
+    pub angle_snap: f32,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 16.0, angle_snap: 15.0 }
+    }
+}
+
+/// Name test for trees and plants when the catalogue has not classified a model.
+pub fn looks_like_foliage(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    const DIRS: &[&str] = &["/trees", "props_foliage/", "/flora/", "/foliage/", "/vegetation/"];
+    const KEYS: &[&str] = &[
+        "tree", "pine", "spruce", "fir", "ash0", "ash_", "maple", "poplar", "oak", "birch", "aspen", "willow", "bush", "shrub", "fern", "plant",
+        "grass", "flower", "hedge", "ivy", "reed", "weed", "baum", "foliage", "cypress", "cedar", "trunk", "bulrush",
+    ];
+    DIRS.iter().any(|d| path.contains(d)) || KEYS.iter().any(|k| name.contains(k))
+}
+
+/// vbsp++ scales static props by `uniformscale`; the engine scales other props by `modelscale`.
+pub fn scale_key(e: &Ent) -> &'static str {
+    if e.class().eq_ignore_ascii_case("prop_static") { "uniformscale" } else { "modelscale" }
+}
+
+pub fn ent_scale(e: &Ent) -> f32 {
+    e.get(scale_key(e)).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0)
+}
+
+/// After a class change the scale moves to the key the new class reads.
+pub fn fix_scale_key(e: &mut Ent) {
+    let other = if scale_key(e) == "uniformscale" { "modelscale" } else { "uniformscale" };
+    if let Some(v) = e.get(other).map(|v| v.to_string()) {
+        e.remove(other);
+        if e.get(scale_key(e)).is_none() {
+            e.set(scale_key(e), v);
+        }
+    }
+}
+
+pub fn ent_transform(e: &Ent) -> Transform {
+    let o = e.vec3("origin").unwrap_or([0.0; 3]);
+    let a = e.vec3("angles").unwrap_or([0.0; 3]);
+    let s = ent_scale(e);
+    Transform { translation: Vec3::from_array(to_bevy32(o)), rotation: angles_to_quat(a[0], a[1], a[2]), scale: Vec3::splat(s) }
+}
+
+/// Writes a transform back into the keyvalues, keeping the old text where the value did not really change.
+pub fn set_transform(e: &mut Ent, t: &Transform) {
+    let o = to_source(t.translation);
+    let old_o = e.vec3("origin");
+    if old_o.map(|p| p.iter().zip(o.iter()).any(|(a, b)| (a - b).abs() > 0.005)).unwrap_or(true) {
+        e.set("origin", fmt_vec3(o));
+    }
+    let old_q = {
+        let a = e.vec3("angles").unwrap_or([0.0; 3]);
+        angles_to_quat(a[0], a[1], a[2])
+    };
+    if old_q.angle_between(t.rotation) > 1e-4 {
+        e.set("angles", fmt_vec3(quat_to_angles(t.rotation)));
+    }
+    let s = t.scale.x;
+    if (s - ent_scale(e)).abs() > 1e-4 {
+        e.set(scale_key(e), fmt_num(s));
+    }
+}
+
+fn marker_color(e: &Ent) -> [u8; 3] {
+    let c = e.class().to_ascii_lowercase();
+    if c == "light" || c == "light_spot" {
+        if let Some(v) = e.vec3("_light") {
+            return [v[0].clamp(0.0, 255.0) as u8, v[1].clamp(0.0, 255.0) as u8, v[2].clamp(0.0, 255.0) as u8];
+        }
+        return [255, 220, 150];
+    }
+    if c.starts_with("light") {
+        return [255, 240, 120];
+    }
+    if c.starts_with("info_player") {
+        return [90, 220, 110];
+    }
+    if c.starts_with("prop_") {
+        return [255, 0, 255];
+    }
+    if c.starts_with("ambient") || c.starts_with("env_sound") {
+        return [120, 180, 255];
+    }
+    [150, 160, 190]
+}
+
+pub fn kind_of(e: &Ent) -> Kind {
+    match prop_model(e) {
+        Some(path) => Kind::Model { path, skin: e.get("skin").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0) as usize },
+        None => Kind::Marker(marker_color(e)),
+    }
+}
+
+/// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
+/// preview and catalogue thumbnails.
+pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
+    world.resource_scope(|world, mut lib: Mut<Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|_, mut mats: Mut<Assets<WfMaterial>>| {
+                    lib.ensure(&[path.to_string()], &mut images, &mut meshes, &mut mats);
+                })
+            })
+        });
+        let parts: Vec<_> = lib.models[path]
+            .parts
+            .iter()
+            .map(|(m, aabb, skins)| (m.clone(), *aabb, skins.get(skin).or_else(|| skins.first()).cloned().unwrap()))
+            .collect();
+        let root = world.spawn((tf, Visibility::default())).id();
+        if let Some(l) = &layers {
+            world.entity_mut(root).insert(l.clone());
+        }
+        for (m, aabb, mat) in parts {
+            let mut c = world.spawn((Mesh3d(m), MeshMaterial3d(mat), aabb, ChildOf(root)));
+            if let Some(l) = &layers {
+                c.insert(l.clone());
+            }
+        }
+        root
+    })
+}
+
+fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
+    let tf = ent_transform(e);
+    let kind = kind_of(e);
+    let root = match &kind {
+        Kind::Model { path, skin } => spawn_model(world, path, *skin, tf, None),
+        // drawn as icons over the view; the pick box stands in for the body
+        Kind::Marker(_) => world.spawn((tf, Visibility::default())).id(),
+    };
+    world.entity_mut(root).insert((EntRoot { id }, kind.clone()));
+    let hidden = world.resource::<ViewState>().hidden.contains(&id);
+    if hidden {
+        world.entity_mut(root).insert(Visibility::Hidden);
+    }
+    update_pick(world, id, &tf, &kind);
+    root
+}
+
+fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
+    let (model, lmin, lmax) = match kind {
+        Kind::Model { path, .. } => {
+            let lib = world.resource::<Lib>();
+            let info = &lib.models[path].info;
+            (Some(path.clone()), info.min, info.max)
+        }
+        Kind::Marker(_) => (None, Vec3::splat(-8.0), Vec3::splat(8.0)),
+    };
+    let m = tf.to_matrix();
+    let (lo, hi) = pick::transform_aabb(&m, lmin, lmax);
+    let (layer, mine) = {
+        let ed = world.resource::<Editor>();
+        let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
+        match ed.doc.get(id) {
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id)),
+            None => (Layer::Other, false),
+        }
+    };
+    let marker = model.is_none();
+    let mut ents = world.resource_mut::<Ents>();
+    ents.pick.insert(id, PickInfo { world_from_local: m, model, lo, hi, local_min: lmin, local_max: lmax });
+    ents.layer.insert(id, layer);
+    if mine {
+        ents.mine.insert(id);
+    } else {
+        ents.mine.remove(&id);
+    }
+    if marker {
+        ents.markers.insert(id);
+    } else {
+        ents.markers.remove(&id);
+    }
+}
+
+/// Layers again once the catalogue knows the models.
+pub fn relayer(world: &mut World) {
+    let list: Vec<(u64, Layer)> = {
+        let ed = world.resource::<Editor>();
+        let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
+        world.resource::<Ents>().pick.keys().filter_map(|id| ed.doc.get(*id).map(|e| (*id, layers::of(e, cat)))).collect()
+    };
+    let mut ents = world.resource_mut::<Ents>();
+    for (id, l) in list {
+        ents.layer.insert(id, l);
+    }
+}
+
+/// Brings the visual of one entity in line with the document.
+pub fn sync(world: &mut World, id: u64) {
+    let want = {
+        let ed = world.resource::<Editor>();
+        if ed.doc.is_point(id) { ed.doc.get(id).cloned() } else { None }
+    };
+    let have = world.resource::<Ents>().roots.get(&id).copied();
+    match (have, want) {
+        (None, None) => {}
+        (Some(root), None) => {
+            world.entity_mut(root).despawn();
+            let mut ents = world.resource_mut::<Ents>();
+            ents.roots.remove(&id);
+            ents.pick.remove(&id);
+            ents.layer.remove(&id);
+            ents.mine.remove(&id);
+            ents.markers.remove(&id);
+        }
+        (have, Some(e)) => {
+            let kind = kind_of(&e);
+            if let Some(root) = have {
+                let same = world.get::<Kind>(root).map(|k| *k == kind).unwrap_or(false);
+                if same {
+                    let tf = ent_transform(&e);
+                    world.entity_mut(root).insert(tf);
+                    update_pick(world, id, &tf, &kind);
+                    return;
+                }
+                world.entity_mut(root).despawn();
+            }
+            let root = spawn_ent(world, id, &e);
+            world.resource_mut::<Ents>().roots.insert(id, root);
+        }
+    }
+}
+
+pub fn spawn_all(world: &mut World) {
+    let list: Vec<(u64, Ent)> = world.resource::<Editor>().doc.points().map(|(id, e)| (id, e.clone())).collect();
+    for (id, e) in list {
+        let root = spawn_ent(world, id, &e);
+        world.resource_mut::<Ents>().roots.insert(id, root);
+    }
+}
+
+/// Applies new states and records them as one undo step. Returns the changed ids.
+pub fn apply(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>) -> Result<Vec<u64>, String> {
+    apply_stroke(world, label, states, None)
+}
+
+/// [`apply`] that adds to the previous undo step when it belongs to the same stroke.
+pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
+    let mut changes = Vec::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        for (id, after) in states {
+            let before = ed.doc.get(id).cloned();
+            if before.is_some() && !ed.doc.is_point(id) {
+                return Err(format!("{id}: brush entities are read-only"));
+            }
+            if before == after {
+                continue;
+            }
+            changes.push(Change { id, before, after });
+        }
+        for c in &changes {
+            ed.doc.put(c.id, c.after.clone())?;
+        }
+        if !changes.is_empty() {
+            ed.revision += 1;
+        }
+        for c in &changes {
+            ed.touched.insert(c.id);
+        }
+    }
+    let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
+    for id in &ids {
+        sync(world, *id);
+    }
+    {
+        let mut sel = world.resource_mut::<Selection>();
+        for c in &changes {
+            if c.after.is_none() {
+                sel.ids.remove(&c.id);
+            }
+        }
+    }
+    if !changes.is_empty() {
+        let mut h = world.resource_mut::<History>();
+        h.redo.clear();
+        match h.undo.last_mut() {
+            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.changes.extend(changes),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke }),
+        }
+    }
+    Ok(ids)
+}
+
+/// Point entities and brushes changed as one undo step: (id, new state) for each.
+pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
+    let mut changes = Vec::new();
+    let mut sch = Vec::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        for (id, after) in ents {
+            let before = ed.doc.get(id).cloned();
+            if before.is_some() && !ed.doc.is_point(id) {
+                return Err(format!("{id}: brush entities are read-only"));
+            }
+            if before != after {
+                changes.push(Change { id, before, after });
+            }
+        }
+        for (id, after, owner) in solids {
+            let before = ed.doc.solid(id).map(str::to_string);
+            if before != after {
+                sch.push(SolidChange { id, before, after, owner });
+            }
+        }
+        for c in &changes {
+            ed.doc.put(c.id, c.after.clone())?;
+        }
+        for c in &sch {
+            if ed.doc.solid_owner(c.id).is_some() {
+                ed.doc.put_solid(c.id, c.after.clone())?;
+            } else if let Some(t) = &c.after {
+                ed.doc.add_solid(c.id, t.clone(), c.owner.clone())?;
+            }
+        }
+        if !changes.is_empty() || !sch.is_empty() {
+            ed.revision += 1;
+        }
+        for c in &changes {
+            ed.touched.insert(c.id);
+        }
+    }
+    for c in &changes {
+        sync(world, c.id);
+    }
+    let sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
+    crate::brushes::changed(world, &sids);
+    {
+        let mut sel = world.resource_mut::<Selection>();
+        for c in &changes {
+            if c.after.is_none() {
+                sel.ids.remove(&c.id);
+            }
+        }
+    }
+    if !changes.is_empty() || !sch.is_empty() {
+        let mut h = world.resource_mut::<History>();
+        h.redo.clear();
+        h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke: None });
+    }
+    Ok(())
+}
+
+pub fn undo(world: &mut World, redo: bool) -> Option<String> {
+    let g = {
+        let mut h = world.resource_mut::<History>();
+        if redo { h.redo.pop() } else { h.undo.pop() }
+    }?;
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        // one step may change an entity more than once (a stroke): undo walks back, redo forward
+        let order: Box<dyn Iterator<Item = &Change>> = if redo { Box::new(g.changes.iter()) } else { Box::new(g.changes.iter().rev()) };
+        for c in order {
+            let state = if redo { c.after.clone() } else { c.before.clone() };
+            let _ = ed.doc.put(c.id, state);
+            ed.touched.insert(c.id);
+        }
+        let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
+        for c in order {
+            let state = if redo { c.after.clone() } else { c.before.clone() };
+            let _ = ed.doc.put_solid(c.id, state);
+        }
+        ed.revision += 1;
+    }
+    let sids: Vec<u64> = g.solids.iter().map(|c| c.id).collect();
+    if !sids.is_empty() {
+        crate::brushes::changed(world, &sids);
+    }
+    let mut seen = HashSet::new();
+    for c in &g.changes {
+        if seen.insert(c.id) {
+            sync(world, c.id);
+        }
+    }
+    {
+        let mut sel = world.resource_mut::<Selection>();
+        for c in &g.changes {
+            let exists = if redo { c.after.is_some() } else { c.before.is_some() };
+            if !exists {
+                sel.ids.remove(&c.id);
+            }
+        }
+    }
+    let label = g.label.clone();
+    let mut h = world.resource_mut::<History>();
+    if redo { h.undo.push(g) } else { h.redo.push(g) }
+    Some(label)
+}
+
+pub struct RayHit {
+    pub t: f32,
+    pub normal: Vec3,
+    pub id: Option<u64>,
+}
+
+/// Closest hit of a world-space ray on brushes and visible entities, skipping `skip`.
+pub fn cast(world: &World, o: Vec3, d: Vec3, skip: &HashSet<u64>, with_entities: bool) -> Option<RayHit> {
+    let ed = world.resource::<Editor>();
+    let ents = world.resource::<Ents>();
+    let lib = world.resource::<Lib>();
+    let view = world.resource::<ViewState>();
+    let mut best: Option<RayHit> = ed.world_bvh.ray(o, d, 1e7).map(|h| RayHit { t: h.t, normal: h.normal, id: None });
+    if !with_entities {
+        return best;
+    }
+    let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+    let mut cands: Vec<(f32, u64)> = ents
+        .pick
+        .iter()
+        .filter(|(id, _)| !skip.contains(id) && !view.hidden.contains(id) && !view.culled.contains(id))
+        .filter_map(|(id, p)| pick::slab(o, inv, p.lo, p.hi).map(|t| (t, *id)))
+        .collect();
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (t0, id) in cands {
+        if best.as_ref().map(|b| t0 > b.t).unwrap_or(false) {
+            break;
+        }
+        let p = &ents.pick[&id];
+        let hit: Option<Hit> = match &p.model {
+            Some(m) => lib.models.get(m).and_then(|rt| pick::ray_model(&rt.bvh, &p.world_from_local, o, d, 1e7)),
+            None => Some(Hit { t: t0, normal: -d }),
+        };
+        if let Some(h) = hit {
+            if best.as_ref().map(|b| h.t < b.t).unwrap_or(true) {
+                best = Some(RayHit { t: h.t, normal: h.normal, id: Some(id) });
+            }
+        }
+    }
+    best
+}
+
+/// New origin that puts the entity's lowest point on whatever is below it.
+pub fn ground_origin(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Vec3> {
+    let p = world.resource::<Ents>().pick.get(&id)?.clone();
+    let x = (p.lo.x + p.hi.x) * 0.5;
+    let z = (p.lo.z + p.hi.z) * 0.5;
+    let top = p.hi.y + 1.0;
+    let h = cast(world, Vec3::new(x, top, z), Vec3::NEG_Y, skip, true)?;
+    let ground = top - h.t;
+    let origin = p.world_from_local.transform_point3(Vec3::ZERO);
+    Some(origin + Vec3::Y * (ground - p.lo.y))
+}
+
+pub fn snap_value(v: f32, step: f32) -> f32 {
+    if step <= 0.0 { v } else { (v / step).round() * step }
+}
+
+/// Keyvalues for a new prop of a model, the way the palette and Hammer write them.
+pub fn new_prop(class: &str, model: &str, origin: [f32; 3], angles: [f32; 3], skin: usize) -> Ent {
+    let mut kv: Vec<(String, String)> = vec![
+        ("classname".into(), class.into()),
+        ("angles".into(), fmt_vec3(angles)),
+        ("fademindist".into(), "-1".into()),
+        ("fadescale".into(), "1".into()),
+        ("model".into(), model.into()),
+        ("skin".into(), skin.to_string()),
+        ("solid".into(), "6".into()),
+        ("disableshadows".into(), "0".into()),
+    ];
+    if class == "prop_static" {
+        kv.push(("screenspacefade".into(), "0".into()));
+    } else {
+        kv.push(("DefaultAnim".into(), String::new()));
+        kv.push(("RandomAnimation".into(), "0".into()));
+        kv.push(("spawnflags".into(), "0".into()));
+    }
+    kv.push(("origin".into(), fmt_vec3(origin)));
+    Ent { kv, subs: String::new() }
+}
+
+pub fn new_light(origin: [f32; 3], color: [u8; 3], brightness: f32) -> Ent {
+    let kv = vec![
+        ("classname".into(), "light".into()),
+        ("_light".into(), format!("{} {} {} {}", color[0], color[1], color[2], fmt_num(brightness))),
+        ("_lightHDR".into(), "-1 -1 -1 1".into()),
+        ("_lightscaleHDR".into(), "1".into()),
+        ("_quadratic_attn".into(), "1".into()),
+        ("_fifty_percent_distance".into(), "110".into()),
+        ("_zero_percent_distance".into(), "380".into()),
+        ("origin".into(), fmt_vec3(origin)),
+    ];
+    Ent { kv, subs: String::new() }
+}
+
+/// Copy of an entity without its identity: the id is assigned on insert, the edit mark belongs to the original.
+pub fn clone_for_copy(e: &Ent) -> Ent {
+    let mut c = e.clone();
+    c.remove("id");
+    c.remove("hammerid");
+    c.remove("wf_edit");
+    c
+}
+
+pub fn model_info(world: &mut World, path: &str) -> Option<scene::ModelInfo> {
+    world.resource_scope(|world, mut lib: Mut<Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(|_, mut mats: Mut<Assets<WfMaterial>>| {
+                    lib.ensure(&[path.to_string()], &mut images, &mut meshes, &mut mats);
+                })
+            })
+        });
+        lib.models.get(path).map(|m| m.info.clone())
+    })
+}

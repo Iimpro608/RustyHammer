@@ -1,0 +1,1472 @@
+//! Context menus, the bar beside the selection, "where on the map", the command palette, the keys
+//! sheet, history and saved variants, problems, statistics and the guided tour.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use bevy::prelude::*;
+use bevy_egui::egui::{self, Color32, Rect, Sense, vec2};
+
+use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
+use super::{Tab, Tool, UiState, browser, ortho};
+use crate::actions::{Action, Actions};
+use crate::assets::Lib;
+use crate::catalog::Catalog;
+use crate::cmds::{self, Cmd};
+use crate::editor::{self, Editor, Ents, History, Selection, ViewState};
+use crate::icons::{self, Icon, IconSet};
+use crate::scene::{self, to_source};
+use crate::settings::Settings;
+use crate::work::{self, Finder, Problems, Trouble};
+use crate::{MainCam, Places};
+
+pub enum CtxTarget {
+    Things,
+    Ground(Vec3),
+}
+
+pub struct CtxMenu {
+    pub at: egui::Pos2,
+    pub target: CtxTarget,
+}
+
+#[derive(Default)]
+pub struct Palette {
+    pub query: String,
+    pub cur: usize,
+    pub fresh: bool,
+    pub models: (String, Vec<String>),
+}
+
+#[derive(Default)]
+pub struct ExtraUi {
+    /// Commands asked for this frame by keys, buttons and menus.
+    pub cmds: Vec<Cmd>,
+    pub palette: Option<Palette>,
+    pub keys_open: bool,
+    pub stats_open: bool,
+    pub stats_tab: usize,
+    pub stats_by_name: bool,
+    pub stats: Option<work::Stats>,
+    pub problems_open: bool,
+    pub history_open: bool,
+    pub variant_name: String,
+    pub variant_focus: bool,
+    pub variants: Vec<work::VariantInfo>,
+    pub bookmarks: Vec<work::Bookmark>,
+    /// Frames until bookmarks and variants are read again (an action that changes them runs first).
+    pub refresh_in: u8,
+    /// A right click without dragging, in window pixels: the menu opens there.
+    pub ctx_req: Option<Vec2>,
+    pub ctx: Option<CtxMenu>,
+    pub confirm_delete: Option<usize>,
+    pub tour: Option<usize>,
+    /// Where the big parts of the window are, for the tour.
+    pub marks: HashMap<&'static str, Rect>,
+    /// Right button down: where, how far the mouse went since, when.
+    pub rpress: Option<(Vec2, f32, Instant)>,
+    pub ortho: ortho::Views,
+    /// Turn and size of the next placed copy when placement varies.
+    pub jitter: (f32, f32),
+    pub finder_sig: (usize, u64),
+    pub finder_sites: Vec<(String, usize)>,
+    pub scan_seen: Option<(u64, Instant)>,
+    pub light_edit: Option<(u64, [u8; 3])>,
+    pub tour_checked: bool,
+    /// Brushes selected last frame, to open the card when a brush selection starts.
+    pub brush_seen: usize,
+    /// Widgets marked last frame, for the control port.
+    pub rects: Vec<(String, egui::Rect)>,
+}
+
+// ------------------------------------------------------------------------------------------ commands
+
+/// Commands the interface carries out itself; false sends it on to [`cmds::to_action`].
+pub fn ui_command(world: &mut World, c: Cmd) -> bool {
+    let sel_n = world.resource::<Selection>().ids.len();
+    let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
+    match c {
+        Cmd::ToolSelect => u.tool = Tool::Select,
+        Cmd::ToolMove => u.tool = Tool::Move,
+        Cmd::ToolRotate => u.tool = Tool::Rotate,
+        Cmd::ToolLight => u.tool = Tool::Light,
+        Cmd::ToolErase => u.tool = Tool::Erase,
+        Cmd::ToolMeasure => u.tool = Tool::Measure,
+        Cmd::ToolFigure => u.tool = Tool::Figure,
+        Cmd::ToolScatter | Cmd::ToolPlace => {
+            if c == Cmd::ToolScatter {
+                u.tool = Tool::Scatter;
+            }
+            u.tab = Tab::Browser;
+            u.browser.source = browser::Source::Catalog;
+        }
+        Cmd::Delete if sel_n > 50 => u.extra.confirm_delete = Some(sel_n),
+        Cmd::Replace => {
+            u.browser.replace_for = true;
+            u.tab = Tab::Browser;
+            u.browser.source = browser::Source::Catalog;
+        }
+        Cmd::Props => u.tab = Tab::Props,
+        Cmd::Settings => u.settings_open = !u.settings_open,
+        Cmd::Help => u.help = !u.help,
+        Cmd::Keys => u.extra.keys_open = !u.extra.keys_open,
+        Cmd::Palette => u.extra.palette = Some(Palette { fresh: true, ..Default::default() }),
+        Cmd::Stats => {
+            u.extra.stats_open = !u.extra.stats_open;
+            u.extra.stats = None;
+        }
+        Cmd::Problems => u.extra.problems_open = !u.extra.problems_open,
+        Cmd::History => {
+            u.extra.history_open = !u.extra.history_open;
+            u.extra.refresh_in = 1;
+        }
+        Cmd::Checkpoint => {
+            u.extra.history_open = true;
+            u.extra.variant_focus = true;
+            u.extra.refresh_in = 1;
+        }
+        Cmd::Search => {
+            u.tab = Tab::Browser;
+            u.browser.focus_search = true;
+        }
+        Cmd::Tour => u.extra.tour = Some(0),
+        Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
+        Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
+        Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::Legend => {
+            drop(u);
+            let mut s = world.resource_mut::<Settings>();
+            s.legend = !s.legend;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Runs the frame's commands, opens a requested context menu and keeps the caches of the windows fresh.
+pub fn run_cmds(world: &mut World) {
+    if world.get_resource::<UiState>().is_none() {
+        return;
+    }
+    let list = std::mem::take(&mut world.resource_mut::<UiState>().extra.cmds);
+    for c in list {
+        let (ready, sel, props) = cmds::counts(world);
+        if !cmds::enabled(c, ready, sel, props) {
+            let need = match cmds::def(c).need {
+                cmds::Need::Sel => "сначала выберите вещь",
+                cmds::Need::SelProp => "сначала выберите модель",
+                _ => "карта ещё грузится",
+            };
+            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {need}", cmds::def(c).label));
+            continue;
+        }
+        if ui_command(world, c) {
+            continue;
+        }
+        if let Some(a) = cmds::to_action(world, c) {
+            world.resource_mut::<Actions>().push(a);
+        }
+    }
+    let ready = world.resource::<crate::Loaded>().done && world.get_resource::<Editor>().is_some();
+    if !ready {
+        return;
+    }
+    if let Some(p) = world.resource_mut::<UiState>().extra.ctx_req.take() {
+        open_ctx(world, p);
+    }
+    let rev = world.resource::<Editor>().revision;
+    // bookmarks and variants, a few frames after something may have changed them
+    let r = world.resource::<UiState>().extra.refresh_in;
+    if r > 0 {
+        if r == 1 {
+            let b = work::bookmarks(world);
+            let v = work::variants(world);
+            let mut u = world.resource_mut::<UiState>();
+            u.extra.bookmarks = b;
+            u.extra.variants = v;
+        }
+        world.resource_mut::<UiState>().extra.refresh_in = r - 1;
+    }
+    let (stats_open, stale) = {
+        let u = world.resource::<UiState>();
+        (u.extra.stats_open, u.extra.stats.as_ref().is_none_or(|s| s.rev != rev))
+    };
+    if stats_open && stale {
+        let s = work::stats(world);
+        world.resource_mut::<UiState>().extra.stats = Some(s);
+    }
+    // the finder's sites
+    let sig = {
+        let f = world.resource::<Finder>();
+        (f.ids.len(), f.ids.first().copied().unwrap_or(0) ^ f.ids.last().copied().unwrap_or(0))
+    };
+    if world.resource::<UiState>().extra.finder_sig != sig {
+        let ids = world.resource::<Finder>().ids.clone();
+        let sites = work::site_counts(world, &ids);
+        let mut u = world.resource_mut::<UiState>();
+        u.extra.finder_sig = sig;
+        u.extra.finder_sites = sites;
+    }
+    // problems follow the edits, once the edits pause
+    let want = world.resource::<UiState>().extra.problems_open || world.resource::<Settings>().problem_marks;
+    let at = world.resource::<Problems>().at_rev;
+    let loaded_for = world.resource::<crate::Loaded>().at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+    if want && at != Some(rev) && loaded_for > 2.0 {
+        let seen = world.resource::<UiState>().extra.scan_seen;
+        match seen {
+            Some((r, t)) if r == rev => {
+                if t.elapsed().as_secs_f32() > 0.8 {
+                    let _ = work::scan(world);
+                }
+            }
+            _ => world.resource_mut::<UiState>().extra.scan_seen = Some((rev, Instant::now())),
+        }
+    }
+}
+
+fn open_ctx(world: &mut World, p: Vec2) {
+    let ray = {
+        let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
+        let Ok((cam, gt)) = q.single(world) else { return };
+        let Ok(r) = cam.viewport_to_world(gt, p) else { return };
+        r
+    };
+    let hit = editor::cast(world, ray.origin, *ray.direction, &std::collections::HashSet::new(), true);
+    let zoom = world.resource::<UiState>().zoom;
+    let at = egui::pos2(p.x / zoom, p.y / zoom);
+    let target = match hit {
+        Some(h) if h.id.is_some() => {
+            let id = h.id.unwrap();
+            if !world.resource::<Selection>().ids.contains(&id) {
+                let ids = world.resource::<crate::tools::Groups>().expand(&[id]);
+                world.resource_mut::<Selection>().ids = ids.into_iter().collect();
+            }
+            CtxTarget::Things
+        }
+        Some(h) => CtxTarget::Ground(ray.origin + *ray.direction * h.t),
+        None => return,
+    };
+    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target });
+}
+
+// ------------------------------------------------------------------------------------------ menus
+
+const MENU_W: f32 = 290.0;
+
+fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys: &str, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if resp.hovered() && enabled {
+        p.rect_filled(rect, 3, SURFACE_HI);
+    }
+    let col = if enabled { TEXT } else { TEXT_FAINT };
+    if let Some(i) = icon {
+        icons::paint(p, Rect::from_center_size(rect.left_center() + vec2(13.0, 0.0), vec2(15.0, 15.0)), i, if enabled { TEXT_DIM } else { TEXT_FAINT }, set);
+    }
+    p.text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
+    if !keys.is_empty() {
+        p.text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(11.5), TEXT_FAINT);
+    }
+    resp.clicked()
+}
+
+fn cmd_item(ui: &mut egui::Ui, set: &IconSet, s: &Settings, c: Cmd, enabled: bool, out: &mut Vec<Cmd>) -> bool {
+    let d = cmds::def(c);
+    let hit = item(ui, set, Some(d.icon), d.label, &cmds::keys_text(c, s), enabled);
+    if hit {
+        out.push(c);
+    }
+    hit
+}
+
+pub struct Cx<'a> {
+    pub actions: &'a mut Actions,
+    pub ed: &'a Editor,
+    pub sel: &'a Selection,
+    pub ents: &'a Ents,
+    pub view: &'a ViewState,
+    pub hist: &'a History,
+    pub lib: Option<&'a Lib>,
+    pub cat: Option<&'a Catalog>,
+    pub settings: &'a mut Settings,
+    pub finder: &'a Finder,
+    pub problems: &'a Problems,
+    pub places: &'a Places,
+    pub clip: bool,
+    pub groups: &'a crate::tools::Groups,
+    pub brush: Option<&'a crate::brushes::BrushView>,
+}
+
+/// What a single selected thing is, for the type-specific buttons.
+enum Single {
+    Sound(String),
+    Light(u64, [u8; 3]),
+    Prop(usize, usize),
+    Other,
+}
+
+fn single(cx: &Cx) -> Single {
+    if cx.sel.ids.len() != 1 {
+        return Single::Other;
+    }
+    let id = *cx.sel.ids.iter().next().unwrap();
+    let Some(e) = cx.ed.doc.get(id) else { return Single::Other };
+    let cls = e.class().to_ascii_lowercase();
+    if cls == "ambient_generic" {
+        if let Some(m) = e.get("message").filter(|m| !m.trim().is_empty()) {
+            let m = m.trim().trim_start_matches(['*', '#', '@', ')', '(', '^', '<', '>', '!', '?', '$', '&', '~', '`', '+', '%']).replace('\\', "/");
+            if m.to_ascii_lowercase().ends_with(".wav") || m.to_ascii_lowercase().ends_with(".mp3") || m.to_ascii_lowercase().ends_with(".ogg") {
+                return Single::Sound(format!("sound/{m}"));
+            }
+        }
+    }
+    if cls.starts_with("light") && cls != "light_environment" {
+        let v = e.vec3("_light").unwrap_or([255.0, 220.0, 150.0]);
+        return Single::Light(id, [v[0].clamp(0.0, 255.0) as u8, v[1].clamp(0.0, 255.0) as u8, v[2].clamp(0.0, 255.0) as u8]);
+    }
+    if let Some(m) = scene::prop_model(e) {
+        let skins = cx.lib.and_then(|l| l.models.get(&m)).map(|r| r.info.skins).unwrap_or(1);
+        let skin = e.get("skin").and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+        return Single::Prop(skin, skins);
+    }
+    Single::Other
+}
+
+fn set_light_color(actions: &mut Actions, ed: &Editor, id: u64, c: [u8; 3]) {
+    let b = ed.doc.get(id).and_then(|e| e.get("_light").and_then(|v| v.split_whitespace().nth(3).map(|x| x.to_string()))).unwrap_or_else(|| "200".into());
+    let mut kv = serde_json::Map::new();
+    kv.insert("_light".into(), serde_json::Value::String(format!("{} {} {} {b}", c[0], c[1], c[2])));
+    actions.push(Action::Set { ids: Some(vec![id]), model: None, skin: None, class: None, kv: Some(kv) });
+}
+
+fn place_here(base_yaw: f32, jitter: (f32, f32), cat: Option<&Catalog>, m: &str, p: Vec3, s: &Settings) -> Action {
+    let (yaw, scale) = if s.place_vary { jitter } else { (0.0, 1.0) };
+    let mut kv = None;
+    if (scale - 1.0).abs() > 1e-3 {
+        let key = if cat.and_then(|c| c.item(m)).map(|i| i.static_prop).unwrap_or(true) { "uniformscale" } else { "modelscale" };
+        let mut map = serde_json::Map::new();
+        map.insert(key.into(), serde_json::Value::String(format!("{:.2}", scale)));
+        kv = Some(map);
+    }
+    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv }
+}
+
+/// Fresh turn and size for the next varied placement.
+pub fn reroll(u: &mut UiState, s: &Settings) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64 ^ d.as_secs()).unwrap_or(1);
+    let mut r = crate::tools::Rng::new(t);
+    u.extra.jitter = (r.range(-s.vary_yaw, s.vary_yaw), r.range(1.0 - s.vary_scale, 1.0 + s.vary_scale));
+}
+
+pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+    let Some(menu) = u.extra.ctx.as_ref() else { return };
+    let at = menu.at;
+    let ground = match menu.target {
+        CtxTarget::Ground(p) => Some(p),
+        CtxTarget::Things => None,
+    };
+    let mut close = false;
+    let mut out: Vec<Cmd> = Vec::new();
+    let mut push: Vec<Action> = Vec::new();
+    let mut measure_from = None;
+    let mut light_at = None;
+    let has_sel = !cx.sel.ids.is_empty();
+    let set_ref = &*cx.settings;
+    let (base_yaw, jitter) = (u.place_yaw, u.extra.jitter);
+    let mut bookmark = false;
+    let resp = egui::Area::new(egui::Id::new("ctx_menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+        egui::Frame::menu(ui.style()).show(ui, |ui| {
+            ui.set_max_width(MENU_W);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let icons = &u.icons;
+            match ground {
+                None => {
+                    let n = cx.sel.ids.len();
+                    let title = if n == 1 {
+                        let id = *cx.sel.ids.iter().next().unwrap();
+                        super::overlay::title(cx.ed, cx.cat, id)
+                    } else {
+                        format!("Выбрано: {n}")
+                    };
+                    ui.label(egui::RichText::new(title).strong().size(13.0));
+                    ui.add_space(4.0);
+                    for c in [Cmd::Focus, Cmd::Where] {
+                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                    }
+                    ui.separator();
+                    for c in [Cmd::ToolMove, Cmd::ToolRotate, Cmd::Ground, Cmd::Align, Cmd::Natural, Cmd::RandomYaw] {
+                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                    }
+                    match single(cx) {
+                        Single::Sound(f) => {
+                            if item(ui, icons, Some(Icon::Play), "Прослушать", "", true) {
+                                push.push(Action::Sound { entity: None, play: Some(f), looped: false, volume: None, stop: false });
+                                close = true;
+                            }
+                        }
+                        Single::Light(id, c) => {
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                let mut rgb = c;
+                                ui.label(theme::dim("Цвет света"));
+                                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                    u.extra.light_edit = Some((id, rgb));
+                                }
+                            });
+                        }
+                        Single::Prop(skin, skins) if skins > 1 => {
+                            ui.horizontal(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(theme::dim("Окраска"));
+                                for k in 0..skins.min(12) {
+                                    if ui.selectable_label(k == skin, k.to_string()).clicked() {
+                                        push.push(Action::Set { ids: None, model: None, skin: Some(k), class: None, kv: None });
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                    ui.separator();
+                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
+                        let ok = cmds::enabled(c, true, n, if matches!(single(cx), Single::Prop(..)) || n > 1 { n } else { 0 });
+                        close |= cmd_item(ui, icons, set_ref, c, ok, &mut out);
+                    }
+                    let grouped = cx.sel.ids.iter().any(|id| cx.groups.of.contains_key(id));
+                    close |= cmd_item(ui, icons, set_ref, if grouped { Cmd::Ungroup } else { Cmd::Group }, n > 1 || grouped, &mut out);
+                    ui.separator();
+                    for c in [Cmd::Hide, Cmd::Isolate, Cmd::Delete] {
+                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                    }
+                }
+                Some(p) => {
+                    let s = to_source(p);
+                    ui.label(egui::RichText::new(format!("Земля · x {:.0}  y {:.0}  z {:.0}", s[0], s[1], s[2])).strong().size(13.0));
+                    ui.add_space(4.0);
+                    ui.menu_button("Поставить сюда…", |ui| {
+                        ui.set_min_width(240.0);
+                        let Some(cat) = cx.cat else {
+                            ui.label(theme::dim("каталог ещё не готов"));
+                            return;
+                        };
+                        let mut shown = 0;
+                        let mut list = |ui: &mut egui::Ui, title: &str, models: Vec<String>| {
+                            if models.is_empty() {
+                                return;
+                            }
+                            ui.label(theme::faint(title));
+                            for m in models {
+                                if ui.button(cat.display(&m)).on_hover_text(m.as_str()).clicked() {
+                                    push.push(place_here(base_yaw, jitter, Some(cat), &m, p, set_ref));
+                                    close = true;
+                                    ui.close();
+                                }
+                                shown += 1;
+                            }
+                        };
+                        list(ui, "Недавние", cat.recent.iter().take(8).cloned().collect());
+                        list(ui, "Избранное", cat.favorites.iter().take(8).cloned().collect());
+                        for (name, models) in &cat.kits {
+                            list(ui, &format!("Набор «{name}»"), models.iter().take(8).cloned().collect());
+                        }
+                        if shown == 0 {
+                            ui.label(theme::dim("Недавних и избранных пока нет — выберите модель в каталоге"));
+                        }
+                    });
+                    if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &cmds::keys_text(Cmd::Paste, set_ref), cx.clip) {
+                        push.push(Action::Paste { pos: Some(s) });
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Move), "Перенести выбранное сюда", "", has_sel) {
+                        push.push(Action::Move { ids: None, to: Some(s), delta: None });
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Copy), "Копию выбранного сюда", "Alt+щелчок", has_sel) {
+                        push.push(Action::Stamp { pos: s, vary: set_ref.place_vary, seed: None });
+                        close = true;
+                    }
+                    ui.separator();
+                    if item(ui, icons, Some(Icon::Teleport), "Перелететь сюда", "", true) {
+                        push.push(Action::Goto { x: s[0], y: s[1], height: Some(160.0) });
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Measure), "Линейка отсюда", "", true) {
+                        measure_from = Some(p);
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Light), "Свет здесь", "", true) {
+                        light_at = Some(p);
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Figure), "Фигура игрока здесь", "", true) {
+                        push.push(Action::Figure { pos: Some(s), clear: false });
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
+                        out.push(Cmd::Bookmark);
+                        bookmark = true;
+                        close = true;
+                    }
+                }
+            }
+        });
+    });
+    if let Some((id, c)) = u.extra.light_edit.take() {
+        set_light_color(cx.actions, cx.ed, id, c);
+    }
+    if bookmark {
+        u.extra.refresh_in = 3;
+    }
+    for a in push {
+        cx.actions.push(a);
+    }
+    u.extra.cmds.extend(out);
+    if let Some(p) = measure_from {
+        u.tool = Tool::Measure;
+        u.measure = (Some(p), None);
+    }
+    if let Some(p) = light_at {
+        cx.actions.push(Action::Place { model: None, class: Some("light".into()), pos: Some(to_source(p + Vec3::Y * 48.0)), angles: None, skin: None, ground: false, color: Some(u.light_color), brightness: Some(u.light_brightness), kv: None });
+    }
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if close || esc || resp.response.clicked_elsewhere() {
+        u.extra.ctx = None;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ bar beside the selection
+
+pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera, gt: &GlobalTransform, view_rect: Rect) {
+    if !cx.settings.float_bar || cx.sel.ids.is_empty() || u.drag.is_some() || u.extra.ctx.is_some() || !matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) {
+        return;
+    }
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    for id in cx.sel.ids.iter().take(2000) {
+        if let Some(p) = cx.ents.pick.get(id) {
+            lo = lo.min(p.lo);
+            hi = hi.max(p.hi);
+        }
+    }
+    if lo.x > hi.x {
+        return;
+    }
+    let top = Vec3::new((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5);
+    let Ok(sp) = cam.world_to_viewport(gt, top) else { return };
+    if (gt.translation() - top).dot(gt.forward().as_vec3()) > 0.0 {
+        return;
+    }
+    let z = u.zoom;
+    let mut anchor = egui::pos2(sp.x / z, sp.y / z - 14.0);
+    if !view_rect.shrink(20.0).contains(anchor) {
+        return;
+    }
+    // above the handles, or under them when there is no room above
+    let mut pivot = egui::Align2::CENTER_BOTTOM;
+    if let Some(b) = u.hd.screen_box(z) {
+        if anchor.y > b.min.y - 6.0 {
+            anchor = egui::pos2(b.center().x, b.min.y - 6.0);
+            if anchor.y < view_rect.min.y + 44.0 {
+                anchor = egui::pos2(b.center().x, b.max.y + 6.0);
+                pivot = egui::Align2::CENTER_TOP;
+            }
+        }
+    }
+    let sgl = single(cx);
+    let mut out = Vec::new();
+    let mut push: Vec<Action> = Vec::new();
+    let set_ref = &*cx.settings;
+    egui::Area::new(egui::Id::new("float_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
+        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 230)).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                let icons = &u.icons;
+                let b = |ui: &mut egui::Ui, c: Cmd, active: bool, out: &mut Vec<Cmd>| {
+                    let r = theme::icon_button_sized(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, true, 24.0);
+                    theme::mark(ui.ctx(), format!("bar:{}", cmds::def(c).id), r.rect);
+                    if r.clicked() {
+                        out.push(c);
+                    }
+                };
+                b(ui, Cmd::ToolMove, u.tool == Tool::Move, &mut out);
+                b(ui, Cmd::ToolRotate, u.tool == Tool::Rotate, &mut out);
+                b(ui, Cmd::Ground, false, &mut out);
+                b(ui, Cmd::Duplicate, false, &mut out);
+                if matches!(sgl, Single::Prop(..)) || cx.sel.ids.len() > 1 {
+                    b(ui, Cmd::Replace, false, &mut out);
+                }
+                b(ui, Cmd::Where, false, &mut out);
+                match &sgl {
+                    Single::Sound(f) => {
+                        if theme::icon_button_sized(ui, icons, Icon::Play, "Прослушать", false, true, 24.0).clicked() {
+                            push.push(Action::Sound { entity: None, play: Some(f.clone()), looped: false, volume: None, stop: false });
+                        }
+                    }
+                    Single::Light(id, c) => {
+                        let mut rgb = *c;
+                        if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Цвет света").changed() {
+                            u.extra.light_edit = Some((*id, rgb));
+                        }
+                    }
+                    Single::Prop(skin, skins) if *skins > 1 => {
+                        let tip = format!("Окраска {} из {} — щелчок: следующая", skin + 1, skins);
+                        if theme::icon_button_sized(ui, icons, Icon::Skin, &tip, false, true, 24.0).clicked() {
+                            push.push(Action::Set { ids: None, model: None, skin: Some((skin + 1) % skins), class: None, kv: None });
+                        }
+                    }
+                    _ => {}
+                }
+                b(ui, Cmd::Delete, false, &mut out);
+            });
+        });
+    });
+    if let Some((id, c)) = u.extra.light_edit.take() {
+        set_light_color(cx.actions, cx.ed, id, c);
+    }
+    for a in push {
+        cx.actions.push(a);
+    }
+    u.extra.cmds.extend(out);
+}
+
+// ------------------------------------------------------------------------------------------ where on the map
+
+/// Beacons over everything the finder found, drawn over trees and walls.
+pub fn beacons(ctx: &egui::Context, u: &UiState, f: &Finder, ents: &Ents, cam: &Camera, gt: &GlobalTransform, view_rect: Rect) {
+    if !f.active() {
+        return;
+    }
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "beacons".into()));
+    let p = p.with_clip_rect(view_rect);
+    let z = u.zoom;
+    let fwd = gt.forward().as_vec3();
+    let eye = gt.translation();
+    let t = ctx.input(|i| i.time) as f32;
+    let pulse = 0.5 + 0.5 * (t * 4.0).sin();
+    ctx.request_repaint();
+    let cur = f.cur.and_then(|c| f.ids.get(c)).copied();
+    for (k, id) in f.ids.iter().enumerate().take(4000) {
+        let Some(pi) = ents.pick.get(id) else { continue };
+        let top = Vec3::new((pi.lo.x + pi.hi.x) * 0.5, pi.hi.y, (pi.lo.z + pi.hi.z) * 0.5);
+        if (top - eye).dot(fwd) <= 0.0 {
+            continue;
+        }
+        let Ok(s) = cam.world_to_viewport(gt, top) else { continue };
+        let q = egui::pos2(s.x / z, s.y / z);
+        if !view_rect.expand(20.0).contains(q) {
+            continue;
+        }
+        let is_cur = Some(*id) == cur;
+        let col = if is_cur { Color32::from_rgb(255, 120, 60) } else { Color32::from_rgb(255, 190, 70) };
+        let h = if is_cur { 34.0 } else { 18.0 };
+        p.line_segment([q, q - vec2(0.0, h)], egui::Stroke::new(if is_cur { 2.5 } else { 1.5 }, col));
+        p.circle_filled(q - vec2(0.0, h), if is_cur { 5.5 } else { 3.5 }, col);
+        if is_cur {
+            p.circle_stroke(q - vec2(0.0, h), 8.0 + 4.0 * pulse, egui::Stroke::new(1.5, col.gamma_multiply(0.7)));
+        } else if k < 200 {
+            p.circle_stroke(q, 4.0, egui::Stroke::new(1.0, col.gamma_multiply(0.6)));
+        }
+    }
+}
+
+pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mut Actions, s: &Settings, view_rect: Rect) {
+    if !f.active() {
+        return;
+    }
+    let mut step = None;
+    let mut all = false;
+    let mut close = false;
+    egui::Area::new(egui::Id::new("finder_bar")).order(egui::Order::Middle).pivot(egui::Align2::CENTER_TOP).fixed_pos(view_rect.center_top() + vec2(0.0, 8.0)).show(ctx, |ui| {
+        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 240)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).stroke(egui::Stroke::new(1.0, ACCENT)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let icons = &u.icons;
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Where, ACCENT, icons);
+                ui.label(egui::RichText::new(&f.label).strong());
+                ui.label(theme::dim(format!("на карте: {}", f.ids.len())));
+                if let Some(c) = f.cur {
+                    ui.label(theme::faint(format!("· {} из {}", c + 1, f.ids.len())));
+                }
+                if theme::icon_button_sized(ui, icons, Icon::Prev, &cmds::tip(Cmd::WherePrev, s), false, true, 22.0).clicked() {
+                    step = Some(-1);
+                }
+                if theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0).clicked() {
+                    step = Some(1);
+                }
+                if theme::icon_button_sized(ui, icons, Icon::SelectAll, "Выбрать все найденные", false, true, 22.0).clicked() {
+                    all = true;
+                }
+                if theme::icon_button_sized(ui, icons, Icon::Close, "Закончить поиск (Esc)", false, true, 22.0).clicked() {
+                    close = true;
+                }
+            });
+            if !u.extra.finder_sites.is_empty() {
+                let txt = u.extra.finder_sites.iter().take(6).map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(" · ");
+                ui.label(theme::faint(txt));
+            }
+        });
+    });
+    let none = || Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None };
+    if let Some(st) = step {
+        let mut a = none();
+        if let Action::Where { step: s, .. } = &mut a {
+            *s = Some(st);
+        }
+        actions.push(a);
+    }
+    if all {
+        let mut a = none();
+        if let Action::Where { select_all, .. } = &mut a {
+            *select_all = true;
+        }
+        actions.push(a);
+    }
+    if close {
+        let mut a = none();
+        if let Action::Where { clear, .. } = &mut a {
+            *clear = true;
+        }
+        actions.push(a);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ problems
+
+/// Where a window first opens: a corner of the 3D view, clear of the panels.
+fn view_corner(u: &UiState, right: bool) -> egui::Pos2 {
+    let v = u.extra.marks.get("view").copied().unwrap_or(Rect::from_min_size(egui::pos2(80.0, 40.0), vec2(1000.0, 700.0)));
+    if right { v.right_top() + vec2(-12.0, 56.0) } else { v.left_top() + vec2(12.0, 56.0) }
+}
+
+pub fn problem_marks(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &Ents, cam: &Camera, gt: &GlobalTransform, view_rect: Rect, range: f32) {
+    if pr.items.is_empty() {
+        return;
+    }
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "problem_marks".into())).with_clip_rect(view_rect);
+    let z = u.zoom;
+    let eye = gt.translation();
+    let fwd = gt.forward().as_vec3();
+    let mut drawn = 0;
+    for (id, kinds) in &pr.by_id {
+        let kinds: Vec<&Trouble> = kinds.iter().filter(|k| !pr.off.contains(k)).collect();
+        let Some(k) = kinds.first() else { continue };
+        let Some(pi) = ents.pick.get(id) else { continue };
+        let top = Vec3::new((pi.lo.x + pi.hi.x) * 0.5, pi.hi.y, (pi.lo.z + pi.hi.z) * 0.5);
+        let d = top - eye;
+        if d.dot(fwd) <= 0.0 || d.length() > range {
+            continue;
+        }
+        let Ok(s) = cam.world_to_viewport(gt, top) else { continue };
+        let q = egui::pos2(s.x / z + 10.0, s.y / z - 10.0);
+        if !view_rect.contains(q) {
+            continue;
+        }
+        let r = Rect::from_center_size(q, vec2(16.0, 16.0));
+        p.circle_filled(q, 9.0, Color32::from_rgba_unmultiplied(40, 20, 10, 220));
+        p.circle_stroke(q, 9.0, egui::Stroke::new(1.0, WARN));
+        icons::paint(&p, r.shrink(2.0), k.icon(), WARN, &u.icons);
+        drawn += 1;
+        if drawn > 400 {
+            break;
+        }
+    }
+}
+
+pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+    if !u.extra.problems_open {
+        return;
+    }
+    let mut open = true;
+    let mut focus = None;
+    let mut fix: Option<(Vec<u64>, Option<Trouble>)> = None;
+    let mut rescan = false;
+    let mut toggle = None;
+    egui::Window::new("Проблемы").id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([460.0, 420.0]).resizable(true).show(ctx, |ui| {
+        let pr = cx.problems;
+        let icons = &u.icons;
+        ui.horizontal(|ui| {
+            if pr.at_rev.is_none() {
+                ui.spinner();
+                ui.label(theme::dim("проверяю…"));
+            } else {
+                ui.label(theme::dim(format!("{} на {} вещах · проверка {:.0} мс", pr.items.len(), pr.by_id.len(), pr.ms)));
+            }
+            if ui.button("Проверить заново").clicked() {
+                rescan = true;
+            }
+        });
+        ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
+        let mut count: HashMap<Trouble, Vec<u64>> = HashMap::new();
+        for p in &pr.items {
+            count.entry(p.kind).or_default().push(p.id);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for k in Trouble::ALL {
+                let n = count.get(&k).map(|v| v.len()).unwrap_or(0);
+                if theme::chip(ui, icons, Some(k.icon()), k.label(), Some(n), !pr.off.contains(&k) && n > 0).on_hover_text("Щелчок — показывать или прятать этот вид").clicked() {
+                    toggle = Some(k);
+                }
+            }
+        });
+        for k in Trouble::ALL {
+            let Some(ids) = count.get(&k) else { continue };
+            if pr.off.contains(&k) || k.fix().is_none() {
+                continue;
+            }
+            if ui.button(format!("{}: {} — все {}", k.label(), k.fix().unwrap(), ids.len())).clicked() {
+                fix = Some((ids.clone(), Some(k)));
+            }
+        }
+        ui.separator();
+        let rows: Vec<&work::Problem> = pr.items.iter().filter(|p| !pr.off.contains(&p.kind)).collect();
+        if rows.is_empty() && pr.at_rev.is_some() {
+            ui.label(theme::dim("Ничего не найдено."));
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(320.0).show_rows(ui, 26.0, rows.len(), |ui, range| {
+            for p in &rows[range] {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match p.kind.fix() {
+                        Some(f) => {
+                            if theme::icon_button_sized(ui, icons, Icon::Fix, &format!("Исправить: {f}"), false, true, 20.0).clicked() {
+                                fix = Some((vec![p.id], Some(p.kind)));
+                            }
+                        }
+                        None => {
+                            ui.add_space(22.0);
+                        }
+                    }
+                    if theme::icon_button_sized(ui, icons, Icon::Focus, "Показать", false, true, 20.0).clicked() {
+                        focus = Some(p.id);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        icons::paint(ui.painter(), r, p.kind.icon(), WARN, icons);
+                        let name = super::overlay::title(cx.ed, cx.cat, p.id);
+                        let name = name.strip_prefix("Вещь: ").unwrap_or(&name);
+                        let resp = ui.add(egui::Label::new(format!("{name} — {}", p.detail)).truncate().sense(Sense::click())).on_hover_text(format!("№{} · {}: {}\nщелчок — показать", p.id, p.kind.label(), p.detail));
+                        if resp.clicked() {
+                            focus = Some(p.id);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(b) = cx.brush {
+            crate::brushes::problems_section(ui, icons, cx.actions, b);
+        }
+        ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); двойник — та же модель ближе 2 ед.; за краем — дальше 512 ед. от брашей карты. Лампы, флаги, верёвки и подобное висеть могут."));
+    });
+    if !open {
+        u.extra.problems_open = false;
+    }
+    if let Some(k) = toggle {
+        cx.actions.push(Action::Ui(crate::actions::UiReq { problems_off: Some(vec![k.code().to_string()]), ..Default::default() }));
+    }
+    if rescan {
+        cx.actions.push(Action::Problems { fix: None, kind: None });
+    }
+    if let Some(id) = focus {
+        cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
+        cx.actions.push(Action::Focus { ids: Some(vec![id]) });
+    }
+    if let Some((ids, kind)) = fix {
+        cx.actions.push(Action::Problems { fix: Some(ids), kind: kind.map(|k| k.code().to_string()) });
+    }
+}
+
+// ------------------------------------------------------------------------------------------ statistics
+
+pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+    if !u.extra.stats_open {
+        return;
+    }
+    let mut open = true;
+    let mut find: Option<Action> = None;
+    let where_q = |ids: Option<Vec<u64>>, model: Option<String>, class: Option<String>, tag: Option<String>, site: Option<String>, layer: Option<String>, expr: Option<String>| Action::Where {
+        ids,
+        model,
+        class,
+        step: Some(1),
+        select_all: false,
+        clear: false,
+        exact: false,
+        tag,
+        site,
+        layer,
+        expr,
+    };
+    egui::Window::new("Статистика карты").id(egui::Id::new("stats")).open(&mut open).default_pos(view_corner(u, false)).default_size([480.0, 480.0]).resizable(true).show(ctx, |ui| {
+        let Some(st) = u.extra.stats.clone() else {
+            ui.spinner();
+            return;
+        };
+        ui.label(format!("Всего вещей: {} · от генератора {} · моих: добавлено {}, изменено {}, удалено {}", st.total, st.generated, st.added, st.changed, st.removed));
+        ui.horizontal(|ui| {
+            for (k, t) in ["По видам", "По моделям", "По меткам", "По местам", "Мои правки"].iter().enumerate() {
+                if ui.selectable_label(u.extra.stats_tab == k, *t).clicked() {
+                    u.extra.stats_tab = k;
+                }
+            }
+        });
+        ui.separator();
+        ui.label(theme::faint("Щелчок по строке — показать все на карте"));
+        let row = |ui: &mut egui::Ui, name: &str, n: usize, extra: Option<String>| -> bool {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 3, SURFACE_HI);
+            }
+            let clip = Rect::from_min_max(rect.min, egui::pos2(rect.right() - 110.0, rect.bottom()));
+            ui.painter().with_clip_rect(clip).text(rect.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), TEXT);
+            ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, n.to_string(), egui::FontId::proportional(13.0), ACCENT);
+            if let Some(e) = extra {
+                ui.painter().text(rect.right_center() - vec2(56.0, 0.0), egui::Align2::RIGHT_CENTER, e, egui::FontId::proportional(11.0), TEXT_DIM);
+            }
+            resp.clicked()
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(380.0).show(ui, |ui| match u.extra.stats_tab {
+            0 => {
+                for (l, n) in &st.by_layer {
+                    if row(ui, l.label(), *n, None) {
+                        find = Some(where_q(None, None, None, None, None, Some(l.code().to_string()), None));
+                    }
+                }
+            }
+            1 => {
+                ui.horizontal(|ui| {
+                    ui.label(theme::dim(format!("{} разных", st.by_model.len())));
+                    if ui.selectable_label(!u.extra.stats_by_name, "по числу").clicked() {
+                        u.extra.stats_by_name = false;
+                    }
+                    if ui.selectable_label(u.extra.stats_by_name, "по имени").clicked() {
+                        u.extra.stats_by_name = true;
+                    }
+                });
+                let mut rows: Vec<(String, usize, usize, String)> = st.by_model.iter().map(|(k, n, m)| (k.clone(), *n, *m, work::kind_title(k, cx.cat))).collect();
+                if u.extra.stats_by_name {
+                    rows.sort_by(|a, b| a.3.to_lowercase().cmp(&b.3.to_lowercase()));
+                }
+                for (k, n, m, title) in rows.iter().take(1500) {
+                    let extra = (*m > 0).then(|| format!("моих {m}"));
+                    if row(ui, title, *n, extra) {
+                        find = Some(match k.strip_prefix("class:") {
+                            Some(c) => where_q(None, None, Some(c.to_string()), None, None, None, None),
+                            None => where_q(None, Some(k.clone()), None, None, None, None, None),
+                        });
+                    }
+                }
+            }
+            2 => {
+                if st.by_tag.is_empty() {
+                    ui.label(theme::dim("Метки появятся, когда каталог разметит модели."));
+                }
+                for (t, n) in &st.by_tag {
+                    if row(ui, &crate::tagger::label(t), *n, None) {
+                        find = Some(where_q(None, None, None, Some(t.clone()), None, None, None));
+                    }
+                }
+            }
+            3 => {
+                for (s, n) in &st.by_site {
+                    if row(ui, s, *n, None) {
+                        find = Some(where_q(None, None, None, None, Some(s.clone()), None, None));
+                    }
+                }
+                ui.label(theme::faint("Место — ближайшее из списка мест в пределах 3200 ед."));
+            }
+            _ => {
+                if row(ui, "Добавлено или изменено мной", st.added + st.changed, None) {
+                    find = Some(where_q(None, None, None, None, None, None, Some("mine=true".into())));
+                }
+                if row(ui, "От генератора, не тронуто", st.total - st.added - st.changed, None) {
+                    find = Some(where_q(None, None, None, None, None, None, Some("mine=false".into())));
+                }
+                ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
+            }
+        });
+    });
+    if !open {
+        u.extra.stats_open = false;
+    }
+    if let Some(a) = find {
+        cx.actions.push(a);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ history and variants
+
+fn ago(t: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(t);
+    let m = now.saturating_sub(t) / 60;
+    match m {
+        0 => "только что".into(),
+        1..=59 => format!("{m} мин назад"),
+        60..=1439 => format!("{} ч назад", m / 60),
+        _ => format!("{} дн назад", m / 1440),
+    }
+}
+
+pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+    if !u.extra.history_open {
+        return;
+    }
+    let mut open = true;
+    let mut goto = None;
+    egui::Window::new("История").id(egui::Id::new("history")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([360.0, 480.0]).resizable(true).show(ctx, |ui| {
+        let h = cx.hist;
+        ui.label(theme::dim(format!("Шагов: {} · отменено и можно вернуть: {}", h.undo.len(), h.redo.len())));
+        ui.label(theme::faint("Щелчок по шагу — вернуть карту к нему; дальше идти тоже можно"));
+        egui::ScrollArea::vertical().id_salt("hist").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            let now = h.undo.len();
+            let mut line = |ui: &mut egui::Ui, k: usize, label: &str, n: usize, done: bool| {
+                let cur = k == now;
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                if cur {
+                    ui.painter().rect_filled(rect, 3, ACCENT_BG);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, 3, SURFACE_HI);
+                }
+                let col = if done { TEXT } else { TEXT_FAINT };
+                ui.painter().text(rect.left_center() + vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
+                if n > 0 {
+                    ui.painter().text(rect.right_center() - vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{n} шт."), egui::FontId::proportional(11.0), TEXT_DIM);
+                }
+                if resp.clicked() && !cur {
+                    goto = Some(k);
+                }
+            };
+            line(ui, 0, "Начало: карта как открыта", 0, true);
+            for (i, g) in h.undo.iter().enumerate() {
+                line(ui, i + 1, &g.label, g.changes.len(), true);
+            }
+            for (i, g) in h.redo.iter().rev().enumerate() {
+                line(ui, now + i + 1, &g.label, g.changes.len(), false);
+            }
+        });
+        ui.separator();
+        ui.label(egui::RichText::new("Варианты карты").strong());
+        ui.label(theme::faint("Снимок всех вещей; вернуть вариант — один шаг, его можно отменить"));
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut u.extra.variant_name).hint_text("название, например «до леса»").desired_width(200.0));
+            if std::mem::take(&mut u.extra.variant_focus) {
+                r.request_focus();
+            }
+            let go = ui.button("Сохранить вариант").on_hover_text(cmds::tip(Cmd::Checkpoint, cx.settings)).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if go {
+                cx.actions.push(Action::Variant { save: Some(u.extra.variant_name.trim().to_string()), restore: None, delete: None, force: false });
+                u.extra.variant_name.clear();
+                u.extra.refresh_in = 3;
+            }
+        });
+        if u.extra.variants.is_empty() {
+            ui.label(theme::dim("Сохранённых вариантов нет."));
+        }
+        let mut del = None;
+        let mut back = None;
+        for v in &u.extra.variants {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(&v.name).size(13.0));
+                ui.label(theme::faint(format!("{} · {} вещей", ago(v.time), v.count)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button_sized(ui, &u.icons, Icon::Delete, "Удалить вариант", false, true, 20.0).clicked() {
+                        del = Some(v.name.clone());
+                    }
+                    if ui.small_button("Вернуть").clicked() {
+                        back = Some(v.name.clone());
+                    }
+                });
+            });
+        }
+        if let Some(n) = back {
+            cx.actions.push(Action::Variant { save: None, restore: Some(n), delete: None, force: false });
+        }
+        if let Some(n) = del {
+            cx.actions.push(Action::Variant { save: None, restore: None, delete: Some(n), force: false });
+            u.extra.refresh_in = 3;
+        }
+        ui.label(theme::faint(format!("Хранится до {} последних", work::MAX_VARIANTS))).on_hover_text(work::state_dir().join("variants").display().to_string());
+    });
+    if !open {
+        u.extra.history_open = false;
+    }
+    if let Some(k) = goto {
+        cx.actions.push(Action::History { goto: Some(k) });
+    }
+}
+
+// ------------------------------------------------------------------------------------------ confirm mass delete
+
+pub fn confirm_delete(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions) {
+    let Some(n) = u.extra.confirm_delete else { return };
+    let mut done = false;
+    egui::Window::new("Удалить много вещей?").order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        ui.label(format!("Выбрано {n}. Удалить все? Отменить можно будет Ctrl+Z или в истории."));
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new(format!("Удалить {n}")).color(theme::ERROR)).clicked() {
+                actions.push(Action::Delete { ids: None });
+                done = true;
+            }
+            if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                done = true;
+            }
+        });
+    });
+    if done {
+        u.extra.confirm_delete = None;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ command palette
+
+enum PalItem {
+    Cmd(Cmd),
+    Place(String),
+    Bookmark(String),
+    Setting(&'static str),
+    Model(String),
+    Thing(u64),
+}
+
+const SETTING_WORDS: &[(&str, &str)] = &[
+    ("Кадры в секунду, синхронизация", "fps кадры частота vsync"),
+    ("Дальность прорисовки", "дальность туман прорисовка"),
+    ("Чувствительность мыши", "мышь чувствительность инверсия"),
+    ("Скорость полёта и разгон", "полёт скорость разгон камера"),
+    ("Поле зрения", "fov обзор угол"),
+    ("Размер интерфейса", "масштаб шрифт интерфейс крупнее"),
+    ("Значки сущностей", "значки иконки маркеры"),
+    ("Автокопия", "автосохранение автокопия"),
+    ("Клавиши: как в Hammer", "hammer горячие клавиши раскладка"),
+    ("Разброс при расстановке", "разброс случайно поворот размер копия"),
+];
+
+/// Every word of the query starts some word of the text; better when they start the label.
+fn score(q: &[String], label: &str, words: &str) -> Option<i32> {
+    let l = label.to_lowercase();
+    let w = words.to_lowercase();
+    let lw: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
+    let ww: Vec<&str> = w.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
+    let mut s = 0;
+    for t in q {
+        if lw.iter().any(|x| x.starts_with(t.as_str())) {
+            s += 10;
+        } else if ww.iter().any(|x| x.starts_with(t.as_str())) {
+            s += 6;
+        } else if t.chars().count() >= 3 && (l.contains(t.as_str()) || w.contains(t.as_str())) {
+            s += 2;
+        } else {
+            return None;
+        }
+    }
+    if l.starts_with(q.first().map(|x| x.as_str()).unwrap_or("")) {
+        s += 3;
+    }
+    Some(s)
+}
+
+pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
+    let Some(pal) = u.extra.palette.as_mut() else { return };
+    let q: Vec<String> = pal.query.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
+    let (sel_n, props) = (cx.sel.ids.len(), cx.sel.ids.iter().filter(|id| cx.ed.doc.get(**id).and_then(scene::prop_model).is_some()).count());
+    let mut items: Vec<(i32, PalItem, String, String, bool)> = Vec::new();
+    for d in cmds::DEFS {
+        let ok = cmds::enabled(d.cmd, ready, sel_n, props);
+        let sc = if q.is_empty() { Some(0) } else { score(&q, d.label, d.words) };
+        if let Some(s) = sc {
+            items.push((s + if ok { 1 } else { -5 }, PalItem::Cmd(d.cmd), d.label.to_string(), cmds::keys_text(d.cmd, cx.settings), ok));
+        }
+    }
+    if !q.is_empty() {
+        for (key, _, _) in &cx.places.0 {
+            let l = crate::place_label(key);
+            if let Some(s) = score(&q, l, "место перелететь телепорт") {
+                items.push((s, PalItem::Place(key.clone()), format!("Место: {l}"), String::new(), true));
+            }
+        }
+        for b in &u.extra.bookmarks {
+            if let Some(s) = score(&q, &b.name, "закладка вид камера") {
+                items.push((s, PalItem::Bookmark(b.name.clone()), format!("Закладка: {}", b.name), String::new(), true));
+            }
+        }
+        for (l, w) in SETTING_WORDS {
+            if let Some(s) = score(&q, l, w) {
+                items.push((s - 1, PalItem::Setting(l), format!("Настройка: {l}"), String::new(), true));
+            }
+        }
+        if let Ok(id) = pal.query.trim().trim_start_matches('№').parse::<u64>() {
+            if cx.ed.doc.get(id).is_some() && cx.ed.doc.is_point(id) {
+                items.push((50, PalItem::Thing(id), format!("№{id}: {}", super::overlay::title(cx.ed, cx.cat, id)), String::new(), true));
+            }
+        }
+        if let Some(cat) = cx.cat {
+            let qs = pal.query.trim().to_lowercase();
+            if qs.chars().count() >= 2 {
+                if pal.models.0 != qs {
+                    let found: Vec<String> = cat.search(&qs, "", "", false).into_iter().take(8).map(|i| i.path.clone()).collect();
+                    pal.models = (qs.clone(), found);
+                }
+                for m in &pal.models.1 {
+                    items.push((1, PalItem::Model(m.clone()), format!("Поставить: {}", cat.display(m)), String::new(), ready));
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.truncate(14);
+    if pal.cur >= items.len() {
+        pal.cur = items.len().saturating_sub(1);
+    }
+    let (down, up, enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    if down {
+        pal.cur = (pal.cur + 1).min(items.len().saturating_sub(1));
+    }
+    if up {
+        pal.cur = pal.cur.saturating_sub(1);
+    }
+    let mut chosen: Option<usize> = enter.then_some(pal.cur);
+    let mut close = esc;
+    let fresh = std::mem::take(&mut pal.fresh);
+    let cur = pal.cur;
+    egui::Window::new("Найти команду").id(egui::Id::new("palette")).order(egui::Order::Foreground).title_bar(false).collapsible(false).resizable(false).fixed_size([540.0, 10.0]).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 70.0)).show(ctx, |ui| {
+        let pal = u.extra.palette.as_mut().unwrap();
+        let r = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("что сделать или найти: «на землю», «ночь», «хутор», «бочка», «№1234»").desired_width(f32::INFINITY));
+        if fresh {
+            r.request_focus();
+        }
+        if r.changed() {
+            pal.cur = 0;
+        }
+        ui.add_space(4.0);
+        for (k, (_, _, label, keys, ok)) in items.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+            if k == cur {
+                ui.painter().rect_filled(rect, 3, ACCENT_BG);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 3, SURFACE);
+            }
+            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.5), if *ok { TEXT } else { TEXT_FAINT });
+            if !keys.is_empty() {
+                ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(11.5), TEXT_DIM);
+            }
+            if resp.clicked() {
+                chosen = Some(k);
+            }
+        }
+        if items.is_empty() {
+            ui.label(theme::dim("Ничего не нашлось."));
+        }
+        ui.label(theme::faint("↑ ↓ — выбрать, Enter — сделать, Esc — закрыть"));
+    });
+    if let Some(k) = chosen {
+        if let Some((_, it, _, _, ok)) = items.into_iter().nth(k) {
+            if ok {
+                match it {
+                    PalItem::Cmd(c) => u.extra.cmds.push(c),
+                    PalItem::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
+                    PalItem::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
+                    PalItem::Setting(l) => {
+                        if l.contains("Hammer") {
+                            u.extra.keys_open = true;
+                        } else {
+                            u.settings_open = true;
+                        }
+                    }
+                    PalItem::Model(m) => {
+                        u.tool = Tool::Place(m);
+                        u.tab = Tab::Browser;
+                        u.browser.source = browser::Source::Catalog;
+                    }
+                    PalItem::Thing(id) => {
+                        cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
+                        cx.actions.push(Action::Focus { ids: Some(vec![id]) });
+                    }
+                }
+                close = true;
+            }
+        }
+    }
+    if close {
+        u.extra.palette = None;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ keys sheet
+
+const MOUSE: &[(&str, &str)] = &[
+    ("ПКМ + мышь", "осмотреться"),
+    ("ПКМ + W A S D", "лететь; E/Q или пробел — вверх и вниз, Shift — быстрее"),
+    ("ПКМ щелчком", "меню действий для того, что под курсором"),
+    ("Колесо", "скорость полёта; при «Поставить» — поворот вещи"),
+    ("Ctrl+колесо", "размер кисти"),
+    ("Shift + щелчок", "добавить к выбору; рамка — выбрать несколько"),
+    ("Alt + щелчок", "копия выбранного в это место (держать Alt и щёлкать дальше)"),
+    ("Tab", "следующее из того, что под курсором"),
+    ("Z / X", "повернуть ставимую вещь"),
+    ("Esc", "закрыть меню, закончить инструмент или поиск, снять выбор"),
+    ("F12", "снимок экрана"),
+];
+
+/// Every key the editor has, by group, in the chosen set.
+pub fn sheet_grid(ui: &mut egui::Ui, s: &Settings, salt: &str) {
+    egui::Grid::new(salt).num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
+        let head = |ui: &mut egui::Ui, t: &str| {
+            ui.label(egui::RichText::new(t).strong().color(ACCENT));
+            ui.end_row();
+        };
+        head(ui, "Мышь и особые");
+        for (k, v) in MOUSE {
+            ui.label(egui::RichText::new(*k).strong().size(13.0));
+            ui.label(egui::RichText::new(*v).size(13.0));
+            ui.end_row();
+        }
+        for (pre, title) in [("tool.", "Инструменты"), ("sel.", "Выбранное"), ("edit.", "Правка"), ("file.", "Файл"), ("where.", "Поиск по карте"), ("view.", "Вид и окна")] {
+            head(ui, title);
+            for d in cmds::DEFS.iter().filter(|d| d.id.starts_with(pre)) {
+                let k = cmds::keys_text(d.cmd, s);
+                ui.label(if k.is_empty() { theme::faint("—") } else { egui::RichText::new(k).strong().size(13.0) });
+                ui.label(egui::RichText::new(d.label).size(13.0));
+                ui.end_row();
+            }
+        }
+    });
+}
+
+pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
+    if !u.extra.keys_open {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Клавиши").id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size([560.0, 560.0]).resizable(true).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::dim("Набор клавиш"));
+            if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {
+                s.hotkeys = "default".into();
+            }
+            if ui.selectable_label(s.hotkeys == "hammer", "Как в Hammer").on_hover_text("Shift+S, Shift+E, H / Ctrl+H / U, Ctrl+E, Ctrl+U, Alt+P, Alt+Enter, [ ]").clicked() {
+                s.hotkeys = "hammer".into();
+            }
+        });
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(500.0).show(ui, |ui| sheet_grid(ui, s, "sheet"));
+    });
+    if !open {
+        u.extra.keys_open = false;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ hints
+
+/// What to tell in the status line now, from the tool and the selection.
+pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings) -> Option<String> {
+    if !s.hints {
+        return None;
+    }
+    let k = |c: Cmd| cmds::keys_text(c, s);
+    if finder {
+        return Some(format!("{} и {} — к следующему и предыдущему · Esc — закончить поиск", k(Cmd::WhereNext), k(Cmd::WherePrev)));
+    }
+    match &u.tool {
+        Tool::Select | Tool::Move | Tool::Rotate => Some(match sel {
+            0 => format!("Щёлкните вещь · ПКМ щелчком — меню · {} — найти команду", k(Cmd::Palette)),
+            1 => format!(
+                "{} двигать · {} вращать · {} на землю · {} где ещё такие · ПКМ — всё остальное",
+                k(Cmd::ToolMove),
+                k(Cmd::ToolRotate),
+                k(Cmd::Ground),
+                k(Cmd::Where)
+            ),
+            n => format!("{n} выбрано · {} группа · Alt+щелчок — копия сюда · ПКМ — «сделать естественно»", k(Cmd::Group)),
+        }),
+        Tool::Place(m) if m.is_empty() => Some("Выберите модель в каталоге справа, потом щёлкайте по земле".into()),
+        Tool::Place(_) => Some(format!(
+            "щелчок — поставить · колесо, Z/X — поворот · {} · Esc — хватит",
+            if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
+        )),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------ guided tour
+
+const TOUR: &[(&str, &str, &str)] = &[
+    ("view", "Карта в 3D", "Зажмите правую кнопку мыши и двигайте мышью — осмотреться. С зажатой правой кнопкой W A S D — лететь, колесо — скорость."),
+    ("view", "Выбрать и что-то сделать", "Щёлкните вещь — она выделится. Щелчок правой кнопкой (не двигая мышь) открывает меню именно для неё; над выбранным появляются кнопки."),
+    ("tools", "Инструменты", "Слева — что делает мышь: выбор, перемещение (W), поворот (E), свет, кисть «Рассыпать», линейка. Подсказка у каждой кнопки показывает её клавишу."),
+    ("side", "Вещи и свойства", "Справа — каталог моделей и то, что уже стоит на карте. Выберите модель и щёлкайте по земле. Когда что-то выбрано, здесь его карточка: числа, окраска, ключи."),
+    ("top", "Найти что угодно", "Ctrl+K или F3 — найти команду, место, закладку или модель словами: «на землю», «ночь», «хутор», «бочка»."),
+    ("status", "Ошибиться не страшно", "Ctrl+Z отменяет; «История» (Ctrl+H) возвращает к любому шагу, «Сохранить вариант» запоминает всю карту. «Проблемы» (Alt+P) покажут, что висит в воздухе или утонуло."),
+];
+
+/// The tour of the simple layout: place, move, turn and delete without reading anything else.
+const TOUR_SIMPLE: &[(&str, &str, &str)] = &[
+    ("view", "Осмотреться", "Зажмите правую кнопку мыши и двигайте мышью. С зажатой кнопкой W A S D — лететь, колесо — скорость."),
+    ("side", "Поставить вещь", "Найдите вещь поиском или по виду и щёлкайте по земле — она встанет туда."),
+    ("tools", "Двигать", "Щёлкните вещь и тяните её: она поедет по земле. Стрелки — точно по оси. Shift — по прямой, Alt — поднять."),
+    ("tools", "Повернуть и удалить", "«Повернуть» — тяните кольцо, с Ctrl шагами по 15°. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
+    ("more", "Остальное", "Свет, кисти, линейка и проверки — в «Ещё». Звёздочка закрепляет инструмент на панели. Ctrl+K — найти любую команду."),
+];
+
+pub fn tour(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
+    let Some(k) = u.extra.tour else { return };
+    let list = if u.simple { TOUR_SIMPLE } else { TOUR };
+    let Some((mark, title, text)) = list.get(k) else {
+        u.extra.tour = None;
+        s.tour_done = true;
+        return;
+    };
+    let screen = ctx.content_rect();
+    let target = u.extra.marks.get(mark).copied().unwrap_or(screen.shrink(200.0));
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "tour_shade".into()));
+    let shade = Color32::from_black_alpha(140);
+    p.rect_filled(Rect::from_min_max(screen.min, egui::pos2(screen.max.x, target.min.y)), 0.0, shade);
+    p.rect_filled(Rect::from_min_max(egui::pos2(screen.min.x, target.max.y), screen.max), 0.0, shade);
+    p.rect_filled(Rect::from_min_max(egui::pos2(screen.min.x, target.min.y), egui::pos2(target.min.x, target.max.y)), 0.0, shade);
+    p.rect_filled(Rect::from_min_max(egui::pos2(target.max.x, target.min.y), egui::pos2(screen.max.x, target.max.y)), 0.0, shade);
+    p.rect_stroke(target, 4.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
+    let pos = if target.width() > screen.width() * 0.5 { target.center() - vec2(180.0, 80.0) } else if target.center().x < screen.center().x { egui::pos2(target.max.x + 16.0, target.center().y - 60.0) } else { egui::pos2(target.min.x - 376.0, target.center().y - 60.0) };
+    let mut next = false;
+    let mut skip = false;
+    let mut back = false;
+    egui::Area::new(egui::Id::new("tour_card")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(14).stroke(egui::Stroke::new(1.0, ACCENT)).show(ui, |ui| {
+            ui.set_width(340.0);
+            ui.label(theme::faint(format!("Знакомство · {} из {}", k + 1, list.len())));
+            ui.label(egui::RichText::new(*title).strong().size(16.0));
+            ui.add_space(4.0);
+            ui.label(*text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if k + 1 < list.len() {
+                    if ui.button("Дальше").clicked() {
+                        next = true;
+                    }
+                } else if ui.button("Начать работу").clicked() {
+                    next = true;
+                }
+                if k > 0 && ui.button("Назад").clicked() {
+                    back = true;
+                }
+                if ui.button("Пропустить").clicked() {
+                    skip = true;
+                }
+            });
+            ui.label(theme::faint("Открыть снова: Ctrl+K → «знакомство»"));
+        });
+    });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        skip = true;
+    }
+    if next {
+        u.extra.tour = Some(k + 1);
+        if k + 1 >= list.len() {
+            u.extra.tour = None;
+            s.tour_done = true;
+        }
+    }
+    if back {
+        u.extra.tour = Some(k - 1);
+    }
+    if skip {
+        u.extra.tour = None;
+        s.tour_done = true;
+    }
+}

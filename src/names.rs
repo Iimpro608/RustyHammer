@@ -1,0 +1,189 @@
+//! Human names for entity classes and keys, and the one-line title of an entity.
+
+use crate::doc::Ent;
+use crate::icons::Icon;
+
+/// Russian name of a class, or the class itself when it has none.
+pub fn class_ru(class: &str) -> String {
+    let c = class.to_ascii_lowercase();
+    let s = match c.as_str() {
+        "prop_static" => "Вещь",
+        "prop_dynamic" | "prop_dynamic_override" => "Вещь, подвижная",
+        "prop_physics" | "prop_physics_multiplayer" | "prop_physics_override" => "Вещь, физическая",
+        "prop_detail" => "Мелкая растительность",
+        "ambient_generic" => "Звук",
+        "env_soundscape" => "Звук окружения",
+        "env_soundscape_triggerable" => "Звук окружения по триггеру",
+        "env_soundscape_proxy" => "Отсылка к звуку окружения",
+        "light" => "Свет",
+        "light_spot" => "Прожектор",
+        "light_dynamic" => "Свет, динамический",
+        "light_environment" => "Солнце и небо",
+        "env_sprite" | "env_glow" => "Спрайт",
+        "env_fire" => "Огонь",
+        "env_fog_controller" => "Туман",
+        "env_smokestack" => "Дым",
+        "env_wind" => "Ветер",
+        "env_tonemap_controller" => "Экспозиция",
+        "env_cubemap" => "Отражения (кубкарта)",
+        "env_sun" => "Солнечный диск",
+        "env_lightglow" => "Ореол",
+        "env_steam" => "Пар",
+        "env_shake" => "Тряска",
+        "info_particle_system" => "Частицы",
+        "info_player_start" | "info_player_deathmatch" => "Точка появления",
+        "info_target" => "Метка",
+        "info_node" => "Узел пути NPC",
+        "info_lighting" => "Точка освещения",
+        "infodecal" => "Наклейка",
+        "sky_camera" => "Камера 3D-неба",
+        "shadow_control" => "Тени",
+        "water_lod_control" => "Дальность воды",
+        "move_rope" => "Верёвка, начало",
+        "keyframe_rope" => "Верёвка, узел",
+        "point_spotlight" => "Луч света",
+        "path_track" | "path_corner" => "Точка пути",
+        "worldspawn" => "Мир",
+        "func_detail" => "Деталь из брашей",
+        "func_brush" => "Браш-сущность",
+        "func_door" | "func_door_rotating" | "prop_door_rotating" => "Дверь",
+        "func_ladder" => "Лестница (браш)",
+        "func_areaportal" => "Портал видимости",
+        "func_illusionary" => "Призрачный браш",
+        "func_water_analog" => "Вода (браш)",
+        _ => {
+            if let Some(r) = c.strip_prefix("trigger_") {
+                return format!("Триггер {r}");
+            }
+            if let Some(r) = c.strip_prefix("logic_") {
+                return format!("Логика {r}");
+            }
+            if c.starts_with("npc_") {
+                return format!("NPC {}", &c[4..]);
+            }
+            return class.to_string();
+        }
+    };
+    s.to_string()
+}
+
+/// Icon for an entity in lists, the card header and the 3D view.
+pub fn icon_of(class: &str, has_model: bool) -> Icon {
+    let c = class.to_ascii_lowercase();
+    match c.as_str() {
+        "light" | "light_dynamic" => Icon::EntLight,
+        "light_spot" | "point_spotlight" => Icon::EntSpot,
+        "light_environment" => Icon::EntSun,
+        "env_fire" => Icon::EntFire,
+        "ambient_generic" => Icon::EntSound,
+        "env_soundscape" | "env_soundscape_triggerable" | "env_soundscape_proxy" => Icon::EntSoundscape,
+        "env_sprite" | "env_glow" | "env_lightglow" => Icon::EntSprite,
+        "info_player_start" | "info_player_deathmatch" => Icon::EntSpawn,
+        "move_rope" | "keyframe_rope" => Icon::EntRope,
+        "env_fog_controller" => Icon::EntFog,
+        "sky_camera" => Icon::EntSkyCamera,
+        "env_smokestack" | "info_particle_system" | "env_steam" => Icon::EntParticles,
+        _ if has_model => Icon::EntProp,
+        _ => Icon::EntGeneric,
+    }
+}
+
+/// Last path element without folders and extension.
+pub fn short(path: &str) -> String {
+    let n = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    n.rsplit_once('.').map(|(a, _)| a).unwrap_or(n).to_string()
+}
+
+/// "Вещь: корыто", "Звук окружения: widowsfield.yard", "Свет". `display` gives the owner's Russian name of a model.
+pub fn title(e: &Ent, display: impl Fn(&str) -> Option<String>) -> (String, String) {
+    let class = e.class();
+    let kind = class_ru(class);
+    let c = class.to_ascii_lowercase();
+    let detail = if let Some(m) = e.get("model").filter(|m| m.ends_with(".mdl")) {
+        display(&crate::vfs::normalize(m)).unwrap_or_else(|| short(m))
+    } else if c == "ambient_generic" {
+        e.get("message").map(short).unwrap_or_default()
+    } else if c.starts_with("env_soundscape") {
+        e.get("soundscape").unwrap_or("").to_string()
+    } else if c == "env_sprite" || c == "env_glow" {
+        e.get("model").map(short).unwrap_or_default()
+    } else {
+        e.get("targetname").unwrap_or("").to_string()
+    };
+    (kind, detail)
+}
+
+pub fn title_line(e: &Ent, display: impl Fn(&str) -> Option<String>) -> String {
+    let (k, d) = title(e, display);
+    if d.is_empty() { k } else { format!("{k}: {d}") }
+}
+
+/// Caption for a keyvalue in the key table.
+pub fn key_ru(key: &str) -> Option<&'static str> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "classname" => "Класс",
+        "origin" => "Место",
+        "angles" => "Поворот",
+        "targetname" => "Имя",
+        "parentname" => "Родитель",
+        "target" => "Цель",
+        "model" => "Модель",
+        "skin" => "Окраска",
+        "modelscale" | "uniformscale" => "Размер",
+        "solid" => "Столкновения",
+        "disableshadows" => "Без теней",
+        "fademindist" => "Начало исчезания",
+        "fademaxdist" => "Конец исчезания",
+        "fadescale" => "Множитель исчезания",
+        "spawnflags" => "Флаги",
+        "_light" => "Цвет и яркость",
+        "_lighthdr" => "Цвет и яркость (HDR)",
+        "_lightscalehdr" => "Множитель HDR",
+        "_ambient" => "Рассеянный свет",
+        "_fifty_percent_distance" => "Половина яркости на",
+        "_zero_percent_distance" => "Гаснет на",
+        "_constant_attn" => "Затухание: постоянное",
+        "_linear_attn" => "Затухание: линейное",
+        "_quadratic_attn" => "Затухание: квадратичное",
+        "_cone" => "Конус",
+        "_inner_cone" => "Внутренний конус",
+        "_exponent" => "Резкость края",
+        "_distance" => "Дальность",
+        "pitch" => "Наклон",
+        "style" => "Стиль мерцания",
+        "message" => "Звук",
+        "health" => "Громкость",
+        "radius" => "Радиус",
+        "soundscape" => "Звуковая сцена",
+        "rendercolor" => "Цвет",
+        "renderamt" => "Непрозрачность",
+        "rendermode" => "Режим смешивания",
+        "renderfx" => "Эффект",
+        "scale" => "Масштаб",
+        "framerate" => "Кадров в секунду",
+        "glowproxysize" => "Размер ореола",
+        "hdrcolorscale" => "Яркость HDR",
+        "firesize" => "Размер огня",
+        "fireattack" => "Разгорается за",
+        "firetype" => "Тип огня",
+        "ignitionpoint" => "Точка воспламенения",
+        "damagescale" => "Урон",
+        "fogcolor" => "Цвет тумана",
+        "fogcolor2" => "Второй цвет тумана",
+        "fogstart" => "Туман от",
+        "fogend" => "Туман до",
+        "fogmaxdensity" => "Плотность тумана",
+        "fogenable" => "Туман включён",
+        "farz" => "Дальность видимости",
+        "skyname" => "Небо",
+        "width" => "Толщина",
+        "slack" => "Провисание",
+        "nextkey" => "Следующий узел",
+        "ropematerial" => "Материал верёвки",
+        "subdiv" => "Сегменты",
+        "effect_name" => "Эффект",
+        "start_active" => "Сразу включено",
+        "wf_edit" => "Правка владельца",
+        _ => return None,
+    })
+}

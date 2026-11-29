@@ -1,0 +1,858 @@
+mod actions;
+mod assets;
+mod brush;
+mod brushedit;
+mod brushes;
+mod catalog;
+mod cmds;
+mod control;
+mod doc;
+mod editor;
+mod env;
+mod icons;
+mod input;
+mod kv;
+mod layers;
+mod log;
+mod material;
+mod minimap;
+mod model;
+mod outline;
+mod owner;
+mod pick;
+mod render;
+mod names;
+mod scene;
+mod settings;
+mod sound;
+mod tagger;
+mod texture;
+mod tools;
+mod ui;
+mod vfs;
+mod work;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bevy::app::{AppExit, ScheduleRunnerPlugin};
+use bevy::asset::embedded_asset;
+use bevy::camera::RenderTarget;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+use bevy::window::{ExitCondition, PresentMode};
+use bevy::winit::WinitPlugin;
+
+use actions::{Action, Actions};
+use assets::Lib;
+use catalog::Catalog;
+use editor::{EntRoot, Ents, History, Selection, ViewState, WorldPart};
+use layers::Layer;
+use render::WfMaterial;
+use scene::{Scene, SharedProgress};
+
+#[derive(Resource)]
+pub struct Cli {
+    pub offscreen: bool,
+    bench: Option<(f32, Option<PathBuf>)>,
+    pub control_port: Option<u16>,
+    pub shots_dir: PathBuf,
+}
+
+#[derive(Resource)]
+pub struct AppPaths(pub scene::Paths);
+
+/// Named viewpoints from the generator's shot list: key, Source eye position, pitch and yaw.
+#[derive(Resource, Default)]
+pub struct Places(pub Vec<(String, [f32; 3], [f32; 2])>);
+
+pub const PLACE_NAMES: &[(&str, &str)] = &[
+    ("hamlet_o1", "Хутор — сверху"),
+    ("hamlet_street", "Хутор — улица"),
+    ("hamlet_chapel_in", "Часовня"),
+    ("crypt_approach", "Склеп — вход"),
+    ("crypt_hall_mid", "Склеп — зал"),
+    ("mill_o0", "Мельница"),
+    ("bridge_hill", "Мост"),
+    ("fort_road", "Форт — дорога"),
+    ("fort_yard", "Форт — двор"),
+    ("camp_b_o0", "Лагерь у леса"),
+    ("camp_e_o0", "Лагерь Железного Зуба"),
+    ("baggage_o0", "Брошенный обоз"),
+    ("field_o0", "Вдовье поле"),
+    ("hill_o0", "Холм"),
+    ("ruins_approach", "Руины"),
+    ("cave_mouth_far", "Пещера — вход"),
+    ("cave_hall1", "Пещера — зал"),
+    ("roadside_o0", "Придорожье"),
+];
+
+pub fn place_label(key: &str) -> &str {
+    PLACE_NAMES.iter().find(|(k, _)| *k == key).map(|(_, l)| *l).unwrap_or(key)
+}
+
+#[derive(Resource)]
+pub struct Loader {
+    pub map: String,
+    pub prog: SharedProgress,
+    result: Arc<Mutex<Option<anyhow::Result<Scene>>>>,
+    pub started: Instant,
+    first: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct Loaded {
+    pub done: bool,
+    pub at: Option<Instant>,
+    pub load_s: f32,
+    pub error: Option<String>,
+}
+
+#[derive(Component)]
+pub struct MainCam;
+
+#[derive(Resource, Clone, Copy)]
+pub struct CamCtl {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub speed: f32,
+    /// Current flying velocity, for smooth starts and stops.
+    pub vel: Vec3,
+}
+
+#[derive(Resource, Default)]
+struct BenchState {
+    started: Option<Instant>,
+    frames: Vec<f32>,
+}
+
+#[derive(Resource)]
+pub struct Autosave {
+    pub every: Duration,
+    pub last: Instant,
+    pub revision: u64,
+    pub file: PathBuf,
+    pub last_written: Option<Instant>,
+}
+
+/// An autosave newer than the working copy, found at start: what it would change.
+#[derive(Resource)]
+pub struct Restore {
+    pub file: PathBuf,
+    pub age_min: u64,
+    pub states: Vec<(u64, Option<doc::Ent>)>,
+}
+
+/// What the crash path needs to write the autosave without the world: the file the document was read
+/// from and the entity states that differ from it.
+struct CrashState {
+    doc_path: PathBuf,
+    autosave: PathBuf,
+    changes: Vec<(u64, Option<doc::Ent>)>,
+    solids: Vec<doc::SolidState>,
+}
+
+static CRASH: Mutex<Option<CrashState>> = Mutex::new(None);
+
+/// Called from the panic hook: rebuild the document from its file plus the changes and write the autosave.
+pub fn crash_autosave() {
+    let Some(st) = CRASH.lock().ok().and_then(|mut g| g.take()) else { return };
+    if st.changes.is_empty() && st.solids.is_empty() {
+        return;
+    }
+    let r = (|| -> Result<(), String> {
+        let text = std::fs::read_to_string(&st.doc_path).map_err(|e| format!("{}: {e}", st.doc_path.display()))?;
+        let mut d = doc::Doc::from_text(st.doc_path.clone(), text)?;
+        for (id, e) in &st.changes {
+            d.put(*id, e.clone())?;
+        }
+        d.restore_solids(&st.solids)?;
+        let _ = std::fs::create_dir_all(st.autosave.parent().unwrap());
+        doc::write_atomic(&st.autosave, &d.render(), None)?;
+        Ok(())
+    })();
+    match r {
+        Ok(()) => wlog!("после сбоя записана автокопия: {} ({} изменённых вещей)", st.autosave.display(), st.changes.len()),
+        Err(e) => wlog!("после сбоя автокопия НЕ записана: {e}"),
+    }
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "wfedit [<map.vmf>] [--mount <mount.cfg>] [--gmod <GarrysMod dir>]\n\
+         \x20 without a map: the owner-edits working copy (prepared by edits.py open when missing)\n\
+         \x20 --control <port>   accept JSON commands on 127.0.0.1:<port> (0 = any free port)\n\
+         \x20 --headless   no window; use with --control\n\
+         \x20 --hidden   real window, but not shown\n\
+         \x20 --shot <out.png> --pos x y z --ang pitch yaw   render one frame offscreen and exit\n\
+         \x20 --shotlist <file>   lines: <out.png> x y z pitch yaw (Source coordinates)\n\
+         \x20 --size W H   shot size (default 1600 900)\n\
+         \x20 --bench <seconds> [--bench-out <file>]   offscreen frame-time run along a path\n\
+         \x20 --stats   load only and print counts"
+    );
+    std::process::exit(2)
+}
+
+fn main() {
+    log::init();
+    let mut paths = scene::default_paths();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut shots = Vec::new();
+    let mut shot_out: Option<PathBuf> = None;
+    let mut pos = None;
+    let mut ang = None;
+    let mut bench = None;
+    let mut bench_out = None;
+    let mut stats = false;
+    let mut control: Option<u16> = None;
+    let mut headless = false;
+    let mut hidden = false;
+    let mut size = (1600u32, 900u32);
+    let mut i = 0;
+    let f = |s: &String| s.parse::<f32>().unwrap_or_else(|_| usage());
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mount" => {
+                paths.mount_cfg = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage()));
+                i += 2;
+            }
+            "--gmod" => {
+                paths.gmod = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage()));
+                i += 2;
+            }
+            "--shot" => {
+                shot_out = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage())));
+                i += 2;
+            }
+            "--pos" if i + 3 < args.len() => {
+                pos = Some([f(&args[i + 1]), f(&args[i + 2]), f(&args[i + 3])]);
+                i += 4;
+            }
+            "--ang" if i + 2 < args.len() => {
+                ang = Some((f(&args[i + 1]), f(&args[i + 2])));
+                i += 3;
+            }
+            "--shotlist" => {
+                let p = args.get(i + 1).unwrap_or_else(|| usage());
+                let txt = std::fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("{p}: {e}");
+                    std::process::exit(2)
+                });
+                for line in txt.lines() {
+                    let t: Vec<&str> = line.split_whitespace().collect();
+                    if t.len() >= 6 && !t[0].starts_with('#') {
+                        let n = |k: usize| t[k].parse::<f32>().unwrap_or(0.0);
+                        shots.push((PathBuf::from(t[0]), [n(1), n(2), n(3)], [n(4), n(5)]));
+                    }
+                }
+                i += 2;
+            }
+            "--bench" => {
+                bench = Some(f(args.get(i + 1).unwrap_or_else(|| usage())));
+                i += 2;
+            }
+            "--control" => {
+                control = Some(args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()));
+                i += 2;
+            }
+            "--headless" => {
+                headless = true;
+                i += 1;
+            }
+            "--hidden" => {
+                hidden = true;
+                i += 1;
+            }
+            "--bench-out" => {
+                bench_out = Some(PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage())));
+                i += 2;
+            }
+            "--size" if i + 2 < args.len() => {
+                size = (f(&args[i + 1]) as u32, f(&args[i + 2]) as u32);
+                i += 3;
+            }
+            "--stats" => {
+                stats = true;
+                i += 1;
+            }
+            "--inspect-material" => {
+                let m = args.get(i + 1).unwrap_or_else(|| usage());
+                let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
+                println!("{:?}", vfs.origin(&material::vmt_path(m)));
+                println!("{:#?}", material::resolve(&vfs, m));
+                return;
+            }
+            "--inspect-model" => {
+                let m = args.get(i + 1).unwrap_or_else(|| usage());
+                inspect_model(&paths.mount_cfg, &paths.gmod, m);
+                return;
+            }
+            "-h" | "--help" => usage(),
+            a if !a.starts_with("--") => {
+                paths.vmf = PathBuf::from(a);
+                i += 1;
+            }
+            _ => usage(),
+        }
+    }
+    if let Some(out) = shot_out {
+        let p = pos.unwrap_or_else(|| usage());
+        let (pitch, yaw) = ang.unwrap_or((0.0, 0.0));
+        shots.push((out, p, [pitch, yaw]));
+    }
+
+    if stats {
+        let prog = Arc::new(Mutex::new(scene::Progress::default()));
+        let la = scene::LoadArgs { vmf: paths.vmf.clone(), mount_cfg: paths.mount_cfg.clone(), gmod: paths.gmod.clone() };
+        match scene::load(&la, prog, None) {
+            Ok(s) => println!("{:#?}", s.stats),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+
+    let places = read_places(&paths.shots_json);
+    let loader = spawn_loader(&paths, paths.vmf.clone(), None, true);
+
+    let bench = bench.map(|secs| (secs, bench_out));
+    let offscreen = headless || bench.is_some() || !shots.is_empty();
+    let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
+    for (path, pos, ang) in shots.drain(..) {
+        actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1) });
+    }
+    if offscreen && control.is_none() && bench.is_none() {
+        actions.push(Action::Quit);
+    }
+    let control_port = match control {
+        Some(port) => match control::start(port, actions.sender()) {
+            Ok(p) => {
+                wlog!("порт управления 127.0.0.1:{p}");
+                Some(p)
+            }
+            Err(e) => {
+                wlog!("порт управления 127.0.0.1:{port} не открыт: {e}");
+                std::process::exit(1)
+            }
+        },
+        None => None,
+    };
+    let shots_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("shots")))
+        .unwrap_or_else(|| PathBuf::from("shots"));
+    let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
+    let autosave_file = autosave_dir.join(format!("{}.autosave.vmf", catalog::copy_key(&paths.map_name, &paths.vmf)));
+
+    let mut app = App::new();
+    let default_sampler = render::sampler();
+    let image_plugin = ImagePlugin {
+        default_sampler: match default_sampler {
+            bevy::image::ImageSampler::Descriptor(d) => d,
+            _ => unreachable!(),
+        },
+    };
+    if offscreen {
+        app.add_plugins(
+            DefaultPlugins
+                .set(image_plugin)
+                .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
+                .disable::<WinitPlugin>(),
+        )
+        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO));
+    } else {
+        app.add_plugins(DefaultPlugins.set(image_plugin).set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Редактор Вдовьего поля".into(),
+                // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
+                resolution: match std::env::var("WF_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    Some(f) => {
+                        let f = f.clamp(0.5, 3.0);
+                        bevy::window::WindowResolution::new((1600.0 * f) as u32, (900.0 * f) as u32).with_scale_factor_override(f)
+                    }
+                    None => (1600u32, 900u32).into(),
+                },
+                present_mode: PresentMode::AutoVsync,
+                visible: !hidden,
+                ..default()
+            }),
+            close_when_requested: false,
+            ..default()
+        }));
+    }
+    embedded_asset!(app, "wf.wgsl");
+    outline::add(&mut app);
+    brushes::add(&mut app);
+    input::add(&mut app);
+    app.init_resource::<brushes::BrushViewRev>();
+    app.add_plugins(MaterialPlugin::<WfMaterial>::default())
+        .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
+        .insert_resource(ClearColor(Color::srgb(0.47, 0.52, 0.57)))
+        .insert_resource(loader)
+        .insert_resource(Cli { offscreen, bench, control_port, shots_dir })
+        .insert_resource(sound::Sounds::with_dirs(vec![paths.wf.join("build/out/scripts")]))
+        .insert_resource(AppPaths(paths))
+        .insert_resource(places)
+        .insert_resource(actions)
+        .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
+        .insert_resource(settings::Settings::load())
+        .init_resource::<env::EnvState>()
+        .init_resource::<minimap::Minimap>()
+        .init_resource::<tools::Groups>()
+        .init_resource::<tools::Clip>()
+        .init_resource::<tools::Figures>()
+        .init_resource::<tools::StrokeState>()
+        .insert_resource(Autosave { every: Duration::from_secs(180), last: Instant::now(), revision: 0, file: autosave_file, last_written: None })
+        .init_resource::<Loaded>()
+        .init_resource::<BenchState>()
+        .init_resource::<Ents>()
+        .init_resource::<Selection>()
+        .init_resource::<History>()
+        .init_resource::<ViewState>()
+        .add_systems(Startup, setup_camera)
+        .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
+        .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Last, settings::limit)
+        .add_systems(PostUpdate, ui::draw_selection);
+    if offscreen {
+        app.add_systems(Update, bench_driver.after(poll_loader));
+    } else {
+        ui::add(&mut app);
+    }
+    app.run();
+}
+
+fn read_places(path: &Path) -> Places {
+    let Ok(t) = std::fs::read_to_string(path) else { return Places::default() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { return Places::default() };
+    let list = v.as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for (key, _) in PLACE_NAMES {
+        if let Some(s) = list.iter().find(|s| s["name"].as_str() == Some(key)) {
+            let n = |a: &serde_json::Value, k: usize| a[k].as_f64().unwrap_or(0.0) as f32;
+            let p = &s["position"];
+            let a = &s["angles"];
+            // shot positions are at the feet; the view is from eye height
+            out.push((key.to_string(), [n(p, 0), n(p, 1), n(p, 2) + 64.0], [n(a, 0), n(a, 1)]));
+        }
+    }
+    Places(out)
+}
+
+fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, first: bool) -> Loader {
+    let started = Instant::now();
+    let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
+    let result = Arc::new(Mutex::new(None));
+    let la = scene::LoadArgs { vmf: vmf.clone(), mount_cfg: paths.mount_cfg.clone(), gmod: paths.gmod.clone() };
+    // the working copy is made by the owner-edits script, as 1_open_map does
+    let prep = (vmf == paths.edit_vmf() && !vmf.exists()).then(|| (paths.python.clone(), paths.edits_py.clone()));
+    {
+        let prog = prog.clone();
+        let result = result.clone();
+        std::thread::spawn(move || {
+            let r = (|| {
+                if let Some((py, script)) = prep {
+                    prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
+                    let (code, lines) = owner::run(&py, &script, &["open", "--no-launch"]).map_err(|e| anyhow::anyhow!(e))?;
+                    for l in &lines {
+                        eprintln!("[edits] {l}");
+                    }
+                    if code != 0 {
+                        anyhow::bail!("edits.py open: {}", lines.join(" | "));
+                    }
+                }
+                if !la.vmf.exists() {
+                    anyhow::bail!("файл карты не найден: {} — откройте карту через 1_open_map.bat или укажите путь к .vmf", la.vmf.display());
+                }
+                if vfs.is_none() && !la.mount_cfg.exists() {
+                    anyhow::bail!("не найден mount.cfg: {} — без него не найти модели и текстуры", la.mount_cfg.display());
+                }
+                if vfs.is_none() && !la.gmod.is_dir() {
+                    anyhow::bail!("не найдена папка Garry's Mod: {} — укажите её ключом --gmod", la.gmod.display());
+                }
+                scene::load(&la, prog.clone(), vfs)
+            })();
+            if let Err(e) = &r {
+                prog.lock().unwrap().failed = Some(e.to_string());
+            }
+            prog.lock().unwrap().finished = true;
+            *result.lock().unwrap() = Some(r);
+        });
+    }
+    Loader { map: vmf.display().to_string(), prog, result, started, first }
+}
+
+/// Starts loading another file (or the same one again); the current map stays on screen until it is ready.
+pub fn start_reload(world: &mut World, vmf: PathBuf) {
+    let vfs = world.get_resource::<Lib>().map(|l| l.vfs.clone());
+    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, false);
+    world.insert_resource(loader);
+    *world.resource_mut::<Loaded>() = Loaded::default();
+}
+
+fn inspect_model(mount: &std::path::Path, gmod: &std::path::Path, path: &str) {
+    let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(mount), gmod);
+    let p = vfs::normalize(path);
+    println!("{p}: {}", vfs.origin(&p).unwrap_or_else(|| "not found".into()));
+    match model::load(&vfs, &p) {
+        Err(model::ModelError::Missing(w)) => println!("missing {w}"),
+        Err(model::ModelError::Parse(e)) => println!("parse error: {e}"),
+        Ok(m) => {
+            println!("static_prop={} skins={} lods={} tris={}", m.static_prop, m.skins, m.lods, m.tris);
+            for (i, sm) in m.meshes.iter().enumerate() {
+                println!("mesh {i}: {} verts, {} tris", sm.pos.len(), sm.idx.len() / 3);
+            }
+        }
+    }
+}
+
+fn setup_camera(mut commands: Commands, cli: Res<Cli>, mut images: ResMut<Assets<Image>>) {
+    let proj = Projection::Perspective(PerspectiveProjection { fov: 62f32.to_radians(), near: 4.0, far: 60000.0, ..default() });
+    let mut e = commands.spawn((
+        Camera3d::default(),
+        proj,
+        Tonemapping::None,
+        Transform::from_xyz(0.0, 2000.0, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y),
+        env::main_layers(),
+        MainCam,
+    ));
+    if cli.offscreen {
+        // without a window the main view still renders, so shots find warm pipelines;
+        // the format matches the window swap chain and the shot targets
+        let (w, h) = if cli.bench.is_some() { (1920, 1080) } else { (64, 64) };
+        let img = Image::new_target_texture(w, h, TextureFormat::Bgra8UnormSrgb, None);
+        e.insert(RenderTarget::Image(images.add(img).into()));
+    }
+}
+
+pub fn place_camera(tf: &mut Transform, ctl: &mut CamCtl, pos: Vec3, src_pitch: f32, src_yaw: f32) {
+    let d = scene::view_dir(src_pitch, src_yaw);
+    ctl.yaw = (-d.x).atan2(-d.z);
+    ctl.pitch = d.y.clamp(-1.0, 1.0).asin();
+    tf.translation = pos;
+    tf.rotation = Quat::from_euler(EulerRot::YXZ, ctl.yaw, ctl.pitch, 0.0);
+}
+
+fn poll_loader(world: &mut World) {
+    if world.resource::<Loaded>().done {
+        return;
+    }
+    let Some(r) = world.resource::<Loader>().result.lock().unwrap().take() else { return };
+    let (started, first) = {
+        let l = world.resource::<Loader>();
+        (l.started, l.first)
+    };
+    let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None };
+    let scene = match r {
+        Ok(s) => s,
+        Err(e) => {
+            wlog!("ошибка загрузки: {e}");
+            loaded.error = Some(e.to_string());
+            *world.resource_mut::<Loaded>() = loaded;
+            let cli = world.resource::<Cli>();
+            if cli.offscreen && cli.control_port.is_none() {
+                world.write_message(AppExit::error());
+            }
+            return;
+        }
+    };
+    let t = Instant::now();
+    // the previous map, if any
+    let old: Vec<Entity> = world.query_filtered::<Entity, Or<(With<WorldPart>, With<EntRoot>)>>().iter(world).collect();
+    for e in old {
+        if let Ok(em) = world.get_entity_mut(e) {
+            em.despawn();
+        }
+    }
+    let Scene { doc, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
+    world.insert_resource(work::BrushBoxes(brush_boxes));
+    if !world.contains_resource::<Lib>() {
+        let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+                Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats)
+            })
+        });
+        world.insert_resource(lib);
+    }
+    world.resource_scope(|world, mut lib: Mut<Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+                lib.upload(batch, &mut images, &mut meshes, &mut mats);
+            })
+        });
+        lib.stats = stats;
+        let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
+        for (m, key) in parts {
+            let mat = lib.mats.get(&key.0).cloned().unwrap_or_else(|| missing.clone());
+            let (mesh, aabb) = render::make_mesh(m);
+            let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+            let layer = layers::of_world(&key.0);
+            world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
+        }
+    });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new() });
+    world.insert_resource(Ents::default());
+    world.insert_resource(Selection::default());
+    world.insert_resource(History::default());
+    world.resource_mut::<ViewState>().hidden.clear();
+    editor::spawn_all(world);
+    brushes::install(world, brush_set);
+    {
+        let mut a = world.resource_mut::<Autosave>();
+        a.revision = 0;
+        a.last = Instant::now();
+    }
+    let ents = world.resource::<Ents>().roots.len();
+    wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
+    tools::load_groups(world);
+    env::on_map_loaded(world);
+    {
+        let mut m = world.resource_mut::<minimap::Minimap>();
+        m.image = None;
+        m.rendered_rev = None;
+    }
+    minimap::try_disk(world);
+    *CRASH.lock().unwrap() = None;
+
+    if first {
+        let place = world.resource::<Places>().0.first().cloned();
+        let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
+        let mut ctl = *world.resource::<CamCtl>();
+        if let Ok(mut tf) = q.single_mut(world) {
+            match (spawn, place) {
+                (Some((p, pitch, yaw)), _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
+                (None, Some((_, p, a))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+                _ => place_camera(&mut tf, &mut ctl, Vec3::new(0.0, 2000.0, 0.0), 30.0, 0.0),
+            }
+        }
+        *world.resource_mut::<CamCtl>() = ctl;
+    }
+    let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
+    if !world.contains_resource::<Catalog>() {
+        let py = world.resource::<AppPaths>().0.python.clone();
+        world.insert_resource(Catalog::new(&py, &map_models));
+    }
+    // a cached catalogue is ready at once, so catalog_poll never sees it change
+    if world.resource::<Catalog>().ready() {
+        editor::relayer(world);
+    }
+    if first {
+        check_autosave(world);
+    }
+    *world.resource_mut::<Loaded>() = loaded;
+}
+
+/// An autosave newer than the working copy that differs from it is offered back on start.
+fn check_autosave(world: &mut World) {
+    let mut file = world.resource::<Autosave>().file.clone();
+    let doc_path = world.resource::<editor::Editor>().doc.path.clone();
+    // builds before per-copy names wrote <map>.autosave.vmf; still offer it once
+    let legacy = file.with_file_name(format!("{}.autosave.vmf", world.resource::<AppPaths>().0.map_name));
+    if !file.exists() && legacy.exists() {
+        file = legacy;
+    }
+    let mt = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let (Some(a), Some(d)) = (mt(&file), mt(&doc_path)) else { return };
+    if a <= d {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let Ok(auto) = doc::Doc::from_text(file.clone(), text) else {
+        wlog!("автокопия {} не читается — пропускаю", file.display());
+        return;
+    };
+    let ed = world.resource::<editor::Editor>();
+    let mut states = Vec::new();
+    let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
+    for (id, e) in auto.points() {
+        if ed.doc.get(id) != Some(e) {
+            if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
+                continue;
+            }
+            states.push((id, Some(e.clone())));
+        }
+    }
+    let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
+    for id in cur {
+        if !auto_ids.contains(&id) {
+            states.push((id, None));
+        }
+    }
+    if states.is_empty() {
+        return;
+    }
+    let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
+    wlog!("найдена автокопия новее рабочей копии: {} ({} изменений)", file.display(), states.len());
+    world.insert_resource(Restore { file, age_min, states });
+}
+
+fn catalog_poll(world: &mut World) {
+    let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
+    if was_ready {
+        let idle = world.resource::<Catalog>().tag_state == catalog::TagState::Idle;
+        if idle {
+            if let Some(vfs) = world.get_resource::<assets::Lib>().map(|l| l.vfs.clone()) {
+                world.resource_mut::<Catalog>().start_tagging(vfs);
+            }
+        } else {
+            world.resource_mut::<Catalog>().poll_tagging();
+        }
+        return;
+    }
+    let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
+    world.resource_mut::<Catalog>().poll_export(&map_models);
+    if world.resource::<Catalog>().ready() {
+        editor::relayer(world);
+        wlog!("каталог: {} моделей", world.resource::<Catalog>().items.len());
+    } else if let catalog::LoadState::Failed(e) = &world.resource::<Catalog>().state {
+        wlog!("каталог не собран: {e}");
+    }
+}
+
+fn autosave(world: &mut World, mut seen: Local<Option<u64>>) {
+    let Some(ed) = world.get_resource::<editor::Editor>() else { return };
+    let rev = ed.revision;
+    if *seen != Some(rev) {
+        *seen = Some(rev);
+        let changes: Vec<(u64, Option<doc::Ent>)> = ed.doc.changed_ids().into_iter().map(|id| (id, ed.doc.get(id).cloned())).collect();
+        let file = world.resource::<Autosave>().file.clone();
+        let solids = ed.doc.solid_states();
+        *CRASH.lock().unwrap() = Some(CrashState { doc_path: ed.doc.path.clone(), autosave: file, changes, solids });
+    }
+    let ed = world.resource::<editor::Editor>();
+    let a = world.resource::<Autosave>();
+    if rev == a.revision || a.last.elapsed() < a.every {
+        return;
+    }
+    let file = a.file.clone();
+    let text = ed.doc.render();
+    let _ = std::fs::create_dir_all(file.parent().unwrap());
+    let r = doc::write_atomic(&file, &text, None);
+    let mut a = world.resource_mut::<Autosave>();
+    a.last = Instant::now();
+    match r {
+        Ok(_) => {
+            a.revision = rev;
+            a.last_written = Some(Instant::now());
+        }
+        Err(e) => wlog!("автосохранение: {e}"),
+    }
+}
+
+/// What is drawn: layer switches, the only-my-edits filter and the foliage distance; hidden entities keep
+/// their own state, selected ones always show. What is not drawn is not picked either.
+fn apply_visibility(
+    mut tick: Local<u32>,
+    mut view: ResMut<ViewState>,
+    sel: Res<Selection>,
+    ents: Res<Ents>,
+    cam: Query<&Transform, (With<MainCam>, Without<EntRoot>)>,
+    mut q: Query<(&EntRoot, &Transform, &mut Visibility), Without<WorldPart>>,
+    mut wq: Query<(&WorldPart, &mut Visibility), Without<EntRoot>>,
+) {
+    *tick += 1;
+    let fading = view.foliage_distance > 0.0;
+    if !view.is_changed() && !sel.is_changed() && !ents.is_changed() && !(fading && *tick % 8 == 0) {
+        return;
+    }
+    let Ok(c) = cam.single() else { return };
+    let d2 = view.foliage_distance * view.foliage_distance;
+    let mut culled = HashSet::new();
+    for (root, tf, mut vis) in &mut q {
+        if view.hidden.contains(&root.id) {
+            continue;
+        }
+        let layer = ents.layer.get(&root.id).copied().unwrap_or(Layer::Other);
+        let show = sel.ids.contains(&root.id)
+            || (!view.layers_off.contains(&layer)
+                && (!view.only_mine || ents.mine.contains(&root.id))
+                && !(fading && layer.is_foliage() && tf.translation.distance_squared(c.translation) > d2));
+        if !show {
+            culled.insert(root.id);
+        }
+        let want = if show { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != want {
+            *vis = want;
+        }
+    }
+    for (wp, mut vis) in &mut wq {
+        let want = if view.layers_off.contains(&wp.0) { Visibility::Hidden } else { Visibility::Inherited };
+        if *vis != want {
+            *vis = want;
+        }
+    }
+    if culled != view.culled {
+        view.bypass_change_detection().culled = culled;
+    }
+}
+
+fn bench_driver(
+    cli: Res<Cli>,
+    loaded: Res<Loaded>,
+    time: Res<Time>,
+    mut st: ResMut<BenchState>,
+    mut cam: Query<&mut Transform, With<MainCam>>,
+    mut ctl: ResMut<CamCtl>,
+    ents: Res<Ents>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some((secs, out)) = &cli.bench else { return };
+    let Some(at) = loaded.at else { return };
+    if !loaded.done || at.elapsed() < Duration::from_secs(8) {
+        return;
+    }
+    let Ok(mut tf) = cam.single_mut() else { return };
+    let started = *st.started.get_or_insert_with(Instant::now);
+    let t = started.elapsed().as_secs_f32();
+    if t > 0.5 {
+        st.frames.push(time.delta_secs());
+    }
+    // fly over the hamlet, the field and the mill at walking height and above
+    let path: [([f32; 3], f32, f32); 6] = [
+        ([-1494.0, -10732.0, 60.0], 0.0, 2.0),
+        ([1550.0, -10542.0, 300.0], 10.0, 60.0),
+        ([-300.0, -1900.0, 600.0], 10.0, 80.0),
+        ([6528.0, 3136.0, 200.0], 5.0, 45.0),
+        ([9740.0, 10160.0, 100.0], 5.0, -105.0),
+        ([-8905.0, 10769.0, 700.0], 5.0, 90.0),
+    ];
+    let u = (t / secs).clamp(0.0, 0.9999) * (path.len() - 1) as f32;
+    let k = u.floor() as usize;
+    let a = path[k];
+    let b = path[k + 1];
+    let w = u - k as f32;
+    let lerp = |x: f32, y: f32| x + (y - x) * w;
+    let p = [lerp(a.0[0], b.0[0]), lerp(a.0[1], b.0[1]), lerp(a.0[2], b.0[2])];
+    place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), lerp(a.1, b.1), lerp(a.2, b.2));
+    if t >= *secs {
+        let mut v = st.frames.clone();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let n = v.len().max(1);
+        let avg = v.iter().sum::<f32>() / n as f32;
+        let p99 = v[((n as f32 * 0.99) as usize).min(n - 1)];
+        let worst = v.last().copied().unwrap_or(0.0);
+        let s = format!(
+            "bench 1920x1080 offscreen: {} frames in {:.1} s, avg {:.2} ms ({:.0} fps), p99 {:.2} ms, worst {:.2} ms; load {:.1} s; point entities {}\n",
+            v.len(),
+            secs,
+            avg * 1000.0,
+            1.0 / avg.max(1e-6),
+            p99 * 1000.0,
+            worst * 1000.0,
+            loaded.load_s,
+            ents.roots.len()
+        );
+        eprint!("{s}");
+        if let Some(o) = out {
+            let _ = std::fs::write(o, &s);
+        }
+        exit.write(AppExit::Success);
+    }
+}

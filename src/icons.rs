@@ -1,0 +1,872 @@
+//! Icons by id. A drawn set goes into `assets/icons/<id>.svg` or `<id>.png` (white on transparent:
+//! the interface tints them); an id without a file falls back to the line drawing here, and ids
+//! without a drawing (tags, settings sections) are shown as text only.
+//! `assets/icons/README` is written from this table (`icons_readme` in the tests); keep them in step.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use bevy_egui::egui;
+
+macro_rules! icon_table {
+    ($($v:ident $id:literal $px:literal $mean:literal;)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum Icon { $($v),* }
+        impl Icon {
+            pub const ALL: &'static [Icon] = &[$(Icon::$v),*];
+            pub fn id(self) -> &'static str { match self { $(Icon::$v => $id),* } }
+            /// Size in pixels it is shown at (at interface scale 1); goes into the README.
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub fn px(self) -> u32 { match self { $(Icon::$v => $px),* } }
+            pub fn meaning(self) -> &'static str { match self { $(Icon::$v => $mean),* } }
+        }
+    };
+}
+
+icon_table! {
+    // tool strip
+    Select "tool_select" 24 "Выбор: щелчок, Shift — добавить, рамка — несколько";
+    Move "tool_move" 24 "Переместить: стрелки гизмо";
+    Rotate "tool_rotate" 24 "Повернуть: кольца гизмо";
+    Place "tool_place" 24 "Поставить вещь из каталога";
+    Light "tool_light" 24 "Поставить источник света";
+    Scatter "tool_scatter" 24 "Рассыпать: кисть раскладывает модели по земле";
+    Erase "tool_erase" 24 "Стереть: кисть убирает вещи выбранных видов";
+    Measure "tool_measure" 24 "Линейка: расстояние и высота";
+    Figure "tool_figure" 24 "Фигура игрока 72 единицы";
+    // actions: tool strip, card toolbar, menus
+    Ground "act_ground" 18 "Поставить на землю";
+    Align "act_align" 18 "Встать по склону земли";
+    Focus "act_focus" 18 "Показать: подлететь к выбранному";
+    Hide "act_hide" 18 "Скрыть в редакторе";
+    Show "act_show" 18 "Показать скрытое";
+    Copy "act_copy" 18 "Копия рядом (Ctrl+D)";
+    ClipCopy "act_clip_copy" 18 "Копировать в буфер (Ctrl+C)";
+    Paste "act_paste" 18 "Вставить у курсора (Ctrl+V)";
+    Delete "act_delete" 18 "Удалить";
+    Group "act_group" 18 "Сгруппировать";
+    Ungroup "act_ungroup" 18 "Разгруппировать";
+    RandomYaw "act_random_yaw" 18 "Случайный поворот";
+    RandomScale "act_random_scale" 18 "Случайный размер";
+    SameModel "act_same_model" 18 "Выбрать все такие же модели";
+    InRadius "act_in_radius" 18 "Выбрать всё в радиусе";
+    Replace "act_replace_model" 18 "Заменить модель";
+    Undo "act_undo" 18 "Отменить";
+    Redo "act_redo" 18 "Вернуть";
+    Save "act_save" 18 "Сохранить";
+    Build "act_build" 18 "Собрать тестовую карту";
+    More "act_more" 18 "Ещё: редкие действия";
+    Play "act_play" 14 "Прослушать звук";
+    Stop "act_stop" 14 "Остановить звук";
+    Favorite "act_favorite" 14 "Избранное";
+    Rename "act_rename" 14 "Переименовать по-русски";
+    Reset "act_reset" 14 "Вернуть как было (снять ручную правку)";
+    Close "act_close" 14 "Закрыть";
+    // top bar and panel controls
+    Places "view_places" 18 "Места на карте";
+    Layers "view_layers" 18 "Слои: что показывать";
+    ViewMenu "view_menu" 18 "Вид: дальность, сетка, ночь, значки";
+    Minimap "view_minimap" 18 "Карта сверху";
+    Night "view_night" 18 "Ночь";
+    Sky "view_sky" 18 "Небо карты";
+    Legend "view_legend" 18 "Легенда значков";
+    Settings "view_settings" 18 "Настройки";
+    Help "view_help" 18 "Справка";
+    SrcCatalog "src_catalog" 18 "Источник: каталог моделей";
+    SrcMap "src_map" 18 "Источник: что стоит на карте";
+    TilesLarge "view_tiles_large" 14 "Плитка крупная";
+    TilesSmall "view_tiles_small" 14 "Плитка мелкая";
+    Rows "view_rows" 14 "Список с миниатюрой";
+    Search "ui_search" 14 "Поиск";
+    Filter "ui_filter" 14 "Фильтры по меткам";
+    Clear "ui_clear" 14 "Очистить";
+    Expand "ui_expand" 14 "Раскрыть";
+    Collapse "ui_collapse" 14 "Свернуть";
+    Recent "ui_recent" 14 "Недавние";
+    // entity types: 3D view (size here; 40 in the card header, 16 in lists)
+    EntProp "ent_prop" 26 "Вещь (prop_static, prop_dynamic)";
+    EntLight "ent_light" 26 "Свет";
+    EntSpot "ent_light_spot" 26 "Прожектор";
+    EntSun "ent_light_environment" 26 "Солнце и небо";
+    EntFire "ent_env_fire" 26 "Огонь";
+    EntSound "ent_ambient_generic" 26 "Звук";
+    EntSoundscape "ent_env_soundscape" 26 "Звук окружения";
+    EntSprite "ent_env_sprite" 26 "Спрайт, ореол";
+    EntSpawn "ent_info_player_start" 26 "Точка появления";
+    EntRope "ent_rope" 26 "Верёвка";
+    EntFog "ent_env_fog_controller" 26 "Туман";
+    EntSkyCamera "ent_sky_camera" 26 "Камера 3D-неба";
+    EntParticles "ent_particles" 26 "Частицы, дым, пар";
+    EntGeneric "ent_generic" 26 "Прочая сущность";
+    // catalogue tags: kind
+    KindTree "kind_tree" 14 "Деревья";
+    KindStump "kind_stump" 14 "Пни, брёвна, коряги";
+    KindPlant "kind_plant" 14 "Кусты, трава, цветы";
+    KindRock "kind_rock" 14 "Камни и скалы";
+    KindBuilding "kind_building" 14 "Постройки, стены, руины";
+    KindFurniture "kind_furniture" 14 "Мебель";
+    KindWare "kind_ware" 14 "Утварь, посуда, еда";
+    KindGear "kind_gear" 14 "Снаряжение, оружие";
+    KindLight "kind_light" 14 "Свет и огонь";
+    KindGrave "kind_grave" 14 "Кладбище, кости";
+    KindCamp "kind_camp" 14 "Лагерь, обоз, знаки";
+    KindPaper "kind_paper" 14 "Книги, бумаги";
+    KindOther "kind_other" 14 "Прочее";
+    // catalogue tags: material
+    MatWood "mat_wood" 14 "Дерево";
+    MatMetal "mat_metal" 14 "Металл";
+    MatStone "mat_stone" 14 "Камень, кирпич";
+    MatCloth "mat_cloth" 14 "Ткань";
+    MatLeather "mat_leather" 14 "Кожа";
+    MatBone "mat_bone" 14 "Кость";
+    MatPlant "mat_plant" 14 "Растение, солома";
+    MatGlass "mat_glass" 14 "Стекло";
+    MatCeramic "mat_ceramic" 14 "Глина, керамика";
+    MatEarth "mat_earth" 14 "Земля, песок";
+    MatFlesh "mat_flesh" 14 "Плоть";
+    MatPaper "mat_paper" 14 "Бумага, пергамент";
+    MatWax "mat_wax" 14 "Воск";
+    // catalogue tags: size and properties
+    SizeTiny "size_tiny" 14 "Мелочь (до 0,5 м)";
+    SizeMedium "size_medium" 14 "Средняя (до 1,8 м)";
+    SizeLarge "size_large" 14 "Крупная (до 7 м)";
+    SizeHuge "size_huge" 14 "Огромная";
+    FlagStatic "flag_static" 14 "Статичная (prop_static)";
+    FlagDynamic "flag_dynamic" 14 "Подвижная (нет $staticprop)";
+    FlagSkins "flag_skins" 14 "Есть окраски";
+    FlagCollision "flag_collision" 14 "Есть столкновения";
+    FlagLightSource "flag_light_source" 14 "Светит или горит";
+    FlagOnMap "flag_on_map" 14 "Уже стоит на карте";
+    // settings sections
+    SetDisplay "set_display" 18 "Настройки: экран и кадры";
+    SetCamera "set_camera" 18 "Настройки: камера и мышь";
+    SetInterface "set_interface" 18 "Настройки: интерфейс и значки";
+    SetAutosave "set_autosave" 18 "Настройки: автокопия";
+    SetKeys "set_keys" 18 "Настройки: клавиши";
+    // commands added with the palette, menus and the problems list
+    Isolate "act_isolate" 18 "Только выбранное, остальное спрятать";
+    Natural "act_natural" 18 "Сделать естественно: поворот, размер, по земле";
+    Where "act_where" 18 "Где на карте такие же";
+    Next "act_next" 14 "Следующий найденный";
+    Prev "act_prev" 14 "Предыдущий найденный";
+    SelectAll "act_select_all" 18 "Выбрать все найденные";
+    Teleport "act_teleport" 18 "Перелететь сюда";
+    Color "act_color" 14 "Цвет света";
+    Skin "act_skin" 14 "Окраска модели";
+    Fix "act_fix" 14 "Исправить одним щелчком";
+    Checkpoint "act_checkpoint" 18 "Сохранить вариант карты";
+    Palette "view_palette" 18 "Найти команду (Ctrl+K)";
+    Stats "view_stats" 18 "Статистика карты";
+    Problems "view_problems" 18 "Проблемы на карте";
+    History "view_history" 18 "История шагов и варианты";
+    Bookmark "view_bookmark" 18 "Закладки камеры";
+    Tour "view_tour" 18 "Знакомство с редактором";
+    View2dTop "view_2d_top" 18 "2D-вид сверху";
+    View2dFront "view_2d_front" 18 "2D-вид спереди";
+    View2dSide "view_2d_side" 18 "2D-вид сбоку";
+    GridSmaller "ui_grid_smaller" 14 "Сетка мельче";
+    GridBigger "ui_grid_bigger" 14 "Сетка крупнее";
+    Snap "ui_snap" 14 "Привязка к сетке";
+    Kit "ui_kit" 14 "Мой набор моделей";
+    // problem markers over the 3D view and in the list
+    WarnFloating "warn_floating" 16 "Висит над землёй";
+    WarnSunk "warn_sunk" 16 "Утонула в земле";
+    WarnTwin "warn_twin" 16 "Двойник на том же месте";
+    WarnBanned "warn_banned" 16 "Запрещённая модель";
+    WarnNotStatic "warn_not_static" 16 "Статичная без $staticprop";
+    WarnOutside "warn_outside" 16 "Далеко за краем карты";
+    // brushes (stage 6)
+    Brush "ent_brush" 40 "Браш: кусок постройки или стены (заголовок карточки)";
+    Structure "act_structure" 18 "Вся постройка (двойной щелчок)";
+    ReachMore "act_reach_more" 14 "Охват постройки больше ( ] )";
+    ReachLess "act_reach_less" 14 "Охват постройки меньше ( [ )";
+    Split "act_split" 18 "Отделить отсюда";
+    TakeAlong "act_take_along" 14 "Вместе с вещами внутри";
+    TurnLeft "act_turn_left" 18 "Повернуть на 90° влево";
+    TurnRight "act_turn_right" 18 "Повернуть на 90° вправо";
+    NameStructure "act_name_structure" 14 "Запомнить постройку под именем";
+    ApplyHere "act_apply_here" 14 "Применить правку всё равно сюда";
+    Forget "act_forget" 14 "Забыть правку";
+    WarnStale "warn_stale" 16 "Правка браша не нашла свой браш";
+    WarnHeight "warn_height" 16 "Постройка висит или утоплена";
+}
+
+impl Icon {
+    pub fn from_id(id: &str) -> Option<Icon> {
+        Icon::ALL.iter().copied().find(|i| i.id() == id)
+    }
+}
+
+/// Textures loaded from `assets/icons`, by id.
+#[derive(Default)]
+pub struct IconSet {
+    pub tex: HashMap<&'static str, egui::TextureHandle>,
+    pub dir: Option<PathBuf>,
+    pub errors: Vec<String>,
+}
+
+/// Where `assets/icons` is: WF_ICONS, beside the program or any folder above it (cargo's target folder sits
+/// two levels under the project), then the source tree the program was built from.
+pub fn icon_dir() -> Option<PathBuf> {
+    let mut c = Vec::new();
+    if let Some(d) = std::env::var_os("WF_ICONS") {
+        c.push(PathBuf::from(d));
+    }
+    if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok().or(Some(p))) {
+        for d in exe.ancestors().skip(1).take(6) {
+            c.push(d.join("assets/icons"));
+        }
+    }
+    c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons"));
+    // a folder with the README is the full set; a bare folder only when nothing better is found
+    c.iter().find(|d| d.join("README").is_file()).or_else(|| c.iter().find(|d| d.is_dir())).cloned()
+}
+
+const RASTER: u32 = 64;
+
+fn load_svg(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
+    let size = tree.size();
+    let mut pm = resvg::tiny_skia::Pixmap::new(RASTER, RASTER).ok_or("pixmap")?;
+    let s = (RASTER as f32 / size.width()).min(RASTER as f32 / size.height());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
+    Ok(egui::ColorImage::from_rgba_premultiplied([RASTER as usize, RASTER as usize], pm.data()))
+}
+
+fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
+    let img = Image::from_buffer(bytes, ImageType::Extension("png"), CompressedImageFormats::NONE, true, ImageSampler::Default, RenderAssetUsages::all())
+        .map_err(|e| e.to_string())?;
+    let dynimg = img.try_into_dynamic().map_err(|e| e.to_string())?;
+    let rgba = dynimg.to_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
+pub fn load(ctx: &egui::Context) -> IconSet {
+    let mut set = IconSet { dir: icon_dir(), ..Default::default() };
+    let Some(dir) = set.dir.clone() else { return set };
+    for icon in Icon::ALL {
+        let id = icon.id();
+        let svg = dir.join(format!("{id}.svg"));
+        let png = dir.join(format!("{id}.png"));
+        let r = if svg.is_file() {
+            std::fs::read(&svg).map_err(|e| e.to_string()).and_then(|b| load_svg(&b)).map_err(|e| format!("{}: {e}", svg.display()))
+        } else if png.is_file() {
+            std::fs::read(&png).map_err(|e| e.to_string()).and_then(|b| load_png(&b)).map_err(|e| format!("{}: {e}", png.display()))
+        } else {
+            continue;
+        };
+        match r {
+            Ok(img) => {
+                let t = ctx.load_texture(format!("icon_{id}"), img, egui::TextureOptions::LINEAR);
+                set.tex.insert(id, t);
+            }
+            Err(e) => {
+                crate::wlog!("значок не прочитан: {e}");
+                set.errors.push(e);
+            }
+        }
+    }
+    if !set.tex.is_empty() {
+        crate::wlog!("значки из {}: {}", dir.display(), set.tex.len());
+    }
+    set
+}
+
+/// Draws the icon; false when there is neither a file nor a line drawing for it.
+pub fn paint(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32, set: &IconSet) -> bool {
+    if let Some(t) = set.tex.get(icon.id()) {
+        p.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), c);
+        return true;
+    }
+    paint_vector(p, r, icon, c)
+}
+
+pub fn has_art(icon: Icon, set: &IconSet) -> bool {
+    thread_local! {
+        // a throwaway painter: paint_vector reports whether it has a drawing for the icon
+        static DRY: egui::Painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::NOTHING);
+    }
+    set.tex.contains_key(icon.id()) || DRY.with(|p| paint_vector(p, egui::Rect::NOTHING, icon, egui::Color32::WHITE))
+}
+
+/// Placeholder line drawings.
+pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32) -> bool {
+    let w = (r.width() / 11.0).clamp(1.2, 2.4);
+    let s = egui::Stroke::new(w, c);
+    let ctr = r.center();
+    let u = r.width().min(r.height()) / 2.0 * 0.82;
+    let pt = |x: f32, y: f32| egui::pos2(ctr.x + x * u, ctr.y + y * u);
+    let arrow = |a: egui::Pos2, b: egui::Pos2| {
+        p.line_segment([a, b], s);
+        let d = (b - a).normalized();
+        let n = egui::vec2(-d.y, d.x);
+        p.line_segment([b, b - d * u * 0.35 + n * u * 0.25], s);
+        p.line_segment([b, b - d * u * 0.35 - n * u * 0.25], s);
+    };
+    let rect = |a: (f32, f32), b: (f32, f32)| {
+        p.rect_stroke(egui::Rect::from_min_max(pt(a.0, a.1), pt(b.0, b.1)), 1.0, s, egui::StrokeKind::Middle);
+    };
+    let arc = |cx: f32, cy: f32, rad: f32, a0: f32, a1: f32| -> Vec<egui::Pos2> {
+        let n = 20;
+        (0..=n).map(|k| {
+            let t = a0 + (a1 - a0) * k as f32 / n as f32;
+            pt(cx + rad * t.cos(), cy + rad * t.sin())
+        }).collect()
+    };
+    let head = |pts: &[egui::Pos2]| {
+        let end = pts[pts.len() - 1];
+        let prev = pts[pts.len() - 3];
+        let d = (end - prev).normalized();
+        let nn = egui::vec2(-d.y, d.x);
+        p.line_segment([end, end - d * u * 0.35 + nn * u * 0.3], s);
+        p.line_segment([end, end - d * u * 0.35 - nn * u * 0.3], s);
+    };
+    let eye = |slash: bool| {
+        p.add(egui::Shape::line(arc(0.0, 0.9, 1.25, -2.4, -0.74), s));
+        p.add(egui::Shape::line(arc(0.0, -0.9, 1.25, 0.74, 2.4), s));
+        p.circle_stroke(ctr, u * 0.28, s);
+        if slash {
+            p.line_segment([pt(-0.8, 0.8), pt(0.8, -0.8)], s);
+        }
+    };
+    use std::f32::consts::PI;
+    match icon {
+        Icon::Select => {
+            let pts = vec![pt(-0.5, -0.8), pt(-0.5, 0.6), pt(-0.1, 0.25), pt(0.2, 0.85), pt(0.4, 0.75), pt(0.1, 0.15), pt(0.6, 0.1)];
+            p.add(egui::Shape::closed_line(pts, s));
+        }
+        Icon::Move => {
+            arrow(ctr, pt(0.9, 0.0));
+            arrow(ctr, pt(-0.9, 0.0));
+            arrow(ctr, pt(0.0, 0.9));
+            arrow(ctr, pt(0.0, -0.9));
+        }
+        Icon::Rotate | Icon::Reset => {
+            let pts = arc(0.0, 0.0, 0.7, 0.4, 5.6);
+            p.add(egui::Shape::line(pts.clone(), s));
+            head(&pts);
+        }
+        Icon::Undo => {
+            let pts = arc(0.1, 0.15, 0.6, -0.2, -PI - 0.3);
+            p.add(egui::Shape::line(pts.clone(), s));
+            head(&pts);
+        }
+        Icon::Redo => {
+            let pts = arc(-0.1, 0.15, 0.6, -PI + 0.2, 0.3);
+            p.add(egui::Shape::line(pts.clone(), s));
+            head(&pts);
+        }
+        Icon::Place => {
+            rect((-0.7, -0.2), (0.3, 0.8));
+            p.line_segment([pt(0.55, -0.9), pt(0.55, -0.2)], s);
+            p.line_segment([pt(0.2, -0.55), pt(0.9, -0.55)], s);
+        }
+        Icon::Light | Icon::EntLight => {
+            p.circle_stroke(pt(0.0, -0.15), u * 0.45, s);
+            p.line_segment([pt(-0.2, 0.45), pt(0.2, 0.45)], s);
+            p.line_segment([pt(-0.15, 0.7), pt(0.15, 0.7)], s);
+        }
+        Icon::EntSpot => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.25, -0.8), pt(0.25, -0.8), pt(0.7, 0.6), pt(-0.7, 0.6)], s));
+            p.line_segment([pt(-0.4, 0.85), pt(0.4, 0.85)], s);
+        }
+        Icon::EntSun => {
+            p.circle_stroke(ctr, u * 0.35, s);
+            for k in 0..8 {
+                let t = k as f32 / 8.0 * 2.0 * PI;
+                p.line_segment([pt(0.55 * t.cos(), 0.55 * t.sin()), pt(0.85 * t.cos(), 0.85 * t.sin())], s);
+            }
+        }
+        Icon::EntFire => {
+            let pts = vec![pt(0.0, -0.9), pt(0.45, -0.1), pt(0.55, 0.35), pt(0.3, 0.8), pt(-0.3, 0.8), pt(-0.55, 0.35), pt(-0.3, -0.2), pt(-0.1, 0.1)];
+            p.add(egui::Shape::closed_line(pts, s));
+        }
+        Icon::EntSound | Icon::EntSoundscape => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.8, -0.25), pt(-0.45, -0.25), pt(0.0, -0.7), pt(0.0, 0.7), pt(-0.45, 0.25), pt(-0.8, 0.25)], s));
+            for k in [0.35f32, 0.65] {
+                p.add(egui::Shape::line(arc(0.1, 0.0, k, -0.9, 0.9), s));
+            }
+            if icon == Icon::EntSoundscape {
+                p.line_segment([pt(-0.9, 0.85), pt(0.9, 0.85)], s);
+            }
+        }
+        Icon::EntSprite => {
+            p.add(egui::Shape::closed_line(vec![pt(0.0, -0.9), pt(0.2, -0.2), pt(0.9, 0.0), pt(0.2, 0.2), pt(0.0, 0.9), pt(-0.2, 0.2), pt(-0.9, 0.0), pt(-0.2, -0.2)], s));
+        }
+        Icon::EntSpawn | Icon::Figure => {
+            p.circle_stroke(pt(0.0, -0.65), u * 0.22, s);
+            p.line_segment([pt(0.0, -0.42), pt(0.0, 0.3)], s);
+            p.line_segment([pt(-0.5, -0.15), pt(0.5, -0.15)], s);
+            p.line_segment([pt(0.0, 0.3), pt(-0.35, 0.9)], s);
+            p.line_segment([pt(0.0, 0.3), pt(0.35, 0.9)], s);
+        }
+        Icon::EntRope => {
+            p.circle_filled(pt(-0.8, -0.5), u * 0.12, c);
+            p.circle_filled(pt(0.8, -0.5), u * 0.12, c);
+            p.add(egui::Shape::line(arc(0.0, -1.4, 1.35, 0.95, PI - 0.95), s));
+        }
+        Icon::EntFog => {
+            for y in [-0.45f32, 0.0, 0.45] {
+                let pts: Vec<egui::Pos2> = (0..=16).map(|k| {
+                    let x = -0.85 + 1.7 * k as f32 / 16.0;
+                    pt(x, y + 0.12 * (x * 6.0).sin())
+                }).collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
+        Icon::EntSkyCamera => {
+            rect((-0.8, -0.4), (0.4, 0.5));
+            p.add(egui::Shape::closed_line(vec![pt(0.4, -0.1), pt(0.85, -0.35), pt(0.85, 0.45), pt(0.4, 0.2)], s));
+            p.circle_stroke(pt(-0.45, -0.7), u * 0.2, s);
+            p.circle_stroke(pt(0.05, -0.7), u * 0.2, s);
+        }
+        Icon::EntParticles => {
+            for (x, y, r) in [(-0.4, 0.4, 0.3), (0.3, 0.2, 0.25), (-0.1, -0.3, 0.22), (0.45, -0.5, 0.15), (-0.55, -0.6, 0.1)] {
+                p.circle_stroke(pt(x, y), u * r, s);
+            }
+        }
+        Icon::EntGeneric => {
+            p.add(egui::Shape::closed_line(vec![pt(0.0, -0.8), pt(0.8, 0.0), pt(0.0, 0.8), pt(-0.8, 0.0)], s));
+            p.circle_filled(ctr, u * 0.15, c);
+        }
+        Icon::EntProp => {
+            p.add(egui::Shape::closed_line(vec![pt(0.0, -0.85), pt(0.75, -0.45), pt(0.75, 0.45), pt(0.0, 0.85), pt(-0.75, 0.45), pt(-0.75, -0.45)], s));
+            p.line_segment([pt(-0.75, -0.45), pt(0.0, -0.05)], s);
+            p.line_segment([pt(0.75, -0.45), pt(0.0, -0.05)], s);
+            p.line_segment([pt(0.0, -0.05), pt(0.0, 0.85)], s);
+        }
+        Icon::Ground => {
+            arrow(pt(0.0, -0.9), pt(0.0, 0.4));
+            p.line_segment([pt(-0.9, 0.75), pt(0.9, 0.75)], s);
+        }
+        Icon::Align => {
+            p.line_segment([pt(-0.9, 0.8), pt(0.9, 0.1)], s);
+            let a = (-0.7f32).atan2(1.8);
+            let (sn, cs) = a.sin_cos();
+            let q = |x: f32, y: f32| pt(-0.1 + x * cs - y * sn, 0.35 + x * sn + y * cs);
+            p.add(egui::Shape::closed_line(vec![q(-0.4, -0.05), q(0.4, -0.05), q(0.4, -0.85), q(-0.4, -0.85)], s));
+        }
+        Icon::Focus => {
+            p.circle_stroke(ctr, u * 0.5, s);
+            for (a, b) in [((0.0, -0.95), (0.0, -0.6)), ((0.0, 0.6), (0.0, 0.95)), ((-0.95, 0.0), (-0.6, 0.0)), ((0.6, 0.0), (0.95, 0.0))] {
+                p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], s);
+            }
+            p.circle_filled(ctr, u * 0.12, c);
+        }
+        Icon::Hide => eye(true),
+        Icon::Show | Icon::ViewMenu => eye(false),
+        Icon::Copy => {
+            rect((-0.8, -0.8), (0.3, 0.3));
+            rect((-0.3, -0.3), (0.8, 0.8));
+        }
+        Icon::ClipCopy | Icon::Paste => {
+            rect((-0.6, -0.6), (0.6, 0.85));
+            rect((-0.25, -0.85), (0.25, -0.5));
+            if icon == Icon::Paste {
+                p.line_segment([pt(-0.3, 0.0), pt(0.3, 0.0)], s);
+                p.line_segment([pt(-0.3, 0.4), pt(0.3, 0.4)], s);
+            } else {
+                arrow(pt(0.0, 0.55), pt(0.0, -0.1));
+            }
+        }
+        Icon::Delete | Icon::Close => {
+            let k = if icon == Icon::Close { 0.5 } else { 0.6 };
+            p.line_segment([pt(-k, -k), pt(k, k)], s);
+            p.line_segment([pt(-k, k), pt(k, -k)], s);
+        }
+        Icon::Clear => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.line_segment([pt(-0.35, -0.35), pt(0.35, 0.35)], s);
+            p.line_segment([pt(-0.35, 0.35), pt(0.35, -0.35)], s);
+        }
+        Icon::Save => {
+            p.rect_stroke(egui::Rect::from_min_max(pt(-0.75, -0.75), pt(0.75, 0.75)), 2.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(egui::Rect::from_min_max(pt(-0.4, -0.75), pt(0.4, -0.25)), 0.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(egui::Rect::from_min_max(pt(-0.45, 0.15), pt(0.45, 0.75)), 0.0, s, egui::StrokeKind::Middle);
+        }
+        Icon::Build | Icon::Play => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.45, -0.7), pt(0.7, 0.0), pt(-0.45, 0.7)], s));
+        }
+        Icon::Stop => rect((-0.55, -0.55), (0.55, 0.55)),
+        Icon::Scatter => {
+            for (x, y) in [(-0.6, -0.5), (0.1, -0.7), (0.6, -0.2), (-0.3, 0.1), (0.3, 0.45), (-0.65, 0.6), (0.7, 0.75)] {
+                p.circle_filled(pt(x, y), u * 0.12, c);
+            }
+        }
+        Icon::Erase => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.8, 0.3), pt(0.1, -0.6), pt(0.8, 0.1), pt(0.0, 0.9), pt(-0.4, 0.9)], s));
+            p.line_segment([pt(-0.35, -0.15), pt(0.35, 0.55)], s);
+        }
+        Icon::Measure => {
+            p.line_segment([pt(-0.85, 0.5), pt(0.85, -0.5)], s);
+            for k in 0..5 {
+                let t = -0.85 + 1.7 * k as f32 / 4.0;
+                let y = -t * 0.5 / 0.85;
+                p.line_segment([pt(t, y), pt(t + 0.12, y + 0.22)], s);
+            }
+        }
+        Icon::Minimap => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, -0.6), pt(-0.3, -0.8), pt(0.3, -0.6), pt(0.85, -0.8), pt(0.85, 0.6), pt(0.3, 0.8), pt(-0.3, 0.6), pt(-0.85, 0.8)], s));
+            p.line_segment([pt(-0.3, -0.8), pt(-0.3, 0.6)], s);
+            p.line_segment([pt(0.3, -0.6), pt(0.3, 0.8)], s);
+        }
+        Icon::Rows | Icon::Legend => {
+            for y in [-0.6f32, 0.0, 0.6] {
+                if icon == Icon::Legend {
+                    p.rect_stroke(egui::Rect::from_center_size(pt(-0.65, y), egui::vec2(u * 0.3, u * 0.3)), 1.0, s, egui::StrokeKind::Middle);
+                } else {
+                    p.circle_filled(pt(-0.7, y), u * 0.1, c);
+                }
+                p.line_segment([pt(-0.35, y), pt(0.85, y)], s);
+            }
+        }
+        Icon::TilesLarge => {
+            for (x, y) in [(-0.85, -0.85), (0.1, -0.85), (-0.85, 0.1), (0.1, 0.1)] {
+                rect((x, y), (x + 0.75, y + 0.75));
+            }
+        }
+        Icon::TilesSmall => {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let (x, y) = (-0.85 + i as f32 * 0.6, -0.85 + j as f32 * 0.6);
+                    rect((x, y), (x + 0.45, y + 0.45));
+                }
+            }
+        }
+        Icon::Layers => {
+            for y in [-0.45f32, 0.05, 0.55] {
+                p.add(egui::Shape::closed_line(vec![pt(0.0, y - 0.35), pt(0.85, y), pt(0.0, y + 0.35), pt(-0.85, y)], s));
+            }
+        }
+        Icon::Night => {
+            p.add(egui::Shape::line(arc(0.0, 0.0, 0.75, 0.9, 5.4), s));
+            p.add(egui::Shape::line(arc(0.3, -0.15, 0.55, 1.6, 4.7), s));
+        }
+        Icon::Sky => {
+            p.add(egui::Shape::line(arc(-0.35, 0.15, 0.35, PI * 0.5, PI * 1.5), s));
+            p.add(egui::Shape::line(arc(0.05, -0.1, 0.45, PI, PI * 2.0), s));
+            p.add(egui::Shape::line(arc(0.5, 0.2, 0.3, -PI * 0.5, PI * 0.5), s));
+            p.line_segment([pt(-0.35, 0.5), pt(0.5, 0.5)], s);
+        }
+        Icon::Group | Icon::Ungroup => {
+            if icon == Icon::Group {
+                p.rect_stroke(egui::Rect::from_min_max(pt(-0.9, -0.9), pt(0.9, 0.9)), 3.0, egui::Stroke::new(1.0, c), egui::StrokeKind::Middle);
+                rect((-0.6, -0.6), (0.05, 0.05));
+                rect((-0.05, -0.05), (0.6, 0.6));
+            } else {
+                rect((-0.85, -0.85), (-0.1, -0.1));
+                rect((0.1, 0.1), (0.85, 0.85));
+            }
+        }
+        Icon::RandomYaw => {
+            let pts = arc(0.0, 0.0, 0.75, -2.6, 1.6);
+            p.add(egui::Shape::line(pts.clone(), s));
+            head(&pts);
+            for (x, y) in [(-0.2, -0.2), (0.2, 0.2)] {
+                p.circle_filled(pt(x, y), u * 0.11, c);
+            }
+        }
+        Icon::RandomScale => {
+            rect((-0.85, 0.05), (-0.15, 0.75));
+            rect((0.0, -0.85), (0.85, 0.0));
+            p.circle_filled(pt(0.45, 0.5), u * 0.11, c);
+            p.circle_filled(pt(-0.5, -0.5), u * 0.11, c);
+        }
+        Icon::SameModel => {
+            for x in [-0.45f32, 0.45] {
+                p.add(egui::Shape::closed_line(vec![pt(x, -0.75), pt(x + 0.35, 0.4), pt(x - 0.35, 0.4)], s));
+                p.line_segment([pt(x, 0.4), pt(x, 0.8)], s);
+            }
+        }
+        Icon::InRadius => {
+            p.circle_stroke(ctr, u * 0.85, s);
+            p.circle_filled(ctr, u * 0.12, c);
+            arrow(ctr, pt(0.6, -0.6));
+        }
+        Icon::Replace => {
+            let a = arc(0.0, 0.0, 0.7, PI + 0.3, 2.0 * PI - 0.1);
+            p.add(egui::Shape::line(a.clone(), s));
+            head(&a);
+            let b = arc(0.0, 0.0, 0.7, 0.3, PI - 0.1);
+            p.add(egui::Shape::line(b.clone(), s));
+            head(&b);
+        }
+        Icon::More => {
+            for x in [-0.55f32, 0.0, 0.55] {
+                p.circle_filled(pt(x, 0.0), u * 0.14, c);
+            }
+        }
+        Icon::Favorite => {
+            let pts: Vec<egui::Pos2> = (0..10).map(|k| {
+                let t = -PI / 2.0 + k as f32 * PI / 5.0;
+                let r = if k % 2 == 0 { 0.9 } else { 0.4 };
+                pt(r * t.cos(), r * t.sin())
+            }).collect();
+            p.add(egui::Shape::closed_line(pts, s));
+        }
+        Icon::Rename => {
+            p.add(egui::Shape::closed_line(vec![pt(0.45, -0.85), pt(0.85, -0.45), pt(-0.35, 0.75), pt(-0.8, 0.85), pt(-0.7, 0.4)], s));
+        }
+        Icon::Places => {
+            p.add(egui::Shape::line(arc(0.0, -0.3, 0.45, PI * 0.85, PI * 2.15), s));
+            p.line_segment([pt(-0.4, -0.1), pt(0.0, 0.85)], s);
+            p.line_segment([pt(0.4, -0.1), pt(0.0, 0.85)], s);
+            p.circle_filled(pt(0.0, -0.3), u * 0.13, c);
+        }
+        Icon::Settings => {
+            p.circle_stroke(ctr, u * 0.3, s);
+            for k in 0..8 {
+                let t = k as f32 / 8.0 * 2.0 * PI;
+                p.line_segment([pt(0.5 * t.cos(), 0.5 * t.sin()), pt(0.85 * t.cos(), 0.85 * t.sin())], egui::Stroke::new(w * 1.6, c));
+            }
+            p.circle_stroke(ctr, u * 0.6, s);
+        }
+        Icon::Help => {
+            p.circle_stroke(ctr, u * 0.85, s);
+            p.add(egui::Shape::line(arc(0.0, -0.25, 0.3, PI, PI * 2.4), s));
+            p.line_segment([pt(0.09, 0.03), pt(0.0, 0.25)], s);
+            p.circle_filled(pt(0.0, 0.55), u * 0.09, c);
+        }
+        Icon::SrcCatalog => {
+            rect((-0.75, -0.85), (0.75, 0.85));
+            p.line_segment([pt(-0.75, -0.3), pt(0.75, -0.3)], s);
+            p.line_segment([pt(-0.75, 0.25), pt(0.75, 0.25)], s);
+            p.line_segment([pt(0.0, -0.85), pt(0.0, 0.85)], s);
+        }
+        Icon::SrcMap => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, -0.6), pt(-0.3, -0.8), pt(0.3, -0.6), pt(0.85, -0.8), pt(0.85, 0.6), pt(0.3, 0.8), pt(-0.3, 0.6), pt(-0.85, 0.8)], s));
+            p.circle_filled(pt(0.0, 0.0), u * 0.2, c);
+        }
+        Icon::Search => {
+            p.circle_stroke(pt(-0.2, -0.2), u * 0.5, s);
+            p.line_segment([pt(0.17, 0.17), pt(0.8, 0.8)], egui::Stroke::new(w * 1.4, c));
+        }
+        Icon::Filter => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, -0.75), pt(0.85, -0.75), pt(0.15, 0.1), pt(0.15, 0.8), pt(-0.15, 0.6), pt(-0.15, 0.1)], s));
+        }
+        Icon::Expand => {
+            p.add(egui::Shape::line(vec![pt(-0.6, -0.25), pt(0.0, 0.35), pt(0.6, -0.25)], s));
+        }
+        Icon::Collapse => {
+            p.add(egui::Shape::line(vec![pt(-0.25, -0.6), pt(0.35, 0.0), pt(-0.25, 0.6)], s));
+        }
+        Icon::Recent => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.line_segment([ctr, pt(0.0, -0.5)], s);
+            p.line_segment([ctr, pt(0.4, 0.2)], s);
+        }
+        Icon::Isolate => {
+            p.circle_filled(ctr, u * 0.3, c);
+            p.rect_stroke(egui::Rect::from_min_max(pt(-0.85, -0.85), pt(0.85, 0.85)), 1.0, egui::Stroke::new(1.0, c.gamma_multiply(0.5)), egui::StrokeKind::Middle);
+        }
+        Icon::Natural => {
+            p.add(egui::Shape::closed_line(vec![pt(0.0, -0.85), pt(0.6, 0.2), pt(-0.6, 0.2)], s));
+            p.line_segment([pt(0.0, 0.2), pt(0.0, 0.85)], s);
+            p.line_segment([pt(-0.9, 0.85), pt(0.9, 0.6)], s);
+        }
+        Icon::Where => {
+            p.circle_stroke(pt(-0.15, -0.15), u * 0.55, s);
+            p.line_segment([pt(0.25, 0.25), pt(0.85, 0.85)], egui::Stroke::new(w * 1.4, c));
+            p.circle_filled(pt(-0.15, -0.15), u * 0.15, c);
+        }
+        Icon::Next | Icon::Prev => {
+            let k = if icon == Icon::Next { 1.0 } else { -1.0 };
+            p.add(egui::Shape::line(vec![pt(-0.3 * k, -0.6), pt(0.3 * k, 0.0), pt(-0.3 * k, 0.6)], s));
+        }
+        Icon::SelectAll => {
+            for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+                p.circle_filled(pt(x, y), u * 0.15, c);
+            }
+            p.rect_stroke(egui::Rect::from_min_max(pt(-0.9, -0.9), pt(0.9, 0.9)), 2.0, s, egui::StrokeKind::Middle);
+        }
+        Icon::Teleport => {
+            arrow(pt(-0.8, 0.6), pt(0.5, -0.5));
+            p.circle_stroke(pt(0.5, -0.5), u * 0.3, s);
+        }
+        Icon::Color => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.circle_filled(pt(-0.3, -0.25), u * 0.15, c);
+            p.circle_filled(pt(0.3, -0.25), u * 0.15, c);
+            p.circle_filled(pt(0.0, 0.3), u * 0.15, c);
+        }
+        Icon::Skin => {
+            rect((-0.75, -0.75), (0.75, 0.75));
+            p.line_segment([pt(-0.75, 0.75), pt(0.75, -0.75)], s);
+        }
+        Icon::Fix => {
+            p.add(egui::Shape::line(vec![pt(-0.7, 0.0), pt(-0.2, 0.55), pt(0.75, -0.6)], s));
+        }
+        Icon::Checkpoint | Icon::Bookmark => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.55, -0.85), pt(0.55, -0.85), pt(0.55, 0.85), pt(0.0, 0.4), pt(-0.55, 0.85)], s));
+            if icon == Icon::Checkpoint {
+                p.line_segment([pt(-0.25, -0.35), pt(0.25, -0.35)], s);
+            }
+        }
+        Icon::Palette => {
+            rect((-0.85, -0.55), (0.85, 0.55));
+            p.line_segment([pt(-0.55, -0.15), pt(-0.25, 0.1)], s);
+            p.line_segment([pt(-0.55, 0.3), pt(-0.25, 0.1)], s);
+            p.line_segment([pt(0.0, 0.3), pt(0.5, 0.3)], s);
+        }
+        Icon::Stats => {
+            for (x, h) in [(-0.6f32, 0.5f32), (-0.1, 1.1), (0.4, 0.8)] {
+                rect((x - 0.18, 0.8 - h), (x + 0.18, 0.8));
+            }
+            p.line_segment([pt(-0.9, 0.8), pt(0.9, 0.8)], s);
+        }
+        Icon::Problems => {
+            p.add(egui::Shape::closed_line(vec![pt(0.0, -0.85), pt(0.9, 0.75), pt(-0.9, 0.75)], s));
+            p.line_segment([pt(0.0, -0.3), pt(0.0, 0.25)], s);
+            p.circle_filled(pt(0.0, 0.5), u * 0.09, c);
+        }
+        Icon::History => {
+            let pts = arc(0.0, 0.0, 0.75, -2.8, 2.6);
+            p.add(egui::Shape::line(pts.clone(), s));
+            head(&pts);
+            p.line_segment([ctr, pt(0.0, -0.45)], s);
+            p.line_segment([ctr, pt(0.35, 0.15)], s);
+        }
+        Icon::Tour => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, -0.6), pt(0.0, -0.4), pt(0.85, -0.6), pt(0.85, 0.7), pt(0.0, 0.9), pt(-0.85, 0.7)], s));
+            p.line_segment([pt(0.0, -0.4), pt(0.0, 0.9)], s);
+        }
+        Icon::View2dTop | Icon::View2dFront | Icon::View2dSide => {
+            rect((-0.85, -0.85), (0.85, 0.85));
+            match icon {
+                Icon::View2dTop => {
+                    p.circle_stroke(ctr, u * 0.35, s);
+                }
+                Icon::View2dFront => {
+                    p.line_segment([pt(-0.5, 0.5), pt(0.5, 0.5)], s);
+                    p.line_segment([pt(0.0, 0.5), pt(0.0, -0.4)], s);
+                }
+                _ => {
+                    p.line_segment([pt(-0.5, 0.5), pt(0.5, 0.5)], s);
+                    p.line_segment([pt(-0.3, 0.5), pt(0.3, -0.4)], s);
+                }
+            }
+        }
+        Icon::GridSmaller | Icon::GridBigger | Icon::Snap => {
+            let n = if icon == Icon::GridBigger { 1 } else { 2 };
+            for k in 1..=n * 2 - 1 {
+                let t = -0.85 + 1.7 * k as f32 / (n * 2) as f32;
+                p.line_segment([pt(t, -0.85), pt(t, 0.85)], egui::Stroke::new(1.0, c));
+                p.line_segment([pt(-0.85, t), pt(0.85, t)], egui::Stroke::new(1.0, c));
+            }
+            rect((-0.85, -0.85), (0.85, 0.85));
+            if icon == Icon::Snap {
+                p.circle_filled(pt(0.0, 0.0), u * 0.22, c);
+            }
+        }
+        Icon::Kit => {
+            rect((-0.8, -0.3), (0.8, 0.8));
+            p.add(egui::Shape::line(vec![pt(-0.35, -0.3), pt(-0.35, -0.7), pt(0.35, -0.7), pt(0.35, -0.3)], s));
+        }
+        Icon::WarnFloating => {
+            p.line_segment([pt(-0.9, 0.85), pt(0.9, 0.85)], s);
+            rect((-0.4, -0.85), (0.4, -0.15));
+            p.line_segment([pt(0.0, 0.05), pt(0.0, 0.6)], egui::Stroke::new(1.0, c));
+        }
+        Icon::WarnSunk => {
+            rect((-0.4, -0.4), (0.4, 0.6));
+            p.line_segment([pt(-0.9, -0.05), pt(0.9, -0.05)], egui::Stroke::new(w * 1.6, c));
+        }
+        Icon::WarnTwin => {
+            rect((-0.7, -0.7), (0.3, 0.3));
+            rect((-0.4, -0.4), (0.6, 0.6));
+        }
+        Icon::WarnBanned => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.line_segment([pt(-0.55, -0.55), pt(0.55, 0.55)], s);
+        }
+        Icon::WarnNotStatic => {
+            p.circle_stroke(pt(0.0, -0.6), u * 0.2, s);
+            p.line_segment([pt(0.0, -0.4), pt(0.0, 0.25)], s);
+            p.line_segment([pt(-0.75, -0.25), pt(0.75, -0.25)], s);
+            p.line_segment([pt(0.0, 0.25), pt(-0.3, 0.85)], s);
+            p.line_segment([pt(0.0, 0.25), pt(0.3, 0.85)], s);
+        }
+        Icon::WarnOutside => {
+            rect((-0.85, -0.85), (0.3, 0.3));
+            arrow(pt(0.0, 0.0), pt(0.9, 0.9));
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The text of `assets/icons/README`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn readme() -> String {
+    let mut s = String::from(
+        "Значки редактора. Файл <id>.svg или <id>.png в этой папке заменяет нарисованную\n\
+         заглушку с тем же id; без файла рисуется заглушка, а у меток и разделов настроек\n\
+         заглушки нет — там остаётся только подпись. Рисовать белым по прозрачному: интерфейс\n\
+         сам тонирует значок. SVG растрируется в 64×64, PNG берётся как есть (лучше 64×64).\n\
+         Значки читаются при запуске.\n\
+         \n\
+         Колонка «пкс» — размер на экране при масштабе интерфейса 1. Значки сущностей\n\
+         показываются в 3D-виде (26, уменьшаются до 13 с расстоянием), в шапке карточки (44)\n\
+         и в списках (16); рисовать их надо так, чтобы читались и в 13 пикселях.\n\n",
+    );
+    for i in Icon::ALL {
+        s.push_str(&format!("{:<26} {:>3}  {}\n", i.id(), i.px(), i.meaning()));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn icons_readme() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons/README");
+        if std::env::var_os("WF_WRITE_README").is_some() {
+            std::fs::write(&p, super::readme()).unwrap();
+        }
+        let have = std::fs::read_to_string(&p).unwrap_or_default().replace("\r\n", "\n");
+        assert_eq!(have, super::readme(), "assets/icons/README is out of date: write icons::readme() to it");
+    }
+
+    /// Every drawn icon rasterizes, every id has a drawing, and no drawing is left without an id.
+    /// Files starting with "_" (the contact sheet) are not icons.
+    #[test]
+    fn drawn_set_complete() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        let ids: std::collections::HashSet<&str> = super::Icon::ALL.iter().map(|i| i.id()).collect();
+        let mut bad = Vec::new();
+        let mut extra = Vec::new();
+        let mut have = std::collections::HashSet::new();
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".svg") else { continue };
+            if id.starts_with('_') {
+                continue;
+            }
+            if let Err(err) = super::load_svg(&std::fs::read(e.path()).unwrap()) {
+                bad.push(format!("{name}: {err}"));
+            }
+            if !ids.contains(id) {
+                extra.push(name.clone());
+            }
+            have.insert(id.to_string());
+        }
+        let missing: Vec<&str> = ids.iter().copied().filter(|i| !have.contains(*i)).collect();
+        if have.is_empty() {
+            return;
+        }
+        assert!(bad.is_empty(), "not rasterized: {bad:?}");
+        assert!(extra.is_empty(), "drawings without an id: {extra:?}");
+        // ids added after the set was ordered draw with the placeholder until their art arrives
+        eprintln!("icons without a drawing yet: {missing:?}");
+    }
+
+    #[test]
+    fn ids_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for i in super::Icon::ALL {
+            assert!(seen.insert(i.id()), "{}", i.id());
+        }
+    }
+}

@@ -1,0 +1,164 @@
+Значки редактора. Файл <id>.svg или <id>.png в этой папке заменяет нарисованную
+заглушку с тем же id; без файла рисуется заглушка, а у меток и разделов настроек
+заглушки нет — там остаётся только подпись. Рисовать белым по прозрачному: интерфейс
+сам тонирует значок. SVG растрируется в 64×64, PNG берётся как есть (лучше 64×64).
+Значки читаются при запуске.
+
+Колонка «пкс» — размер на экране при масштабе интерфейса 1. Значки сущностей
+показываются в 3D-виде (26, уменьшаются до 13 с расстоянием), в шапке карточки (44)
+и в списках (16); рисовать их надо так, чтобы читались и в 13 пикселях.
+
+tool_select                 24  Выбор: щелчок, Shift — добавить, рамка — несколько
+tool_move                   24  Переместить: стрелки гизмо
+tool_rotate                 24  Повернуть: кольца гизмо
+tool_place                  24  Поставить вещь из каталога
+tool_light                  24  Поставить источник света
+tool_scatter                24  Рассыпать: кисть раскладывает модели по земле
+tool_erase                  24  Стереть: кисть убирает вещи выбранных видов
+tool_measure                24  Линейка: расстояние и высота
+tool_figure                 24  Фигура игрока 72 единицы
+act_ground                  18  Поставить на землю
+act_align                   18  Встать по склону земли
+act_focus                   18  Показать: подлететь к выбранному
+act_hide                    18  Скрыть в редакторе
+act_show                    18  Показать скрытое
+act_copy                    18  Копия рядом (Ctrl+D)
+act_clip_copy               18  Копировать в буфер (Ctrl+C)
+act_paste                   18  Вставить у курсора (Ctrl+V)
+act_delete                  18  Удалить
+act_group                   18  Сгруппировать
+act_ungroup                 18  Разгруппировать
+act_random_yaw              18  Случайный поворот
+act_random_scale            18  Случайный размер
+act_same_model              18  Выбрать все такие же модели
+act_in_radius               18  Выбрать всё в радиусе
+act_replace_model           18  Заменить модель
+act_undo                    18  Отменить
+act_redo                    18  Вернуть
+act_save                    18  Сохранить
+act_build                   18  Собрать тестовую карту
+act_more                    18  Ещё: редкие действия
+act_play                    14  Прослушать звук
+act_stop                    14  Остановить звук
+act_favorite                14  Избранное
+act_rename                  14  Переименовать по-русски
+act_reset                   14  Вернуть как было (снять ручную правку)
+act_close                   14  Закрыть
+view_places                 18  Места на карте
+view_layers                 18  Слои: что показывать
+view_menu                   18  Вид: дальность, сетка, ночь, значки
+view_minimap                18  Карта сверху
+view_night                  18  Ночь
+view_sky                    18  Небо карты
+view_legend                 18  Легенда значков
+view_settings               18  Настройки
+view_help                   18  Справка
+src_catalog                 18  Источник: каталог моделей
+src_map                     18  Источник: что стоит на карте
+view_tiles_large            14  Плитка крупная
+view_tiles_small            14  Плитка мелкая
+view_rows                   14  Список с миниатюрой
+ui_search                   14  Поиск
+ui_filter                   14  Фильтры по меткам
+ui_clear                    14  Очистить
+ui_expand                   14  Раскрыть
+ui_collapse                 14  Свернуть
+ui_recent                   14  Недавние
+ent_prop                    26  Вещь (prop_static, prop_dynamic)
+ent_light                   26  Свет
+ent_light_spot              26  Прожектор
+ent_light_environment       26  Солнце и небо
+ent_env_fire                26  Огонь
+ent_ambient_generic         26  Звук
+ent_env_soundscape          26  Звук окружения
+ent_env_sprite              26  Спрайт, ореол
+ent_info_player_start       26  Точка появления
+ent_rope                    26  Верёвка
+ent_env_fog_controller      26  Туман
+ent_sky_camera              26  Камера 3D-неба
+ent_particles               26  Частицы, дым, пар
+ent_generic                 26  Прочая сущность
+kind_tree                   14  Деревья
+kind_stump                  14  Пни, брёвна, коряги
+kind_plant                  14  Кусты, трава, цветы
+kind_rock                   14  Камни и скалы
+kind_building               14  Постройки, стены, руины
+kind_furniture              14  Мебель
+kind_ware                   14  Утварь, посуда, еда
+kind_gear                   14  Снаряжение, оружие
+kind_light                  14  Свет и огонь
+kind_grave                  14  Кладбище, кости
+kind_camp                   14  Лагерь, обоз, знаки
+kind_paper                  14  Книги, бумаги
+kind_other                  14  Прочее
+mat_wood                    14  Дерево
+mat_metal                   14  Металл
+mat_stone                   14  Камень, кирпич
+mat_cloth                   14  Ткань
+mat_leather                 14  Кожа
+mat_bone                    14  Кость
+mat_plant                   14  Растение, солома
+mat_glass                   14  Стекло
+mat_ceramic                 14  Глина, керамика
+mat_earth                   14  Земля, песок
+mat_flesh                   14  Плоть
+mat_paper                   14  Бумага, пергамент
+mat_wax                     14  Воск
+size_tiny                   14  Мелочь (до 0,5 м)
+size_medium                 14  Средняя (до 1,8 м)
+size_large                  14  Крупная (до 7 м)
+size_huge                   14  Огромная
+flag_static                 14  Статичная (prop_static)
+flag_dynamic                14  Подвижная (нет $staticprop)
+flag_skins                  14  Есть окраски
+flag_collision              14  Есть столкновения
+flag_light_source           14  Светит или горит
+flag_on_map                 14  Уже стоит на карте
+set_display                 18  Настройки: экран и кадры
+set_camera                  18  Настройки: камера и мышь
+set_interface               18  Настройки: интерфейс и значки
+set_autosave                18  Настройки: автокопия
+set_keys                    18  Настройки: клавиши
+act_isolate                 18  Только выбранное, остальное спрятать
+act_natural                 18  Сделать естественно: поворот, размер, по земле
+act_where                   18  Где на карте такие же
+act_next                    14  Следующий найденный
+act_prev                    14  Предыдущий найденный
+act_select_all              18  Выбрать все найденные
+act_teleport                18  Перелететь сюда
+act_color                   14  Цвет света
+act_skin                    14  Окраска модели
+act_fix                     14  Исправить одним щелчком
+act_checkpoint              18  Сохранить вариант карты
+view_palette                18  Найти команду (Ctrl+K)
+view_stats                  18  Статистика карты
+view_problems               18  Проблемы на карте
+view_history                18  История шагов и варианты
+view_bookmark               18  Закладки камеры
+view_tour                   18  Знакомство с редактором
+view_2d_top                 18  2D-вид сверху
+view_2d_front               18  2D-вид спереди
+view_2d_side                18  2D-вид сбоку
+ui_grid_smaller             14  Сетка мельче
+ui_grid_bigger              14  Сетка крупнее
+ui_snap                     14  Привязка к сетке
+ui_kit                      14  Мой набор моделей
+warn_floating               16  Висит над землёй
+warn_sunk                   16  Утонула в земле
+warn_twin                   16  Двойник на том же месте
+warn_banned                 16  Запрещённая модель
+warn_not_static             16  Статичная без $staticprop
+warn_outside                16  Далеко за краем карты
+ent_brush                   40  Браш: кусок постройки или стены (заголовок карточки)
+act_structure               18  Вся постройка (двойной щелчок)
+act_reach_more              14  Охват постройки больше ( ] )
+act_reach_less              14  Охват постройки меньше ( [ )
+act_split                   18  Отделить отсюда
+act_take_along              14  Вместе с вещами внутри
+act_turn_left               18  Повернуть на 90° влево
+act_turn_right              18  Повернуть на 90° вправо
+act_name_structure          14  Запомнить постройку под именем
+act_apply_here              14  Применить правку всё равно сюда
+act_forget                  14  Забыть правку
+warn_stale                  16  Правка браша не нашла свой браш
+warn_height                 16  Постройка висит или утоплена

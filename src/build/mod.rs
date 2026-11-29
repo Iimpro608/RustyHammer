@@ -1,0 +1,922 @@
+//! Building tools: walls drawn by dragging on the ground, with joints, ghosts and one undo step per
+//! operation. Every built part is a func_detail brush entity whose `rh_part` key says what it is
+//! (parts.rs); its brushes are always regenerated from that, so an edit replaces the entity.
+
+pub mod geom;
+pub mod parts;
+
+use std::collections::{HashMap, HashSet};
+
+use bevy::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, ActionResult, Actions};
+use crate::doc::SolidOwner;
+use crate::editor::{self, Editor, ViewState};
+use crate::render::{self, WfMaterial};
+use crate::scene::{to_bevy, to_source};
+use geom::{Mats, SideSpec, V2, Wall, add2, dot2, len2, mul2, seg_dist, sub2, unit2};
+use parts::{Built, Part};
+
+pub const UNITS_PER_M: f64 = 52.4934;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Kind {
+    #[default]
+    Wall,
+}
+
+impl Kind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Wall => "Стена",
+        }
+    }
+}
+
+/// Which material slot of the card the browser is choosing for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Out,
+    In,
+    Edge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SnapKind {
+    /// An end or corner of a built wall, or the chain's first point.
+    End,
+    /// On the line of a built wall.
+    OnWall,
+    /// Along 0/45/90° from the chain's last point.
+    Angle,
+    Grid,
+    Free,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Snap {
+    pub p: V2,
+    pub kind: SnapKind,
+    /// Base and top of the wall snapped to, so a new wall carries on at its level.
+    pub level: Option<(f64, f64)>,
+}
+
+/// A chain of walls being drawn.
+#[derive(Clone, Debug)]
+pub struct Draw {
+    pub start: V2,
+    pub first: V2,
+    pub base: f64,
+    pub top: f64,
+    /// Window position of the left press, while the button is held, and the point it snapped to.
+    pub press: Option<Vec2>,
+    pub press_at: Option<(V2, f64, f64)>,
+    pub segs: usize,
+}
+
+#[derive(Resource)]
+pub struct BuildUi {
+    pub kind: Kind,
+    pub height: f64,
+    pub thick: f64,
+    pub sink: f64,
+    pub mats: Mats,
+    /// Working level: walls stand on this height instead of the ground.
+    pub level: Option<f64>,
+    pub draw: Option<Draw>,
+    pub snap: Option<Snap>,
+    /// Shown next to the cursor: what to do, and the length being drawn.
+    pub hint: String,
+    pub readout: Option<String>,
+    pub cursor_px: Option<Vec2>,
+    /// The card asked the material browser for this slot.
+    pub picking: Option<Slot>,
+    pub error: Option<String>,
+    /// Base and top of the last wall put down, for «Этаж выше».
+    pub last_base: Option<f64>,
+    pub last_top: Option<f64>,
+    rmb_press: Option<Vec2>,
+    ghost_key: String,
+    last_release: Option<(std::time::Instant, Vec2)>,
+}
+
+impl Default for BuildUi {
+    fn default() -> Self {
+        Self {
+            kind: Kind::Wall,
+            height: 144.0,
+            thick: 12.0,
+            sink: 16.0,
+            mats: Mats { out: "CS_ITALY/STONEWALL02".into(), inn: "CS_ITALY/MARKETWALL03B".into(), edge: "WOOD/MILBEAMS002".into() },
+            level: None,
+            draw: None,
+            snap: None,
+            hint: String::new(),
+            readout: None,
+            cursor_px: None,
+            picking: None,
+            error: None,
+            last_base: None,
+            last_top: None,
+            rmb_press: None,
+            ghost_key: String::new(),
+            last_release: None,
+        }
+    }
+}
+
+impl BuildUi {
+    /// Esc: drops the chain being drawn. False when there was nothing to drop.
+    pub fn back(&mut self) -> bool {
+        if self.picking.take().is_some() {
+            return true;
+        }
+        self.draw.take().is_some()
+    }
+}
+
+/// A built part found in the map.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub ent: u64,
+    pub solids: Vec<u64>,
+    pub built: Built,
+}
+
+#[derive(Resource, Default)]
+pub struct BuiltCache {
+    rev: u64,
+    pub parts: Vec<Found>,
+}
+
+#[derive(Component)]
+struct GhostMesh;
+
+#[derive(Resource, Default)]
+struct GhostLines {
+    lines: Vec<(Vec3, Vec3)>,
+    marker: Option<(Vec3, SnapKind)>,
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct GhostGizmos;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(GhostGizmos, GizmoConfig { depth_bias: -0.5, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
+    app.init_resource::<BuildUi>().init_resource::<BuiltCache>().init_resource::<GhostLines>().add_systems(Update, (draw_lines, tidy));
+}
+
+/// Another tool took over: the ghost and the chain go.
+fn tidy(world: &mut World) {
+    let on = world.get_resource::<crate::ui::UiState>().is_some_and(|u| u.tool == crate::ui::Tool::Build);
+    if on {
+        return;
+    }
+    let any = world.query_filtered::<Entity, With<GhostMesh>>().iter(world).next().is_some() || !world.resource::<GhostLines>().lines.is_empty();
+    if any {
+        clear_ghost(world);
+    }
+    let mut u = world.resource_mut::<BuildUi>();
+    if u.draw.is_some() || !u.ghost_key.is_empty() {
+        u.draw = None;
+        u.ghost_key.clear();
+    }
+}
+
+fn draw_lines(mut g: Gizmos<GhostGizmos>, l: Res<GhostLines>, u: Option<Res<crate::ui::UiState>>) {
+    if !u.is_some_and(|u| u.tool == crate::ui::Tool::Build) {
+        return;
+    }
+    let c = Color::srgb(0.95, 0.78, 0.35);
+    for (a, b) in &l.lines {
+        g.line(*a, *b, c);
+    }
+    if let Some((p, k)) = l.marker {
+        let col = match k {
+            SnapKind::End => Color::srgb(0.35, 0.95, 0.55),
+            SnapKind::OnWall => Color::srgb(0.4, 0.8, 1.0),
+            _ => c,
+        };
+        let iso = Isometry3d::new(p + Vec3::Y * 0.5, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+        g.circle(iso, 10.0, col);
+        g.line(p, p + Vec3::Y * 48.0, col);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ the map
+
+/// Built parts of the document, read again when it changed.
+pub fn refresh(world: &mut World) {
+    let rev = world.resource::<Editor>().revision;
+    if world.resource::<BuiltCache>().rev == rev && rev != 0 {
+        return;
+    }
+    let parts = {
+        let ed = world.resource::<Editor>();
+        let mut by: HashMap<u64, (Vec<u64>, Option<Built>)> = HashMap::new();
+        let mut kvs: HashMap<u64, Option<Built>> = HashMap::new();
+        for (sid, owner) in ed.doc.solids() {
+            let Some(e) = owner.entity() else { continue };
+            let b = kvs
+                .entry(e)
+                .or_insert_with(|| ed.doc.owner_kv(owner).and_then(|kv| kv.iter().find(|(k, _)| k == parts::KEY).and_then(|(_, v)| parts::parse(v))))
+                .clone();
+            if b.is_none() {
+                continue;
+            }
+            let x = by.entry(e).or_insert_with(|| (Vec::new(), b));
+            x.0.push(sid);
+        }
+        let mut v: Vec<Found> = by.into_iter().filter_map(|(ent, (mut solids, b))| {
+            solids.sort();
+            Some(Found { ent, solids, built: b? })
+        }).collect();
+        v.sort_by_key(|f| f.ent);
+        v
+    };
+    let mut c = world.resource_mut::<BuiltCache>();
+    c.parts = parts;
+    c.rev = rev;
+}
+
+fn walls_of(parts: &[Found]) -> Vec<(u64, Wall)> {
+    parts
+        .iter()
+        .filter_map(|f| match &f.built.part {
+            Part::Wall(w) => Some((f.ent, w.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What an operation does: entities to drop and parts to write, with their brush sides.
+pub struct Plan {
+    pub remove: Vec<u64>,
+    pub add: Vec<(Built, Vec<Vec<SideSpec>>)>,
+    /// How many of `add` are neighbours redrawn for their joints.
+    pub neighbours: usize,
+}
+
+fn touches(w: &Wall, o: &Wall) -> bool {
+    for p in [w.a, w.b] {
+        for q in [o.a, o.b] {
+            if len2(sub2(p, q)) < geom::JOIN_EPS {
+                return true;
+            }
+        }
+        if seg_dist(p, o.a, o.b).0 < geom::JOIN_EPS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Joints of the walls after the change decide the brushes of every wall that changed and of the
+/// walls touching them.
+pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, String> {
+    let gone: HashSet<u64> = remove.iter().copied().collect();
+    let existing = walls_of(parts);
+    let changed: Vec<Wall> = existing
+        .iter()
+        .filter(|(e, _)| gone.contains(e))
+        .map(|(_, w)| w.clone())
+        .chain(add.iter().filter_map(|b| match &b.part {
+            Part::Wall(w) => Some(w.clone()),
+            _ => None,
+        }))
+        .collect();
+    let mut remove: Vec<u64> = remove.to_vec();
+    let mut add = add;
+    let n_new = add.len();
+    for f in parts {
+        if gone.contains(&f.ent) {
+            continue;
+        }
+        if let Part::Wall(w) = &f.built.part {
+            if changed.iter().any(|c| touches(w, c) || touches(c, w)) {
+                remove.push(f.ent);
+                add.push(f.built.clone());
+            }
+        }
+    }
+    let regen: HashSet<u64> = remove.iter().copied().collect();
+    // every wall standing after the change, the ones written now first
+    let mut all: Vec<Wall> = add.iter().filter_map(|b| if let Part::Wall(w) = &b.part { Some(w.clone()) } else { None }).collect();
+    let n_written = all.len();
+    all.extend(existing.into_iter().filter(|(e, _)| !regen.contains(e)).map(|(_, w)| w));
+    for i in 0..n_written {
+        for j in 0..all.len() {
+            if i != j && (j >= n_written || j > i) && geom::lies_along(&all[i], &all[j]) {
+                return Err("стена ложится на другую стену".into());
+            }
+        }
+    }
+    let cuts = geom::joints(&all);
+    let offs = geom::tex_offsets(&all);
+    let mut out = Vec::with_capacity(add.len());
+    let mut wi = 0;
+    for b in add {
+        let sides = match &b.part {
+            Part::Wall(w) => {
+                let k = wi;
+                wi += 1;
+                debug_assert!(k < n_written);
+                geom::wall_sides(w, &cuts[k], offs[k])?
+            }
+            Part::Slab(s) => {
+                if !geom::is_convex_ccw(&s.poly) {
+                    return Err("пол или потолок должен быть выпуклым".into());
+                }
+                vec![geom::slab_sides(&s.poly, s.z0, s.z1, &s.top, &s.bottom, &s.rim)]
+            }
+        };
+        out.push((b, sides));
+    }
+    let neighbours = out.len() - n_new;
+    Ok(Plan { remove, add: out, neighbours })
+}
+
+/// Writes a plan as one undo step. Returns the new entity ids.
+pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, String> {
+    let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
+    {
+        let cache = world.resource::<BuiltCache>();
+        let ed = world.resource::<Editor>();
+        for e in &p.remove {
+            if let Some(f) = cache.parts.iter().find(|f| f.ent == *e) {
+                for s in &f.solids {
+                    if let Some(o) = ed.doc.solid_owner(*s) {
+                        solids.push((*s, None, o.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut ents = Vec::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        let nl = ed.doc.line_break();
+        for (b, sides) in &p.add {
+            let eid = ed.doc.alloc_id();
+            ents.push(eid);
+            let kv = vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), parts::format(b))];
+            for s in sides {
+                let (sid, text) = geom::solid_text(s, nl, &mut || ed.doc.alloc_id());
+                solids.push((sid, Some(text), SolidOwner::New { id: eid, kv: kv.clone() }));
+            }
+        }
+    }
+    editor::apply_mixed(world, label, vec![], solids)?;
+    refresh(world);
+    Ok(ents)
+}
+
+/// The ground under a plan point: displacements and brushes that are not built parts.
+fn ground(world: &World, p: V2, from: f64) -> Option<f64> {
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
+    let skip: HashSet<u64> = world.resource::<BuiltCache>().parts.iter().flat_map(|f| f.solids.iter().copied()).collect();
+    b.ground_z(p[0], p[1], from, &skip)
+}
+
+/// Bottom of a wall a–b: the lowest ground under it, less `sink`, never above base − sink.
+fn bottom_for(world: &World, a: V2, b: V2, t: f64, base: f64, top: f64, sink: f64) -> f64 {
+    let d = unit2(sub2(b, a));
+    let n = geom::left(d);
+    let l = len2(sub2(b, a));
+    let steps = (l / 16.0).ceil().max(1.0) as usize;
+    let mut low = base;
+    for i in 0..=steps {
+        let c = add2(a, mul2(d, l * i as f64 / steps as f64));
+        for s in [-0.5, 0.0, 0.5] {
+            if let Some(z) = ground(world, add2(c, mul2(n, s * t)), top + 64.0) {
+                low = low.min(z);
+            }
+        }
+    }
+    (low - sink).floor()
+}
+
+// ------------------------------------------------------------------------------------------ requests
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct HouseReq {
+    pub op: String,
+    #[serde(default)]
+    pub a: Option<[f64; 2]>,
+    #[serde(default)]
+    pub b: Option<[f64; 2]>,
+    #[serde(default)]
+    pub base: Option<f64>,
+    #[serde(default)]
+    pub top: Option<f64>,
+    #[serde(default)]
+    pub height: Option<f64>,
+    #[serde(default)]
+    pub thick: Option<f64>,
+    #[serde(default)]
+    pub sink: Option<f64>,
+    #[serde(default)]
+    pub out: Option<String>,
+    #[serde(default)]
+    pub inn: Option<String>,
+    #[serde(default)]
+    pub edge: Option<String>,
+    #[serde(default)]
+    pub level: Option<f64>,
+    #[serde(default)]
+    pub clear_level: bool,
+    #[serde(default)]
+    pub ent: Option<u64>,
+    /// For checks: compute only, change nothing.
+    #[serde(default)]
+    pub dry: bool,
+    /// Source points to find in the window (op screen).
+    #[serde(default)]
+    pub pts: Option<Vec<[f64; 3]>>,
+}
+
+fn part_json(f: &Found) -> Value {
+    match &f.built.part {
+        Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
+            "brushes": f.solids.len(), "openings": w.openings.len(), "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
+        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "brushes": f.solids.len(), "group": f.built.group}),
+    }
+}
+
+fn sides_count(p: &Plan) -> (usize, usize) {
+    let b: usize = p.add.iter().map(|x| x.1.len()).sum();
+    let s: usize = p.add.iter().flat_map(|x| x.1.iter()).map(|v| v.len()).sum();
+    (b, s)
+}
+
+pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
+    if !world.contains_resource::<crate::brushes::Brushes>() {
+        return Err("the map is not loaded".into());
+    }
+    refresh(world);
+    match r.op.as_str() {
+        "info" => {
+            let c = world.resource::<BuiltCache>();
+            let u = world.resource::<BuildUi>();
+            Ok(json!({
+                "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
+                "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink,
+                "mats": [u.mats.out, u.mats.inn, u.mats.edge], "level": u.level,
+                "drawing": u.draw.as_ref().map(|d| json!({"start": d.start, "first": d.first, "base": d.base, "top": d.top, "segs": d.segs, "held": d.press.is_some()})),
+                "snap": u.snap.map(|s| json!({"p": s.p, "kind": format!("{:?}", s.kind)})),
+                "hint": u.hint, "readout": u.readout, "error": u.error,
+            }))
+        }
+        "settings" => {
+            let mut u = world.resource_mut::<BuildUi>();
+            if let Some(v) = r.height {
+                u.height = v.clamp(8.0, 2048.0);
+            }
+            if let Some(v) = r.thick {
+                u.thick = v.clamp(2.0, 256.0);
+            }
+            if let Some(v) = r.sink {
+                u.sink = v.clamp(0.0, 512.0);
+            }
+            if let Some(m) = r.out {
+                u.mats.out = m;
+            }
+            if let Some(m) = r.inn {
+                u.mats.inn = m;
+            }
+            if let Some(m) = r.edge {
+                u.mats.edge = m;
+            }
+            if r.clear_level {
+                u.level = None;
+            }
+            if let Some(l) = r.level {
+                u.level = Some(l);
+            }
+            Ok(json!({"height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level}))
+        }
+        "wall" => {
+            let a = r.a.ok_or("a")?;
+            let b = r.b.ok_or("b")?;
+            if len2(sub2(b, a)) < 8.0 {
+                return Err("стена короче 8 единиц".into());
+            }
+            let (height, thick, sink, mut mats) = {
+                let u = world.resource::<BuildUi>();
+                (r.height.unwrap_or(u.height), r.thick.unwrap_or(u.thick), r.sink.unwrap_or(u.sink), u.mats.clone())
+            };
+            if let Some(m) = r.out {
+                mats.out = m;
+            }
+            if let Some(m) = r.inn {
+                mats.inn = m;
+            }
+            if let Some(m) = r.edge {
+                mats.edge = m;
+            }
+            let base = match r.base {
+                Some(z) => z,
+                None => ground(world, a, 1e5).ok_or("no ground at a")?.round(),
+            };
+            let top = r.top.unwrap_or(base + height);
+            let bottom = bottom_for(world, a, b, thick, base, top, sink);
+            let w = Wall { a, b, bottom, base, top, t: thick, mats, openings: vec![] };
+            let p = {
+                let c = world.resource::<BuiltCache>();
+                plan(&c.parts, &[], vec![Built { part: Part::Wall(w.clone()), group: None }])?
+            };
+            let (nb, ns) = sides_count(&p);
+            let neighbours = p.neighbours;
+            if r.dry {
+                return Ok(json!({"brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}));
+            }
+            let ents = commit(world, "Стена", p)?;
+            Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
+        }
+        "delete" => {
+            let e = r.ent.ok_or("ent")?;
+            let p = {
+                let c = world.resource::<BuiltCache>();
+                if !c.parts.iter().any(|f| f.ent == e) {
+                    return Err(format!("{e}: not a built part"));
+                }
+                plan(&c.parts, &[e], vec![])?
+            };
+            let n = p.neighbours;
+            commit(world, "Убрать стену", p)?;
+            Ok(json!({"removed": e, "neighbours": n}))
+        }
+        "screen" => {
+            // window positions (logical pixels) of Source points, for the checks to aim the mouse
+            let pts = r.pts.unwrap_or_default();
+            let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
+            let (cam, gt) = q.single(world).map_err(|_| "no camera")?;
+            let v: Vec<Value> = pts.iter().map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy(*p))).ok().map(|s| json!([s.x, s.y])).unwrap_or(Value::Null)).collect();
+            Ok(json!({"px": v}))
+        }
+        "cancel" => {
+            let had = world.resource_mut::<BuildUi>().back();
+            Ok(json!({"dropped": had}))
+        }
+        other => Err(format!("unknown house op {other}")),
+    }
+}
+
+// ------------------------------------------------------------------------------------------ viewport
+
+fn ray_src(r: &Ray3d) -> ([f64; 3], [f64; 3]) {
+    let o = to_source(r.origin);
+    let d = to_source(*r.direction);
+    ([o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64])
+}
+
+fn plane_hit(o: [f64; 3], d: [f64; 3], z: f64) -> Option<V2> {
+    if d[2].abs() < 1e-6 {
+        return None;
+    }
+    let t = (z - o[2]) / d[2];
+    (t > 0.0).then(|| [o[0] + d[0] * t, o[1] + d[1] * t])
+}
+
+/// Where the cursor points in plan, and the ground height there.
+fn raw_point(world: &World, ray: &Ray3d, level: Option<f64>) -> Option<(V2, f64)> {
+    let (o, d) = ray_src(ray);
+    if let Some(z) = level {
+        return plane_hit(o, d, z).map(|p| (p, z));
+    }
+    // the ground through built walls: a wall in front must not stop the line being drawn behind it
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
+    let skip: HashSet<u64> = world.resource::<BuiltCache>().parts.iter().flat_map(|f| f.solids.iter().copied()).collect();
+    let mut t = b.ray(o, d, &skip, false).map(|h| h.1);
+    if let Some(tr) = b.terrain() {
+        if let Some(h) = tr.ray(ray.origin, *ray.direction, 1e6) {
+            let th = h.t as f64 * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            t = Some(t.map_or(th, |x: f64| x.min(th)));
+        }
+    }
+    let t = t?;
+    let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+    let p = [o[0] + d[0] / n * t, o[1] + d[1] / n * t, o[2] + d[2] / n * t];
+    Some(([p[0], p[1]], p[2]))
+}
+
+fn snap(walls: &[Wall], raw: V2, free: bool, draw: Option<&Draw>, grid: f64, reach: f64) -> Snap {
+    if free {
+        return Snap { p: [raw[0].round(), raw[1].round()], kind: SnapKind::Free, level: None };
+    }
+    // ends and corners of built walls, and the chain's own first point
+    let mut best: Option<(f64, V2, Option<(f64, f64)>)> = None;
+    for w in walls {
+        for p in [w.a, w.b] {
+            let d = len2(sub2(p, raw));
+            if d < reach && best.is_none_or(|b| d < b.0) {
+                best = Some((d, p, Some((w.base, w.top))));
+            }
+        }
+    }
+    if let Some(dr) = draw {
+        let d = len2(sub2(dr.first, raw));
+        if dr.segs > 0 && d < reach && best.is_none_or(|b| d < b.0) {
+            best = Some((d, dr.first, None));
+        }
+    }
+    if let Some((_, p, level)) = best {
+        return Snap { p, kind: SnapKind::End, level };
+    }
+    let g = grid.max(1.0);
+    let on_grid = |v: f64| (v / g).round() * g;
+    // along 0/45/90° from the last point
+    if let Some(dr) = draw {
+        let v = sub2(raw, dr.start);
+        let l = len2(v);
+        if l > 1.0 {
+            let ang = v[1].atan2(v[0]);
+            let step = std::f64::consts::FRAC_PI_4;
+            let k = (ang / step).round();
+            if (ang - k * step).abs() < 8f64.to_radians() {
+                let dir = [(k * step).cos().round_ties_even(), (k * step).sin().round_ties_even()];
+                let diag = dir[0] != 0.0 && dir[1] != 0.0;
+                let unit = if diag { g * std::f64::consts::SQRT_2 } else { g };
+                let s = (l / unit).round().max(1.0) * g;
+                let p = [dr.start[0] + dir[0] * s, dr.start[1] + dir[1] * s];
+                // a built wall's line crossed on the way still wins when it is right there
+                for w in walls {
+                    let (dd, t) = seg_dist(raw, w.a, w.b);
+                    if dd < reach * 0.5 && t > 0.0 && t < 1.0 {
+                        let q = add2(w.a, mul2(sub2(w.b, w.a), t));
+                        return Snap { p: [q[0].round(), q[1].round()], kind: SnapKind::OnWall, level: Some((w.base, w.top)) };
+                    }
+                }
+                return Snap { p, kind: SnapKind::Angle, level: None };
+            }
+        }
+    }
+    for w in walls {
+        let (dd, t) = seg_dist(raw, w.a, w.b);
+        if dd < reach && t > 0.0 && t < 1.0 {
+            // on the wall's line, on the grid along it
+            let dir = unit2(sub2(w.b, w.a));
+            let along = dot2(sub2(raw, w.a), dir);
+            let s = (along / g).round() * g;
+            let q = add2(w.a, mul2(dir, s.clamp(0.0, w.len())));
+            return Snap { p: [(q[0] * 1000.0).round() / 1000.0, (q[1] * 1000.0).round() / 1000.0], kind: SnapKind::OnWall, level: Some((w.base, w.top)) };
+        }
+    }
+    Snap { p: [on_grid(raw[0]), on_grid(raw[1])], kind: SnapKind::Grid, level: None }
+}
+
+fn fmt_len(l: f64) -> String {
+    format!("{} м · {:.0} ед.", format!("{:.2}", l / UNITS_PER_M).replace('.', ","), l)
+}
+
+fn clear_ghost(world: &mut World) {
+    let es: Vec<Entity> = world.query_filtered::<Entity, With<GhostMesh>>().iter(world).collect();
+    for e in es {
+        world.despawn(e);
+    }
+    let mut l = world.resource_mut::<GhostLines>();
+    l.lines.clear();
+}
+
+/// Ghost of a plan: the brushes as they will look, with their edges outlined.
+fn show_ghost(world: &mut World, p: &Plan) {
+    clear_ghost(world);
+    let mut texts = Vec::new();
+    let mut lines = Vec::new();
+    let mut n = 0u64;
+    for (_, pieces) in &p.add {
+        for s in pieces {
+            let (_, t) = geom::solid_text(s, "\n", &mut || {
+                n += 1;
+                n
+            });
+            if let Some(solid) = crate::brushedit::parse(&t) {
+                let (faces, _) = crate::brush::solid_faces(&solid);
+                for f in faces {
+                    for i in 0..f.verts.len() {
+                        let a = f.verts[i];
+                        let b = f.verts[(i + 1) % f.verts.len()];
+                        lines.push((Vec3::from_array(to_bevy(a)), Vec3::from_array(to_bevy(b))));
+                    }
+                }
+            }
+            texts.push(t);
+        }
+    }
+    let meshes = crate::brushes::mesh_preview(world, &texts);
+    for (mat, acc) in meshes {
+        let Some(m) = world.resource::<crate::assets::Lib>().mats.get(&mat).cloned() else { continue };
+        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(false));
+        let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, GhostMesh));
+    }
+    world.resource_mut::<GhostLines>().lines = lines;
+}
+
+fn ensure_mats(world: &mut World) {
+    let m = world.resource::<BuildUi>().mats.clone();
+    for x in [&m.out, &m.inn, &m.edge] {
+        crate::brushes::ensure_material(world, x);
+    }
+}
+
+/// One frame of the build tool in the 3D view.
+pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, typing: bool) {
+    if !world.contains_resource::<crate::brushes::Brushes>() {
+        return;
+    }
+    refresh(world);
+    let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if !typing && keys.just_pressed(KeyCode::Escape) {
+        if !world.resource_mut::<BuildUi>().back() {
+            world.resource_mut::<crate::ui::UiState>().tool = crate::ui::Tool::Select;
+            clear_ghost(world);
+            return;
+        }
+    }
+    if !typing && (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter)) {
+        world.resource_mut::<BuildUi>().draw = None;
+    }
+    // undo and redo end the chain: its last point may be gone
+    if ctrl && (keys.just_pressed(KeyCode::KeyZ) || keys.just_pressed(KeyCode::KeyY)) {
+        world.resource_mut::<BuildUi>().draw = None;
+    }
+    // right button: a click drops the chain, a press during a drag drops the drag
+    if buttons.just_pressed(MouseButton::Right) {
+        let held = world.resource::<BuildUi>().draw.as_ref().is_some_and(|d| d.press.is_some());
+        let mut u = world.resource_mut::<BuildUi>();
+        if held {
+            u.draw = None;
+            u.rmb_press = None;
+        } else {
+            u.rmb_press = ray.map(|r| r.0);
+        }
+    }
+    if buttons.just_released(MouseButton::Right) {
+        let p0 = world.resource_mut::<BuildUi>().rmb_press.take();
+        if let (Some(p0), Some((p1, _))) = (p0, ray) {
+            if p0.distance(p1) < 5.0 {
+                world.resource_mut::<BuildUi>().draw = None;
+            }
+        }
+    }
+    ensure_mats(world);
+    let (level, draw) = {
+        let u = world.resource::<BuildUi>();
+        (u.level, u.draw.clone())
+    };
+    let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
+    let grid = world.resource::<ViewState>().grid as f64;
+    let use_grid = world.resource::<ViewState>().snap;
+    let hit = match (ray, over_ui) {
+        (Some((_, r)), false) => raw_point(world, &r, level),
+        _ => None,
+    };
+    let reach = ray.map(|(_, r)| {
+        let o = to_source(r.origin);
+        hit.map(|(p, z)| len2(sub2(p, [o[0] as f64, o[1] as f64])).hypot(z - o[2] as f64) * 0.02).unwrap_or(12.0).clamp(10.0, 64.0)
+    }).unwrap_or(12.0);
+    // a drag that starts away from the chain's end is a wall of its own
+    let mut draw = draw;
+    if let (Some(d), Some((px, _))) = (draw.as_mut(), ray) {
+        if let (Some(p0), Some((at, base, top))) = (d.press, d.press_at) {
+            if p0.distance(px) >= 5.0 && len2(sub2(at, d.start)) > geom::JOIN_EPS {
+                d.start = at;
+                d.first = at;
+                d.base = base;
+                d.top = top;
+                d.segs = 0;
+                d.press_at = None;
+                world.resource_mut::<BuildUi>().draw = Some(d.clone());
+            }
+        }
+    }
+    let sn = hit.map(|(p, _)| snap(&walls, p, ctrl || !use_grid, draw.as_ref(), grid, reach));
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.snap = sn;
+        u.cursor_px = ray.map(|r| r.0);
+    }
+    let ground_z = hit.map(|h| h.1);
+    // the wall that a release would put down
+    let pending = match (&draw, sn) {
+        (Some(d), Some(s)) if len2(sub2(s.p, d.start)) >= 8.0 => Some((d.start, s.p, d.base, d.top)),
+        _ => None,
+    };
+    let (height, thick, sink, mats) = {
+        let u = world.resource::<BuildUi>();
+        (u.height, u.thick, u.sink, u.mats.clone())
+    };
+    let mut error = None;
+    let key = format!("{pending:?}|{height}|{thick}|{sink}|{mats:?}|{}", world.resource::<BuiltCache>().rev);
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        match pending {
+            Some((a, b, base, top)) => {
+                let bottom = bottom_for(world, a, b, thick, base, top, sink);
+                let w = Wall { a, b, bottom, base, top, t: thick, mats: mats.clone(), openings: vec![] };
+                let p = plan(&world.resource::<BuiltCache>().parts, &[], vec![Built { part: Part::Wall(w), group: None }]);
+                match p {
+                    Ok(p) => show_ghost(world, &p),
+                    Err(e) => {
+                        clear_ghost(world);
+                        error = Some(e);
+                    }
+                }
+            }
+            None => clear_ghost(world),
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let marker = sn.map(|s| {
+            let z = match (&draw, level) {
+                (Some(d), _) => d.base,
+                (None, Some(l)) => l,
+                _ => s.level.map(|l| l.0).or(ground_z).unwrap_or(0.0),
+            };
+            (Vec3::from_array(to_bevy([s.p[0], s.p[1], z])), s.kind)
+        });
+        world.resource_mut::<GhostLines>().marker = marker;
+    }
+    // readout and hint
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = match (&draw, sn) {
+            (Some(d), Some(s)) => {
+                let v = sub2(s.p, d.start);
+                let l = len2(v);
+                (l >= 1.0).then(|| format!("{} · {:.0}°", fmt_len(l), v[1].atan2(v[0]).to_degrees().rem_euclid(360.0)))
+            }
+            _ => None,
+        };
+        u.hint = match &draw {
+            None => "тяните по земле — стена · щелчок — начать цепочку · Esc — выйти".into(),
+            Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена · Ctrl — без привязки".into(),
+            Some(_) => "щелчок — следующий угол · двойной щелчок или Enter — хватит · Esc — отмена".into(),
+        };
+    }
+    // presses and releases
+    let left_down = buttons.just_pressed(MouseButton::Left) && !over_ui;
+    let left_up = buttons.just_released(MouseButton::Left);
+    if left_down {
+        if let (Some(s), Some((px, _))) = (sn, ray) {
+            let (base, top) = match (s.level, level) {
+                (_, Some(l)) => (l, l + height),
+                (Some(l), None) => l,
+                (None, None) => {
+                    let z = ground_z.unwrap_or(0.0).round();
+                    (z, z + height)
+                }
+            };
+            let mut u = world.resource_mut::<BuildUi>();
+            match u.draw.as_mut() {
+                Some(d) => {
+                    d.press = Some(px);
+                    d.press_at = Some((s.p, base, top));
+                }
+                None => {
+                    u.draw = Some(Draw { start: s.p, first: s.p, base, top, press: Some(px), press_at: None, segs: 0 });
+                }
+            }
+        }
+    }
+    if left_up {
+        let Some(mut d) = world.resource::<BuildUi>().draw.clone() else { return };
+        let Some(press) = d.press.take() else { return };
+        d.press_at = None;
+        let px = ray.map(|r| r.0).unwrap_or(press);
+        let now = std::time::Instant::now();
+        let double = world.resource::<BuildUi>().last_release.is_some_and(|(t, p)| now.duration_since(t).as_millis() < 400 && p.distance(px) < 6.0);
+        world.resource_mut::<BuildUi>().last_release = Some((now, px));
+        let blocked = world.resource::<BuildUi>().error.is_some();
+        match pending {
+            Some(_) if blocked => {
+                // the ghost said why not; the chain stays where it was
+                world.resource_mut::<BuildUi>().draw = Some(d);
+            }
+            Some((a, b, base, top)) => {
+                let req = HouseReq { op: "wall".into(), a: Some(a), b: Some(b), base: Some(base), top: Some(top), ..Default::default() };
+                world.resource_mut::<Actions>().push(Action::House(req));
+                {
+                    let mut u = world.resource_mut::<BuildUi>();
+                    u.last_base = Some(base);
+                    u.last_top = Some(top);
+                }
+                let closed = d.segs > 0 && len2(sub2(b, d.first)) < geom::JOIN_EPS;
+                d.start = b;
+                d.segs += 1;
+                world.resource_mut::<BuildUi>().draw = if closed { None } else { Some(d) };
+            }
+            None => {
+                // a click on the start point: begins a chain, or ends it on a double click
+                world.resource_mut::<BuildUi>().draw = if double && d.segs > 0 { None } else { Some(d) };
+            }
+        }
+    }
+}

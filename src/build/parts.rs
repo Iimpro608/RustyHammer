@@ -1,0 +1,158 @@
+//! What a built brush entity is, kept in its own keyvalue so it survives the file, Hammer and the
+//! generator's replay of add_solid records (which copy the entity's keyvalues). vbsp merges func_detail
+//! brushes into the world and drops the entity with its keys.
+//!
+//! `rh_part` holds space-separated `key=value` tokens after a kind word:
+//!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch|...]
+//!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [g=GROUP]
+
+use super::geom::{Mats, Opening, V2, Wall, fmt};
+
+pub const KEY: &str = "rh_part";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slab {
+    /// floor or ceiling
+    pub kind: String,
+    pub poly: Vec<V2>,
+    pub z0: f64,
+    pub z1: f64,
+    pub top: String,
+    pub bottom: String,
+    pub rim: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Wall(Wall),
+    Slab(Slab),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    pub part: Part,
+    /// Parts drawn together (a room) share it.
+    pub group: Option<String>,
+}
+
+fn v2(s: &str) -> Option<V2> {
+    let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
+    let a = it.next()?.ok()?;
+    let b = it.next()?.ok()?;
+    Some([a, b])
+}
+
+fn nums(s: &str) -> Option<Vec<f64>> {
+    s.split(',').map(|x| x.trim().parse::<f64>().ok()).collect()
+}
+
+fn clean(m: &str) -> String {
+    m.chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '|').collect()
+}
+
+pub fn format(b: &Built) -> String {
+    let mut t = match &b.part {
+        Part::Wall(w) => {
+            let mut t = format!(
+                "wall1 a={},{} b={},{} z={},{},{} t={} mo={} mi={} me={}",
+                fmt(w.a[0]),
+                fmt(w.a[1]),
+                fmt(w.b[0]),
+                fmt(w.b[1]),
+                fmt(w.bottom),
+                fmt(w.base),
+                fmt(w.top),
+                fmt(w.t),
+                clean(&w.mats.out),
+                clean(&w.mats.inn),
+                clean(&w.mats.edge)
+            );
+            if !w.openings.is_empty() {
+                let o: Vec<String> = w.openings.iter().map(|o| format!("{},{},{},{},{},{}", clean(&o.kind).replace(',', ""), fmt(o.at), fmt(o.w), fmt(o.z0), fmt(o.h), o.arch as u8)).collect();
+                t.push_str(&format!(" o={}", o.join("|")));
+            }
+            t
+        }
+        Part::Slab(s) => {
+            let p: Vec<String> = s.poly.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect();
+            format!("slab1 k={} p={} z={},{} mt={} mb={} mr={}", s.kind, p.join(";"), fmt(s.z0), fmt(s.z1), clean(&s.top), clean(&s.bottom), clean(&s.rim))
+        }
+    };
+    if let Some(g) = &b.group {
+        t.push_str(&format!(" g={}", clean(g)));
+    }
+    t
+}
+
+pub fn parse(s: &str) -> Option<Built> {
+    let mut it = s.split_whitespace();
+    let kind = it.next()?;
+    let kv: Vec<(&str, &str)> = it.filter_map(|t| t.split_once('=')).collect();
+    let get = |k: &str| kv.iter().find(|(a, _)| *a == k).map(|(_, b)| *b);
+    let group = get("g").map(str::to_string);
+    let part = match kind {
+        "wall1" => {
+            let z = nums(get("z")?)?;
+            if z.len() != 3 {
+                return None;
+            }
+            let mut openings = Vec::new();
+            if let Some(o) = get("o") {
+                for x in o.split('|') {
+                    let f: Vec<&str> = x.split(',').collect();
+                    if f.len() != 6 {
+                        return None;
+                    }
+                    let n = |i: usize| f[i].parse::<f64>().ok();
+                    openings.push(Opening { kind: f[0].to_string(), at: n(1)?, w: n(2)?, z0: n(3)?, h: n(4)?, arch: f[5] == "1" });
+                }
+            }
+            Part::Wall(Wall {
+                a: v2(get("a")?)?,
+                b: v2(get("b")?)?,
+                bottom: z[0],
+                base: z[1],
+                top: z[2],
+                t: get("t")?.parse().ok()?,
+                mats: Mats { out: get("mo")?.into(), inn: get("mi")?.into(), edge: get("me")?.into() },
+                openings,
+            })
+        }
+        "slab1" => {
+            let z = nums(get("z")?)?;
+            if z.len() != 2 {
+                return None;
+            }
+            let poly: Option<Vec<V2>> = get("p")?.split(';').map(v2).collect();
+            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into() })
+        }
+        _ => return None,
+    };
+    Some(Built { part, group })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let w = Wall {
+            a: [0.0, 16.5],
+            b: [256.0, 16.5],
+            bottom: -24.0,
+            base: 0.0,
+            top: 144.0,
+            t: 12.0,
+            mats: Mats { out: "CS_ITALY/STONEWALL02".into(), inn: "WOOD/WOOD_INT_04".into(), edge: "WOOD/MILBEAMS002".into() },
+            openings: vec![Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: true }],
+        };
+        let b = Built { part: Part::Wall(w), group: Some("r3".into()) };
+        let t = format(&b);
+        assert!(t.len() < 1000);
+        assert_eq!(parse(&t), Some(b));
+        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into() }), group: None };
+        assert_eq!(parse(&format(&s)), Some(s));
+        assert_eq!(parse("wall1 a=0,0"), None);
+    }
+}

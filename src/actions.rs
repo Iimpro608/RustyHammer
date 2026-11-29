@@ -578,6 +578,9 @@ pub enum Action {
     /// when no face is selected), set / nudge (shift_u, shift_v, scale_u, scale_v, rot; stroke), fit,
     /// align (mode world|face), justify (h left|center|right, v top|center|bottom), reset, info.
     Face(crate::faces::FaceReq),
+    /// Building tools: `op` wall (a, b; base, top, height, thick, sink, out/inn/edge; dry), delete (ent),
+    /// settings (height, thick, sink, out/inn/edge, level, clear_level), cancel, info.
+    House(crate::build::HouseReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -707,7 +710,7 @@ impl Action {
         "status", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "house", "input", "limits", "compile",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
@@ -758,6 +761,7 @@ pub enum ToolReq {
     Measure,
     Figure,
     Faces,
+    Build,
 }
 
 #[derive(Resource)]
@@ -1209,6 +1213,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
+        Action::House(req) => crate::build::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))
@@ -2051,6 +2056,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "measure" => Some(ToolReq::Measure),
                 "figure" => Some(ToolReq::Figure),
                 "faces" => Some(ToolReq::Faces),
+                "build" | "wall" => Some(ToolReq::Build),
                 _ => None,
             };
             match t {

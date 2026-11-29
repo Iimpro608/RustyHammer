@@ -14,6 +14,7 @@ mod litcheck;
 mod litglow;
 mod brushedit;
 mod brushes;
+mod build;
 mod buildjob;
 mod catalog;
 mod cmds;
@@ -471,6 +472,7 @@ fn main() {
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
+    build::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));

@@ -71,6 +71,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolMeasure => Tool::Measure,
         Cmd::ToolFigure => Tool::Figure,
         Cmd::ToolFaces => Tool::Faces,
+        Cmd::ToolBuild => Tool::Build,
         Cmd::ToolMove => Tool::Move,
         _ => return None,
     })

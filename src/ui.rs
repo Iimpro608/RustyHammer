@@ -3,6 +3,7 @@
 //! pushed as an [`Action`], the same commands the control port takes.
 
 mod browser;
+pub(crate) mod build;
 mod card;
 mod extra;
 mod handles;
@@ -56,6 +57,7 @@ pub enum Tool {
     Measure,
     Figure,
     Faces,
+    Build,
 }
 
 impl Tool {
@@ -72,6 +74,7 @@ impl Tool {
             Tool::Measure => ("Линейка", "две точки"),
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
+            Tool::Build => ("Строить", "тяните по земле — стена"),
         }
     }
 
@@ -237,6 +240,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -283,6 +287,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Measure => Tool::Measure,
             ToolReq::Figure => Tool::Figure,
             ToolReq::Faces => Tool::Faces,
+            ToolReq::Build => Tool::Build,
         };
     }
 }
@@ -435,7 +440,8 @@ fn cam_control(
     let looking = buttons.pressed(MouseButton::Right);
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() {
+    // in the build tool a right click steps back instead
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && ui.tool != Tool::Build {
         ui.extra.rpress = ui.cursor.map(|c| (c, 0.0, std::time::Instant::now()));
     }
     if looking {
@@ -555,6 +561,8 @@ fn hotkeys(
             ui.overlay.pick = None;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if ui.tool == Tool::Build {
+            // the build tool steps back on its own: chain, then the tool
         } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces) {
             ui.tool = Tool::Select;
         } else if finder.active() {
@@ -859,6 +867,7 @@ fn viewport_input(world: &mut World) {
             };
             world.resource_mut::<Actions>().push(a);
         }
+        Tool::Build => crate::build::viewport(world, ray, over_ui, typing),
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
@@ -1226,7 +1235,7 @@ type ExtraRes<'w, 's> = (
     Res<'w, Figures>,
     Res<'w, CamCtl>,
 );
-type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>);
+type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>, ResMut<'w, crate::build::BuildUi>);
 type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>);
 
 fn sound_tidy(world: &mut World) {
@@ -1250,7 +1259,7 @@ fn ui_system(
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
-    let (mut sounds, mut settings, mut face_ui, face_view) = more;
+    let (mut sounds, mut settings, mut face_ui, face_view, mut build_ui) = more;
     let (finder, problems, brush_boxes, brush_view) = stage;
     let brush_view = brush_view.as_deref();
     // textures need ids before the context is borrowed
@@ -1578,7 +1587,7 @@ fn ui_system(
             let mut to_catalog = false;
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 10] = [
+            let tools: [(Icon, &str, String, Tool, bool); 11] = [
                 (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
                 (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
                 (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
@@ -1589,6 +1598,7 @@ fn ui_system(
                 (Icon::Erase, "Стереть", tip(Cmd::ToolErase, "Кисть убирает вещи выбранных видов"), Tool::Erase, ready),
                 (Icon::Measure, "Линейка", tip(Cmd::ToolMeasure, ""), Tool::Measure, ready),
                 (Icon::Figure, "Фигура", tip(Cmd::ToolFigure, "72 единицы"), Tool::Figure, ready),
+                (Icon::ToolBuild, "Строить", tip(Cmd::ToolBuild, "Стены и комнаты: тяните по земле"), Tool::Build, ready),
             ];
             let same = |a: &Tool| match (a, &t) {
                 (Tool::Place(_), Tool::Place(_)) => true,
@@ -1602,6 +1612,7 @@ fn ui_system(
                     (Icon::Move, "Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — поднять, Ctrl — по сетке"), Tool::Select),
                     (Icon::Rotate, "Повернуть", tip(Cmd::ToolRotate, "Тяните кольцо вокруг вещи; Ctrl — по 15°"), Tool::Rotate),
                     (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа и щёлкайте по земле"), Tool::Place(String::new())),
+                    (Icon::ToolBuild, "Строить", tip(Cmd::ToolBuild, "Стены и комнаты: тяните по земле"), Tool::Build),
                 ];
                 for (icon, label, tip, tool) in simple_tools {
                     if theme::tool_tile_sized(ui, set, icon, label, &tip, same(&tool), true, h) {
@@ -1623,7 +1634,7 @@ fn ui_system(
                     }
                 }
             } else {
-                for (key, title, range) in [("edit", "Правка", 0..5), ("world", "Мир", 5..8), ("measure", "Мерить", 8..10)] {
+                for (key, title, range) in [("edit", "Правка", 0..5), ("world", "Мир", 5..8), ("measure", "Мерить", 8..10), ("build", "Строить", 10..11)] {
                     let closed = u.strip_closed.contains(key);
                     let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
                     theme::mark(ui.ctx(), format!("strip:{key}"), hr);
@@ -1714,6 +1725,10 @@ fn ui_system(
         }
         ui.add_space(6.0);
         tool_options(ui, u, &figs);
+        if u.tool == Tool::Build {
+            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            return;
+        }
         if u.tool == Tool::Faces {
             if let Some(lib) = lib.as_deref() {
                 egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
@@ -2038,6 +2053,7 @@ fn ui_system(
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
             crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+            build::take_pick(&mut build_ui, &mut face_ui);
         }
         extra::history_window(&ctx, u, &mut cx);
         extra::problems_window(&ctx, u, &mut cx);

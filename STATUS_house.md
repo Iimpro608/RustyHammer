@@ -224,6 +224,27 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - `scripts/checks/h_stats.py [1.0|1.5]`: statistics list built parts by kind and their brushes; the limits estimate names their parts, brushes and sides, which are already inside the brush and side counts; the leaf counts as a static prop; clicking the limits line selects exactly the built brushes.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are in the counts; it also returns `built` (parts, brushes, sides), shown as a line in «Лимиты движка». «Статистика карты» → «Мои правки» lists built parts by kind with their brushes. Parts are found by `rh_part`, so they show after reopening too.
 
+## Where it stands (2026-11-30, 03:20)
+
+- Done:
+  - items 1–5, seams, Review 2, plinth;
+  - item 6, «Править»: stage A (pick, handles, card), B (holes in floors and ceilings), C («Считать стеной»);
+  - roof room pick (wf-ux finding); integration merged into house;
+  - item 7, first piece: exact ends in «Полный» (6a69e4b), and a corner moves as one.
+- In progress: item 7, expert mode.
+  - Block, face grips, «Вершины», «Резать», «Сделать полым» and «В мир»/«В сущность» already exist as wf-rust's stage 6c, in integration since batch 3. Do not build them again.
+  - My part is to make these tools coexist with recipe-managed parts, and to add only what is missing.
+- Exact next step:
+  1. Find where stage 6c's tools act on a solid (integration: `src/brushedit.rs` and the 6c files). For a solid owned by a built part (`BuiltCache` lookup by solid id), either:
+     - route the change through the recipe: a move or resize of a wall's face → `EditSet` a/b/height/thick, like the «Править» handles; or
+     - when it cannot be expressed (a vertex move, a clip, hollow), turn the part into plain brushes first, with a notice on the card: «станет простыми брашами: маркеры и стыки пропадут», and one undo step.
+  2. Then only the missing primitives as recipes: cylinder (n sides), wedge, arch (n pieces), drawn like «Фундамент», stored as an `rh_part` kind of their own so «Править» can change them.
+  3. The func_detail switch for built parts needs the storage decided first: the recipe lives on the func_detail entity.
+- Default materials:
+  - Any map gets a set from the game's own archives (hl2_misc, garrysmod): stonewall006a, plasterwall003a, woodbeam001a, woodfloor008a, milbeams001, woodwall003a (roof), concretewall001a, concretefloor001a.
+  - Only a map whose file name contains `widowsfield` gets the Widows Field set (cs_italy walls, shingles004, milbeams003, stonefloor002), because it ships that content.
+  - Applied when the open map changes (`BuildUi.preset_for`, `default_materials` in build/mod.rs). content_cstrike_dir / content_hl2_dir are not relied on.
+
 ## Not yet / known limits
 
 - Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.

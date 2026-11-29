@@ -287,7 +287,7 @@ pub fn install(world: &mut World, set: BrushSet) {
     let static_tris = Arc::new(static_tris);
     let (tx, rx) = mpsc::channel();
     let st = static_tris.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
     let stale = read_stale(world);
@@ -725,7 +725,7 @@ fn start_bvh(b: &mut Brushes) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(tris));
     });
     b.bvh_job = Some(Mutex::new(rx));
@@ -856,7 +856,7 @@ pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) 
     let tris = Arc::new(tris);
     let (tx, rx) = mpsc::channel();
     let st = tris.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
     b.static_tris = tris;

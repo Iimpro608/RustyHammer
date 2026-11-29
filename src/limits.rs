@@ -739,7 +739,7 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
             let slot = Arc::new(Mutex::new(None));
             st.last_job = Some(slot.clone());
             let out2 = out.clone();
-            std::thread::spawn(move || {
+            crate::bg::spawn(move || {
                 let lb = read_last(&out2);
                 *slot.lock().unwrap() = Some(lb);
             });

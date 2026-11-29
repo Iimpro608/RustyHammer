@@ -848,7 +848,7 @@ impl Actions {
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
-            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохранение и запись правок…"),
+            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохраняю… записываю правки"),
             Some(Job::Script { kind: ScriptKind::Open { .. }, .. }) => Some("Готовлю рабочую копию карты…"),
             Some(Job::Reopen { .. }) => Some("Загрузка карты…"),
             Some(Job::Thumbs { .. }) => Some("Значки каталога…"),

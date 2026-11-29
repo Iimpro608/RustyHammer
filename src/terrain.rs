@@ -618,6 +618,7 @@ pub fn install(world: &mut World, mut t: Terrain) {
     let (tx, rx) = std::sync::mpsc::channel();
     let patches = t.patches.clone();
     if std::thread::Builder::new().name("wfedit-terrain-links".into()).spawn(move || {
+        crate::bg::lower();
         let _ = tx.send(Links::build(&patches));
     }).is_ok() {
         t.links_job = Some((t.rev, std::sync::Mutex::new(rx)));

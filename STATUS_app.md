@@ -1,4 +1,4 @@
-# Branch app: status on 2026-11-29 15:50
+# Branch app: status on 2026-11-29 21:50
 
 ## Done (verified through input unless noted)
 - Batch 1 (7943cb9): name Rusty Hammer, exe rusty-hammer.exe, «О программе», data folder %LOCALAPPDATA%/RustyHammer, start screen with recent maps, drag-and-drop, File menu, plain-map lossless save, Save As, unsaved-changes dialog.
@@ -16,6 +16,27 @@
   - Loading from the start screen: card with the map picture, «Открываю …», stage, bar (counted stages fill, the rest run back and forth), seconds, the previous finished line. The last stage «Расставляю объекты на сцене» is shown before the main-thread build (1–2 s on big maps) holds the window.
   - Crash fix: the first catalogue build finishing after the map was closed panicked in `editor::relayer` (no Editor).
   - Rig: `window_shot` runs while a map loads; `WF_WINDOW=WxH` sets the window size; ArrowLeft/ArrowRight keys.
+
+## Speed (d6e12cf, 7d6c351, d7a5d33)
+Measured with `scripts/checks/perf.py` (release, `--hidden`, rp_widowsfield_a1 working copy: 9592 entities, 7692 brushes; `perf_table.py A.json B.json` prints runs side by side). The `perf` control command reports frame times (p50/p99/p99.9, 1 % / 0.1 % lows, hitches over 50 ms, worst frames), process CPU, RAM and GPU memory, and what kept the editor drawing; `status` has `load_stages`. `cargo build --features trace` writes a Chrome trace per run.
+
+| | before | now |
+|---|---|---|
+| idle (nothing moves) | 37 fps, 1.5 cores | 4 fps by timer, 0.9–6 % of one core |
+| flight, flat light (forest / hamlet / above) | 30 / 30 / 31 fps, 1 % low 22–27 | 194 / 201 / 206 fps, 1 % low 152–160 |
+| flight, «Как в игре (запечённый)» | – | 198–212 fps |
+| flight, «Как в игре (быстро)», default shadows | – | 40–45 fps (Низко 204, Средне 134) |
+| «Небо карты» on, worst frame | 102 ms | 42 ms |
+| minimap render | 372 ms | 117 ms |
+| everything selected (9592) | 16 fps | 100 fps |
+| 99 brushes move / undo / redo, worst frame | 284 / 272 / 238 ms | 21 / 18 / 16 ms |
+| start screen cold / warm | 2.3 / 1.3 s | 1.4 / 1.0 s |
+| open map warm: usable / everything | 1.4 / 4.4 s | 1.4 / 4.3 s |
+| RAM / GPU allocated | 1.0 GB / 304 MB | 0.9 GB / 262 MB |
+
+Fixes: the unsaved-changes check compared every entity and brush each frame (now cached until the next change); the height check after a brush edit cast its rays against all brushes (now a column index), the limits scan re-parsed every brush (now cached by text version); winit sleeps unless something is busy (`src/idle.rs`: keys, camera glide, loading, commands, catalogue, light, minimap, brush jobs, builds; the control port wakes it; bevy_egui's every-frame modifier event is filtered so egui does not keep it awake; `WF_CONTINUOUS=1` restores the old loop). Settings: «Скорость» line (fps, frame ms, RAM, video memory) and «Качество картинки» Низко/Средне/Высоко (draw distance, trees and bushes, shadows of the fast light mode).
+
+Open: «Как в игре (быстро)» shadows (wf-light told: moon cascades plus 4 point-light cubes redraw ~9000 props); save time not measured (sandbox has no edits.py snapshot); terrain stroke and catalogue thumbnails not measured yet; select-all command 150 ms.
 
 ## Verified (sandbox install, port 27800, --hidden, shots in scratchpad/app2/shots)
 Installed copy via its launcher on fresh profiles: start screen with emblem (i1), About (i2), first catalogue build from the installed scripts (i3, log shows `versions/…/scripts/wf_export.py`), top bar (i4, i18), recent with picture and date (i5), second launch without help (i6), exit modal (i7, i17), settings reset (i11), catalogue failure with unwritable data folder → Russian text + Повторить → built (i12–i14), rebuild of the working copy from the File menu (i15, i16), install while running ×2, next start runs the new version, uninstall. Embedded icon extracted from the exe resources: scratchpad/app2/exeicon/exe_icon_{16,32,256}_view.png. 40 tests pass.

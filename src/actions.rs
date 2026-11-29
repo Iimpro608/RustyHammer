@@ -2001,6 +2001,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let fol = !v.layers_off.contains(&Layer::Trees) || !v.layers_off.contains(&Layer::Plants);
             Ok(json!({"foliage": fol, "foliage_distance": v.foliage_distance, "snap": v.snap, "grid": v.grid, "angle_snap": v.angle_snap}))
         }
+        Action::Catalog { .. } | Action::Favorite { .. } if !world.contains_resource::<Catalog>() => Err("the catalogue is not loaded yet: it comes with the first map".into()),
         Action::Catalog { query, cat, pack, show_hidden, limit, offset } => {
             let c = world.resource::<Catalog>();
             if !c.ready() {

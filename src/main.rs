@@ -715,6 +715,8 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
+    world.insert_resource(work::Finder::default());
+    world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);

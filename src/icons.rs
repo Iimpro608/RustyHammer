@@ -195,6 +195,21 @@ icon_table! {
     Fit "act_fit" 14 "Текстура по размеру грани";
     AlignWorld "act_align_world" 14 "Текстура по осям мира";
     AlignFace "act_align_face" 14 "Текстура в плоскости грани";
+    // files, projects and the program
+    FileOpen "file_open" 18 "Открыть карту";
+    FileSaveAs "file_save_as" 18 "Сохранить как";
+    FileVersion "file_version" 18 "Сохранить версию (имя_v012.vmf)";
+    FileClose "file_close" 18 "Закрыть карту";
+    FileBackups "file_backups" 18 "Резервные копии и автокопии";
+    FileExport "file_export" 18 "Выбранное — в отдельный VMF";
+    FileImport "file_import" 18 "Вставить карту VMF группой";
+    Project "app_project" 18 "Проект: игра, контент, инструменты";
+    About "app_about" 18 "О программе";
+    Folder "ui_folder" 14 "Папка";
+    Game "ui_game" 14 "Игра, найденная в Steam";
+    Up "ui_up" 14 "Выше в списке";
+    Down "ui_down" 14 "Ниже в списке";
+    Locked "ui_locked" 14 "Нельзя выбрать или изменить";
 }
 
 impl Icon {
@@ -239,7 +254,7 @@ fn load_svg(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     Ok(egui::ColorImage::from_rgba_premultiplied([RASTER as usize, RASTER as usize], pm.data()))
 }
 
-fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+pub(crate) fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     use bevy::asset::RenderAssetUsages;
     use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
     let img = Image::from_buffer(bytes, ImageType::Extension("png"), CompressedImageFormats::NONE, true, ImageSampler::Default, RenderAssetUsages::all())

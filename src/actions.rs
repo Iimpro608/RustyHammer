@@ -584,6 +584,28 @@ pub enum Action {
     Input {
         steps: Vec<crate::input::Step>,
     },
+    /// Files and the start screen as the window does them: `op` state, open, working_copy, close, dialog,
+    /// dialog_result, answer, about (see app::AppReq).
+    App(crate::app::AppReq),
+    /// Write the map to a new .vmf and go on editing that file.
+    SaveAs(crate::app::SaveAsReq),
+    /// Recently opened maps; `remove` drops one, `clear` all.
+    Recent(crate::app::RecentReq),
+    /// Game, content, tools and per-map settings of the open map's project (see app::project::ProjectReq).
+    Project(crate::app::project::ProjectReq),
+    /// A numbered copy beside the map: name_v012.vmf.
+    SaveVersion(crate::app::history::VersionReq),
+    /// Backups, autosaves and saved variants of the open map: list, compare, restore.
+    Backups(crate::app::history::BackupsReq),
+    /// The selection (or ids) as a VMF of its own.
+    ExportVmf(crate::app::history::ExportReq),
+    /// Everything of another VMF pasted into the map as one group.
+    ImportVmf(crate::app::history::ImportReq),
+    /// Why the thing at a window point is not selected by a click there; without t, the note on screen.
+    Explain {
+        #[serde(default)]
+        at: Option<[f32; 2]>,
+    },
     Quit,
 }
 
@@ -686,6 +708,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -694,6 +717,7 @@ impl Action {
             Action::Status | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
+                | Action::Open { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_)
         )
     }
 }
@@ -789,6 +813,12 @@ impl Actions {
 
     pub fn push(&mut self, action: Action) {
         self.queue.push_back(Pending { action, reply: None });
+    }
+
+    /// Queued like `push`, but its outcome is not shown in the status line.
+    pub fn push_quiet(&mut self, action: Action) {
+        let (tx, _) = mpsc::channel();
+        self.queue.push_back(Pending { action, reply: Some(tx) });
     }
 
     pub fn busy(&self) -> bool {
@@ -947,6 +977,12 @@ fn status(world: &mut World) -> Value {
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),
     });
+    {
+        let s = world.resource::<crate::app::Session>();
+        v["start_screen"] = json!(s.start);
+        v["mode"] = json!(s.mode.map(|m| m.code()));
+        v["asking"] = json!(s.confirm.is_some());
+    }
     if let Some(b) = &actions.build {
         let lines = b.proc.lines();
         v["build"] = json!({
@@ -1262,12 +1298,31 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                 } else if !target.exists() {
                     Err(format!("{}: no such file", target.display()))
+                } else if let Err(e) = crate::app::files::check_vmf(&target) {
+                    Err(e)
                 } else {
                     crate::start_reload(world, target);
                     return Some(Job::Reopen { pending: p });
                 }
             }
         }
+        Action::App(req) => match crate::app::execute(world, req) {
+            crate::app::AppOut::Done(r) => r,
+            crate::app::AppOut::Reload(path) => {
+                crate::start_reload(world, path);
+                return Some(Job::Reopen { pending: p });
+            }
+            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply }),
+        },
+        Action::SaveAs(r) => crate::app::save_as(world, &r.path),
+        Action::Recent(r) => crate::app::recent_cmd(world, r),
+        Action::Project(r) => crate::app::project::execute(world, r),
+        Action::SaveVersion(r) => crate::app::history::save_version(world, r),
+        Action::Backups(r) => crate::app::history::backups(world, r),
+        Action::ExportVmf(r) => crate::app::history::export(world, r),
+        Action::ImportVmf(r) => crate::app::history::import(world, r),
+        Action::Explain { at } => crate::ui::explain::cmd(world, at),
+        Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {
                 return Some(Job::Script { pending: p, proc, kind: ScriptKind::Save { written, forget } });
@@ -2249,7 +2304,7 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
             edit_vmf.display()
         ));
     }
-    let backup = doc::write_atomic(&edit_vmf, &text, Some(&backups))?;
+    let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -2291,7 +2346,7 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     // the script records the edits itself before compiling, so the file just has to be current
     if ed.doc.is_dirty() {
         let text = ed.doc.render();
-        doc::write_atomic(&edit_vmf, &text, Some(&backups))?;
+        doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
         let mut ed = world.resource_mut::<Editor>();
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
@@ -2316,7 +2371,7 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
                 Some(path) => format!("Снимок сохранён: {path}"),
                 None => "Готово".into(),
             },
-            Err(e) => format!("Не вышло: {}", crate::log::ru(e)),
+            Err(e) => format!("Не вышло: {}", crate::log::ru_ui(e)),
         });
         if let Err(e) = &r {
             crate::wlog!("{e}");
@@ -2389,6 +2444,11 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                     let (summary, warnings) = owner::save_summary(&lines);
                     let ok = code == 0;
                     let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
+                    if ok {
+                        crate::wlog!("сохранено: {}, правки записаны{}", written["file"], if quit { ", выход" } else { "" });
+                    } else {
+                        crate::wlog!("сохранено: {}, запись правок не прошла: {}", written["file"], lines.join(" | "));
+                    }
                     if ok {
                         world.resource_mut::<Editor>().unrecorded = None;
                         if quit {
@@ -2525,14 +2585,16 @@ pub fn run_actions(world: &mut World) {
     for _ in 0..32 {
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
         let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
-        let failed = world.resource::<Loaded>().error.clone();
+        let failed = world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()));
         if front && !ready && failed.is_none() {
             return;
         }
         let p = world.resource_mut::<Actions>().queue.pop_front().unwrap();
         if front {
             if let Some(e) = failed {
-                if !matches!(p.action, Action::Open { .. }) {
+                // the start screen has a window to look at and click on
+                let screen = world.contains_resource::<crate::app::NoMap>() && matches!(p.action, Action::Input { .. } | Action::WindowShot { .. });
+                if !matches!(p.action, Action::Open { .. }) && !screen {
                     finish(world, p, Err(format!("map did not load: {e}")));
                     continue;
                 }

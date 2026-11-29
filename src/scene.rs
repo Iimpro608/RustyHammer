@@ -433,7 +433,8 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     st.vfs_roots = vfs.roots.len();
     st.vfs_vpks = vfs.vpk_paths.len();
     st.missing_roots = vfs.missing_roots.iter().map(|p| p.display().to_string()).collect();
-    log(p, format!("Контент: {} корней, {} VPK, {} файлов, {:.1} с", st.vfs_roots, st.vfs_vpks, st.vfs_files, st.vfs_s));
+    let gma = if vfs.gma_paths.is_empty() { String::new() } else { format!(", {} GMA", vfs.gma_paths.len()) };
+    log(p, format!("Контент: {} корней, {} VPK{gma}, {} файлов, {:.1} с", st.vfs_roots, st.vfs_vpks, st.vfs_files, st.vfs_s));
 
     let mut solids: Vec<&source_vmf::prelude::Solid> = vmf.world.solids.iter().collect();
     for e in vmf.entities.iter() {

@@ -47,7 +47,7 @@ pub struct WfMaterial {
 
 impl Material for WfMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://wfedit/wf.wgsl".into()
+        concat!("embedded://", env!("CARGO_CRATE_NAME"), "/wf.wgsl").into()
     }
     fn prepass_fragment_shader() -> ShaderRef {
         "embedded://wfedit/wf_prepass.wgsl".into()

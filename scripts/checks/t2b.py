@@ -36,7 +36,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
 
     def look(x, y, z):
         pitch, dist = 40, 900

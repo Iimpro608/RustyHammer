@@ -180,3 +180,26 @@ Each was reproduced first; each check fails on the code before the fix.
   upward rule and was left (wf-rust's).
 - N14: one `disp_new::budget` for «Сделать рельефом» and «Новый рельеф», before any id is taken. `t3b.py` fills a
   sandbox map to 2 under 16 384: 3 squares refused, 2 fill it exactly, then a new rectangle is refused.
+
+## «Красить»: palette of the map's blends (done in the editor, 2026-11-29)
+
+- `src/paint.rs`: the palette comes from the WorldVertexTransition materials in the folders the map's terrain
+  materials live in (10 blends, 8 textures on Вдовье поле). Swatch names come from the file name; textures that
+  share a name get a colour word from their mean colour; «grass» that is not green is «лесная подстилка».
+- Painting a swatch: if the face's blend has it, the alpha moves toward it. If only one of the face's textures
+  shows, the face takes another blend of the map that pairs the swatch with the shown texture. If both show, the card
+  asks which to replace (the swap is per face, and the question says so). If the map has no such blend, a one-line
+  note. Soft/hard edge; Alt+click takes the texture under the cursor. One stroke = one undo step.
+- `terrain.rs weld_alpha` now averages alpha only between faces of the same two textures (turned over when their
+  order is swapped).
+- Fixed on the way:
+  - `sculpt.rs`: alpha painted toward its own value moved off it (`f64::signum(0.0)` is 1.0); unit test
+    `paint_stops_at_its_target`.
+  - `scene.rs` (wf-rust's file): terrain brushes had no per-brush pieces, so an edited terrain brush was drawn
+    over its stale merged chunk. Lowered ground and a changed blend did not show until reload (seen in the
+    `palface_lowered_low` shot before the fix, a pit after).
+- Checks:
+  - `t5p.py` drives everything through input; ALL OK at 1.0 and 1.5, ×2 each.
+  - `rt_paint.py <py>`: ALL OK with the patched Python; fails with `py_pre_whole` (a blend change needs disp_whole).
+  - vbsp++ cut over the three painted faces: CUT OK.
+  - Regression after the change: t1, t2, t3, t3n, t4, t4w, t6, g0, g1, t2b, t3r all pass; cargo test 63.

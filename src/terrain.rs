@@ -444,7 +444,10 @@ impl Terrain {
     }
 
     /// Blend alphas of coincident border vertices take their mean, so painting shows no line at a seam.
-    pub fn weld_alpha(&mut self, changed: &std::collections::BTreeSet<usize>) -> std::collections::BTreeSet<usize> {
+    /// `pair` gives a material's two textures. Alpha means "how much of the second texture", so it is averaged
+    /// only between faces whose two textures are the same (turned over where their order is swapped); a face of
+    /// another blend at the same spot keeps its own.
+    pub fn weld_alpha(&mut self, changed: &std::collections::BTreeSet<usize>, pair: &dyn Fn(&str) -> Option<(String, String)>) -> std::collections::BTreeSet<usize> {
         self.links();
         let links = self.links.take().unwrap();
         let mut touched = changed.clone();
@@ -453,11 +456,32 @@ impl Terrain {
         gs.dedup();
         for &g in &gs {
             let m = &links.groups[g as usize];
-            let a = |t: &Terrain, r: VRef| t.patches[r.0 as usize].alpha[r.1 as usize];
-            let mean = m.iter().map(|&r| a(self, r)).sum::<f64>() / m.len() as f64;
-            for &r in m {
-                if (a(self, r) - mean).abs() > 1e-9 {
-                    self.patches[r.0 as usize].alpha[r.1 as usize] = mean;
+            let Some(&first) = m.iter().find(|r| changed.contains(&(r.0 as usize))) else { continue };
+            let key = |t: &Terrain, r: VRef| {
+                let mat = &t.patches[r.0 as usize].material;
+                pair(mat).unwrap_or_else(|| (mat.to_ascii_uppercase(), String::new()))
+            };
+            let (ra, rb) = key(self, first);
+            // Some(turned over) for the faces that blend the same two textures
+            let side = |t: &Terrain, r: VRef| {
+                let (a, b) = key(t, r);
+                if (&a, &b) == (&ra, &rb) {
+                    Some(false)
+                } else if !rb.is_empty() && (&a, &b) == (&rb, &ra) {
+                    Some(true)
+                } else {
+                    None
+                }
+            };
+            let a = |t: &Terrain, r: VRef, flip: bool| {
+                let v = t.patches[r.0 as usize].alpha[r.1 as usize];
+                if flip { 255.0 - v } else { v }
+            };
+            let same: Vec<(VRef, bool)> = m.iter().filter_map(|&r| side(self, r).map(|f| (r, f))).collect();
+            let mean = same.iter().map(|&(r, f)| a(self, r, f)).sum::<f64>() / same.len() as f64;
+            for &(r, f) in &same {
+                if (a(self, r, f) - mean).abs() > 1e-9 {
+                    self.patches[r.0 as usize].alpha[r.1 as usize] = if f { 255.0 - mean } else { mean };
                     touched.insert(r.0 as usize);
                 }
             }

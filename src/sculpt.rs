@@ -80,11 +80,40 @@ pub struct SculptUi {
     pub paint_second: bool,
     /// The patch under the brush: (material, first texture, second texture).
     pub pair: Option<(String, String, Option<String>)>,
+    /// «Красить»: the texture of the palette in hand (path under materials/); None paints with the two chips.
+    pub swatch: Option<String>,
+    /// Hard edge: full strength up to the rim instead of fading out.
+    pub hard: bool,
+    /// The palette: (texture, name), filled when the paint brush is first used.
+    pub swatches: Vec<(String, String)>,
+    /// Both textures of a face show and the swatch is neither: (first, second), until the owner answers.
+    pub ask: Option<(String, String)>,
+    /// (swatch, texture it may replace), as answered.
+    pub allow: Vec<(String, String)>,
+    /// Why the last stroke left some ground as it was.
+    pub note: Option<String>,
+    pub thumbs: crate::paint::Thumbs,
 }
 
 impl Default for SculptUi {
     fn default() -> Self {
-        Self { create_water: false, create_terrain: false, brush: Brush::Raise, radius: 256.0, strength: 35.0, follow: true, paint_second: true, pair: None }
+        Self {
+            create_water: false,
+            create_terrain: false,
+            brush: Brush::Raise,
+            radius: 256.0,
+            strength: 35.0,
+            follow: true,
+            paint_second: true,
+            pair: None,
+            swatch: None,
+            hard: false,
+            swatches: Vec::new(),
+            ask: None,
+            allow: Vec::new(),
+            note: None,
+            thumbs: Default::default(),
+        }
     }
 }
 
@@ -105,6 +134,9 @@ pub struct Stroke {
     hold: Option<(V3, f64)>,
     /// Shift held: the stroke smooths whatever brush is chosen.
     pub smoothing: bool,
+    /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
+    /// stroke so a face swapped to another blend is not swapped again.
+    paint_to: HashMap<usize, Option<f64>>,
 }
 
 /// Raise and lower: units per second at the centre per point of strength (35 gives 56 units/s).
@@ -143,6 +175,9 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     let under = hit.map(|(i, _)| i);
     if let Some((i, _)) = hit {
         update_pair(world, i);
+        if world.resource::<UiState>().terrain.brush == Brush::Paint {
+            crate::paint::share(world);
+        }
     }
     let active = world.resource::<Stroke>().id.is_some();
     if active && !pressed {
@@ -154,8 +189,19 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
             return;
         }
         let Some(c) = at else { return };
+        let alt = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight));
+        if alt && world.resource::<UiState>().terrain.brush == Brush::Paint {
+            if let Some(i) = under {
+                eyedrop(world, i, c);
+            }
+            return;
+        }
         let mut s = world.resource_mut::<Stroke>();
         s.id = Some(crate::tools::seed_now());
+        s.paint_to.clear();
+        // a note belongs to the stroke that left ground unpainted
+        world.resource_mut::<UiState>().terrain.note = None;
+        let mut s = world.resource_mut::<Stroke>();
         s.flatten = c[2];
         s.before.clear();
         s.last = None;
@@ -172,6 +218,28 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         dt
     };
     dab(world, under, c, dt);
+}
+
+/// `a` moved toward `to` by at most `step`. (f64::signum(0.0) is 1.0, so a signed step would push an alpha
+/// already at its target off it.)
+fn toward(a: f64, to: f64, step: f64) -> f64 {
+    if a < to { (a + step).min(to) } else { (a - step).max(to) }
+}
+
+/// Alt+click with «Красить»: the texture showing most under the cursor becomes the swatch in hand.
+fn eyedrop(world: &mut World, i: usize, c: V3) {
+    crate::paint::build(world);
+    let tex = {
+        let pal = world.resource::<crate::paint::Palette>();
+        crate::paint::texture_at(&pal.pairs, &world.resource::<Terrain>().patches[i], c[0], c[1])
+    };
+    let sw: Vec<(String, String)> = world.resource::<crate::paint::Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
+    let mut u = world.resource_mut::<UiState>();
+    u.terrain.swatches = sw;
+    if let Some(t) = tex {
+        u.terrain.swatch = Some(t);
+        u.terrain.ask = None;
+    }
 }
 
 /// One frame of the brush at `c` (Source space, on patch `under`) over `dt` seconds.
@@ -210,6 +278,15 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         st.before = before;
         return;
     }
+    let pairs: Vec<crate::paint::Pair> = if paint {
+        crate::paint::build(world);
+        world.resource::<crate::paint::Palette>().pairs.clone()
+    } else {
+        Vec::new()
+    };
+    let mut paint_to = std::mem::take(&mut world.resource_mut::<Stroke>().paint_to);
+    let mut ask: Option<(String, String)> = None;
+    let mut note: Option<String> = None;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
         let ease = |rate: f64, w: f64| 1.0 - (-rate * dt * w).exp();
@@ -231,17 +308,42 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             let p = &mut t.patches[pi];
             let old: Vec<f64> = p.pos.iter().map(|v| v[2]).collect();
             let mut any = false;
+            let to = match (&ui.swatch, paint) {
+                (Some(sw), true) => *paint_to.entry(pi).or_insert_with(|| match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
+                    crate::paint::Plan::Alpha(to) => Some(to),
+                    crate::paint::Plan::Swap { mat, flip, to } => {
+                        p.material = mat;
+                        if flip {
+                            p.alpha.iter_mut().for_each(|a| *a = 255.0 - *a);
+                        }
+                        any = true;
+                        Some(to)
+                    }
+                    crate::paint::Plan::Ask { a, b } => {
+                        ask.get_or_insert((a, b));
+                        None
+                    }
+                    crate::paint::Plan::No(why) => {
+                        note.get_or_insert(why);
+                        None
+                    }
+                }),
+                _ => Some(if ui.paint_second { 255.0 } else { 0.0 }),
+            };
+            if paint && to.is_none() {
+                continue;
+            }
             for k in 0..p.pos.len() {
                 if !reach[k] {
                     continue;
                 }
                 let v = p.pos[k];
                 let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-                let w = 0.5 * (1.0 + (std::f64::consts::PI * d / r).cos());
+                let w = if ui.hard && paint { 1.0 } else { 0.5 * (1.0 + (std::f64::consts::PI * d / r).cos()) };
                 if paint {
-                    let to = if ui.paint_second { 255.0 } else { 0.0 };
+                    let to = to.unwrap_or(0.0);
                     let a = p.alpha[k];
-                    let na = (a + (to - a).signum() * s * 8.0 * dt * w).clamp(0.0, 255.0);
+                    let na = toward(a, to, s * 8.0 * dt * w);
                     if (na - a).abs() > 1e-9 {
                         p.alpha[k] = na;
                         any = true;
@@ -275,8 +377,23 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         if changed.is_empty() {
             return changed;
         }
-        if paint { t.weld_alpha(&changed) } else { t.close_seams(&changed) }
+        if paint {
+            let of = |m: &str| crate::paint::pair_of(&pairs, m).map(|q| (q.a.clone(), q.b.clone()));
+            t.weld_alpha(&changed, &of)
+        } else {
+            t.close_seams(&changed)
+        }
     });
+    world.resource_mut::<Stroke>().paint_to = paint_to;
+    if paint && ui.swatch.is_some() {
+        let mut u = world.resource_mut::<UiState>();
+        if ask.is_some() && u.terrain.ask.is_none() {
+            u.terrain.ask = ask;
+        }
+        if note.is_some() {
+            u.terrain.note = note;
+        }
+    }
     world.resource_mut::<Stroke>().before = before;
     if touched.is_empty() {
         return;
@@ -314,6 +431,10 @@ fn write(world: &mut World, touched: &BTreeSet<usize>) {
             by_solid.entry(t.patches[pi].solid).or_default().push(pi);
         }
     }
+    let mats: BTreeSet<String> = touched.iter().map(|&pi| world.resource::<Terrain>().patches[pi].material.clone()).collect();
+    for m in &mats {
+        crate::brushes::ensure_material(world, m);
+    }
     let mut solids = Vec::new();
     {
         let t = world.resource::<Terrain>();
@@ -323,6 +444,7 @@ fn write(world: &mut World, touched: &BTreeSet<usize>) {
             let mut text = text.to_string();
             for &pi in list {
                 text = write_patch(&text, &t.patches[pi]);
+                text = crate::paint::set_material(&text, t.patches[pi].side, &t.patches[pi].material);
             }
             solids.push((*sid, Some(text), owner.clone()));
         }
@@ -584,4 +706,16 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
     }
     let top = Vec3::from_array(to_bevy([c[0], c[1], c[2] + 3.0]));
     g.line(top, top + Vec3::Y * 24.0, col);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paint_stops_at_its_target() {
+        // the signed step this replaced pushed an alpha of 0 painted toward 0 up by a whole step
+        assert_eq!(super::toward(0.0, 0.0, 5.0), 0.0);
+        assert_eq!(super::toward(255.0, 255.0, 5.0), 255.0);
+        assert_eq!(super::toward(3.0, 0.0, 5.0), 0.0);
+        assert_eq!(super::toward(100.0, 255.0, 5.0), 105.0);
+    }
 }

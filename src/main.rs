@@ -1,4 +1,8 @@
+// A release build is a window program: no console pops up when it is started from Explorer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
+mod app;
 mod assets;
 mod brush;
 mod bsp;
@@ -174,6 +178,11 @@ struct CrashState {
 
 static CRASH: Mutex<Option<CrashState>> = Mutex::new(None);
 
+/// The map was closed: a crash from now on has nothing of it to save.
+pub fn forget_crash_state() {
+    *CRASH.lock().unwrap() = None;
+}
+
 /// Called from the panic hook: rebuild the document from its file plus the changes and write the autosave.
 pub fn crash_autosave() {
     let Some(st) = CRASH.lock().ok().and_then(|mut g| g.take()) else { return };
@@ -199,8 +208,10 @@ pub fn crash_autosave() {
 
 fn usage() -> ! {
     eprintln!(
-        "wfedit [<map.vmf>] [--mount <mount.cfg>] [--gmod <GarrysMod dir>]\n\
-         \x20 without a map: the owner-edits working copy (prepared by edits.py open when missing)\n\
+        "rusty-hammer [<map.vmf>] [--mount <mount.cfg>] [--gmod <GarrysMod dir>]\n\
+         \x20 without a map: the start screen; with --control, --headless or a shot: the Widows Field working copy\n\
+         \x20 --wf   the Widows Field working copy (prepared by edits.py open when missing)\n\
+         \x20 --start   the start screen even with --control\n\
          \x20 --control <port>   accept JSON commands on 127.0.0.1:<port> (0 = any free port)\n\
          \x20 --headless   no window; use with --control\n\
          \x20 --hidden   real window, but not shown\n\
@@ -213,9 +224,32 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+/// Started from a terminal, a window program has no stdout; borrow the parent's console so
+/// `--control`/`--headless` output and usage errors still show up there.
+#[cfg(windows)]
+fn attach_parent_console() {
+    unsafe extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: plain Win32 call; fails harmlessly when there is no parent console or one is attached
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
+    let migration = app::early_init();
     log::init();
+    if let Some(from) = &migration.from {
+        wlog!("данные перенесены из {}: файлов {}, не скопировано {}", from.display(), migration.files, migration.skipped.len());
+    }
     let mut paths = scene::default_paths();
+    let mut file_given = false;
+    let mut want_wf = false;
+    let mut want_start = false;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shots = Vec::new();
     let mut shot_out: Option<PathBuf> = None;
@@ -227,6 +261,7 @@ fn main() {
     let mut control: Option<u16> = None;
     let mut headless = false;
     let mut hidden = false;
+    let (mut cli_mount, mut cli_gmod) = (None, None);
     let mut size = (1600u32, 900u32);
     let mut i = 0;
     let f = |s: &String| s.parse::<f32>().unwrap_or_else(|_| usage());
@@ -234,10 +269,12 @@ fn main() {
         match args[i].as_str() {
             "--mount" => {
                 paths.mount_cfg = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage()));
+                cli_mount = Some(paths.mount_cfg.clone());
                 i += 2;
             }
             "--gmod" => {
                 paths.gmod = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage()));
+                cli_gmod = Some(paths.gmod.clone());
                 i += 2;
             }
             "--shot" => {
@@ -311,9 +348,18 @@ fn main() {
                 inspect_model(&paths.mount_cfg, &paths.gmod, m);
                 return;
             }
+            "--wf" => {
+                want_wf = true;
+                i += 1;
+            }
+            "--start" => {
+                want_start = true;
+                i += 1;
+            }
             "-h" | "--help" => usage(),
             a if !a.starts_with("--") => {
                 paths.vmf = PathBuf::from(a);
+                file_given = true;
                 i += 1;
             }
             _ => usage(),
@@ -339,10 +385,20 @@ fn main() {
     }
 
     let places = read_places(&paths.shots_json);
-    let loader = spawn_loader(&paths, paths.vmf.clone(), None, true);
-
     let bench = bench.map(|secs| (secs, bench_out));
     let offscreen = headless || bench.is_some() || !shots.is_empty();
+    // scripted runs without a file keep opening the working copy, as they always did
+    let empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
+    app::project::set_cli(cli_mount, cli_gmod);
+    let mut projects = app::project::ProjectState::default();
+    let loader = if empty {
+        Loader::idle()
+    } else {
+        let l = app::project::locate(&paths, &paths.vmf);
+        let c = app::project::content(&l);
+        projects.pending = Some((l, c.key.clone()));
+        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), true)
+    };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
         actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1) });
@@ -368,7 +424,8 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.join("shots")))
         .unwrap_or_else(|| PathBuf::from("shots"));
     let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
-    let autosave_file = autosave_dir.join(format!("{}.autosave.vmf", catalog::copy_key(&paths.map_name, &paths.vmf)));
+    let stem = paths.vmf.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| paths.map_name.clone());
+    let autosave_file = autosave_dir.join(format!("{}.autosave.vmf", catalog::copy_key(&stem, &paths.vmf)));
 
     let mut app = App::new();
     let default_sampler = render::sampler();
@@ -389,7 +446,7 @@ fn main() {
     } else {
         app.add_plugins(DefaultPlugins.set(image_plugin).set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Редактор Вдовьего поля".into(),
+                title: app::NAME.into(),
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
                 resolution: match std::env::var("WF_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
                     Some(f) => {
@@ -415,6 +472,8 @@ fn main() {
     brushes::add(&mut app);
     faces::add(&mut app);
     input::add(&mut app);
+    app::add(&mut app);
+    app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
     app.init_resource::<brushes::BrushViewRev>();
     app.add_plugins(MaterialPlugin::<WfMaterial>::default())
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
@@ -423,6 +482,7 @@ fn main() {
         .insert_resource(Cli { offscreen, bench, control_port, shots_dir })
         .insert_resource(sound::Sounds::with_dirs(vec![paths.wf.join("build/out/scripts")]))
         .insert_resource(AppPaths(paths))
+        .insert_resource(projects)
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
@@ -434,7 +494,7 @@ fn main() {
         .init_resource::<tools::Figures>()
         .init_resource::<tools::StrokeState>()
         .insert_resource(Autosave { every: Duration::from_secs(180), last: Instant::now(), revision: 0, file: autosave_file, last_written: None })
-        .init_resource::<Loaded>()
+        .insert_resource(Loaded { done: empty, ..default() })
         .init_resource::<BenchState>()
         .init_resource::<Ents>()
         .init_resource::<Selection>()
@@ -472,7 +532,7 @@ fn read_places(path: &Path) -> Places {
     Places(out)
 }
 
-fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, first: bool) -> Loader {
+fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, first: bool) -> Loader {
     let started = Instant::now();
     let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
     let result = Arc::new(Mutex::new(None));
@@ -488,15 +548,25 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
                     let (code, lines) = owner::run(&py, &script, &["open", "--no-launch"]).map_err(|e| anyhow::anyhow!(e))?;
                     for l in &lines {
-                        eprintln!("[edits] {l}");
+                        wlog!("[edits] {l}");
                     }
                     if code != 0 {
-                        anyhow::bail!("edits.py open: {}", lines.join(" | "));
+                        // the script's own last line says why in Russian; a traceback stays in the log
+                        let why = lines.iter().rev().find(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("Traceback")).cloned().unwrap_or_default();
+                        anyhow::bail!("рабочая копия не собралась: {why}");
                     }
                 }
                 if !la.vmf.exists() {
                     anyhow::bail!("файл карты не найден: {} — откройте карту через 1_open_map.bat или укажите путь к .vmf", la.vmf.display());
                 }
+                let vfs = match (vfs, &content) {
+                    (Some(v), _) => Some(v),
+                    (None, Some(c)) => {
+                        prog.lock().unwrap().stage = "Индекс контента проекта".into();
+                        Some(Arc::new(app::project::build_vfs(c).map_err(|e| anyhow::anyhow!(e))?))
+                    }
+                    (None, None) => None,
+                };
                 if vfs.is_none() && !la.mount_cfg.exists() {
                     anyhow::bail!("не найден mount.cfg: {} — без него не найти модели и текстуры", la.mount_cfg.display());
                 }
@@ -515,10 +585,22 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
     Loader { map: vmf.display().to_string(), prog, result, started, first }
 }
 
+impl Loader {
+    /// Nothing to load: the start screen.
+    fn idle() -> Loader {
+        Loader { map: String::new(), prog: Arc::new(Mutex::new(scene::Progress::default())), result: Arc::new(Mutex::new(None)), started: Instant::now(), first: true }
+    }
+}
+
 /// Starts loading another file (or the same one again); the current map stays on screen until it is ready.
+/// Another file than the one open is a fresh start: its own camera place and autosave.
 pub fn start_reload(world: &mut World, vmf: PathBuf) {
-    let vfs = world.get_resource::<Lib>().map(|l| l.vfs.clone());
-    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, false);
+    let (content, vfs) = app::project::prepare(world, &vmf);
+    let first = !world.get_resource::<editor::Editor>().is_some_and(|e| app::recent::same_path(&e.doc.path, &vmf));
+    if first {
+        app::retarget_autosave(world, &vmf);
+    }
+    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
 }
@@ -599,7 +681,8 @@ fn poll_loader(world: &mut World) {
     }
     let Scene { doc, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes));
-    if !world.contains_resource::<Lib>() {
+    // another project's content: the library of loaded models and textures starts over
+    if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
         let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();
@@ -625,7 +708,7 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), unrecorded: None });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(History::default());
@@ -666,7 +749,8 @@ fn poll_loader(world: &mut World) {
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     if !world.contains_resource::<Catalog>() {
         let py = world.resource::<AppPaths>().0.python.clone();
-        world.insert_resource(Catalog::new(&py, &map_models));
+        let tools = world.resource::<AppPaths>().0.edits_py.parent().map(Path::to_path_buf).unwrap_or_default();
+        world.insert_resource(Catalog::new(&py, &tools, &map_models));
     }
     // a cached catalogue is ready at once, so catalog_poll never sees it change
     if world.resource::<Catalog>().ready() {
@@ -741,7 +825,7 @@ fn check_autosave(world: &mut World) {
     world.insert_resource(Restore { file, age_min, states, solids });
 }
 
-fn catalog_poll(world: &mut World) {
+fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
     let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
     if was_ready {
         let idle = world.resource::<Catalog>().tag_state == catalog::TagState::Idle;
@@ -757,10 +841,17 @@ fn catalog_poll(world: &mut World) {
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     world.resource_mut::<Catalog>().poll_export(&map_models);
     if world.resource::<Catalog>().ready() {
+        *logged = None;
         editor::relayer(world);
         wlog!("каталог: {} моделей", world.resource::<Catalog>().items.len());
     } else if let catalog::LoadState::Failed(e) = &world.resource::<Catalog>().state {
-        wlog!("каталог не собран: {e}");
+        // the state stays Failed until «Повторить»: one line per failure, not per frame
+        if logged.as_deref() != Some(e.as_str()) {
+            wlog!("каталог не собран: {e}");
+            *logged = Some(e.clone());
+        }
+    } else {
+        *logged = None;
     }
 }
 

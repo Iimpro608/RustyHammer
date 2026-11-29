@@ -48,7 +48,36 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
             "Reopen the working copy (or another VMF). fresh=true rebuilds the working copy from generator output plus recorded edits. Refuses with unsaved changes unless force.",
             obj(json!({"path": {"type": "string"}, "fresh": {"type": "boolean"}, "force": {"type": "boolean"}}), &[]),
         ),
-        ("save", "Write the working copy (lossless, with a backup) and record the owner edits; returns the summary and warnings. path = write a copy to a new file instead.", obj(json!({"path": {"type": "string"}}), &[])),
+        (
+            "app",
+            "The program around the map. op: state (open map, mode, recent, start screen, pending question); open {path, force} any VMF, with a Russian reason when it cannot; working_copy {force}; close {force}; \
+answer {choice: save|discard|cancel} to the unsaved-changes question; about {show}; dialog {kind: open|save_as} shows the native file dialog (needs a person); \
+dialog_result {kind, path} feeds a chosen path into the same code as that dialog.",
+            obj(
+                json!({"op": {"type": "string", "enum": ["state", "open", "working_copy", "close", "answer", "about", "dialog", "dialog_result"]},
+                       "path": {"type": "string"}, "force": {"type": "boolean"}, "choice": {"type": "string"}, "kind": {"type": "string"}, "show": {"type": "boolean"}}),
+                &["op"],
+            ),
+        ),
+        ("save_as", "Write the open map to a new .vmf (extension added when missing) with a backup of any file it replaces; the editor then works on the new file.", obj(json!({"path": {"type": "string"}}), &["path"])),
+        ("recent", "Recently opened maps with counts and last view; remove = drop one path, clear = empty the list.", obj(json!({"remove": {"type": "string"}, "clear": {"type": "boolean"}}), &[])),
+        ("project", "The open map's project (.rhproj): game folder, content mounts in search order, build tools, output folder and per-map settings. Paths are stored relative to the project and also returned absolute. op get | set {name, game, game_content, output, tools {python|edits_py|vbsp|vvis|vrad: path}, map {autosave_min, backups, kits, grid}} | detect {apply} (Garry's Mod via Steam) | mount_add {kind folder|vpk|gma|addons|mount_cfg, path, at} | mount_move {index, to} | mount_toggle {index, on} | mount_remove {index} | apply (reload the saved map with the new content) | save_to {path} (write the project beside the maps) | show {show} | pick {what} (native dialog, needs a person) | pick_result {what, path} (what the dialog would answer).", obj(json!({
+            "op": {"type": "string", "enum": ["get", "set", "detect", "mount_add", "mount_move", "mount_toggle", "mount_remove", "apply", "save_to", "show", "pick", "pick_result"]},
+            "name": {"type": "string"}, "game": {"type": "string"}, "game_content": {"type": "boolean"}, "output": {"type": "string"},
+            "tools": {"type": "object"}, "map": {"type": "object"}, "apply": {"type": "boolean"},
+            "kind": {"type": "string"}, "path": {"type": ["string", "null"]}, "at": {"type": "integer"}, "index": {"type": "integer"}, "to": {"type": "integer"},
+            "on": {"type": "boolean"}, "show": {"type": "boolean"}, "what": {"type": "string"}
+        }), &["op"])),
+        ("save_version", "Write a numbered copy beside the map (name_v012.vmf, one above the highest there); the map stays open as it was.", obj(json!({}), &[])),
+        ("backups", "Copies of the open map: save backups, the autosave, numbered versions and saved variants. op list (newest first, with what restoring each would change: add/remove/change for things and brushes) | diff {file} | restore {file} (one undo step, nothing written to disk) | show {show} (the window).", obj(json!({
+            "op": {"type": "string", "enum": ["list", "diff", "restore", "show"]}, "file": {"type": "string"}, "show": {"type": "boolean"}
+        }), &["op"])),
+        ("export_vmf", "Write the selection (or ids / brushes) to a VMF of its own; brushes of a brush entity go with its keys.", obj(json!({
+            "path": {"type": "string"}, "ids": {"type": "array", "items": {"type": "integer"}}, "brushes": {"type": "array", "items": {"type": "integer"}}
+        }), &["path"])),
+        ("explain", "Why a click at a window point does not select what is there: hidden, layer switched off, only-my-edits filter, past the foliage limit, a tool-texture brush, a hidden brush, a displacement or other ground. Returns code, Russian text, the thing's id and the fix button's label, or why=null when the click would take it. Without at: the note now in the status line.", obj(json!({"at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}), &[])),
+        ("import_vmf", "Paste every entity and brush of another VMF into the open map as one undo step, with fresh ids; point entities become one group and everything pasted is selected.", obj(json!({"path": {"type": "string"}}), &["path"])),
+        ("save", "Write the open map (lossless, with a backup). The Widows Field working copy also records the owner edits and returns the summary and warnings; any other VMF is just written back to its own file. path = write a copy to a new file instead.", obj(json!({"path": {"type": "string"}}), &[])),
         ("build", "Save, then compile the test map in the background (3_build_test_map). Nothing is copied into the game unless install is true; gentle runs at idle priority on half the cores. Progress via status.", obj(json!({"install": {"type": "boolean"}, "gentle": {"type": "boolean"}}), &[])),
         (
             "list",

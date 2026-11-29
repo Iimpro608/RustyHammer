@@ -1,13 +1,14 @@
 """Model catalogue for wfedit, from the same sources and categories as the Hammer palette
 (build_hammer/tools/wf_palette.py). Only reads; writes one JSON file.
 
-usage: python wf_export.py <out.json>
+usage: python wf_export.py <out.json> [build_hammer/tools]
 """
 import json
 import sys
 from pathlib import Path
 
-TOOLS = Path(__file__).resolve().parents[4] / 'maps_src/widows_field/build_hammer/tools'
+# the program passes the folder; the fallback is the layout of the source tree
+TOOLS = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parents[4] / 'maps_src/widows_field/build_hammer/tools'
 sys.path.insert(0, str(TOOLS))
 
 import wf_palette as P  # noqa: E402

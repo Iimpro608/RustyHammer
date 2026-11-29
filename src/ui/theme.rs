@@ -239,7 +239,9 @@ pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], 
         for k in 0..3 {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letters[k], FontId::proportional(12.5), AXIS[k]);
-            let resp = ui.add_sized([w, 22.0], egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix));
+            // typed numbers apply on Enter or focus loss, as one undo step
+            let resp = ui.add_sized([w, 22.0], egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false));
+            mark(ui.ctx(), format!("axis:{label}:{k}"), resp.rect);
             if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                 commit = true;
             }

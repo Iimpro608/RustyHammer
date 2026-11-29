@@ -49,6 +49,7 @@ mod sculpt;
 mod water;
 mod disp_stale;
 mod disp_make;
+mod disp_new;
 mod texture;
 mod tools;
 mod ui;
@@ -493,6 +494,7 @@ fn main() {
     sculpt::add(&mut app);
     water::add(&mut app);
     disp_make::add(&mut app);
+    disp_new::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));

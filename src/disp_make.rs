@@ -32,6 +32,13 @@ pub struct DispReq {
     /// [brush id, side index]; default: the faces selected with «Грани».
     #[serde(default)]
     pub faces: Option<Vec<[u64; 2]>>,
+    /// «Новый рельеф»: [x0, y0, x1, y1] and the height the drag started on; `on` arms or disarms the drawing.
+    #[serde(default)]
+    pub rect: Option<[f64; 4]>,
+    #[serde(default)]
+    pub at: Option<f64>,
+    #[serde(default)]
+    pub on: Option<bool>,
 }
 
 /// What the «Рельеф» block of the faces card shows.
@@ -147,7 +154,7 @@ fn num(v: f64) -> String {
 }
 
 /// A flat dispinfo block as Hammer and the generator write it.
-fn dispinfo(start: V3, normal: V3, power: u32, depth: usize, nl: &str) -> String {
+fn dispinfo(start: V3, normal: V3, power: u32, depth: usize, nl: &str, dist: Option<&[Vec<f64>]>) -> String {
     let n = (1usize << power) + 1;
     let t = "\t".repeat(depth);
     let rows = |name: &str, row: &str, count: usize| {
@@ -172,7 +179,17 @@ fn dispinfo(start: V3, normal: V3, power: u32, depth: usize, nl: &str) -> String
         s.push_str(&format!("{t}\t\"{k}\" \"{v}\"{nl}"));
     }
     s.push_str(&rows("normals", &rep(&nrm, n), n));
-    s.push_str(&rows("distances", &rep("0", n), n));
+    match dist {
+        Some(d) => {
+            s.push_str(&format!("{t}\tdistances{nl}{t}\t{{{nl}"));
+            for (r, row) in d.iter().enumerate() {
+                let v: Vec<String> = row.iter().map(|x| num(*x)).collect();
+                s.push_str(&format!("{t}\t\t\"row{r}\" \"{}\"{nl}", v.join(" ")));
+            }
+            s.push_str(&format!("{t}\t}}{nl}"));
+        }
+        None => s.push_str(&rows("distances", &rep("0", n), n)),
+    }
     s.push_str(&rows("offsets", &rep("0 0 0", n), n));
     s.push_str(&rows("offset_normals", &rep(&nrm, n), n));
     s.push_str(&rows("alphas", &rep("0", n), n));
@@ -196,6 +213,12 @@ fn side_index(text: &str, plane: &str) -> Option<usize> {
 }
 
 fn with_disp(text: &str, side: usize, power: u32) -> Result<String, String> {
+    with_disp_rows(text, side, power, None)
+}
+
+/// A displacement on side `side`, with these distances (rows along the face's second axis from the start corner)
+/// or flat.
+pub(crate) fn with_disp_rows(text: &str, side: usize, power: u32, dist: Option<&[Vec<f64>]>) -> Result<String, String> {
     let nl = nl_of(text);
     let (poly, normal) = face(text, side).ok_or("грань не читается")?;
     // the corner nearest −∞ on every axis, as the generator does (min x, min y on the ground): rows then run the
@@ -206,7 +229,7 @@ fn with_disp(text: &str, side: usize, power: u32) -> Result<String, String> {
     let spans = side_spans(&lines);
     let s = spans.get(side).ok_or("нет такой стороны")?;
     let depth = lines[s.start].len() - lines[s.start].trim_start_matches('\t').len() + 1;
-    let block = dispinfo(start, normal, power, depth, nl);
+    let block = dispinfo(start, normal, power, depth, nl, dist);
     let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
     out.insert(s.end, block);
     Ok(out.join(nl))
@@ -314,6 +337,7 @@ pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize, f64)> {
 pub fn op(world: &mut World, r: DispReq) -> ActionResult {
     match r.op.as_str() {
         "info" => Ok(info(world, &r)),
+        "draw" | "new" => crate::disp_new::op(world, &r),
         "make" => make(world, &r),
         "remove" => remove(world, &r),
         "sew" => sew(world, &r),

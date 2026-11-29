@@ -29,10 +29,11 @@ pub enum Kind {
     Room,
     Floor,
     Ceiling,
+    Opening,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling];
+    pub const ALL: [Kind; 5] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening];
 
     pub fn name(&self) -> &'static str {
         match self {
@@ -40,6 +41,7 @@ impl Kind {
             Kind::Room => "Комната",
             Kind::Floor => "Пол",
             Kind::Ceiling => "Потолок",
+            Kind::Opening => "Проём",
         }
     }
 }
@@ -119,6 +121,15 @@ pub struct BuildUi {
     /// The floor or ceiling tool would fill the room around this point on a click.
     pub fill_ok: Option<V2>,
     fill_at: Option<V2>,
+    /// The opening card: which ready opening, and its size.
+    pub op_kind: usize,
+    pub op_w: f64,
+    pub op_h: f64,
+    pub op_z0: f64,
+    pub op_arch: bool,
+    pub slide: Option<Slide>,
+    pub hover_op: Option<(u64, usize)>,
+    place: Option<HouseReq>,
     /// Working level: walls stand on this height instead of the ground.
     pub level: Option<f64>,
     pub draw: Option<Draw>,
@@ -154,6 +165,14 @@ impl Default for BuildUi {
             handles: Vec::new(),
             fill_ok: None,
             fill_at: None,
+            op_kind: 0,
+            op_w: OPENINGS[0].2,
+            op_h: OPENINGS[0].3,
+            op_z0: OPENINGS[0].4,
+            op_arch: OPENINGS[0].5,
+            slide: None,
+            hover_op: None,
+            place: None,
             level: None,
             draw: None,
             snap: None,
@@ -174,7 +193,7 @@ impl Default for BuildUi {
 impl BuildUi {
     /// Esc: drops the chain being drawn. False when there was nothing to drop.
     pub fn back(&mut self) -> bool {
-        if self.picking.take().is_some() || self.grab.take().is_some() {
+        if self.picking.take().is_some() || self.grab.take().is_some() || self.slide.take().is_some() {
             return true;
         }
         self.draw.take().is_some()
@@ -518,6 +537,20 @@ pub struct HouseReq {
     /// Stands on a storey: no foot into the ground.
     #[serde(default)]
     pub upper: Option<bool>,
+    /// Which opening of the wall (move_opening, remove_opening).
+    #[serde(default)]
+    pub idx: Option<usize>,
+    /// Centre of an opening along its wall from a.
+    #[serde(default)]
+    pub u: Option<f64>,
+    #[serde(default)]
+    pub w: Option<f64>,
+    #[serde(default)]
+    pub h: Option<f64>,
+    #[serde(default)]
+    pub z0: Option<f64>,
+    #[serde(default)]
+    pub arch: Option<bool>,
 }
 
 fn part_json(f: &Found) -> Value {
@@ -552,6 +585,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "hint": u.hint, "readout": u.readout, "error": u.error,
                 "grab": u.grab.as_ref().map(|g| json!({"ent": g.ent, "by": g.by})),
                 "handles": u.handles.iter().map(|(e, p)| json!({"ent": e, "px": p})).collect::<Vec<_>>(),
+                "slide": u.slide.as_ref().map(|s| json!({"ent": s.ent, "idx": s.idx, "at": s.at})), "hover_op": u.hover_op,
                 "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
             }))
         }
@@ -628,7 +662,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let ents = commit(world, "Стена", p)?;
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -637,6 +671,9 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             let label = match (r.op.as_str(), r.kind.as_deref()) {
                 ("room", _) => "Комната",
+                ("opening", _) => "Проём",
+                ("move_opening", _) => "Сдвинуть проём",
+                ("remove_opening", _) => "Заделать проём",
                 ("move_wall", _) => "Сдвинуть стену",
                 (_, Some("ceiling")) => "Потолок",
                 _ => "Пол",
@@ -777,6 +814,33 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             }
             plan(parts, &remove, add)
+        }
+        "opening" | "move_opening" | "remove_opening" => {
+            let e = r.ent.ok_or("ent")?;
+            let f = parts.iter().find(|f| f.ent == e).ok_or("нет такой стены")?;
+            let Part::Wall(w) = &f.built.part else { return Err("это не стена".into()) };
+            let mut w = w.clone();
+            match r.op.as_str() {
+                "opening" => {
+                    let id = r.kind.clone().unwrap_or_else(|| "door".into());
+                    let p = OPENINGS.iter().find(|p| p.0 == id).copied().unwrap_or(OPENINGS[0]);
+                    let o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5) };
+                    w.openings.push(o);
+                }
+                "move_opening" => {
+                    let i = r.idx.ok_or("idx")?;
+                    w.openings.get_mut(i).ok_or("нет такого проёма")?.at = r.u.ok_or("u")?;
+                }
+                _ => {
+                    let i = r.idx.ok_or("idx")?;
+                    if i >= w.openings.len() {
+                        return Err("нет такого проёма".into());
+                    }
+                    w.openings.remove(i);
+                }
+            }
+            w.openings.sort_by(|a, b| a.at.total_cmp(&b.at));
+            plan(parts, &[e], vec![Built { part: Part::Wall(w), group: f.built.group.clone() }])
         }
         other => Err(format!("no plan for {other}")),
     }
@@ -981,6 +1045,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         let mut u = world.resource_mut::<BuildUi>();
         u.draw = None;
         u.grab = None;
+        u.slide = None;
     }
     // right button: a click drops the chain, a press during a drag drops the drag
     if buttons.just_pressed(MouseButton::Right) {
@@ -1067,9 +1132,226 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     if kind == Kind::Wall {
         world.resource_mut::<GhostLines>().handles.clear();
         wall_frame(world, f, draw);
+    } else if kind == Kind::Opening {
+        opening_frame(world, f);
     } else {
         area_frame(world, f, kind, draw);
     }
+}
+
+// ------------------------------------------------------------------------------------------ openings
+
+/// Ready openings: (id kept in rh_part, card name, width, height, sill, arch).
+pub const OPENINGS: [(&str, &str, f64, f64, f64, bool); 4] = [
+    ("door", "Дверь", 56.0, 112.0, 0.0, false),
+    ("window", "Окно", 40.0, 48.0, 48.0, false),
+    ("arch", "Арка", 64.0, 120.0, 0.0, true),
+    ("gate", "Ворота", 128.0, 128.0, 0.0, true),
+];
+
+/// The built wall under the cursor: the nearest wall whose centre plane the ray crosses inside the wall,
+/// openings included, as (entity, wall, distance along it from a, height).
+fn wall_under(world: &World, ray: &Ray3d) -> Option<(u64, Wall, f64, f64)> {
+    let (o, d) = ray_src(ray);
+    let mut best: Option<(f64, u64, Wall, f64, f64)> = None;
+    for (e, w) in walls_of(&world.resource::<BuiltCache>().parts) {
+        let n = w.normal();
+        let den = d[0] * n[0] + d[1] * n[1];
+        if den.abs() < 1e-9 {
+            continue;
+        }
+        let t = ((w.a[0] - o[0]) * n[0] + (w.a[1] - o[1]) * n[1]) / den;
+        if t <= 0.0 || best.as_ref().is_some_and(|b| t >= b.0) {
+            continue;
+        }
+        let p = [o[0] + d[0] * t, o[1] + d[1] * t];
+        let z = o[2] + d[2] * t;
+        let u = dot2(sub2(p, w.a), w.dir());
+        if u >= 0.0 && u <= w.len() && z >= w.base && z <= w.top {
+            best = Some((t, e, w, u, z));
+        }
+    }
+    best.map(|b| (b.1, b.2, b.3, b.4))
+}
+
+/// The opening of `w` at (u, z), by index.
+fn opening_at(w: &Wall, u: f64, z: f64) -> Option<usize> {
+    w.openings.iter().position(|o| u >= o.u0() && u <= o.u1() && z >= w.base + o.z0 && z <= w.base + o.z0 + o.h)
+}
+
+fn snap_along(u: f64, grid: f64, free: bool) -> f64 {
+    let g = (grid / 2.0).max(1.0);
+    if free { u.round() } else { (u / g).round() * g }
+}
+
+/// An opening slid along its wall by the cursor.
+#[derive(Clone, Debug)]
+pub struct Slide {
+    pub ent: u64,
+    pub idx: usize,
+    /// Cursor offset from the opening's centre when it was taken.
+    pub du: f64,
+    pub at: f64,
+}
+
+fn opening_frame(world: &mut World, f: Frame) {
+    world.resource_mut::<GhostLines>().handles.clear();
+    world.resource_mut::<GhostLines>().marker = None;
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    let hit = match (f.ray, f.over_ui) {
+        (Some((_, r)), false) => wall_under(world, &r),
+        _ => None,
+    };
+    let slide = world.resource::<BuildUi>().slide.clone();
+    let (ow, oh, oz, oarch, okind) = {
+        let u = world.resource::<BuildUi>();
+        let p = OPENINGS[u.op_kind.min(OPENINGS.len() - 1)];
+        (u.op_w, u.op_h, u.op_z0, u.op_arch, (p.0.to_string(), p.1.to_string()))
+    };
+    // what a release or click would do
+    let mut hover: Option<(u64, usize)> = None;
+    let req: Option<HouseReq> = match (&slide, &hit) {
+        (Some(s), Some((e, w, u, _))) if *e == s.ent => {
+            let at = snap_along(u - s.du, f.grid, f.free).clamp(0.0, w.len());
+            let mut s2 = s.clone();
+            s2.at = at;
+            world.resource_mut::<BuildUi>().slide = Some(s2);
+            let moved = w.openings.get(s.idx).is_some_and(|o| (o.at - at).abs() >= 0.5);
+            moved.then(|| HouseReq { op: "move_opening".into(), ent: Some(s.ent), idx: Some(s.idx), u: Some(at), ..Default::default() })
+        }
+        (Some(_), _) => None,
+        (None, Some((e, w, u, z))) => match opening_at(w, *u, *z) {
+            Some(i) => {
+                hover = Some((*e, i));
+                None
+            }
+            None => {
+                let lim = w.t + geom::MIN_PIECE + ow / 2.0;
+                let at = snap_along(*u, f.grid, f.free);
+                let at = if w.len() > 2.0 * lim { at.clamp(lim, w.len() - lim) } else { w.len() / 2.0 };
+                Some(HouseReq { op: "opening".into(), ent: Some(*e), u: Some(at), kind: Some(okind.0.clone()), w: Some(ow), h: Some(oh), z0: Some(oz), arch: Some(oarch), ..Default::default() })
+            }
+        },
+        (None, None) => None,
+    };
+    let key = format!("open|{req:?}|{hover:?}|{}", world.resource::<BuiltCache>().rev);
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        match &req {
+            Some(r) => match op_plan(world, r) {
+                Ok(p) => show_ghost_lines(world, &p),
+                Err(e) => {
+                    clear_ghost(world);
+                    error = Some(e);
+                }
+            },
+            None => {
+                clear_ghost(world);
+                // the hovered opening outlined
+                if let Some((e, i)) = hover {
+                    if let Some((_, w)) = walls_of(&world.resource::<BuiltCache>().parts).into_iter().find(|x| x.0 == e) {
+                        world.resource_mut::<GhostLines>().lines = opening_outline(&w, i);
+                    }
+                }
+            }
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = match (&req, &hit) {
+            (Some(r), Some((_, w, _, _))) => r.u.map(|at| {
+                let o_w = if r.op == "move_opening" { w.openings.get(r.idx.unwrap_or(0)).map(|o| o.w).unwrap_or(ow) } else { ow };
+                let left = at - o_w / 2.0;
+                let right = w.len() - at - o_w / 2.0;
+                format!("слева {} · справа {}", fmt_len(left.max(0.0)), fmt_len(right.max(0.0)))
+            }),
+            _ => None,
+        };
+        u.hover_op = hover;
+        u.hint = if slide.is_some() {
+            "отпустите — поставить проём здесь · ПКМ — отмена".into()
+        } else if hover.is_some() {
+            "тяните — сдвинуть проём вдоль стены · Delete — заделать".into()
+        } else if hit.is_some() {
+            format!("щелчок — {} здесь · Ctrl — без привязки", okind.1.to_lowercase())
+        } else {
+            "наведите на построенную стену · Esc — выйти".into()
+        };
+    }
+    if keys.just_pressed(KeyCode::Delete) && slide.is_none() {
+        if let Some((e, i)) = hover {
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "remove_opening".into(), ent: Some(e), idx: Some(i), ..Default::default() }));
+        }
+    }
+    if f.left_down {
+        if let (Some((e, i)), Some((_, w, u, _))) = (hover, &hit) {
+            let at = w.openings[i].at;
+            world.resource_mut::<BuildUi>().slide = Some(Slide { ent: e, idx: i, du: u - at, at });
+            return;
+        }
+        world.resource_mut::<BuildUi>().place = req.clone().filter(|r| r.op == "opening");
+    }
+    if f.left_up {
+        let blocked = world.resource::<BuildUi>().error.is_some();
+        if world.resource_mut::<BuildUi>().slide.take().is_some() {
+            if let Some(r) = req.filter(|r| r.op == "move_opening" && !blocked) {
+                world.resource_mut::<Actions>().push(Action::House(r));
+            }
+            return;
+        }
+        let placed = world.resource_mut::<BuildUi>().place.take();
+        if let (Some(r), false) = (placed, blocked) {
+            world.resource_mut::<Actions>().push(Action::House(r));
+        }
+    }
+}
+
+/// Edges of an opening on both faces of its wall.
+fn opening_outline(w: &Wall, i: usize) -> Vec<(Vec3, Vec3)> {
+    let Some(o) = w.openings.get(i) else { return vec![] };
+    let d = w.dir();
+    let n = w.normal();
+    let mut out = Vec::new();
+    for s in [-0.5, 0.5] {
+        let off = mul2(n, s * w.t + s * 0.6);
+        let p = |u: f64, z: f64| {
+            let q = add2(add2(w.a, mul2(d, u)), off);
+            Vec3::from_array(to_bevy([q[0], q[1], z]))
+        };
+        let (z0, z1) = (w.base + o.z0, w.base + o.z0 + o.h);
+        let c = [p(o.u0(), z0), p(o.u1(), z0), p(o.u1(), z1), p(o.u0(), z1)];
+        for k in 0..4 {
+            out.push((c[k], c[(k + 1) % 4]));
+        }
+    }
+    out
+}
+
+/// Ghost of a plan as outlines of the parts it writes (not of the neighbours redrawn for joints): the
+/// wall it changes is still drawn, so a mesh over it would flicker.
+fn show_ghost_lines(world: &mut World, p: &Plan) {
+    clear_ghost(world);
+    let mut lines = Vec::new();
+    let mut n = 0u64;
+    for (_, pieces) in &p.add[..p.add.len() - p.neighbours] {
+        for s in pieces {
+            let (_, t) = geom::solid_text(s, "
+", &mut || {
+                n += 1;
+                n
+            });
+            if let Some(solid) = crate::brushedit::parse(&t) {
+                for f in crate::brush::solid_faces(&solid).0 {
+                    for i in 0..f.verts.len() {
+                        lines.push((Vec3::from_array(to_bevy(f.verts[i])), Vec3::from_array(to_bevy(f.verts[(i + 1) % f.verts.len()]))));
+                    }
+                }
+            }
+        }
+    }
+    world.resource_mut::<GhostLines>().lines = lines;
 }
 
 /// Base and top of what a press starts: the working level, the wall snapped to, or the ground.

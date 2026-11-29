@@ -50,10 +50,27 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - «Этаж выше» sets the working level to the last top. Walls and rooms on a level stand on it (bottom = base, no foot into the ground), and walls of different storeys do not joint with each other.
 - New ops: `room`, `slab` (kind floor/ceiling; a,b or at), `move_wall` (ent, by). `info` also returns handles, grab and fill.
 
+**Item 3, «Проём»:**
+- Ready sizes:
+  - Дверь 56×112;
+  - Окно 40×48 at 48 above the floor;
+  - Арка 64×120 with a round top;
+  - Ворота 128×128 with a round top.
+- On the card: width, height and «от пола», each with chips, and «Полукруглый верх».
+- Hovering a built wall: the cursor's ray meets the wall's centre plane, so a hole already in the wall counts too. The ghost (the wall's new pieces as outlines) slides along the wall on half the grid (Ctrl = free), kept clear of the corners. The readout gives the distance left and right.
+- A click cuts the opening: the wall is made again from piers, a sill or threshold, and a lintel. An arch gets wedges whose bottoms are chord planes. The neighbours' joints are made again in the same step.
+- Hovering an opening outlines it. Dragging slides it along the wall. Delete fills it in, and the wall goes back to one brush when nothing is left in it.
+- Ops: `opening` (ent, u, kind door/window/arch/gate, w, h, z0, arch), `move_opening` (ent, idx, u), `remove_opening` (ent, idx).
+- Door and window leaves as models are not placed yet. Models from the catalogue that would fit:
+  - doors: `models/batrexus/gothic/g2/static/door_nw_poor_01.mdl`, `door_nw_normal_01.mdl` (anim/ versions too), `models/batrexus/gothic/g1/static/door_wooden.mdl`, `models/skyrimznalecc/farmhousedoor.mdl`;
+  - windows: `models/batrexus/gothic/g2/static/nw_city_window_wood_out_01.mdl` / `_in_01`;
+  - gates: `models/niridious/props/wood/palisade/palisade_gate_door_close.mdl`, `models/props_farm/s_barn_door_left/right.mdl`.
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
 - `scripts/checks/h2_room.py [1.0|1.5]`: 23 input checks pass at both scales: room, undo/redo, arrow move and undo, shared wall, right click, L-shaped floor and ceiling fill, a refused duplicate, a storey, save and reopen. vbsp++ on its map (24 parts): exit 0, no problems.
+- `scripts/checks/h3_open.py [1.0|1.5]`: 12 input checks at both scales: door, window, ghost sliding, near a corner, drag, undo/redo, Delete, arch, save and reopen. vbsp++ on its map: exit 0, no problems.
 - `scripts/checks/h_replay.py`: on a sandbox copy of Widows Field (WF_EDIT_* in sbhouse), build a room and a wall, save through edits.py, then replay with owner_edits.apply_text. Result: 7 add_solid records, each with rh_part in its entity; 7704 brushes, the same as the saved copy; nothing stale; the replayed map opens with the same 7 parts.
 - `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
 - Unit tests in `build::geom` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
@@ -61,7 +78,6 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 ## Not yet / known limits
 
-- Openings are in the geometry and the key (doors, windows and arches split into convex pieces, unit-tested), but have no tool yet. That is item 3.
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
 - The thumbnail of milbeams003 in the card stays dark; it shows correctly in the 3D view.
 - New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_level_up`, `build_level_down`.

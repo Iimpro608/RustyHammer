@@ -1288,7 +1288,9 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         ui.label(format!("Всего вещей: {} · от генератора {} · моих: добавлено {}, изменено {}, удалено {}", st.total, st.generated, st.added, st.changed, st.removed));
         ui.horizontal(|ui| {
             for (k, t) in ["По видам", "По моделям", "По меткам", "По местам", "Мои правки"].iter().enumerate() {
-                if ui.selectable_label(u.extra.stats_tab == k, *t).clicked() {
+                let r = ui.selectable_label(u.extra.stats_tab == k, *t);
+                theme::mark(ui.ctx(), format!("stats:tab:{k}"), r.rect);
+                if r.clicked() {
                     u.extra.stats_tab = k;
                 }
             }
@@ -1297,6 +1299,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         ui.label(theme::faint("Щелчок по строке — показать все на карте"));
         let row = |ui: &mut egui::Ui, name: &str, n: usize, extra: Option<String>| -> bool {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+            theme::mark(ui.ctx(), format!("stats:row:{name}"), rect);
             if resp.hovered() {
                 ui.painter().rect_filled(rect, 3, SURFACE_HI);
             }
@@ -1509,6 +1512,7 @@ enum PalItem {
     Setting(&'static str),
     Model(String),
     Thing(u64),
+    Structure(String),
 }
 
 const SETTING_WORDS: &[(&str, &str)] = &[
@@ -1583,6 +1587,11 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
             }
         }
         if let Some(cat) = cx.cat {
+            for n in cat.structures.keys() {
+                if let Some(s) = score(&q, n, "постройка браши здание имя") {
+                    items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
+                }
+            }
             let qs = pal.query.trim().to_lowercase();
             if qs.chars().count() >= 2 {
                 if pal.models.0 != qs {
@@ -1648,6 +1657,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
                     PalItem::Cmd(c) => u.extra.cmds.push(c),
                     PalItem::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
                     PalItem::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
+                    PalItem::Structure(n) => cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "select_named".into(), name: Some(n), ..Default::default() })),
                     PalItem::Setting(l) => {
                         if l.contains("Hammer") {
                             u.extra.keys_open = true;

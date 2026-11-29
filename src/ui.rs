@@ -2137,6 +2137,7 @@ fn ui_system(
                 theme::mark(ui.ctx(), "exit:discard", b.rect);
                 if b.clicked() {
                     crate::wlog!("выход без сохранения");
+                    actions.discard_on_exit = true;
                     exit.write(AppExit::Success);
                 }
                 let b = ui.button("Отмена");

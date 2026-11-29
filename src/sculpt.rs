@@ -135,6 +135,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.last = None;
         s.dabs = 0;
         world.resource_mut::<Terrain>().busy = true;
+        let _s = info_span!("sculpt_start").entered();
     }
     let (Some(c), Some(under)) = (at, under) else { return };
     let now = Instant::now();
@@ -149,6 +150,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
 
 /// One frame of the brush at `c` (Source space, on patch `under`) over `dt` seconds.
 pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
+    let _s = info_span!("sculpt_dab").entered();
     let ui = world.resource::<UiState>().terrain.clone();
     let r = ui.radius as f64;
     let s = ui.strength as f64;
@@ -254,6 +256,7 @@ fn covered(t: &Terrain, surf: &[usize], pi: usize, v: V3, brush_z: f64) -> bool 
 
 /// Writes the touched patches into their brushes as one step of the current stroke.
 fn write(world: &mut World, touched: &BTreeSet<usize>) {
+    let _s = info_span!("sculpt_write", n = touched.len()).entered();
     let id = world.resource::<Stroke>().id;
     let mut by_solid: HashMap<u64, Vec<usize>> = HashMap::new();
     {

@@ -2,7 +2,7 @@
 //! removed or added are written anew, and brushes are spliced in and out of their blocks, so an unedited
 //! file saves byte for byte and an edited one differs only in the touched blocks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -171,11 +171,10 @@ pub struct Doc {
     solids: BTreeMap<u64, SolidSlot>,
     /// Byte offset of the world block's closing brace, where added world brushes go.
     world_close: Option<usize>,
-    /// `is_dirty` cached until the next change: 0 unknown, 1 clean, 2 dirty. Comparing every
-    /// entity and brush each frame cost ~10 ms on the big map.
-    dirty: std::sync::atomic::AtomicU8,
-    /// Changed brushes counted, cached the same way; `usize::MAX` is unknown.
-    solid_changes: std::sync::atomic::AtomicUsize,
+    /// Entities and brushes that differ from the file, kept up to date by every change: comparing
+    /// the whole map each frame cost ~10 ms on the big one.
+    ch_ents: BTreeSet<u64>,
+    ch_solids: BTreeSet<u64>,
     /// Different for every Doc made in this run, so a per-brush cache never mixes two documents.
     pub epoch: u64,
 }
@@ -374,7 +373,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, dirty: Default::default(), solid_changes: std::sync::atomic::AtomicUsize::new(usize::MAX), epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -416,7 +415,18 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
-        self.touch();
+        let r = self.put_inner(id, ent);
+        if let Some(s) = self.slots.get(&id) {
+            if s.orig != s.cur {
+                self.ch_ents.insert(id);
+            } else {
+                self.ch_ents.remove(&id);
+            }
+        }
+        r
+    }
+
+    fn put_inner(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
         // a VMF string has no escapes: a quote or a line break would end it early and break the file
         if let Some(e) = &ent {
             if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
@@ -505,16 +515,19 @@ impl Doc {
 
     /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
-        self.touch();
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
         s.cur = text;
         s.ver += 1;
+        if s.orig != s.cur {
+            self.ch_solids.insert(id);
+        } else {
+            self.ch_solids.remove(&id);
+        }
         Ok(())
     }
 
     /// A new brush; its text must carry `id`. A new brush entity takes its id from the owner.
     pub fn add_solid(&mut self, id: u64, text: String, owner: SolidOwner) -> Result<(), String> {
-        self.touch();
         if self.solids.contains_key(&id) || self.slots.contains_key(&id) {
             return Err(format!("id {id} is taken"));
         }
@@ -523,16 +536,17 @@ impl Doc {
         }
         self.next_id = self.next_id.max(id + 1);
         self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
+        self.ch_solids.insert(id);
         Ok(())
     }
 
     /// Brushes that differ from the file.
     pub fn changed_solids(&self) -> Vec<u64> {
-        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, _)| *id).collect()
+        self.ch_solids.iter().copied().collect()
     }
 
     pub fn solid_states(&self) -> Vec<SolidState> {
-        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, s)| (*id, s.cur.clone(), s.owner.clone())).collect()
+        self.ch_solids.iter().filter_map(|id| self.solids.get(id).map(|s| (*id, s.cur.clone(), s.owner.clone()))).collect()
     }
 
     pub fn restore_solids(&mut self, states: &[SolidState]) -> Result<(), String> {
@@ -551,39 +565,22 @@ impl Doc {
     }
 
     pub fn changed_ids(&self) -> Vec<u64> {
-        self.order.iter().copied().filter(|id| {
-            let s = &self.slots[id];
-            s.orig != s.cur
-        }).collect()
+        if self.ch_ents.is_empty() {
+            return Vec::new();
+        }
+        self.order.iter().copied().filter(|id| self.ch_ents.contains(id)).collect()
     }
 
     pub fn is_dirty(&self) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.dirty.load(Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                let d = self.slots.values().any(|s| s.orig != s.cur) || self.solids.values().any(|s| s.orig != s.cur);
-                self.dirty.store(if d { 2 } else { 1 }, Relaxed);
-                d
-            }
-        }
-    }
-
-    fn touch(&mut self) {
-        *self.dirty.get_mut() = 0;
-        *self.solid_changes.get_mut() = usize::MAX;
+        !self.ch_ents.is_empty() || !self.ch_solids.is_empty()
     }
 
     pub fn changed_solid_count(&self) -> usize {
-        use std::sync::atomic::Ordering::Relaxed;
-        let n = self.solid_changes.load(Relaxed);
-        if n != usize::MAX {
-            return n;
-        }
-        let n = self.solids.values().filter(|s| s.orig != s.cur).count();
-        self.solid_changes.store(n, Relaxed);
-        n
+        self.ch_solids.len()
+    }
+
+    pub fn changed_ent_count(&self) -> usize {
+        self.ch_ents.len()
     }
 
     fn ent_text(&self, e: &Ent) -> String {

@@ -1049,8 +1049,8 @@ fn status(world: &mut World) -> Value {
         v["file"] = json!(ed.doc.path.display().to_string());
         v["unsaved"] = json!(ed.needs_save());
         v["unrecorded"] = json!(ed.unrecorded);
-        v["changed_entities"] = json!(ed.doc.changed_ids().len());
-        v["changed_brushes"] = json!(ed.doc.changed_solids().len());
+        v["changed_entities"] = json!(ed.doc.changed_ent_count());
+        v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
         v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());

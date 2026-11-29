@@ -307,6 +307,24 @@ def main():
                                 'max_frame_move': p_move.get('ms_max'), 'max_frame_undo': p_undo.get('ms_max'), 'max_frame_redo': p_redo.get('ms_max')}
             print('99 brushes', RES['brushes99'], flush=True)
             e.call(cmd='undo')
+        if want('stroke'):
+            # «Рельеф», raise brush: a 90-frame drag over the forest camp seen from above
+            e.call(cmd='settings', set={'tour_done': True})
+            e.call(cmd='teleport', name='camp_b_o0')
+            pos = e.st()['camera']['pos']
+            e.call(cmd='camera', pos=[pos[0], pos[1], pos[2] + 600], ang=[70, 0])
+            e.call(cmd='tool', name='terrain')
+            e.frames(10)
+            steps = [{'move': [700, 600]}, {'press': 'left'}] + [{'move': [700 + i * 3, 600 + i % 30]} for i in range(90)] + [{'release': 'left'}, {'wait': 30}]
+            e.perf()
+            e.inp(steps)
+            wait(e, lambda s: s.get('input_pending') == 0, 120, 0.1)
+            p = e.perf()
+            t_undo, _ = timed(e, cmd='undo')
+            e.frames(20)
+            RES['stroke'] = {'frames': summary(p), 'undo_ms': t_undo, 'undo_max_frame': e.perf().get('ms_max')}
+            e.call(cmd='tool', name='select')
+            print('stroke', RES['stroke'], flush=True)
         if want('save'):
             ents = e.call(cmd='list', limit=1)
             first = (ents.get('entities') or ents.get('items') or [None])[0] if isinstance(ents, dict) else (ents[0] if ents else None)

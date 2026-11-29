@@ -999,6 +999,9 @@ fn status(world: &mut World) -> Value {
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
     v["minimap"] = world.resource::<crate::minimap::Minimap>().json();
+    if let Some(l) = world.get_resource::<crate::lit::Lit>() {
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error});
+    }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
     }

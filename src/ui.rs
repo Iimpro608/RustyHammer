@@ -9,6 +9,9 @@ mod handles;
 mod more;
 mod ortho;
 mod overlay;
+pub(crate) mod explain;
+mod files_win;
+mod start;
 pub(crate) mod theme;
 mod windows;
 
@@ -164,6 +167,18 @@ fn help_flag() -> std::path::PathBuf {
     catalog::cache_dir().join("help_seen")
 }
 
+/// «Как пользоваться» opens by itself on the very first start only, however it is then closed
+/// (button, Esc, or replaced by the tour).
+fn help_first_time() -> bool {
+    let f = help_flag();
+    if f.exists() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(catalog::cache_dir());
+    let _ = std::fs::write(f, "1");
+    true
+}
+
 impl UiState {
     fn new() -> Self {
         Self {
@@ -182,7 +197,7 @@ impl UiState {
             more_open: false,
             was_placing: false,
             strip_closed: HashSet::new(),
-            help: !help_flag().exists(),
+            help: help_first_time(),
             confirm_exit: false,
             light_color: [255, 200, 140],
             light_brightness: 200.0,
@@ -217,9 +232,18 @@ pub fn add(app: &mut App) {
         .insert_resource(UiState::new())
         .init_resource::<Finder>()
         .init_resource::<Problems>()
-        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update, viewport_input, extra::run_cmds).chain().before(actions::run_actions))
+        .init_resource::<explain::Explain>()
+        .add_systems(Update, explain::hover.after(actions::run_actions))
+        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, ui_system);
+        .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
+        .add_systems(Update, files_win::refresh.after(actions::run_actions));
+}
+
+/// Clicks in the view mean something only while a map is open, not on the start screen.
+fn map_open(ed: Option<Res<crate::editor::Editor>>, s: Res<crate::app::Session>) -> bool {
+    ed.is_some() && !s.start
 }
 
 /// Text search over an entity: id, class, model, targetname.
@@ -888,6 +912,7 @@ fn viewport_input(world: &mut World) {
 /// under it. The list of everything there opens by itself only for stacked markers (lights, sounds and
 /// the like on one spot); for models it opens from the right-click menu, «Что здесь…».
 fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
+    world.resource_mut::<explain::Explain>().note = None;
     let (cands, markers) = overlay::candidates_split(world, p, Some(r));
     let zoom = world.resource::<UiState>().zoom.max(0.1);
     let at = egui::pos2(p.x / zoom, p.y / zoom);
@@ -902,6 +927,7 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
         if crate::brushes::click(world, r.origin, *r.direction, shift, ctrl) {
             return;
         }
+        explain::missed(world, r);
         if !shift {
             world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
         }
@@ -1193,6 +1219,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
+    (mut session, paths, explain): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1278,11 +1305,13 @@ fn ui_system(
     let top_r = egui::Panel::top("top").exact_size(38.0).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 0))).show(&mut root, |ui| {
         ui.horizontal_centered(|ui| {
             let name = ed.as_ref().map(|e| e.doc.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
+            let logo = ui.add(egui::Image::new((start::emblem(ui.ctx(), true, 22.0), egui::vec2(22.0, 22.0)))).on_hover_text(crate::app::NAME);
+            theme::mark(ui.ctx(), "top:emblem", logo.rect);
             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
             ui.label(egui::RichText::new(name).strong());
-            let note = if unrecorded { "правки не записаны" } else if dirty { "не сохранено" } else if ready { "сохранено" } else { "" };
-            let (nr, _) = ui.allocate_exact_size(egui::vec2(96.0, 20.0), egui::Sense::hover());
+            let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
+            let (nr, _) = ui.allocate_exact_size(egui::vec2(150.0, 20.0), egui::Sense::hover());
             ui.painter().text(nr.left_center(), egui::Align2::LEFT_CENTER, note, egui::FontId::proportional(12.0), theme::TEXT_FAINT);
             ui.add_space(4.0);
             let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
@@ -1295,6 +1324,7 @@ fn ui_system(
             // switches inside these menus are flipped several at a time: only a click outside or Esc closes them
             let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
+            start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
                 for (key, _, _) in &places.0 {
                     if ui.button(crate::place_label(key)).clicked() {
@@ -1482,7 +1512,7 @@ fn ui_system(
             if let Some(j) = actions.job_label() {
                 ui.spinner();
                 ui.label(theme::dim(j));
-            } else {
+            } else if explain.note.is_none() {
                 let (name, hint) = u.tool.hint();
                 ui.label(egui::RichText::new(name).size(12.5));
                 let smart = extra::hint(u, sel.ids.len(), finder.active(), &settings);
@@ -1498,12 +1528,14 @@ fn ui_system(
                 if let Some(port) = cli.control_port {
                     ui.label(theme::faint(format!("порт {port}")));
                 }
+                start::mode_badge(ui, &session);
                 if has_sel {
                     ui.label(theme::dim(format!("выбрано {}", sel.ids.len())));
                 }
                 if let Some(m) = &actions.last_ui {
                     ui.label(egui::RichText::new(m).color(theme::ACCENT).size(12.5));
                 }
+                explain::status(ui, &u.icons, &explain, &mut actions);
             });
         });
     });
@@ -1954,11 +1986,6 @@ fn ui_system(
         if windows::help(&ctx, u, ed.as_deref(), &ents, &settings) {
             u.help = false;
         }
-        if !u.help {
-            // shown by itself only until the first time it is closed
-            let _ = std::fs::create_dir_all(catalog::cache_dir());
-            let _ = std::fs::write(help_flag(), "1");
-        }
     }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
         let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
@@ -2003,22 +2030,37 @@ fn ui_system(
     extra::keys_window(&ctx, u, &mut settings);
     extra::tour(&ctx, u, &mut settings);
     if u.confirm_exit {
-        egui::Window::new("Выйти?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
+        egui::Modal::new(egui::Id::new("confirm_exit")).show(&ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(egui::RichText::new("Выйти?").strong().size(16.0));
             ui.label("Есть несохранённые изменения.");
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Сохранить и выйти").clicked() {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Сохранить и выйти").color(theme::ACCENT)));
+                theme::mark(ui.ctx(), "exit:save", b.rect);
+                if b.clicked() {
+                    crate::wlog!("выход: сохранить и выйти");
                     actions.push(Action::Save { path: None });
                     actions.quit_after_save = true;
                     u.confirm_exit = false;
                 }
-                if ui.button("Выйти без сохранения").clicked() {
+                let b = ui.button("Выйти без сохранения");
+                theme::mark(ui.ctx(), "exit:discard", b.rect);
+                if b.clicked() {
+                    crate::wlog!("выход без сохранения");
                     exit.write(AppExit::Success);
                 }
-                if ui.button("Отмена").clicked() {
+                let b = ui.button("Отмена");
+                theme::mark(ui.ctx(), "exit:cancel", b.rect);
+                if b.clicked() {
                     u.confirm_exit = false;
                 }
             });
         });
+        // a click beside the question does not answer it; Esc is «Отмена»
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            u.confirm_exit = false;
+        }
     }
 
     // what is on screen, for the `ui` command
@@ -2082,7 +2124,8 @@ fn ui_system(
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
     }
-    u.typing = ctx.text_edit_focused();
+    // a question on screen takes the keys: no hotkey reaches the map behind it
+    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some();
     Ok(())
 }
 

@@ -336,19 +336,31 @@ pub fn panel(
         ui.label(theme::dim("Каталог появится после загрузки карты."));
         return;
     };
+    let mut retry = false;
     match &cat.state {
         LoadState::Exporting(_, t) => {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(theme::dim(format!("Собираю каталог моделей… {:.0} с", t.elapsed().as_secs_f32())));
             });
+            if cat.first_build {
+                ui.label(theme::faint("Первый запуск: программа просматривает модели игры и пакетов. Обычно это меньше минуты, потом каталог открывается сразу."));
+            }
             return;
         }
         LoadState::Failed(e) => {
-            ui.colored_label(theme::ERROR, format!("Каталог не собран: {}", crate::log::ru(e)));
-            return;
+            ui.colored_label(theme::ERROR, crate::catalog::failure_text(e));
+            let r = ui.button("Повторить");
+            theme::mark(ui.ctx(), "browser:retry", r.rect);
+            retry = r.clicked();
         }
         LoadState::Ready => {}
+    }
+    if retry {
+        cat.start_export();
+    }
+    if !cat.ready() {
+        return;
     }
 
     if u.simple {

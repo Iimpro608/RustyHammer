@@ -41,7 +41,7 @@ pub struct MaskMaterial {
 
 impl Material for MaskMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://wfedit/outline_mask.wgsl".into()
+        concat!("embedded://", env!("CARGO_CRATE_NAME"), "/outline_mask.wgsl").into()
     }
     fn enable_prepass() -> bool {
         false
@@ -75,7 +75,7 @@ pub struct EdgeMaterial {
 
 impl UiMaterial for EdgeMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://wfedit/outline_edge.wgsl".into()
+        concat!("embedded://", env!("CARGO_CRATE_NAME"), "/outline_edge.wgsl").into()
     }
 }
 

@@ -1,8 +1,11 @@
 [package]
-name = "wfedit"
-version = "0.1.0"
+name = "rusty-hammer"
+version = "0.9.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "Rusty Hammer: a map editor for Source engine maps (VMF)"
+homepage = "https://github.com/Iimpro608"
+build = "build.rs"
 
 [dependencies]
 bevy = { version = "0.19.1", features = ["wav", "mp3"] }
@@ -19,6 +22,8 @@ serde_json = "1"
 resvg = { version = "0.45", default-features = false }
 rodio = { version = "0.22", default-features = false }
 lzma-rs = "0.3"
+rfd = { version = "0.15", default-features = false }
+winit = { version = "0.30", default-features = false }
 
 [profile.dev]
 opt-level = 1

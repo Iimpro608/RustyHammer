@@ -167,3 +167,17 @@ act_eyedrop                 14  Пипетка: взять вид грани
 act_fit                     14  Текстура по размеру грани
 act_align_world             14  Текстура по осям мира
 act_align_face              14  Текстура в плоскости грани
+file_open                   18  Открыть карту
+file_save_as                18  Сохранить как
+file_version                18  Сохранить версию (имя_v012.vmf)
+file_close                  18  Закрыть карту
+file_backups                18  Резервные копии и автокопии
+file_export                 18  Выбранное — в отдельный VMF
+file_import                 18  Вставить карту VMF группой
+app_project                 18  Проект: игра, контент, инструменты
+app_about                   18  О программе
+ui_folder                   14  Папка
+ui_game                     14  Игра, найденная в Steam
+ui_up                       14  Выше в списке
+ui_down                     14  Ниже в списке
+ui_locked                   14  Нельзя выбрать или изменить

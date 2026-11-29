@@ -112,7 +112,12 @@ pub fn where_find(world: &mut World, q: WhereQuery, step: Option<i64>, select_al
                 let ed = world.resource::<Editor>();
                 let ents = world.resource::<Ents>();
                 ids.retain(|id| ed.doc.get(*id).is_some_and(|e| expr_match(x, *id, e, ents)));
-                label.push(q.expr.clone().unwrap_or_default());
+                let raw = q.expr.clone().unwrap_or_default();
+                label.push(match raw.replace(' ', "").as_str() {
+                    "mine=true" => "мои правки".to_string(),
+                    "mine=false" => "не тронуто мной".to_string(),
+                    _ => raw,
+                });
             }
             if let Some(t) = &q.tag {
                 label.push(crate::tagger::label(t));

@@ -31,6 +31,9 @@ def frame(sec=4):
 try:
     e.wait_loaded()
     e.settle(30)
+    if e.ui().get('tour'):
+        e.key('Escape')
+    e.full()
     r = None
     for _ in range(30):
         r = e.rect('light:mode')

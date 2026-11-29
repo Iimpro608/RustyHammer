@@ -124,7 +124,8 @@ class Ed:
             pass
         if self.proc.poll() is None:
             self.proc.kill()
-            self.proc.wait(10)
+            # a loaded machine can take a while to tear the process down; the port stays held until then
+            self.proc.wait(60)
 
 
 FAILS = []

@@ -25,7 +25,12 @@ def lumps(bsp):
 
 def area_at(place, want_disp):
     """An area build at one of the map's places, picked through the «Места» menu: what was cut, sealed and compiled."""
-    e.click('menu:Места', frames=6)
+    for _ in range(4):
+        if e.rect(f'place:{place}'):
+            break
+        if not e.ui().get('popup_open'):
+            e.click('menu:Места', frames=6)
+        e.settle(6)
     if not e.rect(f'place:{place}'):
         check(False, f'{place}: not in the «Места» menu')
         e.key('Escape', frames=4)
@@ -156,6 +161,7 @@ try:
     e.key('F9', frames=8)
     check(bs()['dialog'], 'F9 opens the dialog')
     e.key('Escape', frames=6)
+    check(not bs()['dialog'], 'Esc closes the dialog')
     for place, disp in (('field_o0', True), ('hamlet_street', False), ('crypt_hall_mid', False)):
         area_at(place, disp)
 

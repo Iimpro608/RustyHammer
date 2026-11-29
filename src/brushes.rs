@@ -60,6 +60,11 @@ impl Info {
     }
 }
 
+/// Records that hold a list of brushes (a moved structure, a separate model), forgotten brush by brush.
+fn keyed(op: &str) -> bool {
+    matches!(op, "move_structure" | "to_entity")
+}
+
 /// A brush record of the edits file that found nothing in this generation.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Stale {
@@ -1045,7 +1050,7 @@ fn refresh_view(world: &mut World) {
             }
         } else if st.op == "water_level" {
             "уровень воды не применён: этой воды больше нет на её месте (правка хранится)".to_string()
-        } else if st.op == "move_structure" {
+        } else if keyed(&st.op) {
             format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
         } else {
             format!("браш не найден ({})", match st.op.as_str() {
@@ -1626,7 +1631,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "stale_forget" => {
             let rec = r.rec.ok_or("rec")?;
             let st = world.resource::<Brushes>().stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
-            let keys = if st.op == "move_structure" { st.missing.iter().map(|m| format!("{rec}:{}", m.hash)).collect() } else { vec![rec.clone()] };
+            let keys = if keyed(&st.op) { st.missing.iter().map(|m| format!("{rec}:{}", m.hash)).collect() } else { vec![rec.clone()] };
             editor::queue_forget(world, "Забыть правку браша", keys, false);
             world.resource_mut::<Brushes>().rev += 1;
             info(world)
@@ -1671,7 +1676,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                             None => None,
                         };
                         solids.push((c, new, o.clone()));
-                        forget.push(if st.op == "move_structure" { format!("{rec}:{}", miss.hash) } else { rec.clone() });
+                        forget.push(if keyed(&st.op) { format!("{rec}:{}", miss.hash) } else { rec.clone() });
                     }
                 }
             }

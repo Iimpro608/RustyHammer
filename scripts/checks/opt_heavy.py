@@ -62,6 +62,9 @@ try:
     ed.click('opt:heat', frames=6)
     r5 = ed.call(cmd='opt', op='wait', top=1)
     check(not r5.get('heat') and r5.get('heat_meshes') == 0, 'heat map off by its checkbox')
+
+    ed.inp({'move': [ed.rect('opt:win')[0] + 40, ed.rect('opt:win')[1] + 40]}, {'key': 'Escape'}, frames=6)
+    check(ed.rect('opt:win') is None, 'Esc closes the window')
 finally:
     ed.stop()
 done()

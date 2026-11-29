@@ -1044,18 +1044,52 @@ fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
         .collect()
 }
 
-/// Moved things land on the surface under their new place; turning and sizing are left as they are.
+/// How far below a point the surface is (brushes, terrain and other things), looking down from a
+/// little above it so that crowns and roofs overhead are not taken for the ground.
+fn surface_below(world: &World, at: Vec3, skip: &HashSet<u64>, with_things: bool) -> Option<f32> {
+    let from = at + Vec3::Y * 64.0;
+    editor::cast(world, from, Vec3::NEG_Y, skip, with_things).map(|h| from.y - h.t).or_else(|| {
+        // the ground rose more than that over the move
+        let top = at + Vec3::Y * 4000.0;
+        editor::cast(world, top, Vec3::NEG_Y, skip, false).map(|h| top.y - h.t)
+    })
+}
+
+/// How high above the surface under it a thing stands now, map units; none when nothing is under it.
+pub(crate) fn height_above(world: &World, id: u64, skip: &HashSet<u64>) -> Option<f32> {
+    let p = world.resource::<Ents>().pick.get(&id)?;
+    let bottom = Vec3::new((p.lo.x + p.hi.x) * 0.5, p.lo.y, (p.lo.z + p.hi.z) * 0.5);
+    let from = bottom + Vec3::Y * 2.0;
+    editor::cast(world, from, Vec3::NEG_Y, skip, true).map(|h| h.t - 2.0)
+}
+
+/// Raised above this, a thing keeps its height over the surface when moved; below it, it rests on it.
+pub(crate) const RESTING: f32 = 8.0;
+
+/// Moved things land on the surface under their new place, and a thing that was raised keeps its height
+/// above that surface; turning and sizing are left as they are.
 fn surface_snap(world: &mut World, items: &mut [TfItem]) {
     let skip: HashSet<u64> = items.iter().map(|i| i.id).collect();
     for it in items.iter_mut() {
         let Some(o) = it.origin else { continue };
         let Some(p) = world.resource::<Ents>().pick.get(&it.id).cloned() else { continue };
+        let Some(old) = world.resource::<editor::Editor>().doc.get(it.id).and_then(|e| e.vec3("origin")) else { continue };
         let b = Vec3::from_array(scene::to_bevy32(o));
-        let top = b.y + (p.hi.y - p.lo.y) + 200.0;
-        if let Some(h) = editor::cast(world, Vec3::new(b.x, top, b.z), Vec3::NEG_Y, &skip, true) {
-            let ground = top - h.t;
+        let b0 = Vec3::from_array(scene::to_bevy32(old));
+        let lift = height_above(world, it.id, &skip).filter(|h| *h > RESTING);
+        // the thing's bottom at its new place, before it is set down
+        // the middle of its foot, where its height above the ground is measured
+        let bottom = Vec3::new((p.lo.x + p.hi.x) * 0.5, p.lo.y, (p.lo.z + p.hi.z) * 0.5) + (b - b0);
+        // a raised thing looks for the surface from its own bottom down, so a crown or roof it hangs
+        // under is not taken for the ground
+        let found = match lift {
+            Some(_) => surface_below(world, bottom - Vec3::Y * 63.0, &skip, true),
+            None => surface_below(world, bottom, &skip, true),
+        };
+        let lift = lift.unwrap_or(0.0);
+        if let Some(ground) = found {
             let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
-            let y = ground - p.local_min.y * s;
+            let y = ground + lift - p.local_min.y * s;
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));
         }
     }
@@ -1926,7 +1960,7 @@ fn ui_system(
             groups: &groups,
             brush: brush_view,
         };
-        handles::paint(&ctx, &u.hd, zoom, view_rect);
+        handles::paint(&ctx, &mut u.hd, zoom, view_rect);
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;

@@ -515,6 +515,32 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     Ok(ents)
 }
 
+/// Built parts on the map by kind, for the statistics: label, parts, brushes.
+pub fn built_summary(world: &World) -> Vec<(String, usize, usize)> {
+    let Some(cache) = world.get_resource::<BuiltCache>() else { return vec![] };
+    let mut by: Vec<(String, usize, usize)> = Vec::new();
+    for f in &cache.parts {
+        let k = match &f.built.part {
+            Part::Wall(_) => "Стены",
+            Part::Slab(s) if s.kind == "found" => "Фундаменты",
+            Part::Slab(s) if s.kind == "ceiling" => "Потолки",
+            Part::Slab(_) => "Полы",
+            Part::Roof(_) => "Крыши",
+            Part::Stair(_) => "Лестницы",
+            Part::Fence(_) => "Ограды",
+        };
+        match by.iter_mut().find(|x| x.0 == k) {
+            Some(x) => {
+                x.1 += 1;
+                x.2 += f.solids.len();
+            }
+            None => by.push((k.to_string(), 1, f.solids.len())),
+        }
+    }
+    by.sort_by(|a, b| b.1.cmp(&a.1));
+    by
+}
+
 /// Leaf props after the plan: those of walls written again are matched by their key, so an unchanged
 /// leaf is not touched.
 fn leaf_changes(world: &mut World, p: &Plan) -> Vec<(u64, Option<crate::doc::Ent>)> {

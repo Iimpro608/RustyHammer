@@ -1388,6 +1388,13 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     find = Some(where_q(None, None, None, None, None, None, Some("mine=false".into())));
                 }
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
+                if !st.built.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(theme::dim("Постройки «Строить» (браши, в «вещи» не входят)"));
+                    for (k, n, b) in &st.built {
+                        row(ui, k, *n, Some(format!("{b} бр.")));
+                    }
+                }
             }
         });
     });

@@ -73,6 +73,9 @@ pub fn ru(e: &str) -> String {
     if l.contains("unsaved changes") {
         return "есть несохранённые изменения — сначала сохраните".into();
     }
+    if l.contains("displacement") {
+        return "смещения (рельеф) редактор показывает, но не меняет — правка в Hammer".into();
+    }
     if l.contains("brush") && l.contains("read-only") {
         return "браши в этом редакторе не меняются".into();
     }

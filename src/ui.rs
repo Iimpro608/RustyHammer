@@ -9,6 +9,7 @@ mod handles;
 mod more;
 mod ortho;
 mod overlay;
+pub(crate) mod explain;
 mod files_win;
 mod start;
 pub(crate) mod theme;
@@ -219,6 +220,8 @@ pub fn add(app: &mut App) {
         .insert_resource(UiState::new())
         .init_resource::<Finder>()
         .init_resource::<Problems>()
+        .init_resource::<explain::Explain>()
+        .add_systems(Update, explain::hover.after(actions::run_actions))
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
@@ -897,6 +900,7 @@ fn viewport_input(world: &mut World) {
 /// under it. The list of everything there opens by itself only for stacked markers (lights, sounds and
 /// the like on one spot); for models it opens from the right-click menu, «Что здесь…».
 fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
+    world.resource_mut::<explain::Explain>().note = None;
     let (cands, markers) = overlay::candidates_split(world, p, Some(r));
     let zoom = world.resource::<UiState>().zoom.max(0.1);
     let at = egui::pos2(p.x / zoom, p.y / zoom);
@@ -911,6 +915,7 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
         if crate::brushes::click(world, r.origin, *r.direction, shift, ctrl) {
             return;
         }
+        explain::missed(world, r);
         if !shift {
             world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
         }
@@ -1202,7 +1207,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths): (ResMut<crate::app::Session>, Res<crate::AppPaths>),
+    (mut session, paths, explain): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1493,7 +1498,7 @@ fn ui_system(
             if let Some(j) = actions.job_label() {
                 ui.spinner();
                 ui.label(theme::dim(j));
-            } else {
+            } else if explain.note.is_none() {
                 let (name, hint) = u.tool.hint();
                 ui.label(egui::RichText::new(name).size(12.5));
                 let smart = extra::hint(u, sel.ids.len(), finder.active(), &settings);
@@ -1515,6 +1520,7 @@ fn ui_system(
                 if let Some(m) = &actions.last_ui {
                     ui.label(egui::RichText::new(m).color(theme::ACCENT).size(12.5));
                 }
+                explain::status(ui, &u.icons, &explain, &mut actions);
             });
         });
     });

@@ -189,6 +189,12 @@ icon_table! {
     Forget "act_forget" 14 "Забыть правку";
     WarnStale "warn_stale" 16 "Правка браша не нашла свой браш";
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
+    // faces and materials (stage 6b)
+    ToolFaces "tool_faces" 22 "Грани и материал";
+    Eyedrop "act_eyedrop" 14 "Пипетка: взять вид грани";
+    Fit "act_fit" 14 "Текстура по размеру грани";
+    AlignWorld "act_align_world" 14 "Текстура по осям мира";
+    AlignFace "act_align_face" 14 "Текстура в плоскости грани";
 }
 
 impl Icon {
@@ -276,6 +282,11 @@ pub fn load(ctx: &egui::Context) -> IconSet {
 
 /// Draws the icon; false when there is neither a file nor a line drawing for it.
 pub fn paint(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32, set: &IconSet) -> bool {
+    // problem marks are 14-16 px: the drawn set puts them in a diamond that leaves the sign a few pixels,
+    // the line drawings use the whole square
+    if icon.id().starts_with("warn_") && paint_vector(p, r, icon, c) {
+        return true;
+    }
     if let Some(t) = set.tex.get(icon.id()) {
         p.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), c);
         return true;
@@ -791,6 +802,54 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
         Icon::WarnOutside => {
             rect((-0.85, -0.85), (0.3, 0.3));
             arrow(pt(0.0, 0.0), pt(0.9, 0.9));
+        }
+        Icon::WarnStale => {
+            // the ghost box: dashed, with the spot it lost
+            let (a, b) = (-0.8f32, 0.8f32);
+            for k in 0..4 {
+                let t0 = a + (b - a) * (k as f32 * 2.0) / 7.0;
+                let t1 = a + (b - a) * (k as f32 * 2.0 + 1.0) / 7.0;
+                p.line_segment([pt(t0, a), pt(t1, a)], s);
+                p.line_segment([pt(t0, b), pt(t1, b)], s);
+                p.line_segment([pt(a, t0), pt(a, t1)], s);
+                p.line_segment([pt(b, t0), pt(b, t1)], s);
+            }
+            p.circle_filled(ctr, u * 0.22, c);
+        }
+        Icon::ToolFaces => {
+            // a box with one face filled in
+            p.add(egui::Shape::convex_polygon(vec![pt(-0.8, -0.3), pt(0.2, -0.3), pt(0.2, 0.8), pt(-0.8, 0.8)], c.gamma_multiply(0.45), s));
+            p.add(egui::Shape::line(vec![pt(-0.8, -0.3), pt(-0.3, -0.8), pt(0.7, -0.8), pt(0.2, -0.3)], s));
+            p.add(egui::Shape::line(vec![pt(0.7, -0.8), pt(0.7, 0.3), pt(0.2, 0.8)], s));
+        }
+        Icon::Eyedrop => {
+            p.line_segment([pt(-0.75, 0.75), pt(0.25, -0.25)], egui::Stroke::new(w * 1.6, c));
+            p.circle_filled(pt(0.45, -0.45), u * 0.32, c);
+            p.line_segment([pt(-0.85, 0.85), pt(-0.65, 0.65)], s);
+        }
+        Icon::Fit => {
+            rect((-0.85, -0.85), (0.85, 0.85));
+            arrow(pt(-0.3, 0.0), pt(-0.75, 0.0));
+            arrow(pt(0.3, 0.0), pt(0.75, 0.0));
+        }
+        Icon::AlignWorld => {
+            p.line_segment([pt(-0.8, 0.8), pt(0.8, 0.8)], s);
+            p.line_segment([pt(-0.8, 0.8), pt(-0.8, -0.8)], s);
+            for k in [-0.3f32, 0.2] {
+                p.line_segment([pt(-0.8, k), pt(0.8, k)], egui::Stroke::new(1.0, c));
+                p.line_segment([pt(k + 0.1, -0.8), pt(k + 0.1, 0.8)], egui::Stroke::new(1.0, c));
+            }
+        }
+        Icon::AlignFace => {
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, 0.5), pt(0.2, 0.85), pt(0.85, -0.5), pt(-0.2, -0.85)], s));
+            p.line_segment([pt(-0.5, 0.1), pt(0.5, 0.45)], egui::Stroke::new(1.0, c));
+            p.line_segment([pt(-0.3, -0.45), pt(0.65, -0.1)], egui::Stroke::new(1.0, c));
+        }
+        Icon::WarnHeight => {
+            rect((-0.85, -0.45), (0.15, 0.45));
+            p.line_segment([pt(-0.95, 0.15), pt(0.3, 0.15)], egui::Stroke::new(w * 1.4, c));
+            arrow(pt(0.65, 0.0), pt(0.65, -0.85));
+            arrow(pt(0.65, 0.0), pt(0.65, 0.85));
         }
         _ => return false,
     }

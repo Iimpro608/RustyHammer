@@ -104,15 +104,116 @@ pub fn plane_points(s: &str) -> Vec<V3> {
     out
 }
 
-fn tf_plane(m: &Rigid, s: &str) -> String {
-    plane_points(s)
-        .iter()
+fn tf_points(m: &Rigid, pts: &[V3], nd: usize) -> String {
+    pts.iter()
         .map(|p| {
             let q = m.point(*p);
-            format!("({} {} {})", fmt(q[0], 3), fmt(q[1], 3), fmt(q[2], 3))
+            format!("({} {} {})", fmt(q[0], nd), fmt(q[1], nd), fmt(q[2], nd))
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+const CORNER_EPS: f64 = 0.01;
+const CORNER_MAX_SIDES: usize = 64;
+
+/// Per side, three corners of its face spread as far apart as the face allows, in the side's winding;
+/// the given points where the brush is not closed. corner_points in owner_edits.py does the same, step
+/// for step, so the replay picks the same corners.
+pub fn corner_points(planes: &[Vec<V3>]) -> Vec<Vec<V3>> {
+    let keep = || planes.to_vec();
+    if planes.len() > CORNER_MAX_SIDES || planes.iter().any(|p| p.len() != 3) {
+        return keep();
+    }
+    let mut ns: Vec<(V3, f64)> = Vec::with_capacity(planes.len());
+    for p in planes {
+        let n = cross(sub(p[0], p[1]), sub(p[2], p[1]));
+        let ln = dot(n, n).sqrt();
+        if ln < 1e-12 {
+            return keep();
+        }
+        let n = [n[0] / ln, n[1] / ln, n[2] / ln];
+        ns.push((n, dot(n, p[1])));
+    }
+    let k = ns.len();
+    let mut verts: Vec<V3> = Vec::new();
+    for i in 0..k {
+        for j in i + 1..k {
+            let cij = cross(ns[i].0, ns[j].0);
+            for l in j + 1..k {
+                let det = dot(ns[l].0, cij);
+                if det.abs() < 1e-9 {
+                    continue;
+                }
+                let cjl = cross(ns[j].0, ns[l].0);
+                let cli = cross(ns[l].0, ns[i].0);
+                let x: V3 = [0, 1, 2].map(|c| (ns[i].1 * cjl[c] + ns[j].1 * cli[c] + ns[l].1 * cij[c]) / det);
+                if ns.iter().any(|(n, d)| dot(*n, x) - d > CORNER_EPS) {
+                    continue;
+                }
+                if verts.iter().any(|v| (0..3).map(|c| (v[c] - x[c]).abs()).fold(0.0, f64::max) < 1e-3) {
+                    continue;
+                }
+                verts.push(x);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(k);
+    for ((n, d), pts) in ns.iter().zip(planes) {
+        let on: Vec<V3> = verts.iter().copied().filter(|v| (dot(*n, *v) - d).abs() <= CORNER_EPS).collect();
+        if on.len() < 3 {
+            out.push(pts.clone());
+            continue;
+        }
+        let (mut best, mut a, mut b) = (-1.0, 0, 1);
+        for x in 0..on.len() {
+            for y in x + 1..on.len() {
+                let e = sub(on[y], on[x]);
+                if dot(e, e) > best + 1e-6 {
+                    (best, a, b) = (dot(e, e), x, y);
+                }
+            }
+        }
+        let (mut best, mut c) = (-1.0, usize::MAX);
+        let e = sub(on[b], on[a]);
+        for z in 0..on.len() {
+            if z == a || z == b {
+                continue;
+            }
+            let w = cross(e, sub(on[z], on[a]));
+            if dot(w, w) > best + 1e-6 {
+                (best, c) = (dot(w, w), z);
+            }
+        }
+        if best < 1e-6 {
+            out.push(pts.clone());
+            continue;
+        }
+        let (q0, mut q1, mut q2) = (on[a], on[b], on[c]);
+        if dot(cross(sub(q0, q1), sub(q2, q1)), *n) < 0.0 {
+            std::mem::swap(&mut q1, &mut q2);
+        }
+        out.push(vec![q0, q1, q2]);
+    }
+    out
+}
+
+/// Not a quarter turn: the planes are then written through the face corners, with a fourth decimal,
+/// so touching faces of different sizes stay within 0.001 of each other.
+fn free_turn(m: &Rigid) -> bool {
+    m.r.iter().flatten().any(|x| *x != -1.0 && *x != 0.0 && *x != 1.0)
 }
 
 /// "[x y z shift] scale" moved with the brush: the texture stays where it was on the surface.
@@ -142,15 +243,114 @@ fn kv_parts(line: &str) -> Option<(&str, &str, &str, &str)> {
 /// The brush text with its planes (and, with lock, texture axes) moved; every other byte kept.
 pub fn transform(text: &str, m: &Rigid) -> String {
     let mut out = String::with_capacity(text.len() + 64);
+    let free = free_turn(m);
+    let mut corners = if free {
+        let planes: Vec<Vec<V3>> = side_values(text, "plane").iter().map(|p| plane_points(p)).collect();
+        corner_points(&planes).into_iter()
+    } else {
+        Vec::new().into_iter()
+    };
+    let nd = if free { 4 } else { 3 };
     for line in text.split_inclusive('\n') {
         if let Some((ind, k, v, tail)) = kv_parts(line) {
             let nv = match k {
-                "plane" => Some(tf_plane(m, v)),
+                "plane" => Some(tf_points(m, &corners.next().unwrap_or_else(|| plane_points(v)), nd)),
                 "uaxis" | "vaxis" if m.lock => Some(tf_axis(m, v)),
                 _ => None,
             };
             if let Some(nv) = nv {
                 out.push_str(&format!("{ind}\"{k}\" \"{nv}\"{tail}"));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Keyvalues of each side, in order: (key, value) pairs straight from the text.
+pub fn side_kvs(text: &str) -> Vec<Vec<(String, String)>> {
+    let mut out: Vec<Vec<(String, String)>> = Vec::new();
+    let mut depth = 0i32;
+    let mut pending_side = false;
+    let mut in_side = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "{" {
+            depth += 1;
+            if pending_side && depth == 2 {
+                in_side = true;
+                out.push(Vec::new());
+            }
+            pending_side = false;
+            continue;
+        }
+        if t == "}" {
+            if in_side && depth == 2 {
+                in_side = false;
+            }
+            depth -= 1;
+            continue;
+        }
+        pending_side = depth == 1 && t == "side";
+        if in_side && depth == 2 {
+            if let Some((_, k, v, _)) = kv_parts(line) {
+                out.last_mut().unwrap().push((k.to_string(), v.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The brush text with keys of side `idx` set; a key the side lacks goes after its last keyvalue.
+/// Every other byte is kept.
+pub fn set_side(text: &str, idx: usize, set: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut depth = 0i32;
+    let mut pending_side = false;
+    let mut side = -1i64;
+    let mut done: Vec<bool> = vec![false; set.len()];
+    let mut last_kv_end: Option<(usize, String, String)> = None; // (pos in out, indent, newline)
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if t == "{" {
+            depth += 1;
+            if pending_side && depth == 2 {
+                side += 1;
+            }
+            pending_side = false;
+            out.push_str(line);
+            continue;
+        }
+        if t == "}" {
+            if depth == 2 && side == idx as i64 {
+                // keys the side did not have yet
+                if let Some((pos, ind, nl)) = last_kv_end.take() {
+                    let mut add = String::new();
+                    for (i, (k, v)) in set.iter().enumerate() {
+                        if !done[i] {
+                            add.push_str(&format!("{ind}\"{k}\" \"{v}\"{nl}"));
+                            done[i] = true;
+                        }
+                    }
+                    out.insert_str(pos, &add);
+                }
+            }
+            depth -= 1;
+            out.push_str(line);
+            continue;
+        }
+        pending_side = depth == 1 && t == "side";
+        if depth == 2 && side == idx as i64 {
+            if let Some((ind, k, _, tail)) = kv_parts(line) {
+                if let Some(i) = set.iter().position(|(sk, _)| *sk == k) {
+                    out.push_str(&format!("{ind}\"{k}\" \"{}\"{tail}", set[i].1));
+                    done[i] = true;
+                } else {
+                    out.push_str(line);
+                }
+                let nl = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+                last_kv_end = Some((out.len(), ind.to_string(), nl.to_string()));
                 continue;
             }
         }
@@ -282,8 +482,43 @@ mod tests {
         let a = 17f64.to_radians();
         let m = Rigid { r: [[a.cos(), -a.sin(), 0.0], [a.sin(), a.cos(), 0.0], [0.0, 0.0, 1.0]], t: [3.5, 0.0, 0.0], lock: true };
         let t = transform(S, &m);
-        assert!(t.contains("\"plane\" \"(-12018.12 8716.069 600) (-11857.46 8765.188 600) (-11824.72 8658.08 600)\""), "{t}");
+        assert!(t.contains("\"plane\" \"(-12018.1197 8716.0693 600) (-11857.4605 8765.1878 600) (-11824.7196 8658.0802 600)\""), "{t}");
         assert!(t.contains("\"uaxis\" \"[0.956305 0.292372 0 -0.888] 0.25\""));
+    }
+
+    // a closed 512x64x64 box whose top was written through a tiny triangle; values from owner_edits.py
+    #[test]
+    fn free_turn_goes_through_corners() {
+        let planes = [
+            "(0 1 64) (1 1 64) (1 0 64)",
+            "(0 0 0) (1 0 0) (1 1 0)",
+            "(0 64 64) (0 0 64) (0 0 0)",
+            "(512 64 0) (512 0 0) (512 0 64)",
+            "(64 64 64) (0 64 64) (0 64 0)",
+            "(64 0 0) (0 0 0) (0 0 64)",
+        ];
+        let mut b = String::from("\tsolid\n\t{\n\t\t\"id\" \"5\"\n");
+        for (i, p) in planes.iter().enumerate() {
+            b += &format!("\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"{p}\"\n\t\t\t\"material\" \"DEV/X\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n", i + 6);
+        }
+        b += "\t}\n";
+        let a = 17f64.to_radians();
+        let m = Rigid { r: [[a.cos(), -a.sin(), 0.0], [a.sin(), a.cos(), 0.0], [0.0, 0.0, 1.0]], t: [3.5, 0.0, 0.0], lock: true };
+        let got = side_values(&transform(&b, &m), "plane").into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            [
+                "(-15.2118 61.2035 64) (493.128 149.6943 64) (3.5 0 64)",
+                "(-15.2118 61.2035 0) (3.5 0 0) (493.128 149.6943 0)",
+                "(-15.2118 61.2035 64) (3.5 0 64) (3.5 0 0)",
+                "(474.4162 210.8978 64) (493.128 149.6943 0) (493.128 149.6943 64)",
+                "(-15.2118 61.2035 64) (474.4162 210.8978 0) (474.4162 210.8978 64)",
+                "(3.5 0 64) (493.128 149.6943 64) (493.128 149.6943 0)",
+            ]
+        );
+        // a quarter turn keeps the written points
+        let q = transform(&b, &Rigid::rot_z(90.0, [0.0, 0.0, 0.0]));
+        assert!(q.contains("\"plane\" \"(-1 0 64) (-1 1 64) (0 1 64)\""), "{q}");
     }
 
     #[test]

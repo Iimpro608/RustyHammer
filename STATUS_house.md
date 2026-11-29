@@ -122,6 +122,8 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   | 512 palisade | 0 | 0 |
   | whole house | +288 | −111 |
 
+  - **The same house without the foundation:** the «+99» reported earlier (and in commit 0a1e4b9) was the table above with the foundation's −210 left out, not a measurement. Measured (`h_cost.py --nofound`): rooms +270, openings +303. At that point vbsp hits the limit (65 532, «t-junctions limit!»), and the later steps say nothing.
+
   - Vertexes: the palisade adds 416 (lump at 80 %).
 - Where the generator's own patches sit (`bsp_tjunc.py --grid 2048` on the real build; it counts 57 165 of the lump on faces):
   - **by material:**
@@ -139,8 +141,54 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
     - x 10240, y −2048: 3 669, stonewall013 and ds_bricks12;
     - x 4096, y 10240: 3 294, metalwall061f.
   - Cutting the beams' Ts in the generator would free the most; that is the owner's call.
-- Built parts as world brushes instead of func_detail: see below once measured.
+- **Built parts as world brushes instead of func_detail** (the same house, `to_world.py` variant): primindices +546 instead of −111; nodes and leaves +345, faces +608. func_detail stays.
+- **Bare ground** (`h_cost.py --nofound [--sink 0]`): two rooms cost +270 with the 16-unit foot and +462 with none. The walls' outer faces meet the ground's world brushes and vbsp patches their joints. The house then overflows the lump (65 532, vbsp prints «t-junctions limit!»). On a foundation the same rooms cost +63, and the foundation itself −210, since it covers the ground faces. A house on Widows Field needs a foundation or the plinth (below).
 - Card: «Швы карты: N %. Места примерно на … комнат или … крыш» from the last build plus `seam_cost` of parts since: wall/slab 6, opening 1, roof 40. The «Лимиты» primindices row shows the same estimate. Check: `scripts/checks/h_seams.py` (after `h_cost.py`).
+
+**Review 2 (N09, N12, N13, N21):**
+- **N12, ordinary brush tools on built parts** (`build::follow`, called from the brush move, turn, transform, drag, copy and delete):
+  - a whole part moved or turned about the vertical takes its recipe and leaves along in the same undo step; its brushes move to a new entity with the new `rh_part`, and the selection follows;
+  - a copy of a whole part is a part of its own at the new place;
+  - a whole part deleted takes its leaves;
+  - anything else (part of a part, a tilt or mirror) leaves plain func_detail brushes with no recipe, and their leaves become plain props;
+  - face and material edits keep the recipe, so a rebuild of that part brings back the recipe's materials;
+  - check: `scripts/checks/h_follow.py`.
+- **N13, the leaf tag carries the storey:** `ax,ay;bx,by;at;base`. The old three-field tag is still matched when its wall is rebuilt. `h_resave.py` builds a second room straight above the first, with a door at the same place, and checks that both leaves survive saving and replay.
+- **N09, the opening tool goes by what is seen:** walls whose brushes are all hidden are skipped, and a wall with another visible brush in front of it is not picked. Check: `scripts/checks/h_vis.py`.
+- **N21:**
+  - every `h*.py` check exits 1 on a failure;
+  - `h_vbsp.py` parses the BSP entity lump and checks the editor keys separately in the compile input and in that lump;
+  - a prop_dynamic leaf does carry `rh_leaf` into the entity lump (reproduced), because `buildmodes.build` strips only `wf_edit`. Asked wf-rust for `buildmodes.compile_text` that strips `rh_*`; until then `h_vbsp.py` reports the keys in the compile input.
+
+**«Цоколь», the plinth** (`build::plinth`):
+- On by default in the «Стена» and «Комната» cards on the ground; chips 8 and 16 (top above ground), material slot «Цоколь» (stone).
+- A room gets a `found` slab a ledge of 4 past its walls' outer faces: top = highest ground under the footprint + the chip, bottom = lowest ground − «В землю на». The room is built on its top as on a foundation (walls not sunk, the working level stays on the ground).
+- A room touching an existing plinth takes its top if that is higher. When the two rectangles join into one, the old slab is replaced by the joined one in the same undo step; otherwise the new slab is trimmed against the old one.
+- A free-standing wall gets a strip under it, t/2 + 4 to each side and 4 past its free ends; a wall ending on a plinth takes that plinth's top.
+- Off: walls go into the ground as before, and the seam line adds «без цоколя: около N швов» (room 156, wall 36); on a map never built the line shows only that.
+- Cost on a copy of Widows Field, the same house with no foundation (`h_cost.py --nofound`, primindices):
+
+  | Step | Plinth 16 | No plinth |
+  |---|---|---|
+  | 2 rooms | −96 | +270 |
+  | 2 doors + 4 windows | −33 | +303, lump full (65 532) |
+  | 2 gable roofs | +72 | — |
+  | stair | −12 | — |
+  | 512 palisade | +132 | — |
+  | whole house | +63 | overflow |
+
+  The palisade has no plinth and still stands in the ground; on a foundation it cost 0. The checks about sunk walls (h1–h4, h_replay) turn the plinth off.
+- Check: `scripts/checks/h_plinth.py [1.0|1.5]`.
+
+**Item 6, «Править»** (`build::edit`), the tenth kind on the card:
+- A click on a built part picks it and outlines it; the card shows that part's own values (height, thickness, materials; roof shape, pitch, overhang, gables; stair width and rise; fence kind and height; foundation height). A click on nothing drops it.
+- A wall, stair or fence has handles: both ends (they snap like drawing), the middle (moves it whole on the grid), and for a wall the top (height). The ghost shows the result while dragging; a right click drops the drag.
+- Changing a card value writes it into the part as soon as the field is let go; each change is one undo step, and after undo the pick finds the part again by its place.
+- A part of a room: «Эта часть / Вся комната». The whole room takes height (walls, ceiling and roof move up together; refused if a storey stands on it) and materials for walls, floor, ceiling and plinth.
+- Raising or lowering a foundation carries everything standing on it, rooms whole.
+- «Убрать» or Delete removes the part, or the room.
+- Ops: `house` `select` (ent, room), `edit` (ent, room, set = {a, b, height, thick, mats by card slot, shape, pitch, over, gables, width, rise, fence, fence_h, found_h}), `delete` takes `room`; `settings` takes `kind` by code; `info` gives `sel`, `ehandles`, `egrab`, `card`.
+- Check: `scripts/checks/h6_edit.py [1.0|1.5]`.
 
 ## Checks
 

@@ -33,6 +33,19 @@ def wait_plan(s, timeout=120):
     raise RuntimeError('plan did not finish')
 
 
+def wait_laid(s, timeout=300):
+    """Waits out the portions of «Применить»; returns the frame times seen meanwhile."""
+    t0 = time.time()
+    frames = []
+    while time.time() - t0 < timeout:
+        st = s.st()
+        frames.append(st.get('frame_ms') or 0)
+        if st['populate']['state'] != 'laying':
+            return frames
+        time.sleep(0.05)
+    raise RuntimeError('laying did not finish')
+
+
 def nn(pts):
     """Mean distance to the nearest other point, xy."""
     if len(pts) < 2:
@@ -129,6 +142,8 @@ def run(scale):
         u0 = s.st()['undo']
         n = p4['count']
         e.click('populate:apply', frames=8)
+        wait_laid(s)
+        e.settle(4)
         st = pop(s)
         t1 = s.snap('t1')
         e1 = ents(t1.decode('utf-8'))
@@ -146,6 +161,8 @@ def run(scale):
         s.e.settle(4)
         check(p5['state'] == 'ready' and not p5.get('stale'), f'[{scale}] after Ctrl+Z the preview is planned again on the restored map ({p5["count"]})')
         e.click('populate:apply', frames=8)
+        wait_laid(s)
+        e.settle(4)
         placed = pop(s)['applied']
         oe = s.W + '/owner_edits.json'
         c = [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]
@@ -196,6 +213,7 @@ def perf(scale):
     s = Sand(scale, '_popperf')
     e = s.e
     try:
+        t0_bytes = s.snap('t0')
         idle = []
         t0 = time.time()
         while time.time() - t0 < 3:
@@ -223,13 +241,21 @@ def perf(scale):
             d, p, wall, answers = best
             med = sorted(answers)[len(answers) // 2]
             check(med < 2 * im + 10 and max(answers) < 500, f'[{scale}] the window keeps its pace while {p["count"]} are planned and shown: median frame {med:.0f} ms (idle {im:.0f}), slowest {max(answers):.0f} ms')
+            u0 = s.st()['undo']
             t0 = time.time()
             r = e.call(cmd='populate', op='apply')
             ta = time.time() - t0
-            s.e.settle(10)
-            fps = s.st().get('fps')
-            print(f'[{scale}] apply {r["placed"]}: {ta * 1000:.0f} ms, fps after {fps}')
-            check(r['placed'] == p['count'], f'[{scale}] 5 000 plan: planner {p["ms"]} ms, apply {ta * 1000:.0f} ms for {r["placed"]}, fps after {fps}')
+            lay = wait_laid(s)
+            tl = time.time() - t0
+            st = pop(s)
+            lm = sorted(lay)[len(lay) // 2] if lay else 0
+            print(f'[{scale}] apply call {ta * 1000:.0f} ms, laid {st["applied"]} in {tl:.1f} s, frames while laying: median {lm:.0f} ms, slowest {max(lay, default=0):.0f} ms')
+            check(st['applied'] == p['count'] == r['laying'] and s.st()['undo'] == u0 + 1, f'[{scale}] {st["applied"]} of {p["count"]} laid as one undo step')
+            # no frame long enough to read as a freeze; single slow frames happen idle too on a busy machine
+            check(ta < 0.5 and max(lay, default=0) < 500 and lm < im * 1.6 + 10, f'[{scale}] laying {p["count"]} keeps the window going: apply call {ta * 1000:.0f} ms, median frame {lm:.0f} ms (idle {im:.0f}), slowest {max(lay, default=0):.0f} ms (idle {max(idle):.0f}), {tl:.1f} s in all')
+            t1 = s.snap('t_laid')
+            e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
+            check(s.snap('t_undone') == t0_bytes, f'[{scale}] one Ctrl+Z takes all {st["applied"]} back byte for byte')
     finally:
         s.stop()
 

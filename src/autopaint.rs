@@ -1,0 +1,553 @@
+//! «Авто-краска»: textures laid by the lie of the land: rock on steep ground, grass on flat, mud near water.
+//! Hovering shows the result over the ground; a click paints the brush circle, «Покрасить выделенную землю»
+//! paints the terrain faces selected with «Грани» after the same preview. Each is one undo step. A face shows
+//! two textures only, so every face takes the blend of the map that covers most of what its vertices want.
+
+use std::collections::{BTreeSet, HashMap};
+
+use bevy::prelude::*;
+use bevy_egui::egui;
+use serde_json::{json, Value};
+
+use crate::brush::V3;
+use crate::paint::{Pair, Palette};
+use crate::scene::to_bevy;
+use crate::terrain::{Patch, Terrain};
+use crate::ui::UiState;
+
+/// The three roles, in the order of the card: steep, flat, by the water.
+pub const ROLES: [&str; 3] = ["Склоны", "Ровное", "У воды"];
+
+/// Ground steeper than this (normal z) is all rock; flatter than FLAT has none.
+const STEEP: f64 = 0.74;
+const FLAT: f64 = 0.90;
+/// Mud reaches this far from the water's edge, in units, and this far above or below its surface.
+const SHORE: f64 = 192.0;
+const SHORE_Z: f64 = 64.0;
+const LIFT: f64 = 2.0;
+
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub patch: usize,
+    pub mat: String,
+    pub alpha: Vec<f64>,
+    /// How much each vertex is painted, for the preview.
+    pub inside: Vec<f64>,
+}
+
+#[derive(Resource, Default)]
+pub struct AutoPaint {
+    /// What a click (or «Применить») writes.
+    pub plan: Vec<Change>,
+    /// The plan covers the selection rather than the brush circle.
+    pub for_selection: bool,
+    /// Brush centre, radius and terrain revision the plan was made for.
+    made_at: Option<(V3, f64, u64)>,
+    rev: u64,
+    shown: Option<u64>,
+    ents: Vec<Entity>,
+    mat: Option<Handle<StandardMaterial>>,
+    /// Faces left as they were and why, for the card.
+    pub skipped: usize,
+    pub applied: u32,
+}
+
+#[derive(Component)]
+struct AutoPreview;
+
+pub fn add(app: &mut App) {
+    app.init_resource::<AutoPaint>().add_systems(Update, (requests, preview).chain());
+}
+
+/// Smooth 0..1 between `a` (0) and `b` (1); `a` may be above `b`.
+fn ramp(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Rock, grass and mud weight of a vertex from its normal's z and its nearness to water.
+pub fn weights(nz: f64, shore: f64) -> [f64; 3] {
+    let rock = ramp(FLAT, STEEP, nz);
+    let mud = (1.0 - rock) * shore;
+    [rock, (1.0 - rock) * (1.0 - shore), mud]
+}
+
+/// Nearness to water, 1 at the edge, 0 from SHORE on. `water`: (lo, hi) boxes of the water brushes.
+fn shore(water: &[(V3, V3)], v: V3) -> f64 {
+    let mut best: f64 = 0.0;
+    for (lo, hi) in water {
+        let dx = (lo[0] - v[0]).max(v[0] - hi[0]).max(0.0);
+        let dy = (lo[1] - v[1]).max(v[1] - hi[1]).max(0.0);
+        let d = (dx * dx + dy * dy).sqrt();
+        // the bed under the water counts however deep it lies
+        let under = d == 0.0 && v[2] >= lo[2] - SHORE_Z;
+        if v[2] > hi[2] + SHORE_Z || (!under && v[2] < hi[2] - SHORE_Z) {
+            continue;
+        }
+        best = best.max(1.0 - ramp(0.0, SHORE, d));
+    }
+    best
+}
+
+fn vertex_normals(p: &Patch) -> Vec<V3> {
+    let mut nrm = vec![[0.0f64; 3]; p.pos.len()];
+    for t in &p.tris {
+        let n = crate::brush::tri_normal(p.pos[t[0] as usize], p.pos[t[1] as usize], p.pos[t[2] as usize]);
+        for &k in t {
+            for a in 0..3 {
+                nrm[k as usize][a] += n[a];
+            }
+        }
+    }
+    nrm.into_iter().map(crate::brush::normalize3).collect()
+}
+
+/// The alpha a vertex of blend `from` keeps under blend `to`, or None when what it shows is not in `to`.
+fn remap(from: &Pair, a: f64, to: &Pair) -> Option<f64> {
+    if from.a == to.a && from.b == to.b {
+        return Some(a);
+    }
+    if from.a == to.b && from.b == to.a {
+        return Some(255.0 - a);
+    }
+    let shown = if a < 127.5 { &from.a } else { &from.b };
+    if *shown == to.a {
+        Some(0.0)
+    } else if *shown == to.b {
+        Some(255.0)
+    } else {
+        None
+    }
+}
+
+/// The plan for one face. `inside[k]`: 0..1, how much vertex k is painted (1 in the circle's middle or for a
+/// selected face, 0 outside the circle). `want[k]`: the weight each texture of the palette wants there.
+pub fn plan_face(pairs: &[Pair], p: &Patch, inside: &[f64], want: &[HashMap<String, f64>]) -> Option<Change> {
+    let cur = crate::paint::pair_of(pairs, &p.material)?.clone();
+    let mut best: Option<(f64, &Pair, Vec<f64>)> = None;
+    for q in pairs.iter() {
+        let mut score = if q.mat.eq_ignore_ascii_case(&cur.mat) { 1e-3 } else { 0.0 };
+        let mut alpha = Vec::with_capacity(p.alpha.len());
+        let mut ok = true;
+        for k in 0..p.alpha.len() {
+            let old = remap(&cur, p.alpha[k], q);
+            let f = inside[k];
+            if f <= 0.0 {
+                match old {
+                    Some(o) => alpha.push(o),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            let wa = want[k].get(&q.a).copied().unwrap_or(0.0);
+            let wb = want[k].get(&q.b).copied().unwrap_or(0.0);
+            score += (wa + wb) * f;
+            let target = if wa + wb > 1e-6 { 255.0 * wb / (wa + wb) } else { old.unwrap_or(127.5) };
+            // a vertex at the rim whose old texture is not in this blend still has to show one of its two
+            alpha.push(match old {
+                Some(o) => o + (target - o) * f,
+                None => target,
+            });
+        }
+        if ok && best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, q, alpha));
+        }
+    }
+    let (_, q, alpha) = best?;
+    let same = q.mat.eq_ignore_ascii_case(&cur.mat) && alpha.iter().zip(&p.alpha).all(|(x, y)| (x - y).abs() < 0.5);
+    (!same).then(|| Change { patch: usize::MAX, mat: q.mat.clone(), alpha, inside: inside.to_vec() })
+}
+
+/// What each texture is wanted at each vertex of `p`, from the roles.
+fn wants(p: &Patch, roles: &[Option<String>; 3], water: &[(V3, V3)]) -> Vec<HashMap<String, f64>> {
+    let nrm = vertex_normals(p);
+    p.pos
+        .iter()
+        .zip(&nrm)
+        .map(|(v, n)| {
+            let w = weights(n[2], shore(water, *v));
+            let mut m: HashMap<String, f64> = HashMap::new();
+            for (r, x) in roles.iter().zip(w) {
+                if let Some(t) = r {
+                    *m.entry(t.clone()).or_default() += x;
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+fn water_boxes(world: &World) -> Vec<(V3, V3)> {
+    world.get_resource::<crate::brushes::Brushes>().map_or(vec![], |b| b.info.values().filter(|i| i.geo.water).map(|i| (i.geo.lo, i.geo.hi)).collect())
+}
+
+/// Plans the given faces; `inside` gives each face's per-vertex paint amount.
+fn make_plan(world: &mut World, faces: Vec<(usize, Vec<f64>)>) -> (Vec<Change>, usize) {
+    crate::paint::build(world);
+    let roles = world.resource::<UiState>().terrain.auto_roles.clone();
+    let pairs = world.resource::<Palette>().pairs.clone();
+    let water = water_boxes(world);
+    let t = world.resource::<Terrain>();
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for (pi, inside) in faces {
+        let p = &t.patches[pi];
+        if crate::paint::pair_of(&pairs, &p.material).is_none() {
+            skipped += 1;
+            continue;
+        }
+        let want = wants(p, &roles, &water);
+        match plan_face(&pairs, p, &inside, &want) {
+            Some(mut c) => {
+                c.patch = pi;
+                out.push(c);
+            }
+            None => {}
+        }
+    }
+    (out, skipped)
+}
+
+/// The brush circle at `c`: the patches it reaches and how much of each vertex it paints.
+fn circle(world: &mut World, under: usize, c: V3, r: f64) -> Vec<(usize, Vec<f64>)> {
+    let band = r + 64.0;
+    world.resource_scope(|_, mut t: Mut<Terrain>| {
+        let surf = t.surface(under, c, r);
+        surf.iter()
+            .filter_map(|&pi| {
+                let p = &t.patches[pi];
+                let f: Vec<f64> = p
+                    .pos
+                    .iter()
+                    .map(|v| {
+                        let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
+                        if d < r && (v[2] - c[2]).abs() <= band && !crate::sculpt::covered(&t, &surf, pi, *v, c[2]) {
+                            // full strength over the inner half, fading to the rim
+                            1.0 - ramp(r * 0.5, r, d)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                f.iter().any(|&x| x > 0.0).then_some((pi, f))
+            })
+            .collect()
+    })
+}
+
+/// Called by the «Рельеф» tool's viewport while «Авто-краска» is the brush.
+pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui: bool, just_pressed: bool) {
+    if world.resource::<AutoPaint>().for_selection {
+        return;
+    }
+    let r = world.resource::<UiState>().terrain.radius as f64;
+    let (Some(under), Some(c)) = (under, at) else {
+        let mut a = world.resource_mut::<AutoPaint>();
+        if !a.plan.is_empty() {
+            a.plan.clear();
+            a.made_at = None;
+            a.rev += 1;
+        }
+        return;
+    };
+    let trev = world.resource::<Terrain>().rev;
+    let stale = world.resource::<AutoPaint>().made_at.is_none_or(|(m, mr, tr)| ((m[0] - c[0]).powi(2) + (m[1] - c[1]).powi(2)).sqrt() > r * 0.05 || (mr - r).abs() > 0.5 || tr != trev);
+    if stale {
+        let faces = circle(world, under, c, r);
+        let (plan, skipped) = make_plan(world, faces);
+        let mut a = world.resource_mut::<AutoPaint>();
+        a.plan = plan;
+        a.skipped = skipped;
+        a.made_at = Some((c, r, trev));
+        a.rev += 1;
+    }
+    if just_pressed && !over_ui {
+        apply(world);
+    }
+}
+
+/// Writes the plan as one undo step.
+pub fn apply(world: &mut World) {
+    let plan = std::mem::take(&mut world.resource_mut::<AutoPaint>().plan);
+    if plan.is_empty() {
+        return;
+    }
+    let pairs = world.resource::<Palette>().pairs.clone();
+    for c in &plan {
+        crate::brushes::ensure_material(world, &c.mat);
+    }
+    let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
+        let mut changed = BTreeSet::new();
+        for c in &plan {
+            let p = &mut t.patches[c.patch];
+            p.material = c.mat.clone();
+            p.alpha = c.alpha.clone();
+            changed.insert(c.patch);
+        }
+        let of = |m: &str| crate::paint::pair_of(&pairs, m).map(|q| (q.a.clone(), q.b.clone()));
+        t.weld_alpha(&changed, &of)
+    });
+    crate::sculpt::write_as(world, &touched, Some(crate::tools::seed_now()), "Авто-краска");
+    let mut a = world.resource_mut::<AutoPaint>();
+    a.made_at = None;
+    a.for_selection = false;
+    a.applied += 1;
+    a.rev += 1;
+}
+
+/// The card's buttons: plan the selected faces, apply, cancel.
+fn requests(world: &mut World) {
+    let (sel, ok, cancel) = {
+        let Some(mut u) = world.get_resource_mut::<UiState>() else { return };
+        let t = &mut u.terrain;
+        (std::mem::take(&mut t.auto_sel), std::mem::take(&mut t.auto_apply), std::mem::take(&mut t.auto_cancel))
+    };
+    if !world.contains_resource::<Terrain>() {
+        return;
+    }
+    if sel {
+        let faces: Vec<(u64, usize)> = world.get_resource::<crate::faces::FaceSel>().map_or(vec![], |s| s.faces.iter().copied().collect());
+        let list: Vec<(usize, Vec<f64>)> = {
+            let t = world.resource::<Terrain>();
+            (0..t.patches.len()).filter(|&i| faces.contains(&(t.patches[i].solid, t.patches[i].side))).map(|i| (i, vec![1.0; t.patches[i].pos.len()])).collect()
+        };
+        let (plan, skipped) = make_plan(world, list);
+        let mut a = world.resource_mut::<AutoPaint>();
+        a.plan = plan;
+        a.skipped = skipped;
+        a.for_selection = true;
+        a.rev += 1;
+    }
+    if ok && world.resource::<AutoPaint>().for_selection {
+        apply(world);
+    }
+    if cancel {
+        let mut a = world.resource_mut::<AutoPaint>();
+        a.plan.clear();
+        a.for_selection = false;
+        a.made_at = None;
+        a.rev += 1;
+    }
+}
+
+/// The plan drawn over the ground in the colours of the textures it lays.
+fn preview(world: &mut World) {
+    if world.contains_resource::<UiState>() {
+        let n = {
+            let a = world.resource::<AutoPaint>();
+            (a.plan.len(), a.for_selection)
+        };
+        if world.resource::<UiState>().terrain.auto_planned != n {
+            world.resource_mut::<UiState>().terrain.auto_planned = n;
+        }
+    }
+    let on = world.get_resource::<UiState>().is_some_and(|u| u.tool == crate::ui::Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Auto);
+    let (rev, shown) = {
+        let a = world.resource::<AutoPaint>();
+        (a.rev, a.shown)
+    };
+    let want = if on { Some(rev) } else { None };
+    if want == shown {
+        return;
+    }
+    let old = std::mem::take(&mut world.resource_mut::<AutoPaint>().ents);
+    for e in old {
+        if let Ok(e) = world.get_entity_mut(e) {
+            e.despawn();
+        }
+    }
+    world.resource_mut::<AutoPaint>().shown = want;
+    if !on || world.resource::<AutoPaint>().plan.is_empty() || !world.contains_resource::<Terrain>() {
+        return;
+    }
+    let mut acc = crate::scene::Acc::default();
+    {
+        let a = world.resource::<AutoPaint>();
+        let pal = world.resource::<Palette>();
+        let roles = world.resource::<UiState>().terrain.auto_roles.clone();
+        // the roles in map colours, so rock, grass and mud read apart at a glance; other textures by their own colour
+        let rgb = |tex: &str| match roles.iter().position(|r| r.as_deref() == Some(tex)) {
+            Some(0) => [0.70, 0.70, 0.74],
+            Some(1) => [0.38, 0.78, 0.26],
+            Some(2) => [0.55, 0.34, 0.16],
+            _ => pal.swatches.iter().find(|s| s.tex == tex).map_or([0.5; 3], |s| s.rgb),
+        };
+        let t = world.resource::<Terrain>();
+        for c in &a.plan {
+            let p = &t.patches[c.patch];
+            let Some(q) = crate::paint::pair_of(&pal.pairs, &c.mat) else { continue };
+            let (ca, cb) = (rgb(&q.a), rgb(&q.b));
+            let nrm = vertex_normals(p);
+            let base = acc.pos.len() as u32;
+            for (k, v) in p.pos.iter().enumerate() {
+                let n = nrm[k];
+                acc.pos.push(to_bevy([v[0] + n[0] * LIFT, v[1] + n[1] * LIFT, v[2] + n[2] * LIFT]));
+                acc.nrm.push(to_bevy(n));
+                acc.uv.push([0.0, 0.0]);
+                let f = (c.alpha[k] / 255.0) as f32;
+                let col: Vec<f32> = (0..3).map(|i| ca[i] + (cb[i] - ca[i]) * f).collect();
+                acc.col.push([col[0], col[1], col[2], 0.7 * c.inside[k] as f32]);
+            }
+            for tr in &p.tris {
+                acc.idx.extend_from_slice(&[base + tr[0], base + tr[1], base + tr[2]]);
+            }
+        }
+    }
+    let mat = match world.resource::<AutoPaint>().mat.clone() {
+        Some(m) => m,
+        None => {
+            let m = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+                base_color: Color::WHITE,
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            world.resource_mut::<AutoPaint>().mat = Some(m.clone());
+            m
+        }
+    };
+    let (mesh, aabb) = crate::render::make_world_mesh(acc.into_mesh(true));
+    let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    let e = world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, AutoPreview)).id();
+    world.resource_mut::<AutoPaint>().ents = vec![e];
+}
+
+/// Default roles from the palette's names: a rock that is not cave rock, something green, dark earth.
+pub fn default_roles(sw: &[(String, String)]) -> [Option<String>; 3] {
+    let find = |f: &dyn Fn(&str) -> bool| sw.iter().find(|(_, n)| f(n)).map(|(t, _)| t.clone());
+    let rock = find(&|n| (n.starts_with("камень") && !n.contains("пещер")) || n.starts_with("скала")).or_else(|| find(&|n| n.starts_with("камень")));
+    let grass = find(&|n| n.contains("зелён") || n.starts_with("трава") || n.starts_with("мох"));
+    let mud = find(&|n| n.starts_with("грязь") || n.contains("тёмн")).or_else(|| find(&|n| n.starts_with("земля")));
+    [rock, grass, mud]
+}
+
+pub fn report(world: &World) -> Value {
+    let a = world.resource::<AutoPaint>();
+    json!({
+        "plan": a.plan.iter().map(|c| json!({"patch": c.patch, "mat": c.mat})).collect::<Vec<_>>(),
+        "for_selection": a.for_selection, "skipped": a.skipped, "applied": a.applied, "shown": a.shown.is_some() && !a.ents.is_empty(),
+    })
+}
+
+/// The «Авто-краска» part of the tool card.
+pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize, bool)) {
+    use crate::ui::theme;
+    if t.swatches.is_empty() {
+        ui.label(theme::dim("Наведите кисть на землю — здесь появятся текстуры карты"));
+        return;
+    }
+    if t.auto_roles.iter().all(|r| r.is_none()) {
+        t.auto_roles = default_roles(&t.swatches);
+    }
+    let ctx = ui.ctx().clone();
+    for (i, role) in ROLES.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_sized([62.0, 40.0], egui::Label::new(theme::dim(*role)));
+            let tex = t.auto_roles[i].clone();
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+            match tex.as_deref().and_then(|x| t.thumbs.get(&ctx, x)) {
+                Some(id) => {
+                    ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                }
+                None => {
+                    ui.painter().rect_filled(r, 4.0, theme::BG);
+                }
+            }
+            let on = t.auto_pick == Some(i);
+            ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(if on { 3.0 } else { 1.0 }, if on || resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+            let name = tex.as_ref().and_then(|x| t.swatches.iter().find(|(s, _)| s == x)).map_or("не выбрано".to_string(), |(_, n)| n.clone());
+            let l = ui.label(name);
+            theme::mark(&ctx, format!("auto:role:{i}"), r.union(l.rect));
+            if resp.on_hover_text("Выбрать другую текстуру").clicked() || l.clicked() {
+                t.auto_pick = if on { None } else { Some(i) };
+            }
+        });
+        if t.auto_pick == Some(i) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                    if let Some(id) = t.thumbs.get(&ctx, tex) {
+                        ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    }
+                    ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+                    theme::mark(&ctx, format!("auto:choose:{k}"), r);
+                    if resp.on_hover_text(name.as_str()).clicked() {
+                        t.auto_roles[i] = Some(tex.clone());
+                        t.auto_pick = None;
+                    }
+                }
+            });
+        }
+    }
+    ui.add_space(4.0);
+    let (n, for_sel) = planned;
+    if for_sel {
+        ui.colored_label(theme::ACCENT, format!("Выделенная земля: перекрасится {n} кв."));
+        ui.horizontal(|ui| {
+            let r = ui.button("Применить");
+            theme::mark(&ctx, "auto:apply", r.rect);
+            if r.clicked() {
+                t.auto_apply = true;
+            }
+            let r = ui.button("Отмена");
+            theme::mark(&ctx, "auto:cancel", r.rect);
+            if r.clicked() {
+                t.auto_cancel = true;
+            }
+        });
+    } else {
+        ui.label(theme::dim("Наведите — на земле видно, что получится; щелчок красит круг"));
+        let r = ui.button("Покрасить выделенную землю…").on_hover_text("Земля, выделенная в «Гранях»: сначала будет видно, что получится");
+        theme::mark(&ctx, "auto:selection", r.rect);
+        if r.clicked() {
+            t.auto_sel = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs() -> Vec<Pair> {
+        let p = |m: &str, a: &str, b: &str| Pair { mat: m.into(), a: a.into(), b: b.into() };
+        vec![p("ROCK_G", "rock", "ground"), p("FIELD_G", "dirt", "ground"), p("ROCK_GRASS", "rock", "grass")]
+    }
+
+    #[test]
+    fn roles_by_slope_and_water() {
+        assert_eq!(weights(1.0, 0.0), [0.0, 1.0, 0.0]);
+        assert_eq!(weights(0.5, 0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(weights(1.0, 1.0), [0.0, 0.0, 1.0]);
+        assert_eq!(shore(&[([0.0, 0.0, -10.0], [100.0, 100.0, 0.0])], [50.0, 300.0, 4.0]), 0.0);
+        assert!(shore(&[([0.0, 0.0, -10.0], [100.0, 100.0, 0.0])], [50.0, 110.0, 4.0]) > 0.9);
+        assert_eq!(shore(&[([0.0, 0.0, -300.0], [100.0, 100.0, 0.0])], [50.0, 50.0, -250.0]), 1.0);
+    }
+
+    #[test]
+    fn remaps_keep_what_shows() {
+        let ps = pairs();
+        assert_eq!(remap(&ps[1], 200.0, &ps[0]), Some(255.0));
+        assert_eq!(remap(&ps[1], 10.0, &ps[0]), None);
+        assert_eq!(remap(&ps[0], 30.0, &ps[0]), Some(30.0));
+    }
+
+    #[test]
+    fn a_face_takes_the_blend_its_vertices_want() {
+        let ps = pairs();
+        let p = Patch { material: "FIELD_G".into(), alpha: vec![255.0; 4], pos: vec![[0.0; 3]; 4], ..Default::default() };
+        let want: Vec<HashMap<String, f64>> = (0..4).map(|k| HashMap::from([((if k < 2 { "rock" } else { "ground" }).to_string(), 1.0)])).collect();
+        let c = plan_face(&ps, &p, &[1.0; 4], &want).unwrap();
+        assert_eq!((c.mat.as_str(), c.alpha.clone()), ("ROCK_G", vec![0.0, 0.0, 255.0, 255.0]));
+        // outside the circle a vertex that shows dirt can not take a blend without dirt
+        let p2 = Patch { alpha: vec![0.0, 0.0, 255.0, 255.0], ..p };
+        let c = plan_face(&ps, &p2, &[0.0, 0.0, 1.0, 1.0], &want);
+        assert!(c.is_none_or(|c| c.mat == "FIELD_G"));
+    }
+}

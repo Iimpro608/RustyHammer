@@ -23,6 +23,8 @@ pub struct Pair {
 pub struct Swatch {
     pub tex: String,
     pub name: String,
+    /// Mean colour, 0..1; grey when the texture could not be read.
+    pub rgb: [f32; 3],
 }
 
 #[derive(Resource, Default)]
@@ -166,16 +168,27 @@ pub fn build(world: &mut World) {
     for p in &pairs {
         for t in [&p.a, &p.b] {
             if !swatches.iter().any(|s| &s.tex == t) {
-                swatches.push(Swatch { tex: t.clone(), name: name_of(t) });
+                swatches.push(Swatch { tex: t.clone(), name: name_of(t), rgb: [0.5; 3] });
             }
         }
     }
     // texture file names are often generic or wrong («grass» that is leaf litter): textures sharing a name are told
     // apart by their colour, and a numeral is the last resort
-    let tones: Vec<Option<&str>> = swatches
-        .iter()
-        .map(|s| vfs.read(&format!("materials/{}.vtf", s.tex)).and_then(|b| crate::texture::load_small_rgba(&b, 16)).map(|(_, _, px, _)| tone(&px)))
-        .collect();
+    let mut tones: Vec<Option<&str>> = Vec::new();
+    for s in swatches.iter_mut() {
+        let px = vfs.read(&format!("materials/{}.vtf", s.tex)).and_then(|b| crate::texture::load_small_rgba(&b, 16)).map(|(_, _, px, _)| px);
+        tones.push(px.as_ref().map(|p| tone(p)));
+        if let Some(p) = px {
+            let n = (p.len() / 4).max(1) as f32;
+            let mut m = [0.0f32; 3];
+            for q in p.chunks_exact(4) {
+                for k in 0..3 {
+                    m[k] += q[k] as f32 / 255.0 / n;
+                }
+            }
+            s.rgb = m;
+        }
+    }
     let names: Vec<String> = swatches.iter().map(|s| s.name.clone()).collect();
     for (i, s) in swatches.iter_mut().enumerate() {
         let shared = names.iter().filter(|n| **n == names[i]).count() > 1;

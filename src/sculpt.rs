@@ -22,10 +22,11 @@ pub enum Brush {
     Flatten,
     Noise,
     Paint,
+    Auto,
 }
 
 impl Brush {
-    pub const ALL: [Brush; 6] = [Brush::Raise, Brush::Lower, Brush::Smooth, Brush::Flatten, Brush::Noise, Brush::Paint];
+    pub const ALL: [Brush; 7] = [Brush::Raise, Brush::Lower, Brush::Smooth, Brush::Flatten, Brush::Noise, Brush::Paint, Brush::Auto];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +36,7 @@ impl Brush {
             Brush::Flatten => "Выровнять",
             Brush::Noise => "Шум",
             Brush::Paint => "Краска",
+            Brush::Auto => "Авто-краска",
         }
     }
 
@@ -46,6 +48,7 @@ impl Brush {
             Brush::Flatten => "Тянет землю к высоте точки, где мазок начался",
             Brush::Noise => "Добавляет неровности",
             Brush::Paint => "Смешивает две текстуры участка",
+            Brush::Auto => "Камень на склонах, трава на ровном, грязь у воды; что получится, видно до щелчка",
         }
     }
 
@@ -57,6 +60,7 @@ impl Brush {
             Brush::Flatten => "flatten",
             Brush::Noise => "noise",
             Brush::Paint => "paint",
+            Brush::Auto => "auto",
         }
     }
 
@@ -93,6 +97,14 @@ pub struct SculptUi {
     /// Why the last stroke left some ground as it was.
     pub note: Option<String>,
     pub thumbs: crate::paint::Thumbs,
+    /// «Авто-краска»: the texture of each role (steep, flat, by the water), the role whose texture is being chosen,
+    /// the card's requests, and (faces planned, plan is for the selection) for the card.
+    pub auto_roles: [Option<String>; 3],
+    pub auto_pick: Option<usize>,
+    pub auto_sel: bool,
+    pub auto_apply: bool,
+    pub auto_cancel: bool,
+    pub auto_planned: (usize, bool),
 }
 
 impl Default for SculptUi {
@@ -113,6 +125,12 @@ impl Default for SculptUi {
             allow: Vec::new(),
             note: None,
             thumbs: Default::default(),
+            auto_roles: [None, None, None],
+            auto_pick: None,
+            auto_sel: false,
+            auto_apply: false,
+            auto_cancel: false,
+            auto_planned: (0, false),
         }
     }
 }
@@ -175,9 +193,13 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     let under = hit.map(|(i, _)| i);
     if let Some((i, _)) = hit {
         update_pair(world, i);
-        if world.resource::<UiState>().terrain.brush == Brush::Paint {
+        if matches!(world.resource::<UiState>().terrain.brush, Brush::Paint | Brush::Auto) {
             crate::paint::share(world);
         }
+    }
+    if world.resource::<UiState>().terrain.brush == Brush::Auto && world.resource::<Stroke>().id.is_none() {
+        crate::autopaint::viewport(world, hit.map(|(i, _)| i), at, over_ui, just_pressed);
+        return;
     }
     let active = world.resource::<Stroke>().id.is_some();
     if active && !pressed {
@@ -360,7 +382,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         let scale = (r / 2.5).max(24.0);
                         z + s * RATE * dt * w * (value_noise(v[0] / scale, v[1] / scale) * 2.0 - 1.0)
                     }
-                    Brush::Paint => z,
+                    Brush::Paint | Brush::Auto => z,
                 };
                 if (nz - z).abs() > 1e-9 {
                     if !before.contains_key(&pi) {
@@ -403,7 +425,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
 
 /// Another floor of the surface lies over vertex `v` of patch `pi`, more than a seam's gap above it and not
 /// above the brush itself (an overhang over the brush does not hide what the brush is on).
-fn covered(t: &Terrain, surf: &[usize], pi: usize, v: V3, brush_z: f64) -> bool {
+pub(crate) fn covered(t: &Terrain, surf: &[usize], pi: usize, v: V3, brush_z: f64) -> bool {
     let lo = v[2] + 16.0;
     let hi = brush_z + 32.0;
     if lo >= hi {
@@ -424,6 +446,11 @@ fn covered(t: &Terrain, surf: &[usize], pi: usize, v: V3, brush_z: f64) -> bool 
 /// Writes the touched patches into their brushes as one step of the current stroke.
 fn write(world: &mut World, touched: &BTreeSet<usize>) {
     let id = world.resource::<Stroke>().id;
+    write_as(world, touched, id, "Рельеф");
+}
+
+/// The changed patches (shape, alpha, material) written into their brushes as one undo step `id`.
+pub fn write_as(world: &mut World, touched: &BTreeSet<usize>, id: Option<u64>, label: &str) {
     let mut by_solid: HashMap<u64, Vec<usize>> = HashMap::new();
     {
         let t = world.resource::<Terrain>();
@@ -449,7 +476,7 @@ fn write(world: &mut World, touched: &BTreeSet<usize>) {
             solids.push((*sid, Some(text), owner.clone()));
         }
     }
-    if let Err(e) = crate::editor::apply_mixed_stroke(world, "Рельеф", Vec::new(), solids, id) {
+    if let Err(e) = crate::editor::apply_mixed_stroke(world, label, Vec::new(), solids, id) {
         crate::wlog!("рельеф: {e}");
     }
 }
@@ -691,7 +718,7 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
     }
     let Some(c) = stroke.at else { return };
     let r = ui.terrain.radius as f64;
-    let col = if ui.terrain.brush == Brush::Paint { Color::srgb(0.45, 0.75, 1.0) } else { Color::srgb(1.0, 0.82, 0.35) };
+    let col = if matches!(ui.terrain.brush, Brush::Paint | Brush::Auto) { Color::srgb(0.45, 0.75, 1.0) } else { Color::srgb(1.0, 0.82, 0.35) };
     for (rr, a) in [(r, 1.0), (r * 0.5, 0.45)] {
         let n = 72;
         let pts: Vec<Vec3> = (0..=n)

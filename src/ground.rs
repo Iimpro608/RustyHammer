@@ -68,19 +68,37 @@ fn down(world: &World, o: Vec3, skip: &HashSet<u64>) -> Option<pick::Hit> {
     best
 }
 
-/// `o` is under the terrain surface: the first surface above it within `reach` is a displacement.
-fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<f32> {
-    let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain())?;
+/// `o` is inside a hill: the first surface above it within `reach` is the top of a displacement that faces up and
+/// whose brush reaches down to `o`. A cave ceiling (a displacement facing down, or one whose brush lies wholly
+/// above `o`) is not ground. Distance up and the surface normal there.
+fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<(f32, Vec3)> {
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
+    let terrain = b.terrain()?;
     let t = terrain.ray(o, Vec3::Y, reach)?;
     let w = world.resource::<Editor>().world_bvh.ray(o, Vec3::Y, reach).map(|h| h.t).unwrap_or(f32::MAX);
-    (t.t <= w + 0.5).then_some(t.t)
+    if t.t > w + 0.5 {
+        return None;
+    }
+    let s = crate::scene::to_source(o).map(|c| c as f64);
+    let top = s[2] + t.t as f64;
+    let patches = world.get_resource::<crate::terrain::Terrain>()?;
+    let buried = patches.patches.iter().any(|p| {
+        p.normal[2] >= 0.5
+            && p.height_at(s[0], s[1], top).is_some_and(|z| (z - top).abs() < 1.0)
+            && b.info.get(&p.solid).is_some_and(|i| s[2] >= i.geo.lo[2] - 1.0)
+    });
+    if !buried {
+        return None;
+    }
+    let n = terrain.ray(o + Vec3::Y * (t.t + 1.0), Vec3::NEG_Y, 2.0).map_or(Vec3::Y, |h| h.normal);
+    Some((t.t, n))
 }
 
 /// Surface under one point, probing down from `start` (Bevy y); `reach` is how far up a buried base looks.
 pub fn surface_at(world: &World, x: f32, z: f32, start: f32, reach: f32, skip: &HashSet<u64>) -> Option<Spot> {
     let o = Vec3::new(x, start, z);
-    if let Some(up) = under_terrain(world, o, reach) {
-        return Some(Spot { y: start + up, normal: Vec3::Y });
+    if let Some((up, normal)) = under_terrain(world, o, reach) {
+        return Some(Spot { y: start + up, normal });
     }
     let h = down(world, o, skip)?;
     let n = if h.normal.y < 0.0 { -h.normal } else { h.normal };

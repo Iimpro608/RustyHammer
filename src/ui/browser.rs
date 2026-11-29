@@ -673,7 +673,11 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                     };
                     theme::mark(ui.ctx(), format!("model:{k}"), resp.rect);
                     let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
-                    let resp = resp.on_hover_ui(|ui| model_tip(ui, cat, path, set, what));
+                    let resp = resp.on_hover_ui(|ui| {
+                        model_tip(ui, cat, path, set, what);
+                        theme::mark(ui.ctx(), "tip:model", ui.min_rect());
+                    });
+                    theme::mark(ui.ctx(), format!("cat:{k}"), resp.rect);
                     if resp.clicked() {
                         if replace_for {
                             replace = Some(path.clone());

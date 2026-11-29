@@ -315,6 +315,26 @@ impl Catalog {
         Ok(())
     }
 
+    /// The export process has ended and waits to be read.
+    pub fn export_done(&self) -> bool {
+        matches!(&self.state, LoadState::Exporting(p, _) if p.done())
+    }
+
+    /// «Уже стоит на карте» from the models the map uses now; models built into the map stay flagged.
+    pub fn refresh_on_map(&mut self, map_models: &HashSet<String>) {
+        let mut changed = false;
+        for it in self.items.iter_mut().filter(|i| i.pack != "map") {
+            let on = map_models.contains(&it.path);
+            if it.on_map != on {
+                it.on_map = on;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rev += 1;
+        }
+    }
+
     /// True on the frame the export finished, either way.
     pub fn poll_export(&mut self, map_models: &HashSet<String>) -> bool {
         let LoadState::Exporting(p, _) = &self.state else { return false };
@@ -476,7 +496,7 @@ impl Catalog {
             .collect();
         let file = self.dir.join("tags.json");
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let t = Instant::now();
             let (m, fresh) = tagger::run(&vfs, &inputs, &file);
             let _ = tx.send((m, fresh, t.elapsed().as_secs_f32()));
@@ -712,7 +732,7 @@ fn start_slot(world: &mut World, k: usize) {
         let have_t = lib.have_tex();
         let tx = world.resource::<Catalog>().tx.clone();
         let paths = need_load;
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let mut st = scene::Stats::default();
             let b = scene::build_assets(&vfs, &paths, &[], &have_m, &have_t, None, &mut st);
             let _ = tx.send((paths, b));

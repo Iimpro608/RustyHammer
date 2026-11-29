@@ -123,9 +123,24 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 super::toolgroups::apply_mode(&mut u, m);
             }
         }
-        Cmd::ToolScatter | Cmd::ToolPlace => {
+        Cmd::ToolBuild => u.tool = Tool::Build,
+        c if super::toolgroups::build_kind(c).is_some() => {
+            u.tool = Tool::Build;
+            drop(u);
+            let kind = super::toolgroups::build_kind(c).unwrap_or_default();
+            let mut b = world.resource_mut::<crate::build::BuildUi>();
+            if b.kind != kind {
+                b.kind = kind;
+                b.draw = None;
+                b.grab = None;
+                b.slide = None;
+            }
+        }
+        Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
+            } else if c == Cmd::ToolFoliage {
+                u.tool = Tool::Foliage;
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;
@@ -167,6 +182,14 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::TerrainNew => {
+            drop(u);
+            world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+        }
+        Cmd::WaterCreate => {
+            drop(u);
+            world.resource_mut::<Actions>().push(crate::actions::Action::Water(crate::water::WaterReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+        }
         Cmd::TerrainView => {
             drop(u);
             let mut v = world.resource_mut::<crate::terrain::TerrainView>();
@@ -1397,6 +1420,13 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     find = Some(where_q(None, None, None, None, None, None, Some("mine=false".into())));
                 }
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
+                if !st.built.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(theme::dim("Постройки «Строить» (браши, в «вещи» не входят)"));
+                    for (k, n, b) in &st.built {
+                        row(ui, k, *n, Some(format!("{b} бр.")));
+                    }
+                }
             }
         });
     });

@@ -3,8 +3,10 @@
 //! pushed as an [`Action`], the same commands the control port takes.
 
 mod browser;
+pub(crate) mod build;
 mod card;
 mod extra;
+pub(crate) mod foliage;
 mod handles;
 mod more;
 mod ortho;
@@ -56,10 +58,12 @@ pub enum Tool {
     Light,
     Scatter,
     Erase,
+    Foliage,
     Measure,
     Figure,
     Faces,
     Terrain,
+    Build,
 }
 
 impl Tool {
@@ -73,15 +77,17 @@ impl Tool {
             Tool::Light => ("Свет", "щелчок ставит источник, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
+            Tool::Foliage => ("Растения", "ведите по земле; Shift — стереть, Alt+щелчок — взять модель, колесо — размер"),
             Tool::Measure => ("Линейка", "две точки"),
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
+            Tool::Build => ("Строить", "тяните по земле — стена"),
         }
     }
 
     fn is_brush(&self) -> bool {
-        matches!(self, Tool::Scatter | Tool::Erase)
+        matches!(self, Tool::Scatter | Tool::Erase | Tool::Foliage)
     }
 }
 
@@ -153,6 +159,17 @@ pub struct UiState {
     fonts_set: bool,
     icons: IconSet,
     pub scatter: ScatterUi,
+    pub foliage: crate::foliage::Brush,
+    pub foliage_presets: Vec<crate::foliage::Preset>,
+    /// What the stroke did and how many static models the map has, for the card.
+    pub foliage_live: (crate::foliage::StrokeTally, usize),
+    /// The brush ring laid on the ground, and the fainter half ring.
+    pub foliage_ring: (Vec<Vec3>, Vec<Vec3>),
+    pub foliage_erasing: bool,
+    /// Why nothing can be put under the brush where it stands, and where that was looked up.
+    pub foliage_block: Option<&'static str>,
+    pub foliage_kit_name: Option<String>,
+    foliage_probe_at: Option<(Vec3, f32, Option<&'static str>)>,
     erase_layers: HashSet<Layer>,
     erase_radius: f32,
     pub terrain: crate::sculpt::SculptUi,
@@ -227,6 +244,14 @@ impl UiState {
             fonts_set: false,
             icons: IconSet::default(),
             scatter: ScatterUi { models: Vec::new(), radius: 256.0, density: 0.3, scale: [0.85, 1.15], tilt: false, random_yaw: true, min_dist: 48.0, min_dist_props: 24.0, max_slope: 45.0 },
+            foliage: Default::default(),
+            foliage_presets: Vec::new(),
+            foliage_live: Default::default(),
+            foliage_ring: Default::default(),
+            foliage_erasing: false,
+            foliage_block: None,
+            foliage_kit_name: None,
+            foliage_probe_at: None,
             erase_layers: [Layer::Trees, Layer::Plants, Layer::Rocks].into_iter().collect(),
             erase_radius: 192.0,
             terrain: Default::default(),
@@ -256,10 +281,12 @@ pub fn add(app: &mut App) {
         .init_resource::<terrain::SurfaceHover>()
         .add_systems(Update, terrain::hover.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, terrain::label.after(ui_system))
+        .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -307,6 +334,12 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Figure => Tool::Figure,
             ToolReq::Faces => Tool::Faces,
             ToolReq::Terrain => Tool::Terrain,
+            ToolReq::Build => Tool::Build,
+            ToolReq::Foliage => {
+                ui.tab = Tab::Browser;
+                ui.browser.source = browser::Source::Catalog;
+                Tool::Foliage
+            }
         };
     }
 }
@@ -442,7 +475,7 @@ fn cycle_pick(u: &mut UiState, actions: &mut Actions, step: isize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cam_control(
+pub(crate) fn cam_control(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -460,7 +493,8 @@ fn cam_control(
     let looking = buttons.pressed(MouseButton::Right);
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() {
+    // in the build tool a right click steps back instead
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && ui.tool != Tool::Build {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
@@ -507,6 +541,8 @@ fn cam_control(
         if matches!(ui.tool, Tool::Place(_)) && !looking {
             let step = if view.angle_snap > 0.0 { view.angle_snap } else { 15.0 };
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
+        } else if ui.tool == Tool::Foliage && !looking {
+            ui.foliage.radius = (ui.foliage.radius * 1.15f32.powf(notches)).clamp(16.0, 4096.0);
         } else if ui.tool == Tool::Terrain && !looking {
             // wheel sizes the terrain brush, Shift+wheel sets its strength
             let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -545,7 +581,8 @@ fn cam_control(
     }
     let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) { 4.0 } else { 1.0 };
     let want = if v != Vec3::ZERO { v.normalize() * ctl.speed * boost } else { Vec3::ZERO };
-    let dt = time.delta_secs();
+    // the first frame after an idle sleep would carry the whole sleep
+    let dt = time.delta_secs().min(0.05);
     ctl.vel = if set.fly_accel <= 0.0 { want } else { ctl.vel.lerp(want, 1.0 - (-dt * 3.0 / set.fly_accel).exp()) };
     if ctl.vel.length_squared() < 1.0 && want == Vec3::ZERO {
         ctl.vel = Vec3::ZERO;
@@ -601,6 +638,8 @@ fn hotkeys(
             ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if ui.tool == Tool::Build {
+            // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if !matches!(ui.tool, Tool::Select) {
@@ -649,6 +688,10 @@ fn hotkeys(
             ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
             return;
         }
+    }
+    // the build tool turns what it is about to put down (a roof's ridge) with R
+    if ui.tool == Tool::Build && !ctrl && !alt && jp(KeyCode::KeyR) {
+        return;
     }
     for code in keys.get_just_pressed() {
         if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt) {
@@ -747,7 +790,30 @@ fn select_one(id: Option<u64>, toggle: bool) -> Action {
     }
 }
 
-fn viewport_input(world: &mut World) {
+/// What the cursor ray last met and under which state: a still cursor over an unchanged scene casts a few
+/// times a second instead of every frame. Models that finish loading change the scene without a revision,
+/// hence the age limit.
+#[derive(Default)]
+struct HoverMemo {
+    key: Option<HoverKey>,
+    at: Option<std::time::Instant>,
+    hit: Option<(Vec3, Vec3)>,
+    hover: Vec<u64>,
+}
+
+#[derive(PartialEq)]
+struct HoverKey {
+    at: [u32; 2],
+    ray: [u32; 6],
+    revs: [u64; 3],
+    /// The world index published in the background replaces the Arc, not the revision.
+    bvh: usize,
+    view: [usize; 3],
+    only_mine: bool,
+    brush_tool: bool,
+}
+
+fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
     }
@@ -766,20 +832,58 @@ fn viewport_input(world: &mut World) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    // the ground under the cursor, for brushes, the ruler, figures and paste
-    let hit = match (ray, over_ui) {
-        (Some((_, r)), false) => {
-            let with_ents = !tool.is_brush();
-            editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !buttons.pressed(MouseButton::Right);
+    let key = match (ray, over_ui) {
+        (Some((p, r)), false) => {
+            let v = world.resource::<ViewState>();
+            let (o, d) = (r.origin, *r.direction);
+            Some(HoverKey {
+                at: [p.x.to_bits(), p.y.to_bits()],
+                ray: [o.x.to_bits(), o.y.to_bits(), o.z.to_bits(), d.x.to_bits(), d.y.to_bits(), d.z.to_bits()],
+                revs: [
+                    world.resource::<editor::Editor>().revision,
+                    world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.rev),
+                    world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.rev),
+                ],
+                bvh: std::sync::Arc::as_ptr(&world.resource::<editor::Editor>().world_bvh) as usize,
+                view: [v.hidden.len(), v.layers_off.len(), v.culled.len()],
+                only_mine: v.only_mine,
+                brush_tool: tool.is_brush(),
+            })
         }
         _ => None,
     };
-    world.resource_mut::<UiState>().hit = hit;
-    // what is under the cursor, for the hover label
-    let hover = match (&tool, ray, over_ui) {
-        (Tool::Select | Tool::Move | Tool::Rotate, Some((p, r)), false) if !gizmo_busy && !buttons.pressed(MouseButton::Right) => overlay::candidates(world, p, Some(r)),
-        _ => Vec::new(),
+    let fresh = memo.at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+    let (hit, hover) = if fresh && key.is_some() && key == memo.key {
+        (memo.hit, if want_hover { memo.hover.clone() } else { Vec::new() })
+    } else {
+        // the ground under the cursor, for brushes, the ruler, figures and paste
+        let hit = match (ray, over_ui) {
+            (Some((_, r)), false) => {
+                let with_ents = !tool.is_brush();
+                editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+            }
+            _ => None,
+        };
+        // what is under the cursor, for the hover label
+        let hover = match ray {
+            Some((p, r)) if want_hover && !over_ui => overlay::candidates(world, p, Some(r)),
+            _ => Vec::new(),
+        };
+        // kept only with its hover list, or a tool that shows it would come back to an empty one
+        memo.key = if want_hover { key } else { None };
+        memo.hover = hover.clone();
+        memo.hit = hit;
+        memo.at = Some(std::time::Instant::now());
+        (hit, hover)
     };
+    world.resource_mut::<UiState>().hit = hit;
+    if crate::water::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
+        return;
+    }
+    if crate::disp_new::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
+        return;
+    }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
@@ -912,10 +1016,15 @@ fn viewport_input(world: &mut World) {
             };
             world.resource_mut::<Actions>().push(a);
         }
+        Tool::Foliage => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            foliage_input(world, ray.map(|r| r.1), hit, over_ui, &buttons, shift, alt);
+        }
         Tool::Terrain => {
             world.resource_mut::<UiState>().ghost_origin = None;
             crate::sculpt::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left));
         }
+        Tool::Build => crate::build::viewport(world, ray, over_ui, typing),
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
@@ -1303,11 +1412,22 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     }
     if ui.tool.is_brush() {
         if let Some((p, n)) = ui.hit {
-            let r = if ui.tool == Tool::Scatter { ui.scatter.radius } else { ui.erase_radius };
-            let c = if ui.tool == Tool::Scatter { Color::srgb(0.5, 0.95, 0.5) } else { Color::srgb(1.0, 0.45, 0.4) };
-            let n = if n.y < 0.0 { -n } else { n };
-            gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r, c);
-            gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
+            if ui.tool == Tool::Foliage {
+                // the same look as the terrain brush: a ring on the ground, a fainter one at half, a tick up
+                let c = if ui.foliage_erasing || ui.foliage_block.is_some() { Color::srgb(1.0, 0.45, 0.4) } else { Color::srgb(0.5, 0.95, 0.5) };
+                for (ring, a) in [(&ui.foliage_ring.0, 1.0), (&ui.foliage_ring.1, 0.45)] {
+                    if ring.len() > 1 {
+                        gizmos.linestrip(ring.iter().copied(), c.with_alpha(a));
+                    }
+                }
+                gizmos.line(p + Vec3::Y * 3.0, p + Vec3::Y * 27.0, c);
+            } else {
+                let r = if ui.tool == Tool::Scatter { ui.scatter.radius } else { ui.erase_radius };
+                let c = if ui.tool == Tool::Scatter { Color::srgb(0.5, 0.95, 0.5) } else { Color::srgb(1.0, 0.45, 0.4) };
+                let n = if n.y < 0.0 { -n } else { n };
+                gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r, c);
+                gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
+            }
         }
     }
     if ui.tool == Tool::Measure {
@@ -1344,7 +1464,7 @@ type ExtraRes<'w, 's> = (
     Res<'w, Figures>,
     Res<'w, CamCtl>,
 );
-type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>);
+type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>, ResMut<'w, crate::build::BuildUi>);
 type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>, Option<Res<'w, crate::hidden::HideSteps>>);
 
 fn sound_tidy(world: &mut World) {
@@ -1368,7 +1488,7 @@ fn ui_system(
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
-    let (mut sounds, mut settings, mut face_ui, face_view) = more;
+    let (mut sounds, mut settings, mut face_ui, face_view, mut build_ui) = more;
     let (finder, problems, brush_boxes, brush_view, hide_steps) = stage;
     let hide_steps = hide_steps.as_deref();
     // pictures for the rows of the hidden list
@@ -1421,20 +1541,20 @@ fn ui_system(
 
     let brush_hidden = brush_view.as_ref().map(|b| b.hidden).unwrap_or(0);
     let brush_count = brush_view.map(|b| b.count).unwrap_or(0);
-    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter) {
+    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) {
         u.tab = Tab::Props;
     }
     u.extra.brush_seen = brush_count;
     let sel_vec: Vec<u64> = sel.ids.iter().copied().collect();
     // leaving the placing tools shows the card of what was just put down
-    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter);
+    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage);
     if u.was_placing && !placing && !sel_vec.is_empty() && !u.browser.replace_for {
         u.tab = Tab::Props;
     }
     u.was_placing = placing;
     if sel_vec != u.last_sel {
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter) && !browsing_map && !u.browser.replace_for {
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -1555,7 +1675,7 @@ fn ui_system(
                     settings.foliage_distance = d;
                 }
                 theme::section(ui, "Свет и небо");
-                // the game-light views show the map as the game does: always night, always the sky
+                // the game-light views show the light, sky and fog the map itself sets
                 let mut night = env.night || env.game;
                 let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
                 theme::mark(ui.ctx(), "view:night", r.rect);
@@ -1767,7 +1887,7 @@ fn ui_system(
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
-            let mode = toolgroups::mode_now(&t, u.terrain.brush);
+            let mode = toolgroups::mode_now(&t, u.terrain.brush, build_ui.kind);
             u.tg.follow(&t, mode);
             if let Some(g) = u.tg.req.take() {
                 u.tg.press(g, &mut run);
@@ -1869,7 +1989,7 @@ fn ui_system(
     theme::mark(&ctx, "strip", tools_r.response.rect);
     {
         let mut run = Vec::new();
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
         u.extra.cmds.extend(run);
     }
@@ -1882,7 +2002,11 @@ fn ui_system(
             u.tab = if k == 0 { Tab::Browser } else { Tab::Props };
         }
         ui.add_space(6.0);
-        tool_options(ui, u, &figs, &mut actions);
+        tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
+        if u.tool == Tool::Build {
+            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            return;
+        }
         if u.tool == Tool::Faces {
             if let Some(lib) = lib.as_deref() {
                 egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
@@ -1909,6 +2033,13 @@ fn ui_system(
         if let Some(m) = actions.last_ui.as_ref().filter(|m| *m != "Готово" && !m.starts_with("Снимок сохранён")) {
             u.toast = Some((m.clone(), std::time::Instant::now()));
         }
+    }
+    // the working-copy save waits for edits.py for seconds: say so for as long as it runs
+    const SAVING: &str = "Сохраняю… записываю правки";
+    if actions.saving() {
+        u.toast = Some((SAVING.into(), std::time::Instant::now()));
+    } else if u.toast.as_ref().is_some_and(|t| t.0 == SAVING) {
+        u.toast = None;
     }
     if let Some((m, t)) = &u.toast {
         let age = t.elapsed().as_secs_f32();
@@ -2262,6 +2393,7 @@ fn ui_system(
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
             crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+            build::take_pick(&mut build_ui, &mut face_ui);
         }
         extra::history_window(&ctx, u, &mut cx);
         extra::problems_window(&ctx, u, &mut cx);
@@ -2368,7 +2500,7 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
@@ -2415,7 +2547,7 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
 }
 
 /// Settings of the brush, ruler and figure tools above the panel.
-fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions) {
+fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
     match u.tool {
         Tool::Scatter => {
@@ -2470,6 +2602,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Terrain => {
             frame.show(ui, |ui| terrain::options(ui, u));
+        }
+        Tool::Foliage => {
+            frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex));
         }
         Tool::Erase => {
             frame.show(ui, |ui| {
@@ -2539,4 +2674,105 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
 /// The tooltip of every «Скрыть» button, for the panels outside this module.
 pub fn hidden_tip() -> &'static str {
     hidden_ui::HIDE_TIP
+}
+
+/// «Растения»: paint while the button is held, Shift erases, Alt+click takes the model under the cursor.
+fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, shift: bool, alt: bool) {
+    {
+        let presets = world.resource::<crate::foliage::Presets>().list.clone();
+        let tally = world.resource::<crate::foliage::StrokeTally>().clone();
+        let have = crate::foliage::static_count(world.resource::<editor::Editor>());
+        let mut u = world.resource_mut::<UiState>();
+        u.foliage_presets = presets;
+        u.foliage_live = (tally, have);
+        u.foliage_erasing = shift;
+    }
+    let ring = hit.map(|(p, _)| {
+        let r = world.resource::<UiState>().foliage.radius;
+        let ed = world.resource::<editor::Editor>();
+        let lay = |rr: f32| -> Vec<Vec3> {
+            (0..=72)
+                .map(|k| {
+                    let a = k as f32 / 72.0 * std::f32::consts::TAU;
+                    let top = Vec3::new(p.x + rr * a.cos(), p.y + rr.min(512.0) + 64.0, p.z + rr * a.sin());
+                    let depth = rr.min(512.0) * 2.0 + 256.0;
+                    // over water the ring lies on its surface, not on the bed under it
+                    let y = ed.world_bvh.ray(top, Vec3::NEG_Y, depth).map(|h| top.y - h.t).unwrap_or(p.y);
+                    let y = ed.water_bvh.ray(top, Vec3::NEG_Y, depth).map(|h| y.max(top.y - h.t)).unwrap_or(y);
+                    Vec3::new(top.x, y + 3.0, top.z)
+                })
+                .collect()
+        };
+        (lay(r), lay(r * 0.5))
+    });
+    world.resource_mut::<UiState>().foliage_ring = ring.unwrap_or_default();
+    // looked up again only when the brush moved or changed size: nine traces and surface lookups
+    let block = match hit {
+        Some((p, _)) if !shift && !alt => {
+            let (r, last) = {
+                let u = world.resource::<UiState>();
+                (u.foliage.radius, u.foliage_probe_at)
+            };
+            match last {
+                Some((at, rr, w)) if at.distance(p) < 8.0 && rr == r => w,
+                _ => {
+                    let w = crate::foliage::blocked(world, p, r);
+                    world.resource_mut::<UiState>().foliage_probe_at = Some((p, r, w));
+                    w
+                }
+            }
+        }
+        _ => None,
+    };
+    world.resource_mut::<UiState>().foliage_block = block;
+    if buttons.just_released(MouseButton::Left) {
+        world.resource_mut::<UiState>().stroke = None;
+    }
+    if over_ui {
+        return;
+    }
+    if alt {
+        if buttons.just_pressed(MouseButton::Left) {
+            let Some(r) = ray else { return };
+            let picked = editor::cast(world, r.origin, *r.direction, &HashSet::new(), true)
+                .and_then(|h| h.id)
+                .and_then(|id| world.resource::<editor::Editor>().doc.get(id).and_then(|e| e.get("model").map(crate::vfs::normalize)));
+            let msg = match picked {
+                Some(m) => {
+                    let mut u = world.resource_mut::<UiState>();
+                    let f = &mut u.foliage;
+                    f.preset = None;
+                    if let Some(k) = f.models.iter().position(|x| *x == m) {
+                        f.models.remove(k);
+                        format!("{} убрана из кисти", crate::names::short(&m))
+                    } else {
+                        f.models.push(m.clone());
+                        format!("{} в кисти", crate::names::short(&m))
+                    }
+                }
+                None => "Под курсором нет вещи с моделью".into(),
+            };
+            world.resource_mut::<Actions>().last_ui = Some(msg);
+        }
+        return;
+    }
+    let Some((p, _)) = hit else { return };
+    let (b, stroke) = {
+        let u = world.resource::<UiState>();
+        (u.foliage.clone(), u.stroke)
+    };
+    let go = match stroke {
+        None if buttons.just_pressed(MouseButton::Left) => Some(tools::seed_now()),
+        Some((id, last)) if buttons.pressed(MouseButton::Left) && last.distance(p) >= b.radius * 0.5 => Some(id),
+        _ => None,
+    };
+    let Some(sid) = go else { return };
+    world.resource_mut::<UiState>().stroke = Some((sid, p));
+    let center = to_source(p);
+    let a = if shift {
+        Action::Foliage { op: "erase".into(), center, models: b.models, radius: b.radius, density: None, spacing: None, scale: None, lean: false, erase_any: b.erase_any, seed: None, stroke: Some(sid) }
+    } else {
+        Action::Foliage { op: "paint".into(), center, models: b.models, radius: b.radius, density: Some(b.density), spacing: Some(b.spacing), scale: Some(b.scale), lean: b.lean, erase_any: false, seed: None, stroke: Some(sid) }
+    };
+    world.resource_mut::<Actions>().push(a);
 }

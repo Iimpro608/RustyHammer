@@ -50,7 +50,7 @@ impl Material for WfMaterial {
         concat!("embedded://", env!("CARGO_CRATE_NAME"), "/wf.wgsl").into()
     }
     fn prepass_fragment_shader() -> ShaderRef {
-        "embedded://wfedit/wf_prepass.wgsl".into()
+        concat!("embedded://", env!("CARGO_CRATE_NAME"), "/wf_prepass.wgsl").into()
     }
     fn alpha_mode(&self) -> AlphaMode {
         self.mode

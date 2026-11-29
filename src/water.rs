@@ -1,0 +1,722 @@
+//! Water: a click on water takes the whole body (water brushes that touch), its level moves the tops of all of them
+//! and keeps their bottoms, a drawn rectangle makes new water, and the card warns where the engine would show it wrong.
+
+use std::collections::{BTreeSet, HashSet};
+
+use bevy::prelude::*;
+use bevy_egui::egui;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::actions::{Action, ActionResult};
+use crate::brushes::{BrushReq, BrushSel, Brushes};
+use crate::doc::SolidOwner;
+use crate::editor::{self, Editor, ViewState};
+use crate::icons::{Icon, IconSet};
+use crate::scene::{to_bevy32, to_source};
+use crate::ui::theme;
+
+/// Boxes this close count as touching: the generator puts river pieces edge to edge.
+const TOUCH: f64 = 1.0;
+/// Other water this far from the body (horizontally) counts as seen together with it.
+const SEEN_TOGETHER: f64 = 6000.0;
+const MIN_SIDE: f64 = 16.0;
+const MIN_DEPTH: f64 = 8.0;
+const FALLBACK_MATERIAL: &str = "nature/water_coast01";
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct WaterReq {
+    pub op: String,
+    /// select: a water brush; the body around it is taken.
+    #[serde(default)]
+    pub brush: Option<u64>,
+    /// level: the new height of the body's top.
+    #[serde(default)]
+    pub level: Option<f64>,
+    /// create: x0 y0 x1 y1 (Source).
+    #[serde(default)]
+    pub rect: Option<[f64; 4]>,
+    #[serde(default)]
+    pub depth: Option<f64>,
+    /// size: width (x) and length (y) of a one-piece body, around its centre.
+    #[serde(default)]
+    pub size: Option<[f64; 2]>,
+    #[serde(default)]
+    pub stroke: Option<u64>,
+    /// draw: arm or disarm drawing a new water rectangle.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// What the card shows about a selection made only of water.
+#[derive(Clone, Debug, Default)]
+pub struct WaterView {
+    pub count: usize,
+    pub level: f64,
+    pub bottom: f64,
+    /// Width and length when the body is one box brush (it can be resized then).
+    pub size: Option<[f64; 2]>,
+    pub warnings: Vec<String>,
+    /// Points of the edge that hang in the air (a few), for the checks.
+    pub open_at: Vec<[f64; 3]>,
+}
+
+/// Drawing new water: armed by «Создать воду», a drag on the ground gives the rectangle.
+#[derive(Resource)]
+pub struct WaterDraw {
+    pub armed: bool,
+    pub depth: f64,
+    /// None: the level is the lowest point of the rectangle's edge (`rim`), so the water does not spill over.
+    pub level: Option<f64>,
+    pub rim: Option<f64>,
+    pub start: Option<[f64; 3]>,
+    pub cur: Option<[f64; 3]>,
+    pub last: Option<String>,
+}
+
+impl Default for WaterDraw {
+    fn default() -> Self {
+        Self { armed: false, depth: 128.0, level: None, rim: None, start: None, cur: None, last: None }
+    }
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct WaterGizmo;
+
+pub fn add(app: &mut App) {
+    // drawn over the ground: the outline of a pool is mostly below the hills around it
+    app.insert_gizmo_config(WaterGizmo, GizmoConfig { depth_bias: -1.0, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
+    app.init_resource::<WaterDraw>().add_systems(Update, preview);
+}
+
+pub fn is_water(b: &Brushes, id: u64) -> bool {
+    b.info.get(&id).is_some_and(|i| i.geo.water && !i.geo.disp)
+}
+
+fn touch(a: &crate::scene::SolidGeo, b: &crate::scene::SolidGeo) -> bool {
+    (0..3).all(|k| a.lo[k] <= b.hi[k] + TOUCH && b.lo[k] <= a.hi[k] + TOUCH)
+}
+
+/// The water brushes connected to `seed` through touching boxes; None when `seed` is not water.
+pub fn body(b: &Brushes, seed: u64) -> Option<Vec<u64>> {
+    if !is_water(b, seed) {
+        return None;
+    }
+    let water: Vec<u64> = b.info.iter().filter(|(id, i)| i.geo.water && !i.geo.disp && !b.hidden.contains(id)).map(|(id, _)| *id).collect();
+    let mut seen: BTreeSet<u64> = BTreeSet::from([seed]);
+    let mut todo = vec![seed];
+    while let Some(a) = todo.pop() {
+        let ga = &b.info[&a].geo;
+        for &o in &water {
+            if !seen.contains(&o) && touch(ga, &b.info[&o].geo) {
+                seen.insert(o);
+                todo.push(o);
+            }
+        }
+    }
+    Some(seen.into_iter().collect())
+}
+
+/// Highest ground (terrain or a brush that is not water) under (x, y), probing down from `from`.
+pub fn ground_top(b: &Brushes, x: f64, y: f64, from: f64, skip: &HashSet<u64>) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    if let Some(t) = b.terrain() {
+        let o = Vec3::from_array(to_bevy32([x as f32, y as f32, from as f32]));
+        if let Some(h) = t.ray(o, Vec3::NEG_Y, 1e6) {
+            best = Some(from - h.t as f64);
+        }
+    }
+    if let Some((_, t)) = b.ray([x, y, from], [0.0, 0.0, -1.0], skip, true) {
+        let z = from - t;
+        best = Some(best.map_or(z, |v: f64| v.max(z)));
+    }
+    best
+}
+
+/// The card's numbers and warnings for a selection; None unless every selected brush is water.
+pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
+    if ids.is_empty() || !ids.iter().all(|id| is_water(b, *id)) {
+        return None;
+    }
+    let geos: Vec<&crate::scene::SolidGeo> = ids.iter().map(|id| &b.info[id].geo).collect();
+    // the box comes from f32 faces: back to the file's 3 decimals
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let level = r3(geos.iter().map(|g| g.hi[2]).fold(f64::MIN, f64::max));
+    let bottom = r3(geos.iter().map(|g| g.lo[2]).fold(f64::MAX, f64::min));
+    let size = (geos.len() == 1 && is_box(geos[0])).then(|| [geos[0].hi[0] - geos[0].lo[0], geos[0].hi[1] - geos[0].lo[1]]);
+    let mut warnings = Vec::new();
+    let tops: BTreeSet<i64> = geos.iter().map(|g| g.hi[2].round() as i64).collect();
+    if tops.len() > 1 {
+        warnings.push(format!("Части этой воды стоят на разной высоте ({} уровня). Сборка это пропускает; как такая вода выглядит в игре, здесь не проверено — надёжнее один уровень.", tops.len()));
+    }
+    // other water seen together with this one at another height
+    let lo = [geos.iter().map(|g| g.lo[0]).fold(f64::MAX, f64::min), geos.iter().map(|g| g.lo[1]).fold(f64::MAX, f64::min)];
+    let hi = [geos.iter().map(|g| g.hi[0]).fold(f64::MIN, f64::max), geos.iter().map(|g| g.hi[1]).fold(f64::MIN, f64::max)];
+    let mut other: Option<f64> = None;
+    let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
+    for (id, i) in &b.info {
+        if !i.geo.water || i.geo.disp || ids.contains(id) || (i.geo.hi[2] - level).abs() < 1.0 {
+            continue;
+        }
+        let dx = (i.geo.lo[0] - hi[0]).max(lo[0] - i.geo.hi[0]).max(0.0);
+        let dy = (i.geo.lo[1] - hi[1]).max(lo[1] - i.geo.hi[1]).max(0.0);
+        if dx.hypot(dy) >= SEEN_TOGETHER {
+            continue;
+        }
+        // water under a roof of ground (a cave pool) is not seen from the open
+        let (cx, cy) = ((i.geo.lo[0] + i.geo.hi[0]) / 2.0, (i.geo.lo[1] + i.geo.hi[1]) / 2.0);
+        if ground_top(b, cx, cy, i.geo.hi[2] + 20000.0, &skip).is_some_and(|z| z > i.geo.hi[2] + 32.0) {
+            continue;
+        }
+        if other.is_none_or(|o| (i.geo.hi[2] - level).abs() < (o - level).abs()) {
+            other = Some(i.geo.hi[2]);
+        }
+    }
+    if let Some(o) = other {
+        let d = o - level;
+        warnings.push(format!(
+            "Рядом вода на другой высоте ({:.0} ед. {}). Сборка это пропускает; как две глади разной высоты выглядят вместе в игре, здесь не проверено — надёжнее один уровень, как у реки.",
+            d.abs(),
+            if d > 0.0 { "выше" } else { "ниже" }
+        ));
+    }
+    // edges of the top that stand in the air: the water shows a wall there, or runs out over the ground
+    let inside_body = |x: f64, y: f64| geos.iter().any(|g| x >= g.lo[0] - TOUCH && x <= g.hi[0] + TOUCH && y >= g.lo[1] - TOUCH && y <= g.hi[1] + TOUCH);
+    let (mut open, mut total) = (0usize, 0usize);
+    let mut open_at = Vec::new();
+    for g in &geos {
+        let step = 64.0;
+        let mut pts = Vec::new();
+        let nx = ((g.hi[0] - g.lo[0]) / step).ceil().max(1.0) as usize;
+        let ny = ((g.hi[1] - g.lo[1]) / step).ceil().max(1.0) as usize;
+        for k in 0..=nx {
+            let x = g.lo[0] + (g.hi[0] - g.lo[0]) * k as f64 / nx as f64;
+            pts.push((x, g.lo[1] - 4.0));
+            pts.push((x, g.hi[1] + 4.0));
+        }
+        for k in 0..=ny {
+            let y = g.lo[1] + (g.hi[1] - g.lo[1]) * k as f64 / ny as f64;
+            pts.push((g.lo[0] - 4.0, y));
+            pts.push((g.hi[0] + 4.0, y));
+        }
+        for (x, y) in pts {
+            if inside_body(x, y) && geos.iter().any(|o| !std::ptr::eq(*o, *g) && x >= o.lo[0] - TOUCH && x <= o.hi[0] + TOUCH && y >= o.lo[1] - TOUCH && y <= o.hi[1] + TOUCH) {
+                continue;
+            }
+            total += 1;
+            let gz = ground_top(b, x, y, g.hi[2] + 256.0, &skip);
+            if gz.is_none_or(|z| z < g.hi[2] - 1.0) {
+                open += 1;
+                if open_at.len() < 12 {
+                    open_at.push([x, y, gz.unwrap_or(f64::NAN)]);
+                }
+            }
+        }
+    }
+    if open > 0 {
+        warnings.push(format!(
+            "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает. Опустите уровень или поднимите берег."
+        ));
+    }
+    Some(WaterView { count: ids.len(), level, bottom, size, warnings, open_at })
+}
+
+/// Lowest ground along the edge of a rectangle (every 32 units), probing from `from` down.
+fn rim_level(b: &Brushes, r: [f64; 4], from: f64) -> Option<f64> {
+    let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
+    let [x0, y0, x1, y1] = r;
+    let n = |a: f64, c: f64| ((c - a).abs() / 32.0).ceil().max(1.0) as usize;
+    let mut low: Option<f64> = None;
+    let mut probe = |x: f64, y: f64| {
+        if let Some(z) = ground_top(b, x, y, from, &skip) {
+            low = Some(low.map_or(z, |l: f64| l.min(z)));
+        }
+    };
+    let (nx, ny) = (n(x0, x1), n(y0, y1));
+    for k in 0..=nx {
+        let x = x0 + (x1 - x0) * k as f64 / nx as f64;
+        probe(x, y0);
+        probe(x, y1);
+    }
+    for k in 0..=ny {
+        let y = y0 + (y1 - y0) * k as f64 / ny as f64;
+        probe(x0, y);
+        probe(x1, y);
+    }
+    low
+}
+
+/// Lowest ground inside a rectangle, on a grid of at most 65×65 probes.
+/// Ground lower than this under the probe height does not count as a pool's bed.
+const DEEPEST: f64 = 576.0;
+
+fn floor_level(b: &Brushes, r: [f64; 4], from: f64) -> Option<f64> {
+    let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
+    let [x0, y0, x1, y1] = r;
+    let n = |a: f64, c: f64| ((c - a).abs() / 32.0).ceil().clamp(1.0, 64.0) as usize;
+    let (nx, ny) = (n(x0, x1), n(y0, y1));
+    let mut low: Option<f64> = None;
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let (x, y) = (x0 + (x1 - x0) * i as f64 / nx as f64, y0 + (y1 - y0) * j as f64 / ny as f64);
+            // a hole far down (a cave mouth, a gap in the ground) is not the pool's bed: the box would fill it
+            if let Some(z) = ground_top(b, x, y, from, &skip).filter(|z| *z > from - DEEPEST) {
+                low = Some(low.map_or(z, |l: f64| l.min(z)));
+            }
+        }
+    }
+    low
+}
+
+pub fn is_box(g: &crate::scene::SolidGeo) -> bool {
+    g.planes.len() == 6 && g.planes.iter().all(|(n, _)| n.iter().filter(|c| c.abs() > 1e-6).count() == 1)
+}
+
+fn num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as i64)
+    } else {
+        let t = format!("{v:.3}");
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// The solid text with every plane-point coordinate `axis` equal to `from` (within 0.01) set to `to`.
+pub fn move_coord(text: &str, axis: usize, pairs: &[(f64, f64)]) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let Some(at) = line.find("\"plane\" \"") else {
+            out.push_str(line);
+            continue;
+        };
+        let head = &line[..at + 9];
+        let rest = &line[at + 9..];
+        let end = rest.find('"')?;
+        let mut pts = Vec::new();
+        for p in rest[..end].split('(').skip(1) {
+            let p = p.split(')').next()?;
+            let mut c: Vec<f64> = p.split_whitespace().map(|x| x.parse().ok()).collect::<Option<Vec<f64>>>()?;
+            if c.len() != 3 {
+                return None;
+            }
+            for (from, to) in pairs {
+                if (c[axis] - from).abs() < 0.01 {
+                    c[axis] = *to;
+                    break;
+                }
+            }
+            pts.push(format!("({} {} {})", num(c[0]), num(c[1]), num(c[2])));
+        }
+        out.push_str(head);
+        out.push_str(&pts.join(" "));
+        out.push_str(&rest[end..]);
+    }
+    Some(out)
+}
+
+fn selected(world: &World) -> Vec<u64> {
+    world.resource::<BrushSel>().ids.iter().copied().collect()
+}
+
+fn select(world: &mut World, ids: Vec<u64>) {
+    let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
+}
+
+/// The map's water material: the one most of its water brushes show on top.
+fn water_material(world: &World) -> String {
+    let b = world.resource::<Brushes>();
+    let ed = world.resource::<Editor>();
+    let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (id, i) in &b.info {
+        if !i.geo.water || i.geo.disp {
+            continue;
+        }
+        let Some(t) = ed.doc.solid(*id) else { continue };
+        for l in t.lines() {
+            if let Some(m) = l.trim().strip_prefix("\"material\" \"").and_then(|r| r.strip_suffix('"')) {
+                if !m.to_ascii_uppercase().starts_with("TOOLS/") {
+                    *n.entry(m.to_string()).or_default() += 1;
+                }
+            }
+        }
+    }
+    n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0).unwrap_or_else(|| FALLBACK_MATERIAL.into())
+}
+
+pub fn box_text(sid: u64, side_ids: &[u64], lo: [f64; 3], hi: [f64; 3], top: &str, nl: &str) -> String {
+    let [x0, y0, z0] = lo.map(num);
+    let [x1, y1, z1] = hi.map(num);
+    let sides = [
+        (format!("({x0} {y1} {z1}) ({x1} {y1} {z1}) ({x1} {y0} {z1})"), top, "[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"),
+        (format!("({x0} {y0} {z0}) ({x1} {y0} {z0}) ({x1} {y1} {z0})"), "TOOLS/TOOLSNODRAW", "[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"),
+        (format!("({x0} {y1} {z1}) ({x0} {y0} {z1}) ({x0} {y0} {z0})"), "TOOLS/TOOLSNODRAW", "[0 1 0 0] 0.25", "[0 0 -1 0] 0.25"),
+        (format!("({x1} {y0} {z1}) ({x1} {y1} {z1}) ({x1} {y1} {z0})"), "TOOLS/TOOLSNODRAW", "[0 1 0 0] 0.25", "[0 0 -1 0] 0.25"),
+        (format!("({x1} {y1} {z1}) ({x0} {y1} {z1}) ({x0} {y1} {z0})"), "TOOLS/TOOLSNODRAW", "[1 0 0 0] 0.25", "[0 0 -1 0] 0.25"),
+        (format!("({x0} {y0} {z1}) ({x1} {y0} {z1}) ({x1} {y0} {z0})"), "TOOLS/TOOLSNODRAW", "[1 0 0 0] 0.25", "[0 0 -1 0] 0.25"),
+    ];
+    let mut t = format!("\tsolid{nl}\t{{{nl}\t\t\"id\" \"{sid}\"{nl}");
+    for ((plane, mat, u, v), id) in sides.iter().zip(side_ids) {
+        t.push_str(&format!(
+            "\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{id}\"{nl}\t\t\t\"plane\" \"{plane}\"{nl}\t\t\t\"material\" \"{mat}\"{nl}\t\t\t\"uaxis\" \"{u}\"{nl}\t\t\t\"vaxis\" \"{v}\"{nl}\t\t\t\"rotation\" \"0\"{nl}\t\t\t\"lightmapscale\" \"16\"{nl}\t\t\t\"smoothing_groups\" \"0\"{nl}\t\t}}{nl}"
+        ));
+    }
+    t.push_str(&format!("\t}}{nl}"));
+    t
+}
+
+fn info(world: &mut World) -> ActionResult {
+    let ids: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
+    let b = world.resource::<Brushes>();
+    let d = world.resource::<WaterDraw>();
+    let v = view(b, &ids);
+    Ok(json!({
+        "water": v.as_ref().map(|v| json!({"count": v.count, "level": v.level, "bottom": v.bottom, "size": v.size, "warnings": v.warnings, "open_at": v.open_at})),
+        "ids": ids.iter().collect::<Vec<_>>(),
+        "drawing": d.armed, "depth": d.depth, "draw_level": d.level, "last": d.last,
+    }))
+}
+
+pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
+    if !world.contains_resource::<Brushes>() {
+        return Err("the map is not loaded".into());
+    }
+    match r.op.as_str() {
+        "select" => {
+            let id = r.brush.ok_or("brush")?;
+            let ids = body(world.resource::<Brushes>(), id).ok_or_else(|| format!("{id}: not water"))?;
+            select(world, ids);
+            info(world)
+        }
+        "level" => {
+            let level = r.level.ok_or("level")?;
+            let ids = selected(world);
+            let (solids, top) = {
+                let b = world.resource::<Brushes>();
+                if ids.is_empty() || !ids.iter().all(|id| is_water(b, *id)) {
+                    return Err("выберите воду".into());
+                }
+                let top = ids.iter().map(|id| b.info[id].geo.hi[2]).fold(f64::MIN, f64::max);
+                let dz = (level * 1000.0).round() / 1000.0 - top;
+                let ed = world.resource::<Editor>();
+                let mut solids = Vec::new();
+                for id in &ids {
+                    let g = &b.info[id].geo;
+                    let to = g.hi[2] + dz;
+                    if to < g.lo[2] + 1.0 {
+                        return Err(format!("вода не может стоять ниже своего дна ({:.0} ед.)", g.lo[2]));
+                    }
+                    let t = ed.doc.solid(*id).ok_or("no brush text")?;
+                    let new = move_coord(t, 2, &[(g.hi[2], to)]).ok_or("brush text not understood")?;
+                    solids.push((*id, Some(new), ed.doc.solid_owner(*id).cloned().ok_or("owner")?));
+                }
+                (solids, top)
+            };
+            if (level - top).abs() > 1e-6 {
+                editor::apply_mixed_stroke(world, "Уровень воды", vec![], solids, r.stroke)?;
+            }
+            info(world)
+        }
+        "size" => {
+            let [w, l] = r.size.ok_or("size")?;
+            if w < MIN_SIDE || l < MIN_SIDE {
+                return Err(format!("вода не меньше {MIN_SIDE} ед. в ширину и длину"));
+            }
+            let ids = selected(world);
+            let solid = {
+                let b = world.resource::<Brushes>();
+                let [id] = ids[..] else { return Err("размер меняется у воды из одного куска".into()) };
+                let g = &b.info.get(&id).filter(|i| i.geo.water).ok_or("выберите воду")?.geo;
+                if !is_box(g) {
+                    return Err("размер меняется только у прямоугольной воды".into());
+                }
+                let c = [(g.lo[0] + g.hi[0]) / 2.0, (g.lo[1] + g.hi[1]) / 2.0];
+                let (x0, x1) = ((c[0] - w / 2.0).round(), (c[0] + w / 2.0).round());
+                let (y0, y1) = ((c[1] - l / 2.0).round(), (c[1] + l / 2.0).round());
+                let ed = world.resource::<Editor>();
+                let t = ed.doc.solid(id).ok_or("no brush text")?;
+                let t = move_coord(t, 0, &[(g.lo[0], x0), (g.hi[0], x1)]).ok_or("brush text not understood")?;
+                let t = move_coord(&t, 1, &[(g.lo[1], y0), (g.hi[1], y1)]).ok_or("brush text not understood")?;
+                (id, Some(t), ed.doc.solid_owner(id).cloned().ok_or("owner")?)
+            };
+            editor::apply_mixed_stroke(world, "Размер воды", vec![], vec![solid], r.stroke)?;
+            info(world)
+        }
+        "create" => {
+            let [a, b, c, d] = r.rect.ok_or("rect")?;
+            let depth = r.depth.unwrap_or(world.resource::<WaterDraw>().depth);
+            let level = r.level.ok_or("level")?;
+            let (snap, grid) = {
+                let v = world.resource::<ViewState>();
+                (v.snap, v.grid.max(1.0) as f64)
+            };
+            let st = if snap { grid } else { 1.0 };
+            let q = |v: f64| (v / st).round() * st;
+            let (x0, y0, x1, y1) = (q(a.min(c)), q(b.min(d)), q(a.max(c)), q(b.max(d)));
+            // the bottom goes under the deepest ground inside, or a swimmer would come out under the water
+            let floor = floor_level(world.resource::<Brushes>(), [x0, y0, x1, y1], level + 64.0);
+            let bottom = floor.map_or(level - depth, |f| (level - depth).min(f - 16.0));
+            let lo = [x0, y0, bottom.floor()];
+            let hi = [x1, y1, level.round()];
+            if hi[0] - lo[0] < MIN_SIDE || hi[1] - lo[1] < MIN_SIDE {
+                return Err(format!("слишком маленький прямоугольник: нужно хотя бы {MIN_SIDE}×{MIN_SIDE} ед.").into());
+            }
+            if hi[2] - lo[2] < MIN_DEPTH {
+                return Err(format!("глубина воды — не меньше {MIN_DEPTH} ед.").into());
+            }
+            let mat = water_material(world);
+            let (sid, text) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let sid = ed.doc.alloc_id();
+                let side_ids: Vec<u64> = (0..6).map(|_| ed.doc.alloc_id()).collect();
+                let nl = ed.doc.line_break();
+                (sid, box_text(sid, &side_ids, lo, hi, &mat, nl))
+            };
+            editor::apply_mixed(world, "Создать воду", vec![], vec![(sid, Some(text), SolidOwner::World)])?;
+            select(world, vec![sid]);
+            world.resource_mut::<WaterDraw>().last = Some(format!("{sid}"));
+            let mut v = info(world)?;
+            v["created"] = json!(sid);
+            v["material"] = json!(mat);
+            Ok(v)
+        }
+        "draw" => {
+            let on = r.on.unwrap_or(true);
+            let mut d = world.resource_mut::<WaterDraw>();
+            d.armed = on;
+            d.start = None;
+            d.cur = None;
+            if let Some(dep) = r.depth {
+                d.depth = dep.max(MIN_DEPTH);
+            }
+            info(world)
+        }
+        "info" => info(world),
+        other => Err(format!("unknown water op {other}")),
+    }
+}
+
+/// Input while «Создать воду» is armed; true when it took the input from the active tool.
+pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: bool, just_pressed: bool) -> bool {
+    if !world.resource::<WaterDraw>().armed {
+        return false;
+    }
+    let hit = match (ray, over_ui) {
+        (Some(r), false) => world.resource::<Editor>().world_bvh.ray(r.origin, *r.direction, 1e7).map(|h| to_source(r.origin + *r.direction * h.t)),
+        _ => None,
+    };
+    let at = hit.map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]);
+    let started = world.resource::<WaterDraw>().start.is_some();
+    if !started {
+        world.resource_mut::<WaterDraw>().cur = at;
+        if just_pressed && !over_ui {
+            world.resource_mut::<WaterDraw>().start = at;
+        }
+        return true;
+    }
+    if pressed {
+        if let Some(p) = at {
+            let s = world.resource::<WaterDraw>().start.unwrap_or(p);
+            let rim = rim_level(world.resource::<Brushes>(), [s[0], s[1], p[0], p[1]], s[2].max(p[2]) + 2048.0);
+            let mut d = world.resource_mut::<WaterDraw>();
+            d.cur = Some(p);
+            d.rim = rim;
+        }
+        return true;
+    }
+    let (start, cur, level, depth) = {
+        let mut d = world.resource_mut::<WaterDraw>();
+        let s = d.start.take();
+        let l = d.level.or(d.rim).or(s.map(|s| s[2]));
+        d.rim = None;
+        (s, d.cur, l, d.depth)
+    };
+    if let (Some(s), Some(c), Some(level)) = (start, cur, level) {
+        let req = WaterReq { op: "create".into(), rect: Some([s[0], s[1], c[0], c[1]]), level: Some(level), depth: Some(depth), ..Default::default() };
+        match op(world, req) {
+            Ok(_) => world.resource_mut::<WaterDraw>().armed = false,
+            Err(e) => world.resource_mut::<WaterDraw>().last = Some(e),
+        }
+    }
+    true
+}
+
+fn preview(d: Res<WaterDraw>, mut g: Gizmos<WaterGizmo>) {
+    if !d.armed {
+        return;
+    }
+    let Some(c) = d.cur else { return };
+    let col = Color::srgba(0.43, 0.67, 0.86, 0.9);
+    let Some(s) = d.start else {
+        let p = Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32 + 2.0]));
+        g.circle(Isometry3d::new(p, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), 24.0, col);
+        return;
+    };
+    let z = d.level.or(d.rim).unwrap_or(s[2]);
+    let (x0, x1) = (s[0].min(c[0]), s[0].max(c[0]));
+    let (y0, y1) = (s[1].min(c[1]), s[1].max(c[1]));
+    let p = |x: f64, y: f64, z: f64| Vec3::from_array(to_bevy32([x as f32, y as f32, z as f32]));
+    let bottom = z - d.depth;
+    for zz in [z, bottom] {
+        g.linestrip([p(x0, y0, zz), p(x1, y0, zz), p(x1, y1, zz), p(x0, y1, zz), p(x0, y0, zz)], col);
+    }
+    for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+        g.line(p(x, y, z), p(x, y, bottom), col);
+    }
+    // the surface as hatching, so the level reads against the ground
+    let step = ((x1 - x0).max(y1 - y0) / 16.0).max(32.0);
+    let mut x = x0 + step;
+    while x < x1 {
+        g.line(p(x, y0, z), p(x, y1, z), col.with_alpha(0.45));
+        x += step;
+    }
+    let mut y = y0 + step;
+    while y < y1 {
+        g.line(p(x0, y, z), p(x1, y, z), col.with_alpha(0.45));
+        y += step;
+    }
+}
+
+/// The floating hint and settings while drawing new water.
+pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::actions::Actions, view: Option<egui::Rect>) {
+    if !d.armed {
+        return;
+    }
+    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 210.0, r.top() + 12.0));
+    egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::new().fill(egui::Color32::from_rgba_unmultiplied(22, 23, 26, 240)).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+            ui.set_width(420.0);
+            ui.label(egui::RichText::new("Создать воду").strong());
+            ui.label(theme::dim("Протяните прямоугольник по земле. Уровень — самая низкая точка края: вода заполнит низину и не перельётся."));
+            ui.horizontal(|ui| {
+                ui.label("Глубина");
+                let r = ui.add(egui::DragValue::new(&mut d.depth).range(MIN_DEPTH..=4096.0).speed(4.0).suffix(" ед."));
+                theme::mark(ui.ctx(), "water:depth", r.rect);
+                ui.label("Уровень");
+                let mut auto = d.level.is_none();
+                if ui.checkbox(&mut auto, "по краю").changed() {
+                    d.level = if auto { None } else { Some(d.rim.or(d.start.or(d.cur).map(|p| p[2])).map_or(0.0, |z| z.round())) };
+                }
+                if let Some(l) = d.level.as_mut() {
+                    ui.add(egui::DragValue::new(l).speed(2.0).suffix(" ед."));
+                }
+            });
+            if let Some(e) = d.last.as_ref().filter(|e| e.parse::<u64>().is_err()) {
+                ui.label(egui::RichText::new(e).color(theme::WARN));
+            }
+            let b = ui.button("Отмена (Esc)");
+            theme::mark(ui.ctx(), "water:cancel", b.rect);
+            if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                actions.push(Action::Water(WaterReq { op: "draw".into(), on: Some(false), ..Default::default() }));
+            }
+        });
+    });
+}
+
+/// A number field's new value is taken while dragging, and when typing ends (each keystroke would re-lay the field
+/// under the cursor).
+fn commit<T: Clone + Default + Send + Sync + 'static>(ui: &egui::Ui, name: &str, rs: &[&egui::Response], v: &mut T) -> bool {
+    let key = egui::Id::new(name).with("typed");
+    if rs.iter().any(|r| r.changed() && (r.dragged() || r.drag_stopped())) {
+        return true;
+    }
+    if rs.iter().any(|r| r.changed() && r.has_focus()) {
+        ui.ctx().data_mut(|d| d.insert_temp(key, v.clone()));
+        return false;
+    }
+    if rs.iter().any(|r| r.lost_focus()) {
+        let typed = ui.ctx().data_mut(|d| d.remove_temp::<T>(key));
+        if rs.iter().any(|r| r.changed()) {
+            return true;
+        }
+        if let Some(t) = typed {
+            *v = t;
+            return true;
+        }
+    }
+    false
+}
+
+/// One undo step for a number dragged or typed: an id kept while the field is dragged or being edited.
+fn edit_stroke(ui: &egui::Ui, name: &str, rs: &[&egui::Response]) -> Option<u64> {
+    let key = egui::Id::new(name);
+    if rs.iter().any(|r| r.drag_started() || r.gained_focus()) {
+        ui.ctx().data_mut(|d| d.insert_temp(key, crate::tools::seed_now()));
+    }
+    let live = rs.iter().any(|r| r.dragged() || r.drag_stopped() || r.has_focus() || r.lost_focus());
+    if live { ui.ctx().data(|d| d.get_temp::<u64>(key)) } else { None }
+}
+
+/// The card of a selection that is all water; false when it is not water (the brush card is shown then).
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, w: Option<&WaterView>) -> bool {
+    let Some(w) = w else { return false };
+    let push = |actions: &mut crate::actions::Actions, r: WaterReq| actions.push(Action::Water(r));
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, Icon::KindWater, egui::Color32::from_rgb(110, 170, 220), set);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new("Вода").size(17.0).strong());
+            let sub = if w.count == 1 { "один кусок".to_string() } else { format!("{} кусков, связанных краями", w.count) };
+            ui.label(theme::dim(format!("{sub} · глубина до {:.0} ед.", w.level - w.bottom)));
+        });
+    });
+    ui.add_space(6.0);
+    theme::section(ui, "Уровень воды");
+    ui.horizontal(|ui| {
+        // while typing, the field keeps the typed value: reset to the map's it would drop the edit text
+        let mut level = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("water_level").with("typed"))).unwrap_or(w.level);
+        let r = ui.add(egui::DragValue::new(&mut level).speed(1.0).suffix(" ед.")).on_hover_text("Тяните мышью или впишите высоту. Дно остаётся на месте.");
+        theme::mark(ui.ctx(), "water:level", r.rect);
+        let stroke = edit_stroke(ui, "water_level_stroke", &[&r]);
+        if commit(ui, "water_level", &[&r], &mut level) {
+            push(actions, WaterReq { op: "level".into(), level: Some(level), stroke, ..Default::default() });
+        }
+        for (txt, d, mark) in [("−16", -16.0, "water:down"), ("+16", 16.0, "water:up")] {
+            let bt = ui.button(txt);
+            theme::mark(ui.ctx(), mark, bt.rect);
+            if bt.clicked() {
+                push(actions, WaterReq { op: "level".into(), level: Some(w.level + d), ..Default::default() });
+            }
+        }
+    });
+    if let Some([sx, sy]) = w.size {
+        theme::section(ui, "Размер");
+        ui.horizontal(|ui| {
+            let [mut a, mut b] = ui.ctx().data(|d| d.get_temp::<[f64; 2]>(egui::Id::new("water_size").with("typed"))).unwrap_or([sx, sy]);
+            let ra = ui.add(egui::DragValue::new(&mut a).range(MIN_SIDE..=32768.0).speed(4.0).suffix(" ед."));
+            ui.label("×");
+            let rb = ui.add(egui::DragValue::new(&mut b).range(MIN_SIDE..=32768.0).speed(4.0).suffix(" ед."));
+            theme::mark(ui.ctx(), "water:size_x", ra.rect);
+            theme::mark(ui.ctx(), "water:size_y", rb.rect);
+            let stroke = edit_stroke(ui, "water_size_stroke", &[&ra, &rb]);
+            let mut ab = [a, b];
+            if commit(ui, "water_size", &[&ra, &rb], &mut ab) {
+                push(actions, WaterReq { op: "size".into(), size: Some(ab), stroke, ..Default::default() });
+            }
+        });
+    } else {
+        ui.label(theme::faint("Двигать — стрелками, как постройку. Размер меняется у воды из одного куска."));
+    }
+    if !w.warnings.is_empty() {
+        ui.add_space(6.0);
+        for t in &w.warnings {
+            ui.label(egui::RichText::new(format!("⚠ {t}")).color(theme::WARN));
+        }
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
+            actions.push(Action::Brush(BrushReq { op: "duplicate".into(), ..Default::default() }));
+        }
+        let del = theme::icon_button(ui, set, Icon::Delete, "Удалить воду", false, true);
+        theme::mark(ui.ctx(), "water:delete", del.rect);
+        if del.clicked() {
+            actions.push(Action::Brush(BrushReq { op: "delete".into(), ..Default::default() }));
+        }
+        let mk = ui.button("Создать воду…");
+        theme::mark(ui.ctx(), "water:create", mk.rect);
+        if mk.clicked() {
+            push(actions, WaterReq { op: "draw".into(), on: Some(true), ..Default::default() });
+        }
+    });
+    true
+}

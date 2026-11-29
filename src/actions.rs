@@ -32,6 +32,12 @@ use crate::{CamCtl, Loaded, Loader, MainCam, place_camera};
 pub enum Action {
     /// Load state, counts, frame rate, camera, selection, unsaved changes, build progress.
     Status,
+    /// Frame times (avg, 1 % and 0.1 % lows, hitches), process CPU and memory, GPU memory since the
+    /// last reset; `reset` starts a new measurement.
+    Perf {
+        #[serde(default)]
+        reset: bool,
+    },
     /// Move the view. `pos` is Source x y z, `ang` is pitch yaw in degrees.
     Camera {
         #[serde(default)]
@@ -279,6 +285,30 @@ pub enum Action {
         radius: f32,
         #[serde(default)]
         layers: Option<Vec<String>>,
+        #[serde(default)]
+        stroke: Option<u64>,
+    },
+    /// The «Растения» brush: `op` "paint" lays the models in the circle, "erase" takes them (or, with
+    /// `erase_any`, any prop) away. Strokes with one `stroke` id are one undo step.
+    Foliage {
+        op: String,
+        center: [f32; 3],
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default = "foliage_radius")]
+        radius: f32,
+        #[serde(default)]
+        density: Option<f32>,
+        #[serde(default)]
+        spacing: Option<f32>,
+        #[serde(default)]
+        scale: Option<[f32; 2]>,
+        #[serde(default)]
+        lean: bool,
+        #[serde(default)]
+        erase_any: bool,
+        #[serde(default)]
+        seed: Option<u64>,
         #[serde(default)]
         stroke: Option<u64>,
     },
@@ -570,6 +600,8 @@ pub enum Action {
     /// name / select_named / forget_name (name), move (delta), rotate (deg, pivot), transform (r, t), duplicate
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
+    Water(crate::water::WaterReq),
+    Disp(crate::disp_make::DispReq),
     /// Build modes: op plan (time per mode), start (mode draft/area/full; box, around camera/selection,
     /// radius, spawn; install; launch), status, cancel, dialog.
     Compile(crate::buildjob::CompileReq),
@@ -578,6 +610,9 @@ pub enum Action {
     /// when no face is selected), set / nudge (shift_u, shift_v, scale_u, scale_v, rot; stroke), fit,
     /// align (mode world|face), justify (h left|center|right, v top|center|bottom), reset, info.
     Face(crate::faces::FaceReq),
+    /// Building tools: `op` wall (a, b; base, top, height, thick, sink, out/inn/edge; dry), delete (ent),
+    /// settings (height, thick, sink, out/inn/edge, level, clear_level), cancel, info.
+    House(crate::build::HouseReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -690,6 +725,10 @@ fn yes() -> bool {
     true
 }
 
+fn foliage_radius() -> f32 {
+    384.0
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TfItem {
@@ -704,17 +743,17 @@ pub struct TfItem {
 
 impl Action {
     pub const NAMES: &[&str] = &[
-        "status", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
+        "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
     fn needs_scene(&self) -> bool {
         !matches!(
             self,
-            Action::Status | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
+            Action::Status | Action::Perf { .. } | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_)
@@ -759,6 +798,8 @@ pub enum ToolReq {
     Figure,
     Faces,
     Terrain,
+    Build,
+    Foliage,
 }
 
 #[derive(Resource)]
@@ -830,6 +871,11 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
+    pub fn working(&self) -> bool {
+        self.busy() || self.side.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
+    }
+
     pub fn saving(&self) -> bool {
         matches!(self.job, Some(Job::Script { kind: ScriptKind::Save { .. }, .. })) || self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
     }
@@ -837,7 +883,7 @@ impl Actions {
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
-            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохранение и запись правок…"),
+            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохраняю… записываю правки"),
             Some(Job::Script { kind: ScriptKind::Open { .. }, .. }) => Some("Готовлю рабочую копию карты…"),
             Some(Job::Reopen { .. }) => Some("Загрузка карты…"),
             Some(Job::Thumbs { .. }) => Some("Значки каталога…"),
@@ -986,6 +1032,20 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
     v
 }
 
+fn perf_report(world: &mut World) -> Value {
+    let mut r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+    let gpu: Vec<Value> = world
+        .resource::<DiagnosticsStore>()
+        .iter()
+        .filter(|d| d.path().as_str().starts_with("render/") && d.path().as_str().contains("elapsed"))
+        .filter_map(|d| d.average().map(|v| json!([d.path().as_str(), (v * 100.0).round() / 100.0])))
+        .collect();
+    if !gpu.is_empty() {
+        r["gpu_ms"] = json!(gpu);
+    }
+    r
+}
+
 fn status(world: &mut World) -> Value {
     let cam = main_cam(world).map(|(_, t)| t);
     let loader = world.resource::<Loader>();
@@ -1027,14 +1087,19 @@ fn status(world: &mut World) -> Value {
     } else {
         v["load_s"] = json!(r1(loaded.load_s));
     }
+    {
+        // stage start times from the loader thread, then the build on the main thread
+        let p = loader.prog.lock().unwrap();
+        v["load_stages"] = json!(p.timings.iter().map(|(s, t)| json!([s, (t * 100.0).round() / 100.0])).collect::<Vec<_>>());
+    }
     if let Some(ed) = world.get_resource::<Editor>() {
         let h = world.resource::<History>();
         let sel = world.resource::<Selection>();
         v["file"] = json!(ed.doc.path.display().to_string());
         v["unsaved"] = json!(ed.needs_save());
         v["unrecorded"] = json!(ed.unrecorded);
-        v["changed_entities"] = json!(ed.doc.changed_ids().len());
-        v["changed_brushes"] = json!(ed.doc.changed_solids().len());
+        v["changed_entities"] = json!(ed.doc.changed_ent_count());
+        v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
         v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
@@ -1068,6 +1133,7 @@ fn status(world: &mut World) -> Value {
     let glows = crate::litglow::count(world);
     v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
     v["listen"] = world.resource::<crate::listen::Listen>().json();
+    v["foliage"] = crate::foliage::status(world);
     if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
         v["light_check"] = c.json();
     }
@@ -1247,12 +1313,22 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
+        Action::Water(req) => crate::water::op(world, req),
+        Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
+        Action::House(req) => crate::build::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))
         }
         Action::Status => Ok(status(world)),
+        Action::Perf { reset } => {
+            let r = perf_report(world);
+            if reset {
+                world.resource_mut::<crate::perf::Perf>().reset();
+            }
+            Ok(r)
+        }
         Action::Camera { pos, ang } => {
             let Some((cam, tf)) = main_cam(world) else {
                 p.answer(Err("no camera".into()));
@@ -1917,6 +1993,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ls = layer_list(&layers)?.unwrap_or_else(|| Layer::ALL.into_iter().filter(|l| l.is_entity_layer() && *l != Layer::Lights && *l != Layer::Other).collect());
             tools::erase(world, &cs, radius, &ls, stroke)
         })(),
+        Action::Foliage { op, center, models, radius, density, spacing, scale, lean, erase_any, seed, stroke } => match op.as_str() {
+            "paint" => crate::foliage::paint(
+                world,
+                crate::foliage::Paint {
+                    center,
+                    models,
+                    radius,
+                    density: density.unwrap_or(0.1),
+                    spacing: spacing.unwrap_or(120.0).max(0.0),
+                    scale: scale.unwrap_or([0.85, 1.2]),
+                    lean,
+                    seed,
+                    stroke,
+                },
+            ),
+            "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
+            o => Err(format!("op must be paint or erase, not {o}")),
+        },
         Action::Randomize { ids, yaw, tilt, scale, seed } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)
@@ -2107,6 +2201,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "figure" => Some(ToolReq::Figure),
                 "faces" => Some(ToolReq::Faces),
                 "terrain" => Some(ToolReq::Terrain),
+                "build" | "wall" => Some(ToolReq::Build),
+                "foliage" => Some(ToolReq::Foliage),
                 _ => None,
             };
             match t {
@@ -2654,6 +2750,12 @@ pub fn run_actions(world: &mut World) {
         if matches!(p.action, Action::Status) {
             let s = status(world);
             p.answer(Ok(s));
+        } else if let Action::Perf { reset } = p.action {
+            let r = perf_report(world);
+            if reset {
+                world.resource_mut::<crate::perf::Perf>().reset();
+            }
+            p.answer(Ok(r));
         } else {
             world.resource_mut::<Actions>().queue.push_back(p);
         }

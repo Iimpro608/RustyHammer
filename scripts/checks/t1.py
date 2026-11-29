@@ -92,3 +92,4 @@ try:
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

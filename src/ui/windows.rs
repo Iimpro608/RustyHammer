@@ -9,7 +9,7 @@ use super::{UiState, browser};
 use crate::editor::{self, Ents};
 use crate::icons::{self, Icon, IconSet};
 use crate::names;
-use crate::settings::{FPS_CHOICES, Settings};
+use crate::settings::{FPS_CHOICES, PRESETS, Settings};
 
 fn keys_grid(ui: &mut egui::Ui, s: &Settings) {
     super::extra::sheet_grid(ui, s, "keys");
@@ -48,6 +48,29 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
         egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
             ui.set_width(524.0);
             head(ui, set, Icon::SetDisplay, "Экран и кадры");
+            row(ui, "Скорость", |ui| {
+                ui.label(theme::dim(crate::perf::line()));
+            });
+            row(ui, "Качество картинки", |ui| {
+                let on = s.preset_on();
+                for (k, p) in PRESETS.iter().enumerate() {
+                    let tip = format!(
+                        "Дальность {:.0} ед., деревья и кусты {}, тени в «Как в игре (быстро)»: {}",
+                        p.1,
+                        if p.2 > 0.0 { format!("до {:.0} ед.", p.2) } else { "все".into() },
+                        crate::lit::QUALITY[p.3].0
+                    );
+                    // the fast light at Высоко shadows four point lights: 25–40 fps where Средне runs at 150+
+                    let (name, tip) = if k == 2 { ("Высоко (тяжело)", format!("{tip}. В «Как в игре (быстро)» около 25–40 к/с, на «Средне» — 150 и больше")) } else { (p.0, tip) };
+                    let r = ui.selectable_label(on == Some(k), name).on_hover_text(tip);
+                    theme::mark(ui.ctx(), format!("settings:preset{k}"), r.rect);
+                    if r.clicked() {
+                        s.preset = k as u8 + 1;
+                        s.draw_distance = p.1;
+                        s.foliage_distance = p.2;
+                    }
+                }
+            });
             row(ui, "Кадров в секунду", |ui| {
                 for f in FPS_CHOICES {
                     let t = if f == 0 { "без предела".to_string() } else { f.to_string() };

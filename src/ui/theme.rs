@@ -234,6 +234,7 @@ pub fn segmented(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)], curre
     for (k, ((icon, text, tip), w)) in items.iter().zip(widths).enumerate() {
         let r = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(w, h));
         let resp = ui.interact(r, ui.id().with(("seg", k, *text)), Sense::click()).on_hover_text(*tip);
+        mark(ui.ctx(), format!("seg:{text}"), r);
         let on = k == current;
         if on {
             ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, ACCENT_BG);

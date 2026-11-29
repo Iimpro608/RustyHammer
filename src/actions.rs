@@ -2123,8 +2123,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Some(patch) => match cur.merged(&patch) {
                     Ok(n) => {
                         let v = n.json();
-                        *world.resource_mut::<crate::settings::Settings>() = n;
-                        Ok(json!({"settings": v, "file": crate::settings::file()}))
+                        match n.save() {
+                            Ok(()) => {
+                                *world.resource_mut::<crate::settings::Settings>() = n;
+                                Ok(json!({"settings": v, "file": crate::settings::file()}))
+                            }
+                            Err(e) => Err(format!("настройки не записаны: {e}")),
+                        }
                     }
                     Err(e) => Err(e),
                 },
@@ -2192,7 +2197,16 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             (_, _, Some(n)) => crate::work::variant_delete(world, &n),
             _ => Ok(crate::work::variants_json(world)),
         },
-        Action::Bookmark { save, go, delete } => crate::work::bookmark(world, save, go, delete),
+        Action::Bookmark { save, go, delete } => {
+            let changed = save.is_some() || delete.is_some();
+            let r = crate::work::bookmark(world, save, go, delete);
+            if changed {
+                if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+                    u.refresh_lists();
+                }
+            }
+            r
+        }
         Action::Kit { name, add, remove, delete } => (|| {
             let mut c = world.get_resource_mut::<Catalog>().ok_or("the catalogue is not loaded")?;
             let Some(n) = name else {

@@ -371,14 +371,14 @@ impl Groups {
         out
     }
 
-    pub fn save(&self, doc: &crate::doc::Doc) {
-        let Some(f) = &self.file else { return };
+    pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
+        let Some(f) = &self.file else { return Ok(()) };
         let groups: Vec<Value> = self
             .list
             .values()
             .map(|ids| json!(ids.iter().filter_map(|id| doc.get(*id).map(|e| json!([id, sig(e)]))).collect::<Vec<_>>()))
             .collect();
-        let _ = std::fs::write(f, serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default());
+        crate::settings::write_atomic(f, &serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default())
     }
 }
 
@@ -420,7 +420,11 @@ pub fn load_groups(world: &mut World) {
 }
 
 pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
+    if !ungroup && ids.len() < 2 {
+        return Err("a group needs at least two entities".into());
+    }
     let mut g = world.remove_resource::<Groups>().unwrap_or_default();
+    let before = (g.list.clone(), g.of.clone());
     for id in ids {
         if let Some(k) = g.of.get(id).copied() {
             if let Some(v) = g.list.get_mut(&k) {
@@ -433,16 +437,16 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
     }
     let mut made = None;
     if !ungroup {
-        if ids.len() < 2 {
-            world.insert_resource(g);
-            return Err("a group needs at least two entities".into());
-        }
         let k = g.list.keys().next_back().copied().unwrap_or(0) + 1;
         g.list.insert(k, ids.to_vec());
         made = Some(k);
     }
     g.reindex();
-    g.save(&world.resource::<Editor>().doc);
+    if let Err(e) = g.save(&world.resource::<Editor>().doc) {
+        (g.list, g.of) = before;
+        world.insert_resource(g);
+        return Err(format!("группы не записаны: {e}"));
+    }
     let n = g.list.len();
     world.insert_resource(g);
     Ok(json!({"group": made, "groups": n}))

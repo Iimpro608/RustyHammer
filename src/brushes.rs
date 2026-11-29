@@ -966,6 +966,8 @@ fn refresh_view(world: &mut World) {
                 "power" => "рельеф не наложен: генератор сменил густоту этой земли (правка хранится)".to_string(),
                 _ => "рельеф не наложен: этой земли больше нет (правка хранится)".to_string(),
             }
+        } else if st.op == "water_level" {
+            "уровень воды не применён: этой воды больше нет на её месте (правка хранится)".to_string()
         } else if st.op == "move_structure" {
             format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
         } else {
@@ -978,6 +980,9 @@ fn refresh_view(world: &mut World) {
         let at = st.missing.first().map(|m| m.target).unwrap_or([0.0; 3]);
         let can_apply = if st.op == "disp_edit" {
             crate::disp_stale::can_apply(b, st)
+        } else if st.op == "water_level" {
+            // the water is gone from where it was: there is nothing to move
+            false
         } else {
             st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some())
         };

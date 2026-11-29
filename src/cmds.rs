@@ -21,6 +21,7 @@ pub enum Cmd {
     ToolErase,
     ToolMeasure,
     ToolFigure,
+    ToolFaces,
     Undo,
     Redo,
     Save,
@@ -130,6 +131,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolErase, id: "tool.erase", label: "Кисть «Стереть»", words: "ластик убрать erase", icon: Icon::Erase, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolMeasure, id: "tool.measure", label: "Линейка", words: "расстояние измерить метры measure", icon: Icon::Measure, need: Need::Map, keys: &[k(K::KeyR)], hammer: None },
     Def { cmd: Cmd::ToolFigure, id: "tool.figure", label: "Фигура игрока", words: "рост человек масштаб", icon: Icon::Figure, need: Need::Map, keys: &[k(K::KeyP)], hammer: None },
+    Def { cmd: Cmd::ToolFaces, id: "tool.faces", label: "Грани и материал", words: "текстура материал грань стена пол покрасить пипетка texture material face", icon: Icon::ToolFaces, need: Need::Map, keys: &[k(K::KeyG)], hammer: Some(&[shift(K::KeyA)]) },
     Def { cmd: Cmd::Undo, id: "edit.undo", label: "Отменить", words: "назад undo", icon: Icon::Undo, need: Need::Map, keys: &[ctrl(K::KeyZ)], hammer: None },
     Def { cmd: Cmd::Redo, id: "edit.redo", label: "Вернуть", words: "повторить redo", icon: Icon::Redo, need: Need::Map, keys: &[ctrl(K::KeyY), ctrl_shift(K::KeyZ)], hammer: None },
     Def { cmd: Cmd::Save, id: "file.save", label: "Сохранить карту", words: "записать save", icon: Icon::Save, need: Need::Map, keys: &[ctrl(K::KeyS)], hammer: None },
@@ -339,6 +341,16 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
     let sel = world.resource::<Selection>();
     let props = world.get_resource::<editor::Editor>().map(|ed| sel.ids.iter().filter(|id| ed.doc.get(**id).and_then(crate::scene::prop_model).is_some()).count()).unwrap_or(0);
     (ready, sel.ids.len(), props)
+}
+
+/// `counts` for one command: the verbs that also work on brushes count a brush selection.
+pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
+    let (ready, sel, props) = counts(world);
+    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground) {
+        let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
+        return (ready, brushes, props);
+    }
+    (ready, sel, props)
 }
 
 pub fn need_text(n: Need) -> &'static str {

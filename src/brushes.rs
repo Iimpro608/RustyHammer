@@ -139,6 +139,9 @@ pub struct BrushSel {
     pub reach: Option<usize>,
     pub take_along: bool,
     pub carried: Vec<u64>,
+    /// The selection and take-along flag `carried` was found for. It is fixed then: a structure that
+    /// moves onto other things must not pick them up on the next step.
+    carried_key: Option<(Vec<u64>, bool)>,
     pub name: Option<String>,
     pub split_next: bool,
     last_click: Option<(Instant, u64)>,
@@ -248,7 +251,12 @@ pub struct BrushReq {
     pub reach: Option<usize>,
 }
 
+/// Lines drawn over the level geometry: the last place of a missing brush is often inside a wall.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct ThroughWalls;
+
 pub fn add(app: &mut App) {
+    app.insert_gizmo_config(ThroughWalls, GizmoConfig { depth_bias: -1.0, ..default() });
     app.init_resource::<BrushSel>().init_resource::<BrushView>().add_systems(Update, (update, draw));
 }
 
@@ -490,6 +498,11 @@ impl Brushes {
         (lo[0] <= hi[0]).then_some((lo, hi))
     }
 
+    /// Materials on the map's brushes.
+    pub fn material_names(&self) -> Vec<String> {
+        self.ctx.sizes.keys().filter(|n| !n.starts_with("tools/")).cloned().collect()
+    }
+
     fn faces(&self, id: u64) -> Option<&Vec<(ChunkKey, Acc)>> {
         self.info.get(&id)?.cur.as_ref().or_else(|| self.orig.get(&id))
     }
@@ -641,6 +654,48 @@ fn start_bvh(b: &mut Brushes) {
     b.bvh_dirty = false;
 }
 
+/// Texture size of a brush material in texels (512 for an unknown one, as the mesher assumes).
+pub fn tex_size(world: &World, material: &str) -> (u32, u32) {
+    let n = crate::vfs::normalize(material);
+    world.get_resource::<Brushes>().and_then(|b| b.ctx.sizes.get(&n).copied()).unwrap_or((512, 512))
+}
+
+/// Makes a material usable on brushes: loaded for drawing and with its texture size for mapping.
+/// False when the game has no such material.
+pub fn ensure_material(world: &mut World, material: &str) -> bool {
+    let n = crate::vfs::normalize(material);
+    if world.resource::<Brushes>().ctx.known.contains(&n) {
+        return true;
+    }
+    let (vfs, have_m, have_t) = {
+        let lib = world.resource::<Lib>();
+        (lib.vfs.clone(), lib.have_mats(), lib.have_tex())
+    };
+    if !vfs.exists(&crate::material::vmt_path(&n)) {
+        return false;
+    }
+    let desc = crate::material::resolve(&vfs, &n);
+    let size = desc.base.as_ref().and_then(|p| vfs.read(p)).and_then(|b| crate::texture::vtf_size(&b)).unwrap_or((512, 512));
+    let mut st = scene::Stats::default();
+    let batch = scene::build_assets(&vfs, &[], &[n.clone()], &have_m, &have_t, None, &mut st);
+    let blend = batch.materials.iter().any(|(k, m)| *k == n && m.mode == scene::Mode::Blend);
+    world.resource_scope(|world, mut lib: Mut<Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+                lib.upload(batch, &mut images, &mut meshes, &mut mats);
+            });
+        });
+    });
+    let mut b = world.resource_mut::<Brushes>();
+    b.ctx.known.insert(n.clone());
+    b.ctx.sizes.insert(n.clone(), size);
+    if blend {
+        b.ctx.blend.insert(n);
+    }
+    true
+}
+
 /// After the document's brushes changed: their index, their drawing, the picking mesh and names.
 pub fn changed(world: &mut World, ids: &[u64]) {
     if !world.contains_resource::<Brushes>() {
@@ -778,8 +833,21 @@ fn update(world: &mut World) {
 pub struct BrushViewRev(u64);
 
 fn refresh_view(world: &mut World) {
-    let carried = carried(world);
-    world.resource_mut::<BrushSel>().carried = carried.clone();
+    let key = {
+        let s = world.resource::<BrushSel>();
+        (s.ids.iter().copied().collect::<Vec<u64>>(), s.take_along)
+    };
+    let carried = if world.resource::<BrushSel>().carried_key.as_ref() == Some(&key) {
+        let ed = world.resource::<Editor>();
+        world.resource::<BrushSel>().carried.iter().copied().filter(|id| ed.doc.get(*id).is_some()).collect()
+    } else {
+        carried(world)
+    };
+    {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.carried = carried.clone();
+        s.carried_key = Some(key);
+    }
     let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
@@ -859,13 +927,17 @@ fn refresh_view(world: &mut World) {
     world.insert_resource(v);
 }
 
-fn draw(mut g: Gizmos, v: Option<Res<BrushView>>) {
+fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>) {
     let Some(v) = v else { return };
-    let ghost = Color::srgba(0.9, 0.55, 0.35, 0.9);
+    // bright where it is in the open, dimmer where geometry covers it
+    let ghost = Color::srgba(0.9, 0.55, 0.35, 0.95);
+    let hidden = Color::srgba(0.9, 0.55, 0.35, 0.4);
     for (c, s) in &v.ghosts {
         let cb = Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32]));
         let sb = Vec3::new(s[0] as f32, s[2] as f32, s[1] as f32);
-        g.cube(Transform::from_translation(cb).with_scale(sb.max(Vec3::splat(2.0))), ghost);
+        let tf = Transform::from_translation(cb).with_scale(sb.max(Vec3::splat(2.0)));
+        over.cube(tf, hidden);
+        g.cube(tf, ghost);
     }
     if v.count > 0 && v.count <= 400 {
         let c = Color::srgba(0.886, 0.69, 0.36, 0.35);
@@ -1252,6 +1324,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
             editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
             select(world, new_ids.clone(), false, new_ids.first().copied(), None);
+            {
+                // the copy carries the copies of the things, not the originals it now stands on
+                let mut s = world.resource_mut::<BrushSel>();
+                s.carried = ents.iter().map(|(id, _)| *id).collect();
+                s.carried_key = Some((s.ids.iter().copied().collect(), s.take_along));
+            }
             let mut v = info(world)?;
             v["copies"] = json!(new_ids.len());
             v["carried_copies"] = json!(ents.len());
@@ -1441,6 +1519,21 @@ pub fn info(world: &mut World) -> ActionResult {
 }
 
 /// Records to drop, passed to `edits.py save`; cleared once the save went through.
+/// Puts back a forget list whose save did not go through.
+pub fn restore_forget(world: &mut World, f: Vec<String>) {
+    if f.is_empty() {
+        return;
+    }
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+        for x in f {
+            if !b.forget.contains(&x) {
+                b.forget.push(x);
+            }
+        }
+        b.rev += 1;
+    }
+}
+
 pub fn take_forget(world: &mut World) -> Vec<String> {
     let Some(mut b) = world.get_resource_mut::<Brushes>() else { return vec![] };
     let f = std::mem::take(&mut b.forget);
@@ -1535,7 +1628,17 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
     }
     let view = world.resource::<ViewState>();
     let (snap, grid) = (view.snap, view.grid.max(1.0) as f64);
-    let r = bevy_quat_to_src_m3(rot);
+    // the ring only turns about the vertical: an f64 turn by the shown angle instead of the f32 quaternion,
+    // whose noise would tilt the brushes by a hair
+    let (axis, angle) = rot.to_axis_angle();
+    let r = if angle.abs() < 1e-6 {
+        bevy_quat_to_src_m3(Quat::IDENTITY)
+    } else if axis.y.abs() > 0.9999 {
+        let deg = ((angle.to_degrees() * axis.y.signum()) as f64 * 1000.0).round() / 1000.0;
+        Rigid::rot_z(deg, [0.0; 3]).r
+    } else {
+        bevy_quat_to_src_m3(rot)
+    };
     let pivot = {
         let p = to_source(pivot);
         let st = if snap { grid } else { 1.0 };
@@ -1582,6 +1685,11 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     });
     if !v.mats.is_empty() {
         ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", m.rsplit('/').next().unwrap_or(m))).collect::<Vec<_>>().join(" · ")));
+    }
+    let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным брашам или по одной грани");
+    theme::mark(ui.ctx(), "brush:faces", b.rect);
+    if b.clicked() {
+        actions.tool_req = Some(crate::actions::ToolReq::Faces);
     }
     ui.add_space(6.0);
     theme::section(ui, "Охват");

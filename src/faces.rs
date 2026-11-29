@@ -1,0 +1,943 @@
+//! Faces of brushes: picking them, their material, and the texture mapping — shift, scale, turn, fit to
+//! the face, world or face alignment, justify — plus the eyedropper that takes a face's look.
+//! Every change rewrites only the side keys it touches (material, uaxis, vaxis, rotation).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, mpsc};
+
+use bevy::prelude::*;
+use bevy_egui::egui;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, ActionResult, Actions};
+use crate::brush::{self, V3};
+use crate::brushedit::{self, fmt};
+use crate::brushes::{self, Brushes};
+use crate::editor::{self, Editor};
+use crate::icons::{Icon, IconSet};
+use crate::scene::{to_bevy32, to_source};
+use crate::ui::theme;
+use crate::vfs::Vfs;
+
+#[derive(Resource, Default)]
+pub struct FaceSel {
+    /// (brush id, side index)
+    pub faces: BTreeSet<(u64, usize)>,
+    pub hover: Option<(u64, usize)>,
+    /// The next click takes the look of the clicked face instead of selecting it.
+    pub eyedrop: bool,
+    press: Option<Vec2>,
+    rev: u64,
+}
+
+/// Texture axes of a side: texel = (p · u) / scale + shift.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mapping {
+    pub u: V3,
+    pub v: V3,
+    pub shift: [f64; 2],
+    pub scale: [f64; 2],
+    pub rot: f64,
+}
+
+#[derive(Resource, Default, Clone)]
+pub struct FaceView {
+    pub count: usize,
+    /// None when the selected faces differ.
+    pub material: Option<String>,
+    pub map: Option<Mapping>,
+    pub size: (u32, u32),
+    pub polys: Vec<Vec<Vec3>>,
+    pub hover: Option<Vec<Vec3>>,
+    pub eyedrop: bool,
+    /// Selected brushes: with no face picked the material goes onto all their sides.
+    pub brushes: usize,
+    /// Brush materials of the map, for the browser's first section.
+    pub map_mats: Vec<String>,
+    seen: (u64, u64, Option<(u64, usize)>, usize),
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FaceReq {
+    pub op: String,
+    #[serde(default)]
+    pub brush: Option<u64>,
+    #[serde(default)]
+    pub side: Option<usize>,
+    /// Source origin and direction of a pick ray.
+    #[serde(default)]
+    pub ray: Option<[f32; 6]>,
+    #[serde(default)]
+    pub add: bool,
+    #[serde(default)]
+    pub material: Option<String>,
+    #[serde(default)]
+    pub shift_u: Option<f64>,
+    #[serde(default)]
+    pub shift_v: Option<f64>,
+    #[serde(default)]
+    pub scale_u: Option<f64>,
+    #[serde(default)]
+    pub scale_v: Option<f64>,
+    #[serde(default)]
+    pub rot: Option<f64>,
+    /// align: "world" or "face".
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// justify: "left" / "center" / "right" and "top" / "center" / "bottom".
+    #[serde(default)]
+    pub h: Option<String>,
+    #[serde(default)]
+    pub v: Option<String>,
+    /// Changes with the same stroke are one undo step (a dragged number).
+    #[serde(default)]
+    pub stroke: Option<u64>,
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct FaceLines;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(FaceLines, GizmoConfig { depth_bias: -0.02, ..default() });
+    app.init_resource::<FaceSel>().init_resource::<FaceView>().init_resource::<FaceUi>().add_systems(Update, (refresh.after(crate::actions::run_actions), draw.after(refresh)));
+}
+
+// ------------------------------------------------------------------------------------------ mapping
+
+fn nums(s: &str) -> Vec<f64> {
+    s.split(|c: char| c.is_whitespace() || c == '[' || c == ']').filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect()
+}
+
+fn get<'a>(kv: &'a [(String, String)], k: &str) -> Option<&'a str> {
+    kv.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, b)| b.as_str())
+}
+
+pub fn mapping(kv: &[(String, String)]) -> Option<Mapping> {
+    let u = nums(get(kv, "uaxis")?);
+    let v = nums(get(kv, "vaxis")?);
+    if u.len() < 5 || v.len() < 5 {
+        return None;
+    }
+    let sc = |x: f64| if x.abs() < 1e-6 { 0.25 } else { x };
+    Some(Mapping {
+        u: [u[0], u[1], u[2]],
+        v: [v[0], v[1], v[2]],
+        shift: [u[3], v[3]],
+        scale: [sc(u[4]), sc(v[4])],
+        rot: get(kv, "rotation").and_then(|r| r.trim().parse().ok()).unwrap_or(0.0),
+    })
+}
+
+fn axis_text(d: V3, shift: f64, scale: f64) -> String {
+    format!("[{} {} {} {}] {}", fmt(d[0], 6), fmt(d[1], 6), fmt(d[2], 6), fmt(shift, 3), fmt(scale, 4))
+}
+
+fn mapping_kvs(m: &Mapping) -> Vec<(&'static str, String)> {
+    vec![
+        ("uaxis", axis_text(m.u, m.shift[0], m.scale[0])),
+        ("vaxis", axis_text(m.v, m.shift[1], m.scale[1])),
+        ("rotation", fmt(m.rot.rem_euclid(360.0), 3)),
+    ]
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit(a: V3) -> V3 {
+    let l = dot(a, a).sqrt();
+    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { a }
+}
+
+/// Turns `x` about the unit axis `n` by `deg`.
+fn turn(x: V3, n: V3, deg: f64) -> V3 {
+    let (s, c) = deg.to_radians().sin_cos();
+    let k = cross(n, x);
+    let d = dot(n, x) * (1.0 - c);
+    [x[0] * c + k[0] * s + n[0] * d, x[1] * c + k[1] * s + n[1] * d, x[2] * c + k[2] * s + n[2] * d]
+}
+
+/// Hammer's world alignment for a face facing `n`.
+pub fn world_axes(n: V3) -> (V3, V3) {
+    let a = [n[0].abs(), n[1].abs(), n[2].abs()];
+    if a[2] >= a[0] && a[2] >= a[1] {
+        ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+    } else if a[0] >= a[1] {
+        ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
+    } else {
+        ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])
+    }
+}
+
+/// Axes lying in the face, closest to the world ones.
+pub fn face_axes(n: V3) -> (V3, V3) {
+    let (wu, wv) = world_axes(n);
+    let u = unit([wu[0] - dot(wu, n) * n[0], wu[1] - dot(wu, n) * n[1], wu[2] - dot(wu, n) * n[2]]);
+    let mut v = unit(cross(n, u));
+    if dot(v, wv) < 0.0 {
+        v = [-v[0], -v[1], -v[2]];
+    }
+    (u, v)
+}
+
+fn span(poly: &[V3], axis: V3) -> (f64, f64) {
+    poly.iter().map(|p| dot(*p, axis)).fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)))
+}
+
+/// What a change does to one face, given its mapping, polygon, normal and texture size.
+#[derive(Clone, Debug)]
+enum Edit {
+    Material(String),
+    Set { shift: [Option<f64>; 2], scale: [Option<f64>; 2], rot: Option<f64> },
+    Nudge { shift: [f64; 2], scale: [f64; 2], rot: f64 },
+    Fit,
+    Align(bool),
+    Justify(Option<char>, Option<char>),
+    Reset,
+    Look { material: String, scale: [f64; 2], rot: f64 },
+}
+
+fn wrap(x: f64, size: u32) -> f64 {
+    let s = size.max(1) as f64;
+    let r = x.rem_euclid(s);
+    if (r - s).abs() < 1e-6 { 0.0 } else { r }
+}
+
+/// The side keys an edit writes, from the side as it is now.
+fn apply_edit(e: &Edit, m: &Mapping, poly: &[V3], n: V3, size: (u32, u32)) -> Vec<(&'static str, String)> {
+    let mut m = m.clone();
+    let turn_to = |m: &mut Mapping, rot: f64| {
+        let d = rot - m.rot;
+        // turning the axes one way turns the picture the other: keep the number and the picture together
+        m.u = turn(m.u, n, -d);
+        m.v = turn(m.v, n, -d);
+        m.rot = rot;
+    };
+    match e {
+        Edit::Material(name) => return vec![("material", name.to_ascii_uppercase())],
+        Edit::Look { material, scale, rot } => {
+            m.scale = *scale;
+            turn_to(&mut m, *rot);
+            let mut kv = mapping_kvs(&m);
+            kv.insert(0, ("material", material.to_ascii_uppercase()));
+            return kv;
+        }
+        Edit::Set { shift, scale, rot } => {
+            for k in 0..2 {
+                if let Some(s) = shift[k] {
+                    m.shift[k] = s;
+                }
+                if let Some(s) = scale[k] {
+                    if s.abs() > 1e-4 {
+                        m.scale[k] = s;
+                    }
+                }
+            }
+            if let Some(r) = rot {
+                turn_to(&mut m, *r);
+            }
+        }
+        Edit::Nudge { shift, scale, rot } => {
+            for k in 0..2 {
+                m.shift[k] += shift[k];
+                let s = m.scale[k] + scale[k];
+                if s.abs() > 1e-4 {
+                    m.scale[k] = s;
+                }
+            }
+            if rot.abs() > 1e-9 {
+                let r = m.rot + rot;
+                turn_to(&mut m, r);
+            }
+        }
+        Edit::Fit => {
+            for (k, axis, tex) in [(0, m.u, size.0), (1, m.v, size.1)] {
+                let (lo, hi) = span(poly, axis);
+                if hi - lo > 1e-6 {
+                    m.scale[k] = (hi - lo) / tex.max(1) as f64;
+                    m.shift[k] = -lo / m.scale[k];
+                }
+            }
+        }
+        Edit::Align(face) => {
+            let (u, v) = if *face { face_axes(n) } else { world_axes(n) };
+            m.u = u;
+            m.v = v;
+            m.rot = 0.0;
+        }
+        Edit::Justify(h, v) => {
+            for (k, axis, tex, side) in [(0, m.u, size.0, *h), (1, m.v, size.1, *v)] {
+                let Some(side) = side else { continue };
+                let (lo, hi) = span(poly, axis);
+                let t = tex.max(1) as f64;
+                m.shift[k] = match side {
+                    'l' | 't' => -lo / m.scale[k],
+                    'r' | 'b' => t - hi / m.scale[k],
+                    _ => t / 2.0 - (lo + hi) / 2.0 / m.scale[k],
+                };
+            }
+        }
+        Edit::Reset => {
+            let (u, v) = world_axes(n);
+            m = Mapping { u, v, shift: [0.0, 0.0], scale: [0.25, 0.25], rot: 0.0 };
+        }
+    }
+    m.shift = [wrap(m.shift[0], size.0), wrap(m.shift[1], size.1)];
+    mapping_kvs(&m)
+}
+
+// ------------------------------------------------------------------------------------------ geometry
+
+/// Polygon and outward normal of side `side` of a brush text.
+fn face_poly(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
+    let solid = brushedit::parse(text)?;
+    let (faces, _) = brush::solid_faces(&solid);
+    faces.into_iter().find(|f| f.side_index == side).map(|f| (f.verts, f.normal))
+}
+
+/// The face a Source ray meets first.
+pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize)> {
+    let b = world.get_resource::<Brushes>()?;
+    let (id, t) = b.ray(o, d, &HashSet::new(), false)?;
+    let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+    let text = world.resource::<Editor>().doc.solid(id)?.to_string();
+    let solid = brushedit::parse(&text)?;
+    let (faces, planes) = brush::solid_faces(&solid);
+    faces
+        .iter()
+        .filter(|f| dot(f.normal, d) < 0.0)
+        .filter_map(|f| planes[f.side_index].as_ref().map(|pl| (f.side_index, (dot(pl.n, p) - pl.d).abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(s, _)| (id, s))
+}
+
+fn ray_of(v: [f32; 6]) -> (V3, V3) {
+    ([v[0] as f64, v[1] as f64, v[2] as f64], [v[3] as f64, v[4] as f64, v[5] as f64])
+}
+
+// ------------------------------------------------------------------------------------------ edits
+
+/// Rewrites the selected faces (or every side of the selected brushes when `whole`) as one step.
+fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bool) -> ActionResult {
+    let targets: Vec<(u64, usize)> = if whole {
+        let ids: Vec<u64> = world.resource::<brushes::BrushSel>().ids.iter().copied().collect();
+        let ed = world.resource::<Editor>();
+        ids.iter().flat_map(|id| (0..ed.doc.solid(*id).map(|t| brushedit::side_kvs(t).len()).unwrap_or(0)).map(move |s| (*id, s))).collect()
+    } else {
+        world.resource::<FaceSel>().faces.iter().copied().collect()
+    };
+    if targets.is_empty() {
+        return Err("no faces selected".into());
+    }
+    let mut by: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (id, s) in &targets {
+        by.entry(*id).or_default().push(*s);
+    }
+    let mut solids = Vec::new();
+    {
+        let ed = world.resource::<Editor>();
+        for (id, sides) in &by {
+            let (Some(text), Some(owner)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { continue };
+            if brushedit::has_disp(text) {
+                continue;
+            }
+            let kvs = brushedit::side_kvs(text);
+            let mut t = text.to_string();
+            for s in sides {
+                let Some(kv) = kvs.get(*s) else { continue };
+                let Some(m) = mapping(kv) else { continue };
+                let Some((poly, n)) = face_poly(text, *s) else { continue };
+                let mat = get(kv, "material").unwrap_or("");
+                let size = brushes::tex_size(world, mat);
+                t = brushedit::set_side(&t, *s, &apply_edit(e, &m, &poly, n, size));
+            }
+            solids.push((*id, Some(t), owner.clone()));
+        }
+    }
+    let n = targets.len();
+    editor::apply_mixed_stroke(world, label, vec![], solids, stroke)?;
+    world.resource_mut::<FaceSel>().rev += 1;
+    Ok(json!({"faces": n}))
+}
+
+pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
+    if !world.contains_resource::<Brushes>() {
+        return Err("the map is not loaded".into());
+    }
+    let target = |world: &World, r: &FaceReq| -> Option<(u64, usize)> {
+        match (r.brush, r.side, r.ray) {
+            (Some(b), Some(s), _) => Some((b, s)),
+            (_, _, Some(v)) => {
+                let (o, d) = ray_of(v);
+                pick(world, o, d)
+            }
+            _ => None,
+        }
+    };
+    match r.op.as_str() {
+        "select" => {
+            let f = target(world, &r);
+            let mut s = world.resource_mut::<FaceSel>();
+            if !r.add {
+                s.faces.clear();
+            }
+            if let Some(f) = f {
+                if r.add && s.faces.contains(&f) {
+                    s.faces.remove(&f);
+                } else {
+                    s.faces.insert(f);
+                }
+            }
+            s.rev += 1;
+            Ok(json!({"face": f.map(|f| json!([f.0, f.1])), "selected": s.faces.len()}))
+        }
+        "clear" => {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.faces.clear();
+            s.eyedrop = false;
+            s.rev += 1;
+            Ok(json!({"selected": 0}))
+        }
+        "eyedrop" => {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.eyedrop = r.on.unwrap_or(!s.eyedrop);
+            s.rev += 1;
+            Ok(json!({"eyedrop": s.eyedrop}))
+        }
+        "pick" => {
+            let Some((id, side)) = target(world, &r) else { return Err("no face there".into()) };
+            let kv = world.resource::<Editor>().doc.solid(id).and_then(|t| brushedit::side_kvs(t).into_iter().nth(side)).ok_or("no such face")?;
+            let m = mapping(&kv).ok_or("the face has no texture axes")?;
+            let material = get(&kv, "material").unwrap_or("").to_string();
+            world.resource_mut::<FaceSel>().eyedrop = false;
+            let n = world.resource::<FaceSel>().faces.len();
+            let applied = if n > 0 {
+                brushes::ensure_material(world, &material);
+                edit(world, "Вид грани", &Edit::Look { material: material.clone(), scale: m.scale, rot: m.rot }, None, false)?;
+                n
+            } else {
+                0
+            };
+            world.resource_mut::<FaceUi>().remember(&material);
+            Ok(json!({"material": material, "scale": m.scale, "rot": m.rot, "applied": applied}))
+        }
+        "material" => {
+            let name = r.material.clone().ok_or("material is required")?;
+            let name = crate::vfs::normalize(&name);
+            if !brushes::ensure_material(world, &name) {
+                return Err(format!("no material {name}"));
+            }
+            let whole = world.resource::<FaceSel>().faces.is_empty();
+            let res = edit(world, "Материал", &Edit::Material(name.clone()), None, whole)?;
+            world.resource_mut::<FaceUi>().remember(&name);
+            Ok(res)
+        }
+        "set" => edit(world, "Текстура грани", &Edit::Set { shift: [r.shift_u, r.shift_v], scale: [r.scale_u, r.scale_v], rot: r.rot }, r.stroke, false),
+        "nudge" => edit(
+            world,
+            "Текстура грани",
+            &Edit::Nudge { shift: [r.shift_u.unwrap_or(0.0), r.shift_v.unwrap_or(0.0)], scale: [r.scale_u.unwrap_or(0.0), r.scale_v.unwrap_or(0.0)], rot: r.rot.unwrap_or(0.0) },
+            r.stroke,
+            false,
+        ),
+        "fit" => edit(world, "По размеру грани", &Edit::Fit, None, false),
+        "align" => {
+            let face = match r.mode.as_deref() {
+                Some("face") => true,
+                Some("world") | None => false,
+                Some(o) => return Err(format!("align mode {o}: world or face")),
+            };
+            edit(world, if face { "По грани" } else { "По миру" }, &Edit::Align(face), None, false)
+        }
+        "justify" => {
+            let c = |s: &Option<String>| s.as_deref().and_then(|x| x.chars().next());
+            edit(world, "Выравнивание текстуры", &Edit::Justify(c(&r.h), c(&r.v)), None, false)
+        }
+        "reset" => edit(world, "Сброс текстуры", &Edit::Reset, None, false),
+        "info" => Ok(info(world)),
+        other => Err(format!("unknown face op {other}")),
+    }
+}
+
+pub fn info(world: &mut World) -> Value {
+    refresh_now(world);
+    let v = world.resource::<FaceView>();
+    let s = world.resource::<FaceSel>();
+    json!({
+        "selected": v.count,
+        "faces": s.faces.iter().take(64).map(|f| json!([f.0, f.1])).collect::<Vec<_>>(),
+        "material": v.material,
+        "size": [v.size.0, v.size.1],
+        "map": v.map.as_ref().map(|m| json!({"u": m.u, "v": m.v, "shift": m.shift, "scale": m.scale, "rot": m.rot})),
+        "hover": s.hover.map(|f| json!([f.0, f.1])),
+        "eyedrop": s.eyedrop,
+    })
+}
+
+// ------------------------------------------------------------------------------------------ view
+
+fn to_bevy_poly(poly: &[V3]) -> Vec<Vec3> {
+    poly.iter().map(|p| Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).collect()
+}
+
+fn refresh_now(world: &mut World) {
+    let rev = world.resource::<Editor>().revision;
+    let (srev, hover) = {
+        let s = world.resource::<FaceSel>();
+        (s.rev, s.hover)
+    };
+    let brushes = world.get_resource::<brushes::BrushSel>().map_or(0, |b| b.ids.len());
+    if world.resource::<FaceView>().seen == (rev, srev, hover, brushes) {
+        return;
+    }
+    // faces of brushes that are gone drop out
+    let alive: BTreeSet<(u64, usize)> = {
+        let ed = world.resource::<Editor>();
+        world.resource::<FaceSel>().faces.iter().copied().filter(|(id, _)| ed.doc.solid(*id).is_some()).collect()
+    };
+    world.resource_mut::<FaceSel>().faces = alive.clone();
+    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, brushes), eyedrop: world.resource::<FaceSel>().eyedrop, ..default() };
+    v.map_mats = world.resource::<FaceView>().map_mats.clone();
+    if v.map_mats.is_empty() {
+        if let Some(b) = world.get_resource::<Brushes>() {
+            let mut m: Vec<String> = b.material_names();
+            m.sort();
+            v.map_mats = m;
+        }
+    }
+    let mut mats: BTreeSet<String> = BTreeSet::new();
+    {
+        let ed = world.resource::<Editor>();
+        for (id, s) in &alive {
+            let Some(text) = ed.doc.solid(*id) else { continue };
+            let kvs = brushedit::side_kvs(text);
+            let Some(kv) = kvs.get(*s) else { continue };
+            mats.insert(crate::vfs::normalize(get(kv, "material").unwrap_or("")));
+            if v.map.is_none() {
+                v.map = mapping(kv);
+            }
+            if let Some((poly, _)) = face_poly(text, *s) {
+                v.polys.push(to_bevy_poly(&poly));
+            }
+        }
+        if let Some((id, s)) = hover {
+            if let Some(text) = ed.doc.solid(id) {
+                v.hover = face_poly(text, s).map(|(p, _)| to_bevy_poly(&p));
+            }
+        }
+    }
+    if mats.len() == 1 {
+        let m = mats.into_iter().next().unwrap();
+        v.size = brushes::tex_size(world, &m);
+        v.material = Some(m);
+    }
+    world.insert_resource(v);
+}
+
+fn refresh(world: &mut World) {
+    if world.contains_resource::<Editor>() && world.contains_resource::<Brushes>() {
+        refresh_now(world);
+    }
+}
+
+fn draw(mut g: Gizmos<FaceLines>, v: Res<FaceView>, u: Option<Res<crate::ui::UiState>>) {
+    if !u.is_some_and(|u| u.tool == crate::ui::Tool::Faces) && v.count == 0 {
+        return;
+    }
+    let sel = Color::srgb(1.0, 0.62, 0.2);
+    for p in &v.polys {
+        let c = p.iter().copied().sum::<Vec3>() / p.len().max(1) as f32;
+        // an inner ring too, so the face reads apart from its neighbour's edge
+        let inner: Vec<Vec3> = p.iter().map(|x| *x + (c - *x).normalize_or_zero() * 2.0f32.min((c - *x).length() * 0.2)).collect();
+        for ring in [p, &inner] {
+            g.linestrip(ring.iter().copied().chain(ring.first().copied()), sel);
+        }
+    }
+    if let Some(h) = &v.hover {
+        g.linestrip(h.iter().copied().chain(h.first().copied()), Color::srgba(1.0, 1.0, 1.0, 0.7));
+    }
+}
+
+/// The face tool in the 3D view: hover, click to select (Shift adds), Alt-click or the eyedropper takes a look.
+pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, left_pressed: bool, left_released: bool, shift: bool, alt: bool) {
+    let src = ray.filter(|_| !over_ui).map(|(p, r)| {
+        let o = to_source(r.origin);
+        let d = to_source(*r.direction);
+        (p, [o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64])
+    });
+    let hover = src.and_then(|(_, o, d)| pick(world, o, d));
+    if world.resource::<FaceSel>().hover != hover {
+        world.resource_mut::<FaceSel>().hover = hover;
+    }
+    let Some((p, o, d)) = src else {
+        world.resource_mut::<FaceSel>().press = None;
+        return;
+    };
+    if left_pressed {
+        world.resource_mut::<FaceSel>().press = Some(p);
+    }
+    if left_released {
+        let Some(p0) = world.resource_mut::<FaceSel>().press.take() else { return };
+        if p0.distance(p) >= 5.0 {
+            return;
+        }
+        let ray = Some([o[0] as f32, o[1] as f32, o[2] as f32, d[0] as f32, d[1] as f32, d[2] as f32]);
+        let look = alt || world.resource::<FaceSel>().eyedrop;
+        let req = FaceReq { op: if look { "pick" } else { "select" }.into(), ray, add: shift, ..default() };
+        world.resource_mut::<Actions>().push(Action::Face(req));
+    }
+}
+
+// ------------------------------------------------------------------------------------------ interface
+
+enum Thumb {
+    Pending,
+    Ready(egui::TextureHandle),
+    None,
+}
+
+/// The face card and the material browser: thumbnails, the material list, recent picks.
+#[derive(Resource, Default)]
+pub struct FaceUi {
+    pub browser: bool,
+    pub query: String,
+    pub only_map: bool,
+    all: Vec<String>,
+    recent: Vec<String>,
+    thumbs: HashMap<String, Thumb>,
+    tx: Option<mpsc::Sender<String>>,
+    rx: Option<Mutex<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>>,
+    stroke: u64,
+    dragging: Option<u64>,
+}
+
+/// Folders of materials that never go on a brush.
+const NOT_BRUSH: &[&str] = &["models/", "decals/", "effects/", "particle/", "particles/", "sprites/", "vgui/", "console/", "hud/", "skybox/", "overlays/", "debug/", "editor/", "voice/", "engine/", "cable/", "shadertest/"];
+
+impl FaceUi {
+    fn remember(&mut self, name: &str) {
+        let n = crate::vfs::normalize(name);
+        self.recent.retain(|x| *x != n);
+        self.recent.insert(0, n);
+        self.recent.truncate(12);
+    }
+
+    fn list(&mut self, vfs: &Vfs) -> &[String] {
+        if self.all.is_empty() {
+            self.all = vfs
+                .list("materials/")
+                .into_iter()
+                .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
+                .filter(|n| !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
+                .collect();
+        }
+        &self.all
+    }
+
+    fn thumb(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, name: &str) -> Option<egui::TextureId> {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<String>();
+            let (btx, brx) = mpsc::channel();
+            let vfs = vfs.clone();
+            std::thread::spawn(move || {
+                while let Ok(n) = rx.recv() {
+                    let d = crate::material::resolve(&vfs, &n);
+                    let img = d.base.as_ref().and_then(|p| vfs.read(p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));
+                    if btx.send((n, img)).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.tx = Some(tx);
+            self.rx = Some(Mutex::new(brx));
+        }
+        if let Some(rx) = &self.rx {
+            let got: Vec<_> = rx.lock().map(|r| r.try_iter().collect()).unwrap_or_default();
+            for (n, img) in got {
+                let t = match img {
+                    Some((w, h, px)) => Thumb::Ready(ctx.load_texture(format!("mat:{n}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR)),
+                    None => Thumb::None,
+                };
+                self.thumbs.insert(n, t);
+            }
+        }
+        match self.thumbs.get(name) {
+            Some(Thumb::Ready(t)) => Some(t.id()),
+            Some(_) => None,
+            None => {
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send(name.to_string());
+                }
+                self.thumbs.insert(name.to_string(), Thumb::Pending);
+                None
+            }
+        }
+    }
+}
+
+fn swatch(ui: &mut egui::Ui, tex: Option<egui::TextureId>, side: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    match tex {
+        Some(t) => {
+            ui.painter().image(t, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        }
+        None => {
+            ui.painter().rect_filled(r, 3.0, theme::BG);
+        }
+    }
+    ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+    resp
+}
+
+fn req(op: &str) -> FaceReq {
+    FaceReq { op: op.into(), ..default() }
+}
+
+/// One number of the mapping: dragging it is one undo step.
+fn num(ui: &mut egui::Ui, f: &mut FaceUi, label: &str, mark: &str, val: f64, speed: f64, suffix: &str) -> Option<(f64, Option<u64>)> {
+    ui.label(theme::dim(label));
+    let mut x = val;
+    let resp = ui.add(egui::DragValue::new(&mut x).speed(speed).max_decimals(3).suffix(suffix));
+    theme::mark(ui.ctx(), format!("face:{mark}"), resp.rect);
+    if resp.drag_started() {
+        f.stroke += 1;
+        f.dragging = Some(f.stroke);
+    }
+    let stroke = if resp.dragged() || resp.drag_stopped() { f.dragging } else { None };
+    if resp.drag_stopped() {
+        f.dragging = None;
+    }
+    (resp.changed() && (x - val).abs() > 1e-9).then_some((x, stroke))
+}
+
+/// The right panel while the face tool is on.
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceView, f: &mut FaceUi, vfs: &Arc<Vfs>) {
+    theme::section(ui, "Грани и материал");
+    if v.count == 0 {
+        ui.label(theme::dim("Щёлкните по грани постройки или стены. Shift — добавить ещё, Alt — взять вид щёлкнутой грани."));
+        if v.brushes > 0 {
+            ui.label(theme::dim(format!("Пока грани не выбраны, «Сменить…» красит все стороны выбранных брашей ({}).", v.brushes)));
+        }
+        ui.add_space(6.0);
+    } else {
+        ui.label(theme::dim(format!("Выбрано граней: {}", v.count)));
+    }
+    ui.horizontal(|ui| {
+        let tex = v.material.as_ref().and_then(|m| f.thumb(ui.ctx(), vfs, m));
+        let r = swatch(ui, tex, 64.0).on_hover_text("Выбрать материал");
+        theme::mark(ui.ctx(), "face:swatch", r.rect);
+        if r.clicked() {
+            f.browser = true;
+        }
+        ui.vertical(|ui| {
+            let name = match (&v.material, v.count) {
+                (_, 0) if v.brushes > 0 => format!("браши: {}", v.brushes),
+                (_, 0) => "—".to_string(),
+                (Some(m), _) => m.clone(),
+                (None, _) => "разные материалы".into(),
+            };
+            ui.add(egui::Label::new(egui::RichText::new(name).strong()).wrap());
+            if v.material.is_some() {
+                ui.label(theme::faint(format!("{}×{} текселей", v.size.0, v.size.1)));
+            }
+            ui.horizontal(|ui| {
+                let b = ui.button("Сменить…").on_hover_text("Каталог материалов");
+                theme::mark(ui.ctx(), "face:browse", b.rect);
+                if b.clicked() {
+                    f.browser = true;
+                }
+                let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text("Следующий щелчок по грани берёт её материал, масштаб и поворот (то же — щелчок с Alt)");
+                theme::mark(ui.ctx(), "face:eyedrop", e.rect);
+                if e.clicked() {
+                    actions.push(Action::Face(FaceReq { op: "eyedrop".into(), on: Some(!v.eyedrop), ..default() }));
+                }
+            });
+        });
+    });
+    let Some(m) = v.map.clone() else { return };
+    ui.add_space(8.0);
+    let mut out: Vec<FaceReq> = Vec::new();
+    egui::Grid::new("face_map").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+        if let Some((x, s)) = num(ui, f, "Сдвиг U", "shift_u", m.shift[0], 1.0, "") {
+            out.push(FaceReq { op: "set".into(), shift_u: Some(x), stroke: s, ..default() });
+        }
+        if let Some((x, s)) = num(ui, f, "V", "shift_v", m.shift[1], 1.0, "") {
+            out.push(FaceReq { op: "set".into(), shift_v: Some(x), stroke: s, ..default() });
+        }
+        ui.end_row();
+        if let Some((x, s)) = num(ui, f, "Масштаб U", "scale_u", m.scale[0], 0.005, "") {
+            out.push(FaceReq { op: "set".into(), scale_u: Some(x), stroke: s, ..default() });
+        }
+        if let Some((x, s)) = num(ui, f, "V", "scale_v", m.scale[1], 0.005, "") {
+            out.push(FaceReq { op: "set".into(), scale_v: Some(x), stroke: s, ..default() });
+        }
+        ui.end_row();
+        if let Some((x, s)) = num(ui, f, "Поворот", "rot", m.rot, 0.5, "°") {
+            out.push(FaceReq { op: "set".into(), rot: Some(x), stroke: s, ..default() });
+        }
+        ui.horizontal(|ui| {
+            for (t, d) in [("−15°", -15.0), ("+15°", 15.0)] {
+                let b = ui.small_button(t);
+                theme::mark(ui.ctx(), format!("face:rot{t}"), b.rect);
+                if b.clicked() {
+                    out.push(FaceReq { op: "nudge".into(), rot: Some(d), ..default() });
+                }
+            }
+        });
+        ui.end_row();
+    });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        for (icon, label, tip, r) in [
+            (Icon::Fit, "По размеру", "Текстура ровно один раз на грань", req("fit")),
+            (Icon::AlignWorld, "По миру", "Оси текстуры по осям мира, как у соседних стен", FaceReq { mode: Some("world".into()), ..req("align") }),
+            (Icon::AlignFace, "По грани", "Оси в плоскости грани — для скатов и наклонных стен", FaceReq { mode: Some("face".into()), ..req("align") }),
+        ] {
+            let b = theme::chip(ui, set, Some(icon), label, None, false).on_hover_text(tip);
+            theme::mark(ui.ctx(), format!("face:{label}"), b.rect);
+            if b.clicked() {
+                out.push(r);
+            }
+        }
+        let b = ui.button("Сброс").on_hover_text("По миру, масштаб 0.25, без сдвига и поворота");
+        theme::mark(ui.ctx(), "face:Сброс", b.rect);
+        if b.clicked() {
+            out.push(req("reset"));
+        }
+    });
+    ui.add_space(6.0);
+    ui.label(theme::dim("Прижать текстуру к краю грани"));
+    ui.horizontal(|ui| {
+        for (label, h, vv) in [("←", Some("left"), None), ("→", Some("right"), None), ("↑", None, Some("top")), ("↓", None, Some("bottom")), ("центр", Some("center"), Some("center"))] {
+            let b = ui.button(label);
+            theme::mark(ui.ctx(), format!("face:just_{label}"), b.rect);
+            if b.clicked() {
+                out.push(FaceReq { op: "justify".into(), h: h.map(Into::into), v: vv.map(Into::into), ..default() });
+            }
+        }
+    });
+    for r in out {
+        actions.push(Action::Face(r));
+    }
+}
+
+/// The material browser window: this map's materials first, then everything the game has.
+pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut Actions, vfs: &Arc<Vfs>) {
+    if !f.browser {
+        return;
+    }
+    let mut open = true;
+    let mut pick: Option<String> = None;
+    egui::Window::new("Материалы").open(&mut open).default_size([620.0, 560.0]).collapsible(false).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Поиск: кирпич, wood, stone…").desired_width(300.0));
+            theme::mark(ui.ctx(), "mat:search", r.rect);
+            let c = ui.selectable_label(f.only_map, "Только с этой карты");
+            theme::mark(ui.ctx(), "mat:only_map", c.rect);
+            if c.clicked() {
+                f.only_map = !f.only_map;
+            }
+        });
+        let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let hit = |n: &str| words.iter().all(|w| n.contains(w.as_str()));
+        let mut list: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for n in f.recent.iter().chain(v.map_mats.iter()) {
+            if hit(n) && seen.insert(n.clone()) {
+                list.push(n.clone());
+            }
+        }
+        let first = list.len();
+        if !f.only_map {
+            let all: Vec<String> = f.list(vfs).iter().filter(|n| hit(n) && !seen.contains(*n)).take(4000).cloned().collect();
+            list.extend(all);
+        }
+        ui.label(theme::faint(format!("{} с карты и недавних · всего {}", first, list.len())));
+        let tile = egui::vec2(112.0, 132.0);
+        let cols = ((ui.available_width() / (tile.x + 6.0)).floor() as usize).max(1);
+        let rows = list.len().div_ceil(cols);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, tile.y + 6.0, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    for n in list.iter().skip(row * cols).take(cols) {
+                        ui.vertical(|ui| {
+                            ui.set_width(tile.x);
+                            let tex = f.thumb(ui.ctx(), vfs, n);
+                            let r = swatch(ui, tex, tile.x);
+                            theme::mark(ui.ctx(), format!("mat:{n}"), r.rect);
+                            let short = n.rsplit('/').next().unwrap_or(n);
+                            ui.add(egui::Label::new(theme::faint(short)).truncate());
+                            if r.on_hover_text(n.as_str()).clicked() {
+                                pick = Some(n.clone());
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    });
+    if let Some(n) = pick {
+        actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+    }
+    if !open {
+        f.browser = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOX: &str = "\tsolid\n\t{\n\t\t\"id\" \"5\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"6\"\n\t\t\t\"plane\" \"(0 64 64) (128 64 64) (128 0 64)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"7\"\n\t\t\t\"plane\" \"(0 0 0) (128 0 0) (128 64 0)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t\t\"rotation\" \"0\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"8\"\n\t\t\t\"plane\" \"(0 64 64) (0 0 64) (0 0 0)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"9\"\n\t\t\t\"plane\" \"(128 64 0) (128 0 0) (128 0 64)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"10\"\n\t\t\t\"plane\" \"(128 64 64) (0 64 64) (0 64 0)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"11\"\n\t\t\t\"plane\" \"(128 0 0) (0 0 0) (0 0 64)\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t}\n";
+
+    #[test]
+    fn set_side_touches_only_that_side() {
+        let t = brushedit::set_side(BOX, 0, &[("material", "BRICK/B".into()), ("rotation", "15".into())]);
+        let kv = brushedit::side_kvs(&t);
+        assert_eq!(get(&kv[0], "material"), Some("BRICK/B"));
+        assert_eq!(get(&kv[0], "rotation"), Some("15"));
+        assert_eq!(get(&kv[1], "material"), Some("DEV/A"));
+        // nothing else moved: undoing the two keys gives the text back
+        let back = brushedit::set_side(&t, 0, &[("material", "DEV/A".into())]);
+        assert_eq!(back.replace("\t\t\t\"rotation\" \"15\"\n", ""), BOX);
+        assert_eq!(brushedit::key(&t).sides, 6);
+    }
+
+    #[test]
+    fn fit_and_justify() {
+        let kv = brushedit::side_kvs(BOX);
+        let m = mapping(&kv[0]).unwrap();
+        let (poly, n) = face_poly(BOX, 0).unwrap();
+        assert!((n[2] - 1.0).abs() < 1e-9);
+        let out = apply_edit(&Edit::Fit, &m, &poly, n, (256, 128));
+        let fit = mapping(&out.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>()).unwrap();
+        // 128 x 64 units onto 256 x 128 texels: 0.5 a texel; the face starts at texel 0
+        assert!((fit.scale[0] - 0.5).abs() < 1e-9 && (fit.scale[1] - 0.5).abs() < 1e-9, "{fit:?}");
+        assert!(fit.shift[0].abs() < 1e-9);
+        let out = apply_edit(&Edit::Justify(Some('r'), None), &m, &poly, n, (256, 128));
+        let j = mapping(&out.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>()).unwrap();
+        // the face's right edge (x = 128 -> 512 texels at 0.25) lands on the texture's right edge
+        assert!(((128.0 / 0.25 + j.shift[0]) % 256.0).abs() < 1e-6, "{j:?}");
+    }
+
+    #[test]
+    fn turn_keeps_axes_on_the_face_and_counts_degrees() {
+        let kv = brushedit::side_kvs(BOX);
+        let m = mapping(&kv[0]).unwrap();
+        let (poly, n) = face_poly(BOX, 0).unwrap();
+        let out = apply_edit(&Edit::Set { shift: [None, None], scale: [None, None], rot: Some(90.0) }, &m, &poly, n, (256, 256));
+        let r = mapping(&out.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<Vec<_>>()).unwrap();
+        assert_eq!(r.rot, 90.0);
+        assert!(dot(r.u, n).abs() < 1e-9 && (dot(r.u, m.u)).abs() < 1e-6, "{r:?}");
+        let (u, v) = face_axes([0.0, -0.6, 0.8]);
+        assert!(dot(u, [0.0, -0.6, 0.8]).abs() < 1e-9 && dot(v, [0.0, -0.6, 0.8]).abs() < 1e-9);
+    }
+}

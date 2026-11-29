@@ -167,6 +167,8 @@ pub struct Drag {
     facing: Option<Vec3>,
     phi: f32,
     yaw: f32,
+    /// A kit piece stands flush against a neighbour on its floor: not dropped onto the surface at the end.
+    against: bool,
 }
 
 enum Target {
@@ -572,7 +574,7 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
     let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
-    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0 };
+    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false };
     match part {
         Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
@@ -712,7 +714,19 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             }
         }
     }
+    let carried = matches!(d.part, Part::Centre | Part::Body) && !d.lifting;
+    // R turns a carried thing a quarter, Shift+R an eighth
+    if carried && keys.just_pressed(KeyCode::KeyR) {
+        d.yaw += if shift { TAU / 8.0 } else { TAU / 4.0 };
+    }
     let yaw = shown_yaw(&d, angle_snap);
+    d.against = false;
+    let kit = if carried && !ctrl { kit_snap(world, &d, yaw) } else { None };
+    if let Some(h) = &kit {
+        d.t += h.by;
+        d.against = h.against;
+    }
+    crate::kit::set_last(kit);
     apply(world, &d, yaw);
     let readout = if d.part == Part::Ring {
         format!("поворот {:+.0}°", yaw.to_degrees())
@@ -725,6 +739,29 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     let mut u = world.resource_mut::<UiState>();
     u.hd.readout = Some((p, readout));
     u.hd.drag = Some(d);
+}
+
+/// Kit pieces carried by their body: the whole group's box after this move, pulled against the pieces around it.
+/// None when no carried model is a kit piece.
+fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
+    let Target::Ents(items) = &d.target else { return None };
+    let rot = Quat::from_rotation_y(yaw);
+    let ents = world.resource::<Ents>();
+    let (mut lo, mut hi, mut step) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), None::<f32>);
+    for (id, _, st) in items {
+        let p = ents.pick.get(id).filter(|p| p.model.is_some())?;
+        let tf = Transform { translation: rot * (st.translation - d.pivot) + d.pivot + d.t, rotation: rot * st.rotation, scale: st.scale };
+        let (a, b) = crate::pick::transform_aabb(&tf.to_matrix(), p.local_min, p.local_max);
+        lo = lo.min(a);
+        hi = hi.max(b);
+        if let Some(g) = crate::kit::step_of(a, b) {
+            step = Some(step.map_or(g, |s: f32| s.max(g)));
+        }
+    }
+    let g = step?;
+    let skip = items.iter().map(|x| x.0).collect();
+    let around = crate::kit::around(world, lo, hi, &skip);
+    Some(crate::kit::snap(lo, hi, g, &around))
 }
 
 fn shown_yaw(d: &Drag, step_deg: f32) -> f32 {
@@ -790,7 +827,7 @@ fn end(world: &mut World, commit: bool) {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
-            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted) {
+            if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
                 surface_snap(world, &mut out);
             }
             world.resource_mut::<Actions>().push(Action::Transform { items: out });

@@ -1572,7 +1572,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     (it.id, Some(e))
                 })
                 .collect();
-            edited(world, "Перемещение", states)
+            let turned = items.iter().any(|i| i.angles.is_some());
+            let moved = items.iter().any(|i| i.origin.is_some());
+            let label = match (moved, turned) {
+                (false, true) => "Поворот",
+                (true, true) => "Перемещение и поворот",
+                _ => "Перемещение",
+            };
+            edited(world, label, states)
         })(),
         Action::Ground { ids } => (|| {
             let ids = target_ids(world, &ids)?;

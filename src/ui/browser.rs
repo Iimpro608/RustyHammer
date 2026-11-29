@@ -350,7 +350,11 @@ pub fn panel(
             return;
         }
         LoadState::Failed(e) => {
-            ui.colored_label(theme::ERROR, format!("Каталог не собран: {}", crate::log::ru(e)));
+            ui.colored_label(theme::ERROR, "Каталог моделей не собрался.");
+            ui.label(theme::dim("Без него не видно моделей для расстановки. Чаще всего помогает перезапуск редактора; если не помогло — пришлите разработчику текст ниже и файл wfedit.log."));
+            egui::CollapsingHeader::new("Подробности").id_salt("cat_err").show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| ui.label(egui::RichText::new(e.as_str()).monospace().size(11.0)));
+            });
             return;
         }
         LoadState::Ready => {}

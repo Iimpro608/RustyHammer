@@ -394,7 +394,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
 fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {
     theme::section(ui, "Модель");
     if !info.ok {
-        ui.colored_label(theme::ERROR, format!("Модель не загрузилась: {}", info.error.clone().unwrap_or_default()));
+        ui.colored_label(theme::ERROR, format!("Модель не загрузилась: {}", crate::log::ru(info.error.as_deref().unwrap_or_default())));
     }
     if !info.static_prop && e.class().eq_ignore_ascii_case("prop_static") {
         ui.colored_label(WARN, "Нет $staticprop, а стоит как prop_static: смените класс в «Ещё».");
@@ -636,7 +636,7 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
         }
     }
     if let Some(err) = &c.sounds.last_error {
-        ui.colored_label(theme::ERROR, err);
+        ui.colored_label(theme::ERROR, crate::log::ru(err));
     }
 }
 

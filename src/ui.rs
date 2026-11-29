@@ -5,6 +5,7 @@
 mod browser;
 mod card;
 mod extra;
+mod grips;
 mod handles;
 mod more;
 mod ortho;
@@ -164,6 +165,7 @@ pub struct UiState {
     pub measure: (Option<Vec3>, Option<Vec3>),
     /// Where the base of a new block was pressed (Bevy).
     pub block: Option<Vec3>,
+    pub grips: grips::Grips,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -239,6 +241,7 @@ impl UiState {
             stroke: None,
             measure: (None, None),
             block: None,
+            grips: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -811,7 +814,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !buttons.pressed(MouseButton::Right);
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     let key = match (ray, over_ui) {
         (Some((p, r)), false) => {
             let v = world.resource::<ViewState>();
@@ -1036,6 +1039,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Select | Tool::Move | Tool::Rotate => {
             world.resource_mut::<UiState>().ghost_origin = None;
+            if tool != Tool::Rotate && !gizmo_busy && grips::viewport(world, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
+                return;
+            }
             if buttons.just_pressed(MouseButton::Left) && !over_ui && !gizmo_busy {
                 world.resource_mut::<UiState>().press = ray.map(|r| r.0);
             }
@@ -1342,6 +1348,9 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r, c);
             gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
         }
+    }
+    if matches!(ui.tool, Tool::Select | Tool::Move) {
+        grips::draw(&mut gizmos, &ui.grips);
     }
     if ui.tool == Tool::Block {
         if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
@@ -2072,6 +2081,9 @@ fn ui_system(
             brush: brush_view,
         };
         handles::paint(&ctx, &u.hd, zoom, view_rect);
+        if matches!(u.tool, Tool::Select | Tool::Move) && !u.hd.busy() {
+            grips::paint(&ctx, &u.grips, zoom, view_rect);
+        }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;

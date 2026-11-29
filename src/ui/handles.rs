@@ -391,6 +391,10 @@ pub fn update(world: &mut World) {
             }
         }
     }
+    let on_grip = matches!(tool, Tool::Select | Tool::Move) && pointer.is_some_and(|p| world.resource::<UiState>().grips.near(p));
+    if on_grip {
+        hover = None;
+    }
     {
         let mut u = world.resource_mut::<UiState>();
         u.hd.shape = s;
@@ -413,7 +417,7 @@ pub fn update(world: &mut World) {
             start(world, part, r, None);
             world.resource_mut::<UiState>().press = None;
             return;
-        } else if matches!(tool, Tool::Select | Tool::Move) {
+        } else if matches!(tool, Tool::Select | Tool::Move) && !on_grip {
             if let (Some(p), Some(r)) = (pointer, ray) {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));

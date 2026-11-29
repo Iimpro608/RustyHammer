@@ -458,6 +458,27 @@ pub fn key_id(text: &str) -> Option<u64> {
     text.lines().find_map(|l| kv_parts(l).filter(|p| p.1 == "id").and_then(|p| p.2.parse().ok()))
 }
 
+/// The solid with side `side` pushed `dist` units along its outward normal (negative pulls it in). None when
+/// the side has no face, or when afterwards any side would lose its face: the block would turn inside out or
+/// another side would be cut away.
+pub fn move_face(text: &str, side: usize, dist: f64) -> Option<String> {
+    let solid = parse(text)?;
+    let (faces, _) = crate::brush::solid_faces(&solid);
+    let n = faces.iter().find(|f| f.side_index == side)?.normal;
+    let sides = side_kvs(text);
+    let plane = sides.get(side)?.iter().find(|(k, _)| k == "plane")?.1.clone();
+    let pts = plane_points(&format!("\"plane\" \"{plane}\""));
+    if pts.len() != 3 {
+        return None;
+    }
+    let moved: Vec<String> = pts.iter().map(|p| format!("({} {} {})", fmt(p[0] + n[0] * dist, 3), fmt(p[1] + n[1] * dist, 3), fmt(p[2] + n[2] * dist, 3))).collect();
+    let out = set_side(text, side, &[("plane", moved.join(" "))]);
+    let after = parse(&out)?;
+    let (faces, _) = crate::brush::solid_faces(&after);
+    let whole = (0..sides.len()).all(|i| faces.iter().any(|f| f.side_index == i && f.verts.len() >= 3));
+    whole.then_some(out)
+}
+
 pub fn has_disp(text: &str) -> bool {
     text.lines().any(|l| l.trim() == "dispinfo")
 }
@@ -524,6 +545,23 @@ mod tests {
             assert!((0..3).all(|k| p[k].abs() < 1e-9 || (p[k] - size[k]).abs() < 1e-9), "{corners:?}");
         }
         assert!(parse(&t).is_some());
+    }
+
+    #[test]
+    fn move_face_keeps_a_closed_block() {
+        let mut n = 0;
+        let t = box_solid([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "DEV/DEV_MEASUREGENERIC01B", || {
+            n += 1;
+            n
+        });
+        // side 0 is the top: up by 32
+        let up = move_face(&t, 0, 32.0).expect("taller");
+        assert!(up.contains("(0 64 96) (64 64 96) (64 0 96)"), "{up}");
+        // pulled down past the bottom, the block would turn inside out
+        assert!(move_face(&t, 0, -64.0).is_none());
+        assert!(move_face(&t, 0, -80.0).is_none());
+        assert!(move_face(&t, 0, -63.0).is_some());
+        assert!(move_face(&t, 9, 8.0).is_none());
     }
 
     // values from owner_edits.py on the same text

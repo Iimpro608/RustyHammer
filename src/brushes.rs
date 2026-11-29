@@ -262,6 +262,11 @@ pub struct BrushReq {
     pub material: Option<String>,
     #[serde(default)]
     pub detail: Option<bool>,
+    /// «face_move»: the side and how far along its outward normal.
+    #[serde(default)]
+    pub side: Option<usize>,
+    #[serde(default)]
+    pub dist: Option<f64>,
 }
 
 /// Material of a new block when none is given.
@@ -1400,6 +1405,26 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut v = info(world)?;
             v["created"] = json!(sid);
             Ok(v)
+        }
+        "face_move" => {
+            let (Some(id), Some(side), Some(dist)) = (r.brush, r.side, r.dist) else { return Err("face_move: give brush, side and dist".into()) };
+            if dist.abs() < 1e-6 {
+                return info(world);
+            }
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { return Err(format!("{id}: no such brush")) };
+                (t.to_string(), o.clone())
+            };
+            if brushedit::has_disp(&text) {
+                return Err(format!("{id}: ground patches are shaped with «Рельеф»"));
+            }
+            let Some(out) = brushedit::move_face(&text, side, dist) else {
+                return Err("Грань так не встанет: браш вывернется или потеряет другую грань".into());
+            };
+            editor::apply_mixed(world, "Грань браша", Vec::new(), vec![(id, Some(out), owner)])?;
+            select(world, vec![id], false, Some(id), None);
+            info(world)
         }
         "duplicate" => {
             let d = match r.delta {

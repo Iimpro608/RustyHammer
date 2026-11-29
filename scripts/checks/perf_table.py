@@ -44,6 +44,9 @@ rows += [
     ('99 brushes move: worst frame ms', ('brushes99', 'max_frame_move')),
     ('99 brushes undo: worst frame ms', ('brushes99', 'max_frame_undo')),
     ('99 brushes redo: worst frame ms', ('brushes99', 'max_frame_redo')),
+    ('terrain stroke: fps', ('stroke', 'frames', 'fps')),
+    ('terrain stroke: worst frame ms', ('stroke', 'frames', 'ms_max')),
+    ('terrain stroke undo ms', ('stroke', 'undo_ms')),
     ('save ms', ('save', 'ms')),
 ]
 w = max(len(r[0]) for r in rows)

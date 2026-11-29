@@ -928,11 +928,13 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
     }
 }
 
-fn autosave(world: &mut World, mut seen: Local<Option<u64>>) {
+fn autosave(world: &mut World, mut seen: Local<Option<u64>>, mut snapped: Local<Option<Instant>>) {
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let rev = ed.revision;
-    if *seen != Some(rev) {
+    // the crash copy clones every changed brush: twice a second at most while a stroke changes them each frame
+    if *seen != Some(rev) && snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
         *seen = Some(rev);
+        *snapped = Some(Instant::now());
         let changes: Vec<(u64, Option<doc::Ent>)> = ed.doc.changed_ids().into_iter().map(|id| (id, ed.doc.get(id).cloned())).collect();
         let file = world.resource::<Autosave>().file.clone();
         let solids = ed.doc.solid_states();

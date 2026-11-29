@@ -121,6 +121,12 @@ pub fn rgb9e5(c: [f32; 3]) -> u32 {
     q(r) | (q(g) << 9) | (q(b) << 18) | ((e as u32) << 27)
 }
 
+pub fn unpack9e5(v: u32) -> [f32; 3] {
+    let e = (v >> 27) as i32 - 15 - 9;
+    let k = 2f32.powi(e);
+    [(v & 511) as f32 * k, ((v >> 9) & 511) as f32 * k, ((v >> 18) & 511) as f32 * k]
+}
+
 // ------------------------------------------------------------------------------------------ loading
 
 impl Baked {
@@ -536,6 +542,100 @@ impl Baked {
     }
 }
 
+impl Baked {
+    /// Lightmap value at a point of a compiled brush face (Source point and outward normal), nearest luxel.
+    pub fn lightmap_at(&self, p: Vec3, n: Vec3) -> Option<Vec3> {
+        let pad = Vec3::splat(2.0);
+        for f in &self.faces {
+            if f.n.dot(n) < 0.7 || (f.n.dot(p) - f.d).abs() > 2.0 || p.cmplt(f.lo - pad).any() || p.cmpgt(f.hi + pad).any() {
+                continue;
+            }
+            if f.edges.iter().any(|&(en, ed)| en.dot(p) < ed - 1.0) {
+                continue;
+            }
+            let [u, v] = f.uv_of(p);
+            let page = u.floor();
+            let x = (((u - page) * PAGE as f32) as usize).min(PAGE as usize - 1);
+            let y = ((v * PAGE as f32) as usize).min(PAGE as usize - 1);
+            let px = self.pages.get(page as usize)?.get(y * PAGE as usize + x)?;
+            return Some(Vec3::from_array(unpack9e5(*px)));
+        }
+        None
+    }
+
+    /// Whether a Source point lies in solid space of the compiled map.
+    pub fn solid_at(&self, p: Vec3) -> bool {
+        let leaf = self.bsp.leaf_at(p.to_array());
+        self.bsp.leafs.get(leaf).is_none_or(|l| l.contents & 1 != 0)
+    }
+}
+
+/// Light a prop record gives a surface (Bevy point and normal); the same sum as wf.wgsl `prop_light`.
+pub fn eval_record(rec: &[f32], p: Vec3, n: Vec3) -> Vec3 {
+    let ns = Vec3::new(n.x, -n.z, n.y);
+    let r3 = |o: usize| Vec3::new(rec[o], rec[o + 1], rec[o + 2]);
+    let n2 = ns * ns;
+    let x = if ns.x >= 0.0 { r3(0) } else { r3(3) };
+    let y = if ns.y >= 0.0 { r3(6) } else { r3(9) };
+    let z = if ns.z >= 0.0 { r3(12) } else { r3(15) };
+    let mut light = n2.x * x + n2.y * y + n2.z * z;
+    for k in 0..4 {
+        let o = 20 + k * 10;
+        let kind = rec[o + 9];
+        if kind < 0.5 {
+            continue;
+        }
+        let col = r3(o + 3);
+        if kind > 2.5 {
+            light += col * n.dot(r3(o)).max(0.0);
+        } else {
+            let d = r3(o) - p;
+            let dist2 = d.length_squared().max(1.0);
+            let dist = dist2.sqrt();
+            let att = 1.0 / (rec[o + 6] + rec[o + 7] * dist + rec[o + 8] * dist2).max(1e-6);
+            light += col * att * n.dot(d / dist).max(0.0);
+        }
+    }
+    light
+}
+
+impl DocLight {
+    /// Light reaching Bevy point `p` with normal `n`, unshadowed; the same as wf.wgsl `source_light`.
+    pub fn at(&self, p: Vec3, n: Vec3) -> Vec3 {
+        let d = bv(self.origin) - p;
+        let dist2 = d.length_squared().max(1.0);
+        let dist = dist2.sqrt();
+        if dist > self.reach() || (self.radius > 0.0 && dist > self.radius) {
+            return Vec3::ZERO;
+        }
+        let dir = d / dist;
+        let ndl = n.dot(dir);
+        if ndl <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let [c, l, q] = self.attn;
+        let mut ratio = 1.0 / (c + l * dist + q * dist2).max(1e-6);
+        if self.spot {
+            let sd = -dir.dot(bv(self.dir));
+            if sd <= self.stopdot2 {
+                return Vec3::ZERO;
+            }
+            if sd < self.stopdot {
+                let mut f = (sd - self.stopdot2) / (self.stopdot - self.stopdot2).max(1e-4);
+                if self.exponent != 0.0 && self.exponent != 1.0 {
+                    f = f.powf(self.exponent);
+                }
+                ratio *= f;
+            }
+        }
+        let (fs, fe) = self.fade;
+        if fe > fs && dist > fs {
+            ratio *= ((fe - dist) / (fe - fs)).clamp(0.0, 1.0);
+        }
+        self.intensity * ratio * ndl
+    }
+}
+
 // ------------------------------------------------------------------------------------------ vrad's light entities
 
 /// A light as vrad turns an entity into a world light, plus vrad's hard-falloff fade.
@@ -554,6 +654,7 @@ pub struct DocLight {
     pub fade: (f32, f32),
 }
 
+#[derive(Clone, Debug)]
 pub struct DocSun {
     pub dir_to_light: Vec3,
     pub intensity: Vec3,
@@ -757,12 +858,6 @@ impl DocLight {
 mod tests {
     use super::*;
 
-    fn unpack9e5(v: u32) -> [f32; 3] {
-        let e = (v >> 27) as i32 - 15 - 9;
-        let k = 2f32.powi(e);
-        [(v & 511) as f32 * k, ((v >> 9) & 511) as f32 * k, ((v >> 18) & 511) as f32 * k]
-    }
-
     #[test]
     fn rgb9e5_round_trip() {
         for c in [[0.0f32, 0.0, 0.0], [0.25, 0.031, 0.5], [4.7, 0.002, 1.0], [0.0003, 0.0002, 0.0001]] {
@@ -804,5 +899,22 @@ mod tests {
         let at = |d: f32| 1.0 / (l.attn[0] + l.attn[1] * d + l.attn[2] * d * d);
         // vrad scales the curve so it is 1/2 at the fifty-percent distance
         assert!((at(128.0) - 0.5).abs() < 1e-3, "{:?}", l.attn);
+    }
+}
+
+#[cfg(test)]
+mod probe_tmp {
+    #[test]
+    fn dim_light_reach() {
+        let get = |k: &str| match k {
+            "origin" => Some("1888.0 -9252.0 -188.9".to_string()),
+            "_light" => Some("120 140 190 22".to_string()),
+            "_quadratic_attn" => Some("1".to_string()),
+            "_fifty_percent_distance" => Some("195".to_string()),
+            "_zero_percent_distance" => Some("546".to_string()),
+            _ => None,
+        };
+        let l = super::parse_light(1, "light", &get).unwrap();
+        println!("{:?} reach {}", l, l.reach());
     }
 }

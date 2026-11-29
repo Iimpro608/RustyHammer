@@ -123,19 +123,20 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 super::toolgroups::apply_mode(&mut u, m);
             }
         }
-        Cmd::ToolBuild => u.tool = Tool::Build,
-        c if super::toolgroups::build_kind(c).is_some() => {
+        Cmd::ToolBuild => {
             u.tool = Tool::Build;
+            let kind = u.tg.mode_req.take().and_then(crate::build::Kind::from_code);
             drop(u);
-            let kind = super::toolgroups::build_kind(c).unwrap_or_default();
-            let mut b = world.resource_mut::<crate::build::BuildUi>();
-            if b.kind != kind {
-                b.kind = kind;
-                b.draw = None;
-                b.grab = None;
-                b.slide = None;
-                b.sel = None;
-                b.egrab = None;
+            if let Some(kind) = kind {
+                let mut b = world.resource_mut::<crate::build::BuildUi>();
+                if b.kind != kind {
+                    b.kind = kind;
+                    b.draw = None;
+                    b.grab = None;
+                    b.slide = None;
+                    b.sel = None;
+                    b.egrab = None;
+                }
             }
         }
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {

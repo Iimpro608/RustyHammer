@@ -125,16 +125,16 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
-    tm("build.wall", Group::Build, Cmd::BuildWall, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
-    tm("build.room", Group::Build, Cmd::BuildRoom, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
-    tm("build.floor", Group::Build, Cmd::BuildFloor, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
-    tm("build.ceiling", Group::Build, Cmd::BuildCeiling, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
-    tm("build.opening", Group::Build, Cmd::BuildOpening, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
-    tm("build.roof", Group::Build, Cmd::BuildRoof, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, "roof"),
-    tm("build.stairs", Group::Build, Cmd::BuildStairs, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", false, "stairs"),
-    tm("build.fence", Group::Build, Cmd::BuildFence, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
-    tm("build.found", Group::Build, Cmd::BuildFound, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
-    tm("build.edit", Group::Build, Cmd::BuildEdit, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", true, "edit"),
+    tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
+    tm("build.room", Group::Build, Cmd::ToolBuild, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
+    tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
+    tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
+    tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
+    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, "roof"),
+    tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", false, "stairs"),
+    tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
+    tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
+    tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", true, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
@@ -153,23 +153,6 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
 
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
-}
-
-/// The «Строить» kind a command takes.
-pub fn build_kind(c: Cmd) -> Option<Kind> {
-    Some(match c {
-        Cmd::BuildWall => Kind::Wall,
-        Cmd::BuildRoom => Kind::Room,
-        Cmd::BuildFloor => Kind::Floor,
-        Cmd::BuildCeiling => Kind::Ceiling,
-        Cmd::BuildOpening => Kind::Opening,
-        Cmd::BuildRoof => Kind::Roof,
-        Cmd::BuildStairs => Kind::Stairs,
-        Cmd::BuildFence => Kind::Fence,
-        Cmd::BuildFound => Kind::Found,
-        Cmd::BuildEdit => Kind::Edit,
-        _ => return None,
-    })
 }
 
 fn same(a: &Tool, b: &Tool) -> bool {

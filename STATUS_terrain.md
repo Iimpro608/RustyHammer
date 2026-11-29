@@ -42,13 +42,20 @@
   owner's full dispinfo. Replay splices it when the fingerprint matches; otherwise stale ('changed', 'power',
   'missing'), the record and its text kept, `force` on a side applies it (same power). Shaped back to the base: the
   side and then the record are dropped. Other disp changes keep the warning («Рельеф изменён не только кистью»).
-  The editor lists such a record as «рельеф не наложен: …», without «применить» (stale_apply refuses it).
-- Checks: `t2.py` (plateau strokes, undo, paint, follow, save; cave-mouth stroke), `t2t.py` (made map, 64 against 32
-  spacing: T-junctions stay on the edge), `t2s.py` (stale record in the problems), `rt.py <tools dir>` (round trip
-  on the patched copies), `cut.py` (vbsp++ of a cut: sculpted, pristine and the T-junction map compile, no
+  The editor lists such a record as «рельеф не наложен: …». «применить всё равно сюда» (`src/disp_stale.rs`) asks
+  first («Наложить рельеф из правки?», says the generator's new ground and paint there are replaced and edges may
+  not meet), then lays the stored dispinfo on the matching sides (same power, or a Russian refusal) in one undo
+  step. A record none of whose sides lay on is forgotten on save, and the save writes a fresh record on the new
+  ground. A partly laid record is kept, and brush_diff rebases each re-laid side. The stale view carries the
+  stored sides and `partial`. Undo past a save that forgot it is refused, like any saved «забыть».
+- Brush rate: Поднять/Опустить/Шум 1.6×strength units/s at the centre (56/s at 35) with cosine falloff. A press held
+  without moving more than r/4 stops after 48 units. Shift held while sculpting = Сгладить (the chosen brush stays).
+- Checks: `t2.py` (plateau strokes, undo, paint, follow, save; cave-mouth stroke; a 7 s stationary press: +44.5;
+  Shift stroke takes the bump from 44.5 to 15), `t2t.py` (made map, 64 against 32 spacing: T-junctions stay on the
+  edge), `t2s.py` (stale record: confirm, cancel, apply, undo byte-exact, save), `rt.py <tools dir>` (round trip
+  on the patched copies, apply-anyway then replay on the reshaped generator output), `cut.py` (vbsp++ of a cut: sculpted, pristine and the T-junction map compile, no
   displacement errors, no leak). t2/t2t/t2s pass at 1.0 and 1.5; rt passes on the patched copies.
-- Limits: raise speed is 6×strength units/s (default 210/s); «применить всё равно» from the editor is not there yet
-  (force is a field of the record).
+- Limits: the partly-laid path is not exercised (no brush of this map has two displaced sides).
 
 ## Item 4: water (done in the editor, 2026-11-29)
 - `src/water.rs`. A click on water (Move tool) takes the whole body: water brushes whose boxes touch (1 unit). Card
@@ -56,11 +63,28 @@
   per typed value; «Размер» for a one-piece rectangular body; copy, delete; moving uses the structure handles.
 - «Создать воду» (Ctrl+K, «Ещё» → Вода, the «Рельеф» card, the water card): drag a rectangle on the ground; the
   outline and hatched surface show through the ground while dragging. Level = lowest point of the rectangle's edge
-  (so it does not spill), or typed; bottom = level − depth (128), lowered under the deepest ground inside. Top side
+  (so it does not spill), or typed; bottom = level − depth (128), lowered under the deepest ground inside (ground
+  more than 576 under the probe, a cave mouth or a gap, does not count: the box would fill it). Top side
   gets the map's water material (most used on its water brushes), the other five nodraw.
-- Warnings in the card: parts of one body at different heights; other open-air water at another height within
-  6000 units (cave pools under ground are left out) — the engine reflects one water height per view; edge points
-  where the ground is below the level (a wall of water / spill into the void), with a count.
+- Warnings in the card, worded only as far as checked: parts of one body at different heights; other open-air water
+  at another height within 6000 units (cave pools under ground are left out); edge points where the ground is below
+  the level («гладь висит над землёй»), with a count. Each says the build lets it through.
+- Water rules, what was checked locally (`scripts/checks/water_rules.py`, three sealed test rooms through vbsp++ and
+  vvis++ -fast): two pools 64 apart in one room, a pool running through the hull into the void, a pool with an open
+  edge. All three compile with exit 0, no leak, no warning but «no water_lod_control»; the BSP keeps one
+  leafwaterdata per level (-96 and -32 in the first). No water rule is among the strings of vbsp++/vvis++/vrad++
+  besides overlays and `-nowater`. No Source SDK sources on this disk. The generator keeps one level per area: the
+  surface water is boxes over the cells below level+10, so their edges sink into the bank, and the cave lake is one box.
+- НЕ ПРОВЕРЕНО ПО ДОКУМЕНТАЦИИ (the Valve wiki refuses automated reads): what two water heights in one view do in
+  the game (one reflection per view is the usual rule) and how a hanging edge looks in the game. The card does not
+  claim either.
+- Round trip (`t4w.py` in the editor, then `rt_water.py <tools dir>` offline):
+  - Editor steps: river up 32, a pool made and moved by its X arrow through real input, a cave pool deleted.
+  - Records: 99 replace_solid (158 KB of JSON, 1.6 KB per brush), 1 add_solid, 1 remove_solid.
+  - The replay on the untouched map gives the saved file byte for byte.
+  - If the generator changes one river brush, its record goes stale and the other 98 land, so the river is split
+    into two levels (-215 and -183). That is the case for a compact record per body level.
+  - vbsp++ cuts of the raised river and of the pool compile without a leak. Their BSP water levels are -183 and 56.
 - Check `scripts/checks/t4.py` (river body of 99 brushes, level drag/type/undo byte-exact, pool in a dip,
   spill warning after +16×2, size drag, delete, history of exactly five steps, Ctrl+Z×5 byte-exact): 1.0 and 1.5.
 - The generator's river has 166 of 1270 edge points over lower ground (its east end runs off at x=14720); the card

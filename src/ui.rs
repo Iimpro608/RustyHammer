@@ -6,6 +6,7 @@ mod browser;
 mod card;
 mod extra;
 pub(crate) mod foliage;
+mod grips;
 mod handles;
 mod more;
 mod ortho;
@@ -62,7 +63,11 @@ pub enum Tool {
     Figure,
     Faces,
     Terrain,
+    Block,
 }
+
+/// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
+pub const BLOCK_HEIGHT: f32 = 128.0;
 
 impl Tool {
     /// Name and the one thing to know, for the status line.
@@ -80,6 +85,7 @@ impl Tool {
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке, высота 128; Esc — хватит"),
         }
     }
 
@@ -172,6 +178,9 @@ pub struct UiState {
     pub terrain: crate::sculpt::SculptUi,
     stroke: Option<(u64, Vec3)>,
     pub measure: (Option<Vec3>, Option<Vec3>),
+    /// Where the base of a new block was pressed (Bevy).
+    pub block: Option<Vec3>,
+    pub grips: grips::Grips,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -254,6 +263,8 @@ impl UiState {
             terrain: Default::default(),
             stroke: None,
             measure: (None, None),
+            block: None,
+            grips: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -335,6 +346,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 ui.browser.source = browser::Source::Catalog;
                 Tool::Foliage
             }
+            ToolReq::Block => Tool::Block,
         };
     }
 }
@@ -800,6 +812,22 @@ struct HoverKey {
     brush_tool: bool,
 }
 
+/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): the base snapped
+/// outward to the grid, the bottom at the lower of the two ground heights. None for a base under one cell.
+pub fn block_corners(a: Vec3, b: Vec3, grid: f32) -> Option<([f64; 3], [f64; 3])> {
+    let (sa, sb) = (to_source(a), to_source(b));
+    let g = grid.max(1.0) as f64;
+    let lo = |k: usize| ((sa[k].min(sb[k]) as f64) / g).floor() * g;
+    let hi = |k: usize| ((sa[k].max(sb[k]) as f64) / g).ceil() * g;
+    let (x0, x1, y0, y1) = (lo(0), hi(0), lo(1), hi(1));
+    if x1 - x0 < g || y1 - y0 < g {
+        return None;
+    }
+    // whole units keep the planes integer, as vbsp likes them; the block sits a little into the ground
+    let z = (sa[2].min(sb[2]) as f64).floor();
+    Some(([x0, y0, z], [x1, y1, z + BLOCK_HEIGHT as f64]))
+}
+
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
@@ -819,7 +847,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !buttons.pressed(MouseButton::Right);
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     let key = match (ray, over_ui) {
         (Some((p, r)), false) => {
             let v = world.resource::<ViewState>();
@@ -1008,6 +1036,22 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
+        Tool::Block => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+                world.resource_mut::<UiState>().block = hit.map(|h| h.0);
+            }
+            if buttons.just_released(MouseButton::Left) {
+                let start = world.resource_mut::<UiState>().block.take();
+                let (Some(a), Some((b, _))) = (start, hit) else { return };
+                let grid = world.resource::<ViewState>().grid;
+                let Some((lo, hi)) = block_corners(a, b, grid) else {
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
+                    return;
+                };
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), ..Default::default() }));
+            }
+        }
         Tool::Measure | Tool::Figure => {
             if buttons.just_pressed(MouseButton::Left) && !over_ui {
                 world.resource_mut::<UiState>().press = ray.map(|r| r.0);
@@ -1032,6 +1076,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Select | Tool::Move | Tool::Rotate => {
             world.resource_mut::<UiState>().ghost_origin = None;
+            if tool != Tool::Rotate && !gizmo_busy && grips::viewport(world, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
+                return;
+            }
             if buttons.just_pressed(MouseButton::Left) && !over_ui && !gizmo_busy {
                 world.resource_mut::<UiState>().press = ray.map(|r| r.0);
             }
@@ -1284,7 +1331,8 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Res<ViewState>) {
+    let view_grid = view.grid;
     // models up to the outline limit have an outline; their box only hints the bounds
     let outlined = sel.ids.len() <= crate::outline::MAX_OUTLINED;
     let gold = if outlined { Color::srgba(1.0, 0.82, 0.2, 0.35) } else { Color::srgb(1.0, 0.82, 0.2) };
@@ -1380,6 +1428,26 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
                 let n = if n.y < 0.0 { -n } else { n };
                 gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r, c);
                 gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
+            }
+        }
+    }
+    if matches!(ui.tool, Tool::Select | Tool::Move) {
+        grips::draw(&mut gizmos, &ui.grips);
+    }
+    if ui.tool == Tool::Block {
+        if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
+            let c = Color::srgb(0.55, 0.85, 1.0);
+            match block_corners(a, b, view_grid) {
+                Some((lo, hi)) => {
+                    let lo = crate::scene::to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]);
+                    let hi = crate::scene::to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]);
+                    let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+                    let (mn, mx) = (lo.min(hi), lo.max(hi));
+                    gizmos.cube(Transform::from_translation((mn + mx) * 0.5).with_scale(mx - mn), c);
+                }
+                None => {
+                    gizmos.line(a, b, c.with_alpha(0.5));
+                }
             }
         }
     }
@@ -2058,6 +2126,9 @@ fn ui_system(
             brush: brush_view,
         };
         handles::paint(&ctx, &mut u.hd, zoom, view_rect);
+        if matches!(u.tool, Tool::Select | Tool::Move) && !u.hd.busy() {
+            grips::paint(&ctx, &u.grips, zoom, view_rect);
+        }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;

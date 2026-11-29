@@ -2,9 +2,10 @@
 import json, os, shutil, socket, subprocess, sys, time
 
 SB = 'C:/rh_sandbox'
-W = SB + '/sb8'
+# SB8_DIR and SB8_PORT run the same checks in a second sandbox while this one is busy
+W = os.environ.get('SB8_DIR') or SB + '/sb8'
 SHOTS = W + '/shots'
-PORT = 27735
+PORT = int(os.environ.get('SB8_PORT') or 27735)
 BUILT = SB + '/rusttarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfqa.exe'
 

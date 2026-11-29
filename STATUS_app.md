@@ -17,7 +17,7 @@
   - Crash fix: the first catalogue build finishing after the map was closed panicked in `editor::relayer` (no Editor).
   - Rig: `window_shot` runs while a map loads; `WF_WINDOW=WxH` sets the window size; ArrowLeft/ArrowRight keys.
 
-## Speed (d6e12cf, 7d6c351, d7a5d33)
+## Speed (d6e12cf, 7d6c351, d7a5d33, 05034fd)
 Measured with `scripts/checks/perf.py` (release, `--hidden`, rp_widowsfield_a1 working copy: 9592 entities, 7692 brushes; `perf_table.py A.json B.json` prints runs side by side). The `perf` control command reports frame times (p50/p99/p99.9, 1 % / 0.1 % lows, hitches over 50 ms, worst frames), process CPU, RAM and GPU memory, and what kept the editor drawing; `status` has `load_stages`. `cargo build --features trace` writes a Chrome trace per run.
 
 | | before | now |
@@ -28,7 +28,8 @@ Measured with `scripts/checks/perf.py` (release, `--hidden`, rp_widowsfield_a1 w
 | flight, «Как в игре (быстро)», default shadows | – | 40–45 fps (Низко 204, Средне 134) |
 | «Небо карты» on, worst frame | 102 ms | 42 ms |
 | minimap render | 372 ms | 117 ms |
-| everything selected (9592) | 16 fps | 100 fps |
+| everything selected (9592) | 16 fps | 100–135 fps |
+| «Рельеф» stroke (90 frames) | first frame 190–370 ms, ~13 ms per frame | 145 fps, worst frame 31 ms; undo 4 ms |
 | 99 brushes move / undo / redo, worst frame | 284 / 272 / 238 ms | 21 / 18 / 16 ms |
 | start screen cold / warm | 2.3 / 1.3 s | 1.4 / 1.0 s |
 | open map warm: usable / everything | 1.4 / 4.4 s | 1.4 / 4.3 s |
@@ -36,7 +37,9 @@ Measured with `scripts/checks/perf.py` (release, `--hidden`, rp_widowsfield_a1 w
 
 Fixes: the unsaved-changes check compared every entity and brush each frame (now cached until the next change); the height check after a brush edit cast its rays against all brushes (now a column index), the limits scan re-parsed every brush (now cached by text version); winit sleeps unless something is busy (`src/idle.rs`: keys, camera glide, loading, commands, catalogue, light, minimap, brush jobs, builds; the control port wakes it; bevy_egui's every-frame modifier event is filtered so egui does not keep it awake; `WF_CONTINUOUS=1` restores the old loop). Settings: «Скорость» line (fps, frame ms, RAM, video memory) and «Качество картинки» Низко/Средне/Высоко (draw distance, trees and bushes, shadows of the fast light mode).
 
-Open: «Как в игре (быстро)» shadows (wf-light told: moon cascades plus 4 point-light cubes redraw ~9000 props); save time not measured (sandbox has no edits.py snapshot); terrain stroke and catalogue thumbnails not measured yet; select-all command 150 ms.
+Stroke: seam links for the terrain are built on a thread after loading (were built on the first dab); changed entities and brushes are kept as sets updated by each edit; the crash copy is taken at most twice a second.
+
+Open: «Как в игре (быстро)» shadows (wf-light told: moon cascades plus 4 point-light cubes redraw ~9000 props); save time not measured (sandbox has no edits.py snapshot); catalogue thumbnails not measured yet; select-all command 150 ms.
 
 ## Verified (sandbox install, port 27800, --hidden, shots in scratchpad/app2/shots)
 Installed copy via its launcher on fresh profiles: start screen with emblem (i1), About (i2), first catalogue build from the installed scripts (i3, log shows `versions/…/scripts/wf_export.py`), top bar (i4, i18), recent with picture and date (i5), second launch without help (i6), exit modal (i7, i17), settings reset (i11), catalogue failure with unwritable data folder → Russian text + Повторить → built (i12–i14), rebuild of the working copy from the File menu (i15, i16), install while running ×2, next start runs the new version, uninstall. Embedded icon extracted from the exe resources: scratchpad/app2/exeicon/exe_icon_{16,32,256}_view.png. 40 tests pass.

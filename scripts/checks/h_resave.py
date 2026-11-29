@@ -64,8 +64,9 @@ def records():
     return d, collections.Counter(x['op'] for x in d)
 
 
-def south(ed, y):
-    return next(p for p in ed.house(op='info')['parts'] if p['kind'] == 'wall' and p['a'][1] == y and p['b'][1] == y)
+def south(ed, y, upper=False):
+    ws = [p for p in ed.house(op='info')['parts'] if p['kind'] == 'wall' and p['a'][1] == y and p['b'][1] == y]
+    return (max if upper else min)(ws, key=lambda p: p['base'])
 
 
 install_copy()
@@ -88,6 +89,14 @@ try:
     w = south(ed, a[1])
     ed.house(op='opening', ent=w['ent'], u=128, kind='door', leaf=True)
     check(len(ed.house(op='info')['leaves']) == 1, 'door with its leaf')
+    # a storey right above it, with a door at the same place: the two leaves must not take each other
+    ed.house(op='settings', level=w['top'])
+    ed.house(op='room', a=a, b=b)
+    ed.house(op='settings', clear_level=True)
+    up = south(ed, a[1], upper=True)
+    ed.house(op='opening', ent=up['ent'], u=128, kind='door', leaf=True)
+    lv = ed.house(op='info')['leaves']
+    check(up['base'] > w['base'] and len(lv) == 2 and len({l['tag'] for l in lv}) == 2, f'stacked doors keep a leaf each: {[l["tag"] for l in lv]}')
     save(ed)
     d, c = records()
     counts.append(c)
@@ -122,7 +131,7 @@ ga = collections.Counter(geo(x) for x in solids(out).values())
 gb = collections.Counter(geo(x) for x in solids(saved).values())
 check(ga == gb, f'replay gives the saved brushes ({sum(ga.values())} vs {sum(gb.values())})')
 check(not rep.get('stale'), f'nothing stale: {rep.get("stale")}')
-check(out.count('"rh_leaf"') == 1, f'one leaf prop after replay: {out.count(chr(34) + "rh_leaf" + chr(34))}')
+check(out.count('"rh_leaf"') == 2, f'two leaf props after replay: {out.count(chr(34) + "rh_leaf" + chr(34))}')
 RP = W + '/maps/h_resave_out.vmf'
 open(RP, 'w', encoding='utf-8', newline='\n').write(out)
 ed = Ed('hrs4', args=(RP,))
@@ -136,3 +145,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

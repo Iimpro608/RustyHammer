@@ -59,7 +59,14 @@ pub fn leaf_size(b: &Box3) -> (f64, f64) {
     (dx.max(dy), b.1[2] - b.0[2])
 }
 
+/// Which opening a leaf belongs to: the wall's ends and storey, and the place along it. No two walls
+/// share ends and storey (they would lie on each other), so the tag is unique and survives a replay.
 pub fn tag(w: &Wall, o: &Opening) -> String {
+    format!("{};{}", legacy_tag(w, o), fmt(w.base))
+}
+
+/// The tag written before it carried the storey; still matched when such a wall is rebuilt.
+pub fn legacy_tag(w: &Wall, o: &Opening) -> String {
     format!("{},{};{},{};{}", fmt(w.a[0]), fmt(w.a[1]), fmt(w.b[0]), fmt(w.b[1]), fmt(o.at))
 }
 

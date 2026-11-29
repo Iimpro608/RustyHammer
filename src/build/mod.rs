@@ -3,7 +3,9 @@
 //! (parts.rs); its brushes are always regenerated from that, so an edit replaces the entity.
 
 pub mod geom;
+pub mod follow;
 pub mod leaf;
+pub mod plinth;
 pub mod parts;
 pub mod roof;
 pub mod site;
@@ -167,6 +169,9 @@ pub struct BuildUi {
     pub fence_kind: usize,
     pub fence_h: f64,
     pub found_h: f64,
+    /// Rooms and walls on bare ground stand on a stone plinth this high over the ground.
+    pub plinth: bool,
+    pub plinth_h: f64,
     pub stone: String,
     pub stone_top: String,
     /// Working level: walls stand on this height instead of the ground.
@@ -227,6 +232,8 @@ impl Default for BuildUi {
             fence_kind: 0,
             fence_h: 48.0,
             found_h: 16.0,
+            plinth: true,
+            plinth_h: 16.0,
             stone: "STONE/STONEWALL013".into(),
             stone_top: "STONE/STONEFLOOR002".into(),
             level: None,
@@ -545,7 +552,7 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
 /// from roofs and from walls meeting in a straight line.
 pub fn seam_cost(p: &Part) -> usize {
     match p {
-        Part::Wall(w) => SEAM_WALL + SEAM_OPENING * w.openings.len(),
+        Part::Wall(w) => SEAM_WALL + SEAM_OPENING * w.openings.len() + if w.bottom < w.base - 0.5 { SEAM_GROUND } else { 0 },
         Part::Slab(s) if s.kind == "found" => 0,
         Part::Slab(_) => SEAM_WALL,
         Part::Roof(_) => SEAM_ROOF,
@@ -556,6 +563,8 @@ pub fn seam_cost(p: &Part) -> usize {
 pub const SEAM_WALL: usize = 6;
 pub const SEAM_OPENING: usize = 1;
 pub const SEAM_ROOF: usize = 40;
+/// A wall standing in bare ground: its foot cuts the ground brushes' faces (`h_cost.py --nofound --noplinth`).
+pub const SEAM_GROUND: usize = 30;
 /// Four walls, a floor and a ceiling.
 pub const SEAM_ROOM: usize = 6 * SEAM_WALL;
 pub const SEAM_LIMIT: f64 = 65_536.0;
@@ -635,7 +644,7 @@ fn leaf_changes(world: &mut World, p: &Plan) -> Vec<(u64, Option<crate::doc::Ent
         let cache = world.resource::<BuiltCache>();
         for e in &p.remove {
             if let Some(Part::Wall(w)) = cache.parts.iter().find(|f| f.ent == *e).map(|f| &f.built.part) {
-                old.extend(w.openings.iter().filter(|o| o.leaf).map(|o| leaf::tag(w, o)));
+                old.extend(w.openings.iter().filter(|o| o.leaf).flat_map(|o| [leaf::tag(w, o), leaf::legacy_tag(w, o)]));
             }
         }
     }
@@ -713,6 +722,10 @@ pub struct HouseReq {
     #[serde(default)]
     pub clear_level: bool,
     #[serde(default)]
+    pub plinth: Option<bool>,
+    #[serde(default)]
+    pub plinth_h: Option<f64>,
+    #[serde(default)]
     pub ent: Option<u64>,
     /// For checks: compute only, change nothing.
     #[serde(default)]
@@ -755,6 +768,12 @@ pub struct HouseReq {
 }
 
 fn part_json(f: &Found) -> Value {
+    let mut v = part_json_of(f);
+    v["solids"] = json!(f.solids);
+    v
+}
+
+fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
@@ -783,7 +802,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let u = world.resource::<BuildUi>();
             Ok(json!({
                 "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
-                "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink,
+                "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink, "plinth": u.plinth, "plinth_h": u.plinth_h,
                 "mats": [u.mats.out, u.mats.inn, u.mats.edge], "level": u.level,
                 "drawing": u.draw.as_ref().map(|d| json!({"start": d.start, "first": d.first, "base": d.base, "top": d.top, "segs": d.segs, "held": d.press.is_some()})),
                 "snap": u.snap.map(|s| json!({"p": s.p, "kind": format!("{:?}", s.kind)})),
@@ -792,7 +811,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "handles": u.handles.iter().map(|(e, p)| json!({"ent": e, "px": p})).collect::<Vec<_>>(),
                 "slide": u.slide.as_ref().map(|s| json!({"ent": s.ent, "idx": s.idx, "at": s.at})), "hover_op": u.hover_op,
                 "op_leaf": u.op_leaf,
-                "seams": u.seams, "seams_line": crate::ui::build::seams_line(u.seams).map(|l| l.0),
+                "seams": u.seams, "seams_line": crate::ui::build::card_seams(u).map(|l| l.0),
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
                 "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
             }))
@@ -829,7 +848,13 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             if let Some(v) = r.ceiling {
                 u.room_ceiling = v;
             }
-            Ok(json!({"height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level}))
+            if let Some(v) = r.plinth {
+                u.plinth = v;
+            }
+            if let Some(v) = r.plinth_h {
+                u.plinth_h = v.clamp(4.0, 64.0);
+            }
+            Ok(json!({"height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h}))
         }
         "wall" => {
             let a = r.a.ok_or("a")?;
@@ -856,18 +881,42 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             };
             let top = r.top.unwrap_or(base + height);
             let upper = r.upper.unwrap_or(world.resource::<BuildUi>().level.is_some());
-            let bottom = if upper { base } else { bottom_for(world, a, b, thick, base, top, sink) };
-            let w = Wall { a, b, bottom, base, top, t: thick, mats, openings: vec![] };
-            let p = {
-                let c = world.resource::<BuiltCache>();
-                plan(&c.parts, &[], vec![Built { part: Part::Wall(w.clone()), group: None }])?
+            let plinth = {
+                let u = world.resource::<BuildUi>();
+                (!upper && r.plinth.unwrap_or(u.plinth)).then(|| (r.plinth_h.unwrap_or(u.plinth_h), u.stone_top.clone(), u.stone.clone()))
             };
+            let p = match plinth {
+                Some((ph, st, ss)) => {
+                    let c = world.resource::<BuiltCache>();
+                    let pl = plinth::under_wall(world, &c.parts, a, b, thick, ph, sink, &st, &ss)?;
+                    let top = pl.top + (top - base);
+                    let w = Wall { a, b, bottom: pl.top, base: pl.top, top, t: thick, mats, openings: vec![] };
+                    let mut add = pl.add;
+                    add.push(Built { part: Part::Wall(w), group: None });
+                    plan(&c.parts, &pl.remove, add)?
+                }
+                None => {
+                    let bottom = if upper { base } else { bottom_for(world, a, b, thick, base, top, sink) };
+                    let w = Wall { a, b, bottom, base, top, t: thick, mats, openings: vec![] };
+                    let c = world.resource::<BuiltCache>();
+                    plan(&c.parts, &[], vec![Built { part: Part::Wall(w), group: None }])?
+                }
+            };
+            let (bottom, base, top) = p.add.iter().find_map(|(x, _)| match &x.part {
+                Part::Wall(w) => Some((w.bottom, w.base, w.top)),
+                _ => None,
+            }).unwrap_or((base, base, top));
             let (nb, ns) = sides_count(&p);
             let neighbours = p.neighbours;
             if r.dry {
                 return Ok(json!({"brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}));
             }
             let ents = commit(world, "Стена", p)?;
+            {
+                let mut u = world.resource_mut::<BuildUi>();
+                u.last_base = Some(base);
+                u.last_top = Some(top);
+            }
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
         "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" => {
@@ -890,18 +939,26 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 (_, Some("ceiling")) => "Потолок",
                 _ => "Пол",
             };
-            let found_top = p.add.iter().find_map(|(b, _)| match &b.part {
-                Part::Slab(s) if s.kind == "found" => Some(s.z1),
+            // what is built next stands on a foundation; a room's own plinth does not move the level
+            let found_top = if r.op == "slab" {
+                p.add.iter().find_map(|(b, _)| match &b.part {
+                    Part::Slab(s) if s.kind == "found" => Some(s.z1),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let room_top = p.add[..p.add.len() - p.neighbours].iter().filter_map(|(b, _)| match &b.part {
+                Part::Wall(w) => Some(w.top),
                 _ => None,
-            });
+            }).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
             let ents = commit(world, label, p)?;
-            // what is built next stands on the foundation
             if let Some(z) = found_top {
                 world.resource_mut::<BuildUi>().level = Some(z);
             }
             if r.op == "room" {
                 let mut u = world.resource_mut::<BuildUi>();
-                u.last_top = r.top.or(u.last_top);
+                u.last_top = room_top.or(r.top).or(u.last_top);
             }
             Ok(json!({"ents": ents, "brushes": nb, "sides": ns, "parts": parts, "neighbours": neighbours}))
         }
@@ -954,6 +1011,17 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
             let upper = r.upper.unwrap_or(u.level.is_some());
             let t = r.thick.unwrap_or(u.thick);
+            let group = room::next_group(parts);
+            let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
+                Some(plinth::under_room(world, parts, a, b, t, r.plinth_h.unwrap_or(u.plinth_h), r.sink.unwrap_or(u.sink), &u.stone_top, &u.stone, &group)?)
+            } else {
+                None
+            };
+            // on a plinth the room stands on its top, as on an upper storey
+            let (base, top, upper) = match &pl {
+                Some(p) => (p.top, p.top + (top - base), true),
+                None => (base, top, upper),
+            };
             let spec = room::RoomSpec {
                 a,
                 b,
@@ -967,14 +1035,21 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 ceiling: r.ceiling.unwrap_or(u.room_ceiling),
                 upper,
             };
-            let mut bs = room::room(&spec, &walls, &room::next_group(parts))?;
+            let mut bs = room::room(&spec, &walls, &group)?;
             let sink = r.sink.unwrap_or(u.sink);
             for x in &mut bs {
                 if let Part::Wall(w) = &mut x.part {
                     w.bottom = if upper { base } else { bottom_for(world, w.a, w.b, t, base, top, sink) };
                 }
             }
-            plan(parts, &[], bs)
+            match pl {
+                Some(p) => {
+                    let mut add = p.add;
+                    add.extend(bs);
+                    plan(parts, &p.remove, add)
+                }
+                None => plan(parts, &[], bs),
+            }
         }
         "slab" if r.kind.as_deref() == Some("found") => {
             let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
@@ -1538,11 +1613,20 @@ pub const OPENINGS: [(&str, &str, f64, f64, f64, bool); 4] = [
 ];
 
 /// The built wall under the cursor: the nearest wall whose centre plane the ray crosses inside the wall,
-/// openings included, as (entity, wall, distance along it from a, height).
+/// openings included, as (entity, wall, distance along it from a, height). A wall with all its brushes
+/// hidden is passed over, and none is found when another visible brush stands in front of it.
 fn wall_under(world: &World, ray: &Ray3d) -> Option<(u64, Wall, f64, f64)> {
     let (o, d) = ray_src(ray);
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
     let mut best: Option<(f64, u64, Wall, f64, f64)> = None;
-    for (e, w) in walls_of(&world.resource::<BuiltCache>().parts) {
+    let mut own: HashMap<u64, Vec<u64>> = HashMap::new();
+    for f in &world.resource::<BuiltCache>().parts {
+        let Part::Wall(w) = &f.built.part else { continue };
+        if brushes.is_some_and(|b| f.solids.iter().all(|s| b.hidden.contains(s))) {
+            continue;
+        }
+        own.insert(f.ent, f.solids.clone());
+        let (e, w) = (f.ent, w.clone());
         let n = w.normal();
         let den = d[0] * n[0] + d[1] * n[1];
         if den.abs() < 1e-9 {
@@ -1559,7 +1643,15 @@ fn wall_under(world: &World, ray: &Ray3d) -> Option<(u64, Wall, f64, f64)> {
             best = Some((t, e, w, u, z));
         }
     }
-    best.map(|b| (b.1, b.2, b.3, b.4))
+    let best = best?;
+    if let Some((id, t)) = brushes.and_then(|b| b.pick_ray(o, d)) {
+        // the near face of the wall along the ray
+        let face = best.0 - best.2.t / 2.0 / dot2([d[0], d[1]], best.2.normal()).abs().max(0.05);
+        if t < face - 1.0 && !own.get(&best.1).is_some_and(|s| s.contains(&id)) {
+            return None;
+        }
+    }
+    Some((best.1, best.2, best.3, best.4))
 }
 
 /// The opening of `w` at (u, z), by index.

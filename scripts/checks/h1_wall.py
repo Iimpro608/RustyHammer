@@ -37,6 +37,8 @@ try:
     ed.call(cmd='camera', pos=[-300, -1000, 560], ang=[35, 75])
     ed.settle(10)
     ed.click('tool:Строить')
+    # these checks are about walls in the ground; the plinth has h_plinth.py
+    ed.house(op='settings', plinth=False)
     check(ed.ui().get('tool') == 'Build', 'tool strip tile switches to the build tool')
 
     # 1. one wall by dragging; the ghost is there while the button is held
@@ -156,3 +158,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

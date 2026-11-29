@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::bsp::{self, Bsp, LightType};
+use crate::litbsp::{self as bsp, Bsp, LightType};
 
 pub fn run(args: &[String]) {
     let Some(bsp_path) = args.first() else {

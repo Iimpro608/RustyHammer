@@ -116,6 +116,8 @@ pub struct Catalog {
     tools: PathBuf,
     /// No catalogue on disk yet: the first build takes longer, so the browser says so.
     pub first_build: bool,
+    /// Models of the project's own resources folder, kept apart from the export.
+    own: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +159,8 @@ struct Slot {
 }
 
 pub const THUMB: u32 = 96;
+/// Pack name of models from the project's own folder.
+pub const OWN_PACK: &str = "project";
 const SLOTS: usize = 8;
 
 /// Name for per-copy cache files: the map name plus a hash of the file's full path, so a test copy
@@ -248,6 +252,7 @@ impl Catalog {
             tag_rx: None,
             tag_state: TagState::Idle,
             rev: 0,
+            own: Vec::new(),
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -308,11 +313,34 @@ impl Catalog {
                 items.push(it);
             }
         }
-        self.index = items.iter().enumerate().map(|(k, i)| (i.path.clone(), k)).collect();
         self.items = items;
+        self.merge_own();
         self.cats = f.cats;
         self.bans = f.bans;
         Ok(())
+    }
+
+    fn merge_own(&mut self) {
+        self.items.retain(|i| i.pack != OWN_PACK);
+        for it in &self.own {
+            match self.items.iter_mut().find(|i| i.path == it.path) {
+                // the project's file is the one the editor and the build use
+                Some(i) => *i = Item { on_map: i.on_map, ..it.clone() },
+                None => self.items.push(it.clone()),
+            }
+        }
+        self.index = self.items.iter().enumerate().map(|(k, i)| (i.path.clone(), k)).collect();
+        self.rev += 1;
+    }
+
+    /// The project's own models, shown with the rest and marked «свой».
+    pub fn set_own(&mut self, items: Vec<Item>) {
+        self.own = items;
+        self.merge_own();
+    }
+
+    pub fn is_own(&self, path: &str) -> bool {
+        self.item(path).is_some_and(|i| i.pack == OWN_PACK)
     }
 
     /// The export process has ended and waits to be read.

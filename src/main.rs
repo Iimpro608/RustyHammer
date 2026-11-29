@@ -18,6 +18,7 @@ mod brushes;
 mod build;
 mod buildjob;
 mod catalog;
+mod content;
 mod cmds;
 mod control;
 mod doc;
@@ -562,6 +563,7 @@ fn main() {
         limits::add(&mut app);
         opt::add(&mut app);
         buildjob::add(&mut app);
+    content::add(&mut app);
     }
     app.run();
 }

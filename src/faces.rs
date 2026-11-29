@@ -627,6 +627,7 @@ pub struct FaceUi {
     /// Another tool asked for a material: a pick goes to `picked` instead of onto faces.
     pub target: bool,
     pub picked: Option<String>,
+    own_rev: u64,
 }
 
 /// Folders of materials that never go on a brush.
@@ -641,6 +642,13 @@ impl FaceUi {
     }
 
     fn list(&mut self, vfs: &Vfs) -> &[String] {
+        // an import adds materials: the list is read again, and pictures of the project's own are redrawn
+        let rev = crate::content::rev();
+        if self.own_rev != rev {
+            self.own_rev = rev;
+            self.all.clear();
+            self.thumbs.retain(|n, _| !vfs.is_project(&format!("materials/{n}.vmt")));
+        }
         if self.all.is_empty() {
             self.all = vfs
                 .list("materials/")
@@ -861,7 +869,8 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         let hit = |n: &str| words.iter().all(|w| n.contains(w.as_str()));
         let mut list: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for n in f.recent.iter().chain(v.map_mats.iter()) {
+        let own: Vec<String> = f.list(vfs).iter().filter(|n| vfs.is_project(&format!("materials/{n}.vmt"))).cloned().collect();
+        for n in own.iter().chain(f.recent.iter()).chain(v.map_mats.iter()) {
             if hit(n) && seen.insert(n.clone()) {
                 list.push(n.clone());
             }
@@ -871,7 +880,9 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
             let all: Vec<String> = f.list(vfs).iter().filter(|n| hit(n) && !seen.contains(*n)).take(4000).cloned().collect();
             list.extend(all);
         }
-        ui.label(theme::faint(format!("{} с карты и недавних · всего {}", first, list.len())));
+        let n_own = own.iter().filter(|n| hit(n)).count();
+        let lead = if n_own > 0 { format!("{n_own} своих · ") } else { String::new() };
+        ui.label(theme::faint(format!("{lead}{} с карты и недавних · всего {}", first - n_own, list.len())));
         let tile = egui::vec2(112.0, 132.0);
         let cols = ((ui.available_width() / (tile.x + 6.0)).floor() as usize).max(1);
         let rows = list.len().div_ceil(cols);
@@ -883,6 +894,9 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                             ui.set_width(tile.x);
                             let tex = f.thumb(ui.ctx(), vfs, n);
                             let r = swatch(ui, tex, tile.x);
+                            if own.contains(n) {
+                                crate::ui::resources::own_badge(ui.painter(), r.rect);
+                            }
                             theme::mark(ui.ctx(), format!("mat:{n}"), r.rect);
                             let short = n.rsplit('/').next().unwrap_or(n);
                             ui.add(egui::Label::new(theme::faint(short)).truncate());

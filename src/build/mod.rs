@@ -418,6 +418,23 @@ fn touches(w: &Wall, o: &Wall) -> bool {
     false
 }
 
+/// Two edges on one line running opposite ways and overlapping: the same wall seen from the rooms on
+/// either side of it.
+fn shared_edge(a: (V2, V2), b: (V2, V2)) -> bool {
+    let d = sub2(a.1, a.0);
+    let l = len2(d);
+    if l < 1.0 {
+        return false;
+    }
+    let u = mul2(d, 1.0 / l);
+    let off = |p: V2| geom::cross2(u, sub2(p, a.0)).abs();
+    if off(b.0) > 0.5 || off(b.1) > 0.5 || geom::dot2(u, sub2(b.1, b.0)) > 0.0 {
+        return false;
+    }
+    let (s0, s1) = (geom::dot2(u, sub2(b.0, a.0)), geom::dot2(u, sub2(b.1, a.0)));
+    s0.max(s1).min(l) - s0.min(s1).max(0.0) > 1.0
+}
+
 /// Joints of the walls after the change decide the brushes of every wall that changed and of the
 /// walls touching them.
 pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, String> {
@@ -488,6 +505,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
 
 /// Writes a plan as one undo step. Returns the new entity ids.
 pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, String> {
+    seam_check(world, &p)?;
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
     {
         let cache = world.resource::<BuiltCache>();
@@ -522,8 +540,9 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     Ok(ents)
 }
 
-/// Expected t-junction indices (BSP lump 39) a part adds on Widows Field, measured with h_cost.py:
-/// openings and roofs put corners on the edges of neighbouring faces; stairs and fences stand free.
+/// Expected t-junction indices (BSP lump 39) a part adds on Widows Field, measured with h_cost.py. The
+/// parts keep their corners off the edges of neighbouring faces (geom::RECESS), so what is left comes
+/// from roofs and from walls meeting in a straight line.
 pub fn seam_cost(p: &Part) -> usize {
     match p {
         Part::Wall(w) => SEAM_WALL + SEAM_OPENING * w.openings.len(),
@@ -534,19 +553,41 @@ pub fn seam_cost(p: &Part) -> usize {
     }
 }
 
-pub const SEAM_WALL: usize = 4;
-pub const SEAM_OPENING: usize = 34;
-pub const SEAM_ROOF: usize = 128;
+pub const SEAM_WALL: usize = 6;
+pub const SEAM_OPENING: usize = 1;
+pub const SEAM_ROOF: usize = 40;
+/// Four walls, a floor and a ceiling.
+pub const SEAM_ROOM: usize = 6 * SEAM_WALL;
 pub const SEAM_LIMIT: f64 = 65_536.0;
 
 /// The t-junction budget for the card: expected use now (last build plus the parts' cost since), or
 /// None before the first build.
+/// Refuses a change that would take the map's t-junction patches over the engine's limit: past it
+/// vbsp stops patching and the game shows cracks. Removing parts is always allowed.
+fn seam_check(world: &World, p: &Plan) -> Result<(), String> {
+    let Some(used) = seam_budget(world) else { return Ok(()) };
+    let cache = world.resource::<BuiltCache>();
+    let gone: usize = p.remove.iter().filter_map(|e| cache.parts.iter().find(|f| f.ent == *e)).map(|f| seam_cost(&f.built.part)).sum();
+    let added: usize = p.add.iter().map(|(b, _)| seam_cost(&b.part)).sum();
+    if added <= gone || used + (added - gone) as f64 <= SEAM_LIMIT {
+        return Ok(());
+    }
+    Err(format!(
+        "не хватит места швов карты: нужно около {}, осталось {} из 65 536 — в игре были бы щели. Уберите крышу или комнату или пересоберите карту, чтобы уточнить запас",
+        added - gone,
+        (SEAM_LIMIT - used).max(0.0) as usize
+    ))
+}
+
 pub fn seam_budget(world: &World) -> Option<f64> {
     let st = world.get_resource::<crate::limits::LimitsState>()?;
     let rows = crate::limits::rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
     let r = rows.into_iter().find(|r| r.def.id == "primindices")?;
-    r.last?;
-    r.est.or(r.last)
+    let last = r.last?;
+    // the parts on the map right now, not the scan, which runs a moment behind the edits
+    let Some(base) = st.base() else { return r.est.or(Some(last)) };
+    let now: usize = world.get_resource::<BuiltCache>().map_or(0, |c| c.parts.iter().map(|f| seam_cost(&f.built.part)).sum());
+    Some(last + now as f64 - base.seams as f64)
 }
 
 /// Built parts on the map by kind, for the statistics: label, parts, brushes.
@@ -1134,6 +1175,34 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 [Some(g)] => g.clone(),
                 _ => room::next_group(parts),
             };
+            // a roof already on the next room over a shared wall: neither overhangs the other
+            let mut stop = Vec::new();
+            let mut nb: Vec<(u64, Built)> = Vec::new();
+            for f in parts {
+                if let Part::Roof(o) = &f.built.part {
+                    if (o.zb - zb).abs() >= 1.0 || o.rect.len() != 4 {
+                        continue;
+                    }
+                    let mut o2 = o.clone();
+                    for i in 0..4 {
+                        for j in 0..4 {
+                            if shared_edge((rect[i], rect[(i + 1) % 4]), (o.rect[j], o.rect[(j + 1) % 4])) {
+                                if !stop.contains(&i) {
+                                    stop.push(i);
+                                }
+                                if !o2.stop.contains(&j) {
+                                    o2.stop.push(j);
+                                }
+                            }
+                        }
+                    }
+                    if o2.stop != o.stop {
+                        o2.stop.sort();
+                        nb.push((f.ent, Built { part: Part::Roof(o2), group: f.built.group.clone() }));
+                    }
+                }
+            }
+            stop.sort();
             let roof = roof::Roof {
                 shape,
                 rect,
@@ -1144,13 +1213,17 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 thick: 8.0,
                 wt,
                 fill: r.floor.unwrap_or(u.gables),
+                stop,
                 roof: u.mr.clone(),
                 under: u.mu.clone(),
                 edge: u.mats.edge.clone(),
                 out: wl[0].mats.out.clone(),
                 inn: wl[0].mats.inn.clone(),
             };
-            plan(parts, &[], vec![Built { part: Part::Roof(roof), group: Some(group) }])
+            let gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();
+            let mut add = vec![Built { part: Part::Roof(roof), group: Some(group) }];
+            add.extend(nb.into_iter().map(|(_, b)| b));
+            plan(parts, &gone, add)
         }
         other => Err(format!("no plan for {other}")),
     }

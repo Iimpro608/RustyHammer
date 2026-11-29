@@ -150,8 +150,8 @@ try:
                               ('3e_arch_low', [300, -40, 10], [-14, 190], 128 + east['t'] / 2 + 0.5)]:
         cam(pos, ang)
         shot = ed.shot(name)
-        # strips of patches, so the mortar between stones averages out
-        dz = [4, 8, 12, 16, 20]
+        # strips of patches, so the mortar between stones averages out; clear of the reveal's edge
+        dz = [8, 12, 16, 20, 24]
         zt = east['base'] + o['z0'] + o['h'] * 0.45
         crown = px(*[(x, yc, zh + z) for z in dz])
         side = px(*[(x, yc + o['w'] / 2 + 24, zh + z) for z in dz])

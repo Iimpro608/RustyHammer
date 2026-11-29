@@ -145,7 +145,7 @@ try:
     ed.inp({'move': inside}, {'wait': 4}, frames=4)
     click(inside)
     cl = [x for x in parts('ceiling') if x['poly'][0][0] < -400]
-    check(len(cl) == 2 and all(x['z'] == [136, 144] for x in cl), f'L ceiling under the wall tops: {[x["z"] for x in cl]}')
+    check(len(cl) == 2 and all(x['z'] == [135, 143] for x in cl), f'L ceiling 1 under the wall tops: {[x["z"] for x in cl]}')
     cam([-790, -500, 80], [12, -50])
     ed.shot('5b_L_inside')
 

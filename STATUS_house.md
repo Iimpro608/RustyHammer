@@ -102,6 +102,46 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - afterwards the working level is its top, so rooms and walls stand on it with no foot. A second foundation in the same place is refused.
 - Ops: `house` `stair` (a, b, h=rise, w), `fence` (a, b, kind, h), `slab` with kind `found` (a, b, h).
 
+**Map seams (t-junctions, BSP lump 39):** Widows Field uses 64 959 of 65 536 primindices.
+- Parts keep their corners off the edges of neighbouring faces (`geom::RECESS` = 0.5):
+  - sills, lintels and arch wedges stand 0.5 back from the piers' faces and top;
+  - floor and ceiling corners are bevelled 0.5 (`geom::clear_corners`);
+  - ceilings sit 1 under the wall tops;
+  - a wall in a T at both ends (between two rooms) is 0.5 short at top and bottom;
+  - gable fills skip the eave wedges.
+- Two roofs over a shared wall both stop on its centreline (roof key `st=` lists those rect edges); the second roof rewrites the first.
+- Cost on a copy of Widows Field (`h_cost.py`, full vbsp++, primindices):
+
+  | Step | Before | After |
+  |---|---|---|
+  | foundation | −210 | −210 |
+  | 2 rooms | +42 | +63 |
+  | 2 doors + 4 windows | +201 | −33 |
+  | 2 gable roofs | +255 | +69 |
+  | stair | 0 | 0 |
+  | 512 palisade | 0 | 0 |
+  | whole house | +288 | −111 |
+
+  - Vertexes: the palisade adds 416 (lump at 80 %).
+- Where the generator's own patches sit (`bsp_tjunc.py --grid 2048` on the real build; it counts 57 165 of the lump on faces):
+  - **by material:**
+    - `WOOD/MILBEAMS003`: 15 432, mostly sides, then tops; the generated houses' timber frames.
+    - `CS_ITALY/STONEWALL02`: 5 829.
+    - `DARKSOULS/DS_BRICKS12` and `DS_BRICKS03`: 8 193 together.
+    - `DE_CBBLE/OUTWALL01BMOSS`: 3 138.
+    - `DE_PIRANESI/CASTLE02A`: 2 904.
+    - `STONE/STONEWALL013`: 3 105.
+    - `METAL/METALWALL061F`: 2 604.
+  - **by place (2048 cells):**
+    - the village cells x −2048…2048, y −12288…−8192 hold about 22 000, half of it milbeams003;
+    - x 8192, y 8192: 5 364, of which 3 654 is milbeams003;
+    - x −10240, y 12288: 3 741, castle02a;
+    - x 10240, y −2048: 3 669, stonewall013 and ds_bricks12;
+    - x 4096, y 10240: 3 294, metalwall061f.
+  - Cutting the beams' Ts in the generator would free the most; that is the owner's call.
+- Built parts as world brushes instead of func_detail: see below once measured.
+- Card: «Швы карты: N %. Места примерно на … комнат или … крыш» from the last build plus `seam_cost` of parts since: wall/slab 6, opening 1, roof 40. The «Лимиты» primindices row shows the same estimate. Check: `scripts/checks/h_seams.py` (after `h_cost.py`).
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
@@ -121,7 +161,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 - A stair up a storey inside a room goes through the ceiling: there is no opening in a floor or ceiling yet (planned with item 6, editing).
 - Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.
-- Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined.
+- Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined. Deleting one of two roofs over a shared wall leaves the other without its overhang there (undo restores both).
 - The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).
 
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.

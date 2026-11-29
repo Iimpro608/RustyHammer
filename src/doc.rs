@@ -167,6 +167,11 @@ pub struct Doc {
     solids: BTreeMap<u64, SolidSlot>,
     /// Byte offset of the world block's closing brace, where added world brushes go.
     world_close: Option<usize>,
+    /// `is_dirty` cached until the next change: 0 unknown, 1 clean, 2 dirty. Comparing every
+    /// entity and brush each frame cost ~10 ms on the big map.
+    dirty: std::sync::atomic::AtomicU8,
+    /// Changed brushes counted, cached the same way; `usize::MAX` is unknown.
+    solid_changes: std::sync::atomic::AtomicUsize,
 }
 
 /// Top-level blocks as byte ranges: (name, range including the trailing line break). Gaps are not returned.
@@ -363,7 +368,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, dirty: Default::default(), solid_changes: std::sync::atomic::AtomicUsize::new(usize::MAX) })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -405,6 +410,7 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        self.touch();
         // a VMF string has no escapes: a quote or a line break would end it early and break the file
         if let Some(e) = &ent {
             if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
@@ -488,6 +494,7 @@ impl Doc {
 
     /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
+        self.touch();
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
         s.cur = text;
         Ok(())
@@ -495,6 +502,7 @@ impl Doc {
 
     /// A new brush; its text must carry `id`. A new brush entity takes its id from the owner.
     pub fn add_solid(&mut self, id: u64, text: String, owner: SolidOwner) -> Result<(), String> {
+        self.touch();
         if self.solids.contains_key(&id) || self.slots.contains_key(&id) {
             return Err(format!("id {id} is taken"));
         }
@@ -538,7 +546,32 @@ impl Doc {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.slots.values().any(|s| s.orig != s.cur) || self.solids.values().any(|s| s.orig != s.cur)
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.dirty.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let d = self.slots.values().any(|s| s.orig != s.cur) || self.solids.values().any(|s| s.orig != s.cur);
+                self.dirty.store(if d { 2 } else { 1 }, Relaxed);
+                d
+            }
+        }
+    }
+
+    fn touch(&mut self) {
+        *self.dirty.get_mut() = 0;
+        *self.solid_changes.get_mut() = usize::MAX;
+    }
+
+    pub fn changed_solid_count(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = self.solid_changes.load(Relaxed);
+        if n != usize::MAX {
+            return n;
+        }
+        let n = self.solids.values().filter(|s| s.orig != s.cur).count();
+        self.solid_changes.store(n, Relaxed);
+        n
     }
 
     fn ent_text(&self, e: &Ent) -> String {

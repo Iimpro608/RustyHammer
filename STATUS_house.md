@@ -180,6 +180,16 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   The palisade has no plinth and still stands in the ground; on a foundation it cost 0. The checks about sunk walls (h1–h4, h_replay) turn the plinth off.
 - Check: `scripts/checks/h_plinth.py [1.0|1.5]`.
 
+**Item 6, «Править»** (`build::edit`), the tenth kind on the card:
+- A click on a built part picks it and outlines it; the card shows that part's own values (height, thickness, materials; roof shape, pitch, overhang, gables; stair width and rise; fence kind and height; foundation height). A click on nothing drops it.
+- A wall, stair or fence has handles: both ends (they snap like drawing), the middle (moves it whole on the grid), and for a wall the top (height). The ghost shows the result while dragging; a right click drops the drag.
+- Changing a card value writes it into the part as soon as the field is let go; each change is one undo step, and after undo the pick finds the part again by its place.
+- A part of a room: «Эта часть / Вся комната». The whole room takes height (walls, ceiling and roof move up together; refused if a storey stands on it) and materials for walls, floor, ceiling and plinth.
+- Raising or lowering a foundation carries everything standing on it, rooms whole.
+- «Убрать» or Delete removes the part, or the room.
+- Ops: `house` `select` (ent, room), `edit` (ent, room, set = {a, b, height, thick, mats by card slot, shape, pitch, over, gables, width, rise, fence, fence_h, found_h}), `delete` takes `room`; `settings` takes `kind` by code; `info` gives `sel`, `ehandles`, `egrab`, `card`.
+- Check: `scripts/checks/h6_edit.py [1.0|1.5]`.
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.

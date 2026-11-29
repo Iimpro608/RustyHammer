@@ -68,14 +68,15 @@ for size in (1.0, 1.5):
         base = len(e.call(cmd='history').get('undo') or [])
         z0 = z(i)
 
-        # Z arrow, pressed in the middle of its shaft
+        # Z arrow, pressed in the middle of its drawn part (over the thing only a thin lead runs)
         setup(i, cam)
         tips = hd().get('tips') or [None, None, None]
         c = hd().get('centre')
         lift = hd().get('lift')
+        f = (1 + (hd().get('z_from') or 0.22)) / 2
         grip = None
         if tips[2] and c:
-            grip = [c[0] + (tips[2][0] - c[0]) * 0.5, c[1] + (tips[2][1] - c[1]) * 0.5]
+            grip = [c[0] + (tips[2][0] - c[0]) * f, c[1] + (tips[2][1] - c[1]) * f]
             up = [tips[2][0] - c[0], tips[2][1] - c[1]]
             n = max((up[0] ** 2 + up[1] ** 2) ** 0.5, 1)
             to = [grip[0] + up[0] / n * 90, grip[1] + up[1] / n * 90]

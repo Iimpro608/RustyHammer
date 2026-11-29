@@ -189,6 +189,18 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - «Убрать» or Delete removes the part, or the room.
 - Ops: `house` `select` (ent, room), `edit` (ent, room, set = {a, b, height, thick, mats by card slot, shape, pitch, over, gables, width, rise, fence, fence_h, found_h}), `delete` takes `room`; `settings` takes `kind` by code; `info` gives `sel`, `ehandles`, `egrab`, `card`.
 - Check: `scripts/checks/h6_edit.py [1.0|1.5]`.
+- Holes in floors and ceilings (slab key `h=`, convex polygons; the brushes are the slab minus its holes, cut into convex pieces, slivers under a unit dropped):
+  - a stair that rises through a floor or ceiling cuts a stairwell in it, in the same undo step: from where the head (80 clear) would hit its underside to the stair's top, 2 wider than the stair on each side;
+  - «Проём» over a floor or ceiling cuts a hatch of the card's «Ширина» (across) and «Высота» (along), square to the slab; over a hole Delete fills it in. Whichever of wall and slab is nearer along the ray wins, so a hole can be picked while a wall shows through it;
+  - ops `hole` (ent, at, w, h) and `remove_hole` (ent, idx); `info` lists each slab's holes;
+  - check `scripts/checks/h6b_hole.py [1.0|1.5]`; vbsp++ on its map: exit 0, no problems, the ceiling with the stairwell is 4 brushes.
+- «Считать стеной»: in «Править» a click on a plain world brush puts «Простой брусок» on the card.
+  - A brush is adopted if it is a box with six faces, a level top and bottom, an upright rectangular plan, at most 128 thick, and taller than it is thick.
+  - a–b run through the middle of the long side. Its long faces give the outer material (right of a→b) and the inner one; its top gives the edge.
+  - Its foot stays where it was; its base is the ground at its middle when that lies between foot and top − 16.
+  - The brush is removed in the same undo step (`Plan.drop_solids`), and the new wall is picked.
+  - Ground, floors and anything lower than it is thick are not picked at all. Other refusals show the reason under a disabled button.
+  - op `adopt` (ent = solid id); `info.plain` = {solid, refused}; check `scripts/checks/h6c_adopt.py [1.0|1.5]`.
 
 ## Checks
 
@@ -207,7 +219,6 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 ## Not yet / known limits
 
-- A stair up a storey inside a room goes through the ceiling: there is no opening in a floor or ceiling yet (planned with item 6, editing).
 - Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.
 - Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined. Deleting one of two roofs over a shared wall leaves the other without its overhang there (undo restores both).
 - The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).

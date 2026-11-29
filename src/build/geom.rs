@@ -750,6 +750,63 @@ pub fn slab_sides(poly: &[V2], z0: f64, z1: f64, top: &str, bottom: &str, rim: &
     piece_sides(&pc, &move |_| rim.clone(), &|_, _| None)
 }
 
+/// Convex pieces of convex `poly` outside convex `hole` (both counter-clockwise): piece i is what lies
+/// beyond hole edge i and inside the edges before it. Slivers under a unit wide are dropped.
+pub fn minus_convex(poly: &[V2], hole: &[V2]) -> Vec<Vec<V2>> {
+    // the hole's edge lines would still cut a slab it misses
+    if overlap_area(poly, hole) < 1e-6 {
+        return vec![poly.to_vec()];
+    }
+    let mut rest: Vec<(V2, Lab)> = poly.iter().map(|p| (*p, Lab::Rim)).collect();
+    let mut out = Vec::new();
+    let n = hole.len();
+    for i in 0..n {
+        let a = hole[i];
+        let e = sub2(hole[(i + 1) % n], a);
+        let outward = [e[1], -e[0]];
+        let beyond = clip_poly(&rest, a, mul2(outward, -1.0), Lab::Rim);
+        if beyond.len() >= 3 && sliver_free(&beyond) {
+            out.push(beyond.iter().map(|p| p.0).collect());
+        }
+        rest = clip_poly(&rest, a, outward, Lab::Rim);
+        if rest.len() < 3 {
+            break;
+        }
+    }
+    out
+}
+
+/// Area over half the perimeter: about the width of a thin piece.
+fn sliver_free(p: &[(V2, Lab)]) -> bool {
+    let n = p.len();
+    let per: f64 = (0..n).map(|i| len2(sub2(p[(i + 1) % n].0, p[i].0))).sum();
+    area(p) / (per / 2.0).max(1e-9) >= 1.0
+}
+
+/// Area of the overlap of two convex counter-clockwise polygons.
+pub fn overlap_area(poly: &[V2], other: &[V2]) -> f64 {
+    let mut rest: Vec<(V2, Lab)> = poly.iter().map(|p| (*p, Lab::Rim)).collect();
+    let n = other.len();
+    for i in 0..n {
+        let a = other[i];
+        let e = sub2(other[(i + 1) % n], a);
+        rest = clip_poly(&rest, a, [e[1], -e[0]], Lab::Rim);
+        if rest.len() < 3 {
+            return 0.0;
+        }
+    }
+    area(&rest)
+}
+
+/// A slab's convex pieces once its holes are cut out.
+pub fn slab_pieces(poly: &[V2], holes: &[Vec<V2>]) -> Vec<Vec<V2>> {
+    let mut pieces = vec![poly.to_vec()];
+    for h in holes {
+        pieces = pieces.iter().flat_map(|p| minus_convex(p, h)).collect();
+    }
+    pieces
+}
+
 pub fn is_convex_ccw(poly: &[V2]) -> bool {
     let n = poly.len();
     n >= 3 && (0..n).all(|i| cross2(sub2(poly[(i + 1) % n], poly[i]), sub2(poly[(i + 2) % n], poly[(i + 1) % n])) > -1e-9)
@@ -758,6 +815,26 @@ pub fn is_convex_ccw(poly: &[V2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holes_cut_slabs() {
+        let sq = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        let hole = vec![[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]];
+        let p = slab_pieces(&sq, &[hole.clone()]);
+        let a: f64 = p.iter().map(|x| area(&x.iter().map(|q| (*q, Lab::Rim)).collect::<Vec<_>>())).sum();
+        assert_eq!(p.len(), 4);
+        assert!((a - 9600.0).abs() < 1e-6, "{a}");
+        assert!(p.iter().all(|x| is_convex_ccw(x)));
+        // a hole off the slab leaves it whole; one over its edge trims it
+        assert_eq!(slab_pieces(&sq, &[vec![[200.0, 0.0], [220.0, 0.0], [220.0, 20.0], [200.0, 20.0]]]), vec![sq.clone()]);
+        let p = slab_pieces(&sq, &[vec![[90.0, 40.0], [120.0, 40.0], [120.0, 60.0], [90.0, 60.0]]]);
+        let a: f64 = p.iter().map(|x| area(&x.iter().map(|q| (*q, Lab::Rim)).collect::<Vec<_>>())).sum();
+        assert!((a - 9800.0).abs() < 1e-6, "{a}");
+        assert!((overlap_area(&sq, &hole) - 400.0).abs() < 1e-6);
+        // a hole half a unit from the edge leaves no sliver
+        let p = slab_pieces(&sq, &[vec![[0.5, 40.0], [60.0, 40.0], [60.0, 60.0], [0.5, 60.0]]]);
+        assert_eq!(p.len(), 3);
+    }
 
     fn mats() -> Mats {
         Mats { out: "O".into(), inn: "I".into(), edge: "E".into() }

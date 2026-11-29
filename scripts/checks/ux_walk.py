@@ -256,35 +256,48 @@ if stage(7):
 if stage(8):
     count = len(mine())
     own = sorted((round(t['origin'][0]), round(t['origin'][1]), round(t['origin'][2])) for t in placed())
+    st0 = e.call(cmd='status')
+    e.check(st0.get('unsaved') is True, f'8 the map has unsaved work before Ctrl+S ({st0.get("unsaved")})')
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=10)
-    for _ in range(60):
-        if not e.call(cmd='status').get('dirty'):
+    st = st0
+    for _ in range(120):
+        st = e.call(cmd='status')
+        if st.get('unsaved') is False and not st.get('busy'):
             break
         e.settle(10)
-    e.check(not e.call(cmd='status').get('dirty'), '8 Ctrl+S saves')
+    e.check(st.get('unsaved') is False and not st.get('busy'), f'8 Ctrl+S saves (unsaved {st.get("unsaved")}, busy {st.get("busy")})')
+    e.check(not st.get('unrecorded'), f'8 the edits are recorded ({st.get("unrecorded")})')
+    told = (e.ui() or {}).get('toast') or ''
+    e.check('Сохранено' in str(told) and 'добавлено 5' in str(told), f'8 the notice tells what was recorded ({told})')
     shot('saved')
-    click('menu:Файл', frames=6)
-    shot('file_menu')
-    if click('file:file.close', frames=20):
-        st = wait_mark('start:wf', tries=60, frames=10)
-        e.check(st is not None, '8 closing goes to the start screen')
-        shot('closed')
+
+    def reopen(how):
+        click('menu:Файл', frames=6)
+        if not click('file:file.close', frames=20):
+            return False
+        e.check(wait_mark('start:wf', tries=60, frames=10) is not None, f'8 closing goes to the start screen ({how})')
+        shot(f'closed_{how}')
         recent = [k for k in rects() if k.startswith('recent:')]
-        target = recent[0] if recent else 'start:wf'
-        click(target, frames=10)
+        click(recent[0] if how == 'recent' and recent else 'start:wf', frames=10)
         for _ in range(600):
             if e.call(cmd='status').get('loaded'):
                 break
             time.sleep(0.5)
         e.settle(30)
+        return True
+
+    # the file as saved, then the working copy rebuilt from the generator base and the edits journal
+    for how in ('recent', 'journal'):
+        if not reopen(how):
+            break
         back = sorted((round(t['origin'][0]), round(t['origin'][1]), round(t['origin'][2])) for t in placed())
-        e.check(back == own, f'8 the placed things are there after reopening ({len(back)} of {len(own)})')
+        e.check(back == own, f'8 the placed things are there after reopening from {how} ({len(back)} of {len(own)})')
         if back != own:
             print('  saved :', own)
             print('  reopen:', back)
-        if len(mine()) != count:
+        if how == 'recent' and len(mine()) != count:
             note(f'8 «Мои правки» counts {len(mine())} after reopening, {count} before: the mark of own edits is not kept')
-        shot('reopened')
+        shot(f'reopened_{how}')
 
 # ---------------------------------------------------------------- 9. «Область» build
 if stage(9):

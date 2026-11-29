@@ -1090,6 +1090,33 @@ pub(crate) fn height_above(world: &World, id: u64, skip: &HashSet<u64>) -> Optio
 /// Raised above this, a thing keeps its height over the surface when moved; below it, it rests on it.
 pub(crate) const RESTING: f32 = 8.0;
 
+/// How far above its old support a raised thing may be carried onto a new one: a deck, a step, a table.
+const SUPPORT_REACH: f32 = 64.0;
+
+/// The support for a raised thing at its new place. Every surface on the vertical through `at` is a
+/// candidate up to `SUPPORT_REACH` above the old support `s0`; one counts only when nothing crosses the
+/// space the thing would take over it (its `lift` gap and its height `h`), so a deck it would cut through
+/// carries it and a floor under that deck does not. Of those, the one nearest `s0` wins. Crowns and roofs
+/// higher up are never candidates.
+fn raised_support(world: &World, at: Vec3, s0: f32, lift: f32, h: f32, skip: &HashSet<u64>) -> Option<f32> {
+    let mut from = Vec3::new(at.x, s0 + SUPPORT_REACH + lift + h + 2.0, at.z);
+    let mut hits: Vec<f32> = Vec::new();
+    for _ in 0..24 {
+        let Some(hit) = editor::cast(world, from, Vec3::NEG_Y, skip, true) else { break };
+        let y = from.y - hit.t;
+        hits.push(y);
+        if y < s0 - SUPPORT_REACH {
+            break;
+        }
+        from.y = y - 0.05;
+    }
+    hits.iter()
+        .copied()
+        .filter(|s| *s <= s0 + SUPPORT_REACH)
+        .filter(|s| !hits.iter().any(|o| *o > *s + 0.1 && *o < *s + lift + h))
+        .min_by(|a, b| (a - s0).abs().total_cmp(&(b - s0).abs()))
+}
+
 /// Moved things land on the surface under their new place, and a thing that was raised keeps its height
 /// above that surface; turning and sizing are left as they are.
 fn surface_snap(world: &mut World, items: &mut [TfItem]) {
@@ -1107,7 +1134,7 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) {
         // a raised thing looks for the surface from its own bottom down, so a crown or roof it hangs
         // under is not taken for the ground
         let found = match lift {
-            Some(_) => surface_below(world, bottom - Vec3::Y * 63.0, &skip, true),
+            Some(l) => raised_support(world, bottom, p.lo.y - l, l, p.hi.y - p.lo.y, &skip).or_else(|| surface_below(world, bottom - Vec3::Y * 63.0, &skip, true)),
             None => surface_below(world, bottom, &skip, true),
         };
         let lift = lift.unwrap_or(0.0);
@@ -2112,7 +2139,7 @@ fn ui_system(
     // a clean save is not news worth a window that waits for «Понятно» and outlives the map
     if actions.report.as_ref().is_some_and(|r| !r.error && r.warnings.is_empty() && r.title == "Сохранено") {
         let rep = actions.report.take().unwrap();
-        u.toast = Some((std::iter::once(rep.title).chain(rep.lines).collect::<Vec<_>>().join(". "), std::time::Instant::now()));
+        u.toast = Some((if rep.lines.is_empty() { rep.title } else { rep.lines.join(" ") }, std::time::Instant::now()));
     }
     if let Some(rep) = &actions.report {
         let mut close = false;

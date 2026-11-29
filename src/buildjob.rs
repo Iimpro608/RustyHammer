@@ -195,9 +195,13 @@ fn no_window(c: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
 
-fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String]) -> Result<(u32, Arc<Mutex<JobState>>), String> {
+fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], own: Option<&std::path::Path>) -> Result<(u32, Arc<Mutex<JobState>>), String> {
     let mut c = Command::new(python);
     c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    // the project's own content folder: the compilers search it first and the packer takes from it
+    if let Some(d) = own {
+        c.env("WF_PROJECT_CONTENT", d);
+    }
     if let Some(dir) = script.parent() {
         c.current_dir(dir);
     }
@@ -398,7 +402,8 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
         args.push(format!("--box={},{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4], b[5]));
         args.push(format!("--spawn={},{},{}", s[0], s[1], s[2]));
     }
-    let (pid, state) = spawn(&python, &script, &args)?;
+    let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
+    let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
     let mut b = world.resource_mut::<BuildUi>();
     b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;

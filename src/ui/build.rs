@@ -45,6 +45,8 @@ fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<
         Slot::Out => b.mats.out.clone(),
         Slot::In => b.mats.inn.clone(),
         Slot::Edge => b.mats.edge.clone(),
+        Slot::Floor => b.fm.clone(),
+        Slot::Ceil => b.cm.clone(),
     };
     ui.horizontal(|ui| {
         let side = 40.0;
@@ -64,6 +66,8 @@ fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<
             Slot::Out => "out",
             Slot::In => "in",
             Slot::Edge => "edge",
+            Slot::Floor => "floor",
+            Slot::Ceil => "ceil",
         };
         theme::mark(ui.ctx(), format!("build:mat:{mark}"), r);
         ui.vertical(|ui| {
@@ -90,6 +94,8 @@ pub fn take_pick(b: &mut BuildUi, f: &mut FaceUi) {
         Some(Slot::Out) => b.mats.out = n,
         Some(Slot::In) => b.mats.inn = n,
         Some(Slot::Edge) => b.mats.edge = n,
+        Some(Slot::Floor) => b.fm = n,
+        Some(Slot::Ceil) => b.cm = n,
         None => {}
     }
 }
@@ -98,28 +104,58 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10));
     frame.show(ui, |ui| {
         theme::section(ui, "Строить");
-        let kinds = [(Icon::BuildWall, Kind::Wall.name(), "Тяните по земле — стена; щелчками — цепочка стен")];
-        let cur = match b.kind {
-            Kind::Wall => 0,
-        };
+        let kinds = [
+            (Icon::BuildWall, Kind::Wall.name(), "Тяните по земле — стена; щелчками — цепочка стен"),
+            (Icon::BuildRoom, Kind::Room.name(), "Тяните прямоугольник — четыре стены, пол и потолок разом"),
+            (Icon::BuildFloor, Kind::Floor.name(), "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник"),
+            (Icon::BuildCeiling, Kind::Ceiling.name(), "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник"),
+        ];
+        let cur = Kind::ALL.iter().position(|k| *k == b.kind).unwrap_or(0);
         if let Some(k) = theme::segmented(ui, set, &kinds, cur) {
-            b.kind = [Kind::Wall][k];
+            b.kind = Kind::ALL[k];
             b.draw = None;
+            b.grab = None;
         }
         ui.add_space(6.0);
+        let walls = matches!(b.kind, Kind::Wall | Kind::Room);
         egui::Grid::new("build_nums").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-            number(ui, "Высота", "height", &mut b.height, 16.0..=1024.0, &[(128.0, "2,4 м"), (144.0, "2,7 м"), (176.0, "3,4 м"), (256.0, "4,9 м")]);
-            number(ui, "Толщина", "thick", &mut b.thick, 2.0..=128.0, &[(8.0, "доска"), (12.0, "сруб"), (16.0, "камень"), (32.0, "крепость")]);
-            number(ui, "В землю на", "sink", &mut b.sink, 0.0..=256.0, &[(0.0, "нет"), (16.0, "16"), (48.0, "48")]);
+            if walls || b.kind == Kind::Ceiling {
+                number(ui, "Высота", "height", &mut b.height, 16.0..=1024.0, &[(128.0, "2,4 м"), (144.0, "2,7 м"), (176.0, "3,4 м"), (256.0, "4,9 м")]);
+            }
+            if walls {
+                number(ui, "Толщина", "thick", &mut b.thick, 2.0..=128.0, &[(8.0, "доска"), (12.0, "сруб"), (16.0, "камень"), (32.0, "крепость")]);
+                number(ui, "В землю на", "sink", &mut b.sink, 0.0..=256.0, &[(0.0, "нет"), (16.0, "16"), (48.0, "48")]);
+            }
         });
-        ui.label(theme::faint("Низ стены уходит под самую низкую землю вдоль неё на эту глубину; верх ровный."));
+        match b.kind {
+            Kind::Wall => ui.label(theme::faint("Низ стены уходит под самую низкую землю вдоль неё на эту глубину; верх ровный.")),
+            Kind::Room => {
+                ui.horizontal(|ui| {
+                    let r = ui.checkbox(&mut b.room_floor, "Пол");
+                    theme::mark(ui.ctx(), "build:room_floor", r.rect);
+                    let r = ui.checkbox(&mut b.room_ceiling, "Потолок");
+                    theme::mark(ui.ctx(), "build:room_ceiling", r.rect);
+                });
+                ui.label(theme::faint("Стрелки на стенах комнаты двигают стену; соседние стены, пол и потолок идут следом."))
+            }
+            Kind::Floor => ui.label(theme::faint("Пол встаёт на 4 ед. выше основания стен; на земле уходит в неё на 12.")),
+            Kind::Ceiling => ui.label(theme::faint("Потолок толщиной 8 ед., верх вровень с верхом стен — на него ставят следующий этаж.")),
+        };
     });
     ui.add_space(8.0);
     frame.show(ui, |ui| {
         theme::section(ui, "Материал");
-        material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
-        material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
-        material_row(ui, b, f, vfs, Slot::Edge, "Торец и верх", "Открытые концы, верх стены, откосы проёмов");
+        if matches!(b.kind, Kind::Wall | Kind::Room) {
+            material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
+            material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
+        }
+        if b.kind != Kind::Wall {
+            material_row(ui, b, f, vfs, Slot::Floor, "Пол", "Верх пола; у потолка — его верх, пол следующего этажа");
+            if b.kind != Kind::Floor || b.level.is_some() {
+                material_row(ui, b, f, vfs, Slot::Ceil, "Потолок", "Низ потолка и низ пола на верхнем этаже");
+            }
+        }
+        material_row(ui, b, f, vfs, Slot::Edge, "Торец и верх", "Открытые концы, верх стены, откосы проёмов, края пола");
         if b.picking.is_some() {
             ui.colored_label(theme::ACCENT, "Выберите материал в окне «Материалы»");
         }
@@ -163,7 +199,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         ui.colored_label(theme::ERROR, e);
     }
     ui.label(theme::faint(&b.hint));
-    ui.label(theme::faint("Ctrl — без привязки к сетке и углам · Ctrl+Z отменяет стену целиком"));
+    ui.label(theme::faint("Ctrl — без привязки к сетке и углам · Ctrl+Z отменяет постройку целиком"));
 }
 
 /// The hint and the length next to the cursor, over the 3D view.

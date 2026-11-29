@@ -13,7 +13,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 ## Done
 
-**Item 1, «Стена»** (commit after 600c484):
+**Item 1, «Стена»** (93f04bd):
 - Tool «Строить» (K): in both strip layouts, and in the palette.
 - Drag on the ground draws a wall. The ghost shows the real textured brushes with an outline, and the cursor label shows length in m and units plus the angle.
 - Clicks chain corners; clicking back on the first point closes the loop. Double click or Enter ends the chain. Esc drops the chain, a second Esc leaves the tool. A right click drops the drag or the chain; the context menu is off in this tool. Undo and redo end the chain. A drag that starts away from the chain's end is a wall of its own.
@@ -36,9 +36,24 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - A wall that would lie along another wall, or would come out degenerate, is refused while it is a ghost; the reason shows by the cursor.
 - Control port: `house` op `info | wall | delete | settings | cancel | screen` (screen gives window positions of points, for checks).
 
+**Item 2, «Комната», «Пол», «Потолок», «Этаж выше»:**
+- «Комната»: drag (or two clicks) a rectangle and get 4 walls, a floor and a ceiling. They share one group `g=rN` and form one undo step. Checkboxes on the card turn the floor and ceiling on or off. The readout reads «7,32 × 6,10 м · 384 × 320 ед.».
+- A side that already has a wall along it at the same height is left to that wall, so rooms side by side share walls. A side that only partly lies on a wall is refused, with the reason shown.
+- Arrows on the middle of room walls, at the top: drag one to move the wall along its normal on the grid (Ctrl = free). The room's walls that end on it stretch, the corners of its floors and ceilings on that side follow, and openings keep their place in the world. All of this is one undo step.
+- «Пол» and «Потолок»:
+  - a click inside a closed loop of walls fills it (loops are found in the plan graph; T-joints split the walls);
+  - the fill sits inside the faces, and a concave room is cut at its reflex corners into convex brushes (an L gives 2);
+  - a drag lays a rectangle;
+  - a second floor or ceiling in the same place is refused.
+- Floor: top at base + 4. On the ground it goes 12 down with a nodraw bottom; on an upper storey it is a 4-unit board with the ceiling material underneath.
+- Ceiling: 8 thick, its top flush with the wall tops, with the floor material on top.
+- «Этаж выше» sets the working level to the last top. Walls and rooms on a level stand on it (bottom = base, no foot into the ground), and walls of different storeys do not joint with each other.
+- New ops: `room`, `slab` (kind floor/ceiling; a,b or at), `move_wall` (ent, by). `info` also returns handles, grab and fill.
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
+- `scripts/checks/h2_room.py [1.0|1.5]`: 23 input checks pass at both scales: room, undo/redo, arrow move and undo, shared wall, right click, L-shaped floor and ceiling fill, a refused duplicate, a storey, save and reopen. vbsp++ on its map (24 parts): exit 0, no problems.
 - `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
 - Unit tests in `build::geom` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are counted with no extra hook.
@@ -46,6 +61,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 ## Not yet / known limits
 
 - Openings are in the geometry and the key (doors, windows and arches split into convex pieces, unit-tested), but have no tool yet. That is item 3.
-- The walls of a closed chain are separate parts (no `g`) until the room tool (item 2).
+- Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
+- The thumbnail of milbeams003 in the card stays dark; it shows correctly in the 3D view.
 - Not driven on the Widows Field working copy, so the generator replay is not run yet.
 - New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_level_up`, `build_level_down`.

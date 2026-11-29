@@ -130,6 +130,7 @@ try:
 
     save(e)
     text1 = open(VMF, encoding='utf-8').read()
+    shutil.copy2(VMF, W + '/sculpted.vmf')        # for the round-trip check (rt.py)
     tr1 = T.Terrain(VMF)
     z1 = tr1.height(*C)
     check(z1 - z0 > 20, f'ground at the centre raised: {z0:.1f} -> {z1:.1f}')

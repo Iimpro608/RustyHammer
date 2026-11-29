@@ -149,7 +149,7 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
 
 ## Where to resume
 
-- **Stage 6c** (not started): box by drag, face resize, vertex/edge move with a convexity check, clip, hollow, primitives, func_detail by default, tie to entity / move to world. Verify through `input` and with vbsp++ on a small test map.
+- **Stage 6c** (step 1 «Блок» done on branch stage-6c, see above): box by drag, face resize, vertex/edge move with a convexity check, clip, hollow, primitives, func_detail by default, tie to entity / move to world. Verify through `input` and with vbsp++ on a small test map.
 - **Then:** the 6d cost estimate, and the icon batch from the lead.
 - **New icon ids from 6b** (vector placeholders, no frame): `tool_faces`, `act_eyedrop`, `act_fit`, `act_align_world`, `act_align_face`.
 - **Regression scripts** are in the session scratchpad and may be gone: ovl.py, hd.py, simple.py, fc.py (faces), review1.py, cx34.py, cx8.py, cx2.py, cx7.py, brush_rt.py, carry.py. They run against a sandbox copy on control port 27735, never against the owner's files.

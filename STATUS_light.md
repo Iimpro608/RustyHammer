@@ -1,21 +1,46 @@
-# Branch light: status on 2026-11-29 06:40
+# Branch light: status on 2026-11-29 (evening)
 
-Written by the lead at stop; the last commit `wip:` holds unfinished items 2–3 (src/litglow.rs, src/litcheck.rs, changes in lit.rs/litbake.rs) and was not verified to compile.
+`light` is merged into `main` (d314892); this branch continues from `main`.
 
-## Done (d40920b, driven through input in the sandbox)
-- View switch «Ровный свет» / «Как в игре (быстро)» / «Как в игре (запечённый)», «Освещённость» overlay with legend, shadow quality list, build-age line in the status bar.
-- Exact, checked against data: lightmaps on world faces (meshes re-cut along compiled faces), displacements per vertex, 223 light entities vs BSP world lights (rel. error 2e-7, `--light-check`), moon value/direction, decoding (lightmaps c·2^e/255; leaf ambient cubes c·2^e).
-- Approximate: props (leaf ambient cube + 4 strongest visible lights; no VHV in this map, per-vertex path untested), fog and 2D sky from map entities. 20.6 % of editor surface area has no baked data (hatched).
-- Frame time 1920×1080, RTX 5070 Ti: flat 2.07 ms, baked 2.23 ms, fast 6.1 ms, + moon shadows 6.5 ms, + 4 light shadows 14.5 ms, + 12 light shadows 20.6 ms.
+## Light state has one owner (fix of the owner's report «день/ночь ломает тени»)
+Cause: three places switched the same moon, fog, ambient, clear colour and sky. `env::set_night` despawned
+and respawned the moon without shadows; `lit::set_mode` saved and restored «Ночь» in `night_before`
+(stale after N inside the game view, lost on reopening a map); `apply_moon` ran only on buffer rebuilds;
+`sky_level` patched the sky brightness after whichever ran last; the baked view kept the previous map's
+build after another map was opened and never noticed a finished build.
+
+Now:
+- `env::sync` (runs every frame after `lit::drive`, does nothing unless an input changed) derives moon,
+  its shadows, ambient, fog, clear colour and sky from: the light mode, «Ночь» and «Небо карты» (choices
+  of the flat view only), shadow quality, the map and its revision.
+- Game-light views are always night with the sky, as the game plays this map. «Ночь» (N, toolbar button,
+  «Вид» menu) and «Небо карты» are disabled there with a tooltip; the N key says why in the status line.
+  The flat view keeps the owner's own choice untouched.
+- Start screen: moon, fog, sky and shadowed lights go; the mode stays for the next map.
+- Baked light follows the file: working copy — the newest of the editor's own build
+  (`<out>/rp_wf_edit.bsp`) and the generator's (`build/out/<map>.bsp`); a plain VMF — `<name>.bsp`
+  beside it, else «нет собранной карты». Checked every 2 s in the baked view; a finished build is read
+  and laid on the uncut meshes (kept per entity, so rebuilt brush or terrain meshes are cut again).
+- Status JSON: `light.exposure`, `busy`, `bsp`, `moons`, `shadow_lights`; `env.night_choice`,
+  `sky_choice`, `game`; `ui.view_rect`. Marks: `view:night`, `view:sky`, `tool:night`, `light:q0..3`.
+
+Check: `scripts/checks/light_matrix.py` (see its header), real input only; frames compared with the
+same state reached by the shortest path in a fresh editor, moon shadows by a lit/shadowed probe pair.
+
+## Done earlier (d40920b, driven through input in the sandbox)
+- View switch, «Освещённость» overlay with legend, shadow quality list, build-age line.
+- Exact, checked against data: lightmaps on world faces, displacements per vertex, 223 light entities vs
+  BSP world lights (rel. error 2e-7, `--light-check`), moon value/direction, decoding.
+- Approximate: props (leaf ambient cube + 4 strongest visible lights), fog and 2D sky from map entities.
+  20.6 % of editor surface area has no baked data (hatched).
 
 ## Unverified
-Absolute brightness against the game: every positioned game frame on disk is from 11-24 or earlier (different moon/ambient, clouds blocked the moon). Side-by-sides: `../qa_1129/light_sbs/`.
+Absolute brightness against the game: every positioned game frame on disk is from 11-24 or earlier.
+The baked view stays labelled «не сверено с игрой» until the frames below exist.
 
-## Needed from the owner
-About 10 in-game frames of the current build/out BSP with gen/capture.py and shots.json, LDR client: open field, forest, hamlet street, house interior, fort yard, crypt hall, cave hall, campfire. The exact setpos/setang list was not delivered before the stop.
+## Нужно от владельца
+The capture list (setpos/setang) — to be written in part 2.
 
 ## Where to resume
-Items 2–3 (fire and sprite glows, tonemap, probe, darkest walkable places, lights that light nothing), item 4 (sound preview: «Слушать здесь», soundscape zone overlay), then the player-eyes camera. The compiled edit map is `build_hammer/out/rp_wf_edit.bsp`.
-
-## Not merged into main
-Merge needs the regression scripts in `wfedit/scripts/checks/` run afterwards.
+Part 2: fire/sprite glows and tonemap, «Проверка света» buttons through input, sound preview, player-eyes
+camera, the capture list.

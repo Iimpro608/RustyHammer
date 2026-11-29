@@ -65,6 +65,18 @@ def pairs(path, box=None):
     return out
 
 
+def border(ps, new_i):
+    """Every border vertex of patch `new_i` against the surface of the neighbours that cover its spot: [(vertex,
+    (x, y, z), gap or None)]. The gap is to the neighbour surface nearest in height, so a missing neighbour or one
+    left high above shows as a gap, not as a meeting that is not counted."""
+    p = ps[new_i]
+    out = []
+    for k, (x, y, z) in sorted(verts(p).items()):
+        hs = [h for j, q in enumerate(ps) if j != new_i for h in [q.height(x, y)] if h is not None]
+        out.append((k, (x, y, z), min((abs(h - z) for h in hs), default=None)))
+    return out
+
+
 def opened(before, after, tol=0.01):
     """Meetings of the same surface (gap under NEAR before) whose gap grew."""
     return sorted(((k, g0, after[k]) for k, g0 in before.items() if g0 < NEAR and k in after and after[k] > g0 + tol), key=lambda x: -x[2])

@@ -32,6 +32,15 @@ def check(ok, what):
         FAILS.append(what)
 
 
+def raw(path):
+    return open(path, 'rb').read()
+
+
+def same(text, path):
+    """What owner_edits.apply() would write for `text` (it writes str as UTF-8, LF untouched) against the file's bytes."""
+    return text.encode('utf-8') == raw(path)
+
+
 BASE = S + '/pristine/rp_widowsfield_a1.vmf'
 OWN = S + '/water.vmf'
 meta = json.load(open(S + '/water.json'))
@@ -75,14 +84,14 @@ print('   record:', {k: wl[k] for k in ('point', 'old', 'new', 'material')}, f'{
 check((wl['old'], wl['new']) == (old_top, new_top), f'levels {wl["old"]} -> {wl["new"]}')
 new, r = OE.apply_text(base_text, data['edits'])
 check(not r['stale'] and r['applied']['water_level'] == 1, f'replay: nothing stale ({r["applied"]})')
-check(new == own_text, 'replay: the file byte for byte')
+check(same(new, OWN), 'replay: the file byte for byte (raw bytes)')
 
 # the old per-brush records still replay
 old, _ = fold(per_brush=True)
 oops = collections.Counter(r['op'] for r in old['edits'])
 check(oops['replace_solid'] == len(river), f'per-brush fold: {oops["replace_solid"]} replace_solid for {len(river)} brushes')
 new_o, r_o = OE.apply_text(base_text, old['edits'])
-check(not r_o['stale'] and new_o == own_text, 'per-brush records replay byte for byte')
+check(not r_o['stale'] and same(new_o, OWN), 'per-brush records replay byte for byte')
 
 # the generator changes one river brush (its bottom 8 lower, so its key changes)
 one = sorted(river)[0]
@@ -149,7 +158,7 @@ for k, (by, lg) in enumerate(steps):
     lv = [(r['old'], r['new']) for r in inc['edits'] if r['op'] == 'water_level']
     print(f'   save {k + 1} (river +{by}{", one brush longer" if lg else ""}): {dict(c)} {lv}')
     nk, rk = OE.apply_text(base_text, inc['edits'])
-    check(not rk['stale'] and nk == open(own, encoding='utf-8').read(), f'save {k + 1}: the replay gives that file byte for byte')
+    check(not rk['stale'] and same(nk, own), f'save {k + 1}: the replay gives that file byte for byte')
 check(dict(c) == {'water_level': 1, 'replace_solid': 1}, 'last save: one water_level, the longer brush one replace_solid')
 
 # the river is gone
@@ -165,3 +174,4 @@ view = ED.stale_view(dict(stale=r4['stale']), data)
 check(any(v['op'] == 'water_level' for v in view), 'the editor gets it in its stale list')
 print('  ', ED.stale_line(st[0]) if st else '')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

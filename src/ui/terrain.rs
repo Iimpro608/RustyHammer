@@ -159,7 +159,7 @@ pub fn label(
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
         actions.ui_report["surface_label"] = serde_json::json!(false);
-        actions.ui_report["terrain_new"] = serde_json::json!({"drawing": td.armed, "start": td.start, "cur": td.cur, "rect": td.rect, "last": td.last});
+        actions.ui_report["terrain_new"] = serde_json::json!({"drawing": td.armed, "start": td.start, "cur": td.cur, "rect": td.rect, "last": td.last, "overlap": td.overlap});
         actions.ui_report["water_draw"] = serde_json::json!({"drawing": wd.armed, "start": wd.start, "cur": wd.cur, "depth": wd.depth, "level": wd.level, "rim": wd.rim, "last": wd.last});
     }
     if std::mem::take(&mut u.terrain.create_terrain) {

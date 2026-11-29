@@ -34,6 +34,8 @@ pub struct TerrainDraw {
     pub rect: Option<[f64; 4]>,
     /// Terrain surfaces in the map now, for the count shown while dragging.
     pub patches: usize,
+    /// Parts of the rectangle that already have terrain at the drag height, shown red.
+    pub overlap: Vec<[f64; 4]>,
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -56,6 +58,32 @@ fn snapped(world: &World, r: [f64; 4]) -> [f64; 4] {
     let q = |x: f64| (x / st).round() * st;
     [q(r[0].min(r[2])), q(r[1].min(r[3])), q(r[0].max(r[2])), q(r[1].max(r[3]))]
 }
+
+/// Parts of `r` where terrain already lies within REACH of `at`, one rectangle per patch. Sharing only an edge with
+/// a neighbour is not overlap.
+pub fn overlap(world: &World, r: [f64; 4], at: f64) -> Vec<[f64; 4]> {
+    let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return vec![] };
+    let mut out = Vec::new();
+    for p in &t.patches {
+        let o = [r[0].max(p.lo[0]), r[1].max(p.lo[1]), r[2].min(p.hi[0]), r[3].min(p.hi[1])];
+        if o[2] - o[0] < 1.0 || o[3] - o[1] < 1.0 || p.hi[2] < at - REACH || p.lo[2] > at + REACH || p.normal[2] < 0.5 {
+            continue;
+        }
+        // the box can overlap where the surface does not (a slanted patch); ask the surface itself. Only the
+        // uppermost terrain there counts: a cave floor or ceiling under a hole is not ground to sculpt.
+        let near = (0..5).flat_map(|i| (0..5).map(move |j| (i, j))).any(|(i, j)| {
+            let (x, y) = (o[0] + (o[2] - o[0]) * (0.1 + 0.2 * i as f64), o[1] + (o[3] - o[1]) * (0.1 + 0.2 * j as f64));
+            let Some(z) = p.height_at(x, y, at + REACH).filter(|z| (z - at).abs() <= REACH) else { return false };
+            t.height_at(x, y, at + REACH).is_none_or(|top| top <= z + 0.5)
+        });
+        if near {
+            out.push(o);
+        }
+    }
+    out
+}
+
+pub const OVERLAP: &str = "здесь уже есть земля — лепите её кистью";
 
 /// How many squares a rectangle makes.
 pub fn count(r: [f64; 4]) -> usize {
@@ -108,6 +136,9 @@ fn create(world: &mut World, rect: [f64; 4], at: f64) -> ActionResult {
     let [x0, y0, x1, y1] = snapped(world, rect);
     if x1 - x0 < MIN_SIDE || y1 - y0 < MIN_SIDE {
         return Err(format!("слишком маленький прямоугольник: нужно хотя бы {MIN_SIDE}×{MIN_SIDE} ед."));
+    }
+    if !overlap(world, [x0, y0, x1, y1], at).is_empty() {
+        return Err(OVERLAP.into());
     }
     let power = world.resource::<DispUi>().power;
     let seg = 1usize << power;
@@ -197,6 +228,7 @@ pub fn op(world: &mut World, r: &DispReq) -> ActionResult {
             d.start = None;
             d.cur = None;
             d.rect = None;
+            d.overlap.clear();
             d.patches = n;
             if on {
                 d.last = None;
@@ -213,7 +245,7 @@ pub fn op(world: &mut World, r: &DispReq) -> ActionResult {
 }
 
 fn state(d: &TerrainDraw) -> Value {
-    json!({"drawing": d.armed, "start": d.start, "cur": d.cur, "last": d.last})
+    json!({"drawing": d.armed, "start": d.start, "cur": d.cur, "last": d.last, "rect": d.rect, "overlap": d.overlap})
 }
 
 pub fn report(world: &World) -> Value {
@@ -242,15 +274,21 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         if let Some(p) = at {
             let s = world.resource::<TerrainDraw>().start.unwrap_or(p);
             let r = snapped(world, [s[0], s[1], p[0], p[1]]);
+            let changed = world.resource::<TerrainDraw>().rect != Some(r);
+            let o = if changed { Some(overlap(world, r, s[2])) } else { None };
             let mut d = world.resource_mut::<TerrainDraw>();
             d.cur = at;
             d.rect = Some(r);
+            if let Some(o) = o {
+                d.overlap = o;
+            }
         }
         return true;
     }
     let (s, c) = {
         let mut d = world.resource_mut::<TerrainDraw>();
         d.rect = None;
+        d.overlap.clear();
         (d.start.take(), d.cur)
     };
     if let (Some(s), Some(c)) = (s, c) {
@@ -283,6 +321,20 @@ fn preview(d: Res<TerrainDraw>, mut g: Gizmos<DrawGizmo>) {
     for y in &cuts(y0, y1)[1..] {
         g.line(p(x0, *y, z), p(x1, *y, z), col.with_alpha(0.5));
     }
+    let red = Color::srgba(0.95, 0.22, 0.18, 0.95);
+    for &[a0, b0, a1, b1] in &d.overlap {
+        let z = z + 2.0;
+        g.linestrip([p(a0, b0, z), p(a1, b0, z), p(a1, b1, z), p(a0, b1, z), p(a0, b0, z)], red);
+        // hatching, so the part reads as filled
+        let step = ((a1 - a0).max(b1 - b0) / 12.0).max(16.0);
+        let mut k = step;
+        while k < (a1 - a0) + (b1 - b0) {
+            let (sx, sy) = (a0 + k.min(a1 - a0), b0 + (k - (a1 - a0)).max(0.0));
+            let (ex, ey) = (a0 + (k - (b1 - b0)).max(0.0), b0 + k.min(b1 - b0));
+            g.line(p(sx, sy, z), p(ex, ey, z), red.with_alpha(0.6));
+            k += step;
+        }
+    }
 }
 
 /// The floating hint while drawing: density, how many squares, how that sits against the map's limit.
@@ -306,6 +358,10 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
                     }
                 }
             });
+            if !d.overlap.is_empty() {
+                let r = ui.label(egui::RichText::new(format!("{OVERLAP} (красное)")).color(theme::WARN));
+                theme::mark(ui.ctx(), "terrain_new:overlap", r.rect);
+            }
             if let Some(r) = d.rect {
                 let n = count(r);
                 let side = (1usize << power) + 1;

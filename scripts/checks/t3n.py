@@ -19,8 +19,13 @@ m = re.search(r'"startposition" "\[' + str(X0) + r'(?:\.0+)? ' + str(Y0) + r'(?:
 a = text.rindex('\n\tsolid\n', 0, m.start())
 b = text.index('\n\t}\n', m.start()) + 3
 hole = text[:a] + '\n' + text[b:]
+# one untouched entity in CRLF: the saves must keep each block's own line ends
+c0 = hole.index('\nentity\n')
+c1 = hole.index('\n}\n', c0) + 3
+CRLF = hole[c0:c1].replace('\n', '\r\n').encode('utf-8')
+hole = hole[:c0].encode('utf-8') + CRLF + hole[c1:].encode('utf-8')
 for f in (VMF, W + '/edit/.snapshot.vmf'):
-    open(f, 'w', encoding='utf-8', newline='\n').write(hole)
+    open(f, 'wb').write(hole)
 BOX = (X0 - 300, Y0 - 300, X1 + 300, Y1 + 300)
 
 
@@ -33,7 +38,7 @@ def save(e):
             e.settle(4)
             if (e.ui().get('rects') or {}).get('report:ok'):
                 e.click('report:ok')
-            return open(VMF, encoding='utf-8').read()
+            return open(VMF, 'rb').read()
         time.sleep(0.3)
     raise RuntimeError('save did not finish')
 
@@ -73,50 +78,73 @@ try:
                 return q
             q = [q[0] + (ex * j[1][1] - ey * j[0][1]) / det, q[1] + (j[0][0] * ey - j[1][0] * ex) / det]
         raise RuntimeError(f'could not aim at {x} {y}: last {q} {at(*q)}')
+    def drag(a_, b_, shot):
+        e.call(cmd='input', steps=[{'move': a_}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': b_, 'frames': 30}}, {'wait': 4}])
+        while e.call(cmd='status')['input_pending']:
+            time.sleep(0.05)
+        e.settle(4)
+        tn = e.ui()['terrain_new']
+        print('while dragging', tn)
+        print(e.shot(shot))
+        return tn
+    def release():
+        e.call(cmd='input', steps=[{'release': 'left'}, {'wait': 6}])
+        while e.call(cmd='status')['input_pending']:
+            time.sleep(0.05)
+        e.settle(10)
+        return e.ui()['terrain_new']
+
+    # over the ground east of the hole: shown red, refused, nothing changes
     a_ = aim(X0 - 4, Y0 - 4, -1, 1)
+    c_ = aim(X1 + 256 + 4, Y1 + 4, 1, -1)
+    tn = drag(a_, c_, 'overlap')
+    check(tn.get('rect') == [X0, Y0, X1 + 256, Y1], f'the wider rectangle: {tn.get("rect")}')
+    check(tn.get('overlap') == [[X1, Y0, X1 + 256, Y1]], f'the part over the ground is shown: {tn.get("overlap")}')
+    check(e.rect('terrain_new:overlap') is not None, 'the line about it shows')
+    tn = release()
+    check(tn['drawing'] and tn['last'] == 'здесь уже есть земля — лепите её кистью', f'refused: {tn["last"]}')
+    check(e.call(cmd='status')['undo'] == u0, 'nothing was made')
     b_ = aim(X1 + 4, Y1 + 4, 1, -1)
     print('aimed', at(*a_), at(*b_))
     print('drag', a_, '->', b_)
-    e.call(cmd='input', steps=[{'move': a_}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': b_, 'frames': 30}}, {'wait': 4}])
-    while e.call(cmd='status')['input_pending']:
-        time.sleep(0.05)
-    e.settle(4)
-    print('while dragging', e.ui()['terrain_new'])
-    est = e.rect('terrain_new:estimate')
-    check(est is not None, 'the estimate shows while dragging')
-    tn = e.ui()['terrain_new']
+    tn = drag(a_, b_, 'dragging')
+    check(e.rect('terrain_new:estimate') is not None, 'the estimate shows while dragging')
     check(tn.get('rect') == [X0, Y0, X1, Y1], f'the rectangle on the grid while dragging: {tn.get("rect")}')
-    print(e.shot('dragging'))
-    e.call(cmd='input', steps=[{'release': 'left'}, {'wait': 6}])
-    while e.call(cmd='status')['input_pending']:
-        time.sleep(0.05)
-    e.settle(10)
-    tn = e.ui()['terrain_new']
+    check(tn.get('overlap') == [] and e.rect('terrain_new:overlap') is None, 'no overlap over the hole')
+    tn = release()
     check(not tn['drawing'] and tn['last'] and tn['last'].isdigit(), f'released: made {tn["last"]}')
     check(e.call(cmd='status')['undo'] == u0 + 1, 'one undo step')
     t1 = save(e)
     sid = int(tn['last'])
+    check(CRLF in t1, 'the CRLF entity is kept as it was')
+    t1 = t1.decode('utf-8')
     blk = t1[t1.index(f'\n\tsolid\n\t{{\n\t\t"id" "{sid}"\n'):]
     blk = blk[:blk.index('\n\t}\n')]
     check(re.findall(r'"power" "(\d)"', blk) == ['3'] and f'({X0} {Y1} ' in blk, 'one square of power 3 exactly over the hole')
-    pr = seams.pairs(VMF, BOX)
     new_i = None
     import terrain_h as T
     ps = T.Terrain(VMF).patches
     for i, p in enumerate(ps):
         if abs(p.x0 - X0) < 0.01 and abs(p.y0 - Y0) < 0.01 and abs(p.x1 - X1) < 0.01 and abs(p.y1 - Y1) < 0.01:
             new_i = i
-    mine = {k: g for k, g in pr.items() if new_i in (k[1], k[3])}
-    apart = {k: g for k, g in mine.items() if 0.01 < g <= seams.NEAR}
-    print('meetings of the new square:', len(mine), 'apart:', len(apart), sorted(apart.values())[-3:])
-    check(len(mine) >= 9 and not apart, 'every border vertex meets the neighbours with no gap')
+    bd = seams.border(ps, new_i)
+    bad = [(k, g) for k, _, g in bd if g is None or g > 0.01]
+    print('border vertices:', len(bd), 'worst:', max((g for _, _, g in bd if g is not None), default=None), 'bad:', bad[:4])
+    check(new_i is not None and len(bd) == 4 * 8 and not bad, 'all 32 border vertices lie on the neighbours with no gap')
+    # the check itself must see a gap of any size: one vertex lifted 20 (over seams.NEAR) on a copy
+    import copy
+    ps2 = copy.deepcopy(ps)
+    q = ps2[new_i]
+    q.h[0][4] += 20.0
+    q.pos[0][4] = (q.pos[0][4][0], q.pos[0][4][1], q.pos[0][4][2] + 20.0)
+    check([k for k, _, g in seams.border(ps2, new_i) if g is None or g > 0.01] == [(0, 4)], 'a lifted vertex is caught')
     shutil.copy2(VMF, W + '/new_terrain.vmf')
     e.call(cmd='camera', pos=[X1 + 700, (Y0 + Y1) / 2, 520], ang=[18, 180])
     e.settle(20)
     print(e.shot('low'))
     e.inp({'move': [cx, cy]}, {'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
     t2 = save(e)
-    check(t2 == hole, 'Ctrl+Z gives the file with the hole back byte for byte')
+    check(t2 == hole, 'Ctrl+Z gives the file with the hole back byte for byte (raw bytes, one entity in CRLF)')
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')

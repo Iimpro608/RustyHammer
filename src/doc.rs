@@ -2,7 +2,7 @@
 //! removed or added are written anew, and brushes are spliced in and out of their blocks, so an unedited
 //! file saves byte for byte and an edited one differs only in the touched blocks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -81,6 +81,8 @@ struct SolidSlot {
     range: Option<Range<usize>>,
     orig: Option<String>,
     cur: Option<String>,
+    /// Bumped on every change of `cur`, for caches of per-brush figures.
+    ver: u32,
 }
 
 /// A brush's state for the crash copy: id, text, owner.
@@ -155,6 +157,8 @@ pub fn solid_id(text: &str) -> Option<u64> {
     text.lines().find_map(line_id)
 }
 
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -167,6 +171,12 @@ pub struct Doc {
     solids: BTreeMap<u64, SolidSlot>,
     /// Byte offset of the world block's closing brace, where added world brushes go.
     world_close: Option<usize>,
+    /// Entities and brushes that differ from the file, kept up to date by every change: comparing
+    /// the whole map each frame cost ~10 ms on the big one.
+    ch_ents: BTreeSet<u64>,
+    ch_solids: BTreeSet<u64>,
+    /// Different for every Doc made in this run, so a per-brush cache never mixes two documents.
+    pub epoch: u64,
 }
 
 /// Top-level blocks as byte ranges: (name, range including the trailing line break). Gaps are not returned.
@@ -335,7 +345,7 @@ impl Doc {
                             continue;
                         }
                         let t = text[abs.clone()].to_string();
-                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t) });
+                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t), ver: 0 });
                     }
                 }
                 if name == "world" {
@@ -363,7 +373,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -405,6 +415,18 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        let r = self.put_inner(id, ent);
+        if let Some(s) = self.slots.get(&id) {
+            if s.orig != s.cur {
+                self.ch_ents.insert(id);
+            } else {
+                self.ch_ents.remove(&id);
+            }
+        }
+        r
+    }
+
+    fn put_inner(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
         // a VMF string has no escapes: a quote or a line break would end it early and break the file
         if let Some(e) = &ent {
             if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
@@ -439,6 +461,11 @@ impl Doc {
     /// Live brushes with their owners.
     pub fn solids(&self) -> impl Iterator<Item = (u64, &SolidOwner)> {
         self.solids.iter().filter(|(_, s)| s.cur.is_some()).map(|(id, s)| (*id, &s.owner))
+    }
+
+    /// Version of a brush's text: changes whenever the text does (with `epoch`, a cache key).
+    pub fn solid_ver(&self, id: u64) -> u32 {
+        self.solids.get(&id).map(|s| s.ver).unwrap_or(0)
     }
 
     pub fn solid(&self, id: u64) -> Option<&str> {
@@ -490,6 +517,12 @@ impl Doc {
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
         s.cur = text;
+        s.ver += 1;
+        if s.orig != s.cur {
+            self.ch_solids.insert(id);
+        } else {
+            self.ch_solids.remove(&id);
+        }
         Ok(())
     }
 
@@ -502,17 +535,18 @@ impl Doc {
             self.next_id = self.next_id.max(e + 1);
         }
         self.next_id = self.next_id.max(id + 1);
-        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text) });
+        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
+        self.ch_solids.insert(id);
         Ok(())
     }
 
     /// Brushes that differ from the file.
     pub fn changed_solids(&self) -> Vec<u64> {
-        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, _)| *id).collect()
+        self.ch_solids.iter().copied().collect()
     }
 
     pub fn solid_states(&self) -> Vec<SolidState> {
-        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, s)| (*id, s.cur.clone(), s.owner.clone())).collect()
+        self.ch_solids.iter().filter_map(|id| self.solids.get(id).map(|s| (*id, s.cur.clone(), s.owner.clone()))).collect()
     }
 
     pub fn restore_solids(&mut self, states: &[SolidState]) -> Result<(), String> {
@@ -531,14 +565,22 @@ impl Doc {
     }
 
     pub fn changed_ids(&self) -> Vec<u64> {
-        self.order.iter().copied().filter(|id| {
-            let s = &self.slots[id];
-            s.orig != s.cur
-        }).collect()
+        if self.ch_ents.is_empty() {
+            return Vec::new();
+        }
+        self.order.iter().copied().filter(|id| self.ch_ents.contains(id)).collect()
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.slots.values().any(|s| s.orig != s.cur) || self.solids.values().any(|s| s.orig != s.cur)
+        !self.ch_ents.is_empty() || !self.ch_solids.is_empty()
+    }
+
+    pub fn changed_solid_count(&self) -> usize {
+        self.ch_solids.len()
+    }
+
+    pub fn changed_ent_count(&self) -> usize {
+        self.ch_ents.len()
     }
 
     fn ent_text(&self, e: &Ent) -> String {

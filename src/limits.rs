@@ -447,7 +447,15 @@ fn top(map: HashMap<String, (usize, Vec<u64>)>, brushes: bool, n: usize) -> Vec<
     g
 }
 
+/// Per-brush figures of `solid_stats`, by (doc epoch, brush id) with the text version.
+pub type StatCache = HashMap<(u64, u64), (u32, (usize, usize, [f64; 3]))>;
+
 pub fn scan(doc: &Doc) -> DocScan {
+    scan_cached(doc, &mut StatCache::new())
+}
+
+pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
+    cache.retain(|k, _| k.0 == doc.epoch);
     let mut c = DocCounts { entities: 1, models: 1, ..Default::default() };
     let world_kv: Vec<(String, String)> = Vec::new();
     c.entdata += kv_bytes(&world_kv) + 64;
@@ -477,7 +485,15 @@ pub fn scan(doc: &Doc) -> DocScan {
     let mut dcells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     for (sid, owner) in doc.solids() {
         let Some(text) = doc.solid(sid) else { continue };
-        let (sides, disp, mid) = solid_stats(text);
+        let ver = doc.solid_ver(sid);
+        let (sides, disp, mid) = match cache.get(&(doc.epoch, sid)) {
+            Some((v, st)) if *v == ver => *st,
+            _ => {
+                let st = solid_stats(text);
+                cache.insert((doc.epoch, sid), (ver, st));
+                st
+            }
+        };
         let key = ((mid[0] / CELL).floor() as i64, (mid[1] / CELL).floor() as i64);
         if disp > 0 {
             c.disp += disp;
@@ -675,12 +691,13 @@ pub struct LimitsState {
     snap_seen: Option<SystemTime>,
     pub only_bad: bool,
     pub expanded: Option<&'static str>,
+    stats: StatCache,
 }
 
 impl Default for LimitsState {
     fn default() -> Self {
         let past = Instant::now() - Duration::from_secs(60);
-        Self { open: false, last: None, last_job: None, bsp_seen: None, checked: past, scan: None, scan_rev: None, scanned: past, snap: None, snap_mem: None, snap_seen: None, only_bad: false, expanded: None }
+        Self { open: false, last: None, last_job: None, bsp_seen: None, checked: past, scan: None, scan_rev: None, scanned: past, snap: None, snap_mem: None, snap_seen: None, only_bad: false, expanded: None, stats: StatCache::new() }
     }
 }
 
@@ -735,9 +752,12 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
         }
     }
     if let Some(ed) = ed.as_deref() {
-        let key = (ed.revision, ed.doc.changed_solids().len());
+        let key = (ed.revision, ed.doc.changed_solid_count());
         if st.scan_rev != Some(key) && st.scanned.elapsed() > Duration::from_millis(1500) {
-            let s = scan(&ed.doc);
+            let s = {
+                let st = &mut *st;
+                scan_cached(&ed.doc, &mut st.stats)
+            };
             if st.snap_mem.is_none() && st.last.is_some() {
                 st.snap_mem = Some(s.counts.clone());
             }

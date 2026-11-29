@@ -525,7 +525,10 @@ pub fn apply_mixed_stroke(
         sync(world, c.id);
     }
     let sids: Vec<u64> = sch.iter().map(|c| c.id).collect();
-    crate::brushes::changed(world, &sids);
+    {
+        let _s = info_span!("brushes_changed", n = sids.len()).entered();
+        crate::brushes::changed(world, &sids);
+    }
     {
         let mut sel = world.resource_mut::<Selection>();
         for c in &changes {

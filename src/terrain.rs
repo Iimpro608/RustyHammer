@@ -14,6 +14,7 @@ use crate::editor::Editor;
 use crate::scene::{to_bevy, to_source};
 use crate::MainCam;
 
+#[derive(Clone)]
 pub struct Patch {
     pub solid: u64,
     /// Index of the displaced side in the brush text.
@@ -231,6 +232,9 @@ pub struct Terrain {
     pub by_solid: HashMap<u64, Vec<usize>>,
     pub rev: u64,
     links: Option<Links>,
+    /// Links built on a thread after loading, for the `rev` they were started at: the first stroke
+    /// would otherwise spend ~200 ms on them.
+    links_job: Option<(u64, std::sync::Mutex<std::sync::mpsc::Receiver<Links>>)>,
     /// The picking and ground meshes still hold the old surface.
     tris_dirty: bool,
     /// A stroke is under way: the picking mesh waits for its end.
@@ -588,6 +592,16 @@ pub fn changed(world: &mut World, ids: &[u64]) {
 
 /// Once no stroke is under way, the picking and ground meshes get the new surface.
 fn sync_tris(world: &mut World) {
+    if world.get_resource::<Terrain>().is_some_and(|t| t.links_job.is_some()) {
+        let mut t = world.resource_mut::<Terrain>();
+        let got = t.links_job.as_ref().and_then(|(_, rx)| rx.lock().ok().and_then(|r| r.try_recv().ok()));
+        if let Some(l) = got {
+            let (rev, _) = t.links_job.take().unwrap();
+            if rev == t.rev && t.links.is_none() {
+                t.links = Some(l);
+            }
+        }
+    }
     let Some(t) = world.get_resource::<Terrain>() else { return };
     if !t.tris_dirty || t.busy {
         return;
@@ -599,8 +613,15 @@ fn sync_tris(world: &mut World) {
 
 /// Builds the patch list once the map is on screen.
 pub fn install(world: &mut World) {
-    let t = Terrain::build(world.resource::<Editor>());
+    let mut t = Terrain::build(world.resource::<Editor>());
     crate::wlog!("рельеф: {} участков", t.patches.len());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let patches = t.patches.clone();
+    if std::thread::Builder::new().name("wfedit-terrain-links".into()).spawn(move || {
+        let _ = tx.send(Links::build(&patches));
+    }).is_ok() {
+        t.links_job = Some((t.rev, std::sync::Mutex::new(rx)));
+    }
     world.insert_resource(t);
     world.insert_resource(TintState::default());
 }

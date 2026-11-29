@@ -23,6 +23,8 @@ pub struct Settings {
     pub draw_distance: f32,
     /// Trees and bushes beyond this are not drawn; 0 — all.
     pub foliage_distance: f32,
+    /// Picture preset last picked, index into PRESETS plus one; 0 — none picked.
+    pub preset: u8,
     pub mouse_sens: f32,
     pub invert_y: bool,
     /// Flying speed at start, units per second.
@@ -80,6 +82,7 @@ impl Default for Settings {
             background_fps: 15,
             draw_distance: 60000.0,
             foliage_distance: 0.0,
+            preset: 0,
             mouse_sens: 1.0,
             invert_y: false,
             fly_speed: 600.0,
@@ -125,6 +128,19 @@ pub fn write_atomic(f: &std::path::Path, text: &str) -> Result<(), String> {
 }
 
 pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
+
+/// Picture presets: name, draw distance, trees and bushes up to (0 — all), shadow setting of
+/// «Как в игре (быстро)» (index into `lit::QUALITY`).
+pub const PRESETS: [(&str, f32, f32, usize); 3] = [("Низко", 20000.0, 3000.0, 0), ("Средне", 40000.0, 6000.0, 1), ("Высоко", 60000.0, 0.0, 2)];
+
+impl Settings {
+    /// The preset whose figures the settings still have.
+    pub fn preset_on(&self) -> Option<usize> {
+        let i = (self.preset as usize).checked_sub(1)?;
+        let p = PRESETS.get(i)?;
+        (self.draw_distance == p.1 && self.foliage_distance == p.2).then_some(i)
+    }
+}
 
 pub fn file() -> PathBuf {
     std::env::var_os("WF_SETTINGS").map(PathBuf::from).unwrap_or_else(|| crate::catalog::cache_dir().join("settings.json"))
@@ -190,6 +206,7 @@ pub fn apply(
     mut autosave: ResMut<Autosave>,
     mut brush: Option<ResMut<crate::brushes::BrushSel>>,
     mut brushes: Option<ResMut<crate::brushes::Brushes>>,
+    lit: Option<ResMut<crate::lit::Lit>>,
 ) {
     let first = last.is_none();
     if !first && last.as_ref() == Some(&*set) {
@@ -213,6 +230,12 @@ pub fn apply(
     }
     if first || prev.fly_speed != set.fly_speed {
         ctl.speed = set.fly_speed;
+    }
+    // a preset sets the light's shadows once when picked; the light panel may change them after
+    if !first && prev.preset != set.preset {
+        if let (Some(mut lit), Some(p)) = (lit, (set.preset as usize).checked_sub(1).and_then(|i| PRESETS.get(i))) {
+            lit.set_quality(p.3);
+        }
     }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
     if !first && prev.take_along != set.take_along {

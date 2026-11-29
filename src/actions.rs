@@ -32,6 +32,12 @@ use crate::{CamCtl, Loaded, Loader, MainCam, place_camera};
 pub enum Action {
     /// Load state, counts, frame rate, camera, selection, unsaved changes, build progress.
     Status,
+    /// Frame times (avg, 1 % and 0.1 % lows, hitches), process CPU and memory, GPU memory since the
+    /// last reset; `reset` starts a new measurement.
+    Perf {
+        #[serde(default)]
+        reset: bool,
+    },
     /// Move the view. `pos` is Source x y z, `ang` is pitch yaw in degrees.
     Camera {
         #[serde(default)]
@@ -704,7 +710,7 @@ pub struct TfItem {
 
 impl Action {
     pub const NAMES: &[&str] = &[
-        "status", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
+        "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
@@ -714,7 +720,7 @@ impl Action {
     fn needs_scene(&self) -> bool {
         !matches!(
             self,
-            Action::Status | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
+            Action::Status | Action::Perf { .. } | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_)
@@ -828,6 +834,11 @@ impl Actions {
 
     pub fn busy(&self) -> bool {
         self.job.is_some() || !self.queue.is_empty()
+    }
+
+    /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
+    pub fn working(&self) -> bool {
+        self.busy() || self.side.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
     }
 
     pub fn saving(&self) -> bool {
@@ -1027,14 +1038,19 @@ fn status(world: &mut World) -> Value {
     } else {
         v["load_s"] = json!(r1(loaded.load_s));
     }
+    {
+        // stage start times from the loader thread, then the build on the main thread
+        let p = loader.prog.lock().unwrap();
+        v["load_stages"] = json!(p.timings.iter().map(|(s, t)| json!([s, (t * 100.0).round() / 100.0])).collect::<Vec<_>>());
+    }
     if let Some(ed) = world.get_resource::<Editor>() {
         let h = world.resource::<History>();
         let sel = world.resource::<Selection>();
         v["file"] = json!(ed.doc.path.display().to_string());
         v["unsaved"] = json!(ed.needs_save());
         v["unrecorded"] = json!(ed.unrecorded);
-        v["changed_entities"] = json!(ed.doc.changed_ids().len());
-        v["changed_brushes"] = json!(ed.doc.changed_solids().len());
+        v["changed_entities"] = json!(ed.doc.changed_ent_count());
+        v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
         v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
@@ -1253,6 +1269,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(json!({"queued": n}))
         }
         Action::Status => Ok(status(world)),
+        Action::Perf { reset } => {
+            let r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+            if reset {
+                world.resource_mut::<crate::perf::Perf>().reset();
+            }
+            Ok(r)
+        }
         Action::Camera { pos, ang } => {
             let Some((cam, tf)) = main_cam(world) else {
                 p.answer(Err("no camera".into()));
@@ -2654,6 +2677,12 @@ pub fn run_actions(world: &mut World) {
         if matches!(p.action, Action::Status) {
             let s = status(world);
             p.answer(Ok(s));
+        } else if let Action::Perf { reset } = p.action {
+            let r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+            if reset {
+                world.resource_mut::<crate::perf::Perf>().reset();
+            }
+            p.answer(Ok(r));
         } else {
             world.resource_mut::<Actions>().queue.push_back(p);
         }

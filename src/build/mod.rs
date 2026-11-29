@@ -2144,6 +2144,38 @@ fn show_ghost_lines(world: &mut World, p: &Plan) {
 }
 
 /// The roof tool: the room under the cursor gets the card's roof on a click; R turns the ridge.
+/// Where the roof tool points: the first room the ray enters below the top of its walls. The ground
+/// point (`Frame::raw`) looks through built walls and would find the room behind the one under the
+/// cursor; roofs are passed through, so one can aim over a roofed room at the next.
+fn roof_point(world: &World, f: &Frame) -> Option<V2> {
+    let (_, ray) = f.ray.filter(|_| !f.over_ui)?;
+    let (o, d) = ray_src(&ray);
+    let cache = world.resource::<BuiltCache>();
+    let walls: Vec<Wall> = walls_of(&cache.parts).into_iter().map(|x| x.1).collect();
+    if walls.is_empty() {
+        return None;
+    }
+    let zlo = walls.iter().map(|w| w.bottom).fold(f64::MAX, f64::min);
+    let zhi = walls.iter().map(|w| w.top).fold(f64::MIN, f64::max);
+    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let end = f.raw.map_or(20000.0, |p| len2(sub2(p, [o[0], o[1]])) / (d[0].hypot(d[1]) / dl).max(1e-6) + 64.0);
+    let mut s = 0.0;
+    while s < end.min(20000.0) {
+        let q = [o[0] + d[0] / dl * s, o[1] + d[1] / dl * s, o[2] + d[2] / dl * s];
+        s += 4.0;
+        if q[2] < zlo || q[2] > zhi + 1.0 {
+            continue;
+        }
+        let Some((_, ws)) = room::loops_at(&walls, [q[0], q[1]]).into_iter().next() else { continue };
+        let zb = ws.iter().map(|i| walls[*i].top).fold(f64::MAX, f64::min);
+        if q[2] > zb + 1.0 {
+            continue;
+        }
+        return Some([q[0], q[1]]);
+    }
+    None
+}
+
 fn roof_frame(world: &mut World, f: Frame, typing: bool) {
     world.resource_mut::<GhostLines>().handles.clear();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
@@ -2151,11 +2183,12 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         let mut u = world.resource_mut::<BuildUi>();
         u.roof_turn = (u.roof_turn + 1) % 4;
     }
-    let req = f.raw.map(|p| HouseReq { op: "roof".into(), at: Some(p), ..Default::default() });
+    let at = roof_point(world, &f).or(f.raw);
+    let req = at.map(|p| HouseReq { op: "roof".into(), at: Some(p), ..Default::default() });
     let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
-    let room_key = f.raw.map(|p| room::loops_at(&walls, p).first().map(|l| l.0.clone()));
+    let room_key = at.map(|p| room::loops_at(&walls, p).first().map(|l| l.0.clone()));
     // a single-pitch roof also depends on the side the cursor is nearest
-    let side_key = f.raw.map(|p| (p[0] / 64.0).round() as i64 * 1000 + (p[1] / 64.0).round() as i64);
+    let side_key = at.map(|p| (p[0] / 64.0).round() as i64 * 1000 + (p[1] / 64.0).round() as i64);
     let key = {
         let u = world.resource::<BuildUi>();
         format!("roof|{room_key:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}", u.roof_shape, u.pitch, u.over, u.gables, u.roof_turn, u.mr, u.mu, u.mats, if u.roof_shape == 2 { side_key.unwrap_or(0) } else { 0 }, world.resource::<BuiltCache>().rev)
@@ -2182,7 +2215,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         }
         let mut u = world.resource_mut::<BuildUi>();
         u.error = error;
-        u.fill_ok = if ok { f.raw } else { None };
+        u.fill_ok = if ok { at } else { None };
     }
     {
         let mut u = world.resource_mut::<BuildUi>();
@@ -2194,7 +2227,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         };
     }
     if f.left_down {
-        world.resource_mut::<BuildUi>().fill_at = if ok { f.raw } else { None };
+        world.resource_mut::<BuildUi>().fill_at = if ok { at } else { None };
     }
     if f.left_up {
         let at = world.resource_mut::<BuildUi>().fill_at.take();

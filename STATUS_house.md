@@ -201,6 +201,8 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - The brush is removed in the same undo step (`Plan.drop_solids`), and the new wall is picked.
   - Ground, floors and anything lower than it is thick are not picked at all. Other refusals show the reason under a disabled button.
   - op `adopt` (ent = solid id); `info.plain` = {solid, refused}; check `scripts/checks/h6c_adopt.py [1.0|1.5]`.
+- «Крыша» picks the room by marching along the ray: the first room it enters below its walls' tops (roofs are passed through, so a ray can go over a roofed room to the next one). The ground point looks through built walls and used to roof the room behind. Covered by the last case in h4_roof.
+- Checks enter «Строить» via `group:build` + `tool:Стена` (integration's tool row); the kinds are `seg:<name>` on the card.
 
 ## Checks
 

@@ -169,9 +169,9 @@ struct Slot {
 }
 
 pub const THUMB: u32 = 96;
+pub const THUMB_KEEP: usize = 1200;
 /// Pack name of models from the project's own folder.
 pub const OWN_PACK: &str = "project";
-pub const THUMB_KEEP: usize = 1200;
 const SLOTS: usize = 8;
 /// A thumbnail that failed is asked for again after this long.
 const THUMB_RETRY: Duration = Duration::from_secs(120);

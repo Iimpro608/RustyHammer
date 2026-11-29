@@ -190,6 +190,21 @@ fn prop_light(rec: u32, wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>) -> vec3<f32>
 }
 
 // false colour of a light level, dark to bright; the legend in lit.rs uses the same stops
+fn from_srgb(x: vec3<f32>) -> vec3<f32> {
+    let lo = x / 12.92;
+    let hi = pow((max(x, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+/// Baked light as the LDR client (mat_hdr_level 0) gets it: the light is stored as a byte of
+/// 127.5 * L^(1/2.2) (gamma 2.2, half range for overbright) and read back through an sRGB sampler, so
+/// below byte 10 the sRGB toe lifts it. Daylight is as before; near-black rooms come out as bright as in
+/// the game instead of a third of it. Checked against the client's own frames (light_capture.py).
+fn ldr_lightmap(l: vec3<f32>) -> vec3<f32> {
+    let b = min(round(pow(max(l, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)) * 127.5), vec3<f32>(255.0)) / 255.0;
+    return from_srgb(b) * pow(2.0, 2.2);
+}
+
 fn heat(l: f32) -> vec3<f32> {
     // 0 at 2^-9 (a pitch-black corner), 1 at 2 (beside a torch)
     let x = clamp((log2(max(l, 1e-5)) + 9.0) / 10.0, 0.0, 1.0);
@@ -266,6 +281,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let hatch = eb < 0.0;
         let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
         var rgb = c.rgb * light * expo;
+        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5) {
+            rgb = c.rgb * ldr_lightmap(light * expo);
+        }
         if (lights.ambient_color.g > 0.5) {
             // light level overlay: the light that falls on the surface, albedo left out
             rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));

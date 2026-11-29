@@ -122,3 +122,22 @@
 - The formula matches vbsp++: one power-3 displacement wrote 81 vertices and 128 triangles (disp_rules.py BSP).
 - Check `scripts/checks/t6.py`: a power-4 face made through input adds 1 / 289 / 512, Ctrl+Z takes them back, the
   window opened from the status chip; 1.0 and 1.5. Unit test `limits::tests::disp_estimate`.
+
+## Water level as one record; replace_solid back to the generator (Python patches waiting for wf-rust, 2026-11-29)
+- `scripts/py/water_level.py <edits.py> <owner_edits.py>`: a level change of a water body is one `water_level`
+  record (key of its largest brush, a point inside it, old and new level; 360 bytes for the river instead of 99
+  replace_solid, 158 KB). Replay after the other brush records: body found by the key, else by the point at the old
+  level, else the nearest water at the old level within 512; every touching water brush gets its top moved by
+  new − old. Water already at the new level there = applied; nothing at either = stale, record kept, the editor
+  lists it («уровень воды не применён…», no «применить»). Later saves fold into the same record; back at the
+  generator's level drops it; a body brush changed in another way becomes a replace_solid keyed by its generator
+  shape. Old per-brush records replay as before.
+- `scripts/py/replace_back.py <edits.py>`: a replace_solid whose brush is back to the generator's base text is
+  dropped.
+- `scripts/py/disp_edit_force.py <edits.py>`: the «применить всё равно» delta of item 2, separate because
+  disp_edit_edits.py does not run twice. Real main lacks it.
+- `rt_water.py <tools dir>`: compact record byte-exact; per-brush records byte-exact; one river brush changed by the
+  generator (one level with water_level, split with per-brush); river reshaped (key brush cut back past the point,
+  another longer; found 64 units away); generator already at the new level (applied); river gone (stale, kept,
+  in the editor's list); five saves in a row (+32, +48, back, +32, +32 with one brush longer) each replay
+  byte-exact. `rt_disp.py`: B made into terrain then back → record dropped.

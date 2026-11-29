@@ -36,4 +36,30 @@ check(all(any('dispinfo' in s for s in r['solid']['sides']) for r in data['edits
 new, r = OE.apply_text(base_text, data['edits'])
 check(not r['stale'], f'replay: nothing stale ({r["applied"]})')
 check(new == own_text, 'replay: the file byte for byte')
+
+# box B made into terrain and saved, then its terrain taken off and saved: with the generator's base at hand the
+# replace_solid record goes away instead of holding a copy of the generator's brush
+B = 990008
+os.makedirs(S + '/rt/base', exist_ok=True)
+open(ED.BASE, 'w', encoding='utf-8', newline='\n').write(base_text)
+ED._GEN.clear()
+
+
+def span(t, sid):
+    a = t.index(f'\n\tsolid\n\t{{\n\t\t"id" "{sid}"\n')
+    return a, t.index('\n\t}\n', a) + 3
+
+
+a0, b0 = span(base_text, B)
+a1, b1 = span(own_text, B)
+with_disp = base_text[:a0] + own_text[a1:b1] + base_text[b0:]
+assert with_disp != base_text
+one, back = S + '/rt/b_disp.vmf', S + '/rt/b_back.vmf'
+open(one, 'w', encoding='utf-8', newline='\n').write(with_disp)
+open(back, 'w', encoding='utf-8', newline='\n').write(base_text)
+inc = dict(version=1, next=1, edits=[])
+rp = ED.diff(BASE, one, {}, inc)
+check([r['op'] for r in inc['edits']] == ['replace_solid'], 'B with terrain: one replace_solid')
+ED.diff(one, back, rp['idmap'], inc)
+check(inc['edits'] == [], f'B back to the generator\'s brush: the record is dropped ({[r["op"] for r in inc["edits"]]})')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')

@@ -40,8 +40,10 @@ data = dict(version=1, next=1, edits=[])
 rep = ED.diff(BASE, OWN, {}, data)
 ops = collections.Counter(r['op'] for r in data['edits'])
 print('records:', dict(ops), 'warnings:', rep['warnings'])
-check(ops == {'replace_solid': 2, 'add_solid': 1}, 'two boxes changed, one square added')
-check(all(any('dispinfo' in s for s in r['solid']['sides']) for r in data['edits']), 'every record carries its terrain')
+check(ops == {'replace_solid': 2} and sorted(len(r.get('parts') or []) for r in data['edits']) == [0, 1],
+      'two boxes changed; the second square of the cut one is a part of its record')
+check(all(any('dispinfo' in s for s in x['sides']) for r in data['edits'] for x in [r['solid']] + (r.get('parts') or [])),
+      'every record and part carries its terrain')
 new, r = OE.apply_text(base_text, data['edits'])
 check(not r['stale'], f'replay: nothing stale ({r["applied"]})')
 check(same(new, OWN), 'replay: the file byte for byte (raw bytes)')

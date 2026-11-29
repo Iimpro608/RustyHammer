@@ -439,6 +439,32 @@ enum Ask {
     Bad,
 }
 
+/// Names a spot by the nearest named place («у «Хутор — улица», 40 м»); without places, by its distance
+/// from the camera.
+pub fn spot_names(world: &mut World) -> impl Fn(Vec3) -> String + use<> {
+    let places: Vec<(String, Vec3)> = world
+        .get_resource::<crate::Places>()
+        .map(|p| {
+            p.0.iter()
+                .filter(|(k, _, _)| crate::PLACE_NAMES.iter().any(|(n, _)| n == k))
+                .map(|(k, at, _)| (crate::place_label(k).to_string(), Vec3::from_array(*at)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cam = world.query_filtered::<&GlobalTransform, With<crate::MainCam>>().iter(world).next().map(|t| src(t.translation()));
+    move |p: Vec3| {
+        let m = |d: f32| (d * 0.01905).round() as i64;
+        let flat = |a: Vec3, b: Vec3| a.truncate().distance(b.truncate());
+        if let Some((n, at)) = places.iter().min_by(|a, b| flat(a.1, p).total_cmp(&flat(b.1, p))) {
+            return format!("у «{n}», {} м", m(flat(*at, p)));
+        }
+        match cam {
+            Some(c) => format!("{} м от камеры", m(c.distance(p))),
+            None => String::new(),
+        }
+    }
+}
+
 fn window(world: &mut World) {
     if !world.resource::<Check>().open || !world.contains_resource::<Editor>() {
         return;
@@ -453,6 +479,10 @@ fn window(world: &mut World) {
     let mut ask = None;
     let mut acts: Vec<Action> = Vec::new();
     let mut open = true;
+    let (pos, max_h) = crate::lit::tool_window_place(&ctx, 0);
+    // the two lists share what is left under the fixed rows
+    let list_h = ((max_h - 330.0) / 2.0).clamp(70.0, 220.0);
+    let where_ = spot_names(world);
     {
         let mut c = world.resource_mut::<Check>();
         let c = &mut *c;
@@ -462,7 +492,7 @@ fn window(world: &mut World) {
             .resizable(false)
             .default_width(380.0)
             .max_width(380.0)
-            .default_pos(ctx.content_rect().left_top() + egui::vec2(110.0, 60.0))
+            .default_pos(pos)
             .show(&mut ctx, |ui| {
                 if mode == Mode::Flat {
                     ui.label(theme::dim("Включите «Как в игре»: проверка смотрит на свет, который там виден."));
@@ -497,20 +527,20 @@ fn window(world: &mut World) {
                         100.0 * r.dark as f32 / r.samples.max(1) as f32,
                         SPOT_CELL as i32
                     )));
-                    egui::ScrollArea::vertical().id_salt("dark_spots").max_height(220.0).show(ui, |ui| {
-                        for (k, s) in r.spots.iter().enumerate() {
-                            ui.horizontal(|ui| {
+                    egui::ScrollArea::vertical().id_salt("dark_spots").max_height(list_h).show(ui, |ui| {
+                        egui::Grid::new("dark_spots_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                            for (k, s) in r.spots.iter().enumerate() {
                                 let p = src(s.feet);
-                                ui.label(format!("{:.4}", s.level));
-                                ui.label(theme::dim(words(s.level)));
-                                ui.label(theme::faint(format!("{:.0} {:.0} {:.0}", p.x, p.y, p.z)));
+                                ui.label(where_(p)).on_hover_text(format!("{:.0} {:.0} {:.0}", p.x, p.y, p.z));
+                                ui.label(theme::dim(words(s.level))).on_hover_text(format!("свет на игроке {:.4}", s.level));
                                 let r = ui.small_button("Встать").on_hover_text("Камера на высоту глаз игрока в этом месте");
                                 theme::mark(ui.ctx(), format!("light:dark:{k}"), r.rect);
                                 if r.clicked() {
                                     acts.push(Action::Camera { pos: Some((p + bevy::math::Vec3::Z * 64.0).to_array()), ang: None });
                                 }
-                            });
-                        }
+                                ui.end_row();
+                            }
+                        });
                     });
                 }
                 theme::section(ui, "Источники, которые ничего не освещают");
@@ -531,7 +561,7 @@ fn window(world: &mut World) {
                     if list.is_empty() {
                         ui.label(theme::dim("Все источники что-то освещают."));
                     }
-                    egui::ScrollArea::vertical().id_salt("bad_lights").max_height(220.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("bad_lights").max_height(list_h).show(ui, |ui| {
                         for (k, b) in list.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
                                 let r = ui.small_button(&b.name).on_hover_text("Выбрать и показать");

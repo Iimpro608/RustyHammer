@@ -354,11 +354,19 @@ impl Listen {
     }
 }
 
-fn window(mut contexts: bevy_egui::EguiContexts, mut l: ResMut<Listen>, ed: Option<Res<Editor>>, mut actions: ResMut<crate::actions::Actions>) -> Result {
-    if !l.open || ed.is_none() {
-        return Ok(());
+fn window(world: &mut World) {
+    if !world.resource::<Listen>().open || !world.contains_resource::<Editor>() {
+        return;
     }
-    let ctx = contexts.ctx_mut()?.clone();
+    let ctx = {
+        let mut q = world.query_filtered::<&mut bevy_egui::EguiContext, With<bevy_egui::PrimaryEguiContext>>();
+        let Ok(c) = q.single_mut(world) else { return };
+        c.into_inner().get_mut().clone()
+    };
+    let (pos, max_h) = crate::lit::tool_window_place(&ctx, 1);
+    let where_ = crate::litcheck::spot_names(world);
+    let mut go = None;
+    let mut l = world.resource_mut::<Listen>();
     let mut open = true;
     egui::Window::new("Звук окружения")
         .id(egui::Id::new("listen_win"))
@@ -366,7 +374,7 @@ fn window(mut contexts: bevy_egui::EguiContexts, mut l: ResMut<Listen>, ed: Opti
         .resizable(false)
         .default_width(360.0)
         .max_width(360.0)
-        .default_pos(ctx.content_rect().left_top() + egui::vec2(110.0, 320.0))
+        .default_pos(pos)
         .show(&ctx, |ui| {
             let mut here = l.here;
             let r = ui.checkbox(&mut here, "Слушать здесь").on_hover_text("Играет звук окружения, который игра выбрала бы у камеры: ближний, до которого достаёт радиус и не мешают стены");
@@ -394,40 +402,40 @@ fn window(mut contexts: bevy_egui::EguiContexts, mut l: ResMut<Listen>, ed: Opti
             if l.job.is_some() {
                 ui.label(theme::faint("считаю…"));
             }
-            let mut go = None;
             if let (true, Some(zs)) = (l.zones_on, &l.zones) {
                 ui.label(theme::dim(format!("Мест: {}, без звука окружения: {} клеток, спорных: {} клеток ({} ед.)", zs.samples.len(), zs.gaps.len(), zs.contested.len(), SPOT_CELL as i32)));
-                egui::ScrollArea::vertical().id_salt("listen_spots").max_height(200.0).show(ui, |ui| {
-                    for (k, p) in zs.gaps.iter().take(30).enumerate() {
-                        ui.horizontal(|ui| {
+                egui::ScrollArea::vertical().id_salt("listen_spots").max_height((max_h - 200.0).clamp(70.0, 200.0)).show(ui, |ui| {
+                    egui::Grid::new("listen_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                        for (k, p) in zs.gaps.iter().take(30).enumerate() {
                             let s = src(*p);
-                            ui.label(theme::dim(format!("нет звука · {:.0} {:.0} {:.0}", s.x, s.y, s.z)));
+                            ui.label(where_(s)).on_hover_text(format!("{:.0} {:.0} {:.0}", s.x, s.y, s.z));
+                            ui.label(theme::dim("нет звука"));
                             let r = ui.small_button("Встать");
                             theme::mark(ui.ctx(), format!("listen:gap:{k}"), r.rect);
                             if r.clicked() {
                                 go = Some(s);
                             }
-                        });
-                    }
-                    for (k, (p, n)) in zs.contested.iter().take(30).enumerate() {
-                        ui.horizontal(|ui| {
+                            ui.end_row();
+                        }
+                        for (k, (p, n)) in zs.contested.iter().take(30).enumerate() {
                             let s = src(*p);
-                            ui.label(theme::dim(format!("спорят {} · {:.0} {:.0} {:.0}", n.join(", "), s.x, s.y, s.z)));
+                            ui.label(where_(s)).on_hover_text(format!("{:.0} {:.0} {:.0}", s.x, s.y, s.z));
+                            ui.label(theme::dim(format!("спорят: {}", n.join(", "))));
                             let r = ui.small_button("Встать");
                             theme::mark(ui.ctx(), format!("listen:contested:{k}"), r.rect);
                             if r.clicked() {
                                 go = Some(s);
                             }
-                        });
-                    }
+                            ui.end_row();
+                        }
+                    });
                 });
-            }
-            if let Some(s) = go {
-                actions.push(crate::actions::Action::Camera { pos: Some((s + Vec3::Z * EYE).to_array()), ang: None });
             }
         });
     if !open {
         l.open = false;
     }
-    Ok(())
+    if let Some(s) = go {
+        world.resource_mut::<crate::actions::Actions>().push(crate::actions::Action::Camera { pos: Some((s + Vec3::Z * EYE).to_array()), ang: None });
+    }
 }

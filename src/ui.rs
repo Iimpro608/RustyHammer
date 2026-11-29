@@ -1494,6 +1494,7 @@ fn ui_system(
                 if let Some(t) = autosave.last_written {
                     ui.label(theme::faint(format!("автокопия {} мин назад", t.elapsed().as_secs() / 60)));
                 }
+                crate::limits::status_chip(ui);
                 if let Some(port) = cli.control_port {
                     ui.label(theme::faint(format!("порт {port}")));
                 }
@@ -1607,9 +1608,9 @@ fn ui_system(
             if theme::tool_tile_sized(ui, set, Icon::Save, "Сохранить", &format!("{}: карта и записанные правки", cmds::tip(Cmd::Save, st)), false, ready && !actions.busy(), h) {
                 actions.push(Action::Save { path: None });
             }
-            let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false);
-            if theme::tool_tile_sized(ui, set, Icon::Build, "Собрать", &format!("{} в фоне и положить её в игру", cmds::tip(Cmd::Build, st)), building, ready && !building, h) {
-                actions.push(Action::Build { install: true });
+            let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) || crate::buildjob::busy();
+            if theme::tool_tile_sized(ui, set, Icon::Build, "Собрать", &format!("{}: черновик, область или полная сборка", cmds::tip(Cmd::Build, st)), building, ready, h) {
+                crate::buildjob::open_dialog();
             }
             let mut more_click = false;
             if simple {

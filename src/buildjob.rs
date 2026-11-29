@@ -1,0 +1,796 @@
+//! «Собрать»: the build dialog with its modes (черновик, область, полная), live progress per stage,
+//! cancel, and the first error in plain Russian with a jump to the place. The work itself is
+//! `edits.py build --mode=…` (build_hammer/tools/buildmodes.py); it reports through `@@ {json}` lines.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, Actions};
+use crate::editor::{Editor, Selection};
+use crate::ui::theme;
+
+pub const MODES: [(&str, &str, &str); 3] = [
+    ("draft", "Черновик", "Быстрый свет без HDR и мягких теней, видимость по-быстрому. Проверить, как всё стоит и выглядит."),
+    ("area", "Область", "Только кусок карты вокруг камеры или выбранного, запечатанный небом. Быстрый взгляд на одно место."),
+    ("full", "Полная", "Как раньше: полный расчёт видимости и света. Перед выкладкой."),
+];
+
+fn mode_label(m: &str) -> &'static str {
+    MODES.iter().find(|x| x.0 == m).map(|x| x.1).unwrap_or("Сборка")
+}
+
+fn stage_label(s: &str) -> &'static str {
+    match s {
+        "vbsp" => "Геометрия (vbsp)",
+        "vvis" => "Видимость (vvis)",
+        "vrad" => "Свет (vrad)",
+        "pack" => "Упаковка файлов",
+        "install" => "В игру",
+        _ => "Шаг",
+    }
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct CompileReq {
+    /// plan, start, status, cancel, dialog
+    #[serde(default)]
+    pub op: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Area box in Source units: x0 y0 z0 x1 y1 z1.
+    #[serde(default, rename = "box")]
+    pub area: Option<[f32; 6]>,
+    /// Area around: "camera" (default) or "selection".
+    #[serde(default)]
+    pub around: Option<String>,
+    #[serde(default)]
+    pub radius: Option<f32>,
+    #[serde(default)]
+    pub spawn: Option<[f32; 3]>,
+    #[serde(default)]
+    pub install: Option<bool>,
+    /// Open the map in the local Garry's Mod client after a good build.
+    #[serde(default)]
+    pub launch: Option<bool>,
+    /// Idle priority on half the cores: slower, the computer stays usable.
+    #[serde(default)]
+    pub gentle: Option<bool>,
+}
+
+#[derive(Default, Debug)]
+pub struct JobState {
+    pub lines: Vec<String>,
+    pub stages: Vec<String>,
+    pub why: String,
+    pub estimate: HashMap<String, f64>,
+    pub current: Option<String>,
+    pub step: HashMap<String, (String, u32)>,
+    pub done: HashMap<String, f64>,
+    pub error: Option<Value>,
+    pub finished: Option<Value>,
+    pub area: Option<Value>,
+    pub pak: Option<Value>,
+    pub exit: Option<i32>,
+    pub cancelled: bool,
+    pub stage_started: Option<Instant>,
+}
+
+pub struct Job {
+    pub mode: String,
+    pub pid: u32,
+    pub started: Instant,
+    pub launch: bool,
+    pub launched: Option<String>,
+    pub state: Arc<Mutex<JobState>>,
+}
+
+impl Job {
+    pub fn running(&self) -> bool {
+        self.state.lock().unwrap().exit.is_none()
+    }
+}
+
+#[derive(Default)]
+pub struct PlanState {
+    pub result: Option<Result<Value, String>>,
+}
+
+#[derive(Resource)]
+pub struct BuildUi {
+    pub dialog: bool,
+    pub mode: String,
+    pub install: bool,
+    pub launch: bool,
+    pub gentle: bool,
+    pub around_selection: bool,
+    pub radius: f32,
+    pub plan: Option<Arc<Mutex<PlanState>>>,
+    pub job: Option<Job>,
+    pub show_job: bool,
+    pub copied: Option<Instant>,
+}
+
+impl Default for BuildUi {
+    fn default() -> Self {
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None }
+    }
+}
+
+/// Set by the toolbar button and F9 without a system parameter; the dialog system picks it up.
+static OPEN_REQ: Mutex<bool> = Mutex::new(false);
+
+pub fn open_dialog() {
+    *OPEN_REQ.lock().unwrap() = true;
+}
+
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the toolbar: a mode build is running.
+pub fn busy() -> bool {
+    BUSY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn add(app: &mut App) {
+    app.init_resource::<BuildUi>().add_systems(Update, (open_requests, after_finish)).add_systems(EguiPrimaryContextPass, windows);
+}
+
+fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
+    BUSY.store(b.job.as_ref().is_some_and(|j| j.running()), std::sync::atomic::Ordering::Relaxed);
+    let req = std::mem::take(&mut *OPEN_REQ.lock().unwrap());
+    if req {
+        if b.job.as_ref().is_some_and(|j| j.running()) {
+            b.show_job = true;
+        } else {
+            b.dialog = true;
+            b.plan = None;
+            if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "compile", "op": "plan"})) {
+                actions.push(a);
+            }
+        }
+    }
+}
+
+/// After a good build: open the map in the game if asked.
+fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
+    let gmod = paths.0.gmod.clone();
+    let Some(job) = b.job.as_mut() else { return };
+    if !job.launch || job.launched.is_some() {
+        return;
+    }
+    let st = job.state.lock().unwrap();
+    let Some(fin) = st.finished.clone() else { return };
+    drop(st);
+    let map = fin.get("map").and_then(|m| m.as_str()).unwrap_or(crate::limits::TEST_NAME).to_string();
+    job.launched = Some(match launch_game(&gmod, &map) {
+        Ok(how) => how,
+        Err(e) => format!("не вышло открыть игру: {e}"),
+    });
+}
+
+// ---------------------------------------------------------------- process
+
+#[cfg(windows)]
+fn no_window(c: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    c.creation_flags(0x0800_0000);
+}
+#[cfg(not(windows))]
+fn no_window(_: &mut Command) {}
+
+fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String]) -> Result<(u32, Arc<Mutex<JobState>>), String> {
+    let mut c = Command::new(python);
+    c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    if let Some(dir) = script.parent() {
+        c.current_dir(dir);
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    no_window(&mut c);
+    let mut child = c.spawn().map_err(|e| format!("{}: {e}", python.display()))?;
+    let pid = child.id();
+    let state = Arc::new(Mutex::new(JobState::default()));
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let s1 = state.clone();
+    let t1 = std::thread::spawn(move || {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            take_line(&s1, l);
+        }
+    });
+    let s2 = state.clone();
+    let t2 = std::thread::spawn(move || {
+        for l in BufReader::new(err).lines().map_while(Result::ok) {
+            s2.lock().unwrap().lines.push(l);
+        }
+    });
+    let s3 = state.clone();
+    std::thread::spawn(move || {
+        let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let _ = t1.join();
+        let _ = t2.join();
+        s3.lock().unwrap().exit = Some(code);
+    });
+    Ok((pid, state))
+}
+
+fn take_line(st: &Arc<Mutex<JobState>>, l: String) {
+    let mut s = st.lock().unwrap();
+    let Some(js) = l.strip_prefix("@@ ") else {
+        s.lines.push(l);
+        return;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(js) else { return };
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    match v.get("ev").and_then(|e| e.as_str()).unwrap_or("") {
+        "plan" => {
+            s.stages = v.get("stages").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            s.why = get("why");
+            if let Some(m) = v.get("estimate").and_then(|e| e.as_object()) {
+                for (k, x) in m {
+                    if let Some(f) = x.as_f64() {
+                        s.estimate.insert(k.clone(), f);
+                    }
+                }
+            }
+        }
+        "stage" => {
+            s.current = Some(get("stage"));
+            s.stage_started = Some(Instant::now());
+        }
+        "pct" => {
+            let pct = v.get("pct").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            s.step.insert(get("stage"), (get("step"), pct));
+        }
+        "done" => {
+            let sec = v.get("sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            s.done.insert(get("stage"), sec);
+        }
+        "error" => {
+            if s.error.is_none() {
+                s.error = Some(v.clone());
+            }
+        }
+        "finished" => s.finished = Some(v.clone()),
+        "area" => s.area = Some(v.clone()),
+        "pak" => s.pak = Some(v.clone()),
+        _ => {}
+    }
+}
+
+fn kill_tree(pid: u32) {
+    let mut c = Command::new("taskkill");
+    c.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+    no_window(&mut c);
+    let _ = c.status();
+}
+
+/// Opens the map in the local client: a running game gets `-hijack +map`, otherwise Steam starts it.
+fn launch_game(gmod: &std::path::Path, map: &str) -> Result<String, String> {
+    let exe = gmod.join("bin/win64/gmod.exe");
+    let running = Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq gmod.exe", "/NH"])
+        .stdin(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("gmod.exe"))
+        .unwrap_or(false);
+    if running && exe.exists() {
+        Command::new(&exe).args(["-hijack", "+map", map]).spawn().map_err(|e| e.to_string())?;
+        Ok(format!("карта {map} открывается в запущенной игре"))
+    } else {
+        Command::new("cmd").args(["/C", "start", "", &format!("steam://run/4000//+map {map}/")]).spawn().map_err(|e| e.to_string())?;
+        Ok(format!("Steam запускает Garry's Mod с картой {map}"))
+    }
+}
+
+// ---------------------------------------------------------------- start
+
+fn area_box(world: &mut World, req: &CompileReq) -> Result<([f32; 6], [f32; 3]), String> {
+    let cam = crate::actions::main_cam_pub(world).map(|(_, t)| crate::scene::to_source(t.translation));
+    if let Some(b) = req.area {
+        let spawn = req.spawn.or(cam).unwrap_or([(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, (b[2] + b[5]) / 2.0]);
+        return Ok((b, spawn));
+    }
+    let r = req.radius.unwrap_or(1536.0).clamp(256.0, 8192.0);
+    if req.around.as_deref() == Some("selection") {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        let ed = world.resource::<Editor>();
+        for id in &world.resource::<Selection>().ids {
+            if let Some(o) = ed.doc.get(*id).and_then(|e| e.vec3("origin")) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(o[k]);
+                    hi[k] = hi[k].max(o[k]);
+                }
+            }
+        }
+        if let Some(bs) = world.get_resource::<crate::brushes::BrushSel>() {
+            for id in &bs.ids {
+                if let Some(t) = ed.doc.solid(*id) {
+                    let (_, _, c) = crate::limits::solid_stats(t);
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(c[k] as f32);
+                        hi[k] = hi[k].max(c[k] as f32);
+                    }
+                }
+            }
+        }
+        if lo[0] > hi[0] {
+            return Err("ничего не выбрано — область строится вокруг выбранного".into());
+        }
+        let pad = 512.0;
+        let b = [lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad * 2.0];
+        let spawn = req.spawn.or(cam).unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2] + 64.0]);
+        return Ok((b, spawn));
+    }
+    let c = cam.ok_or("нет камеры")?;
+    Ok(([c[0] - r, c[1] - r, c[2] - r * 0.6, c[0] + r, c[1] + r, c[2] + r * 0.6], req.spawn.unwrap_or(c)))
+}
+
+fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
+    if world.resource::<BuildUi>().job.as_ref().is_some_and(|j| j.running()) {
+        return Err("a build is already running".into());
+    }
+    if world.resource::<Actions>().build.as_ref().is_some_and(|b| !b.proc.done()) {
+        return Err("a build is already running".into());
+    }
+    let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    if !MODES.iter().any(|m| m.0 == mode) {
+        return Err(format!("mode: draft, area, full (not {mode})"));
+    }
+    let paths = &world.resource::<crate::AppPaths>().0;
+    let edit_vmf = paths.edit_vmf();
+    let (python, script) = (paths.python.clone(), paths.edits_py.clone());
+    let backups = paths.edit_dir.join("backups");
+    let out = crate::limits::out_dir(paths);
+    if world.get_resource::<Editor>().is_none() {
+        return Err("the map is not loaded".into());
+    }
+    let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
+    {
+        let ed = world.resource::<Editor>();
+        if ed.doc.path.canonicalize().ok() != edit_vmf.canonicalize().ok() {
+            return Err("only the working copy can be built".into());
+        }
+    }
+    // edits.py records the edits itself before compiling, so the file only has to be current
+    if world.resource::<Editor>().doc.is_dirty() {
+        let text = world.resource::<Editor>().doc.render();
+        crate::doc::write_atomic(&edit_vmf, &text, Some(&backups))?;
+        let mut ed = world.resource_mut::<Editor>();
+        ed.doc.rebase(text)?;
+        ed.saved_revision = ed.revision;
+    }
+    if mode != "area" {
+        crate::limits::write_snapshot(&out, &world.resource::<Editor>().doc);
+    }
+    // nothing goes into the game folder unless asked for
+    let install = req.install.unwrap_or(false);
+    let launch = req.launch.unwrap_or(false) && install;
+    let gentle = req.gentle.unwrap_or(false);
+    let mut args = vec!["build".to_string(), format!("--mode={mode}")];
+    if install {
+        args.push("--install".into());
+    }
+    if gentle {
+        args.push("--gentle".into());
+    }
+    if let Some((b, s)) = area {
+        args.push(format!("--box={},{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4], b[5]));
+        args.push(format!("--spawn={},{},{}", s[0], s[1], s[2]));
+    }
+    let (pid, state) = spawn(&python, &script, &args)?;
+    let mut b = world.resource_mut::<BuildUi>();
+    b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
+    b.dialog = false;
+    b.show_job = true;
+    Ok(json!({"started": true, "mode": mode, "install": install, "launch": launch, "gentle": gentle, "box": area.map(|a| a.0), "spawn": area.map(|a| a.1)}))
+}
+
+fn plan(world: &mut World) -> Result<Value, String> {
+    let paths = &world.resource::<crate::AppPaths>().0;
+    let (python, script) = (paths.python.clone(), paths.edits_py.clone());
+    let out = crate::limits::out_dir(paths);
+    let Some(ed) = world.get_resource::<Editor>() else { return Err("the map is not loaded".into()) };
+    // the document as it is now, saved or not
+    let tmp = out.join(".plan.vmf");
+    let _ = std::fs::create_dir_all(&out);
+    std::fs::write(&tmp, ed.doc.render()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let slot = Arc::new(Mutex::new(PlanState::default()));
+    let s2 = slot.clone();
+    std::thread::spawn(move || {
+        let r = crate::owner::run(&python, &script, &["plan", &tmp.display().to_string()]).and_then(|(code, lines)| {
+            let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
+            if code != 0 {
+                return Err(lines.join(" | "));
+            }
+            serde_json::from_str::<Value>(&last).map_err(|e| format!("plan: {e}"))
+        });
+        s2.lock().unwrap().result = Some(r);
+    });
+    world.resource_mut::<BuildUi>().plan = Some(slot);
+    Ok(json!({"planning": true}))
+}
+
+fn status_json(b: &BuildUi) -> Value {
+    let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone()).map(|r| match r {
+        Ok(v) => v,
+        Err(e) => json!({"error": e}),
+    });
+    let job = b.job.as_ref().map(|j| {
+        let s = j.state.lock().unwrap();
+        json!({
+            "mode": j.mode, "running": s.exit.is_none(), "exit": s.exit, "cancelled": s.cancelled,
+            "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
+            "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
+            "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak,
+            "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
+        })
+    });
+    json!({"dialog": b.dialog, "plan": plan, "job": job})
+}
+
+/// `{"cmd":"compile","op":…}`: plan (estimates per mode), start (mode, box/around/radius, spawn, install, launch),
+/// status, cancel, dialog (open the window).
+pub fn action(world: &mut World, req: CompileReq) -> Result<Value, String> {
+    if !world.contains_resource::<BuildUi>() {
+        world.init_resource::<BuildUi>();
+    }
+    match req.op.as_str() {
+        "plan" => plan(world),
+        "start" | "" => start(world, req),
+        "status" => Ok(status_json(world.resource::<BuildUi>())),
+        "cancel" => {
+            let mut b = world.resource_mut::<BuildUi>();
+            let Some(j) = b.job.as_mut() else { return Err("no build".into()) };
+            if !j.running() {
+                return Err("the build is not running".into());
+            }
+            j.state.lock().unwrap().cancelled = true;
+            kill_tree(j.pid);
+            Ok(json!({"cancelled": true}))
+        }
+        "dialog" => {
+            open_dialog();
+            Ok(json!({"dialog": true}))
+        }
+        o => Err(format!("{o}: ops are plan, start, status, cancel, dialog")),
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+fn push(actions: &mut Actions, v: Value) {
+    if let Ok(a) = serde_json::from_value::<Action>(v) {
+        actions.push(a);
+    }
+}
+
+fn secs(s: f64) -> String {
+    if s >= 90.0 { format!("{:.0} мин {:02.0} с", (s / 60.0).floor(), s % 60.0) } else { format!("{s:.0} с") }
+}
+
+fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>, ed: Option<Res<Editor>>, sel: Res<Selection>) -> Result {
+    if !b.dialog && !b.show_job {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    if b.dialog {
+        dialog(&ctx, &mut b, &mut actions, ed.as_deref(), sel.ids.len());
+    }
+    if b.show_job {
+        job_window(&ctx, &mut b, &mut actions, ed.as_deref());
+    }
+    Ok(())
+}
+
+fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>, selected: usize) {
+    let mut open = true;
+    let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
+    let mut go = false;
+    egui::Window::new("Собрать карту").open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+        for (id, label, about) in MODES {
+            let est = match &plan {
+                Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
+                Some(Err(_)) => None,
+                None => Some("считаю…".into()),
+            };
+            let why = plan.as_ref().and_then(|p| p.as_ref().ok()).and_then(|p| p.get(id)).and_then(|m| m.get("why")).and_then(|w| w.as_str()).unwrap_or("");
+            let on = b.mode == id;
+            let r = egui::Frame::new()
+                .fill(if on { theme::ACCENT_BG } else { theme::SURFACE })
+                .corner_radius(theme::RADIUS)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).size(15.0).color(if on { theme::ACCENT } else { theme::TEXT }));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(e) = &est {
+                                ui.label(egui::RichText::new(e).size(13.0).color(theme::TEXT_DIM));
+                            }
+                        });
+                    });
+                    ui.label(egui::RichText::new(about).size(12.5).color(theme::TEXT_DIM));
+                    if !why.is_empty() && id != "area" {
+                        ui.label(theme::faint(why));
+                    }
+                })
+                .response
+                .interact(egui::Sense::click());
+            if r.clicked() {
+                b.mode = id.to_string();
+            }
+            ui.add_space(4.0);
+        }
+        if b.mode == "area" {
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut b.around_selection, false, "вокруг камеры");
+                ui.add_enabled_ui(selected > 0, |ui| {
+                    ui.radio_value(&mut b.around_selection, true, format!("вокруг выбранного ({selected})"));
+                });
+            });
+            if selected == 0 {
+                b.around_selection = false;
+            }
+            if !b.around_selection {
+                ui.add(egui::Slider::new(&mut b.radius, 512.0..=6144.0).text("радиус, единиц").step_by(256.0));
+            }
+        }
+        if let Some(Err(e)) = &plan {
+            ui.colored_label(theme::WARN, format!("Время не посчитать: {}", crate::log::ru(e)));
+        }
+        theme::rule(ui);
+        ui.checkbox(&mut b.install, "Положить в игру как rp_wf_edit");
+        ui.add_enabled_ui(b.install, |ui| {
+            ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
+        });
+        ui.checkbox(&mut b.gentle, "Щадящий режим").on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
+        let over = crate::limits::over_now();
+        if !over.is_empty() {
+            ui.colored_label(theme::ERROR, format!("Уже переполнено: {}. Сборка, скорее всего, не пройдёт.", over.join(", ")));
+            if ui.small_button("Открыть «Лимиты движка»").clicked() {
+                crate::limits::open_window();
+            }
+        }
+        if ed.is_some_and(|e| e.doc.is_dirty()) {
+            ui.label(theme::faint("Несохранённые правки сначала запишутся в рабочую копию."));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };
+            if ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0))).clicked() {
+                go = true;
+            }
+            ui.label(theme::faint("Игровой сервер не трогается."));
+        });
+    });
+    if go {
+        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle});
+        if b.mode == "area" {
+            v["around"] = json!(if b.around_selection { "selection" } else { "camera" });
+            v["radius"] = json!(b.radius);
+        }
+        push(actions, v);
+    }
+    if !open {
+        b.dialog = false;
+    }
+}
+
+fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>) {
+    let Some(job) = b.job.as_ref() else {
+        b.show_job = false;
+        return;
+    };
+    let st = job.state.lock().unwrap();
+    let running = st.exit.is_none();
+    let ok = st.exit == Some(0) && st.error.is_none();
+    let title = if running {
+        format!("Сборка: {}", mode_label(&job.mode))
+    } else if st.cancelled {
+        "Сборка отменена".into()
+    } else if ok {
+        "Сборка готова".into()
+    } else {
+        "Сборка не удалась".into()
+    };
+    let mut open = true;
+    let mut cancel = false;
+    let mut close = false;
+    let mut jumps: Vec<Value> = Vec::new();
+    let mut copy = None;
+    let mut open_log = None;
+    egui::Window::new(title).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
+        ui.set_width(440.0);
+        let el = job.started.elapsed().as_secs_f64();
+        let total_est: f64 = st.stages.iter().map(|s| st.done.get(s).copied().or_else(|| st.estimate.get(s).copied()).unwrap_or(0.0)).sum();
+        ui.horizontal(|ui| {
+            if running {
+                ui.spinner();
+            }
+            let tail = if running && total_est > 0.0 { format!(" из ≈ {}", secs(total_est)) } else { String::new() };
+            ui.label(format!("{} · {}{tail}", mode_label(&job.mode), secs(if running { el } else { st.done.values().sum::<f64>().max(0.0).max(if st.finished.is_some() { 0.0 } else { el }) })));
+        });
+        if !st.why.is_empty() {
+            ui.label(theme::faint(&st.why));
+        }
+        if let Some(a) = &st.area {
+            ui.label(theme::faint(format!(
+                "В области брашей {}, вещей {}",
+                a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
+                a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
+            )));
+        }
+        for s in &st.stages {
+            ui.horizontal(|ui| {
+                let (txt, col) = if let Some(d) = st.done.get(s) {
+                    (format!("готово, {}", secs(*d)), theme::AXIS[1])
+                } else if st.current.as_deref() == Some(s.as_str()) && running {
+                    let since = st.stage_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                    match st.step.get(s) {
+                        Some((step, pct)) => (format!("{step} {pct}% · {}", secs(since)), theme::ACCENT),
+                        None => (format!("идёт · {}", secs(since)), theme::ACCENT),
+                    }
+                } else if st.current.as_deref() == Some(s.as_str()) {
+                    ("остановлено".to_string(), theme::ERROR)
+                } else {
+                    (st.estimate.get(s).map(|e| format!("ждёт, ≈ {}", secs(*e))).unwrap_or_else(|| "ждёт".into()), theme::TEXT_FAINT)
+                };
+                ui.label(egui::RichText::new(stage_label(s)).size(13.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(txt).size(12.5).color(col));
+                });
+            });
+            if st.current.as_deref() == Some(s.as_str()) && running {
+                // stages without their own percentage (pack) move by the expected time, never reaching the end
+                let frac = match (st.step.get(s), st.estimate.get(s)) {
+                    (Some((_, pct)), _) => *pct as f32 / 100.0,
+                    (None, Some(e)) if *e > 0.0 => (st.stage_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0) / e).min(0.95) as f32,
+                    _ => 0.0,
+                };
+                ui.add(egui::ProgressBar::new(frac).desired_height(6.0).fill(theme::ACCENT));
+            }
+        }
+        if let Some(e) = &st.error {
+            theme::rule(ui);
+            let ru = e.get("ru").and_then(|x| x.as_str()).unwrap_or("Ошибка");
+            ui.colored_label(theme::ERROR, egui::RichText::new(ru).size(13.5));
+            if let Some(line) = e.get("line").and_then(|x| x.as_str()).filter(|l| !l.is_empty()) {
+                ui.label(theme::faint(format!("из журнала: {line}")));
+            }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(at) = e.get("at").and_then(|x| x.as_array()) {
+                    let p: Vec<f64> = at.iter().filter_map(|x| x.as_f64()).collect();
+                    if p.len() == 3 && ui.button("Показать место").clicked() {
+                        jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
+                    }
+                }
+                if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
+                    let p: Vec<f64> = p.iter().filter_map(|x| x.as_f64()).collect();
+                    if p.len() == 3 && ui.button("К дыре").clicked() {
+                        jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
+                    }
+                }
+                if let Some(id) = e.get("brush").and_then(|x| x.as_u64()) {
+                    if ui.button(format!("Выбрать браш {id}")).clicked() {
+                        jumps.push(json!({"cmd": "brush", "op": "select", "ids": [id]}));
+                        if let Some(c) = ed.and_then(|e| e.doc.solid(id)).map(crate::limits::solid_stats).map(|s| s.2) {
+                            jumps.push(json!({"cmd": "camera", "pos": [c[0], c[1] - 256.0, c[2] + 160.0]}));
+                        }
+                    }
+                }
+                if let Some(id) = e.get("entity").and_then(|x| x.as_u64()) {
+                    if ui.button(format!("Выбрать вещь {id}")).clicked() {
+                        jumps.push(json!({"cmd": "select", "ids": [id], "exact": true}));
+                        jumps.push(json!({"cmd": "focus", "ids": [id]}));
+                    }
+                }
+                let mut models: Vec<String> = e.get("model").and_then(|x| x.as_str()).map(|m| vec![m.to_string()]).unwrap_or_default();
+                models.extend(e.get("models").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
+                if !models.is_empty() && ui.button("Выбрать вещи с этой моделью").clicked() {
+                    if let Some(ed) = ed {
+                        let want: Vec<String> = models.iter().map(|m| m.to_ascii_lowercase().replace('\\', "/")).collect();
+                        let ids: Vec<u64> = ed.doc.points().filter(|(_, e)| e.get("model").is_some_and(|m| want.contains(&m.to_ascii_lowercase().replace('\\', "/")))).map(|(id, _)| id).collect();
+                        jumps.push(json!({"cmd": "select", "ids": ids, "exact": true}));
+                        jumps.push(json!({"cmd": "focus", "ids": ids}));
+                    }
+                }
+                if e.get("limits").and_then(|x| x.as_bool()).unwrap_or(false) && ui.button("Лимиты движка").clicked() {
+                    crate::limits::open_window();
+                }
+            });
+        }
+        if let Some(f) = &st.finished {
+            theme::rule(ui);
+            let map = f.get("map").and_then(|x| x.as_str()).unwrap_or(crate::limits::TEST_NAME);
+            let mb = f.get("mb").and_then(|x| x.as_f64()).map(|m| format!(", {m:.0} МБ")).unwrap_or_default();
+            ui.label(egui::RichText::new(format!("Карта собрана{mb}.")).color(theme::AXIS[1]));
+            if let Some(p) = &st.pak {
+                if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
+                    ui.label(theme::faint("Файлы карты не менялись — упаковка взята из прошлой сборки."));
+                }
+            }
+            if f.get("installed").and_then(|x| x.as_str()).is_some() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("В игре: консоль →  map {map}"));
+                    if ui.small_button("Копировать").clicked() {
+                        copy = Some(format!("map {map}"));
+                    }
+                });
+            } else {
+                ui.label(theme::faint(format!("Не положена в игру: {}", f.get("out").and_then(|x| x.as_str()).unwrap_or(""))));
+            }
+            if let Some(l) = &job.launched {
+                ui.label(theme::dim(l));
+            }
+        }
+        if !running && !ok && st.error.is_none() && !st.cancelled {
+            ui.colored_label(theme::ERROR, "Сборка оборвалась без объяснения — последние строки журнала ниже.");
+        }
+        egui::CollapsingHeader::new(theme::dim("Журнал")).default_open(!running && !ok && st.error.is_none()).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
+                for l in st.lines.iter().rev().take(200).rev() {
+                    ui.label(egui::RichText::new(l).size(12.0).color(theme::TEXT_DIM));
+                }
+            });
+            if let Some(log) = st.current.as_deref().and_then(|s| if matches!(s, "vbsp" | "vvis" | "vrad") { Some(s) } else { None }) {
+                if ui.small_button(format!("Открыть журнал {log}")).clicked() {
+                    open_log = Some(log.to_string());
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if running {
+                if ui.button("Отменить").clicked() {
+                    cancel = true;
+                }
+            } else {
+                if ui.button("Закрыть").clicked() {
+                    close = true;
+                }
+                if ui.button("Собрать ещё раз").clicked() {
+                    open_dialog();
+                    close = true;
+                }
+            }
+        });
+    });
+    drop(st);
+    if let Some(c) = copy {
+        ctx.copy_text(c);
+        b.copied = Some(Instant::now());
+    }
+    for j in jumps {
+        push(actions, j);
+    }
+    if let Some(stage) = open_log {
+        push(actions, json!({"cmd": "compile", "op": "status"}));
+        let dir = std::env::var_os("WF_OUT_DIR").map(PathBuf::from);
+        if let Some(d) = dir.or_else(|| Some(PathBuf::from("C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/out"))) {
+            let d = if b.job.as_ref().is_some_and(|j| j.mode == "area") { d.join("area") } else { d };
+            let _ = Command::new("notepad").arg(d.join(format!("{stage}.log"))).spawn();
+        }
+    }
+    if cancel {
+        if let Some(j) = b.job.as_ref() {
+            j.state.lock().unwrap().cancelled = true;
+            kill_tree(j.pid);
+        }
+    }
+    if close || !open {
+        b.show_job = false;
+        if close {
+            b.job = None;
+        }
+    }
+}

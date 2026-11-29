@@ -512,20 +512,35 @@ impl Brushes {
         self.terrain.clone()
     }
 
-    /// Height of the ground (terrain, then other brushes) under a Source point, looking down from `top`.
-    fn ground_z(&self, x: f64, y: f64, top: f64, skip: &HashSet<u64>) -> Option<f64> {
-        let mut best: Option<f64> = None;
+    /// Height of the ground (terrain or other brushes) under a Source point, probing down from `from`. A start
+    /// point inside a hill (terrain is the first surface above it within `reach`) gives the hill's surface.
+    fn ground_z(&self, x: f64, y: f64, from: f64, reach: f64, skip: &HashSet<u64>) -> Option<f64> {
+        let o = Vec3::from_array(to_bevy32([x as f32, y as f32, from as f32]));
         if let Some(t) = &self.terrain {
-            let o = Vec3::from_array(to_bevy32([x as f32, y as f32, top as f32]));
-            if let Some(h) = t.ray(o, Vec3::NEG_Y, 1e6) {
-                best = Some(top - h.t as f64);
+            if let Some(up) = t.ray(o, Vec3::Y, reach as f32) {
+                let other = self.ray([x, y, from], [0.0, 0.0, 1.0], skip, false).map(|h| h.1).unwrap_or(f64::MAX);
+                if up.t as f64 <= other + 0.5 {
+                    return Some(from + up.t as f64);
+                }
             }
         }
-        if let Some((_, t)) = self.ray([x, y, top], [0.0, 0.0, -1.0], skip, false) {
-            let z = top - t;
+        let mut best: Option<f64> = None;
+        if let Some(t) = &self.terrain {
+            if let Some(h) = t.ray(o, Vec3::NEG_Y, 1e6) {
+                best = Some(from - h.t as f64);
+            }
+        }
+        if let Some((_, t)) = self.ray([x, y, from], [0.0, 0.0, -1.0], skip, false) {
+            let z = from - t;
             best = Some(best.map_or(z, |b: f64| b.max(z)));
         }
         best
+    }
+
+    /// Where the ground probe for a brush selection starts above its bottom, and how far up a buried bottom looks.
+    fn probe_from(lo: [f64; 3], hi: [f64; 3]) -> (f64, f64) {
+        let h = hi[2] - lo[2];
+        (lo[2] + crate::ground::lift_for(h as f32) as f64, h.max(64.0))
     }
 
     /// Bottom of the brushes against the ground under their lowest layer.
@@ -533,7 +548,7 @@ impl Brushes {
         let (lo, hi) = self.bounds(ids)?;
         let bottom = lo[2];
         let skip: HashSet<u64> = ids.iter().copied().collect();
-        let top = hi[2].max(bottom + 256.0) + 64.0;
+        let (from, reach) = Self::probe_from(lo, hi);
         let mut diffs = Vec::new();
         for id in ids {
             let i = &self.info[id];
@@ -544,7 +559,7 @@ impl Brushes {
                 for fy in [0.1, 0.5, 0.9] {
                     let x = i.geo.lo[0] + (i.geo.hi[0] - i.geo.lo[0]) * fx;
                     let y = i.geo.lo[1] + (i.geo.hi[1] - i.geo.lo[1]) * fy;
-                    if let Some(g) = self.ground_z(x, y, top, &skip) {
+                    if let Some(g) = self.ground_z(x, y, from, reach, &skip) {
                         diffs.push(bottom - g);
                     }
                 }
@@ -1401,7 +1416,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let b = world.resource::<Brushes>();
                 let (lo, hi) = b.bounds(&ids).ok_or("no brushes selected")?;
                 let skip: HashSet<u64> = ids.iter().copied().collect();
-                let top = hi[2].max(lo[2] + 256.0) + 64.0;
+                let (from, reach) = Brushes::probe_from(lo, hi);
                 let mut g = f64::MIN;
                 for id in &ids {
                     let i = &b.info[id];
@@ -1412,7 +1427,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         for fy in [0.1, 0.5, 0.9] {
                             let x = i.geo.lo[0] + (i.geo.hi[0] - i.geo.lo[0]) * fx;
                             let y = i.geo.lo[1] + (i.geo.hi[1] - i.geo.lo[1]) * fy;
-                            if let Some(z) = b.ground_z(x, y, top, &skip) {
+                            if let Some(z) = b.ground_z(x, y, from, reach, &skip) {
                                 g = g.max(z);
                             }
                         }

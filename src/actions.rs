@@ -953,6 +953,10 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
         v["layer"] = json!(l.code());
     }
     v["mine"] = json!(ents.mine.contains(&id));
+    if let Some(p) = ents.pick.get(&id) {
+        let (a, b) = (to_source(p.lo), to_source(p.hi));
+        v["box"] = json!([[a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])], [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]]);
+    }
     if let Some(g) = world.get_resource::<tools::Groups>().and_then(|g| g.of.get(&id).copied()) {
         v["group"] = json!(g);
     }

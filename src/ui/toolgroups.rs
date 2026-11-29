@@ -92,6 +92,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольцо вокруг вещи; Ctrl — по 15°", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),

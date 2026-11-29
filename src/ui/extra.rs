@@ -118,9 +118,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolFigure => u.tool = Tool::Figure,
         Cmd::ToolFaces => u.tool = Tool::Faces,
         Cmd::ToolTerrain => u.tool = Tool::Terrain,
-        Cmd::ToolScatter | Cmd::ToolPlace => {
+        Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
+            } else if c == Cmd::ToolFoliage {
+                u.tool = Tool::Foliage;
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;

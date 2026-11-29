@@ -343,3 +343,20 @@ Each was reproduced first; each check fails on the code before the fix.
   - t3n: the partly-empty rectangle asks, Esc keeps the drawing on.
 - «Красить» question: the square that the answer changes is outlined on the ground while it is up.
   Report `ask_square`; t5p checks it against the face.
+- t7s: the blur/smooth strokes get an explicit time (24 steps of 200 ms). Their old 5-frame steps were
+  calibrated on a slower frame rate. In ms at 83 ms a step the stroke was too short for the 0.6 threshold
+  (11.19 -> 7.31). With 200 ms: blur 11.21 -> 5.75, top 85 -> 65; smooth 10.57 -> 1.11, top 81 -> 16.
+- t5p with ms strokes on the integration exe (133297e + input.rs): the alpha check passes (5 vertices
+  below 200). Its one failure, `ask_square`, is new in 6d81ec8, so that exe cannot pass it.
+
+## State at 2026-11-30 03:45
+
+- Done and committed: everything above, up to 6d81ec8 plus the t7s timing commit. Batch 4 (a65118d)
+  has 6d81ec8. On the tip, all ALL OK: t1, t2, t3, t3n, t4w, t5p, t5a, t7s, t8p, t9r; cargo test 73.
+- In progress: nothing.
+- Next, in this order:
+  1. «Красить» before any hover: show the picture+name swatches as «Авто-краска» does, not
+     file-name chips (wf-ux, integration 312eeea, ux_walk.py stage 5).
+  2. «Авто-краска» click that writes nothing (ground already matches): say «здесь уже так» on the card
+     (wf-ux repro: near place:baggage_o0 after raise/smooth).
+  3. The rest of the UE5-style list from the lead, after «Тропа».

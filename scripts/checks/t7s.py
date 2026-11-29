@@ -212,7 +212,8 @@ try:
     def wear(p, brush):
         top, r0 = rough_hill(p)
         e.click(f'terrain:brush:{brush}')
-        n = stroke([(p[0] - 40, p[1]), (p[0] + 40, p[1]), (p[0] - 40, p[1])], hold=5)
+        # 24 steps of 200 ms: a stroke of about five seconds, whatever the frame rate
+        n = stroke([(p[0] - 40, p[1]), (p[0] + 40, p[1]), (p[0] - 40, p[1])], hold=12)
         save(e)
         g = verts(VMF)
         return n, r0, rough(g, *p, 150), top, sum(v[2] for v in near(g, *p, 64)) / len(near(g, *p, 64))

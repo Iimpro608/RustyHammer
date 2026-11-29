@@ -15,6 +15,7 @@ mod files_win;
 mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
+mod toolgroups;
 mod windows;
 
 pub use extra::ui_command;
@@ -138,7 +139,7 @@ pub struct UiState {
     more_open: bool,
     was_placing: bool,
     /// Tool strip sections folded in the full layout.
-    strip_closed: HashSet<&'static str>,
+    pub(crate) tg: toolgroups::Groups,
     help: bool,
     confirm_exit: bool,
     light_color: [u8; 3],
@@ -206,7 +207,7 @@ impl UiState {
             simple: true,
             more_open: false,
             was_placing: false,
-            strip_closed: HashSet::new(),
+            tg: Default::default(),
             help: help_first_time(),
             confirm_exit: false,
             light_color: [255, 200, 140],
@@ -580,7 +581,7 @@ fn hotkeys(
             ui.settings_open = false;
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
-        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces) {
+        } else if !matches!(ui.tool, Tool::Select) {
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -588,6 +589,8 @@ fn hotkeys(
             ui.help = false;
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
+        } else if ui.tg.open.is_some() {
+            ui.tg.open = None;
         }
         return;
     }
@@ -1701,56 +1704,50 @@ fn ui_system(
             let t = u.tool.clone();
             let set = &u.icons;
             let mut pick = None;
-            let mut to_catalog = false;
+            let to_catalog = false;
+            let mut run: Vec<Cmd> = Vec::new();
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 10] = [
-                (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
-                (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
-                (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
-                (Icon::ToolFaces, "Грани", tip(Cmd::ToolFaces, "Материал и текстура граней; Alt — пипетка"), Tool::Faces, ready),
-                (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа"), Tool::Place(String::new()), true),
-                (Icon::Light, "Свет", tip(Cmd::ToolLight, ""), Tool::Light, ready),
-                (Icon::Scatter, "Рассыпать", tip(Cmd::ToolScatter, "Кисть кладёт модели по земле; Ctrl+колесо — размер"), Tool::Scatter, ready),
-                (Icon::Erase, "Стереть", tip(Cmd::ToolErase, "Кисть убирает вещи выбранных видов"), Tool::Erase, ready),
-                (Icon::Measure, "Линейка", tip(Cmd::ToolMeasure, ""), Tool::Measure, ready),
-                (Icon::Figure, "Фигура", tip(Cmd::ToolFigure, "72 единицы"), Tool::Figure, ready),
-            ];
             let same = |a: &Tool| match (a, &t) {
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
+            u.tg.follow(&t);
+            if let Some(g) = u.tg.req.take() {
+                u.tg.press(g, &mut run);
+            }
+            let groups: Vec<toolgroups::Group> = toolgroups::Group::ALL.into_iter().filter(|g| toolgroups::of(*g).next().is_some()).collect();
             // a short window or a large interface: the tiles shrink, down to icons only, so that Save and
             // Build stay on screen instead of scrolling away
             let tiles = if simple {
-                3 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
+                1 + groups.len() + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                [("edit", 5), ("world", 3), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
+                1 + groups.len() + 4
             };
-            let fixed = if simple { 2.0 * 9.0 + 4.0 } else { 3.0 * 20.0 + 2.0 * 9.0 + 4.0 };
+            let fixed = 2.0 * 9.0 + 4.0;
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;
             let h = fit.min(if simple { 58.0 } else { 50.0 }).max(30.0).floor();
-            let mut run: Vec<Cmd> = Vec::new();
-            let mut fold: Option<&'static str> = None;
             // Undo, Save and Build below always keep their place; the tools above scroll when they do not fit
             let bottom_h = (4 + simple as usize) as f32 * (h + 2.0) + if simple { 3.0 } else { 2.0 } * 9.0 + 4.0;
             let tools_h = (ui.available_height() - bottom_h).max(h);
             egui::ScrollArea::vertical().id_salt("strip_tools").max_height(tools_h).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                if simple {
-                    let simple_tools = [
-                        (Icon::Move, "Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — поднять, Ctrl — по сетке"), Tool::Select),
-                        (Icon::Rotate, "Повернуть", tip(Cmd::ToolRotate, "Тяните кольцо вокруг вещи; Ctrl — по 15°"), Tool::Rotate),
-                        (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа и щёлкайте по земле"), Tool::Place(String::new())),
-                    ];
-                    for (icon, label, tip, tool) in simple_tools {
-                        if theme::tool_tile_sized(ui, set, icon, label, &tip, same(&tool), true, h) {
-                            match tool {
-                                Tool::Place(_) => to_catalog = true,
-                                other => pick = Some(other),
-                            }
-                        }
+                let (label, tip) = if simple {
+                    ("Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — по сетке"))
+                } else {
+                    ("Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"))
+                };
+                if theme::tool_tile_sized(ui, set, if simple { Icon::Move } else { Icon::Select }, label, &tip, t == Tool::Select, true, h) {
+                    pick = Some(Tool::Select);
+                }
+                theme::rule(ui);
+                for g in &groups {
+                    if toolgroups::tile(ui, &mut u.tg, set, *g, st, h) {
+                        u.tg.press(*g, &mut run);
                     }
+                }
+                if simple {
+                    theme::rule(ui);
                     if theme::tool_tile_sized(ui, set, Icon::Delete, "Удалить", &cmds::tip(Cmd::Delete, st), false, has_sel || brush_count > 0, h) {
                         run.push(Cmd::Delete);
                     }
@@ -1760,35 +1757,6 @@ fn ui_system(
                         let active = more::tool_of(d.cmd).is_some_and(|tl| same(&tl));
                         if theme::tool_tile_sized(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, true, h) {
                             run.push(d.cmd);
-                        }
-                    }
-                } else {
-                    for (key, title, range) in [("edit", "Правка", 0..5), ("world", "Мир", 5..8), ("measure", "Мерить", 8..10)] {
-                        let closed = u.strip_closed.contains(key);
-                        let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
-                        theme::mark(ui.ctx(), format!("strip:{key}"), hr);
-                        let col = if hresp.hovered() { theme::TEXT } else { theme::TEXT_FAINT };
-                        let c = egui::pos2(hr.left() + 12.0, hr.center().y);
-                        let tri = if closed { vec![c + egui::vec2(-2.5, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.5, 4.0)] } else { vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 3.0)] };
-                        ui.painter().add(egui::Shape::convex_polygon(tri, col, egui::Stroke::NONE));
-                        ui.painter().text(egui::pos2(hr.left() + 20.0, hr.center().y), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(10.5), col);
-                        if hresp.on_hover_text(if closed { "Развернуть" } else { "Свернуть" }).clicked() {
-                            fold = Some(key);
-                        }
-                        if closed {
-                            continue;
-                        }
-                        for (icon, label, tip, tool, on) in tools[range].iter().cloned() {
-                            if theme::tool_tile_sized(ui, set, icon, label, &tip, same(&tool), on, h) {
-                                match tool {
-                                    Tool::Place(_) => to_catalog = true,
-                                    Tool::Scatter => {
-                                        to_catalog = true;
-                                        pick = Some(Tool::Scatter);
-                                    }
-                                    other => pick = Some(other),
-                                }
-                            }
                         }
                     }
                 }
@@ -1830,11 +1798,6 @@ fn ui_system(
             if more_click {
                 u.more_open = !u.more_open;
             }
-            if let Some(k) = fold {
-                if !u.strip_closed.remove(k) {
-                    u.strip_closed.insert(k);
-                }
-            }
             u.extra.cmds.extend(run);
             if let Some(t) = pick {
                 u.tool = t;
@@ -1847,6 +1810,12 @@ fn ui_system(
     });
 
     u.extra.marks.insert("tools", tools_r.response.rect);
+    theme::mark(&ctx, "strip", tools_r.response.rect);
+    {
+        let mut run = Vec::new();
+        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, tools_r.response.rect, simple, ready, &settings, &mut run);
+        u.extra.cmds.extend(run);
+    }
 
     // right panel
     let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {

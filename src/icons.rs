@@ -34,6 +34,10 @@ icon_table! {
     Erase "tool_erase" 24 "Стереть: кисть убирает вещи выбранных видов";
     Measure "tool_measure" 24 "Линейка: расстояние и высота";
     Figure "tool_figure" 24 "Фигура игрока 72 единицы";
+    GroupThings "grp_things" 24 "Группа «Вещи»: поставить, вращать, рассыпать, стереть";
+    GroupBuild "grp_build" 24 "Группа «Строить»: стены, комнаты, грани";
+    GroupGround "grp_ground" 24 "Группа «Земля»: рельеф и вода";
+    GroupLight "grp_light" 24 "Группа «Свет»: источники и свет как в игре";
     // actions: tool strip, card toolbar, menus
     Ground "act_ground" 18 "Поставить на землю";
     Align "act_align" 18 "Встать по склону земли";

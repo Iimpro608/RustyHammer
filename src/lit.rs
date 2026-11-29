@@ -255,6 +255,7 @@ fn bar(
     mut icons: Local<Option<crate::icons::IconSet>>,
     ed: Option<Res<crate::editor::Editor>>,
     settings: Res<crate::settings::Settings>,
+    mut uis: Option<ResMut<crate::ui::UiState>>,
 ) -> Result {
     use crate::icons::Icon;
     use crate::ui::theme;
@@ -262,17 +263,21 @@ fn bar(
     if ed.is_none() {
         return Ok(());
     }
-    // the simple layout turns game light on from «Ещё»; the bar shows only while it is on, to go back
-    if settings.simple && lit.mode == Mode::Flat && lit.want.is_none() && !eyes.on && !listen.open {
+    // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
+    // player's eyes or listening is on, so there is always a way back
+    let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
+    let Some(at) = uis.as_mut().and_then(|u| {
+        u.tg.light_pin = pin;
+        u.tg.light_at
+    }) else {
         return Ok(());
-    }
+    };
     let ctx = contexts.ctx_mut()?.clone();
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
-    let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("light_bar"))
         .order(egui::Order::Middle)
-        .pivot(egui::Align2::CENTER_BOTTOM)
-        .fixed_pos(screen.center_bottom() + egui::vec2(0.0, -36.0))
+        .fixed_pos(at)
+        .constrain_to(crate::ui::theme::work_rect())
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.horizontal(|ui| {

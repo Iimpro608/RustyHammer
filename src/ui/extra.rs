@@ -598,19 +598,21 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(Action::Goto { x: s[0], y: s[1], height: Some(160.0) });
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Measure), "Линейка отсюда", "", true) {
+                    // the ruler, light, figure and bookmarks are tools of the full layout and of «Ещё»
+                    let full = !set_ref.simple;
+                    if full && item(ui, icons, Some(Icon::Measure), "Линейка отсюда", "", true) {
                         measure_from = Some(p);
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Light), "Свет здесь", "", true) {
+                    if full && item(ui, icons, Some(Icon::Light), "Свет здесь", "", true) {
                         light_at = Some(p);
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Figure), "Фигура игрока здесь", "", true) {
+                    if full && item(ui, icons, Some(Icon::Figure), "Фигура игрока здесь", "", true) {
                         push.push(Action::Figure { pos: Some(s), clear: false });
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
+                    if full && item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
                         out.push(Cmd::Bookmark);
                         bookmark = true;
                         close = true;

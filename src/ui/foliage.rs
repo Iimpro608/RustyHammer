@@ -249,7 +249,7 @@ impl PopUi {
 
 fn set_name(key: &str, presets: &[crate::foliage::Preset]) -> String {
     match key.strip_prefix("kit:") {
-        Some(k) => k.to_string(),
+        Some(k) => crate::names::capital(k),
         None => presets.iter().find(|p| p.key == key).map(|p| p.label.to_string()).unwrap_or_else(|| key.to_string()),
     }
 }

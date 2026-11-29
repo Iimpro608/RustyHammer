@@ -293,7 +293,7 @@ fn bar(
                                 let tip = match (n, moon) {
                                     (0, false) => "Без теней: быстрее всего".to_string(),
                                     (0, true) => "Тени от луны".to_string(),
-                                    (n, _) => format!("Тени от луны и от {n} ближних источников"),
+                                    (n, _) => format!("Тени от луны и от {n} {}", crate::names::plural(*n, "ближнего источника", "ближних источников", "ближних источников")),
                                 };
                                 if ui.selectable_label(k == q, *name).on_hover_text(tip).clicked() {
                                     lit.quality = k;
@@ -1015,7 +1015,7 @@ impl Lit {
 pub fn status(l: &Lit) -> String {
     match l.mode {
         Mode::Flat => String::new(),
-        Mode::Fast => format!("{} источников света, без отражённого света: в домах темнее, чем после сборки", l.lights.len()),
+        Mode::Fast => format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников")),
         Mode::Baked => {
             if let Some(e) = &l.error {
                 return e.clone();

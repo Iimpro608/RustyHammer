@@ -222,9 +222,20 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
         }
     }
     if let Some(l) = label {
-        let max = ((size.x - 10.0) / 6.2) as usize;
-        let short: String = if l.chars().count() > max { l.chars().take(max.saturating_sub(1)).collect::<String>() + "…" } else { l.to_string() };
-        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 13.0), egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(11.5), if selected { TEXT } else { Color32::from_gray(205) });
+        // «бочка · barrel_1_oc»: the kind on the first line, the file name that tells copies apart under it
+        let (top, under) = match l.split_once(" · ") {
+            Some((a, b)) => (a, Some(b)),
+            None => (l, None),
+        };
+        let w = size.x - 8.0;
+        let col = if selected { TEXT } else { Color32::from_gray(205) };
+        let y = if under.is_some() { rect.bottom() - 24.0 } else { rect.bottom() - 15.0 };
+        let g = elided(ui, top, 11.5, w, col);
+        ui.painter().galley(egui::pos2(rect.center().x - g.size().x / 2.0, y - g.size().y / 2.0), g, col);
+        if let Some(b) = under {
+            let g = elided(ui, b, 10.5, w, TEXT_DIM);
+            ui.painter().galley(egui::pos2(rect.center().x - g.size().x / 2.0, rect.bottom() - 10.0 - g.size().y / 2.0), g, TEXT_DIM);
+        }
     }
     if fav {
         icons::paint(ui.painter(), Rect::from_center_size(img.right_top() + vec2(-9.0, 9.0), vec2(12.0, 12.0)), Icon::Favorite, ACCENT, set);
@@ -236,6 +247,27 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
         ui.painter().galley(br.min + vec2(4.0, 1.5), g, TEXT);
     }
     resp
+}
+
+/// One line of text cut with «…» to fit `w` points, by measured width.
+fn elided(ui: &egui::Ui, s: &str, size: f32, w: f32, col: Color32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(size);
+    let g = ui.painter().layout_no_wrap(s.to_string(), font.clone(), col);
+    if g.size().x <= w {
+        return g;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let t: String = chars[..mid].iter().collect::<String>() + "…";
+        if ui.painter().layout_no_wrap(t, font.clone(), col).size().x <= w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    ui.painter().layout_no_wrap(chars[..lo].iter().collect::<String>() + "…", font, col)
 }
 
 /// Tooltip body of a catalogue model: name, file, tags.
@@ -257,7 +289,7 @@ fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet,
     }
     if let Some(a) = cat.tags.get(path) {
         if !a.surfaceprop.is_empty() {
-            ui.label(theme::faint(format!("$surfaceprop {}", a.surfaceprop)));
+            ui.label(theme::faint(format!("материал (звук шагов и ударов): {}", surface_ru(&a.surfaceprop))));
         }
     }
     ui.label(theme::faint(action));
@@ -525,7 +557,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     }
     let scatter = u.tool == Tool::Scatter;
     ui.horizontal(|ui| {
-        ui.label(theme::dim(format!("{} моделей", u.browser.cat_rows.len())));
+        ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
         if scatter {
             ui.label(theme::faint("щелчок — в кисть или из неё"));
         }
@@ -665,11 +697,13 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
 
 fn grid_dims(ui: &egui::Ui, view: View) -> (egui::Vec2, usize) {
     let cell = match view {
-        View::Large => vec2(104.0, 126.0),
+        View::Large => vec2(104.0, 134.0),
         View::Small => vec2(60.0, 60.0),
         View::Rows => vec2(ui.available_width(), 40.0),
     };
     let cols = ((ui.available_width() + 4.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
+    // large tiles share the leftover width so their captions get it
+    let cell = if view == View::Large { vec2(((ui.available_width() + 4.0) / cols as f32 - 4.0).floor(), cell.y + (((ui.available_width() + 4.0) / cols as f32 - 4.0).floor() - cell.x)) } else { cell };
     (cell, cols)
 }
 
@@ -811,7 +845,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
     if let Some(e) = &u.browser.expr_error {
         ui.colored_label(theme::WARN, format!("Условие не понято: {e}"));
     }
-    ui.label(theme::dim(format!("{} видов, {} штук", u.browser.map_rows.len(), total)));
+    ui.label(theme::dim(format!("{}, {}", crate::names::count(u.browser.map_rows.len(), "вид", "вида", "видов"), crate::names::count(total, "штука", "штуки", "штук"))));
     let mut where_ids: Option<Vec<u64>> = None;
     let set = &u.icons;
     let mut select: Option<(Vec<u64>, bool)> = None;
@@ -1020,7 +1054,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
                         info.push(format!("по имени: {}", a.noun));
                     }
                     if !a.surfaceprop.is_empty() {
-                        info.push(format!("$surfaceprop {}", a.surfaceprop));
+                        info.push(format!("материал: {}", surface_ru(&a.surfaceprop)));
                     }
                     if a.skins > 1 {
                         info.push(format!("окрасок {}", a.skins));
@@ -1104,4 +1138,19 @@ pub fn kit_window(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, c
         u.browser.kit_for = None;
         u.browser.kit_new.clear();
     }
+}
+
+/// Source surface properties in words; an unknown one is shown as written.
+fn surface_ru(s: &str) -> String {
+    let l = s.to_ascii_lowercase();
+    const WORDS: &[(&str, &str)] = &[
+        ("default", "обычный"), ("wood", "дерево"), ("metal", "металл"), ("chain", "металл"), ("grate", "металл"),
+        ("concrete", "бетон"), ("brick", "кирпич"), ("rock", "камень"), ("stone", "камень"), ("boulder", "камень"),
+        ("gravel", "гравий"), ("dirt", "земля"), ("mud", "грязь"), ("sand", "песок"), ("grass", "трава"),
+        ("foliage", "листва"), ("glass", "стекло"), ("ice", "лёд"), ("snow", "снег"), ("plastic", "пластик"),
+        ("rubber", "резина"), ("carpet", "ткань"), ("cloth", "ткань"), ("fabric", "ткань"), ("paper", "бумага"),
+        ("cardboard", "картон"), ("flesh", "плоть"), ("bone", "кость"), ("tile", "плитка"), ("ceramic", "керамика"),
+        ("pottery", "глина"), ("porcelain", "фарфор"), ("water", "вода"), ("slime", "слизь"), ("hay", "сено"),
+    ];
+    WORDS.iter().find(|(en, _)| l.contains(en)).map_or_else(|| s.to_string(), |(_, ru)| (*ru).to_string())
 }

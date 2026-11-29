@@ -1,6 +1,31 @@
 //! Human names for entity classes and keys, and the one-line title of an entity.
 
 use crate::doc::Ent;
+
+/// The Russian form of a noun after a number: 1 модель, 2 модели, 5 моделей, 21 модель, 11 моделей.
+pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let (d, h) = (n % 10, n % 100);
+    if d == 1 && h != 11 {
+        one
+    } else if (2..=4).contains(&d) && !(12..=14).contains(&h) {
+        few
+    } else {
+        many
+    }
+}
+
+/// A number for reading: at most `places` decimals, no trailing zeros, a decimal comma (12,5 · 3 · 0,25).
+pub fn num(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+    let s = if s == "-0" { "0".to_string() } else { s };
+    s.replace('.', ",")
+}
+
+/// A number with its noun: `count(3, "модель", "модели", "моделей")` is «3 модели».
+pub fn count(n: usize, one: &str, few: &str, many: &str) -> String {
+    format!("{n} {}", plural(n, one, few, many))
+}
 use crate::icons::Icon;
 
 /// Russian name of a class, or the class itself when it has none.
@@ -186,4 +211,25 @@ pub fn key_ru(key: &str) -> Option<&'static str> {
         "wf_edit" => "Правка владельца",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod plural_tests {
+    use super::count;
+
+    #[test]
+    fn forms() {
+        let f = |n| count(n, "модель", "модели", "моделей");
+        assert_eq!(f(1), "1 модель");
+        assert_eq!(f(3), "3 модели");
+        assert_eq!(f(5), "5 моделей");
+        assert_eq!(f(11), "11 моделей");
+        assert_eq!(f(12), "12 моделей");
+        assert_eq!(f(21), "21 модель");
+        assert_eq!(f(104), "104 модели");
+        assert_eq!(f(0), "0 моделей");
+        assert_eq!(super::num(123.40000152, 0), "123");
+        assert_eq!(super::num(1.5049999, 2), "1,5");
+        assert_eq!(super::num(-0.001, 2), "0");
+    }
 }

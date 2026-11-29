@@ -1388,7 +1388,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(json!({"deleted": n, "carried_deleted": ents.len()}))
         }
         "hide" => {
-            let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+            let ids: Vec<u64> = match &r.ids {
+                Some(v) => v.iter().copied().filter(|id| world.resource::<Brushes>().info.contains_key(id)).collect(),
+                None => world.resource::<BrushSel>().ids.iter().copied().collect(),
+            };
             {
                 let mut b = world.resource_mut::<Brushes>();
                 b.hidden.extend(ids.iter().copied());
@@ -1402,6 +1405,21 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, vec![], false, None, None);
             refresh_boxes(world);
             Ok(json!({"hidden": world.resource::<Brushes>().hidden.len()}))
+        }
+        "show" => {
+            let want = r.ids.clone().unwrap_or_default();
+            let ids: Vec<u64> = {
+                let mut b = world.resource_mut::<Brushes>();
+                let ids: Vec<u64> = want.into_iter().filter(|id| b.hidden.remove(id)).collect();
+                b.bvh_dirty = true;
+                b.rev += 1;
+                ids
+            };
+            for id in &ids {
+                respawn(world, *id);
+            }
+            refresh_boxes(world);
+            Ok(json!({"shown": ids.len()}))
         }
         "show_all" => {
             let ids: Vec<u64> = world.resource_mut::<Brushes>().hidden.drain().collect();
@@ -1754,7 +1772,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if theme::icon_button(ui, set, Icon::Ground, "Поставить на землю по нижней грани", false, true).clicked() {
             actions.push(req("ground"));
         }
-        if theme::icon_button(ui, set, Icon::Hide, "Скрыть в редакторе", false, true).clicked() {
+        if theme::icon_button(ui, set, Icon::Hide, crate::ui::hidden_tip(), false, true).clicked() {
             actions.push(req("hide"));
         }
         if theme::icon_button(ui, set, Icon::Delete, "Удалить", false, true).clicked() {

@@ -218,6 +218,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         ui.add_space(6.0);
         let editing = b.kind == Kind::Edit;
         if editing {
+            if let (None, Some((_, why))) = (&b.sel, b.plain.clone()) {
+                ui.label(egui::RichText::new("Простой брусок").size(14.0).strong());
+                let r = ui.add_enabled(why.is_none(), egui::Button::new("Считать стеной")).on_hover_text("Брусок станет стеной «Строить»: с маркерами, проёмами и стыками");
+                theme::mark(ui.ctx(), "build:adopt", r.rect);
+                if r.clicked() {
+                    b.adopt = true;
+                }
+                if let Some(w) = why {
+                    ui.label(theme::faint(format!("Нельзя: {w}.")));
+                }
+                return;
+            }
             let Some(s) = b.sel.clone() else {
                 ui.label(theme::faint("Щёлкните по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, Ctrl+Z отменяет."));
                 return;
@@ -276,6 +288,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             let r = ui.add_enabled(has, egui::Checkbox::new(&mut b.op_leaf, "Со створкой")).on_hover_text("Модель двери, ставня или створки ворот; проём берёт её размер");
             theme::mark(ui.ctx(), "build:op_leaf", r.rect);
             ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
+            ui.label(theme::faint("Над полом или потолком — люк: «Ширина» поперёк, «Высота» вдоль. Лестница на этаж прорезает потолок над собой сама."));
         }
         let walls = matches!(view, Kind::Wall | Kind::Room);
         if view == Kind::Roof {

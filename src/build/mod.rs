@@ -217,6 +217,9 @@ pub struct BuildUi {
     pub sel: Option<edit::Sel>,
     pub egrab: Option<edit::EGrab>,
     pub ehandles: Vec<(String, Option<[f32; 2]>)>,
+    /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
+    pub plain: Option<(u64, Option<String>)>,
+    pub adopt: bool,
     sel_press: Option<Vec2>,
     rmb_press: Option<Vec2>,
     ghost_key: String,
@@ -279,6 +282,8 @@ impl Default for BuildUi {
             sel: None,
             egrab: None,
             ehandles: Vec::new(),
+            plain: None,
+            adopt: false,
             sel_press: None,
             rmb_press: None,
             ghost_key: String::new(),
@@ -294,7 +299,7 @@ impl BuildUi {
             self.ghost_key.clear();
             return true;
         }
-        self.draw.take().is_some() || self.sel.take().is_some()
+        self.draw.take().is_some() || self.sel.take().is_some() || self.plain.take().is_some()
     }
 
     /// What the card shows: the picked part's kind in «Править».
@@ -364,6 +369,7 @@ fn tidy(world: &mut World) {
         u.egrab = None;
         u.ghost_key.clear();
     }
+    u.plain = None;
 }
 
 fn draw_lines(mut g: Gizmos<GhostGizmos>, l: Res<GhostLines>, u: Option<Res<crate::ui::UiState>>) {
@@ -452,6 +458,8 @@ pub struct Plan {
     pub add: Vec<(Built, Vec<Vec<SideSpec>>)>,
     /// How many of `add` are neighbours redrawn for their joints.
     pub neighbours: usize,
+    /// Plain brushes the plan replaces («Считать стеной»).
+    pub drop_solids: Vec<u64>,
 }
 
 fn touches(w: &Wall, o: &Wall) -> bool {
@@ -541,10 +549,14 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
                 geom::wall_sides(w, &cuts[k], offs[k])?
             }
             Part::Slab(s) => {
-                if !geom::is_convex_ccw(&s.poly) {
+                if !geom::is_convex_ccw(&s.poly) || !s.holes.iter().all(|h| geom::is_convex_ccw(h)) {
                     return Err("пол или потолок должен быть выпуклым".into());
                 }
-                vec![geom::slab_sides(&s.poly, s.z0, s.z1, &s.top, &s.bottom, &s.rim)]
+                let pieces = geom::slab_pieces(&s.poly, &s.holes);
+                if pieces.is_empty() {
+                    return Err("проём во весь пол".into());
+                }
+                pieces.iter().map(|p| geom::slab_sides(p, s.z0, s.z1, &s.top, &s.bottom, &s.rim)).collect()
             }
             Part::Roof(r) => roof::roof_brushes(r)?,
             Part::Stair(s) => site::stair_brushes(s)?,
@@ -553,7 +565,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
         out.push((b, sides));
     }
     let neighbours = out.len() - n_new;
-    Ok(Plan { remove, add: out, neighbours })
+    Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new() })
 }
 
 /// Writes a plan as one undo step. Returns the new entity ids.
@@ -570,6 +582,11 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
                         solids.push((*s, None, o.clone()));
                     }
                 }
+            }
+        }
+        for s in &p.drop_solids {
+            if let Some(o) = ed.doc.solid_owner(*s) {
+                solids.push((*s, None, o.clone()));
             }
         }
     }
@@ -829,7 +846,7 @@ fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
-        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
@@ -867,6 +884,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
                 "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
                 "sel": u.sel.as_ref().map(|s| json!({"ent": s.ent, "room": s.room, "view": s.view.code(), "label": s.label})),
+                "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
                 "card": {"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h},
@@ -917,6 +935,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     u.draw = None;
                     u.sel = None;
                     u.egrab = None;
+                    u.plain = None;
                 }
             }
             Ok(json!({"kind": u.kind.code(), "height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h}))
@@ -984,7 +1003,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -1000,6 +1019,8 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 (_, Some("found")) => "Фундамент",
                 ("move_opening", _) => "Сдвинуть проём",
                 ("remove_opening", _) => "Заделать проём",
+                ("hole", _) => "Люк",
+                ("remove_hole", _) => "Заделать люк",
                 ("move_wall", _) => "Сдвинуть стену",
                 (_, Some("ceiling")) => "Потолок",
                 _ => "Пол",
@@ -1042,6 +1063,18 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let n = p.neighbours;
             commit(world, label, p)?;
             Ok(json!({"removed": e, "neighbours": n}))
+        }
+        "adopt" => {
+            let sid = r.ent.ok_or("ent")?;
+            let w = edit::as_wall(world, sid)?;
+            let mut p = plan(&world.resource::<BuiltCache>().parts, &[], vec![Built { part: Part::Wall(w), group: None }])?;
+            p.drop_solids = vec![sid];
+            let ents = commit(world, "Считать стеной", p)?;
+            world.resource_mut::<BuildUi>().plain = None;
+            if let Some(e) = ents.first() {
+                edit::select(world, *e, false)?;
+            }
+            Ok(json!({"ent": ents.first()}))
         }
         "select" => {
             match r.ent {
@@ -1193,7 +1226,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     }
                 }
             }
-            let s = parts::Slab { kind: "found".into(), poly, z0, z1, top: u.stone_top.clone(), bottom: geom::NODRAW.into(), rim: u.stone.clone() };
+            let s = parts::Slab { kind: "found".into(), poly, z0, z1, top: u.stone_top.clone(), bottom: geom::NODRAW.into(), rim: u.stone.clone(), holes: vec![] };
             plan(parts, &[], vec![Built { part: Part::Slab(s), group: Some(room::next_group(parts)) }])
         }
         "stair" => {
@@ -1209,7 +1242,20 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let z1 = z0 + r.h.unwrap_or(u.rise);
             let bottom = if on.is_some() || u.level.is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
             let s = site::Stair { a, b, w, bottom, z0, z1, tread: u.fm.clone(), side: u.mats.edge.clone() };
-            plan(parts, &[], vec![Built { part: Part::Stair(s), group: None }])
+            // the ceilings and floors it rises through get a stairwell
+            let mut remove = Vec::new();
+            let mut add = vec![Built { part: Part::Stair(s.clone()), group: None }];
+            for f in parts {
+                if let Part::Slab(sl) = &f.built.part {
+                    if let Some(h) = site::stair_hole(&s, sl) {
+                        let mut n = sl.clone();
+                        n.holes.push(h);
+                        remove.push(f.ent);
+                        add.push(Built { part: Part::Slab(n), group: f.built.group.clone() });
+                    }
+                }
+            }
+            plan(parts, &remove, add)
         }
         "fence" => {
             let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
@@ -1278,6 +1324,24 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             }
             plan(parts, &remove, add)
+        }
+        "hole" | "remove_hole" => {
+            let e = r.ent.ok_or("ent")?;
+            let f = parts.iter().find(|f| f.ent == e).ok_or("нет такого пола")?;
+            let Part::Slab(sl) = &f.built.part else { return Err("это не пол и не потолок".into()) };
+            let mut sl = sl.clone();
+            if r.op == "hole" {
+                let h = hatch(&sl, r.at.ok_or("at")?, r.w.unwrap_or(u.op_w), r.h.unwrap_or(u.op_h));
+                hole_fits(&sl, &h)?;
+                sl.holes.push(h);
+            } else {
+                let i = r.idx.ok_or("idx")?;
+                if i >= sl.holes.len() {
+                    return Err("нет такого проёма".into());
+                }
+                sl.holes.remove(i);
+            }
+            plan(parts, &[e], vec![Built { part: Part::Slab(sl), group: f.built.group.clone() }])
         }
         "opening" | "move_opening" | "remove_opening" => {
             let e = r.ent.ok_or("ent")?;
@@ -1766,6 +1830,61 @@ fn wall_under(world: &World, ray: &Ray3d) -> Option<(u64, Wall, f64, f64)> {
     Some((best.1, best.2, best.3, best.4))
 }
 
+/// A hatch `w` across and `l` along, centred on `at`, square to the slab's longest edge (its corners
+/// are bevelled, so the first edge may be a bevel).
+fn hatch(s: &parts::Slab, at: V2, w: f64, l: f64) -> Vec<V2> {
+    let n = s.poly.len();
+    let e = (0..n).map(|i| sub2(s.poly[(i + 1) % n], s.poly[i])).max_by(|a, b| len2(*a).total_cmp(&len2(*b))).map(unit2).unwrap_or([1.0, 0.0]);
+    let n = geom::left(e);
+    let (hu, hv) = (l / 2.0, w / 2.0);
+    [(-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv)].iter().map(|(u, v)| add2(at, add2(mul2(e, *u), mul2(n, *v)))).collect()
+}
+
+/// A hatch must lie inside its slab, clear of its rim, and off the other holes.
+fn hole_fits(s: &parts::Slab, h: &[V2]) -> Result<(), String> {
+    let a = geom::overlap_area(h, h);
+    let inner = geom::inset(&s.poly, 2.0).ok_or("пол слишком мал")?;
+    if (geom::overlap_area(&inner, h) - a).abs() > 1.0 {
+        return Err("люк выходит за край".into());
+    }
+    if s.holes.iter().any(|o| geom::overlap_area(o, h) > 0.5) {
+        return Err("здесь уже есть проём".into());
+    }
+    Ok(())
+}
+
+/// The built floor or ceiling under the cursor, with the point where the ray meets its face (its top
+/// seen from above, its underside from below). Holes count as the slab, so one can be picked.
+fn slab_under(world: &World, ray: &Ray3d) -> Option<(u64, parts::Slab, V2, f64)> {
+    let (o, d) = ray_src(ray);
+    if d[2].abs() < 1e-9 {
+        return None;
+    }
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
+    let mut best: Option<(f64, &Found, &parts::Slab, V2)> = None;
+    for f in &world.resource::<BuiltCache>().parts {
+        let Part::Slab(s) = &f.built.part else { continue };
+        if s.kind == "found" || brushes.is_some_and(|b| f.solids.iter().all(|x| b.hidden.contains(x))) {
+            continue;
+        }
+        let t = ((if d[2] < 0.0 { s.z1 } else { s.z0 }) - o[2]) / d[2];
+        if t <= 0.0 || best.as_ref().is_some_and(|b| t >= b.0) {
+            continue;
+        }
+        let p = [o[0] + d[0] * t, o[1] + d[1] * t];
+        if room::inside(&s.poly, p) {
+            best = Some((t, f, s, p));
+        }
+    }
+    let (t, f, s, p) = best?;
+    if let Some((id, tb)) = brushes.and_then(|b| b.pick_ray(o, d)) {
+        if tb < t - 1.0 && !f.solids.contains(&id) {
+            return None;
+        }
+    }
+    Some((f.ent, s.clone(), p, t))
+}
+
 /// The opening of `w` at (u, z), by index.
 fn opening_at(w: &Wall, u: f64, z: f64) -> Option<usize> {
     w.openings.iter().position(|o| u >= o.u0() && u <= o.u1() && z >= w.base + o.z0 && z <= w.base + o.z0 + o.h)
@@ -1795,6 +1914,20 @@ fn opening_frame(world: &mut World, f: Frame) {
         _ => None,
     };
     let slide = world.resource::<BuildUi>().slide.clone();
+    // a floor or ceiling nearer than any wall: a hatch (also when looking through a hole at a wall)
+    let slab_first = slide.is_none()
+        && match (f.ray.filter(|_| !f.over_ui).and_then(|(_, r)| slab_under(world, &r).map(|x| (x.3, ray_src(&r)))), &hit) {
+            (Some((ts, (o, d))), Some((_, w, u, z))) => {
+                let q = add2(w.a, mul2(w.dir(), *u));
+                let tw = ((q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1] + (z - o[2]) * d[2]) / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                ts < tw
+            }
+            (Some(_), None) => true,
+            _ => false,
+        };
+    if slab_first && hatch_frame(world, &f) {
+        return;
+    }
     let (ow, oh, oz, oarch, oleaf, okind) = {
         let u = world.resource::<BuildUi>();
         let p = OPENINGS[u.op_kind.min(OPENINGS.len() - 1)];
@@ -1898,6 +2031,70 @@ fn opening_frame(world: &mut World, f: Frame) {
             world.resource_mut::<Actions>().push(Action::House(r));
         }
     }
+}
+
+/// «Проём» over a floor or ceiling: a hatch of the card's width (across) and height (along) where the
+/// cursor is; over a hole already there, Delete fills it in. False when no slab is under the cursor.
+fn hatch_frame(world: &mut World, f: &Frame) -> bool {
+    let Some((_, ray)) = f.ray.filter(|_| !f.over_ui) else { return false };
+    let Some((e, s, p, _)) = slab_under(world, &ray) else { return false };
+    let (ow, oh) = {
+        let u = world.resource::<BuildUi>();
+        (u.op_w, u.op_h)
+    };
+    let hole = s.holes.iter().position(|h| room::inside(h, p));
+    let at = [snap_along(p[0], f.grid, f.free), snap_along(p[1], f.grid, f.free)];
+    let req = hole.is_none().then(|| HouseReq { op: "hole".into(), ent: Some(e), at: Some(at), w: Some(ow), h: Some(oh), ..Default::default() });
+    let key = format!("hatch|{req:?}|{hole:?}|{e}|{}", world.resource::<BuiltCache>().rev);
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        match &req {
+            Some(r) => match op_plan(world, r) {
+                Ok(pl) => show_ghost_lines(world, &pl),
+                Err(err) => {
+                    clear_ghost(world);
+                    error = Some(err);
+                }
+            },
+            None => {
+                clear_ghost(world);
+                if let Some(h) = hole.and_then(|i| s.holes.get(i)) {
+                    let mut lines = Vec::new();
+                    for z in [s.z0 - 0.6, s.z1 + 0.6] {
+                        for k in 0..h.len() {
+                            let (a, b) = (h[k], h[(k + 1) % h.len()]);
+                            lines.push((Vec3::from_array(to_bevy([a[0], a[1], z])), Vec3::from_array(to_bevy([b[0], b[1], z]))));
+                        }
+                    }
+                    world.resource_mut::<GhostLines>().lines = lines;
+                }
+            }
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.hover_op = None;
+        u.readout = req.as_ref().map(|_| format!("люк {} × {}", fmt_len(ow), fmt_len(oh)));
+        u.hint = if hole.is_some() { "Delete — заделать люк".into() } else { "щелчок — люк здесь: «Ширина» поперёк, «Высота» вдоль · Esc — выйти".into() };
+    }
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    if keys.just_pressed(KeyCode::Delete) {
+        if let Some(i) = hole {
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "remove_hole".into(), ent: Some(e), idx: Some(i), ..Default::default() }));
+        }
+    }
+    if f.left_down {
+        let ok = world.resource::<BuildUi>().error.is_none();
+        world.resource_mut::<BuildUi>().place = req.filter(|_| ok);
+    }
+    if f.left_up {
+        if let Some(r) = world.resource_mut::<BuildUi>().place.take() {
+            world.resource_mut::<Actions>().push(Action::House(r));
+        }
+    }
+    true
 }
 
 /// Edges of an opening on both faces of its wall.

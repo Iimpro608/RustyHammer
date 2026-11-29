@@ -14,6 +14,7 @@ mod litbake;
 mod litcheck;
 mod litglow;
 mod brushedit;
+mod reshape;
 mod brushes;
 mod build;
 mod buildjob;
@@ -30,6 +31,7 @@ mod hidden;
 mod env;
 mod eyes;
 mod foliage;
+mod populate;
 mod listen;
 mod icons;
 mod input;
@@ -45,6 +47,8 @@ mod owner;
 mod perf;
 mod pick;
 mod plainbuild;
+mod bounds;
+mod heightmap;
 mod render;
 mod names;
 mod opt;
@@ -60,6 +64,8 @@ mod disp_make;
 mod disp_new;
 mod paint;
 mod autopaint;
+mod shapes;
+mod trail;
 mod texture;
 mod idle;
 mod tools;
@@ -68,6 +74,7 @@ mod vfs;
 mod work;
 mod world;
 mod world_ui;
+mod zones;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -501,9 +508,11 @@ fn main() {
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);
+    populate::add(&mut app);
     foliage::add(&mut app);
     listen::add(&mut app);
     world::add(&mut app);
+    zones::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
@@ -511,10 +520,14 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);
+    bounds::add(&mut app);
+    heightmap::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
     paint::add(&mut app);
     autopaint::add(&mut app);
+    shapes::add(&mut app);
+    trail::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
@@ -555,6 +568,7 @@ fn main() {
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
+        .add_systems(Update, editor::trim_history.after(actions::run_actions))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {

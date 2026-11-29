@@ -340,6 +340,8 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
         "draw" | "new" => crate::disp_new::op(world, &r),
         "palette" => crate::paint::op(world, &r),
         "auto" => Ok(crate::autopaint::report(world)),
+        "shapes" => Ok(crate::shapes::report(world)),
+        "path" => Ok(crate::trail::report(world)),
         "make" => make(world, &r),
         "remove" => remove(world, &r),
         "sew" => sew(world, &r),

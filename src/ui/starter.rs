@@ -1,0 +1,169 @@
+//! «С чего начать»: five big tiles over a map that has nothing but what «Новая карта» put in it. Each opens
+//! the tool for that first step; they step aside while a tool is at work and are gone once the map has
+//! anything of its own.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+
+use super::theme::{self, ACCENT, TEXT, TEXT_DIM};
+use super::{Tool, UiState};
+use crate::cmds::Cmd;
+use crate::doc::{Doc, SolidOwner};
+use crate::editor::{Editor, Selection};
+use crate::icons::{self, Icon};
+
+/// What «Новая карта» puts in besides ground and sky.
+const MADE: [&str; 4] = ["info_player_start", "light_environment", "env_fog_controller", "shadow_control"];
+
+#[derive(Default)]
+pub struct Starter {
+    key: Option<(u64, u64)>,
+    empty: bool,
+    /// Maps whose tiles were put away with «×» this session.
+    closed: HashSet<PathBuf>,
+}
+
+/// Nothing but ground squares, the sky shell and the four things of a new map.
+fn is_empty(doc: &Doc) -> bool {
+    if doc.points().any(|(_, e)| !MADE.contains(&e.class().to_ascii_lowercase().as_str())) {
+        return false;
+    }
+    let mut plain = 0;
+    for (id, owner) in doc.solids() {
+        if !matches!(owner, SolidOwner::World) {
+            return false;
+        }
+        let Some(t) = doc.solid(id) else { continue };
+        if !crate::brushedit::has_disp(t) {
+            plain += 1;
+            if plain > 6 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct TileDef {
+    key: &'static str,
+    icon: Icon,
+    title: &'static str,
+    sub: &'static str,
+}
+
+const TILES: [TileDef; 5] = [
+    TileDef { key: "terrain", icon: Icon::ToolTerrain, title: "Слепить рельеф", sub: "холмы, ямы, дороги" },
+    TileDef { key: "water", icon: Icon::KindWater, title: "Налить воду", sub: "пруд или озеро" },
+    TileDef { key: "forest", icon: Icon::Scatter, title: "Посадить лес", sub: "кисть «Растения»" },
+    TileDef { key: "house", icon: Icon::BuildRoom, title: "Построить дом", sub: "стены и комната" },
+    TileDef { key: "sky", icon: Icon::Sky, title: "Настроить небо и туман", sub: "окно «Мир»" },
+];
+
+/// Lines centred on the tile.
+fn centred(ui: &egui::Ui, text: &str, size: f32, color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(size), color, width);
+    job.halign = egui::Align::Center;
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn system(
+    mut contexts: EguiContexts,
+    mut u: ResMut<UiState>,
+    ed: Option<Res<Editor>>,
+    sel: Res<Selection>,
+    s: Res<crate::app::Session>,
+    water: Option<Res<crate::water::WaterDraw>>,
+    ground: Option<Res<crate::disp_new::TerrainDraw>>,
+    world: Option<Res<crate::world::WorldUi>>,
+    hm: Res<crate::heightmap::HeightmapState>,
+    mut st: Local<Starter>,
+) -> Result {
+    let Some(ed) = ed else { return Ok(()) };
+    if s.start || s.mode != Some(crate::app::MapMode::Plain) {
+        return Ok(());
+    }
+    let key = (ed.doc.epoch, ed.revision);
+    if st.key != Some(key) {
+        st.key = Some(key);
+        st.empty = is_empty(&ed.doc);
+    }
+    let path = ed.doc.path.clone();
+    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open() || hm.open;
+    if !st.empty || busy || st.closed.contains(&path) {
+        return Ok(());
+    }
+    let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };
+    let ctx = contexts.ctx_mut()?.clone();
+    let gap = 10.0;
+    let tw = ((view.width() - 72.0 - gap * 4.0) / 5.0).clamp(96.0, 156.0);
+    // the tallest title decides the tiles' height; on narrow tiles the second line stays out
+    let with_sub = tw >= 130.0;
+    let text_h = |ui: &egui::Ui, t: &TileDef| centred(ui, t.title, 15.0, TEXT, tw - 12.0).size().y + if with_sub { centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0).size().y + 2.0 } else { 0.0 };
+    let mut pick: Option<&'static str> = None;
+    let mut close = false;
+    egui::Area::new(egui::Id::new("starter_tiles"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(egui::pos2(view.center().x, view.bottom() - 20.0))
+        .show(&ctx, |ui| {
+            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
+                let row_w = tw * 5.0 + gap * 4.0;
+                ui.set_max_width(row_w);
+                let th = 62.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
+                ui.horizontal(|ui| {
+                    ui.set_width(row_w);
+                    ui.label(egui::RichText::new("С чего начать").size(17.0).color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let r = ui.add(egui::Button::new(egui::RichText::new("Убрать").size(13.0)).frame(false)).on_hover_text("Подсказки вернутся, когда карта откроется снова пустой");
+                        theme::mark(ui.ctx(), "starter:close", r.rect);
+                        close = r.clicked();
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for t in &TILES {
+                        let (rect, r) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::click());
+                        theme::mark(ui.ctx(), format!("starter:{}", t.key), rect);
+                        let hov = r.hovered();
+                        let p = ui.painter();
+                        p.rect(
+                            rect,
+                            10,
+                            if hov { egui::Color32::from_rgb(56, 50, 40) } else { theme::SURFACE },
+                            egui::Stroke::new(1.0, if hov { ACCENT } else { theme::LINE }),
+                            egui::StrokeKind::Inside,
+                        );
+                        icons::paint(p, egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 30.0), egui::vec2(30.0, 30.0)), t.icon, if hov { ACCENT } else { TEXT }, &u.icons);
+                        let title = centred(ui, t.title, 15.0, TEXT, tw - 12.0);
+                        let ty = rect.top() + 54.0;
+                        let below = ty + title.size().y + 2.0;
+                        p.galley(egui::pos2(rect.center().x, ty), title, TEXT);
+                        if with_sub {
+                            p.galley(egui::pos2(rect.center().x, below), centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0), TEXT_DIM);
+                        }
+                        if r.clicked() {
+                            pick = Some(t.key);
+                        }
+                    }
+                });
+            });
+        });
+    if close {
+        st.closed.insert(path);
+    }
+    match pick {
+        Some("terrain") => u.extra.cmds.push(Cmd::ToolTerrain),
+        Some("water") => u.extra.cmds.push(Cmd::WaterCreate),
+        Some("forest") => u.extra.cmds.push(Cmd::ToolFoliage),
+        Some("house") => u.extra.cmds.push(Cmd::ToolBuild),
+        // the tiles are hidden while «Мир» is open, so this always opens it
+        Some("sky") => u.extra.cmds.push(Cmd::WorldPanel),
+        _ => {}
+    }
+    Ok(())
+}

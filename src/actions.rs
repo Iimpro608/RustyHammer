@@ -189,6 +189,10 @@ pub enum Action {
         #[serde(default)]
         offset: Option<[f32; 3]>,
     },
+    /// Copies of the things set where the items say (Source), as one undo step; the originals stay.
+    CopyTo {
+        items: Vec<TfItem>,
+    },
     /// A row: `count` copies of the things, each `step` (Source units) further on, as one undo step.
     Row {
         #[serde(default)]
@@ -318,6 +322,23 @@ pub enum Action {
         seed: Option<u64>,
         #[serde(default)]
         stroke: Option<u64>,
+    },
+    /// «Заселить»: `plan` an area by a recipe (or `rows`), `apply` the ready plan as one step, `cancel`.
+    Populate {
+        op: String,
+        #[serde(default)]
+        area: Option<crate::populate::AreaKind>,
+        /// Source x0, y0, x1, y1 for a rectangle.
+        #[serde(default)]
+        rect: Option<[f32; 4]>,
+        #[serde(default)]
+        recipe: Option<String>,
+        #[serde(default)]
+        rows: Option<Vec<crate::populate::Row>>,
+        #[serde(default)]
+        density: Option<f32>,
+        #[serde(default)]
+        seed: Option<u64>,
     },
     /// Random turn (`yaw` = up to that many degrees either way, 180 = any) and tilt, optional size range.
     Randomize {
@@ -663,6 +684,10 @@ pub enum Action {
         #[serde(default)]
         show: Option<bool>,
     },
+    /// «Границы мира»: the playable box against the engine's limit; show, or move its edges (see bounds).
+    Bounds(crate::bounds::BoundsReq),
+    /// «Рельеф из карты высот»: a picture laid over the ground squares, or the ground saved as one (see heightmap).
+    Heightmap(crate::heightmap::HeightmapReq),
     Quit,
 }
 
@@ -768,8 +793,8 @@ impl Action {
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "assets", "row",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -778,7 +803,7 @@ impl Action {
             Action::Status | Action::Perf { .. } | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
-                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. }
+                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
         )
     }
 }
@@ -822,6 +847,9 @@ pub enum ToolReq {
     Terrain,
     Build,
     Foliage,
+    Block,
+    Vertex,
+    Clip,
 }
 
 #[derive(Resource)]
@@ -1124,7 +1152,8 @@ fn status(world: &mut World) -> Value {
         v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
-        v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
+        v["undo_mb"] = json!(((h.undo.iter().chain(h.redo.iter()).map(crate::editor::Group::bytes).sum::<usize>() as f64) / 1048576.0 * 10.0).round() / 10.0);
+        v["selection"] =json!(sel.ids.iter().take(500).collect::<Vec<_>>());
         v["selection_count"] = json!(sel.ids.len());
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
@@ -1141,7 +1170,7 @@ fn status(world: &mut World) -> Value {
         });
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
@@ -1156,11 +1185,12 @@ fn status(world: &mut World) -> Value {
     v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
     v["listen"] = world.resource::<crate::listen::Listen>().json();
     v["foliage"] = crate::foliage::status(world);
+    v["populate"] = crate::populate::status(world);
     if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
         v["light_check"] = c.json();
     }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "glows": glows});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
@@ -1464,6 +1494,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::ExportVmf(r) => crate::app::history::export(world, r),
         Action::ImportVmf(r) => crate::app::history::import(world, r),
         Action::Explain { at } => crate::ui::explain::cmd(world, at),
+        Action::Bounds(r) => crate::bounds::op(world, r),
+        Action::Heightmap(r) => crate::heightmap::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -1474,6 +1506,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok((_, info)) if r.dry => Ok(info),
             Ok((path, _)) => {
                 world.resource_mut::<crate::app::Session>().new_map = false;
+                if r.relief.as_deref() == Some("image") {
+                    crate::heightmap::open_after_load();
+                }
                 let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
                 return execute(world, Pending { action, reply: p.reply });
             }
@@ -1869,6 +1904,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(r)
         })(),
         Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
+        Action::CopyTo { items } => crate::kit::copy_to(world, &items),
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();
@@ -2054,6 +2090,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             ),
             "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
             o => Err(format!("op must be paint or erase, not {o}")),
+        },
+        Action::Populate { op, area, rect, recipe, rows, density, seed } => match op.as_str() {
+            "plan" => (|| {
+                let key = recipe.clone().unwrap_or_else(|| if rows.is_some() { "own".into() } else { "forest_edge".into() });
+                let rows = match rows {
+                    Some(r) => r,
+                    None => crate::populate::recipe(&key).ok_or_else(|| format!("no recipe {key}"))?.rows,
+                };
+                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
+                crate::populate::start(world, spec)
+            })(),
+            "apply" => crate::populate::apply(world),
+            "items" => Ok(crate::populate::summary(world, true)),
+            "cancel" => {
+                crate::populate::cancel(world);
+                Ok(json!({"cancelled": true}))
+            }
+            o => Err(format!("op must be plan, apply, items or cancel, not {o}")),
         },
         Action::Randomize { ids, yaw, tilt, scale, seed } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -2247,6 +2301,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "terrain" => Some(ToolReq::Terrain),
                 "build" | "wall" => Some(ToolReq::Build),
                 "foliage" => Some(ToolReq::Foliage),
+                "block" => Some(ToolReq::Block),
+                "vertex" => Some(ToolReq::Vertex),
+                "clip" => Some(ToolReq::Clip),
                 _ => None,
             };
             match t {
@@ -2522,10 +2579,12 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
     if crate::buildjob::running(world) {
         return Err("идёт сборка: сохранить можно, когда она закончится".into());
     }
+    ed.doc.check_disk()?;
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
@@ -2563,9 +2622,11 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     }
     // the script records the edits itself before compiling, so the file just has to be current
     if ed.doc.is_dirty() {
+        ed.doc.check_disk()?;
         let text = ed.doc.render();
         doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }

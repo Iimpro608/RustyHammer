@@ -1226,6 +1226,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
     }
+    let hiding = crate::hidden::before(world, &action);
+    if let Some(r) = crate::hidden::undo_redo(world, &action) {
+        finish(world, p, r);
+        return None;
+    }
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
@@ -2219,6 +2224,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(json!({"quitting": true}))
         }
     };
+    crate::hidden::after(world, hiding, &r);
     finish(world, p, r);
     None
 }

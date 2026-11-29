@@ -8,7 +8,8 @@ mod extra;
 mod handles;
 mod more;
 mod ortho;
-mod overlay;
+pub(crate) mod overlay;
+mod hidden_ui;
 pub(crate) mod explain;
 mod files_win;
 mod start;
@@ -649,7 +650,7 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
     if ui.checkbox(&mut mine, format!("Только мои правки ({})", ents.mine.len())).changed() {
         actions.push(Action::Layers { show: None, hide: None, only: None, only_mine: Some(mine) });
     }
-    if ui.button("Показать все").on_hover_text("Скрытое слоем не выбирается щелчком и рамкой").clicked() {
+    if ui.button("Показать все слои").on_hover_text("Выключенные слои видны и на плашке внизу вида; скрытое слоем не выбирается щелчком и рамкой").clicked() {
         actions.push(Action::Layers { show: Some(Layer::ALL.iter().map(|l| l.code().to_string()).collect()), hide: None, only: None, only_mine: Some(false) });
     }
 }
@@ -1250,7 +1251,7 @@ type ExtraRes<'w, 's> = (
     Res<'w, CamCtl>,
 );
 type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>);
-type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>);
+type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>, Option<Res<'w, crate::hidden::HideSteps>>);
 
 fn sound_tidy(world: &mut World) {
     crate::sound::tidy(world);
@@ -1274,7 +1275,14 @@ fn ui_system(
     let (loaded, loader, places, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
     let (mut sounds, mut settings, mut face_ui, face_view) = more;
-    let (finder, problems, brush_boxes, brush_view) = stage;
+    let (finder, problems, brush_boxes, brush_view, hide_steps) = stage;
+    let hide_steps = hide_steps.as_deref();
+    // pictures for the rows of the hidden list
+    if let (Some(cat), Some(st), true) = (catalog.as_mut(), hide_steps, ui_st.extra.hidden_list) {
+        for m in st.list.iter().filter_map(|s| s.model.as_ref()) {
+            cat.thumb(m);
+        }
+    }
     let brush_view = brush_view.as_deref();
     // textures need ids before the context is borrowed
     let mut tex_ids: Vec<(String, egui::TextureId)> = Vec::new();
@@ -1489,7 +1497,7 @@ fn ui_system(
                     }
                 });
                 ui.separator();
-                if ui.add_enabled(!view.hidden.is_empty(), egui::Button::new(format!("Показать скрытые ({})", view.hidden.len()))).clicked() {
+                if ui.add_enabled(!view.hidden.is_empty(), egui::Button::new(format!("Показать всё скрытое ({})", view.hidden.len()))).clicked() {
                     actions.push(Action::Show { ids: None });
                     ui.close();
                 }
@@ -1845,17 +1853,9 @@ fn ui_system(
             });
         }
     }
-    // hidden things leave no trace in the view; a chip says how many and brings them back
-    let hidden_n = view.hidden.len() + brush_hidden;
-    if hidden_n > 0 && ready {
-        egui::Area::new(egui::Id::new("hidden_chip")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view_rect.left() + 12.0, view_rect.bottom() - 12.0)).show(&ctx, |ui| {
-            let text = format!("Скрыто {} — показать", crate::names::count(hidden_n, "вещь", "вещи", "вещей"));
-            let r = theme::chip(ui, &u.icons, Some(Icon::Show), &text, None, false).on_hover_text(cmds::tip(Cmd::ShowAll, &settings));
-            theme::mark(ui.ctx(), "hidden:show", r.rect);
-            if r.clicked() {
-                actions.push(Action::Show { ids: None });
-            }
-        });
+    // hidden things leave no trace in the view: the chip keeps them findable
+    if ready {
+        hidden_ui::show(&ctx, u, &mut actions, view_rect, hide_steps, &view, brush_hidden, &tex, &settings);
     }
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
@@ -1863,6 +1863,7 @@ fn ui_system(
     // markers, sprites and the ruler's label over the 3D view
     if let (Ok((cam, gt)), Some(ed)) = (cam_q.single(), ed.as_ref()) {
         overlay::draw_markers(&ctx, u, view_rect, cam, gt, ed, &ents, &view, &sel, &settings, lib.as_deref());
+        hidden_ui::ghosts(&ctx, u, view_rect, cam, gt, &ents, &view, hide_steps);
         if u.tool == Tool::Measure {
             if let Some(a) = u.measure.0 {
                 if let Some(b) = u.measure.1.or(u.hit.map(|h| h.0)) {
@@ -2445,4 +2446,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         _ => return,
     }
     ui.add_space(6.0);
+}
+
+/// The tooltip of every «Скрыть» button, for the panels outside this module.
+pub fn hidden_tip() -> &'static str {
+    hidden_ui::HIDE_TIP
 }

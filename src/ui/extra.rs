@@ -90,6 +90,11 @@ pub struct ExtraUi {
     pub tour_checked: bool,
     /// Brushes selected last frame, to open the card when a brush selection starts.
     pub brush_seen: usize,
+    /// The list under the «Скрыто» chip, outlines of hidden things, the last hide step seen and its plate.
+    pub hidden_list: bool,
+    pub ghost_hidden: bool,
+    pub hide_seen: u64,
+    pub hide_plate: Option<(u64, std::time::Instant)>,
     /// Widgets marked last frame, for the control port.
     pub rects: Vec<(String, egui::Rect)>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.

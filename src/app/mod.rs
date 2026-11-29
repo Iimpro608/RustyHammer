@@ -518,6 +518,7 @@ pub fn close_map(world: &mut World) {
     world.insert_resource(crate::work::Problems::default());
     world.insert_resource(crate::work::Finder::default());
     world.resource_mut::<crate::editor::ViewState>().hidden.clear();
+    world.insert_resource(crate::hidden::HideSteps::default());
     crate::forget_crash_state();
     *world.resource_mut::<Loaded>() = Loaded { done: true, ..Default::default() };
     world.insert_resource(NoMap);

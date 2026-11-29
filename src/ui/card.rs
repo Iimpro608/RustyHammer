@@ -209,7 +209,7 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D); Shift при перетаскивании — тоже копия", true, false) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
-        if b(ui, Icon::Hide, "Скрыть", "Скрыть в редакторе (H); Alt+H — показать всё", true, false) {
+        if b(ui, Icon::Hide, "Скрыть", super::hidden_ui::HIDE_TIP, true, false) {
             actions.push(Action::Hide { ids: None });
         }
         if grouped {
@@ -266,7 +266,7 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
             ui.label(theme::dim("Радиус выбора"));
             ui.add(egui::DragValue::new(&mut u.sel_radius).range(16.0..=16384.0).speed(4.0).suffix(" ед."));
         });
-        if !c.view.hidden.is_empty() && ui.button(format!("Показать скрытые ({})", c.view.hidden.len())).clicked() {
+        if !c.view.hidden.is_empty() && ui.button(format!("Показать всё скрытое ({})", c.view.hidden.len())).clicked() {
             actions.push(Action::Show { ids: None });
         }
         if let (Some(e), Some(st)) = (e, model_static) {

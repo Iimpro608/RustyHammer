@@ -450,6 +450,11 @@ impl Brushes {
         best
     }
 
+    /// A mesh rebuild or a picking job still to finish.
+    pub fn working(&self) -> bool {
+        self.terrain_job.is_some() || self.bvh_job.is_some() || self.bvh_dirty || !self.dirty_chunks.is_empty()
+    }
+
     const COL: f64 = 512.0;
 
     fn col(x: f64, y: f64) -> (i64, i64) {

@@ -1,7 +1,7 @@
 //! Frame times, process CPU and memory for the `perf` command and the «Скорость» line.
 //!
-//! Frame times come from real time between frames, so a frame that never happens (the loop asleep)
-//! counts as nothing; idle cost is the process CPU time over the wall time instead.
+//! Frame times come from real time between frames. A frame that follows a sleep (nothing asked for it)
+//! is counted for fps but not as a frame time; idle cost is the process CPU time over the wall time.
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -22,17 +22,21 @@ pub struct Perf {
     cpu0: f64,
     /// Longest frames with their time, for hitch hunting.
     worst: Vec<(f32, f32)>,
+    slept: usize,
 }
 
 impl Default for Perf {
     fn default() -> Self {
-        Self { since: Instant::now(), last: None, frames: VecDeque::new(), cpu0: cpu_seconds(), worst: Vec::new() }
+        Self { since: Instant::now(), last: None, frames: VecDeque::new(), cpu0: cpu_seconds(), worst: Vec::new(), slept: 0 }
     }
 }
 
 impl Perf {
     pub fn reset(&mut self) {
         *self = Perf::default();
+        if let Ok(mut v) = crate::idle::REASONS.lock() {
+            v.clear();
+        }
     }
 
     pub fn report(&self, dev: Option<&RenderDevice>) -> Value {
@@ -52,8 +56,9 @@ impl Perf {
         worst.sort_by(|a, b| b.1.total_cmp(&a.1));
         json!({
             "seconds": (wall * 100.0).round() / 100.0,
-            "frames": ms.len(),
-            "fps": if wall > 0.0 { ((ms.len() as f64 / wall) * 10.0).round() / 10.0 } else { 0.0 },
+            "frames": ms.len() + self.slept,
+            "after_sleep": self.slept,
+            "fps": if wall > 0.0 { (((ms.len() + self.slept) as f64 / wall) * 10.0).round() / 10.0 } else { 0.0 },
             "ms_avg": r2(avg),
             "ms_p50": r2(pct(0.5)),
             "ms_p99": r2(pct(0.99)),
@@ -68,6 +73,7 @@ impl Perf {
             "ram_mb": (ws as f64 / 1048576.0).round(),
             "private_mb": (private as f64 / 1048576.0).round(),
             "gpu_mem": gpu,
+            "awake": crate::idle::REASONS.lock().map(|v| v.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
 
@@ -82,7 +88,10 @@ impl Perf {
 
 fn sample(mut p: ResMut<Perf>) {
     let now = Instant::now();
-    if let Some(prev) = p.last {
+    let asked = crate::idle::ASKED.load(std::sync::atomic::Ordering::Relaxed);
+    if p.last.is_some() && !asked {
+        p.slept += 1;
+    } else if let Some(prev) = p.last {
         let ms = (now - prev).as_secs_f32() * 1000.0;
         let t = (now - p.since).as_secs_f32();
         if p.frames.len() == KEEP {
@@ -101,7 +110,35 @@ fn sample(mut p: ResMut<Perf>) {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<Perf>().add_systems(First, sample);
+    app.init_resource::<Perf>().add_systems(First, sample).add_systems(Last, speed_line);
+}
+
+static LINE: std::sync::Mutex<(Option<Instant>, String)> = std::sync::Mutex::new((None, String::new()));
+static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The «Скорость» line of the settings; asking for it keeps it fresh (twice a second).
+pub fn line() -> String {
+    WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    LINE.lock().map(|l| if l.1.is_empty() { "меряю…".to_string() } else { l.1.clone() }).unwrap_or_default()
+}
+
+fn speed_line(p: Res<Perf>, dev: Option<Res<RenderDevice>>) {
+    if !WANTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut l) = LINE.lock() else { return };
+    if l.0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.5) {
+        return;
+    }
+    let (last, n) = p.recent();
+    let frames = if crate::idle::ASKED.load(std::sync::atomic::Ordering::Relaxed) || n >= 10.0 {
+        format!("{n:.0} к/с, кадр {last:.1} мс")
+    } else {
+        "в покое: кадры только при изменениях".to_string()
+    };
+    let vram = dev.and_then(|d| d.wgpu_device().generate_allocator_report()).map(|r| format!(" · видеопамять {:.0} МБ", r.total_reserved_bytes as f64 / 1048576.0)).unwrap_or_default();
+    l.1 = format!("{frames} · память {:.0} МБ{vram}", memory().0 as f64 / 1048576.0);
+    l.0 = Some(Instant::now());
 }
 
 pub fn memory_mb() -> f64 {

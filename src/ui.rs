@@ -539,7 +539,8 @@ fn cam_control(
     }
     let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) { 4.0 } else { 1.0 };
     let want = if v != Vec3::ZERO { v.normalize() * ctl.speed * boost } else { Vec3::ZERO };
-    let dt = time.delta_secs();
+    // the first frame after an idle sleep would carry the whole sleep
+    let dt = time.delta_secs().min(0.05);
     ctl.vel = if set.fly_accel <= 0.0 { want } else { ctl.vel.lerp(want, 1.0 - (-dt * 3.0 / set.fly_accel).exp()) };
     if ctl.vel.length_squared() < 1.0 && want == Vec3::ZERO {
         ctl.vel = Vec3::ZERO;

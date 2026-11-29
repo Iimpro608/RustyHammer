@@ -101,3 +101,4 @@ QA #9 (one undo step per keystroke in card fields), #10 (dirty flag and «Моё
   
   Each one needs the regression scripts run after it is merged.
 - 06:34: main now also has ux 5d34d86 (QA #6 body drag). It also has the minimap stuck-busy fix: the UI marks a request as `queued` instead of `busy`, `request()` owns `busy`, and a timeout calls `minimap::cancel` so the button can try again. **Not installed, unverified**: built in a separate target dir only, with no regressions and no cold-cache check run before the shutdown. The installed exe is still the 06:19 build of d334873.
+- app batch 2 (e988328 + merge 39901fa: projects, map copies, VMF export/import) is ready on `app` and not merged; merge it together with batch 1 next session.

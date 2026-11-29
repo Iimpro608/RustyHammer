@@ -757,6 +757,8 @@ struct HoverKey {
     at: [u32; 2],
     ray: [u32; 6],
     revs: [u64; 3],
+    /// The world index published in the background replaces the Arc, not the revision.
+    bvh: usize,
     view: [usize; 3],
     only_mine: bool,
     brush_tool: bool,
@@ -794,6 +796,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.rev),
                     world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.rev),
                 ],
+                bvh: std::sync::Arc::as_ptr(&world.resource::<editor::Editor>().world_bvh) as usize,
                 view: [v.hidden.len(), v.layers_off.len(), v.culled.len()],
                 only_mine: v.only_mine,
                 brush_tool: tool.is_brush(),

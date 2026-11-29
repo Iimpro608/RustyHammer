@@ -175,6 +175,10 @@ pub fn run_cmds(world: &mut World) {
             world.resource_mut::<Actions>().last_ui = Some(format!("{}: {need}", cmds::def(c).label));
             continue;
         }
+        if matches!(c, cmds::Cmd::Night | cmds::Cmd::Sky) && world.resource::<crate::env::EnvState>().game {
+            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {}", cmds::def(c).label, crate::env::GAME_LOCK));
+            continue;
+        }
         if ui_command(world, c) {
             continue;
         }

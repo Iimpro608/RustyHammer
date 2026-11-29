@@ -1443,10 +1443,10 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             };
             line(ui, 0, "Начало: карта как открыта", 0, true);
             for (i, g) in h.undo.iter().enumerate() {
-                line(ui, i + 1, &g.label, g.changes.len(), true);
+                line(ui, i + 1, &g.label, g.changes.len() + g.solids.len(), true);
             }
             for (i, g) in h.redo.iter().rev().enumerate() {
-                line(ui, now + i + 1, &g.label, g.changes.len(), false);
+                line(ui, now + i + 1, &g.label, g.changes.len() + g.solids.len(), false);
             }
         });
         ui.separator();

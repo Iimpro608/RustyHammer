@@ -2431,10 +2431,15 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
     if p.reply.is_none() {
         let mut a = world.resource_mut::<Actions>();
         a.last_ui = Some(match &r {
-            Ok(v) => match v.get("path").and_then(|x| x.as_str()) {
-                Some(path) => format!("Снимок сохранён: {path}"),
-                None => "Готово".into(),
-            },
+            Ok(v) => {
+                let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map_or(0, |a| a.len());
+                match v.get("path").and_then(|x| x.as_str()) {
+                    Some(path) => format!("Снимок сохранён: {path}"),
+                    None if n("no_ground_below") > 0 => format!("Сделано не со всем: под {} вещами нет земли, они остались на месте", n("no_ground_below")),
+                    None if n("skipped") > 0 => format!("Сделано не со всем: пропущено {}", n("skipped")),
+                    None => "Готово".into(),
+                }
+            }
             Err(e) => format!("Не вышло: {}", crate::log::ru_ui(e)),
         });
         if let Err(e) = &r {
@@ -2515,6 +2520,7 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                     }
                     if ok {
                         world.resource_mut::<Editor>().unrecorded = None;
+                        editor::read_recorded(world);
                         if quit {
                             world.resource_mut::<Actions>().push(Action::Quit);
                         }

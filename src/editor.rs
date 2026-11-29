@@ -30,6 +30,8 @@ pub struct Editor {
     pub unrecorded: Option<String>,
     /// Brush records (or rec:hash) to drop from the owner edits on the next save.
     pub forget: Vec<String>,
+    /// Entities the owner edits file holds a record for, as of the last save (edits.py's id map).
+    pub recorded: HashSet<u64>,
 }
 
 impl Editor {
@@ -293,7 +295,7 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id)),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id)),
             None => (Layer::Other, false),
         }
     };
@@ -362,6 +364,38 @@ pub fn sync(world: &mut World, id: u64) {
             }
             let root = spawn_ent(world, id, &e);
             world.resource_mut::<Ents>().roots.insert(id, root);
+        }
+    }
+}
+
+/// Reads which entities have a record in the owner edits (the id map edits.py keeps next to the working
+/// copy) and marks them as mine; other documents have none.
+pub fn read_recorded(world: &mut World) {
+    let file = {
+        let paths = &world.resource::<crate::AppPaths>().0;
+        let ed = world.resource::<Editor>();
+        crate::app::recent::same_path(&ed.doc.path, &paths.edit_vmf()).then(|| paths.edit_dir.join(".snapshot.json"))
+    };
+    let ids: HashSet<u64> = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+        .map(|m| m.keys().filter_map(|k| k.parse().ok()).collect())
+        .unwrap_or_default();
+    let mine: Vec<(u64, bool)> = {
+        let ed = world.resource::<Editor>();
+        let all: HashSet<u64> = ed.recorded.union(&ids).copied().collect();
+        all.into_iter().map(|id| (id, ids.contains(&id) || ed.touched.contains(&id) || ed.doc.get(id).is_some_and(|e| e.get(crate::owner::MARK).is_some()))).collect()
+    };
+    world.resource_mut::<Editor>().recorded = ids;
+    let mut ents = world.resource_mut::<Ents>();
+    for (id, m) in mine {
+        if !ents.pick.contains_key(&id) {
+            continue;
+        }
+        if m {
+            ents.mine.insert(id);
+        } else {
+            ents.mine.remove(&id);
         }
     }
 }

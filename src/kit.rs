@@ -148,7 +148,7 @@ pub fn add(app: &mut App) {
     // seen through the pieces: the seam is where two of them touch
     app.insert_gizmo_config(KitLines, GizmoConfig { depth_bias: -1.0, line: GizmoLineConfig { width: 2.5, ..default() }, ..default() });
     app.add_systems(Update, draw);
-    app.add_systems(bevy_egui::EguiPrimaryContextPass, row_handles);
+    app.add_systems(bevy_egui::EguiPrimaryContextPass, (row_handles, crate::ui::kitbar::strip));
 }
 
 // ------------------------------------------------------------------------------------------ rows

@@ -267,6 +267,11 @@ pub struct BrushReq {
     pub side: Option<usize>,
     #[serde(default)]
     pub dist: Option<f64>,
+    /// «corners_move»: corners as they are and where they go, pairwise.
+    #[serde(default)]
+    pub from: Option<Vec<[f64; 3]>>,
+    #[serde(default)]
+    pub to: Option<Vec<[f64; 3]>>,
 }
 
 /// Material of a new block when none is given.
@@ -1405,6 +1410,31 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut v = info(world)?;
             v["created"] = json!(sid);
             Ok(v)
+        }
+        "corners" => {
+            let Some(id) = r.brush else { return Err("corners: give brush".into()) };
+            let ed = world.resource::<Editor>();
+            let Some(text) = ed.doc.solid(id) else { return Err(format!("{id}: no such brush")) };
+            Ok(json!({"corners": crate::reshape::corners(text), "edges": crate::reshape::edges(text)}))
+        }
+        "corners_move" => {
+            let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
+            if from.len() != to.len() || from.is_empty() {
+                return Err("corners_move: from and to differ in length".into());
+            }
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { return Err(format!("{id}: no such brush")) };
+                (t.to_string(), o.clone())
+            };
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
+            };
+            let out = out.map_err(|e| format!("Вершину так не сдвинуть: {}", e.text()))?;
+            editor::apply_mixed(world, "Вершины браша", Vec::new(), vec![(id, Some(out), owner)])?;
+            select(world, vec![id], false, Some(id), None);
+            info(world)
         }
         "face_move" => {
             let (Some(id), Some(side), Some(dist)) = (r.brush, r.side, r.dist) else { return Err("face_move: give brush, side and dist".into()) };

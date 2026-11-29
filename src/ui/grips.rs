@@ -1,5 +1,7 @@
-//! Face grips of a single selected brush: a square at the middle of every face; dragging one pushes or pulls
-//! that face along its normal, by the grid, as one undo step on release.
+//! Grips on the one selected brush. With «Выбор»/«Двигать» a square sits at the middle of every face turned
+//! to the camera; dragging it pushes or pulls that face along its normal. With «Вершины» there is a square
+//! on every corner and a dot in the middle of every edge; dragging moves them over the ground plane, with Alt
+//! up and down. Everything goes by the grid and becomes one undo step on release.
 
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -9,18 +11,29 @@ use crate::MainCam;
 use crate::actions::{Action, Actions};
 use crate::brushes::{BrushReq, BrushSel};
 use crate::editor::{Editor, ViewState};
-use crate::scene::to_bevy32;
+use crate::scene::{to_bevy32, to_source};
 
 /// Half the side of a grip square and how near a press must land, screen pixels.
 const GRIP_HALF: f32 = 5.0;
 const GRIP_REACH: f32 = 9.0;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Face(usize),
+    Corner(usize),
+    Edge(usize, usize),
+}
+
 #[derive(Clone, Debug)]
 pub struct Grip {
-    pub side: usize,
+    pub kind: Kind,
     pub center: Vec3,
+    /// Face: its outward normal; unused otherwise.
     pub normal: Vec3,
+    /// Face: its outline.
     pub verts: Vec<Vec3>,
+    /// Corner and edge: the corners they move, in Source units.
+    pub src: Vec<[f64; 3]>,
     pub screen: Option<Vec2>,
 }
 
@@ -29,13 +42,23 @@ pub struct GripDrag {
     pub brush: u64,
     pub grip: Grip,
     pub dist: f32,
+    pub off: Vec3,
+    /// Corner drags: the offset when the drag plane last changed, where the pointer met the new plane, and
+    /// whether that plane is the vertical one (Alt).
+    base: Vec3,
+    anchor: Option<Vec3>,
+    up: bool,
 }
 
 #[derive(Default)]
 pub struct Grips {
     pub brush: Option<u64>,
     rev: u64,
+    corners_mode: bool,
     pub list: Vec<Grip>,
+    /// Corners and edges of the brush, for the outline drawn while dragging a corner.
+    corners: Vec<Vec3>,
+    edges: Vec<(usize, usize)>,
     pub drag: Option<GripDrag>,
 }
 
@@ -54,8 +77,8 @@ fn bevy(p: [f64; 3]) -> Vec3 {
     Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))
 }
 
-/// Faces of the one selected editable brush, rebuilt when the selection or the document changes.
-fn refresh(world: &mut World) {
+/// Grips of the one selected editable brush, rebuilt when the selection, the document or the mode changes.
+fn refresh(world: &mut World, corners_mode: bool) {
     let one = {
         let s = world.resource::<BrushSel>();
         (s.ids.len() == 1).then(|| *s.ids.iter().next().unwrap())
@@ -63,16 +86,28 @@ fn refresh(world: &mut World) {
     let rev = world.resource::<Editor>().revision;
     {
         let g = &world.resource::<UiState>().grips;
-        if g.brush == one && g.rev == rev {
+        if g.brush == one && g.rev == rev && g.corners_mode == corners_mode {
             return;
         }
     }
+    let mut corners: Vec<Vec3> = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
     let list: Vec<Grip> = one
         .and_then(|id| {
             let ed = world.resource::<Editor>();
             let text = ed.doc.solid(id)?;
             if crate::brushedit::has_disp(text) {
                 return None;
+            }
+            if corners_mode {
+                let cs = crate::reshape::corners(text);
+                edges = crate::reshape::edges(text);
+                corners = cs.iter().map(|c| bevy(*c)).collect();
+                let mut out: Vec<Grip> = cs.iter().enumerate().map(|(i, c)| Grip { kind: Kind::Corner(i), center: bevy(*c), normal: Vec3::ZERO, verts: vec![], src: vec![*c], screen: None }).collect();
+                for (a, b) in &edges {
+                    out.push(Grip { kind: Kind::Edge(*a, *b), center: (bevy(cs[*a]) + bevy(cs[*b])) * 0.5, normal: Vec3::ZERO, verts: vec![], src: vec![cs[*a], cs[*b]], screen: None });
+                }
+                return Some(out);
             }
             let solid = crate::brushedit::parse(text)?;
             let (faces, _) = crate::brush::solid_faces(&solid);
@@ -84,7 +119,7 @@ fn refresh(world: &mut World) {
                         let verts: Vec<Vec3> = f.verts.iter().map(|v| bevy(*v)).collect();
                         let center = verts.iter().copied().sum::<Vec3>() / verts.len() as f32;
                         let normal = (bevy([f.normal[0], f.normal[1], f.normal[2]]) - bevy([0.0; 3])).normalize_or_zero();
-                        Grip { side: f.side_index, center, normal, verts, screen: None }
+                        Grip { kind: Kind::Face(f.side_index), center, normal, verts, src: vec![], screen: None }
                     })
                     .collect(),
             )
@@ -93,7 +128,10 @@ fn refresh(world: &mut World) {
     let mut u = world.resource_mut::<UiState>();
     u.grips.brush = one;
     u.grips.rev = rev;
+    u.grips.corners_mode = corners_mode;
     u.grips.list = list;
+    u.grips.corners = corners;
+    u.grips.edges = edges;
 }
 
 /// Parameter along the line `o + a t` of the point nearest to the ray.
@@ -108,37 +146,89 @@ fn line_param(ray: Ray3d, o: Vec3, a: Vec3) -> Option<f32> {
     Some((dd * a.dot(w) - ad * d.dot(w)) / den)
 }
 
+fn ray_plane(ray: Ray3d, o: Vec3, n: Vec3) -> Option<Vec3> {
+    let den = ray.direction.dot(n);
+    if den.abs() < 1e-5 {
+        return None;
+    }
+    let t = (o - ray.origin).dot(n) / den;
+    (t > 0.0).then(|| ray.origin + *ray.direction * t)
+}
+
+/// Where a corner drag stands: on the ground plane through `o`, or on the vertical line through it when `up`.
+fn corner_point(ray: Ray3d, o: Vec3, up: bool) -> Option<Vec3> {
+    if up { line_param(ray, o, Vec3::Y).map(|t| o + Vec3::Y * t) } else { ray_plane(ray, o, Vec3::Y) }
+}
+
 /// Runs before the tool's own handling. True when a grip took the pointer this frame.
-pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, just_pressed: bool, just_released: bool) -> bool {
-    refresh(world);
+pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, just_pressed: bool, just_released: bool) -> bool {
+    refresh(world, corners_mode);
     let cam = {
         let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
         q.single(world).ok().map(|(c, g)| (c.clone(), *g))
     };
     {
         let mut u = world.resource_mut::<UiState>();
-        // only faces turned to the camera get a grip; the hidden ones would sit on top of the visible ones
         for g in u.grips.list.iter_mut() {
-            g.screen = cam.as_ref().filter(|(_, gt)| g.normal.dot(g.center - gt.translation()) < 0.0).and_then(|(c, gt)| c.world_to_viewport(gt, g.center).ok());
+            // a face grip only on faces turned to the camera; the hidden ones would sit on top of the visible ones
+            let shown = match g.kind {
+                Kind::Face(_) => cam.as_ref().is_some_and(|(_, gt)| g.normal.dot(g.center - gt.translation()) < 0.0),
+                _ => true,
+            };
+            g.screen = if shown { cam.as_ref().and_then(|(c, gt)| c.world_to_viewport(gt, g.center).ok()) } else { None };
         }
     }
+    let (alt, esc) = {
+        let k = world.resource::<ButtonInput<KeyCode>>();
+        (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight), k.just_pressed(KeyCode::Escape))
+    };
+    if esc && world.resource::<UiState>().grips.drag.is_some() {
+        world.resource_mut::<UiState>().grips.drag = None;
+        return true;
+    }
     if let Some(mut d) = world.resource::<UiState>().grips.drag.clone() {
+        let grid = world.resource::<ViewState>().grid.max(1.0);
         if let Some((_, r)) = ray {
-            if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
-                let grid = world.resource::<ViewState>().grid.max(1.0);
-                d.dist = (t / grid).round() * grid;
+            match d.grip.kind {
+                Kind::Face(_) => {
+                    if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
+                        d.dist = (t / grid).round() * grid;
+                    }
+                }
+                _ => {
+                    // Alt pressed or let go mid-drag: carry on from where the corner stands, on the other plane
+                    if alt != d.up {
+                        d.up = alt;
+                        d.base = d.off;
+                        d.anchor = None;
+                    }
+                    if let Some(p) = corner_point(r, d.grip.center + d.base, d.up) {
+                        let a = *d.anchor.get_or_insert(p);
+                        let mut step = p - a;
+                        if d.up {
+                            step = Vec3::new(0.0, step.y, 0.0);
+                        } else {
+                            step.y = 0.0;
+                        }
+                        d.off = d.base + (step / grid).round() * grid;
+                    }
+                }
             }
         }
         if just_released || !pressed {
             world.resource_mut::<UiState>().grips.drag = None;
-            if d.dist.abs() >= 0.5 {
-                world.resource_mut::<Actions>().push(Action::Brush(BrushReq {
-                    op: "face_move".into(),
-                    brush: Some(d.brush),
-                    side: Some(d.grip.side),
-                    dist: Some(d.dist as f64),
-                    ..Default::default()
-                }));
+            let brush = Some(d.brush);
+            let req = match d.grip.kind {
+                Kind::Face(side) if d.dist.abs() >= 0.5 => Some(BrushReq { op: "face_move".into(), brush, side: Some(side), dist: Some(d.dist as f64), ..Default::default() }),
+                Kind::Corner(_) | Kind::Edge(..) if d.off.length() >= 0.5 => {
+                    let s = to_source(d.off);
+                    let to = d.grip.src.iter().map(|p| [p[0] + s[0].round() as f64, p[1] + s[1].round() as f64, p[2] + s[2].round() as f64]).collect();
+                    Some(BrushReq { op: "corners_move".into(), brush, from: Some(d.grip.src.clone()), to: Some(to), ..Default::default() })
+                }
+                _ => None,
+            };
+            if let Some(req) = req {
+                world.resource_mut::<Actions>().push(Action::Brush(req));
             }
         } else {
             world.resource_mut::<UiState>().grips.drag = Some(d);
@@ -152,56 +242,104 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pr
     let hit = {
         let u = world.resource::<UiState>();
         let brush = u.grips.brush;
-        u.grips.list.iter().filter_map(|g| g.screen.map(|s| (g, s.distance(p)))).filter(|(_, d)| *d <= GRIP_REACH).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(g, _)| (brush, g.clone()))
+        // a corner wins over an edge dot at about the same spot
+        u.grips
+            .list
+            .iter()
+            .filter_map(|g| g.screen.map(|s| (g, s.distance(p) + if matches!(g.kind, Kind::Edge(..)) { 2.0 } else { 0.0 })))
+            .filter(|(_, d)| *d <= GRIP_REACH)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(g, _)| (brush, g.clone()))
     };
     let Some((Some(brush), grip)) = hit else { return false };
-    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0 });
+    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, up: alt });
     true
 }
 
-/// The grip squares, each marked `grip:<side>` for the `ui` report.
+fn mark_name(k: Kind) -> String {
+    match k {
+        Kind::Face(s) => format!("grip:{s}"),
+        Kind::Corner(i) => format!("vert:{i}"),
+        Kind::Edge(a, b) => format!("edge:{a}-{b}"),
+    }
+}
+
+/// The grips, each marked for the `ui` report: `grip:<side>`, `vert:<corner>`, `edge:<a>-<b>`.
 pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
     if g.brush.is_none() {
         return;
     }
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("face_grips")));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("brush_grips")));
     let painter = painter.with_clip_rect(view);
     let hover = ctx.input(|i| i.pointer.hover_pos());
+    let dark = egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 30, 30));
     for gr in &g.list {
         let Some(s) = gr.screen else { continue };
         let c = egui::pos2(s.x / zoom, s.y / zoom);
         if !view.contains(c) {
             continue;
         }
-        let active = g.drag.as_ref().is_some_and(|d| d.grip.side == gr.side);
+        let active = g.drag.as_ref().is_some_and(|d| d.grip.kind == gr.kind);
         let near = hover.is_some_and(|h| h.distance(c) * zoom <= GRIP_REACH);
-        let half = GRIP_HALF / zoom.max(0.5) * if active || near { 1.3 } else { 1.0 };
-        let r = egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0));
+        let grow = if active || near { 1.3 } else { 1.0 };
         let fill = if active { theme::ACCENT } else if near { egui::Color32::from_rgb(255, 236, 190) } else { egui::Color32::from_rgb(240, 240, 240) };
-        painter.rect_filled(r, 1.0, fill);
-        painter.rect_stroke(r, 1.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(30, 30, 30)), egui::StrokeKind::Outside);
-        theme::mark(ctx, format!("grip:{}", gr.side), r);
+        let half = GRIP_HALF / zoom.max(0.5) * grow;
+        if let Kind::Edge(..) = gr.kind {
+            let rad = half * 0.75;
+            painter.circle(c, rad, fill, dark);
+            theme::mark(ctx, mark_name(gr.kind), egui::Rect::from_center_size(c, egui::vec2(rad * 2.0, rad * 2.0)));
+        } else {
+            let r = egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0));
+            painter.rect_filled(r, 1.0, fill);
+            painter.rect_stroke(r, 1.0, dark, egui::StrokeKind::Outside);
+            theme::mark(ctx, mark_name(gr.kind), r);
+        }
     }
     if let Some(d) = &g.drag {
         if let Some(s) = d.grip.screen {
             // left of the grip: the hover card of the thing sits to the right
             let at = egui::pos2(s.x / zoom - 12.0, s.y / zoom - 8.0);
-            let sign = if d.dist > 0.0 { "+" } else { "" };
-            painter.text(at, egui::Align2::RIGHT_BOTTOM, format!("{sign}{:.0} ед.", d.dist), egui::FontId::proportional(12.0), theme::ACCENT);
+            let text = match d.grip.kind {
+                Kind::Face(_) => format!("{}{:.0} ед.", if d.dist > 0.0 { "+" } else { "" }, d.dist),
+                _ => {
+                    // + 0.0 turns a -0 into 0
+                    let v = to_source(d.off).map(|x| x.round() + 0.0);
+                    format!("{:+} {:+} {:+}", v[0], v[1], v[2])
+                }
+            };
+            painter.text(at, egui::Align2::RIGHT_BOTTOM, text, egui::FontId::proportional(12.0), theme::ACCENT);
         }
     }
 }
 
-/// The face where it would land, drawn while dragging.
+/// Where the dragged face or corners would land.
 pub fn draw(gizmos: &mut Gizmos, g: &Grips) {
     let Some(d) = &g.drag else { return };
-    let off = d.grip.normal * d.dist;
     let c = Color::srgb(1.0, 0.75, 0.3);
-    let vs: Vec<Vec3> = d.grip.verts.iter().map(|v| *v + off).collect();
-    for i in 0..vs.len() {
-        gizmos.line(vs[i], vs[(i + 1) % vs.len()], c);
-        if d.dist.abs() > 0.0 {
-            gizmos.line(d.grip.verts[i], vs[i], c.with_alpha(0.4));
+    match d.grip.kind {
+        Kind::Face(_) => {
+            let off = d.grip.normal * d.dist;
+            let vs: Vec<Vec3> = d.grip.verts.iter().map(|v| *v + off).collect();
+            for i in 0..vs.len() {
+                gizmos.line(vs[i], vs[(i + 1) % vs.len()], c);
+                if d.dist.abs() > 0.0 {
+                    gizmos.line(d.grip.verts[i], vs[i], c.with_alpha(0.4));
+                }
+            }
         }
+        Kind::Corner(i) => outline(gizmos, g, &[i], d.off, c),
+        Kind::Edge(a, b) => outline(gizmos, g, &[a, b], d.off, c),
+    }
+}
+
+fn outline(gizmos: &mut Gizmos, g: &Grips, moved: &[usize], off: Vec3, c: Color) {
+    let at = |i: usize| g.corners.get(i).copied().unwrap_or_default() + if moved.contains(&i) { off } else { Vec3::ZERO };
+    for (a, b) in &g.edges {
+        if moved.contains(a) || moved.contains(b) {
+            gizmos.line(at(*a), at(*b), c);
+        }
+    }
+    for i in moved {
+        gizmos.sphere(Isometry3d::from_translation(at(*i)), 3.0, c);
     }
 }

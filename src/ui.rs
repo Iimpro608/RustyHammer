@@ -61,6 +61,7 @@ pub enum Tool {
     Faces,
     Terrain,
     Block,
+    Vertex,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -82,6 +83,7 @@ impl Tool {
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Block => ("Блок", "тяните по земле — основание по сетке, высота 128; Esc — хватит"),
+            Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
         }
     }
 
@@ -318,6 +320,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Faces => Tool::Faces,
             ToolReq::Terrain => Tool::Terrain,
             ToolReq::Block => Tool::Block,
+            ToolReq::Vertex => Tool::Vertex,
         };
     }
 }
@@ -614,7 +617,7 @@ fn hotkeys(
             ui.settings_open = false;
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
-        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain | Tool::Block) {
+        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain | Tool::Block | Tool::Vertex) {
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -814,7 +817,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     let key = match (ray, over_ui) {
         (Some((p, r)), false) => {
             let v = world.resource::<ViewState>();
@@ -1037,9 +1040,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
             }
         }
-        Tool::Select | Tool::Move | Tool::Rotate => {
+        Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex => {
             world.resource_mut::<UiState>().ghost_origin = None;
-            if tool != Tool::Rotate && !gizmo_busy && grips::viewport(world, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
+            if tool != Tool::Rotate && !gizmo_busy && grips::viewport(world, tool == Tool::Vertex, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
                 return;
             }
             if buttons.just_pressed(MouseButton::Left) && !over_ui && !gizmo_busy {
@@ -1349,7 +1352,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
         }
     }
-    if matches!(ui.tool, Tool::Select | Tool::Move) {
+    if matches!(ui.tool, Tool::Select | Tool::Move | Tool::Vertex) {
         grips::draw(&mut gizmos, &ui.grips);
     }
     if ui.tool == Tool::Block {
@@ -1821,12 +1824,13 @@ fn ui_system(
             let mut to_catalog = false;
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 12] = [
+            let tools: [(Icon, &str, String, Tool, bool); 13] = [
                 (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
                 (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
                 (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
                 (Icon::ToolFaces, "Грани", tip(Cmd::ToolFaces, "Материал и текстура граней; Alt — пипетка"), Tool::Faces, ready),
                 (Icon::KindBlock, "Блок", tip(Cmd::ToolBlock, "Тяните по земле — новый блок по сетке, высотой 128"), Tool::Block, ready),
+                (Icon::ToolVertex, "Вершины", tip(Cmd::ToolVertex, "Тяните угол или точку ребра выбранного браша; Alt — вверх и вниз"), Tool::Vertex, ready),
                 (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа"), Tool::Place(String::new()), true),
                 (Icon::Light, "Свет", tip(Cmd::ToolLight, ""), Tool::Light, ready),
                 (Icon::Scatter, "Рассыпать", tip(Cmd::ToolScatter, "Кисть кладёт модели по земле; Ctrl+колесо — размер"), Tool::Scatter, ready),
@@ -1844,7 +1848,7 @@ fn ui_system(
             let tiles = if simple {
                 4 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                [("edit", 6), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
+                [("edit", 7), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
             };
             let fixed = if simple { 2.0 * 9.0 + 4.0 } else { 3.0 * 20.0 + 2.0 * 9.0 + 4.0 };
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;
@@ -1883,7 +1887,7 @@ fn ui_system(
                         }
                     }
                 } else {
-                    for (key, title, range) in [("edit", "Правка", 0..6), ("world", "Мир", 6..10), ("measure", "Мерить", 10..12)] {
+                    for (key, title, range) in [("edit", "Правка", 0..7), ("world", "Мир", 7..11), ("measure", "Мерить", 11..13)] {
                         let closed = u.strip_closed.contains(key);
                         let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
                         theme::mark(ui.ctx(), format!("strip:{key}"), hr);
@@ -2081,7 +2085,7 @@ fn ui_system(
             brush: brush_view,
         };
         handles::paint(&ctx, &u.hd, zoom, view_rect);
-        if matches!(u.tool, Tool::Select | Tool::Move) && !u.hd.busy() {
+        if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.busy() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);

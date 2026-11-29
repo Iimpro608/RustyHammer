@@ -191,6 +191,7 @@ icon_table! {
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
     // faces and materials (stage 6b)
     ToolFaces "tool_faces" 22 "Грани и материал";
+    ToolVertex "tool_vertex" 22 "Вершины и рёбра браша";
     Eyedrop "act_eyedrop" 14 "Пипетка: взять вид грани";
     Fit "act_fit" 14 "Текстура по размеру грани";
     AlignWorld "act_align_world" 14 "Текстура по осям мира";
@@ -886,6 +887,16 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
                     let x = -0.9 + 1.8 * k as f32 / 12.0;
                     pt(x, y + 0.15 * (x * 5.0).sin())
                 }).collect(), s));
+            }
+        }
+        Icon::ToolVertex => {
+            let corners = [pt(-0.75, -0.25), pt(-0.25, -0.75), pt(0.75, -0.75), pt(0.75, 0.25), pt(0.25, 0.75), pt(-0.75, 0.75), pt(0.25, -0.25)];
+            p.add(egui::Shape::closed_line(corners[..6].to_vec(), egui::Stroke::new(1.0, c)));
+            p.line_segment([corners[0], corners[6]], egui::Stroke::new(1.0, c));
+            p.line_segment([corners[6], corners[2]], egui::Stroke::new(1.0, c));
+            p.line_segment([corners[6], corners[4]], egui::Stroke::new(1.0, c));
+            for q in corners {
+                p.rect_filled(egui::Rect::from_center_size(q, egui::vec2(u * 0.36, u * 0.36)), 0.0, c);
             }
         }
         Icon::KindBlock => {

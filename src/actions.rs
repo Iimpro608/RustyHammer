@@ -806,6 +806,8 @@ pub enum ToolReq {
     Terrain,
     Foliage,
     Block,
+    Vertex,
+    Clip,
 }
 
 #[derive(Resource)]
@@ -2194,6 +2196,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "terrain" => Some(ToolReq::Terrain),
                 "foliage" => Some(ToolReq::Foliage),
                 "block" => Some(ToolReq::Block),
+                "vertex" => Some(ToolReq::Vertex),
+                "clip" => Some(ToolReq::Clip),
                 _ => None,
             };
             match t {
@@ -2469,10 +2473,12 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
     if crate::buildjob::running(world) {
         return Err("идёт сборка: сохранить можно, когда она закончится".into());
     }
+    ed.doc.check_disk()?;
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
@@ -2510,9 +2516,11 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     }
     // the script records the edits itself before compiling, so the file just has to be current
     if ed.doc.is_dirty() {
+        ed.doc.check_disk()?;
         let text = ed.doc.render();
         doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }

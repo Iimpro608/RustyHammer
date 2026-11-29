@@ -13,6 +13,7 @@ mod litbake;
 mod litcheck;
 mod litglow;
 mod brushedit;
+mod reshape;
 mod brushes;
 mod buildjob;
 mod catalog;

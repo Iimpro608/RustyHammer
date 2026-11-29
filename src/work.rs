@@ -739,6 +739,12 @@ struct Snapshot {
     name: String,
     time: u64,
     ents: BTreeMap<u64, SnapEnt>,
+    /// Brushes that differed from the file, and that file's fingerprint: brush states only mean
+    /// something against the same file. Old checkpoints have neither.
+    #[serde(default)]
+    solids: Vec<crate::doc::SolidState>,
+    #[serde(default)]
+    base: u64,
 }
 
 #[derive(Clone)]
@@ -792,10 +798,14 @@ pub fn variant_save(world: &mut World, name: &str) -> ActionResult {
     }
     let name = if name.trim().is_empty() { format!("Вариант {}", variants(world).len() + 1) } else { name.trim().to_string() };
     let ents: BTreeMap<u64, SnapEnt> = world.resource::<Editor>().doc.points().map(|(id, e)| (id, SnapEnt { kv: e.kv.clone(), subs: e.subs.clone() })).collect();
+    let (solids, base) = {
+        let d = &world.resource::<Editor>().doc;
+        (d.solid_states(), d.base_hash())
+    };
     let n = ents.len();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("{time}.json"));
-    std::fs::write(&file, serde_json::to_string(&Snapshot { name: name.clone(), time, ents }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::write(&file, serde_json::to_string(&Snapshot { name: name.clone(), time, ents, solids, base }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     std::fs::write(meta_file(&file), serde_json::to_string(&VariantMeta { name: name.clone(), time, count: n }).unwrap_or_default()).map_err(|e| e.to_string())?;
     let all = variants(world);
     for old in all.iter().skip(MAX_VARIANTS) {
@@ -848,12 +858,40 @@ pub fn variant_restore(world: &mut World, name: &str, force: bool) -> ActionResu
     if gone_share > 0.05 && !force {
         return Err(format!("variant «{}» does not match this working copy: {missing} of {} things never existed here (map regenerated?); force to restore anyway", s.name, s.ents.len()));
     }
-    let changes = states.len();
-    if changes == 0 {
-        return Ok(json!({"restored": s.name, "changes": 0}));
+    // brushes: back to the file, then the checkpoint's own states on top
+    let (solids, brushes_note) = {
+        let d = &world.resource::<Editor>().doc;
+        let same_file = s.base != 0 && s.base == d.base_hash();
+        let mut want: BTreeMap<u64, (Option<String>, crate::doc::SolidOwner)> = BTreeMap::new();
+        for id in d.changed_solids() {
+            if let Some(o) = d.solid_owner(id) {
+                want.insert(id, (d.solid_orig(id).map(str::to_string), o.clone()));
+            }
+        }
+        for (id, t, o) in &s.solids {
+            want.insert(*id, (t.clone(), o.clone()));
+        }
+        let out: Vec<crate::doc::SolidState> = want.into_iter().filter(|(id, (t, _))| d.solid(*id).map(str::to_string) != *t).map(|(id, (t, o))| (id, t, o)).collect();
+        if same_file {
+            (out, None)
+        } else if s.base == 0 {
+            (vec![], Some("старая точка: браши в ней не сохранены и не тронуты".to_string()))
+        } else if !s.solids.is_empty() && !force {
+            return Err(format!("variant «{}»: the map file was saved since, its brushes cannot be put back; force restores only the things", s.name));
+        } else {
+            (vec![], Some("файл сохранён после этой точки: браши не тронуты".to_string()))
+        }
+    };
+    if let Some(n) = &brushes_note {
+        world.resource_mut::<actions::Actions>().report = Some(actions::Report { title: format!("Вариант «{}»: только вещи", s.name), lines: vec![], warnings: vec![n.clone()], error: false });
     }
-    actions::edited(world, &format!("Вариант «{}»", s.name), states)?;
-    Ok(json!({"restored": s.name, "changes": changes, "things_now": now_ids}))
+    let changes = states.len() + solids.len();
+    if changes == 0 {
+        return Ok(json!({"restored": s.name, "changes": 0, "brushes_note": brushes_note}));
+    }
+    let nb = solids.len();
+    editor::apply_mixed(world, &format!("Вариант «{}»", s.name), states, solids)?;
+    Ok(json!({"restored": s.name, "changes": changes, "brushes": nb, "brushes_note": brushes_note, "things_now": now_ids}))
 }
 
 pub fn variant_delete(world: &World, name: &str) -> ActionResult {

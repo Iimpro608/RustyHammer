@@ -58,7 +58,7 @@ enum Seg {
 }
 
 /// Where a brush lives: the world, an entity of the file, or a brush entity made for it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SolidOwner {
     World,
     Entity(u64),
@@ -417,7 +417,6 @@ impl Doc {
         self.solids.get(&id).and_then(|s| s.cur.as_deref())
     }
 
-    #[cfg(test)]
     pub fn solid_orig(&self, id: u64) -> Option<&str> {
         self.solids.get(&id).and_then(|s| s.orig.as_deref())
     }
@@ -433,6 +432,11 @@ impl Doc {
             SolidOwner::Entity(id) => self.slots.get(id).and_then(|s| s.cur.as_ref()).map(|e| e.kv.clone()),
             SolidOwner::New { kv, .. } => Some(kv.clone()),
         }
+    }
+
+    /// Fingerprint of the file text the document was read from (FNV-1a): changes with every save.
+    pub fn base_hash(&self) -> u64 {
+        self.text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 
     pub fn has_slot(&self, id: u64) -> bool {

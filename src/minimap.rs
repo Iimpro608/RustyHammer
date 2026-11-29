@@ -107,10 +107,14 @@ pub fn try_disk(world: &mut World) {
 
 /// Starts drawing the picture; [`drive`] finishes it a few frames later.
 pub fn request(world: &mut World) -> Result<(), String> {
-    if world.resource::<Minimap>().busy {
+    // `busy` is also set by the UI when it only queued the request, so only a live camera means in flight
+    if world.resource::<Minimap>().cam.is_some() {
         return Ok(());
     }
-    let (lo, hi) = world_bounds(world).ok_or("no world geometry")?;
+    let Some((lo, hi)) = world_bounds(world) else {
+        world.resource_mut::<Minimap>().busy = false;
+        return Err("no world geometry".into());
+    };
     let pad = 128.0;
     let (w_units, d_units) = (hi.x - lo.x + 2.0 * pad, hi.z - lo.z + 2.0 * pad);
     let (w, h) = if w_units >= d_units {

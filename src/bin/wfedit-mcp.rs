@@ -49,7 +49,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
             obj(json!({"path": {"type": "string"}, "fresh": {"type": "boolean"}, "force": {"type": "boolean"}}), &[]),
         ),
         ("save", "Write the working copy (lossless, with a backup) and record the owner edits; returns the summary and warnings. path = write a copy to a new file instead.", obj(json!({"path": {"type": "string"}}), &[])),
-        ("build", "Save, then compile the test map in the background (3_build_test_map). Progress via status.", obj(json!({"install": {"type": "boolean"}}), &[])),
+        ("build", "Save, then compile the test map in the background (3_build_test_map). Nothing is copied into the game unless install is true; gentle runs at idle priority on half the cores. Progress via status.", obj(json!({"install": {"type": "boolean"}, "gentle": {"type": "boolean"}}), &[])),
         (
             "list",
             "Query point entities by text (id, class, model, targetname), class, model substring, layer code, my edits (mine=true), Source box or selection. Returns counts per layer too.",

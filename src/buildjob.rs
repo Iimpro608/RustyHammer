@@ -62,6 +62,9 @@ pub struct CompileReq {
     /// Open the map in the local Garry's Mod client after a good build.
     #[serde(default)]
     pub launch: Option<bool>,
+    /// Idle priority on half the cores: slower, the computer stays usable.
+    #[serde(default)]
+    pub gentle: Option<bool>,
 }
 
 #[derive(Default, Debug)]
@@ -108,6 +111,7 @@ pub struct BuildUi {
     pub mode: String,
     pub install: bool,
     pub launch: bool,
+    pub gentle: bool,
     pub around_selection: bool,
     pub radius: f32,
     pub plan: Option<Arc<Mutex<PlanState>>>,
@@ -118,7 +122,7 @@ pub struct BuildUi {
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: true, launch: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None }
     }
 }
 
@@ -368,11 +372,16 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     if mode != "area" {
         crate::limits::write_snapshot(&out, &world.resource::<Editor>().doc);
     }
-    let install = req.install.unwrap_or(true);
+    // nothing goes into the game folder unless asked for
+    let install = req.install.unwrap_or(false);
     let launch = req.launch.unwrap_or(false) && install;
+    let gentle = req.gentle.unwrap_or(false);
     let mut args = vec!["build".to_string(), format!("--mode={mode}")];
     if install {
         args.push("--install".into());
+    }
+    if gentle {
+        args.push("--gentle".into());
     }
     if let Some((b, s)) = area {
         args.push(format!("--box={},{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4], b[5]));
@@ -383,7 +392,7 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;
     b.show_job = true;
-    Ok(json!({"started": true, "mode": mode, "install": install, "launch": launch, "box": area.map(|a| a.0), "spawn": area.map(|a| a.1)}))
+    Ok(json!({"started": true, "mode": mode, "install": install, "launch": launch, "gentle": gentle, "box": area.map(|a| a.0), "spawn": area.map(|a| a.1)}))
 }
 
 fn plan(world: &mut World) -> Result<Value, String> {
@@ -545,6 +554,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         ui.add_enabled_ui(b.install, |ui| {
             ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
         });
+        ui.checkbox(&mut b.gentle, "Щадящий режим").on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
         let over = crate::limits::over_now();
         if !over.is_empty() {
             ui.colored_label(theme::ERROR, format!("Уже переполнено: {}. Сборка, скорее всего, не пройдёт.", over.join(", ")));
@@ -565,7 +575,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         });
     });
     if go {
-        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch});
+        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle});
         if b.mode == "area" {
             v["around"] = json!(if b.around_selection { "selection" } else { "camera" });
             v["radius"] = json!(b.radius);

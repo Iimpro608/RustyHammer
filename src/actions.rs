@@ -70,8 +70,11 @@ pub enum Action {
     },
     /// Save, then compile the test map in the background (the 3_build_test_map step).
     Build {
-        #[serde(default = "yes")]
+        #[serde(default)]
         install: bool,
+        /// Idle priority on half the cores.
+        #[serde(default)]
+        gentle: bool,
     },
     /// Entities by class / model substring / Source box / selection / layer / my edits; `query` matches
     /// id, class, model and targetname. Also returns counts per layer.
@@ -1272,7 +1275,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Err(e)
             }
         },
-        Action::Build { install } => build(world, install),
+        Action::Build { install, gentle } => build(world, install, gentle),
         Action::Compile(req) => crate::buildjob::action(world, req),
         Action::List { query, layer, mine, class, model, min, max, selected, limit, expr } => (|| {
             let expr = match expr.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
@@ -2269,7 +2272,7 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
     Ok(Some((written, proc, taken)))
 }
 
-fn build(world: &mut World, install: bool) -> ActionResult {
+fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     if world.resource::<Actions>().build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) {
         return Err("a build is already running".into());
     }
@@ -2293,9 +2296,12 @@ fn build(world: &mut World, install: bool) -> ActionResult {
     if install {
         args.push("--install");
     }
+    if gentle {
+        args.push("--gentle");
+    }
     let proc = owner::spawn(&python, &script, &args)?;
     world.resource_mut::<Actions>().build = Some(BuildState { proc, started: Instant::now() });
-    Ok(json!({"started": true, "install": install}))
+    Ok(json!({"started": true, "install": install, "gentle": gentle}))
 }
 
 fn finish(world: &mut World, p: Pending, r: ActionResult) {

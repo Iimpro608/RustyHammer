@@ -282,7 +282,10 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Undo => Action::Undo,
         Cmd::Redo => Action::Redo,
         Cmd::Save => Action::Save { path: None },
-        Cmd::Build => Action::Build { install: true },
+        Cmd::Build => {
+            crate::buildjob::open_dialog();
+            return None;
+        }
         Cmd::Focus => Action::Focus { ids: None },
         Cmd::Ground => Action::Ground { ids: None },
         Cmd::Align => Action::Align { ids: None },

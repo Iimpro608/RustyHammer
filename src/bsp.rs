@@ -1,0 +1,280 @@
+//! Lump sizes and the few records the limits panel needs from a compiled BSP (version 20).
+//! A compressed lump (LZMA, bspzip -compress) reports its real size in the header's fourCC
+//! field, so counts stay right; the game lumps and the entity text of such a lump are skipped.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const HEADER_LUMPS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lump {
+    pub off: usize,
+    pub len: usize,
+    pub ver: i32,
+    /// Uncompressed size of an LZMA lump, 0 for a plain one.
+    pub raw_len: usize,
+}
+
+impl Lump {
+    pub fn size(&self) -> usize {
+        if self.raw_len > 0 { self.raw_len } else { self.len }
+    }
+    pub fn plain(&self) -> bool {
+        self.raw_len == 0
+    }
+}
+
+pub struct Bsp {
+    pub data: Vec<u8>,
+    pub lumps: [Lump; HEADER_LUMPS],
+}
+
+fn i32_at(b: &[u8], o: usize) -> Option<i32> {
+    b.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn u16_at(b: &[u8], o: usize) -> Option<u16> {
+    b.get(o..o + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn f32_at(b: &[u8], o: usize) -> Option<f32> {
+    b.get(o..o + 4).map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+}
+
+/// What a static or detail prop lump holds: model names and how many props use each.
+#[derive(Clone, Debug, Default)]
+pub struct PropLump {
+    pub names: Vec<String>,
+    pub per_model: Vec<usize>,
+    pub count: usize,
+}
+
+impl Bsp {
+    pub fn read(path: &Path) -> Result<Bsp, String> {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Bsp::parse(data)
+    }
+
+    pub fn parse(data: Vec<u8>) -> Result<Bsp, String> {
+        if data.len() < 8 + 16 * HEADER_LUMPS || &data[0..4] != b"VBSP" {
+            return Err("не файл BSP".into());
+        }
+        let mut lumps = [Lump::default(); HEADER_LUMPS];
+        for (i, l) in lumps.iter_mut().enumerate() {
+            let o = 8 + 16 * i;
+            let off = i32_at(&data, o).unwrap_or(0).max(0) as usize;
+            let len = i32_at(&data, o + 4).unwrap_or(0).max(0) as usize;
+            let ver = i32_at(&data, o + 8).unwrap_or(0);
+            let raw = i32_at(&data, o + 12).unwrap_or(0).max(0) as usize;
+            let len = if off + len <= data.len() { len } else { 0 };
+            *l = Lump { off, len, ver, raw_len: raw };
+        }
+        Ok(Bsp { data, lumps })
+    }
+
+    pub fn bytes(&self, i: usize) -> &[u8] {
+        let l = self.lumps[i];
+        &self.data[l.off..l.off + l.len]
+    }
+
+    /// Records in a lump of fixed-size records.
+    pub fn count(&self, i: usize, stride: usize) -> usize {
+        self.lumps[i].size() / stride
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        // leaf version 0 carries the ambient cube inline
+        let stride = if self.lumps[10].ver == 0 { 56 } else { 32 };
+        self.count(10, stride)
+    }
+
+    pub fn entity_text(&self) -> Option<String> {
+        self.lumps[0].plain().then(|| String::from_utf8_lossy(self.bytes(0)).into_owned())
+    }
+
+    /// Entity count and classes, from the entity lump.
+    pub fn entities(&self) -> Option<(usize, HashMap<String, usize>)> {
+        let text = self.entity_text()?;
+        let mut n = 0;
+        let mut classes: HashMap<String, usize> = HashMap::new();
+        for block in text.split('{').skip(1) {
+            n += 1;
+            let block = block.split('}').next().unwrap_or("");
+            if let Some(i) = block.find("\"classname\"") {
+                let rest = &block[i + 11..];
+                if let Some(a) = rest.find('"') {
+                    if let Some(b) = rest[a + 1..].find('"') {
+                        *classes.entry(rest[a + 1..a + 1 + b].to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        Some((n, classes))
+    }
+
+    fn game_lump(&self, tag: &[u8; 4]) -> Option<(i32, &[u8])> {
+        let l = self.lumps[35];
+        if !l.plain() {
+            return None;
+        }
+        let b = self.bytes(35);
+        let n = i32_at(b, 0)?.max(0) as usize;
+        for k in 0..n {
+            let o = 4 + 16 * k;
+            let id = b.get(o..o + 4)?;
+            let flags = u16_at(b, o + 4)?;
+            let ver = u16_at(b, o + 6)? as i32;
+            let fo = i32_at(b, o + 8)?.max(0) as usize;
+            let fl = i32_at(b, o + 12)?.max(0) as usize;
+            // the id is stored as a little-endian int of the big-endian tag
+            let mut rev = [0u8; 4];
+            rev.copy_from_slice(id);
+            rev.reverse();
+            if &rev == tag {
+                if flags & 1 != 0 {
+                    return None;
+                }
+                return self.data.get(fo..fo + fl).map(|d| (ver, d));
+            }
+        }
+        None
+    }
+
+    fn names(d: &[u8], n: usize, at: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let s = d.get(at + 128 * i..at + 128 * (i + 1)).unwrap_or(&[]);
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                String::from_utf8_lossy(&s[..end]).to_ascii_lowercase().replace('\\', "/")
+            })
+            .collect()
+    }
+
+    pub fn static_props(&self) -> Option<PropLump> {
+        let (_ver, d) = self.game_lump(b"sprp")?;
+        let nd = i32_at(d, 0)?.max(0) as usize;
+        let names = Self::names(d, nd, 4);
+        let mut p = 4 + 128 * nd;
+        let nl = i32_at(d, p)?.max(0) as usize;
+        p += 4 + 2 * nl;
+        let count = i32_at(d, p)?.max(0) as usize;
+        p += 4;
+        let mut per_model = vec![0; nd];
+        if count > 0 {
+            let stride = (d.len() - p) / count;
+            // origin, angles, then the model's dictionary index
+            for k in 0..count {
+                if let Some(m) = u16_at(d, p + k * stride + 24) {
+                    if let Some(c) = per_model.get_mut(m as usize) {
+                        *c += 1;
+                    }
+                }
+            }
+        }
+        Some(PropLump { names, per_model, count })
+    }
+
+    pub fn detail_props(&self) -> Option<PropLump> {
+        let (_ver, d) = self.game_lump(b"dprp")?;
+        let nd = i32_at(d, 0)?.max(0) as usize;
+        let names = Self::names(d, nd, 4);
+        let mut p = 4 + 128 * nd;
+        let ns = i32_at(d, p)?.max(0) as usize;
+        p += 4 + 32 * ns;
+        let count = i32_at(d, p)?.max(0) as usize;
+        p += 4;
+        let mut per_model = vec![0; nd];
+        if count > 0 {
+            let stride = (d.len() - p) / count;
+            // origin, angles, then the model index; sprites share index 0
+            for k in 0..count {
+                if let Some(m) = u16_at(d, p + k * stride + 24) {
+                    if let Some(c) = per_model.get_mut(m as usize) {
+                        *c += 1;
+                    }
+                }
+            }
+        }
+        Some(PropLump { names, per_model, count })
+    }
+
+    /// Bounds of the world model (model 0).
+    pub fn world_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let b = self.bytes(14);
+        let v = |i: usize| f32_at(b, 4 * i);
+        Some(([v(0)?, v(1)?, v(2)?], [v(3)?, v(4)?, v(5)?]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> Vec<u8> {
+        let mut b = vec![0u8; 8 + 16 * HEADER_LUMPS + 4];
+        b[0..4].copy_from_slice(b"VBSP");
+        b[4..8].copy_from_slice(&20i32.to_le_bytes());
+        b
+    }
+
+    fn set_lump(b: &mut Vec<u8>, i: usize, data: &[u8], raw: i32) {
+        let off = b.len();
+        b.extend_from_slice(data);
+        let o = 8 + 16 * i;
+        b[o..o + 4].copy_from_slice(&(off as i32).to_le_bytes());
+        b[o + 4..o + 8].copy_from_slice(&(data.len() as i32).to_le_bytes());
+        b[o + 12..o + 16].copy_from_slice(&raw.to_le_bytes());
+    }
+
+    #[test]
+    fn counts_and_entities() {
+        let mut b = header();
+        set_lump(&mut b, 1, &[0u8; 20 * 7], 0);
+        set_lump(&mut b, 3, &[0u8; 12], 12 * 100);
+        set_lump(&mut b, 0, b"{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"light\"\n}\n{\n\"classname\" \"light\"\n}\n\0", 0);
+        let bsp = Bsp::parse(b).unwrap();
+        assert_eq!(bsp.count(1, 20), 7);
+        assert_eq!(bsp.count(3, 12), 100, "compressed lump counts by its raw size");
+        let (n, c) = bsp.entities().unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(c["light"], 2);
+    }
+
+    #[test]
+    fn static_prop_lump() {
+        let mut sp = Vec::new();
+        sp.extend_from_slice(&2i32.to_le_bytes());
+        for n in ["models/a.mdl", "models/b.mdl"] {
+            let mut s = [0u8; 128];
+            s[..n.len()].copy_from_slice(n.as_bytes());
+            sp.extend_from_slice(&s);
+        }
+        sp.extend_from_slice(&0i32.to_le_bytes());
+        sp.extend_from_slice(&3i32.to_le_bytes());
+        for m in [1u16, 1, 0] {
+            let mut r = [0u8; 76];
+            r[24..26].copy_from_slice(&m.to_le_bytes());
+            sp.extend_from_slice(&r);
+        }
+        let mut b = header();
+        let dir_at = b.len();
+        let mut gl = Vec::new();
+        gl.extend_from_slice(&1i32.to_le_bytes());
+        let mut id = *b"sprp";
+        id.reverse();
+        gl.extend_from_slice(&id);
+        gl.extend_from_slice(&0u16.to_le_bytes());
+        gl.extend_from_slice(&10u16.to_le_bytes());
+        let data_off = dir_at + gl.len() + 8;
+        gl.extend_from_slice(&(data_off as i32).to_le_bytes());
+        gl.extend_from_slice(&(sp.len() as i32).to_le_bytes());
+        gl.extend_from_slice(&sp);
+        set_lump(&mut b, 35, &gl, 0);
+        let bsp = Bsp::parse(b).unwrap();
+        let p = bsp.static_props().unwrap();
+        assert_eq!(p.count, 3);
+        assert_eq!(p.per_model, vec![1, 2]);
+        assert_eq!(p.names[1], "models/b.mdl");
+    }
+}

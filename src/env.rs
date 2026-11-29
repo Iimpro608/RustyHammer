@@ -1,19 +1,29 @@
-//! Night preview and the 2D sky. The map shader lights evenly until a directional light is visible
-//! to the view: then it takes that light, the ambient colour and the distance fog of the camera.
-//! The moon sits on its own render layer, so thumbnails and the top-down map stay in daylight.
+//! The map's own light around the 3D view: moon, ambient, distance fog, clear colour and the 2D sky.
+//!
+//! One function, `sync`, owns all of it. It derives the picture from the inputs every time one of them
+//! changes, so any order of switching ends in the same frame:
+//! - the light mode of lit.rs. The game always plays this map at night, so the game-light views always
+//!   have the moon, the fog and the sky, and «Ночь» / «Небо карты» are locked there;
+//! - «Ночь» and «Небо карты», the work-light choices of the flat view;
+//! - the map's light_environment and env_fog_controller.
+//!
+//! The moon sits on its own render layer, so thumbnails and the top-down map stay in daylight; with
+//! shadows on it also takes layer 0, where the shadow casters are.
+
+use std::time::Instant;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
-use bevy::light::Skybox;
+use bevy::light::{CascadeShadowConfigBuilder, Skybox};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
 use serde_json::{Value, json};
 
+use crate::MainCam;
 use crate::assets::Lib;
 use crate::editor::Editor;
 use crate::scene;
-use crate::MainCam;
 
 pub const MOON_LAYER: usize = 31;
 
@@ -22,18 +32,47 @@ pub struct Moon;
 
 #[derive(Resource)]
 pub struct EnvState {
+    /// «Ночь» for the flat view.
     pub night: bool,
+    /// «Небо карты» for the flat view.
     pub sky: bool,
+    /// A game-light view is on: night and sky are forced, the two switches are locked.
+    pub game: bool,
     day_clear: Color,
     sky_image: Option<Handle<Image>>,
     sky_error: Option<String>,
+    applied: Option<View>,
     pub info: Value,
 }
 
 impl Default for EnvState {
     fn default() -> Self {
-        Self { night: false, sky: false, day_clear: Color::srgb(0.47, 0.52, 0.57), sky_image: None, sky_error: None, info: json!({"night": false, "sky": false}) }
+        Self {
+            night: false,
+            sky: false,
+            game: false,
+            day_clear: Color::srgb(0.47, 0.52, 0.57),
+            sky_image: None,
+            sky_error: None,
+            applied: None,
+            info: json!({"night": false, "sky": false}),
+        }
     }
+}
+
+/// Why «Ночь» and «Небо карты» do nothing in the game-light views.
+pub const GAME_LOCK: &str = "В игре на этой карте всегда ночь и видно небо, поэтому в виде «Как в игре» они включены всегда. Переключаются в «Ровном свете»";
+
+/// Everything the picture depends on. `sync` rebuilds the light whenever this differs from the last one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct View {
+    map: Option<Instant>,
+    rev: u64,
+    cam: Option<Entity>,
+    moon: bool,
+    game: bool,
+    sky: bool,
+    moon_shadow: bool,
 }
 
 pub fn main_layers() -> RenderLayers {
@@ -55,8 +94,7 @@ struct NightParams {
     fog: Option<([f32; 3], f32, f32, f32)>,
 }
 
-fn read_params(world: &World) -> NightParams {
-    let ed = world.resource::<Editor>();
+fn read_params(ed: &Editor) -> NightParams {
     let find = |cls: &str| ed.doc.points().find(|(_, e)| e.class().eq_ignore_ascii_case(cls)).map(|(_, e)| e.clone());
     let le = find("light_environment");
     let fogc = find("env_fog_controller");
@@ -79,61 +117,117 @@ fn lin(c: f32) -> f32 {
     (c / 255.0).clamp(0.0, 1.0).powf(2.2)
 }
 
-pub fn set_night(world: &mut World, on: bool) -> Value {
-    let old: Vec<Entity> = world.query_filtered::<Entity, With<Moon>>().iter(world).collect();
-    for e in old {
-        world.entity_mut(e).despawn();
-    }
-    let cam = world.query_filtered::<Entity, With<MainCam>>().iter(world).next();
-    if !on || !world.contains_resource::<Editor>() {
-        if let Some(c) = cam {
-            world.entity_mut(c).remove::<DistanceFog>();
-        }
-        let day = world.resource::<EnvState>().day_clear;
-        world.insert_resource(ClearColor(day));
-        let mut st = world.resource_mut::<EnvState>();
-        st.night = false;
-        st.info = json!({"night": false});
-        let sky = st.sky;
-        apply_sky(world, sky);
-        return world.resource::<EnvState>().info.clone();
-    }
-    let p = read_params(world);
-    // moon and ambient in the shader's linear units; Source keeps the ambient far weaker than the sun
-    let moon = Vec3::new(lin(p.moon[0]), lin(p.moon[1]), lin(p.moon[2])) * 0.85;
-    let amb = Vec3::new(lin(p.ambient[0]), lin(p.ambient[1]), lin(p.ambient[2])) * 0.9;
-    world.spawn((
-        DirectionalLight { color: Color::linear_rgb(moon.x, moon.y, moon.z), illuminance: 1.0, shadow_maps_enabled: false, ..default() },
-        Transform::IDENTITY.looking_to(p.ray, if p.ray.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y }),
-        RenderLayers::layer(MOON_LAYER),
-        Moon,
-    ));
-    world.insert_resource(GlobalAmbientLight { color: Color::linear_rgb(amb.x, amb.y, amb.z), brightness: 1.0, affects_lightmapped_meshes: true });
-    let mut info = json!({
-        "night": true,
-        "moon_dir_source": scene::to_source(-p.ray).map(|v| (v * 1000.0).round() / 1000.0),
-        "moon": p.moon, "ambient": p.ambient,
-    });
-    match (p.fog, cam) {
-        (Some((c, start, end, dens)), Some(cam)) => {
-            let col = Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, dens);
-            world.entity_mut(cam).insert(DistanceFog { color: col, falloff: FogFalloff::Linear { start, end }, ..default() });
-            world.insert_resource(ClearColor(Color::srgb(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0)));
-            info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});
-        }
-        (None, Some(cam)) => {
-            world.entity_mut(cam).remove::<DistanceFog>();
-            world.insert_resource(ClearColor(Color::srgb(0.05, 0.06, 0.08)));
-            info["fog"] = Value::Null;
-        }
-        _ => {}
+/// The flat view's choices, as the menu and the N key set them. Refused in the game-light views.
+pub fn set_choice(world: &mut World, night: Option<bool>, sky: Option<bool>) -> Result<Value, String> {
+    if world.resource::<EnvState>().game && (night.is_some() || sky.is_some()) {
+        return Err(GAME_LOCK.into());
     }
     let mut st = world.resource_mut::<EnvState>();
-    st.night = true;
+    if let Some(n) = night {
+        st.night = n;
+    }
+    if let Some(s) = sky {
+        st.sky = s;
+    }
+    sync(world);
+    Ok(world.resource::<EnvState>().info.clone())
+}
+
+fn want(world: &mut World) -> View {
+    let cam = world.query_filtered::<Entity, With<MainCam>>().iter(world).next();
+    let (map, rev) = match world.get_resource::<Editor>() {
+        Some(ed) => (world.resource::<crate::Loaded>().at, ed.revision),
+        None => (None, 0),
+    };
+    let has_map = map.is_some();
+    let game = has_map && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.mode != crate::lit::Mode::Flat);
+    let st = world.resource::<EnvState>();
+    View {
+        map,
+        rev,
+        cam,
+        moon: has_map && (game || st.night),
+        game,
+        sky: has_map && (game || st.sky),
+        moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
+    }
+}
+
+/// Brings moon, ambient, fog, clear colour and sky in line with the inputs; does nothing when they
+/// have not changed since the last call.
+pub fn sync(world: &mut World) {
+    let v = want(world);
+    if world.resource::<EnvState>().applied == Some(v) {
+        return;
+    }
+    let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
+    if map_changed {
+        let mut st = world.resource_mut::<EnvState>();
+        st.sky_image = None;
+        st.sky_error = None;
+    }
+    world.resource_mut::<EnvState>().game = v.game;
+    let params = if v.moon { world.get_resource::<Editor>().map(read_params) } else { None };
+    let mut info = json!({"night": v.moon, "night_choice": world.resource::<EnvState>().night, "sky_choice": world.resource::<EnvState>().sky, "game": v.game});
+
+    // moon: exactly one while it is wanted
+    let moons: Vec<Entity> = world.query_filtered::<Entity, With<Moon>>().iter(world).collect();
+    let keep = if params.is_some() { moons.first().copied() } else { None };
+    for e in moons.into_iter().filter(|e| Some(*e) != keep) {
+        world.entity_mut(e).despawn();
+    }
+    let mut clear = world.resource::<EnvState>().day_clear;
+    let mut fog = None;
+    match &params {
+        Some(p) => {
+            // moon and ambient in the shader's linear units; Source keeps the ambient far weaker than the sun
+            let moon = Vec3::new(lin(p.moon[0]), lin(p.moon[1]), lin(p.moon[2])) * 0.85;
+            let amb = Vec3::new(lin(p.ambient[0]), lin(p.ambient[1]), lin(p.ambient[2])) * 0.9;
+            let light = DirectionalLight { color: Color::linear_rgb(moon.x, moon.y, moon.z), illuminance: 1.0, shadow_maps_enabled: v.moon_shadow, ..default() };
+            let tf = Transform::IDENTITY.looking_to(p.ray, if p.ray.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
+            let layers = if v.moon_shadow { RenderLayers::from_layers(&[0, MOON_LAYER]) } else { RenderLayers::layer(MOON_LAYER) };
+            let cascades = CascadeShadowConfigBuilder { num_cascades: 3, first_cascade_far_bound: 900.0, maximum_distance: 7000.0, ..default() }.build();
+            match keep {
+                Some(e) => {
+                    world.entity_mut(e).insert((light, tf, layers, cascades));
+                }
+                None => {
+                    world.spawn((light, tf, layers, cascades, Moon));
+                }
+            }
+            world.insert_resource(GlobalAmbientLight { color: Color::linear_rgb(amb.x, amb.y, amb.z), brightness: 1.0, affects_lightmapped_meshes: true });
+            info["moon_dir_source"] = json!(scene::to_source(-p.ray).map(|v| (v * 1000.0).round() / 1000.0));
+            info["moon"] = json!(p.moon);
+            info["ambient"] = json!(p.ambient);
+            info["moon_shadow"] = json!(v.moon_shadow);
+            clear = Color::srgb(0.05, 0.06, 0.08);
+            if let Some((c, start, end, dens)) = p.fog {
+                fog = Some(DistanceFog { color: Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, dens), falloff: FogFalloff::Linear { start, end }, ..default() });
+                clear = Color::srgb(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0);
+                info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});
+            } else {
+                info["fog"] = Value::Null;
+            }
+        }
+        None => {
+            world.insert_resource(GlobalAmbientLight::default());
+        }
+    }
+    world.insert_resource(ClearColor(clear));
+    if let Some(cam) = v.cam {
+        match fog {
+            Some(f) => {
+                world.entity_mut(cam).insert(f);
+            }
+            None => {
+                world.entity_mut(cam).remove::<DistanceFog>();
+            }
+        }
+    }
+    info["sky"] = sky(world, v);
+    let mut st = world.resource_mut::<EnvState>();
     st.info = info;
-    let sky = st.sky;
-    apply_sky(world, sky);
-    world.resource::<EnvState>().info.clone()
+    st.applied = Some(v);
 }
 
 /// Source sky faces as a cubemap. Source names them rt=+X, bk=-X, lf=+Y, ft=-Y, up=+Z, dn=-Z; the side
@@ -182,16 +276,17 @@ fn build_sky(world: &mut World) -> Result<Handle<Image>, String> {
     Ok(world.resource_mut::<Assets<Image>>().add(img))
 }
 
-pub fn apply_sky(world: &mut World, on: bool) {
-    let cam = world.query_filtered::<Entity, With<MainCam>>().iter(world).next();
-    world.resource_mut::<EnvState>().sky = on;
-    let Some(cam) = cam else { return };
-    if !on {
+fn sky(world: &mut World, v: View) -> Value {
+    let Some(cam) = v.cam else { return json!(false) };
+    if !v.sky {
         world.entity_mut(cam).remove::<Skybox>();
-        world.resource_mut::<EnvState>().info["sky"] = json!(false);
-        return;
+        return json!(false);
     }
-    if world.resource::<EnvState>().sky_image.is_none() && world.contains_resource::<Editor>() {
+    let fresh = {
+        let st = world.resource::<EnvState>();
+        st.sky_image.is_none() && st.sky_error.is_none()
+    };
+    if fresh && world.contains_resource::<Editor>() {
         match build_sky(world) {
             Ok(h) => world.resource_mut::<EnvState>().sky_image = Some(h),
             Err(e) => {
@@ -200,29 +295,19 @@ pub fn apply_sky(world: &mut World, on: bool) {
             }
         }
     }
-    let night = world.resource::<EnvState>().night;
     let st = world.resource::<EnvState>();
-    let err = st.sky_error.clone();
-    if let Some(h) = st.sky_image.clone() {
-        world.entity_mut(cam).insert(Skybox { image: Some(h), brightness: sky_brightness(night), ..default() });
-        world.resource_mut::<EnvState>().info["sky"] = json!(true);
-    } else {
-        world.resource_mut::<EnvState>().info["sky"] = json!({"error": err});
-    }
-}
-
-/// A new map has another sky and maybe other night settings.
-pub fn on_map_loaded(world: &mut World) {
-    world.resource_mut::<EnvState>().sky_image = None;
-    world.resource_mut::<EnvState>().sky_error = None;
-    let (night, sky) = {
-        let s = world.resource::<EnvState>();
-        (s.night, s.sky)
-    };
-    if night {
-        set_night(world, true);
-    } else if sky {
-        apply_sky(world, true);
+    match st.sky_image.clone() {
+        Some(h) => {
+            // the game draws the 2D sky unlit, in its own colours; the flat night preview dims it
+            let b = sky_brightness(v.moon && !v.game);
+            world.entity_mut(cam).insert(Skybox { image: Some(h), brightness: b, ..default() });
+            json!(true)
+        }
+        None => {
+            let err = st.sky_error.clone();
+            world.entity_mut(cam).remove::<Skybox>();
+            json!({"error": err})
+        }
     }
 }
 
@@ -233,7 +318,7 @@ pub fn copy_view_env(world: &World, from: Entity) -> (Option<DistanceFog>, Optio
 
 /// The skybox pass multiplies by the camera exposure (default EV100 9.7); the rest of the scene is
 /// drawn unlit and ignores it, so the sky is scaled back to its own texture colours.
-pub fn sky_brightness(night: bool) -> f32 {
+pub fn sky_brightness(dim: bool) -> f32 {
     let k = 1.0 / bevy::camera::Exposure::default().exposure();
-    if night { k * 0.22 } else { k }
+    if dim { k * 0.22 } else { k }
 }

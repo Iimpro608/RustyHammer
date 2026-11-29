@@ -126,11 +126,11 @@ pub struct Brushes {
     bvh_dirty: bool,
     adj: Option<HashMap<u64, Vec<u64>>>,
     pub hidden: HashSet<u64>,
+    /// Layer switches of the view: «Браши мира» off, «Вода» off. What is not drawn is not picked.
+    off: (bool, bool),
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
     pub stale: Vec<Stale>,
-    /// Records (or rec:hash) to drop on the next save.
-    pub forget: Vec<String>,
     pub rev: u64,
 }
 
@@ -316,9 +316,9 @@ pub fn install(world: &mut World, set: BrushSet) {
         bvh_dirty: false,
         adj: None,
         hidden: HashSet::new(),
+        off: (false, false),
         moved: Vec::new(),
         stale,
-        forget: Vec::new(),
         rev: 1,
     });
     let take = world.resource::<crate::settings::Settings>().take_along;
@@ -405,7 +405,17 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 
 impl Brushes {
     fn pickable(&self, id: u64) -> bool {
-        self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id))
+        self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id) && self.shown(i))
+    }
+
+    fn shown(&self, i: &Info) -> bool {
+        !(if i.geo.water { self.off.1 } else { self.off.0 })
+    }
+
+    /// The nearest brush under a click: like [`Self::ray`], without the layers switched off.
+    pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
+        let off: HashSet<u64> = if self.off == (false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
+        self.ray(o, d, &off, false)
     }
 
     /// The nearest pickable brush on a Source ray.
@@ -826,6 +836,13 @@ fn update(world: &mut World) {
     if !world.contains_resource::<Brushes>() || !world.contains_resource::<Editor>() {
         return;
     }
+    let off = {
+        let v = world.resource::<ViewState>();
+        (v.layers_off.contains(&crate::layers::Layer::Brushes), v.layers_off.contains(&crate::layers::Layer::Water))
+    };
+    if world.resource::<Brushes>().off != off {
+        world.resource_mut::<Brushes>().off = off;
+    }
     // a point entity picked elsewhere ends the brush selection
     if !world.resource::<Selection>().ids.is_empty() && !world.resource::<BrushSel>().ids.is_empty() {
         let mut s = world.resource_mut::<BrushSel>();
@@ -893,13 +910,14 @@ fn refresh_view(world: &mut World) {
     }
     let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     let s = world.resource::<BrushSel>();
+    let forget = world.resource::<Editor>().forget.clone();
     let b = world.resource::<Brushes>();
     // a selection made by clicking still shows its remembered name when it is exactly that structure
     let name = s.name.clone().or_else(|| {
         let mine: HashSet<&str> = s.ids.iter().filter_map(|id| b.info.get(id)).map(|i| i.key.hash.as_str()).collect();
         (!mine.is_empty()).then(|| names.iter().find(|(_, hs)| hs.len() == mine.len() && hs.iter().all(|h| mine.contains(h.as_str()))).map(|(n, _)| n.clone())).flatten()
     });
-    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: b.forget.len(), ..Default::default() };
+    let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
         v.hi = hi;
@@ -929,7 +947,7 @@ fn refresh_view(world: &mut World) {
     let hashes: HashSet<&str> = b.info.values().map(|i| i.key.hash.as_str()).collect();
     v.names = names.iter().map(|(n, l)| (n.clone(), l.iter().filter(|h| hashes.contains(h.as_str())).count(), l.len())).collect();
     for st in &b.stale {
-        if b.forget.iter().any(|f| f == &st.id || f.starts_with(&format!("{}:", st.id))) {
+        if forget.iter().any(|f| f == &st.id || f.starts_with(&format!("{}:", st.id))) {
             continue;
         }
         let text = if st.op == "disp_edit" {
@@ -1193,7 +1211,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "select" => {
             let id = match (r.brush, r.ray, r.at) {
                 (Some(id), _, _) => Some(id),
-                (_, Some(v), _) => world.resource::<Brushes>().ray([v[0] as f64, v[1] as f64, v[2] as f64], [v[3] as f64, v[4] as f64, v[5] as f64], &HashSet::new(), false).map(|h| h.0),
+                (_, Some(v), _) => world.resource::<Brushes>().pick_ray([v[0] as f64, v[1] as f64, v[2] as f64], [v[3] as f64, v[4] as f64, v[5] as f64]).map(|h| h.0),
                 (_, _, Some(p)) => {
                     let b = world.resource::<Brushes>();
                     b.info
@@ -1364,9 +1382,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         SolidOwner::World => SolidOwner::World,
                         own => {
                             let src = own.entity().unwrap();
-                            let kv = ed.doc.owner_kv(&own).unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect();
                             let id = *new_owner.entry(src).or_insert_with(|| ed.doc.alloc_id());
-                            SolidOwner::New { id, kv }
+                            ed.doc.copy_owner(&own, id)
                         }
                     };
                 }
@@ -1474,18 +1491,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         }
         "stale_forget" => {
             let rec = r.rec.ok_or("rec")?;
-            let mut b = world.resource_mut::<Brushes>();
-            let st = b.stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
-            if st.op == "move_structure" {
-                for m in &st.missing {
-                    b.forget.push(format!("{rec}:{}", m.hash));
-                }
-            } else {
-                b.forget.push(rec.clone());
-            }
-            b.rev += 1;
-            drop(b);
-            world.resource_mut::<Editor>().revision += 1;
+            let st = world.resource::<Brushes>().stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
+            let keys = if st.op == "move_structure" { st.missing.iter().map(|m| format!("{rec}:{}", m.hash)).collect() } else { vec![rec.clone()] };
+            editor::queue_forget(world, "Забыть правку браша", keys, false);
+            world.resource_mut::<Brushes>().rev += 1;
             info(world)
         }
         "stale_apply" => {
@@ -1530,11 +1539,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let n = solids.len();
             editor::apply_mixed(world, "Применить правку браша", vec![], solids)?;
-            {
-                let mut b = world.resource_mut::<Brushes>();
-                b.forget.extend(forget);
-                b.rev += 1;
-            }
+            // one step: undoing the move also takes back dropping the old record
+            editor::queue_forget(world, "Применить правку браша", forget, true);
+            world.resource_mut::<Brushes>().rev += 1;
             let mut v = info(world)?;
             v["applied"] = json!(n);
             Ok(v)
@@ -1567,7 +1574,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "names": v.names.iter().map(|(n, f, t)| json!({"name": n, "found": f, "total": t})).collect::<Vec<_>>(),
         "problems": v.problems.iter().map(|p| json!({"kind": format!("{:?}", p.kind), "key": p.key, "text": p.text, "at": p.at, "can_apply": p.can_apply, "ids": p.ids.len()})).collect::<Vec<_>>(),
         "hidden": v.hidden,
-        "forget": b.forget,
+        "forget": world.resource::<Editor>().forget,
         "detached": b.detached.len(),
         "brushes": b.info.len(),
         "split_next": v.split_next,
@@ -1580,19 +1587,21 @@ pub fn restore_forget(world: &mut World, f: Vec<String>) {
     if f.is_empty() {
         return;
     }
-    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+    if let Some(mut ed) = world.get_resource_mut::<Editor>() {
         for x in f {
-            if !b.forget.contains(&x) {
-                b.forget.push(x);
+            if !ed.forget.contains(&x) {
+                ed.forget.push(x);
             }
         }
+    }
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
         b.rev += 1;
     }
 }
 
 pub fn take_forget(world: &mut World) -> Vec<String> {
-    let Some(mut b) = world.get_resource_mut::<Brushes>() else { return vec![] };
-    let f = std::mem::take(&mut b.forget);
+    let Some(f) = world.get_resource_mut::<Editor>().map(|mut ed| std::mem::take(&mut ed.forget)) else { return vec![] };
+    let Some(mut b) = world.get_resource_mut::<Brushes>() else { return f };
     for st in b.stale.iter_mut() {
         st.missing.retain(|m| !f.iter().any(|x| *x == st.id || *x == format!("{}:{}", st.id, m.hash)));
     }
@@ -1610,7 +1619,7 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     }
     let os = to_source(o);
     let ds = to_source(d);
-    let hit = world.resource::<Brushes>().ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64], &HashSet::new(), false);
+    let hit = world.resource::<Brushes>().pick_ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
     // a displacement or other ground in front of the brush wins
     let ground = world.resource::<Editor>().world_bvh.ray(o, d, 1e7).map(|h| h.t as f64);
     let Some((id, t)) = hit else { return false };
@@ -1853,10 +1862,14 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
             }
             match p.kind {
                 BKind::Stale => {
-                    if ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий браш у старого места (или браш из правки встанет туда)").clicked() {
+                    let r = ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий браш у старого места (или браш из правки встанет туда)");
+                    theme::mark(ui.ctx(), format!("stale:apply:{}", p.key), r.rect);
+                    if r.clicked() {
                         actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
                     }
-                    if ui.button("забыть").on_hover_text("Убрать эту правку из файла правок при сохранении").clicked() {
+                    let r = ui.button("забыть").on_hover_text("Убрать эту правку из файла правок при сохранении; отменяется как любая правка");
+                    theme::mark(ui.ctx(), format!("stale:forget:{}", p.key), r.rect);
+                    if r.clicked() {
                         actions.push(Action::Brush(BrushReq { op: "stale_forget".into(), rec: Some(p.key.clone()), ..Default::default() }));
                     }
                 }

@@ -23,6 +23,8 @@ mod editor;
 mod faces;
 mod ground;
 mod env;
+mod eyes;
+mod listen;
 mod icons;
 mod input;
 mod kv;
@@ -471,6 +473,8 @@ fn main() {
     lit::add(&mut app);
     litcheck::add(&mut app);
     litglow::add(&mut app);
+    eyes::add(&mut app);
+    listen::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
@@ -505,6 +509,8 @@ fn main() {
         .init_resource::<Selection>()
         .init_resource::<History>()
         .init_resource::<ViewState>()
+        .init_resource::<work::Finder>()
+        .init_resource::<work::Problems>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
@@ -605,6 +611,8 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     if first {
         app::retarget_autosave(world, &vmf);
     }
+    // an offer was worked out against the map being replaced
+    world.remove_resource::<Restore>();
     let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
@@ -713,9 +721,11 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new() });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
+    world.insert_resource(work::Finder::default());
+    world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);
@@ -729,7 +739,6 @@ fn poll_loader(world: &mut World) {
     let ents = world.resource::<Ents>().roots.len();
     wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
     tools::load_groups(world);
-    env::on_map_loaded(world);
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();
@@ -805,6 +814,7 @@ fn check_autosave(world: &mut World) {
     let ed = world.resource::<editor::Editor>();
     let mut states = Vec::new();
     let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
+    let cur_total = cur.len();
     for (id, e) in auto.points() {
         if ed.doc.get(id) != Some(e) {
             if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
@@ -827,7 +837,7 @@ fn check_autosave(world: &mut World) {
             continue;
         }
         let owner = match owner {
-            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default() },
+            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
             o => o.clone(),
         };
         solids.push((id, text, owner));
@@ -839,6 +849,13 @@ fn check_autosave(world: &mut World) {
         }
     }
     if states.is_empty() && solids.is_empty() {
+        return;
+    }
+    // ids are only comparable within one generation of the file: an autosave of a rebuilt or another
+    // map would turn into mass deletions and additions by id
+    let (removed, total) = (states.iter().filter(|(_, e)| e.is_none()).count(), cur_total.max(1));
+    if removed * 10 > total || states.len() * 4 > total {
+        wlog!("автокопия {} не от этой карты ({} вещей удалила бы, {} изменила бы из {}): не предлагаю, файл оставлен", file.display(), removed, states.len(), total);
         return;
     }
     let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);

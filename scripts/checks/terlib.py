@@ -2,7 +2,7 @@
 import json, os, shutil, socket, subprocess, sys, time
 
 SB = 'C:/rh_sandbox'
-W = SB + '/sbter'
+W = os.environ.get('TER_SB') or SB + '/sbter'
 SHOTS = W + '/shots'
 PORT = int(os.environ.get('TER_PORT', '27860'))
 BUILT = os.environ.get('TER_EXE') or SB + '/terraintarget/release/rusty-hammer.exe'

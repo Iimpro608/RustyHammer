@@ -297,7 +297,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
 }
 
 /// `ui` commands from the control port: panel switches and the stand-in pointer.
-fn ui_requests(mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: ResMut<Settings>, mut problems: ResMut<Problems>, mut script: ResMut<crate::input::Script>) {
+fn ui_requests(sel: Res<Selection>, mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: ResMut<Settings>, mut problems: ResMut<Problems>, mut script: ResMut<crate::input::Script>) {
     for r in std::mem::take(&mut actions.ui_req) {
         if let Some(q) = &r.palette {
             u.extra.palette = Some(extra::Palette { query: q.clone(), fresh: true, ..Default::default() });
@@ -352,7 +352,7 @@ fn ui_requests(mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: Re
             u.hd.debug = b;
         }
         if let Some(b) = r.confirm_delete {
-            u.extra.confirm_delete = b.then_some(0);
+            u.extra.confirm_delete = b.then(|| sel.ids.iter().copied().collect());
         }
         if let Some(s) = &r.source {
             u.browser.source = if s == "map" { browser::Source::Map } else { browser::Source::Catalog };
@@ -1433,12 +1433,17 @@ fn ui_system(
                     settings.foliage_distance = d;
                 }
                 theme::section(ui, "Свет и небо");
-                let mut night = env.night;
-                if ui.checkbox(&mut night, "Ночь (N)").on_hover_text("Луна и туман карты").changed() {
+                // the game-light views show the map as the game does: always night, always the sky
+                let mut night = env.night || env.game;
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
+                theme::mark(ui.ctx(), "view:night", r.rect);
+                if r.changed() {
                     actions.push(Action::Env { night: Some(night), sky: None });
                 }
-                let mut sky = env.sky;
-                if ui.checkbox(&mut sky, "Небо карты").changed() {
+                let mut sky = env.sky || env.game;
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut sky, "Небо карты")).on_disabled_hover_text(crate::env::GAME_LOCK);
+                theme::mark(ui.ctx(), "view:sky", r.rect);
+                if r.changed() {
                     actions.push(Action::Env { night: None, sky: Some(sky) });
                 }
                 theme::section(ui, "Значки");
@@ -1508,7 +1513,10 @@ fn ui_system(
                 if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
                     c = Some(Cmd::Legend);
                 }
-                if theme::icon_button(ui, set, Icon::Night, &cmds::tip(Cmd::Night, s), env.night, ready).clicked() {
+                let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
+                let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
+                theme::mark(ui.ctx(), "tool:night", r.rect);
+                if r.clicked() {
                     c = Some(Cmd::Night);
                 }
                 if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
@@ -1831,13 +1839,13 @@ fn ui_system(
         }
     }
 
-    // the map from above
+    // the map from above, and the 2D top view, which lays the same picture under its boxes:
+    // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
+    if (mm.show || u.extra.ortho.get(ortho::Axis::Top).on) && ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
+        actions.push(Action::Minimap { show: None, refresh: true, path: None });
+        mm.queued = true;
+    }
     if mm.show {
-        // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
-        if ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
-            actions.push(Action::Minimap { show: None, refresh: true, path: None });
-            mm.queued = true;
-        }
         let mut open = true;
         egui::Window::new("Карта сверху").open(&mut open).default_size([560.0, 560.0]).resizable(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
             ui.horizontal(|ui| {
@@ -2133,6 +2141,7 @@ fn ui_system(
             "legend": settings.legend,
             "more": u.card.more,
             "zoom": zoom,
+            "view_rect": u.view_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),
             "pointer": u.cursor.map(|p| [p.x, p.y]),
             "over_ui": u.over_ui,
             "handles": u.hd.json(),
@@ -2154,7 +2163,7 @@ fn ui_system(
             }),
             "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
             "problems": problems.items.len(),
-            "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete},
+            "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete.as_ref().map(|v| v.len())},
             "tour": u.extra.tour,
             "views": ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots})).collect::<Vec<_>>(),
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),

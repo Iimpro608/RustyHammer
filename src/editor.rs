@@ -28,6 +28,8 @@ pub struct Editor {
     pub found: HashMap<u64, Option<Ent>>,
     /// The file was written but edits.py did not record it: regeneration still uses the older log.
     pub unrecorded: Option<String>,
+    /// Brush records (or rec:hash) to drop from the owner edits on the next save.
+    pub forget: Vec<String>,
 }
 
 impl Editor {
@@ -43,7 +45,7 @@ impl Editor {
 
     /// Something is not yet durable: unwritten changes, or written but not recorded.
     pub fn needs_save(&self) -> bool {
-        self.doc.is_dirty() || self.unrecorded.is_some()
+        self.doc.is_dirty() || self.unrecorded.is_some() || !self.forget.is_empty()
     }
 }
 
@@ -109,6 +111,8 @@ pub struct Group {
     pub solids: Vec<SolidChange>,
     /// A brush stroke's dabs share one step.
     pub stroke: Option<u64>,
+    /// Brush records this step queued for dropping at save.
+    pub forget: Vec<String>,
 }
 
 #[derive(Resource, Default)]
@@ -413,7 +417,7 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
         h.redo.clear();
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.changes.extend(changes),
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new() }),
         }
     }
     Ok(ids)
@@ -494,10 +498,29 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new() }),
         }
     }
     Ok(())
+}
+
+/// A step that only queues brush records for dropping at save (or adds them to the step just made).
+pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last: bool) {
+    let mut ed = world.resource_mut::<Editor>();
+    let keys: Vec<String> = keys.into_iter().filter(|k| !ed.forget.contains(k)).collect();
+    if keys.is_empty() {
+        return;
+    }
+    ed.forget.extend(keys.iter().cloned());
+    ed.revision += 1;
+    let mut h = world.resource_mut::<History>();
+    match h.undo.last_mut() {
+        Some(g) if join_last => g.forget.extend(keys),
+        _ => {
+            h.redo.clear();
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys });
+        }
+    }
 }
 
 pub fn undo(world: &mut World, redo: bool) -> Option<String> {
@@ -517,6 +540,11 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
         })
     };
+    // a save already dropped these records from the owner edits: nothing left to take back
+    let blocked = blocked.or_else(|| {
+        let ed = world.resource::<Editor>();
+        (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки брашей уже удалены из файла правок при сохранении".to_string())
+    });
     if let Some(why) = blocked {
         let mut h = world.resource_mut::<History>();
         h.failed = Some(why);
@@ -542,7 +570,19 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 let _ = ed.doc.add_solid(c.id, t, c.owner.clone());
             }
         }
+        if redo {
+            for k in &g.forget {
+                if !ed.forget.contains(k) {
+                    ed.forget.push(k.clone());
+                }
+            }
+        } else {
+            ed.forget.retain(|k| !g.forget.contains(k));
+        }
         ed.revision += 1;
+    }
+    if !g.forget.is_empty() {
+        world.resource_mut::<crate::brushes::Brushes>().rev += 1;
     }
     let sids: Vec<u64> = g.solids.iter().map(|c| c.id).collect();
     if !sids.is_empty() {

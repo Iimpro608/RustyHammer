@@ -142,6 +142,23 @@ pub fn take_pick(b: &mut BuildUi, f: &mut FaceUi) {
     }
 }
 
+/// The card's line about the map's t-junction budget, and whether it is short.
+pub fn seams_line(used: Option<f64>) -> Option<(String, bool)> {
+    use crate::build::{SEAM_LIMIT, SEAM_OPENING, SEAM_ROOF};
+    use crate::names::plural;
+    let used = used?;
+    let left = (SEAM_LIMIT - used).max(0.0) as usize;
+    let pct = format!("{:.1}", used / SEAM_LIMIT * 100.0).replace('.', ",");
+    if left < SEAM_OPENING {
+        return Some((format!("Швы карты: {pct} %. Проёмы и крыши уже не поместятся — в игре будут щели"), true));
+    }
+    let n_op = left / SEAM_OPENING;
+    let n_roof = left / SEAM_ROOF;
+    let n_op = format!("{n_op} {}", plural(n_op, "проём", "проёма", "проёмов"));
+    let roofs = if n_roof == 0 { "ни одной крыши".to_string() } else { format!("{n_roof} {}", plural(n_roof, "крышу", "крыши", "крыш")) };
+    Some((format!("Швы карты: {pct} %. Места примерно на {n_op} или {roofs}; стены, лестницы, ограды — почти даром"), n_roof < 2))
+}
+
 pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>) {
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10));
     frame.show(ui, |ui| {
@@ -171,6 +188,12 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             b.draw = None;
             b.grab = None;
             b.slide = None;
+        }
+        if let Some((line, short)) = seams_line(b.seams) {
+            let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(
+                "Оценка по последней сборке карты и постройкам с тех пор. Т-образные стыки граней латаются индексами (лумп 39, предел 65 536); при переполнении vbsp бросает их латать, и в игре видны щели.",
+            );
+            theme::mark(ui.ctx(), "build:seams", r.rect);
         }
         ui.add_space(6.0);
         if b.kind == Kind::Opening {

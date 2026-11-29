@@ -146,6 +146,8 @@ pub struct BuildUi {
     pub hover_op: Option<(u64, usize)>,
     /// New doors, windows and gates get a leaf model.
     pub op_leaf: bool,
+    /// Expected t-junction indices in use (see `seam_budget`), refreshed each frame the tool is on.
+    pub seams: Option<f64>,
     /// The room whose wall arrows are shown.
     pub active_room: Option<String>,
     place: Option<HouseReq>,
@@ -210,6 +212,7 @@ impl Default for BuildUi {
             slide: None,
             hover_op: None,
             op_leaf: false,
+            seams: None,
             active_room: None,
             place: None,
             roof_shape: 0,
@@ -290,6 +293,10 @@ pub fn add(app: &mut App) {
 fn tidy(world: &mut World) {
     let on = world.get_resource::<crate::ui::UiState>().is_some_and(|u| u.tool == crate::ui::Tool::Build);
     if on {
+        let s = seam_budget(world);
+        if world.resource::<BuildUi>().seams != s {
+            world.resource_mut::<BuildUi>().seams = s;
+        }
         return;
     }
     let any = world.query_filtered::<Entity, With<GhostMesh>>().iter(world).next().is_some() || !world.resource::<GhostLines>().lines.is_empty();
@@ -515,6 +522,33 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     Ok(ents)
 }
 
+/// Expected t-junction indices (BSP lump 39) a part adds on Widows Field, measured with h_cost.py:
+/// openings and roofs put corners on the edges of neighbouring faces; stairs and fences stand free.
+pub fn seam_cost(p: &Part) -> usize {
+    match p {
+        Part::Wall(w) => SEAM_WALL + SEAM_OPENING * w.openings.len(),
+        Part::Slab(s) if s.kind == "found" => 0,
+        Part::Slab(_) => SEAM_WALL,
+        Part::Roof(_) => SEAM_ROOF,
+        Part::Stair(_) | Part::Fence(_) => 0,
+    }
+}
+
+pub const SEAM_WALL: usize = 4;
+pub const SEAM_OPENING: usize = 34;
+pub const SEAM_ROOF: usize = 128;
+pub const SEAM_LIMIT: f64 = 65_536.0;
+
+/// The t-junction budget for the card: expected use now (last build plus the parts' cost since), or
+/// None before the first build.
+pub fn seam_budget(world: &World) -> Option<f64> {
+    let st = world.get_resource::<crate::limits::LimitsState>()?;
+    let rows = crate::limits::rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
+    let r = rows.into_iter().find(|r| r.def.id == "primindices")?;
+    r.last?;
+    r.est.or(r.last)
+}
+
 /// Built parts on the map by kind, for the statistics: label, parts, brushes.
 pub fn built_summary(world: &World) -> Vec<(String, usize, usize)> {
     let Some(cache) = world.get_resource::<BuiltCache>() else { return vec![] };
@@ -717,6 +751,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "handles": u.handles.iter().map(|(e, p)| json!({"ent": e, "px": p})).collect::<Vec<_>>(),
                 "slide": u.slide.as_ref().map(|s| json!({"ent": s.ent, "idx": s.idx, "at": s.at})), "hover_op": u.hover_op,
                 "op_leaf": u.op_leaf,
+                "seams": u.seams, "seams_line": crate::ui::build::seams_line(u.seams).map(|l| l.0),
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
                 "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
             }))

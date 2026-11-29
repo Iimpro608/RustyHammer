@@ -54,3 +54,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

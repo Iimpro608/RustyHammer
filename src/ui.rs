@@ -4,11 +4,13 @@
 
 mod browser;
 pub(crate) mod build;
+pub(crate) mod buildset;
 mod card;
 mod extra;
 pub(crate) mod foliage;
 mod handles;
 mod more;
+mod newmap;
 mod ortho;
 pub(crate) mod overlay;
 mod hidden_ui;
@@ -208,6 +210,11 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// The 3D view between the panels as of the last frame, in interface points.
+    pub fn view_area(&self) -> Option<egui::Rect> {
+        self.extra.marks.get("view").copied()
+    }
+
     /// Bookmarks and variants are read again in a couple of frames.
     pub fn refresh_lists(&mut self) {
         self.extra.refresh_in = 2;
@@ -287,7 +294,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 

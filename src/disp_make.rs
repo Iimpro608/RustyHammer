@@ -338,6 +338,8 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
     match r.op.as_str() {
         "info" => Ok(info(world, &r)),
         "draw" | "new" => crate::disp_new::op(world, &r),
+        "palette" => crate::paint::op(world, &r),
+        "auto" => Ok(crate::autopaint::report(world)),
         "make" => make(world, &r),
         "remove" => remove(world, &r),
         "sew" => sew(world, &r),

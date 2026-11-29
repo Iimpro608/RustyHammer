@@ -530,16 +530,14 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         .par_chunks(256)
         .map(|chunk| {
             let mut out = Partial { map: HashMap::new(), pieces: Vec::new(), n: MeshCount::default() };
+            // terrain too: a brush edited later is taken out of its merged chunk, or the old surface stays drawn
+            // over the new one (a lowered or repainted patch would not show)
             for solid in chunk {
-                if solid.sides.iter().any(|s| s.dispinfo.is_some()) {
-                    mesh_solid(solid, &ctx, &mut out.map, &mut out.n);
-                } else {
-                    let mut own = HashMap::new();
-                    mesh_solid(solid, &ctx, &mut own, &mut out.n);
-                    let mut v: Vec<(Key, Acc)> = own.into_iter().collect();
-                    v.sort_by(|a, b| a.0.cmp(&b.0));
-                    out.pieces.push((solid.id, v));
-                }
+                let mut own = HashMap::new();
+                mesh_solid(solid, &ctx, &mut own, &mut out.n);
+                let mut v: Vec<(Key, Acc)> = own.into_iter().collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                out.pieces.push((solid.id, v));
             }
             tick(Some(&prog), chunk.len());
             out

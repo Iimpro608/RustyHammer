@@ -5,7 +5,7 @@ must apply it. Nothing of the owner's is read or written: all paths are in the s
 usage: python rt.py <tools dir with edits.py and owner_edits.py> [<gen dir for hcommon's imports>]"""
 import copy, os, re, sys
 
-S = 'C:/rh_sandbox/sbter'
+S = os.environ.get('TER_SB') or 'C:/rh_sandbox/sbter'
 TOOLS = sys.argv[1]
 os.environ['WF_EDIT_DIR'] = S + '/rt/edit'
 os.environ['WF_OUT_DIR'] = S + '/rt/out'

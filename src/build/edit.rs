@@ -71,6 +71,7 @@ pub struct Vals {
     fence_kind: usize,
     fence_h: f64,
     found_h: f64,
+    ends: Option<[V2; 2]>,
 }
 
 pub fn vals(u: &BuildUi) -> Vals {
@@ -95,6 +96,7 @@ pub fn vals(u: &BuildUi) -> Vals {
         fence_kind: u.fence_kind,
         fence_h: u.fence_h,
         found_h: u.found_h,
+        ends: u.ends,
     }
 }
 
@@ -130,6 +132,14 @@ fn diff(o: &Vals, n: &Vals) -> EditSet {
         fence: (o.fence_kind != n.fence_kind).then(|| super::site::FENCES[n.fence_kind.min(super::site::FENCES.len() - 1)].0.to_string()),
         fence_h: f(o.fence_h, n.fence_h),
         found_h: f(o.found_h, n.found_h),
+        a: match (o.ends, n.ends) {
+            (Some(x), Some(y)) if x[0] != y[0] => Some(y[0]),
+            _ => None,
+        },
+        b: match (o.ends, n.ends) {
+            (Some(x), Some(y)) if x[1] != y[1] => Some(y[1]),
+            _ => None,
+        },
         ..Default::default()
     }
 }
@@ -322,6 +332,12 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let mut u = world.resource_mut::<BuildUi>();
     // the room's own walls, floor and ceiling give the room view its values
     let wall = if room { group.iter().find_map(|x| if let Part::Wall(w) = &x.built.part { Some(w.clone()) } else { None }) } else { None };
+    u.ends = match (&f.built.part, room) {
+        (Part::Wall(w), false) => Some([w.a, w.b]),
+        (Part::Stair(s), _) => Some([s.a, s.b]),
+        (Part::Fence(s), _) => Some([s.a, s.b]),
+        _ => None,
+    };
     match (&f.built.part, &wall) {
         (_, Some(w)) | (Part::Wall(w), None) => {
             u.height = w.top - w.base;
@@ -441,6 +457,36 @@ pub fn edit_plan(world: &World, ent: u64, room: bool, s: &EditSet, sink: f64) ->
             }
             remove.push(t.ent);
             add.push(Built { part: p, group: t.built.group.clone() });
+        }
+    }
+    if let (false, Some(i), Part::Wall(old)) = (room, sel_idx, &f.built.part) {
+        // a corner is shared: the walls meeting the moved end on the same level take it along
+        if let Part::Wall(new) = &add[i].part {
+            let moves: Vec<(V2, V2)> = [(old.a, new.a), (old.b, new.b)].into_iter().filter(|(o, n)| len2(sub2(*o, *n)) > 0.01).collect();
+            if !moves.is_empty() {
+                for x in parts {
+                    if remove.contains(&x.ent) {
+                        continue;
+                    }
+                    let Part::Wall(w) = &x.built.part else { continue };
+                    if (w.base - old.base).abs() > 1.0 {
+                        continue;
+                    }
+                    let to = |p: V2| moves.iter().find(|(o, _)| len2(sub2(p, *o)) < 0.5).map(|m| m.1);
+                    let (na, nb) = (to(w.a), to(w.b));
+                    if na.is_none() && nb.is_none() {
+                        continue;
+                    }
+                    let mut w = w.clone();
+                    w.a = na.unwrap_or(w.a);
+                    w.b = nb.unwrap_or(w.b);
+                    if len2(sub2(w.b, w.a)) < 8.0 {
+                        return Err("соседняя стена стала бы слишком короткой".into());
+                    }
+                    remove.push(x.ent);
+                    add.push(Built { part: Part::Wall(w), group: x.built.group.clone() });
+                }
+            }
         }
     }
     if let Some((poly, z, d)) = lift {

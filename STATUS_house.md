@@ -201,6 +201,13 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - The brush is removed in the same undo step (`Plan.drop_solids`), and the new wall is picked.
   - Ground, floors and anything lower than it is thick are not picked at all. Other refusals show the reason under a disabled button.
   - op `adopt` (ent = solid id); `info.plain` = {solid, refused}; check `scripts/checks/h6c_adopt.py [1.0|1.5]`.
+- «Крыша» picks the room by marching along the ray: the first room it enters below its walls' tops (roofs are passed through, so a ray can go over a roofed room to the next one). The ground point looks through built walls and used to roof the room behind. Covered by the last case in h4_roof.
+- Checks enter «Строить» via `group:build` + `tool:Стена` (integration's tool row); the kinds are `seg:<name>` on the card.
+- Item 7 (expert mode), first piece — exact ends:
+  - In «Полный» (`BuildUi.expert` = !simple, set by ui.rs before the card), «Править» on a single wall, stair or fence shows «Точно»: x and y of A and B (`build:end:<a|b>:<x|y>`).
+  - The value goes out like the other card fields: once the field lets go and the mouse is up (`Vals.ends` → `EditSet.a/b`).
+  - A wall end moved alone (field or handle) takes along the walls that meet it on the same level, so a corner moves as one. A neighbour left shorter than 8 is refused.
+  - `info.card.ends` and `info.card.expert`; check `scripts/checks/h7_exact.py [1.0|1.5]`.
 
 ## Checks
 

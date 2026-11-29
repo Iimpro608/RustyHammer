@@ -1,12 +1,17 @@
-# wfedit: status on 2026-11-29
+# wfedit: status on 2026-11-30
 
 ## Installed build
 
-Rusty Hammer 0.9.0 in `tools/map-editor/RustyHammer/versions/0.9.0-20261129-190621` (`current.txt` points there; the two previous versions are kept), built from `main` at e05cfda: light (d6e3fe8), ux (a9f7ca8 with the hidden-things fix 44eb027) and app (24bf86c, merge 76bd32a) on top of terrain item 1 (2aa2e4b, 4cb7f3c). `target/release/` holds the same build as `rusty-hammer.exe` and `wfedit.exe`.
+Rusty Hammer 0.9.0 in `tools/map-editor/RustyHammer/versions/0.9.0-20261130-002217` (`current.txt` points there; the two previous versions are kept), built from `main` at 6a57b75: everything merged so far (terrain items 1 and 2, light, ux, app) plus the review fixes listed below. `target/release/` holds the same build as `rusty-hammer.exe` and `wfedit.exe`.
 
-Checks on that build: run_checks.py all green except cx34 (known), ux_run.sh 16/16 at 1.0 and 1.5, light_matrix --quick and light_tools all OK. The checks were brought in line with the ux layout: «Простой» shows the light bar only while game light is on and has «Слои» and «Файл»; the pick list takes a press only after the pointer rests on it; a refusal toast covers the view for 4 s; a build in a sandbox that already has an up-to-date one is reused.
+Checks on that build: run_checks.py all green except cx34 (known), ux_run.sh 16/16 at 1.0 and 1.5. The real `edits.py` and `gen/owner_edits.py` carry terrain's disp_edit patch (copies before it: `py_history/*.2026-11-29_before-disp-edit`); `buildmodes.py` carries the «Область» fix below.
 
-Merged after it, not installed yet: terrain item 2 (aef9d21: «Рельеф» brush, disp_edit). The real `edits.py` and `gen/owner_edits.py` were patched by `scripts/py/disp_edit_*.py`; the copies before that are `py_history/*.2026-11-29_before-disp-edit`.
+The sandbox project file (`widows_field.rhproj` beside the test settings) keeps layers per map: ux_run.sh deletes it before every check, or a check that switches a layer off leaks into the next one.
+
+## Stage 6c (branch `stage-6c`, worktree in the session scratchpad)
+
+- Step 1, «Блок» (d0f85ca): the strip tile in «Правка» (Hammer preset Shift+B) drags a base on the ground; the block is grid-snapped outward, its bottom at the lower ground height rounded down to a whole unit, 128 high, func_detail, material `DEV/DEV_MEASUREGENERIC01B`. One undo step «Новый блок». Port: `brush op=box lo hi [material] [detail]`. Check s6c1: input drag, undo/redo, save and record (`add_solid`), restart, area build through vbsp with no leak or brush complaint.
+- Next: face resize, vertex/edge move with a convexity check, clip, hollow, primitives, tie to entity / move to world.
 
 ## «Область» with 0 brushes (fixed 11-29 evening)
 

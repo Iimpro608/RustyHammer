@@ -2236,6 +2236,7 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
+    crate::minimap::on_saved(world);
     let taken = crate::brushes::take_forget(world);
     let forget = taken.join(",");
     let mut args = vec!["save"];
@@ -2415,8 +2416,7 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
         }
         Job::Minimap { pending, path, until } => {
             let m = world.resource::<crate::minimap::Minimap>();
-            let saved = m.map_file.as_ref().map(|f| f.is_file()).unwrap_or(false);
-            if m.busy || (path.is_some() && !saved) {
+            if m.busy {
                 if Instant::now() > until {
                     // let the button try again instead of spinning forever
                     crate::minimap::cancel(world);
@@ -2425,7 +2425,16 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                 }
                 return Some(Job::Minimap { pending, path, until });
             }
+            if let Some(e) = &m.error {
+                let e = e.clone();
+                finish(world, pending, Err(e));
+                return None;
+            }
             let mut v = m.json();
+            if path.is_some() && !m.map_file.as_ref().is_some_and(|f| f.is_file()) {
+                finish(world, pending, Err("the top-down map has no cached picture".into()));
+                return None;
+            }
             if let (Some(to), Some(from)) = (&path, &m.map_file) {
                 match std::fs::copy(from, to) {
                     Ok(_) => v["path"] = json!(to.display().to_string()),

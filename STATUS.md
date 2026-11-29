@@ -2,7 +2,7 @@
 
 ## Installed build
 
-`target/release/wfedit.exe`, built from `main`. `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
+`target/release/wfedit.exe` (06:19), built from `main` at d334873, with `ux` merged. `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
 
 What `main` has:
 - **Stage 6a:**
@@ -32,11 +32,31 @@ What `main` has:
     - a skin out of range is reset to 0;
     - the selection is captured when you click;
     - replacement mode stays open until the change succeeds.
+- **QA report fixes** (`../QA_REPORT.md`):
+  - **#3:** a structure keeps the set of things it carried when it was selected, so moving it never picks up more. A copy carries the copies of those things, so deleting the copy leaves the originals.
+  - **#4:** Delete, Ctrl+D, H and «На землю» work on a brush selection (keys, strip button, `run`).
+  - **#5:** `edits.py open` without `base/<map>.gen.vmf`: when the generator's build VMF predates every edit, it is used and copied as the base. The real folder only has the old `…b1.gen.vmf`.
+  - **#2 and #11:** fixed by Codex #7.
 - **edits.py:**
   - brushes are compared by their texture axes too, so a texture-only edit gets saved;
   - a brush that is both moved and recoloured is saved as `replace_solid`.
 
 The Python files `maps_src/widows_field/gen/owner_edits.py` and `build_hammer/tools/edits.py` live outside this repository. Their changes are not in git.
+
+## How each fix was checked
+
+- **Through real `input` events** (mouse and keys in the editor window):
+  - the 6b faces tool (fc.py, fc2.py, then a replay check);
+  - QA #4 (Ctrl+D and Delete keys, qa4.py);
+  - the regression scripts uxovl.py, hd.py and simple.py on the installed build.
+- **Through the control port only:**
+  - Codex #3 and #4 (cx34.py);
+  - #8 (cx8.py);
+  - #2 (cx2.py: crash, then restart);
+  - #7 (cx7.py: set, save, replay);
+  - QA #3 (qa3.py).
+- **Python fixtures only:** Codex #1 and the replay additions (codex1.py), QA #5 (open with an empty base folder against the real generator VMF, read-only).
+- All the scripts are in `scripts/checks/`. Sandbox: sb7 on control port 27735, started with `sb7run.sh`.
 
 ## Branches
 
@@ -57,8 +77,15 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
 - **New icon ids from 6b** (vector placeholders, no frame): `tool_faces`, `act_eyedrop`, `act_fit`, `act_align_world`, `act_align_face`.
 - **Regression scripts** are in the session scratchpad and may be gone: ovl.py, hd.py, simple.py, fc.py (faces), codex1.py, cx34.py, cx8.py, cx2.py, cx7.py, brush_rt.py, carry.py. They run against a sandbox copy on control port 27735, never against the owner's files.
 
-## Merge state (06:06)
+## Not done from the QA list
 
-- `ux` 5b02171 is merged into `main` (ceafeed). Build and cargo test 28/28 pass. The regression scripts simple.py and fc.py pass, while ovl.py and hd.py fail: «click on two markers opens the list», and «hover plane xy» / «xy square» moving along z. wf-ux has been asked whether the scripts are just out of date after their redesign or this is a regression.
+QA #9 (one undo step per keystroke in card fields), #10 (dirty flag and «Моё» after undo to the saved state), #18 (restore prompt offers undone changes), #19 (UI «Собрать» always passes --install; wf-build owns the build rework), #8 (box select takes sky_camera, sounds, sprites), #17, #20, #22, #23. The pick list, handle and minimap items are wf-ux's: see STATUS_ux.md.
+
+## Merge state (06:27)
+
+- `ux` is fully merged, up to 7872884. cargo test passes 29/29. uxovl.py, hd.py, simple.py, fc.py and qa4.py pass on the installed build.
+  - The old ovl.py marker step is out of date by design: a click now takes the front thing, and the list opens on a right-click or on 2+ markers. Use uxovl.py.
+  - The hd.py plane-square failure was in hit() and is fixed by 30e4515. It also failed on main without ux.
+- A fallback worktree `tools/map-editor/wfedit-noux` (1636145 + the QA #3/#4 commit, without ux) was built for comparison only and is not installed. It can be removed with `git worktree remove`.
 - `app` 7943cb9 is not merged. It renames the exe to rusty-hammer.exe, moves the data folder to %LOCALAPPDATA%/RustyHammer and adds the start screen. That is too large for the last window; merge it next session and run the regressions afterwards.
 - `build` and `light` have no commits beyond main.

@@ -2592,6 +2592,10 @@ pub fn run_actions(world: &mut World) {
             return;
         }
         let p = world.resource_mut::<Actions>().queue.pop_front().unwrap();
+        if world.resource::<crate::Cli>().offscreen && matches!(p.action, Action::Input { .. } | Action::Ui(_) | Action::Explain { .. }) {
+            finish(world, p, Err("no window in this mode: input, ui and explain need the editor window".into()));
+            continue;
+        }
         if front {
             if let Some(e) = failed {
                 // the start screen has a window to look at and click on

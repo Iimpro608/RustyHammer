@@ -1,7 +1,7 @@
 mod actions;
 mod assets;
 mod brush;
-mod bsp;
+mod litbsp;
 mod lightcheck;
 mod lit;
 mod litbake;

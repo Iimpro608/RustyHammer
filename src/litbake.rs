@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use bevy::math::Vec3;
 
-use crate::bsp::{self, Bsp, LightSet, LightType};
+use crate::litbsp::{self as bsp, Bsp, LightSet, LightType};
 use crate::pick::Bvh;
 use crate::scene::{to_bevy32, to_source};
 

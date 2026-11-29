@@ -237,7 +237,8 @@ if stack:
         # back on the thing (the menu row it was opened from lies over the list), then press beside it
         e.inp({'move': stack}, frames=4)
         e.inp({'move': a}, {'press': 'left'}, frames=2)
-        e.check(e.ui().get('over_ui') is False, '29 a quick press where the list lies goes to the view')
+        lp = e.ui()['handles']['last_press']
+        e.check(lp is not None and dist(lp['at'], a) < 1.0, f'29 a quick press where the list lies goes to the view ({lp})')
         e.inp({'drag': {'to': [a[0] + 90, a[1] + 30], 'frames': 10}}, {'wait': 2}, {'release': 'left'}, frames=4)
         o1 = e.ent(sel)['origin']
         e.check(math.hypot(o1[0] - o0[0], o1[1] - o0[1]) > 10, f'29 that press drags the chosen thing ({o0[:2]} -> {o1[:2]})')

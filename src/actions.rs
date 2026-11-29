@@ -70,8 +70,11 @@ pub enum Action {
     },
     /// Save, then compile the test map in the background (the 3_build_test_map step).
     Build {
-        #[serde(default = "yes")]
+        #[serde(default)]
         install: bool,
+        /// Idle priority on half the cores.
+        #[serde(default)]
+        gentle: bool,
     },
     /// Entities by class / model substring / Source box / selection / layer / my edits; `query` matches
     /// id, class, model and targetname. Also returns counts per layer.
@@ -489,6 +492,15 @@ pub enum Action {
         #[serde(default)]
         top: Option<usize>,
     },
+    /// Engine limits: last build (exact) and the document now (estimate); `id` one limit, `open` the window.
+    Limits {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        open: Option<bool>,
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Problems: scans the map; `fix` applies the one-click fix to these ids (only of `kind` if given).
     Problems {
         #[serde(default)]
@@ -558,6 +570,9 @@ pub enum Action {
     /// name / select_named / forget_name (name), move (delta), rotate (deg, pivot), transform (r, t), duplicate
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
+    /// Build modes: op plan (time per mode), start (mode draft/area/full; box, around camera/selection,
+    /// radius, spawn; install; launch), status, cancel, dialog.
+    Compile(crate::buildjob::CompileReq),
     /// Faces of brushes: `op` select (brush + side, or ray; add), clear, eyedrop (on), pick (brush + side or ray:
     /// take that face's look onto the selected faces), material (material; every side of the selected brushes
     /// when no face is selected), set / nudge (shift_u, shift_v, scale_u, scale_v, rot; stroke), fit,
@@ -670,7 +685,7 @@ impl Action {
         "status", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -678,7 +693,7 @@ impl Action {
             self,
             Action::Status | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
-                | Action::Kit { .. } | Action::Run { name: None }
+                | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
         )
     }
 }
@@ -1264,7 +1279,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Err(e)
             }
         },
-        Action::Build { install } => build(world, install),
+        Action::Build { install, gentle } => build(world, install, gentle),
+        Action::Compile(req) => crate::buildjob::action(world, req),
         Action::List { query, layer, mine, class, model, min, max, selected, limit, expr } => (|| {
             let expr = match expr.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
                 Some(x) => Some(crate::work::parse_expr(x)?),
@@ -2047,6 +2063,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             crate::work::where_find(world, crate::work::WhereQuery { ids, model, class, exact, tag, site, layer, expr }, step, select_all, clear)
         }
         Action::Stats { top } => Ok(crate::work::stats_json(world, top.unwrap_or(50))),
+        Action::Limits { id, open, refresh } => crate::limits::action(world, open, refresh, id),
         Action::Problems { fix, kind } => (|| {
             let kind = match kind {
                 Some(k) => Some(crate::work::Trouble::ALL.into_iter().find(|t| t.code() == k).ok_or_else(|| format!("no kind {k}"))?),
@@ -2247,6 +2264,7 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
+    crate::minimap::on_saved(world);
     let taken = crate::brushes::take_forget(world);
     let forget = taken.join(",");
     let mut args = vec!["save"];
@@ -2266,7 +2284,7 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
     Ok(Some((written, proc, taken)))
 }
 
-fn build(world: &mut World, install: bool) -> ActionResult {
+fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     if world.resource::<Actions>().build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) {
         return Err("a build is already running".into());
     }
@@ -2290,9 +2308,12 @@ fn build(world: &mut World, install: bool) -> ActionResult {
     if install {
         args.push("--install");
     }
+    if gentle {
+        args.push("--gentle");
+    }
     let proc = owner::spawn(&python, &script, &args)?;
     world.resource_mut::<Actions>().build = Some(BuildState { proc, started: Instant::now() });
-    Ok(json!({"started": true, "install": install}))
+    Ok(json!({"started": true, "install": install, "gentle": gentle}))
 }
 
 fn finish(world: &mut World, p: Pending, r: ActionResult) {
@@ -2426,8 +2447,7 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
         }
         Job::Minimap { pending, path, until } => {
             let m = world.resource::<crate::minimap::Minimap>();
-            let saved = m.map_file.as_ref().map(|f| f.is_file()).unwrap_or(false);
-            if m.busy || (path.is_some() && !saved) {
+            if m.busy {
                 if Instant::now() > until {
                     // let the button try again instead of spinning forever
                     crate::minimap::cancel(world);
@@ -2436,7 +2456,16 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                 }
                 return Some(Job::Minimap { pending, path, until });
             }
+            if let Some(e) = &m.error {
+                let e = e.clone();
+                finish(world, pending, Err(e));
+                return None;
+            }
             let mut v = m.json();
+            if path.is_some() && !m.map_file.as_ref().is_some_and(|f| f.is_file()) {
+                finish(world, pending, Err("the top-down map has no cached picture".into()));
+                return None;
+            }
             if let (Some(to), Some(from)) = (&path, &m.map_file) {
                 match std::fs::copy(from, to) {
                     Ok(_) => v["path"] = json!(to.display().to_string()),

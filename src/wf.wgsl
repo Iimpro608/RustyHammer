@@ -1,5 +1,8 @@
 #import bevy_pbr::forward_io::VertexOutput
-#import bevy_pbr::mesh_view_bindings::{view, lights}
+#import bevy_pbr::mesh_view_bindings::{view, lights, clustered_lights}
+#import bevy_pbr::mesh_functions::get_tag
+#import bevy_pbr::clustered_forward as clustering
+#import bevy_pbr::shadows
 
 struct WfParams {
     tint: vec4<f32>,
@@ -7,7 +10,7 @@ struct WfParams {
     xf1b: vec4<f32>,
     xf2a: vec4<f32>,
     xf2b: vec4<f32>,
-    // x: alpha-test cutoff (0 = off), y: 1 = textured, z: 1 = two-texture blend
+    // x: alpha-test cutoff (0 = off), y: 1 = textured, z: 1 = two-texture blend, w: 1 = unlit material
     flags: vec4<f32>,
 };
 
@@ -16,8 +19,192 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var s1: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var t2: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var s2: sampler;
+// light data shared by every map material, laid out by lit.rs (flat f32 addressing)
+@group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(7) var lm_smp: sampler;
 
 const SUN: vec3<f32> = vec3<f32>(0.42, 0.78, 0.46);
+
+fn rd(i: u32) -> f32 {
+    return L[i >> 2u][i & 3u];
+}
+fn rd3(i: u32) -> vec3<f32> {
+    return vec3<f32>(rd(i), rd(i + 1u), rd(i + 2u));
+}
+
+// Source attenuation 1 / (c + l·d + q·d²) of world light `o`, with vrad's spot cone and the engine's hard radius
+fn source_light(o: u32, wp: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let lp = rd3(o);
+    let d = lp - wp;
+    let dist2 = max(dot(d, d), 1.0);
+    let dist = sqrt(dist2);
+    let reach = rd(o + 7u);
+    if (dist > reach) {
+        return vec3<f32>(0.0);
+    }
+    let radius = rd(o + 11u);
+    if (radius > 0.0 && dist > radius) {
+        return vec3<f32>(0.0);
+    }
+    let dir = d / dist;
+    let ndl = max(dot(n, dir), 0.0);
+    if (ndl <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    var ratio = 1.0 / max(rd(o + 8u) + rd(o + 9u) * dist + rd(o + 10u) * dist2, 1e-6);
+    if (rd(o + 3u) > 1.5) {
+        let sd = -dot(dir, rd3(o + 12u));
+        let stopdot = rd(o + 15u);
+        let stopdot2 = rd(o + 16u);
+        if (sd <= stopdot2) {
+            return vec3<f32>(0.0);
+        }
+        if (sd < stopdot) {
+            var f = (sd - stopdot2) / max(stopdot - stopdot2, 1e-4);
+            let ex = rd(o + 17u);
+            if (ex != 0.0 && ex != 1.0) {
+                f = pow(f, ex);
+            }
+            ratio = ratio * f;
+        }
+    }
+    // vrad's _hardfalloff fade, so the fast view does not glow past where the bake stops
+    let fs = rd(o + 18u);
+    let fe = rd(o + 19u);
+    if (fe > fs && dist > fs) {
+        ratio = ratio * clamp((fe - dist) / (fe - fs), 0.0, 1.0);
+    }
+    return rd3(o + 4u) * ratio * ndl;
+}
+
+// Source ambient cube: +X -X +Y -Y +Z -Z in Source axes, weighted by the squared normal
+fn cube(o: u32, ns: vec3<f32>) -> vec3<f32> {
+    let n2 = ns * ns;
+    let x = select(rd3(o + 3u), rd3(o), ns.x >= 0.0);
+    let y = select(rd3(o + 9u), rd3(o + 6u), ns.y >= 0.0);
+    let z = select(rd3(o + 15u), rd3(o + 12u), ns.z >= 0.0);
+    return n2.x * x + n2.y * y + n2.z * z;
+}
+
+// world position covered from the sky (cave, crypt, house): no sky ambient in the fast view
+fn sky_open(wp: vec3<f32>) -> f32 {
+    let off = u32(rd(19u));
+    if (off == 0u) {
+        return 1.0;
+    }
+    let cell = rd(23u);
+    let gx = i32(floor((wp.x - rd(24u)) / cell));
+    let gz = i32(floor((wp.z - rd(25u)) / cell));
+    let w = i32(rd(26u));
+    let h = i32(rd(27u));
+    if (gx < 0 || gz < 0 || gx >= w || gz >= h) {
+        return 1.0;
+    }
+    let top = rd(off + u32(gz * w + gx));
+    return select(1.0, 0.0, wp.y < top - 24.0);
+}
+
+fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
+    var light = vec3<f32>(0.0);
+    // a wall under the eaves still faces open sky: look a little way out from the surface
+    let open = sky_open(wp + n * 64.0);
+    // sky ambient: the upper half of the cube sees the sky, sides half of it
+    let amb = rd3(20u);
+    let up = max(ns.z, 0.0);
+    light += amb * open * (up * up + 0.5 * (ns.x * ns.x + ns.y * ns.y));
+    if (rd(15u) > 0.5) {
+        let ldir = rd3(12u);
+        let ndl = max(dot(n, ldir), 0.0);
+        if (ndl > 0.0) {
+            var sh = 1.0;
+            if (rd(28u) > 0.5 && lights.n_directional_lights > 0u) {
+                sh = shadows::fetch_directional_shadow(0u, vec4<f32>(wp, 1.0), n, view_z, frag.xy);
+            }
+            light += rd3(16u) * ndl * sh * open;
+        }
+    }
+    // every world light through the coarse grid
+    let lights_off = u32(rd(3u));
+    let cell = rd(6u);
+    let gw = i32(rd(7u));
+    let gh = i32(rd(8u));
+    let gx = i32(floor((wp.x - rd(4u)) / cell));
+    let gz = i32(floor((wp.z - rd(5u)) / cell));
+    if (gx >= 0 && gz >= 0 && gx < gw && gz < gh) {
+        let c = u32(rd(9u)) + u32(gz * gw + gx) * 2u;
+        let start = u32(rd(c));
+        let count = u32(rd(c + 1u));
+        let list = u32(rd(10u));
+        for (var k = 0u; k < count; k = k + 1u) {
+            let li = u32(rd(list + start + k));
+            light += source_light(lights_off + li * 20u, wp, n);
+        }
+    }
+    // the nearest lights also exist as engine point lights with shadow maps: take the occluded share back
+    let ci = clustering::view_fragment_cluster_index(frag.xy, view_z, false);
+    let r = clustering::unpack_clusterable_object_index_ranges(ci);
+    for (var i = r.first_point_light_index_offset; i < r.first_reflection_probe_index_offset; i = i + 1u) {
+        let id = clustering::get_clusterable_object_id(i);
+        let cl = &clustered_lights.data[id];
+        let mine = i32((*cl).position_radius.w + 0.5) - 1;
+        if (mine < 0 || ((*cl).flags & 1u) == 0u) {
+            continue;
+        }
+        let contrib = source_light(lights_off + u32(mine) * 20u, wp, n);
+        if (dot(contrib, vec3<f32>(1.0)) <= 0.0) {
+            continue;
+        }
+        var vis = 1.0;
+        if (i < r.first_spot_light_index_offset) {
+            vis = shadows::fetch_point_shadow(id, vec4<f32>(wp, 1.0), n, frag.xy);
+        } else {
+            vis = shadows::fetch_spot_shadow(id, vec4<f32>(wp, 1.0), n, (*cl).shadow_map_near_z, frag.xy);
+        }
+        light -= contrib * (1.0 - vis);
+    }
+    return max(light, vec3<f32>(0.0));
+}
+
+// a model lit like the engine lights a prop: leaf ambient cube plus up to four world lights
+fn prop_light(rec: u32, wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>) -> vec3<f32> {
+    var light = cube(rec, ns);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let o = rec + 20u + k * 10u;
+        let kind = rd(o + 9u);
+        if (kind < 0.5) {
+            continue;
+        }
+        let col = rd3(o + 3u);
+        if (kind > 2.5) {
+            light += col * max(dot(n, rd3(o)), 0.0);
+        } else {
+            let d = rd3(o) - wp;
+            let dist2 = max(dot(d, d), 1.0);
+            let dist = sqrt(dist2);
+            let att = 1.0 / max(rd(o + 6u) + rd(o + 7u) * dist + rd(o + 8u) * dist2, 1e-6);
+            light += col * att * max(dot(n, d / dist), 0.0);
+        }
+    }
+    return light;
+}
+
+// false colour of a light level, dark to bright; the legend in lit.rs uses the same stops
+fn heat(l: f32) -> vec3<f32> {
+    // 0 at 2^-9 (a pitch-black corner), 1 at 2 (beside a torch)
+    let x = clamp((log2(max(l, 1e-5)) + 9.0) / 10.0, 0.0, 1.0);
+    let c0 = vec3<f32>(0.02, 0.02, 0.10);
+    let c1 = vec3<f32>(0.25, 0.05, 0.55);
+    let c2 = vec3<f32>(0.10, 0.45, 0.80);
+    let c3 = vec3<f32>(0.20, 0.80, 0.35);
+    let c4 = vec3<f32>(0.95, 0.85, 0.20);
+    let c5 = vec3<f32>(1.00, 1.00, 1.00);
+    if (x < 0.2) { return mix(c0, c1, x / 0.2); }
+    if (x < 0.4) { return mix(c1, c2, (x - 0.2) / 0.2); }
+    if (x < 0.6) { return mix(c2, c3, (x - 0.4) / 0.2); }
+    if (x < 0.8) { return mix(c3, c4, (x - 0.6) / 0.2); }
+    return mix(c4, c5, (x - 0.8) / 0.2);
+}
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -43,13 +230,62 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         n = -n;
     }
     let sky = 0.5 + 0.5 * n.y;
-    // even daylight unless the view sees a directional light (the night preview)
+    let flag = lights.ambient_color.a;
     var light = vec3<f32>(0.38 + 0.14 * sky + 0.62 * max(dot(n, normalize(SUN)), 0.0));
-    if (lights.n_directional_lights > 0u) {
+    var out = vec4<f32>(c.rgb * light, c.a);
+    if (flag < -0.5 && flag > -1.5) {
+        // game light (lit.rs): r = mode (baked 1, fast 2), g = light-level overlay,
+        // b = HDR exposure, negative to hatch what the build lacks
+        let mode = lights.ambient_color.r;
+        let wp = in.world_position.xyz;
+        let ns = vec3<f32>(n.x, -n.z, n.y);
+        let view_z = dot(vec4<f32>(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
+        let tag = get_tag(in.instance_index);
+        var baked = false;
+        light = vec3<f32>(0.0);
+        if (p.flags.w > 0.5) {
+            light = vec3<f32>(1.0);
+            baked = true;
+        } else if (mode > 0.5 && mode < 1.5) {
+#ifdef VERTEX_UVS_B
+            if (in.uv_b.x >= 0.0) {
+                let layer = floor(in.uv_b.x);
+                light = textureSampleLevel(lm_tex, lm_smp, vec2<f32>(in.uv_b.x - layer, in.uv_b.y), i32(layer), 0.0).rgb;
+                baked = true;
+            }
+#endif
+            if (!baked && tag > 0u) {
+                light = prop_light(u32(rd(11u)) + (tag - 1u) * 60u, wp, n, ns);
+                baked = true;
+            }
+        }
+        if (!baked) {
+            light = fast_light(wp, n, ns, in.position, view_z);
+        }
+        let eb = lights.ambient_color.b;
+        let hatch = eb < 0.0;
+        let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
+        var rgb = c.rgb * light * expo;
+        if (lights.ambient_color.g > 0.5) {
+            // light level overlay: the light that falls on the surface, albedo left out
+            rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        }
+        if (mode > 0.5 && mode < 1.5 && !baked && hatch) {
+            // not in the last build: faint diagonal hatching in world space
+            let s = fract((wp.x + wp.y + wp.z) / 48.0);
+            rgb = mix(rgb, vec3<f32>(0.55, 0.25, 0.65) * max(dot(rgb, vec3<f32>(0.33)), 0.04), select(0.0, 0.35, s < 0.5));
+        }
+        out = vec4<f32>(rgb, c.a);
+        if (lights.ambient_color.g > 1.5) {
+            // debug: red = model with a light record, green = baked lightmap, blue = fast light
+            out = vec4<f32>(select(0.0, 1.0, tag > 0u), select(0.0, 1.0, baked && tag == 0u), select(0.0, 1.0, !baked), 1.0);
+        }
+    } else if (lights.n_directional_lights > 0u) {
+        // the night preview of env.rs
         let moon = lights.directional_lights[0];
         light = lights.ambient_color.rgb * (0.55 + 0.45 * sky) + moon.color.rgb * max(dot(n, moon.direction_to_light), 0.0);
+        out = vec4<f32>(c.rgb * light, c.a);
     }
-    var out = vec4<f32>(c.rgb * light, c.a);
     // the fog binding exists only for views with DistanceFog
 #ifdef DISTANCE_FOG
     let fog = bevy_pbr::mesh_view_bindings::fog;

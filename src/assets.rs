@@ -45,7 +45,7 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
         xf1b: Vec4::new(m.xf1[3], m.xf1[4], m.xf1[5], 0.0),
         xf2a: Vec4::new(m.xf2[0], m.xf2[1], m.xf2[2], 0.0),
         xf2b: Vec4::new(m.xf2[3], m.xf2[4], m.xf2[5], 0.0),
-        flags: Vec4::new(cutoff, if textured { 1.0 } else { 0.0 }, if two { 1.0 } else { 0.0 }, 0.0),
+        flags: Vec4::new(cutoff, if textured { 1.0 } else { 0.0 }, if two { 1.0 } else { 0.0 }, if m.unlit { 1.0 } else { 0.0 }),
     };
     (p, mode)
 }
@@ -73,7 +73,7 @@ impl Lib {
             white,
             stats: scene::Stats::default(),
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false };
         let h = lib.make_mat(&missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
@@ -87,7 +87,7 @@ impl Lib {
         };
         let tex2 = m.tex2.as_ref().and_then(|p| self.tex.get(p).cloned());
         let (p, mode) = params(m, textured, tex2.is_some());
-        mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), mode })
+        mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), lit: crate::lit::BUFFER, lightmap: crate::lit::ATLAS, mode })
     }
 
     pub fn have_mats(&self) -> HashSet<String> {

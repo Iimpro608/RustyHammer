@@ -1,8 +1,16 @@
 mod actions;
 mod assets;
 mod brush;
+mod bsp;
+mod litbsp;
+mod lightcheck;
+mod lit;
+mod litbake;
+mod litcheck;
+mod litglow;
 mod brushedit;
 mod brushes;
+mod buildjob;
 mod catalog;
 mod cmds;
 mod control;
@@ -14,6 +22,7 @@ mod icons;
 mod input;
 mod kv;
 mod layers;
+mod limits;
 mod log;
 mod material;
 mod minimap;
@@ -286,6 +295,10 @@ fn main() {
                 stats = true;
                 i += 1;
             }
+            "--light-check" => {
+                lightcheck::run(&args[i + 1..]);
+                return;
+            }
             "--inspect-material" => {
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
                 let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
@@ -394,6 +407,10 @@ fn main() {
         }));
     }
     embedded_asset!(app, "wf.wgsl");
+    embedded_asset!(app, "wf_prepass.wgsl");
+    lit::add(&mut app);
+    litcheck::add(&mut app);
+    litglow::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
@@ -432,6 +449,8 @@ fn main() {
         app.add_systems(Update, bench_driver.after(poll_loader));
     } else {
         ui::add(&mut app);
+        limits::add(&mut app);
+        buildjob::add(&mut app);
     }
     app.run();
 }
@@ -600,7 +619,7 @@ fn poll_loader(world: &mut World) {
         let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
         for (m, key) in parts {
             let mat = lib.mats.get(&key.0).cloned().unwrap_or_else(|| missing.clone());
-            let (mesh, aabb) = render::make_mesh(m);
+            let (mesh, aabb) = render::make_world_mesh(m);
             let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let layer = layers::of_world(&key.0);
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
@@ -622,6 +641,7 @@ fn poll_loader(world: &mut World) {
     wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
     tools::load_groups(world);
     env::on_map_loaded(world);
+    minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();
         m.image = None;
@@ -830,10 +850,11 @@ fn bench_driver(
     mut ctl: ResMut<CamCtl>,
     ents: Res<Ents>,
     mut exit: MessageWriter<AppExit>,
+    lit: Res<lit::Lit>,
 ) {
     let Some((secs, out)) = &cli.bench else { return };
     let Some(at) = loaded.at else { return };
-    if !loaded.done || at.elapsed() < Duration::from_secs(8) {
+    if !loaded.done || at.elapsed() < Duration::from_secs(8) || lit.busy() {
         return;
     }
     let Ok(mut tf) = cam.single_mut() else { return };

@@ -1519,6 +1519,7 @@ fn ui_system(
                 if let Some(t) = autosave.last_written {
                     ui.label(theme::faint(format!("автокопия {} мин назад", t.elapsed().as_secs() / 60)));
                 }
+                crate::limits::status_chip(ui);
                 if let Some(port) = cli.control_port {
                     ui.label(theme::faint(format!("порт {port}")));
                 }
@@ -1634,9 +1635,9 @@ fn ui_system(
             if theme::tool_tile_sized(ui, set, Icon::Save, "Сохранить", &save_tip, dirty, ready && !actions.saving(), h) {
                 actions.push(Action::Save { path: None });
             }
-            let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false);
-            if theme::tool_tile_sized(ui, set, Icon::Build, "Собрать", &format!("{} в фоне и положить её в игру", cmds::tip(Cmd::Build, st)), building, ready && !building, h) {
-                actions.push(Action::Build { install: true });
+            let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) || crate::buildjob::busy();
+            if theme::tool_tile_sized(ui, set, Icon::Build, "Собрать", &format!("{}: черновик, область или полная сборка", cmds::tip(Cmd::Build, st)), building, ready, h) {
+                crate::buildjob::open_dialog();
             }
             let mut more_click = false;
             if simple {
@@ -1798,7 +1799,8 @@ fn ui_system(
 
     // the map from above
     if mm.show {
-        if ready && mm.image.is_none() && !mm.busy && !mm.queued {
+        // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
+        if ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
             actions.push(Action::Minimap { show: None, refresh: true, path: None });
             mm.queued = true;
         }
@@ -1807,7 +1809,14 @@ fn ui_system(
             ui.horizontal(|ui| {
                 if mm.busy || mm.queued {
                     ui.spinner();
-                    ui.label("рисую…");
+                    ui.label(if mm.image.is_some() { "рисую заново…" } else { "рисую…" });
+                } else if let Some(e) = mm.error.clone() {
+                    ui.colored_label(theme::WARN, format!("Не нарисовалась: {e}"));
+                    if ui.button("Ещё раз").clicked() {
+                        mm.error = None;
+                        actions.push(Action::Minimap { show: None, refresh: true, path: None });
+                        mm.queued = true;
+                    }
                 } else if mm.stale(rev) {
                     if ui.button("Перерисовать").on_hover_text("Карта изменилась с тех пор, как картинка нарисована").clicked() {
                         actions.push(Action::Minimap { show: None, refresh: true, path: None });

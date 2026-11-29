@@ -114,6 +114,8 @@ pub struct MatCpu {
     pub mode: Mode,
     pub xf1: [f32; 6],
     pub xf2: [f32; 6],
+    /// Drawn at its texture colour in game light (UnlitGeneric, sprites, sky, additive).
+    pub unlit: bool,
 }
 
 pub struct MeshCpu {
@@ -738,7 +740,7 @@ pub fn build_assets(
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
         out.materials.push((
             name.clone(),
-            MatCpu { tex1, tex2, tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha], mode, xf1: d.xf1.unwrap_or(IDENT), xf2: d.xf2.unwrap_or(IDENT) },
+            MatCpu { tex1, tex2, tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha], mode, xf1: d.xf1.unwrap_or(IDENT), xf2: d.xf2.unwrap_or(IDENT), unlit: material::is_unlit(d) },
         ));
     }
 

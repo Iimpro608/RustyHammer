@@ -25,6 +25,8 @@ const PLANE_LO: f32 = 30.0;
 const PLANE_HI: f32 = 56.0;
 const CENTRE: f32 = 13.0;
 const RING: f32 = 125.0;
+/// Around an arrow's tip the arrow keeps the press even over the selected thing's body, points.
+const TIP_GRAB: f32 = 30.0;
 /// A press that travels less than this is a click, not a drag.
 const MOVE_PX: f32 = 5.0;
 
@@ -376,7 +378,7 @@ pub fn update(world: &mut World) {
         let i = AXES.iter().position(|a| *a == part).unwrap();
         if let Some(t) = s.tips[i] {
             let along = (p - s.centre).dot(t - s.centre) / (t - s.centre).length_squared().max(1.0);
-            let by_tip = along > 0.72 || p.distance(t) < 16.0 * k;
+            let by_tip = along > 0.72 || p.distance(t) <= TIP_GRAB * k;
             if !by_tip && crate::brushes::handle_pivot(world).is_none() {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 if under.is_some_and(|id| world.resource::<Selection>().ids.contains(&id)) {
@@ -407,8 +409,7 @@ pub fn update(world: &mut World) {
             start(world, part, r, None);
             world.resource_mut::<UiState>().press = None;
             return;
-        }
-        if matches!(tool, Tool::Select | Tool::Move) {
+        } else if matches!(tool, Tool::Select | Tool::Move) {
             if let (Some(p), Some(r)) = (pointer, ray) {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));

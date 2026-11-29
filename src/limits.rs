@@ -1,0 +1,1039 @@
+//! «Лимиты движка»: how full the map's tables are, read exactly from the last compiled BSP and
+//! estimated live from the open document, with what eats each limit and how to free it.
+//!
+//! Where a limit comes from (`Proof`):
+//! - Engine: Garry's Mod x64 `bin/win64/engine.dll` compares with this constant right before
+//!   its error message ("Map has too many …", "clamping to %i", "> MAX_MAP_DISPINFO").
+//! - Sdk: Source SDK 2013 `public/bspfile.h` / `worldsize.h`; GMod's engine has no message to
+//!   check it against.
+//! - Tools: only the vbsp++/vrad++ table; the engine's value is unknown.
+//! - Derived: computed from another limit.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
+use serde_json::{Value, json};
+
+use crate::bsp::Bsp;
+use crate::doc::{Doc, SolidOwner};
+use crate::editor::Editor;
+use crate::ui::theme;
+
+/// Name the test build is written under (edits.py TEST_NAME).
+pub const TEST_NAME: &str = "rp_wf_edit";
+/// Grid of the "where" groups, in units.
+const CELL: f64 = 2048.0;
+const CLOSE: f64 = 0.80;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unit {
+    Count,
+    Bytes,
+    Coord,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Proof {
+    Engine,
+    Sdk,
+    Tools,
+    Derived,
+}
+
+impl Proof {
+    fn code(self) -> &'static str {
+        match self {
+            Proof::Engine => "engine",
+            Proof::Sdk => "sdk",
+            Proof::Tools => "tools",
+            Proof::Derived => "derived",
+        }
+    }
+    fn ru(self) -> &'static str {
+        match self {
+            Proof::Engine => "проверено по engine.dll Garry's Mod",
+            Proof::Sdk => "по Source SDK 2013, в движке GMod не проверено",
+            Proof::Tools => "только по таблице vbsp++/vrad++, в движке не проверено",
+            Proof::Derived => "выведено из другого предела",
+        }
+    }
+}
+
+/// How the live estimate is made from the document.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Est {
+    /// One document thing is one record: last build plus the change since it.
+    Delta(DocKey),
+    /// Grows with brush sides: last build scaled by sides now / sides at the build. Rough.
+    Scaled,
+    /// Only the compiler knows.
+    Never,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DocKey {
+    Entities,
+    StaticProps,
+    Brushes,
+    Disp,
+    EntData,
+    Models,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Attr {
+    BrushCells,
+    Props,
+    Classes,
+    DispCells,
+    Details,
+    None,
+}
+
+#[derive(Debug)]
+pub struct Def {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub limit: Option<u64>,
+    pub unit: Unit,
+    pub proof: Proof,
+    pub what: &'static str,
+    pub advice: &'static str,
+    pub est: Est,
+    pub attr: Attr,
+}
+
+const BRUSH_ADVICE: &str = "Мелкую кладку и украшения — в func_detail или в модель; на невидимые стороны — nodraw.";
+
+pub const DEFS: &[Def] = &[
+    Def { id: "primindices", title: "Индексы швов (t-junction)", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Треугольники, которыми vbsp латает Т-образные стыки граней (лумп 39). У нас уже переполнялся на 65 536: vbsp тогда бросает латать швы, и в игре видны щели. Ест мелкая кладка func_detail вплотную к крупным граням.",
+        advice: "Преврати мелкую кладку в модель (prop_static); не прижимай мелкие браши к большим плоскостям; объедини соседние мелкие браши в один.",
+        est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "primitives", title: "Заплатки швов", limit: Some(32_768), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Сами заплатки Т-образных стыков (лумп 37), к ним относятся индексы швов.",
+        advice: BRUSH_ADVICE, est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "vertexes", title: "Вершины", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Вершины всех граней мира и браш-сущностей. Растут от числа видимых граней и их резки.",
+        advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "planes", title: "Плоскости", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
+        what: "Разные плоскости всех сторон брашей. Каждый косой или повёрнутый браш даёт новые; при переполнении vbsp++ урезает их, и формы плывут.",
+        advice: "Ставь браши по сетке и под прямыми углами; одинаковые постройки — одинаково повёрнутыми; сложные формы — моделью.",
+        est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "faces", title: "Грани", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Видимые грани после резки по дереву BSP (берётся большее из LDR и HDR).",
+        advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "origfaces", title: "Исходные грани", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Грани до резки: по одной на видимую сторону браша.",
+        advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "leaffaces", title: "Грани в листьях", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Сколько раз грани числятся в листьях дерева. Растёт от больших граней, что проходят через много листьев.",
+        advice: "Мелочь — в func_detail; большие плоскости разбей по сетке блоков или сделай моделью.",
+        est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "leafbrushes", title: "Браши в листьях", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
+        what: "Сколько раз браши числятся в листьях (для столкновений). Длинные браши через много листьев едят больше всего.",
+        advice: "Не тяни длинные браши через всю карту; мелочь — в func_detail.",
+        est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "brushes", title: "Браши", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
+        what: "Все браши мира, func_detail и браш-сущностей (displacement-браши сюда не идут).",
+        advice: "Склей мелкую кладку в модель; убери браши, которых не видно и о которые никто не споткнётся.",
+        est: Est::Delta(DocKey::Brushes), attr: Attr::BrushCells },
+    Def { id: "brushsides", title: "Стороны брашей", limit: Some(655_350), unit: Unit::Count, proof: Proof::Engine,
+        what: "Стороны брашей плюс скосы, которые vbsp добавляет для столкновений.",
+        advice: "Меньше многогранных брашей; сложные формы — моделью.",
+        est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "edges", title: "Рёбра", limit: Some(256_000), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Рёбра граней мира.", advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "surfedges", title: "Рёбра граней", limit: Some(512_000), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Ссылки граней на рёбра.", advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
+    Def { id: "vertnormalindices", title: "Нормали вершин", limit: Some(256_000), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Сглаживание освещения по вершинам граней.", advice: BRUSH_ADVICE, est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "nodes", title: "Узлы дерева BSP", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
+        what: "Узлы дерева, которое режут мировые (не detail) браши.",
+        advice: "Мелкие и неровные браши — в func_detail: они не режут дерево.",
+        est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "leaves", title: "Листья дерева BSP", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Листья дерева BSP.", advice: "Мелкие и неровные браши — в func_detail.", est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "models", title: "Браш-модели", limit: Some(4_096), unit: Unit::Count, proof: Proof::Engine,
+        what: "Мир плюс каждая браш-сущность (двери, триггеры, func_brush) — своя модель. В Source SDK было 1024, у GMod 4096.",
+        advice: "Объединяй триггеры; лишние func_* — в мир или func_detail.",
+        est: Est::Delta(DocKey::Models), attr: Attr::Classes },
+    Def { id: "entities", title: "Сущности", limit: Some(8_192), unit: Unit::Count, proof: Proof::Sdk,
+        what: "Сущности в карте, без prop_static (они в своём лумпе). На сервере всего 8192 сетевых сущности (MAX_EDICTS) — вместе с теми, что создаёт игра, так что запас нужен большой.",
+        advice: "Убери лишние env_sprite, env_fire, звуки и свет без имени; одинаковые триггеры объедини.",
+        est: Est::Delta(DocKey::Entities), attr: Attr::Classes },
+    Def { id: "entdata", title: "Текст сущностей", limit: Some(393_216), unit: Unit::Bytes, proof: Proof::Tools,
+        what: "Все ключи сущностей текстом (лумп 0). В Source SDK было 256 КБ, vbsp++ пишет до 384 КБ.",
+        advice: "Меньше сущностей и длинных значений (выходы, описания).",
+        est: Est::Delta(DocKey::EntData), attr: Attr::Classes },
+    Def { id: "static_props", title: "Статичные модели (prop_static)", limit: Some(16_384), unit: Unit::Count, proof: Proof::Engine,
+        what: "prop_static. Движок GMod отбрасывает всё сверх 16 384 («clamping to 16384») — лишние модели просто исчезают.",
+        advice: "Мелкие одинаковые вещи — detail props или одна модель-группа; убери то, чего не видно.",
+        est: Est::Delta(DocKey::StaticProps), attr: Attr::Props },
+    Def { id: "detail_props", title: "Detail props (трава, мелочь)", limit: None, unit: Unit::Count, proof: Proof::Tools,
+        what: "Трава и мелочь, которую vbsp раскладывает по материалам земли. Жёсткого предела в движке не нашлось — платим FPS.",
+        advice: "Реже раскладка в detail.vbsp или меньше площадь земли с травой.",
+        est: Est::Never, attr: Attr::Details },
+    Def { id: "dispinfo", title: "Displacement-поверхности", limit: Some(16_384), unit: Unit::Count, proof: Proof::Engine,
+        what: "Полотна рельефа (displacement). В Source SDK было 2048, у GMod 16 384.",
+        advice: "Крупнее полотна рельефа, меньше мелких; ровные места — обычным брашем.",
+        est: Est::Delta(DocKey::Disp), attr: Attr::DispCells },
+    Def { id: "dispverts", title: "Вершины рельефа", limit: Some(16_384 * 289), unit: Unit::Count, proof: Proof::Derived,
+        what: "Вершины всех полотен рельефа: предел полотен × 289 (полотно степени 4).",
+        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Never, attr: Attr::DispCells },
+    Def { id: "disptris", title: "Треугольники рельефа", limit: Some(16_384 * 512), unit: Unit::Count, proof: Proof::Derived,
+        what: "Треугольники всех полотен рельефа: предел полотен × 512.",
+        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Never, attr: Attr::DispCells },
+    Def { id: "overlays", title: "Наклейки (info_overlay)", limit: Some(512), unit: Unit::Count, proof: Proof::Sdk,
+        what: "info_overlay. Source SDK 2013 — 512; vbsp++ пишет до 8192, но что примет движок GMod, не проверено.",
+        advice: "Объединяй соседние наклейки в одну.", est: Est::Never, attr: Attr::None },
+    Def { id: "lighting", title: "Карты освещения", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
+        what: "Lightmap-ы граней (больший из LDR и HDR). Растут от площади и мелкого lightmapscale.",
+        advice: "Крупнее lightmapscale (32–64) на дальних, тёмных и скрытых гранях.",
+        est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "visdata", title: "Данные видимости", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
+        what: "Что видно из каждого места (vvis).", advice: "Меньше мелких мировых брашей; мелочь — в func_detail.",
+        est: Est::Never, attr: Attr::None },
+    Def { id: "texinfo", title: "Раскладки текстур", limit: Some(32_768), unit: Unit::Count, proof: Proof::Engine,
+        what: "Сочетания материала, масштаба и сдвига текстуры. В Source SDK было 12 288.",
+        advice: "Одинаковый масштаб и сдвиг текстур на похожих гранях.", est: Est::Never, attr: Attr::None },
+    Def { id: "texdata", title: "Материалы брашей", limit: Some(8_192), unit: Unit::Count, proof: Proof::Engine,
+        what: "Разные материалы на брашах.", advice: "Меньше разных материалов.", est: Est::Never, attr: Attr::None },
+    Def { id: "worldlights", title: "Источники света", limit: Some(8_192), unit: Unit::Count, proof: Proof::Sdk,
+        what: "light, light_spot, свет от материалов.", advice: "Убери слабые и лишние источники.", est: Est::Never, attr: Attr::Classes },
+    Def { id: "areas", title: "Зоны (areaportal)", limit: Some(1_024), unit: Unit::Count, proof: Proof::Engine,
+        what: "Зоны, разделённые func_areaportal.", advice: "—", est: Est::Never, attr: Attr::None },
+    Def { id: "areaportals", title: "Порталы зон", limit: Some(1_024), unit: Unit::Count, proof: Proof::Engine,
+        what: "Стороны func_areaportal.", advice: "—", est: Est::Never, attr: Attr::None },
+    Def { id: "cubemaps", title: "Кубкарты", limit: Some(1_024), unit: Unit::Count, proof: Proof::Sdk,
+        what: "env_cubemap.", advice: "Одной кубкарты на комнату хватает.", est: Est::Never, attr: Attr::None },
+    Def { id: "extents", title: "Размер карты", limit: Some(16_384), unit: Unit::Coord, proof: Proof::Sdk,
+        what: "Самая дальняя точка мира от центра по любой оси. За ±16 384 ломаются физика, видимость и сетевые координаты.",
+        advice: "Сдвинь карту к центру или сожми пустые края.", est: Est::Never, attr: Attr::None },
+    Def { id: "pakfile", title: "Вложенные файлы", limit: None, unit: Unit::Bytes, proof: Proof::Tools,
+        what: "Файлы внутри BSP (материалы, модели, звуки). Жёсткого предела нет, но весь BSP качает каждый игрок.",
+        advice: "Не вкладывай то, что уже есть у игроков в паках мастерской.", est: Est::Never, attr: Attr::None },
+];
+
+// ---------------------------------------------------------------- last build
+
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub label: String,
+    pub amount: usize,
+    pub ids: Vec<u64>,
+    /// Brushes are selected with the brush tool, point entities with the plain selection.
+    pub brushes: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LastBuild {
+    pub bsp: PathBuf,
+    pub when: Option<SystemTime>,
+    pub values: HashMap<&'static str, f64>,
+    pub details: Vec<Group>,
+    pub classes: Vec<(String, usize)>,
+    /// vbsp's own words about limits it worked around.
+    pub notes: Vec<String>,
+    /// Indices the t-junction fixing wanted when it gave up (vbsp prints them).
+    pub tjunc_wanted: Option<u64>,
+    pub error: Option<String>,
+}
+
+pub fn out_dir(paths: &crate::scene::Paths) -> PathBuf {
+    std::env::var_os("WF_OUT_DIR").map(PathBuf::from).unwrap_or_else(|| paths.wf.join("build_hammer/out"))
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+pub fn read_last(out: &Path) -> LastBuild {
+    let bsp_path = out.join(format!("{TEST_NAME}.bsp"));
+    let mut lb = LastBuild { bsp: bsp_path.clone(), when: mtime(&bsp_path), ..Default::default() };
+    match Bsp::read(&bsp_path) {
+        Ok(b) => fill_from_bsp(&mut lb, &b),
+        Err(e) => lb.error = Some(e),
+    }
+    let packed = out.join("final").join(format!("{TEST_NAME}.bsp"));
+    if let Ok(p) = Bsp::read(&packed) {
+        lb.values.insert("pakfile", p.lumps[40].size() as f64);
+    }
+    for log in ["vbsp.log", &format!("{TEST_NAME}.log")] {
+        if let Ok(t) = std::fs::read(out.join(log)) {
+            read_log(&mut lb, &String::from_utf8_lossy(&t));
+            break;
+        }
+    }
+    lb
+}
+
+fn fill_from_bsp(lb: &mut LastBuild, b: &Bsp) {
+    let v = &mut lb.values;
+    let c = |i: usize, s: usize| b.count(i, s) as f64;
+    v.insert("planes", c(1, 20));
+    v.insert("texdata", c(2, 32));
+    v.insert("vertexes", c(3, 12));
+    v.insert("visdata", b.lumps[4].size() as f64);
+    v.insert("nodes", c(5, 32));
+    v.insert("texinfo", c(6, 72));
+    v.insert("faces", c(7, 56).max(c(58, 56)));
+    v.insert("lighting", (b.lumps[8].size().max(b.lumps[53].size())) as f64);
+    v.insert("leaves", b.leaf_count() as f64);
+    v.insert("edges", c(12, 4));
+    v.insert("surfedges", c(13, 4));
+    v.insert("models", c(14, 48));
+    v.insert("worldlights", c(15, 88).max(c(54, 88)));
+    v.insert("leaffaces", c(16, 2));
+    v.insert("leafbrushes", c(17, 2));
+    v.insert("brushes", c(18, 12));
+    v.insert("brushsides", c(19, 8));
+    v.insert("areas", c(20, 8));
+    v.insert("areaportals", c(21, 12));
+    v.insert("dispinfo", c(26, 176));
+    v.insert("origfaces", c(27, 56));
+    v.insert("vertnormalindices", c(31, 2));
+    v.insert("dispverts", c(33, 20));
+    v.insert("primitives", c(37, 10));
+    v.insert("primindices", c(39, 2));
+    v.insert("cubemaps", c(42, 16));
+    v.insert("overlays", c(45, 352));
+    v.insert("disptris", c(48, 2));
+    v.insert("entdata", b.lumps[0].size() as f64);
+    v.insert("pakfile", b.lumps[40].size() as f64);
+    if let Some((n, classes)) = b.entities() {
+        v.insert("entities", n as f64);
+        let mut cl: Vec<(String, usize)> = classes.into_iter().collect();
+        cl.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        lb.classes = cl;
+    }
+    if let Some(p) = b.static_props() {
+        v.insert("static_props", p.count as f64);
+    }
+    if let Some(p) = b.detail_props() {
+        v.insert("detail_props", p.count as f64);
+        let mut g: Vec<Group> = p
+            .names
+            .iter()
+            .zip(&p.per_model)
+            .filter(|(_, n)| **n > 0)
+            .map(|(m, n)| Group { label: if m.is_empty() { "спрайты".into() } else { m.clone() }, amount: *n, ids: vec![], brushes: false })
+            .collect();
+        g.sort_by(|a, b| b.amount.cmp(&a.amount));
+        lb.details = g;
+    }
+    if let Some((lo, hi)) = b.world_bounds() {
+        let m = lo.iter().chain(hi.iter()).fold(0f32, |a, x| a.max(x.abs()));
+        v.insert("extents", m as f64);
+    }
+}
+
+fn nums(s: &str) -> Vec<u64> {
+    s.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect()
+}
+
+/// "t-junctions limit! (3303/32768 primitives, 64959/65536 indices)", "Reduced planes from N to M".
+fn read_log(lb: &mut LastBuild, text: &str) {
+    for l in text.lines() {
+        let t = l.trim();
+        let low = t.to_ascii_lowercase();
+        if low.contains("t-junctions limit") {
+            let n = nums(t);
+            if n.len() >= 4 {
+                lb.tjunc_wanted = Some(n[2]);
+                lb.notes.push(format!("vbsp не долатал швы: индексов {} из {} — дальше в игре могут быть щели между гранями", fmt_n(n[2] as f64), fmt_n(n[3] as f64)));
+            } else {
+                lb.notes.push(format!("vbsp: {t}"));
+            }
+        } else if low.starts_with("reduced planes from") {
+            let n = nums(t);
+            if n.len() >= 2 {
+                lb.notes.push(format!("vbsp урезал плоскости: {} → {} (не влезли в предел)", fmt_n(n[0] as f64), fmt_n(n[1] as f64)));
+            }
+        } else if low.contains("plane limit") || (low.contains("exceeded") && !low.contains("warning")) {
+            lb.notes.push(format!("vbsp: {t}"));
+        }
+    }
+    lb.notes.dedup();
+}
+
+// ---------------------------------------------------------------- document
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct DocCounts {
+    pub entities: usize,
+    pub static_props: usize,
+    pub brushes: usize,
+    pub sides: usize,
+    pub disp: usize,
+    pub entdata: usize,
+    pub models: usize,
+}
+
+impl DocCounts {
+    pub fn get(&self, k: DocKey) -> usize {
+        match k {
+            DocKey::Entities => self.entities,
+            DocKey::StaticProps => self.static_props,
+            DocKey::Brushes => self.brushes,
+            DocKey::Disp => self.disp,
+            DocKey::EntData => self.entdata,
+            DocKey::Models => self.models,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DocScan {
+    pub counts: DocCounts,
+    pub cells: Vec<Group>,
+    pub disp_cells: Vec<Group>,
+    pub props: Vec<Group>,
+    pub classes: Vec<Group>,
+}
+
+/// Classes vbsp folds away: they never reach the entity lump.
+const FOLDED: &[&str] = &["prop_static", "func_detail", "env_cubemap", "info_overlay", "info_overlay_accessor", "func_viscluster", "func_ladder"];
+
+/// Brush entities vbsp turns into something other than a brush model.
+const NO_MODEL: &[&str] = &["func_areaportal", "func_areaportalwindow", "func_occluder"];
+
+/// Size of an entity in the entity lump: `"key" "value"` lines in braces; the VMF `id` becomes `hammerid`.
+fn kv_bytes(kv: &[(String, String)]) -> usize {
+    kv.iter().map(|(k, v)| if k == "id" { 8 } else { k.len() } + v.len() + 6).sum::<usize>() + 4
+}
+
+/// Sides, displacement sides and the middle of the brush's plane points.
+pub fn solid_stats(text: &str) -> (usize, usize, [f64; 3]) {
+    let mut sides = 0;
+    let mut disp = 0;
+    let mut sum = [0.0; 3];
+    let mut n = 0.0;
+    for l in text.lines() {
+        let t = l.trim_start();
+        if t == "side" {
+            sides += 1;
+        } else if t == "dispinfo" {
+            disp += 1;
+        } else if let Some(rest) = t.strip_prefix("\"plane\" \"") {
+            for p in rest.split(')') {
+                let v: Vec<f64> = p.trim_start_matches([' ', '(']).split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                if v.len() == 3 {
+                    for k in 0..3 {
+                        sum[k] += v[k];
+                    }
+                    n += 1.0;
+                }
+            }
+        }
+    }
+    let c = if n > 0.0 { [sum[0] / n, sum[1] / n, sum[2] / n] } else { [0.0; 3] };
+    (sides, disp, c)
+}
+
+fn cell_label(k: (i64, i64)) -> String {
+    let (x, y) = (k.0 as f64 * CELL, k.1 as f64 * CELL);
+    format!("квадрат x {}…{}, y {}…{}", fmt_n(x), fmt_n(x + CELL), fmt_n(y), fmt_n(y + CELL))
+}
+
+fn top(map: HashMap<String, (usize, Vec<u64>)>, brushes: bool, n: usize) -> Vec<Group> {
+    let mut g: Vec<Group> = map.into_iter().map(|(label, (amount, ids))| Group { label, amount, ids, brushes }).collect();
+    g.sort_by(|a, b| b.amount.cmp(&a.amount).then(a.label.cmp(&b.label)));
+    g.truncate(n);
+    g
+}
+
+pub fn scan(doc: &Doc) -> DocScan {
+    let mut c = DocCounts { entities: 1, models: 1, ..Default::default() };
+    let world_kv: Vec<(String, String)> = Vec::new();
+    c.entdata += kv_bytes(&world_kv) + 64;
+    let mut classes: HashMap<String, (usize, Vec<u64>)> = HashMap::new();
+    let mut props: HashMap<String, (usize, Vec<u64>)> = HashMap::new();
+    for (id, e) in doc.points() {
+        let cls = e.class().to_ascii_lowercase();
+        if cls == "prop_static" {
+            c.static_props += 1;
+            let m = e.get("model").unwrap_or("?").to_ascii_lowercase().replace('\\', "/");
+            let s = props.entry(m).or_default();
+            s.0 += 1;
+            s.1.push(id);
+            continue;
+        }
+        if FOLDED.contains(&cls.as_str()) {
+            continue;
+        }
+        c.entities += 1;
+        c.entdata += kv_bytes(&e.kv);
+        let s = classes.entry(cls).or_default();
+        s.0 += 1;
+        s.1.push(id);
+    }
+    let mut owners: HashMap<u64, ()> = HashMap::new();
+    let mut cells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
+    let mut dcells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
+    for (sid, owner) in doc.solids() {
+        let Some(text) = doc.solid(sid) else { continue };
+        let (sides, disp, mid) = solid_stats(text);
+        let key = ((mid[0] / CELL).floor() as i64, (mid[1] / CELL).floor() as i64);
+        if disp > 0 {
+            c.disp += disp;
+            let s = dcells.entry(key).or_default();
+            s.0 += disp;
+            s.1.push(sid);
+        } else {
+            c.brushes += 1;
+            c.sides += sides;
+            let s = cells.entry(key).or_default();
+            s.0 += sides;
+            s.1.push(sid);
+        }
+        if let Some(eid) = owner.entity() {
+            if owners.insert(eid, ()).is_none() {
+                let kv = match owner {
+                    SolidOwner::New { kv, .. } => Some(kv.clone()),
+                    _ => doc.get(eid).map(|e| e.kv.clone()),
+                };
+                let cls = kv
+                    .as_ref()
+                    .and_then(|kv| kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                if !FOLDED.contains(&cls.as_str()) {
+                    c.entities += 1;
+                    c.models += usize::from(!NO_MODEL.contains(&cls.as_str()));
+                    c.entdata += kv.as_deref().map(kv_bytes).unwrap_or(0) + 12;
+                    let s = classes.entry(cls).or_default();
+                    s.0 += 1;
+                }
+            }
+        }
+    }
+    let cells = cells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
+    let dcells = dcells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
+    DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10) }
+}
+
+// ---------------------------------------------------------------- rows
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Ok,
+    Close,
+    Over,
+}
+
+impl Level {
+    fn of(v: f64, lim: Option<u64>) -> Level {
+        match lim {
+            Some(l) if v > l as f64 => Level::Over,
+            Some(l) if v >= l as f64 * CLOSE => Level::Close,
+            _ => Level::Ok,
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Close => "close",
+            Level::Over => "over",
+        }
+    }
+    pub fn ru(self) -> &'static str {
+        match self {
+            Level::Ok => "ок",
+            Level::Close => "близко",
+            Level::Over => "переполнено",
+        }
+    }
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            Level::Ok => theme::AXIS[1],
+            Level::Close => theme::WARN,
+            Level::Over => theme::ERROR,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub def: &'static Def,
+    pub last: Option<f64>,
+    pub est: Option<f64>,
+    pub level: Level,
+}
+
+impl Row {
+    pub fn pct(&self) -> Option<f64> {
+        let v = self.est.or(self.last)?;
+        self.def.limit.map(|l| v / l as f64)
+    }
+}
+
+pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&DocCounts>) -> Vec<Row> {
+    DEFS.iter()
+        .map(|d| {
+            let mut l = last.and_then(|b| b.values.get(d.id).copied());
+            if d.id == "primindices" {
+                // after an overflow the lump is capped; what vbsp wanted is the real use
+                if let Some(w) = last.and_then(|b| b.tjunc_wanted) {
+                    l = Some(l.unwrap_or(0.0).max(w as f64));
+                }
+            }
+            let est = match (d.est, now) {
+                (Est::Delta(k), Some(n)) => match (l, snap) {
+                    (Some(lv), Some(s)) => Some((lv + n.get(k) as f64 - s.get(k) as f64).max(0.0)),
+                    (_, None) => Some(n.get(k) as f64),
+                    (None, Some(_)) => Some(n.get(k) as f64),
+                },
+                (Est::Scaled, Some(n)) => match (l, snap) {
+                    (Some(lv), Some(s)) if s.sides > 0 => Some(lv * n.sides as f64 / s.sides as f64),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let level = Level::of(l.unwrap_or(0.0), d.limit).max(Level::of(est.unwrap_or(0.0), d.limit));
+            Row { def: d, last: l, est, level }
+        })
+        .collect()
+}
+
+pub fn fmt_n(v: f64) -> String {
+    let neg = v < 0.0;
+    let s = format!("{:.0}", v.abs());
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{202f}');
+        }
+        out.push(ch);
+    }
+    if neg { format!("−{out}") } else { out }
+}
+
+pub fn fmt_val(v: f64, unit: Unit) -> String {
+    match unit {
+        Unit::Bytes if v >= 1024.0 * 1024.0 => format!("{:.1} МБ", v / (1024.0 * 1024.0)),
+        Unit::Bytes if v >= 1024.0 => format!("{:.0} КБ", v / 1024.0),
+        Unit::Bytes => format!("{} Б", fmt_n(v)),
+        Unit::Coord => format!("±{}", fmt_n(v)),
+        Unit::Count => fmt_n(v),
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+/// What the status bar shows, shared without a system parameter.
+#[derive(Clone, Debug, Default)]
+pub struct Chip {
+    pub text: String,
+    pub level: Option<Level>,
+    pub tip: String,
+    pub open_req: bool,
+    pub over: Vec<String>,
+}
+
+fn chip_cell() -> &'static Mutex<Chip> {
+    static C: OnceLock<Mutex<Chip>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(Chip::default()))
+}
+
+/// Status bar indicator: the fullest limit; a click opens the window.
+pub fn status_chip(ui: &mut egui::Ui) {
+    let c = chip_cell().lock().unwrap().clone();
+    let Some(level) = c.level else { return };
+    let r = ui.add(egui::Label::new(egui::RichText::new(&c.text).color(level.color()).size(12.5)).sense(egui::Sense::click())).on_hover_text(&c.tip);
+    crate::ui::theme::mark(ui.ctx(), "status:limits", r.rect);
+    if r.clicked() {
+        chip_cell().lock().unwrap().open_req = true;
+    }
+}
+
+/// Limits already over before a build starts (for the warning in the build dialog).
+pub fn over_now() -> Vec<String> {
+    chip_cell().lock().unwrap().over.clone()
+}
+
+pub fn open_window() {
+    chip_cell().lock().unwrap().open_req = true;
+}
+
+#[derive(Resource)]
+pub struct LimitsState {
+    pub open: bool,
+    pub last: Option<Arc<LastBuild>>,
+    last_job: Option<Arc<Mutex<Option<LastBuild>>>>,
+    bsp_seen: Option<SystemTime>,
+    checked: Instant,
+    pub scan: Option<DocScan>,
+    scan_rev: Option<(u64, usize)>,
+    scanned: Instant,
+    pub snap: Option<DocCounts>,
+    /// Without a snapshot from a build: the document as first seen, taken to match the last build.
+    snap_mem: Option<DocCounts>,
+    snap_seen: Option<SystemTime>,
+    pub only_bad: bool,
+    pub expanded: Option<&'static str>,
+}
+
+impl Default for LimitsState {
+    fn default() -> Self {
+        let past = Instant::now() - Duration::from_secs(60);
+        Self { open: false, last: None, last_job: None, bsp_seen: None, checked: past, scan: None, scan_rev: None, scanned: past, snap: None, snap_mem: None, snap_seen: None, only_bad: false, expanded: None }
+    }
+}
+
+impl LimitsState {
+    pub fn base(&self) -> Option<&DocCounts> {
+        self.snap.as_ref().or(self.snap_mem.as_ref())
+    }
+}
+
+pub fn snapshot_path(out: &Path) -> PathBuf {
+    out.join("limits_doc.json")
+}
+
+/// The document's counts at the moment a build starts, so the estimate can say "+212 since the build".
+pub fn write_snapshot(out: &Path, doc: &Doc) {
+    let c = scan(doc).counts;
+    let _ = std::fs::create_dir_all(out);
+    let _ = std::fs::write(snapshot_path(out), serde_json::to_string(&c).unwrap_or_default());
+}
+
+pub fn add(app: &mut App) {
+    app.init_resource::<LimitsState>().add_systems(Update, refresh).add_systems(EguiPrimaryContextPass, window_system);
+}
+
+fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crate::AppPaths>) {
+    let out = out_dir(&paths.0);
+    if let Some(job) = st.last_job.clone() {
+        if let Some(lb) = job.lock().unwrap().take() {
+            st.last = Some(Arc::new(lb));
+            st.last_job = None;
+        }
+    }
+    if st.last_job.is_none() && st.checked.elapsed() > Duration::from_secs(2) {
+        st.checked = Instant::now();
+        let bsp = out.join(format!("{TEST_NAME}.bsp"));
+        let seen = mtime(&bsp).or_else(|| mtime(&out.join("vbsp.log")));
+        if seen != st.bsp_seen || st.last.is_none() && seen.is_some() {
+            st.bsp_seen = seen;
+            let slot = Arc::new(Mutex::new(None));
+            st.last_job = Some(slot.clone());
+            let out2 = out.clone();
+            std::thread::spawn(move || {
+                let lb = read_last(&out2);
+                *slot.lock().unwrap() = Some(lb);
+            });
+        }
+        let sp = snapshot_path(&out);
+        let ss = mtime(&sp);
+        if ss != st.snap_seen {
+            st.snap_seen = ss;
+            st.snap = std::fs::read_to_string(&sp).ok().and_then(|t| serde_json::from_str(&t).ok());
+        }
+    }
+    if let Some(ed) = ed.as_deref() {
+        let key = (ed.revision, ed.doc.changed_solids().len());
+        if st.scan_rev != Some(key) && st.scanned.elapsed() > Duration::from_millis(1500) {
+            let s = scan(&ed.doc);
+            if st.snap_mem.is_none() && st.last.is_some() {
+                st.snap_mem = Some(s.counts.clone());
+            }
+            st.scan = Some(s);
+            st.scan_rev = Some(key);
+            st.scanned = Instant::now();
+        }
+    }
+    let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
+    let mut chip = chip_cell().lock().unwrap();
+    let worst = rows.iter().filter(|r| r.def.limit.is_some()).max_by(|a, b| a.level.cmp(&b.level).then(a.pct().unwrap_or(0.0).total_cmp(&b.pct().unwrap_or(0.0))));
+    if let Some(w) = worst.filter(|w| w.pct().is_some()) {
+        chip.level = Some(w.level);
+        chip.text = format!("Лимиты: {} {:.0}%", w.def.title.to_lowercase(), w.pct().unwrap_or(0.0) * 100.0);
+        chip.tip = format!("Самый полный предел движка — {}: {}. Щелчок — все лимиты.", w.def.title, w.level.ru());
+        chip.over = rows.iter().filter(|r| r.level == Level::Over).map(|r| r.def.title.to_string()).collect();
+    } else {
+        chip.level = None;
+    }
+    if chip.open_req {
+        chip.open_req = false;
+        st.open = true;
+    }
+}
+
+// ---------------------------------------------------------------- window
+
+fn select_group(actions: &mut crate::actions::Actions, g: &Group) {
+    let v = if g.brushes { json!({"cmd": "brush", "op": "select", "ids": g.ids}) } else { json!({"cmd": "select", "ids": g.ids, "exact": true}) };
+    if let Ok(a) = serde_json::from_value::<crate::actions::Action>(v) {
+        actions.push(a);
+    }
+    if !g.brushes {
+        if let Ok(a) = serde_json::from_value::<crate::actions::Action>(json!({"cmd": "focus", "ids": g.ids})) {
+            actions.push(a);
+        }
+    }
+}
+
+fn groups_for<'a>(d: &Def, scan: Option<&'a DocScan>, last: Option<&'a LastBuild>) -> (Vec<Group>, &'static str) {
+    match d.attr {
+        Attr::BrushCells => (scan.map(|s| s.cells.clone()).unwrap_or_default(), "где больше всего сторон брашей (по документу)"),
+        Attr::DispCells => (scan.map(|s| s.disp_cells.clone()).unwrap_or_default(), "где больше всего полотен рельефа"),
+        Attr::Props => (scan.map(|s| s.props.clone()).unwrap_or_default(), "какие модели стоят чаще всего"),
+        Attr::Classes => match scan {
+            Some(s) => (s.classes.clone(), "какие классы сущностей (по документу)"),
+            None => (
+                last.map(|b| b.classes.iter().take(10).map(|(c, n)| Group { label: c.clone(), amount: *n, ids: vec![], brushes: false }).collect()).unwrap_or_default(),
+                "какие классы сущностей (по сборке)",
+            ),
+        },
+        Attr::Details => (last.map(|b| b.details.iter().take(10).cloned().collect()).unwrap_or_default(), "какие модели травы (по сборке)"),
+        Attr::None => (vec![], ""),
+    }
+}
+
+fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut actions: ResMut<crate::actions::Actions>) -> Result {
+    if !st.open {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    let mut open = st.open;
+    let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
+    egui::Window::new("Лимиты движка").open(&mut open).default_width(640.0).default_height(560.0).resizable(true).show(&ctx, |ui| {
+        let last = st.last.clone();
+        ui.horizontal_wrapped(|ui| {
+            match last.as_deref() {
+                Some(b) if b.error.is_none() => {
+                    let ago = b.when.and_then(|w| w.elapsed().ok()).map(|d| ago_ru(d)).unwrap_or_default();
+                    ui.label(theme::dim(format!("«по сборке» — точно, из последней собранной карты {ago}")));
+                }
+                _ => {
+                    ui.label(theme::dim("Сборки ещё не было — точных чисел нет, только оценка"));
+                }
+            }
+        });
+        ui.label(theme::faint(
+            "«оценка сейчас» — по документу: сущности, модели, браши и рельеф считаются почти точно; плоскости, вершины и грани — грубо, пропорционально сторонам брашей; швы, листья и свет — только после сборки.",
+        ));
+        if let (Some(n), Some(s)) = (st.scan.as_ref(), st.base()) {
+            let d = |a: usize, b: usize| a as i64 - b as i64;
+            let parts: Vec<String> = [
+                (d(n.counts.static_props, s.static_props), "моделей"),
+                (d(n.counts.entities, s.entities), "сущностей"),
+                (d(n.counts.brushes, s.brushes), "брашей"),
+                (d(n.counts.disp, s.disp), "полотен рельефа"),
+            ]
+            .iter()
+            .filter(|(v, _)| *v != 0)
+            .map(|(v, w)| format!("{}{} {w}", if *v > 0 { "+" } else { "" }, v))
+            .collect();
+            if !parts.is_empty() {
+                ui.label(egui::RichText::new(format!("{}: {}", if st.snap.is_some() { "После сборки" } else { "С открытия редактора" }, parts.join(", "))).color(theme::ACCENT));
+            }
+        }
+        if let Some(b) = last.as_deref() {
+            for n in &b.notes {
+                ui.colored_label(theme::WARN, n);
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut st.only_bad, "только близкие к пределу");
+        });
+        theme::rule(ui);
+        let mut sorted: Vec<&Row> = rows.iter().filter(|r| !st.only_bad || r.level != Level::Ok).collect();
+        sorted.sort_by(|a, b| b.level.cmp(&a.level).then(b.pct().unwrap_or(-1.0).total_cmp(&a.pct().unwrap_or(-1.0))));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for r in sorted {
+                row_ui(ui, &mut st, &mut actions, r);
+            }
+        });
+    });
+    st.open = open;
+    Ok(())
+}
+
+fn ago_ru(d: Duration) -> String {
+    let m = d.as_secs() / 60;
+    if m < 1 {
+        "только что".into()
+    } else if m < 60 {
+        format!("{m} мин назад")
+    } else if m < 48 * 60 {
+        format!("{} ч назад", m / 60)
+    } else {
+        format!("{} дн назад", m / 60 / 24)
+    }
+}
+
+fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions::Actions, r: &Row) {
+    let d = r.def;
+    let open = st.expanded == Some(d.id);
+    ui.horizontal(|ui| {
+        let title = egui::RichText::new(d.title).size(13.5).color(if r.level == Level::Ok { theme::TEXT } else { r.level.color() });
+        if ui.add(egui::Label::new(title).sense(egui::Sense::click())).on_hover_text(d.what).clicked() {
+            st.expanded = if open { None } else { Some(d.id) };
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0));
+        });
+    });
+    let frac = match (r.last.or(r.est), d.limit) {
+        (Some(v), Some(l)) => Some((v / l as f64) as f32),
+        _ => None,
+    };
+    if let Some(f) = frac {
+        ui.add(egui::ProgressBar::new(f.min(1.0)).fill(r.level.color()).desired_height(8.0));
+    }
+    ui.horizontal_wrapped(|ui| {
+        let lim = d.limit.map(|l| fmt_val(l as f64, d.unit)).unwrap_or_else(|| "без предела".into());
+        match r.last {
+            Some(v) => {
+                let pct = d.limit.map(|l| format!(" ({:.0}%)", v / l as f64 * 100.0)).unwrap_or_default();
+                ui.label(egui::RichText::new(format!("по сборке {} / {lim}{pct}", fmt_val(v, d.unit))).size(12.5));
+            }
+            None => {
+                ui.label(theme::faint(format!("по сборке — нет · предел {lim}")));
+            }
+        }
+        match (r.est, d.est) {
+            (Some(e), _) => {
+                let delta = r.last.map(|l| e - l).filter(|x| x.abs() >= 0.5).map(|x| format!(" ({}{})", if x > 0.0 { "+" } else { "" }, fmt_val(x, d.unit))).unwrap_or_default();
+                let pct = d.limit.map(|l| format!(" {:.0}%", e / l as f64 * 100.0)).unwrap_or_default();
+                let rough = if d.est == Est::Scaled { "≈ грубо " } else { "≈ " };
+                ui.label(egui::RichText::new(format!("· сейчас {rough}{}{pct}{delta}", fmt_val(e, d.unit))).size(12.5).color(theme::TEXT_DIM));
+            }
+            (None, Est::Never) => {
+                ui.label(theme::faint("· до сборки не оценить"));
+            }
+            (None, _) => {
+                ui.label(theme::faint("· оценка после первой сборки"));
+            }
+        }
+    });
+    if open || r.level != Level::Ok && st.expanded.is_none() && r.level == Level::Over {
+        egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            ui.label(egui::RichText::new(d.what).size(12.5));
+            ui.label(egui::RichText::new(format!("Что делать: {}", d.advice)).size(12.5).color(theme::ACCENT));
+            ui.label(theme::faint(format!("Предел {}", d.proof.ru())));
+            let (groups, caption) = groups_for(d, st.scan.as_ref(), st.last.as_deref());
+            if !groups.is_empty() {
+                ui.label(theme::dim(format!("Больше всего едят — {caption}:")));
+                for g in groups.iter().take(8) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("{} — {}", g.label, fmt_n(g.amount as f64))).size(12.5));
+                        if !g.ids.is_empty() && ui.small_button("выбрать").on_hover_text("Выделить эти вещи на карте").clicked() {
+                            select_group(actions, g);
+                        }
+                    });
+                }
+            }
+        });
+    }
+    ui.add_space(6.0);
+}
+
+// ---------------------------------------------------------------- control port
+
+/// `{"cmd":"limits"}`: every limit with both numbers; `open` shows the window, `refresh` rereads the build.
+pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<String>) -> Result<Value, String> {
+    let fresh = !world.contains_resource::<LimitsState>();
+    if fresh {
+        world.init_resource::<LimitsState>();
+    }
+    if refresh || fresh {
+        let out = out_dir(&world.resource::<crate::AppPaths>().0);
+        let lb = read_last(&out);
+        let mut st = world.resource_mut::<LimitsState>();
+        st.last = Some(Arc::new(lb));
+        st.checked = Instant::now();
+    }
+    if world.get_resource::<Editor>().is_some() {
+        let s = scan(&world.resource::<Editor>().doc);
+        let mut st = world.resource_mut::<LimitsState>();
+        if st.snap_mem.is_none() && st.last.is_some() {
+            st.snap_mem = Some(s.counts.clone());
+        }
+        st.scan = Some(s);
+    }
+    if let Some(o) = open {
+        world.resource_mut::<LimitsState>().open = o;
+    }
+    let st = world.resource::<LimitsState>();
+    let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
+    let one = |r: &Row| {
+        let (groups, caption) = groups_for(r.def, st.scan.as_ref(), st.last.as_deref());
+        json!({
+            "id": r.def.id, "title": r.def.title, "limit": r.def.limit, "source": r.def.proof.code(),
+            "last_build": r.last, "estimate": r.est, "estimate_kind": match r.def.est { Est::Delta(_) => "delta", Est::Scaled => "scaled", Est::Never => "none" },
+            "percent": r.pct().map(|p| (p * 1000.0).round() / 10.0), "level": r.level.code(),
+            "what": r.def.what, "advice": r.def.advice,
+            "top": {"by": caption, "groups": groups.iter().take(8).map(|g| json!({"label": g.label, "amount": g.amount, "ids": g.ids.len()})).collect::<Vec<_>>()},
+        })
+    };
+    if let Some(id) = id {
+        let r = rows.iter().find(|r| r.def.id == id).ok_or_else(|| format!("{id}: unknown limit; known: {}", DEFS.iter().map(|d| d.id).collect::<Vec<_>>().join(", ")))?;
+        return Ok(one(r));
+    }
+    let last = st.last.as_deref();
+    Ok(json!({
+        "open": st.open,
+        "bsp": last.map(|b| b.bsp.display().to_string()),
+        "bsp_error": last.and_then(|b| b.error.clone()),
+        "notes": last.map(|b| b.notes.clone()).unwrap_or_default(),
+        "doc": st.scan.as_ref().map(|s| serde_json::to_value(&s.counts).unwrap_or(Value::Null)),
+        "doc_at_build": st.base().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
+        "baseline": if st.snap.is_some() { "build" } else if st.snap_mem.is_some() { "editor_open" } else { "none" },
+        "over": rows.iter().filter(|r| r.level == Level::Over).map(|r| r.def.id).collect::<Vec<_>>(),
+        "close": rows.iter().filter(|r| r.level == Level::Close).map(|r| r.def.id).collect::<Vec<_>>(),
+        "limits": rows.iter().map(one).collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_and_format() {
+        assert_eq!(Level::of(64_959.0, Some(65_536)), Level::Close);
+        assert_eq!(Level::of(65_537.0, Some(65_536)), Level::Over);
+        assert_eq!(Level::of(10.0, None), Level::Ok);
+        assert_eq!(fmt_n(65536.0), "65\u{202f}536");
+        assert_eq!(fmt_n(999.0), "999");
+    }
+
+    #[test]
+    fn log_notes() {
+        let mut lb = LastBuild::default();
+        read_log(&mut lb, "Reduced planes from 82356 to 43430\nt-junctions limit! (3303/32768 primitives, 70123/65536 indices)\n");
+        assert_eq!(lb.tjunc_wanted, Some(70123));
+        assert_eq!(lb.notes.len(), 2);
+        let r = rows(Some(&lb), None, None);
+        let p = r.iter().find(|r| r.def.id == "primindices").unwrap();
+        assert_eq!(p.level, Level::Over);
+    }
+
+    #[test]
+    fn delta_estimate() {
+        let mut lb = LastBuild::default();
+        lb.values.insert("static_props", 8974.0);
+        lb.values.insert("planes", 40000.0);
+        let snap = DocCounts { static_props: 9000, sides: 1000, ..Default::default() };
+        let now = DocCounts { static_props: 9212, sides: 1100, ..Default::default() };
+        let r = rows(Some(&lb), Some(&now), Some(&snap));
+        let sp = r.iter().find(|r| r.def.id == "static_props").unwrap();
+        assert_eq!(sp.est, Some(9186.0));
+        let pl = r.iter().find(|r| r.def.id == "planes").unwrap();
+        assert_eq!(pl.est, Some(44000.0));
+    }
+
+    #[test]
+    fn solid_parse() {
+        let t = "solid\n{\n\"id\" \"1\"\nside\n{\n\"plane\" \"(0 0 0) (10 0 0) (10 10 0)\"\n}\nside\n{\n\"plane\" \"(0 0 8) (10 0 8) (10 10 8)\"\n}\n}\n";
+        let (s, d, c) = solid_stats(t);
+        assert_eq!((s, d), (2, 0));
+        assert!((c[2] - 4.0).abs() < 1e-9);
+    }
+}

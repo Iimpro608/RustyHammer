@@ -1,0 +1,99 @@
+"""Runs the check scripts against the sandbox editor (sb8), a fresh working copy for each. usage: run_checks.py [name ...]"""
+import os, re, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(__file__))
+import sb8lib
+from sb8lib import W, SB
+
+CHECKS = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/wfedit/scripts/checks'
+UXOVL = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/qa_1129/scripts/uxovl.py'
+PY = sys.executable
+GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
+# python-only fixtures, then scripts that need a running editor
+PURE = ['codex1', 'brush_rt', 'carry']
+LIVE = ['uxovl', 'hd', 'simple', 'fc', 'qa4', 'qa3', 'cx34', 'cx7', 'cx8', 'cx2']
+OWN = ['mm_check', 'q67', 'b2']
+
+
+def fresh():
+    for p in ['owner_edits.json', 'owner_edits_history', 'edit', 'autosave', 'out', 'variants']:
+        q = f'{W}/{p}'
+        if os.path.isdir(q):
+            shutil.rmtree(q)
+        elif os.path.exists(q):
+            os.remove(q)
+    os.makedirs(W + '/edit')
+    shutil.copy2(GEN, W + '/edit/rp_widowsfield_a1.vmf')
+    shutil.copy2(GEN, W + '/edit/.snapshot.vmf')
+    open(W + '/edit/.snapshot.json', 'w').write('{\n "_solids": {},\n "_stale": []\n}')
+    shutil.copy2(SB + '/sb7/settings.json', W + '/settings.json')
+    if os.path.exists(W + '/prefs.json'):
+        os.remove(W + '/prefs.json')
+
+
+def prepared(name):
+    src = UXOVL if name == 'uxovl' else f'{CHECKS}/{name}.py'
+    s = open(src, encoding='utf-8').read()
+    s = s.replace('/sb7/', '/sb8/').replace("'/sb7'", "'/sb8'").replace('/sb3/shots', '/sb8/shots')
+    s = s.replace('27760', '27735')
+    out = f'{W}/run/{name}.py'
+    os.makedirs(W + '/run', exist_ok=True)
+    open(out, 'w', encoding='utf-8').write(s)
+    return out
+
+
+def run_py(path, *args, timeout=900):
+    env = sb8lib.env()
+    try:
+        r = subprocess.run([PY, path, *args], capture_output=True, text=True, encoding='utf-8', errors='replace', env=env, timeout=timeout)
+        return r.returncode, r.stdout + r.stderr
+    except subprocess.TimeoutExpired as e:
+        return -1, (e.stdout or '') + '\nTIMEOUT'
+
+
+def summary(out):
+    lines = [l for l in out.splitlines() if re.search(r'FAIL|ALL OK|Traceback|Error|TIMEOUT', l)]
+    return lines[:12]
+
+
+def main(names):
+    results = {}
+    for name in names:
+        t0 = time.time()
+        if name in PURE:
+            code, out = run_py(prepared(name))
+        elif name in OWN:
+            fresh()
+            code, out = run_py(f'{SB}/{name}.py')
+        elif name == 'cx2':
+            fresh()
+            ed = sb8lib.Ed('chk_cx2a')
+            ed.sock.close()
+            p = prepared(name)
+            run_py(p, 'crash', timeout=300)
+            try:
+                ed.proc.wait(60)
+            except subprocess.TimeoutExpired:
+                ed.stop()
+            ed = sb8lib.Ed('chk_cx2b')
+            ed.sock.close()
+            code, out = run_py(p, 'check')
+            ed.stop()
+        else:
+            fresh()
+            ed = sb8lib.Ed('chk_' + name)
+            ed.wait_loaded()
+            ed.sock.close()
+            code, out = run_py(prepared(name))
+            ed.stop()
+        open(f'{W}/run/{name}.out', 'w', encoding='utf-8').write(out)
+        s = summary(out)
+        bad = code != 0 or any(('FAIL' in l and 'FAILS: []' not in l) or 'Traceback' in l or 'TIMEOUT' in l for l in s)
+        results[name] = (not bad, round(time.time() - t0), s)
+        print(f"=== {name}: {'PASS' if not bad else 'FAIL'} ({results[name][1]} s, exit {code})", flush=True)
+        for l in s:
+            print('   ', l, flush=True)
+    print('\nSUMMARY:', ' '.join(f"{n}={'ok' if r[0] else 'FAIL'}" for n, r in results.items()))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:] or PURE + LIVE + OWN)

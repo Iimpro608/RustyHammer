@@ -131,9 +131,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 b.slide = None;
             }
         }
-        Cmd::ToolScatter | Cmd::ToolPlace => {
+        Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
+            } else if c == Cmd::ToolFoliage {
+                u.tool = Tool::Foliage;
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;

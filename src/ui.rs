@@ -18,6 +18,7 @@ mod newmap;
 mod ortho;
 pub(crate) mod overlay;
 pub(crate) mod resources;
+pub(crate) mod kitbar;
 mod hidden_ui;
 pub(crate) mod explain;
 mod files_win;
@@ -757,6 +758,10 @@ fn hotkeys(
     }
     // a carried thing takes R to turn (handles)
     if ui.hd.drag.is_some() && jp(KeyCode::KeyR) {
+        return;
+    }
+    // the build strip takes 1–9 while it is open
+    if kitbar::takes_digits() && !ctrl && !alt && [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].into_iter().any(jp) {
         return;
     }
     // the build tool turns what it is about to put down (a roof's ridge) with R

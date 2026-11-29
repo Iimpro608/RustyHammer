@@ -135,6 +135,8 @@ pub struct MeshCpu {
 pub struct ModelInfo {
     pub ok: bool,
     pub static_prop: bool,
+    /// vbsp deletes it as prop_static: it has to be prop_physics.
+    pub physics_only: bool,
     pub skins: usize,
     /// Bevy-space bounds of the rest pose.
     pub min: Vec3,
@@ -792,7 +794,7 @@ pub fn build_assets(
                     lo = Vec3::ZERO;
                     hi = Vec3::ZERO;
                 }
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, error: None };
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, error: None };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -805,6 +807,7 @@ pub fn build_assets(
                 let info = ModelInfo {
                     ok: false,
                     static_prop: true,
+                    physics_only: false,
                     skins: 1,
                     min: Vec3::new(-24.0, 0.0, -24.0),
                     max: Vec3::new(24.0, 48.0, 24.0),

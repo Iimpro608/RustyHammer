@@ -80,10 +80,37 @@ pub struct ToolDef {
     pub simple: bool,
     /// Works before a map is up.
     pub always: bool,
+    /// One mode of a tool that has several (a brush of «Рельеф», a kind of «Строить»): the row takes the
+    /// tool in this mode and is lit while the tool is in it. See [`mode_now`].
+    pub mode: Option<&'static str>,
 }
 
 const fn t(id: &'static str, group: Group, cmd: Cmd, icon: Icon, label: &'static str, hint: &'static str, simple: bool, always: bool) -> ToolDef {
-    ToolDef { id, group, cmd, icon, label, hint, simple, always }
+    ToolDef { id, group, cmd, icon, label, hint, simple, always, mode: None }
+}
+
+/// A row that takes a tool in one of its modes.
+#[allow(clippy::too_many_arguments)]
+const fn tm(id: &'static str, group: Group, cmd: Cmd, icon: Icon, label: &'static str, hint: &'static str, simple: bool, mode: &'static str) -> ToolDef {
+    ToolDef { id, group, cmd, icon, label, hint, simple, always: false, mode: Some(mode) }
+}
+
+/// The mode the tool in hand is in, in the codes of [`ToolDef::mode`].
+pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush) -> Option<&'static str> {
+    match tool {
+        Tool::Terrain => Some(if brush == crate::sculpt::Brush::Paint { "paint" } else { "sculpt" }),
+        _ => None,
+    }
+}
+
+/// Puts the tool just taken into the mode its row asked for.
+pub fn apply_mode(u: &mut super::UiState, mode: &str) {
+    use crate::sculpt::Brush;
+    match (&u.tool, mode) {
+        (Tool::Terrain, "paint") => u.terrain.brush = Brush::Paint,
+        (Tool::Terrain, "sculpt") if u.terrain.brush == Brush::Paint => u.terrain.brush = Brush::Raise,
+        _ => {}
+    }
 }
 
 /// Every tool of the groups, in the order of their rows.
@@ -96,7 +123,8 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
-    t("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, покрасить; колесо — размер", true, false),
+    tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
+    tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
 ];
 
@@ -115,9 +143,9 @@ fn same(a: &Tool, b: &Tool) -> bool {
     matches!((a, b), (Tool::Place(_), Tool::Place(_))) || a == b
 }
 
-/// The group tool in hand, if the current tool is one.
-pub fn holding(tool: &Tool) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|d| more::tool_of(d.cmd).is_some_and(|t| same(&t, tool)))
+/// The group tool in hand, if the current tool is one: the row of its mode when it has modes.
+pub fn holding(tool: &Tool, mode: Option<&str>) -> Option<&'static ToolDef> {
+    TOOLS.iter().find(|d| more::tool_of(d.cmd).is_some_and(|t| same(&t, tool)) && (d.mode.is_none() || d.mode == mode))
 }
 
 #[derive(Default)]
@@ -136,13 +164,15 @@ pub struct Groups {
     /// Where the light bar goes: after the tools of the open «Свет» row.
     pub light_at: Option<egui::Pos2>,
     pub tiles: HashMap<Group, egui::Rect>,
+    /// The mode the row just pressed asked for, put on the tool when its command runs.
+    pub mode_req: Option<&'static str>,
 }
 
 impl Groups {
     /// Keeps the open row in step with the tool in hand: taking a group's tool opens its row, putting
     /// it down (Esc, «Двигать») closes it.
-    pub fn follow(&mut self, tool: &Tool) {
-        let d = holding(tool);
+    pub fn follow(&mut self, tool: &Tool, mode: Option<&str>) {
+        let d = holding(tool, mode);
         let now = d.map(|d| d.group);
         if let Some(d) = d {
             self.last.insert(d.group, d.id);
@@ -172,6 +202,7 @@ impl Groups {
         self.more = false;
         if let Some(d) = self.last.get(&g).and_then(|id| def(id)) {
             run.push(d.cmd);
+            self.mode_req = d.mode;
         }
     }
 
@@ -183,7 +214,7 @@ impl Groups {
 
 /// The open group's row of tools, to the right of the strip next to its tile.
 #[allow(clippy::too_many_arguments)]
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
     g.light_at = None;
     let Some(open) = g.shown() else { return };
     let Some(tile) = g.tiles.get(&open).copied() else { return };
@@ -213,12 +244,14 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, stri
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
+                    let held = holding(tool, mode).map(|h| h.id);
                     for d in shown {
-                        let on = more::tool_of(d.cmd).is_some_and(|t| same(&t, tool));
+                        let on = held == Some(d.id);
                         let tip = format!("{}\n{}", cmds::tip(d.cmd, st), d.hint);
                         let clicked = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
                         if clicked {
                             run.push(d.cmd);
+                            g.mode_req = d.mode;
                         }
                     }
                     if !back.is_empty() && !g.more {

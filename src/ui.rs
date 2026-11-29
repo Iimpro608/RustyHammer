@@ -1767,7 +1767,8 @@ fn ui_system(
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
-            u.tg.follow(&t);
+            let mode = toolgroups::mode_now(&t, u.terrain.brush);
+            u.tg.follow(&t, mode);
             if let Some(g) = u.tg.req.take() {
                 u.tg.press(g, &mut run);
             }
@@ -1868,7 +1869,8 @@ fn ui_system(
     theme::mark(&ctx, "strip", tools_r.response.rect);
     {
         let mut run = Vec::new();
-        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, tools_r.response.rect, simple, ready, &settings, &mut run);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush);
+        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
         u.extra.cmds.extend(run);
     }
 
@@ -2366,6 +2368,9 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush);
+        actions.ui_report["tool_mode"] = serde_json::json!(mode);
+        actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());

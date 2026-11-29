@@ -968,14 +968,16 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
     world.resource_mut::<Actions>().push(select_one(id, false));
 }
 
-/// Visible point entities whose origin projects inside the screen rectangle.
+/// Visible point entities whose origin projects inside the screen rectangle and is not behind
+/// or under the world (sky_camera below the terrain, sounds inside closed rooms).
 fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
     let lo = a.min(b);
     let hi = a.max(b);
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
     let Ok((cam, gt)) = q.single(world) else { return vec![] };
     let (cam, gt) = (cam.clone(), *gt);
-    let mut out = Vec::new();
+    let eye = gt.translation();
+    let mut inside = Vec::new();
     let mut qe = world.query::<(&EntRoot, &Transform, &InheritedVisibility)>();
     for (root, tf, vis) in qe.iter(world) {
         if !vis.get() {
@@ -983,11 +985,23 @@ fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
         }
         if let Ok(p) = cam.world_to_viewport(&gt, tf.translation) {
             if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y {
-                out.push(root.id);
+                inside.push((root.id, tf.translation));
             }
         }
     }
-    out
+    let none = HashSet::new();
+    let ed = world.resource::<editor::Editor>();
+    inside
+        .into_iter()
+        .filter(|(id, _)| ed.doc.get(*id).map(|e| !e.class().eq_ignore_ascii_case("sky_camera")).unwrap_or(true))
+        .filter(|(_, at)| {
+            let to = *at - eye;
+            let dist = to.length();
+            // origins of props sit on or slightly in the ground, so a hit this close to the point still counts as seen
+            dist < 1.0 || editor::cast(world, eye, to / dist, &none, false).map(|h| h.t > dist - 24.0).unwrap_or(true)
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Moved things land on the surface under their new place; turning and sizing are left as they are.

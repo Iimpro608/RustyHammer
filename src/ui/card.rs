@@ -333,7 +333,7 @@ fn transform(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         ui.horizontal(|ui| {
             ui.add_sized([62.0, 22.0], egui::Label::new(egui::RichText::new("Размер").color(TEXT_DIM).size(12.5)));
             ui.add_space(14.0);
-            let r = ui.add_sized([80.0, 22.0], egui::DragValue::new(&mut u.num.scale).speed(0.01).range(0.05..=20.0).max_decimals(2).prefix("× "));
+            let r = ui.add_sized([80.0, 22.0], egui::DragValue::new(&mut u.num.scale).update_while_editing(false).speed(0.01).range(0.05..=20.0).max_decimals(2).prefix("× "));
             if committed(&r) {
                 commit = true;
             }
@@ -487,9 +487,9 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
     let mut f = num(e, "_fifty_percent_distance").unwrap_or(0.0);
     ui.horizontal(|ui| {
         ui.label(theme::dim("Половина на"));
-        let r1 = ui.add(egui::DragValue::new(&mut f).range(0.0..=20000.0).speed(4.0).suffix(" ед."));
+        let r1 = ui.add(egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=20000.0).speed(4.0).suffix(" ед."));
         ui.label(theme::dim("гаснет на"));
-        let r2 = ui.add(egui::DragValue::new(&mut z).range(0.0..=20000.0).speed(4.0).suffix(" ед."));
+        let r2 = ui.add(egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=20000.0).speed(4.0).suffix(" ед."));
         if committed(&r1) || committed(&r2) {
             set_kv(actions, &[("_fifty_percent_distance", crate::doc::fmt_num(f)), ("_zero_percent_distance", crate::doc::fmt_num(z))]);
         }
@@ -501,9 +501,9 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
         let mut cone = num(e, "_cone").unwrap_or(45.0);
         ui.horizontal(|ui| {
             ui.label(theme::dim("Конус"));
-            let r1 = ui.add(egui::DragValue::new(&mut inner).range(0.0..=89.0).suffix("°"));
+            let r1 = ui.add(egui::DragValue::new(&mut inner).update_while_editing(false).range(0.0..=89.0).suffix("°"));
             ui.label("—");
-            let r2 = ui.add(egui::DragValue::new(&mut cone).range(1.0..=89.0).suffix("°"));
+            let r2 = ui.add(egui::DragValue::new(&mut cone).update_while_editing(false).range(1.0..=89.0).suffix("°"));
             if committed(&r1) || committed(&r2) {
                 set_kv(actions, &[("_inner_cone", crate::doc::fmt_num(inner)), ("_cone", crate::doc::fmt_num(cone))]);
             }
@@ -562,7 +562,7 @@ fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &E
             set_kv(actions, &[("rendercolor", format!("{} {} {}", col[0], col[1], col[2]))]);
         }
         ui.label(theme::dim("Масштаб"));
-        let r = ui.add(egui::DragValue::new(&mut scale).range(0.001..=64.0).speed(0.005).max_decimals(3));
+        let r = ui.add(egui::DragValue::new(&mut scale).update_while_editing(false).range(0.001..=64.0).speed(0.005).max_decimals(3));
         if committed(&r) {
             set_kv(actions, &[("scale", crate::doc::fmt_num(scale))]);
         }
@@ -588,7 +588,7 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
     let mut radius = num(e, "radius").unwrap_or(if scape { -1.0 } else { 1250.0 });
     ui.horizontal(|ui| {
         ui.label(theme::dim("Радиус"));
-        let r = ui.add(egui::DragValue::new(&mut radius).range(-1.0..=20000.0).speed(4.0).suffix(" ед."));
+        let r = ui.add(egui::DragValue::new(&mut radius).update_while_editing(false).range(-1.0..=20000.0).speed(4.0).suffix(" ед."));
         if committed(&r) {
             set_kv(actions, &[("radius", crate::doc::fmt_num(radius))]);
         }

@@ -1002,7 +1002,7 @@ fn status(world: &mut World) -> Value {
         let h = world.resource::<History>();
         let sel = world.resource::<Selection>();
         v["file"] = json!(ed.doc.path.display().to_string());
-        v["unsaved"] = json!(ed.revision != ed.saved_revision || ed.needs_save());
+        v["unsaved"] = json!(ed.needs_save());
         v["unrecorded"] = json!(ed.unrecorded);
         v["changed_entities"] = json!(ed.doc.changed_ids().len());
         v["changed_brushes"] = json!(ed.doc.changed_solids().len());

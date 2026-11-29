@@ -313,11 +313,14 @@ fn bar(
         return Ok(());
     };
     let ctx = contexts.ctx_mut()?.clone();
+    // inside the 3D view: over the side panel it would hide the card under it
+    let zoom = ctx.zoom_factor();
+    let room = uis.as_ref().and_then(|u| u.view_rect).map_or_else(crate::ui::theme::work_rect, |r| egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()));
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     egui::Area::new(egui::Id::new("light_bar"))
         .order(egui::Order::Middle)
         .fixed_pos(at)
-        .constrain_to(crate::ui::theme::work_rect())
+        .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.horizontal(|ui| {

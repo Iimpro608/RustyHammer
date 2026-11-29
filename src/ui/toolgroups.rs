@@ -125,8 +125,8 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
-    tm("build.wall", Group::Build, Cmd::BuildWall, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
     tm("build.room", Group::Build, Cmd::BuildRoom, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
+    tm("build.wall", Group::Build, Cmd::BuildWall, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::BuildFloor, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::BuildCeiling, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
     tm("build.opening", Group::Build, Cmd::BuildOpening, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
@@ -189,6 +189,7 @@ pub struct Groups {
     /// A group asked for by its key, handled with the strip.
     pub req: Option<Group>,
     held: Option<Group>,
+    held_id: Option<&'static str>,
     /// Game light, the player's eyes or listening is on: the light bar has to stay in view.
     pub light_pin: bool,
     /// Where the light bar goes: after the tools of the open «Свет» row.
@@ -196,6 +197,8 @@ pub struct Groups {
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
+    /// In «Простой», the last tool taken from behind «…» stays as an extra tile after the first five.
+    pub extra: HashMap<Group, &'static str>,
 }
 
 impl Groups {
@@ -206,6 +209,11 @@ impl Groups {
         let now = d.map(|d| d.group);
         if let Some(d) = d {
             self.last.insert(d.group, d.id);
+        }
+        // another tool of the same row, taken from behind «…», folds the row back too
+        if d.map(|d| d.id) != self.held_id {
+            self.held_id = d.map(|d| d.id);
+            self.more = false;
         }
         if now != self.held {
             if now.is_some() {
@@ -258,6 +266,12 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
             } else {
                 back.push(*d);
             }
+        }
+        if let Some(i) = holding(tool, mode).and_then(|h| back.iter().position(|d| d.id == h.id)) {
+            g.extra.insert(open, back[i].id);
+        }
+        if let Some(i) = g.extra.get(&open).and_then(|id| back.iter().position(|d| d.id == *id)) {
+            front.push(back.remove(i));
         }
         (front, back)
     } else {

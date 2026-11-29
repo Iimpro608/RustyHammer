@@ -102,8 +102,12 @@ def after_tool(where):
     print(f'  {where}: tool {tool()}, row {e.ui().get("tool_row")}, open {[k for k in rects() if k.startswith("group:row:")]}')
 
 
+ONLY = {int(x) for x in os.environ.get('WALK_ONLY', '').split(',') if x}
+
+
 def stage(k):
-    return k <= UNTIL
+    """WALK_UNTIL stops after a stage; WALK_ONLY=1,7 runs just those (1 opens the map)."""
+    return k <= UNTIL and (not ONLY or k in ONLY)
 
 
 # ---------------------------------------------------------------- 1. start screen, open the map
@@ -284,7 +288,7 @@ def build_tool(label):
         e.inp({'key': '2'}, frames=4)
     if not rects().get(f'tool:{label}'):
         if rects().get('group:more:build'):
-            note(f'6 «{label}» is behind «…» in Простой: two clicks for a step of every house')
+            print(f'  6 «{label}» from «…»')
             click('group:more:build', frames=4)
     ok = click(f'tool:{label}', frames=6)
     if ok:
@@ -355,11 +359,16 @@ if stage(7):
         mode = (e.call(cmd='status').get('light') or {}).get('mode')
         e.check((mode or '').startswith('Как в игре'), f'7 «Как в игре (быстро)» on ({mode})')
         shot('game_light')
+        # the bar grows with «Проверка света» and quality; it must stay over the view, not the card
+        v = view()
+        over = {k: r for k, r in rects().items() if k.startswith(('light:', 'listen:')) and r[2] > v[2] + 1}
+        e.check(not over, f'7 the light bar stays inside the view ({over}, view right {v[2]:.0f})')
         env0 = e.call(cmd='status').get('env') or {}
         e.inp({'key': 'n'}, frames=8)
         env1 = e.call(cmd='status').get('env') or {}
         if env0.get('night') == env1.get('night'):
-            note(f'7 N does not switch day/night while the light is «как в игре» (night locked: {env1})')
+            # settled: the game-light modes follow the map's own sky (edited in «Мир»), N only says so
+            print('  7 N under «Как в игре» keeps the map sky')
         shot('night_key')
         if click('light:check', frames=8):
             shot('light_check')

@@ -555,8 +555,8 @@ impl Terrain {
         self.rev += 1;
         self.tris_dirty = true;
     }
-    pub fn build(ed: &Editor) -> Terrain {
-        let ids: Vec<(u64, String)> = ed.doc.solids().filter_map(|(id, _)| ed.doc.solid(id).filter(|t| crate::brushedit::has_disp(t)).map(|t| (id, t.to_string()))).collect();
+    pub fn build(doc: &crate::doc::Doc) -> Terrain {
+        let ids: Vec<(u64, String)> = doc.solids().filter_map(|(id, _)| doc.solid(id).filter(|t| crate::brushedit::has_disp(t)).map(|t| (id, t.to_string()))).collect();
         use rayon::prelude::*;
         let lists: Vec<Vec<Patch>> = ids.par_iter().map(|(id, t)| patches_of(*id, t)).collect();
         let mut t = Terrain { rev: 1, ..Default::default() };
@@ -612,8 +612,8 @@ fn sync_tris(world: &mut World) {
 }
 
 /// Builds the patch list once the map is on screen.
-pub fn install(world: &mut World) {
-    let mut t = Terrain::build(world.resource::<Editor>());
+/// `t` is built with the scene, off the main thread.
+pub fn install(world: &mut World, mut t: Terrain) {
     crate::wlog!("рельеф: {} участков", t.patches.len());
     let (tx, rx) = std::sync::mpsc::channel();
     let patches = t.patches.clone();

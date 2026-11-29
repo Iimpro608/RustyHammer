@@ -15,6 +15,7 @@ mod files_win;
 mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
+mod toolgroups;
 mod windows;
 
 pub use extra::ui_command;
@@ -140,7 +141,7 @@ pub struct UiState {
     more_open: bool,
     was_placing: bool,
     /// Tool strip sections folded in the full layout.
-    strip_closed: HashSet<&'static str>,
+    pub(crate) tg: toolgroups::Groups,
     help: bool,
     confirm_exit: bool,
     light_color: [u8; 3],
@@ -209,7 +210,7 @@ impl UiState {
             simple: true,
             more_open: false,
             was_placing: false,
-            strip_closed: HashSet::new(),
+            tg: Default::default(),
             help: help_first_time(),
             confirm_exit: false,
             light_color: [255, 200, 140],
@@ -597,7 +598,7 @@ fn hotkeys(
             ui.settings_open = false;
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
-        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain) {
+        } else if !matches!(ui.tool, Tool::Select) {
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -605,6 +606,8 @@ fn hotkeys(
             ui.help = false;
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
+        } else if ui.tg.open.is_some() {
+            ui.tg.open = None;
         }
         return;
     }
@@ -1065,18 +1068,52 @@ fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
         .collect()
 }
 
-/// Moved things land on the surface under their new place; turning and sizing are left as they are.
+/// How far below a point the surface is (brushes, terrain and other things), looking down from a
+/// little above it so that crowns and roofs overhead are not taken for the ground.
+fn surface_below(world: &World, at: Vec3, skip: &HashSet<u64>, with_things: bool) -> Option<f32> {
+    let from = at + Vec3::Y * 64.0;
+    editor::cast(world, from, Vec3::NEG_Y, skip, with_things).map(|h| from.y - h.t).or_else(|| {
+        // the ground rose more than that over the move
+        let top = at + Vec3::Y * 4000.0;
+        editor::cast(world, top, Vec3::NEG_Y, skip, false).map(|h| top.y - h.t)
+    })
+}
+
+/// How high above the surface under it a thing stands now, map units; none when nothing is under it.
+pub(crate) fn height_above(world: &World, id: u64, skip: &HashSet<u64>) -> Option<f32> {
+    let p = world.resource::<Ents>().pick.get(&id)?;
+    let bottom = Vec3::new((p.lo.x + p.hi.x) * 0.5, p.lo.y, (p.lo.z + p.hi.z) * 0.5);
+    let from = bottom + Vec3::Y * 2.0;
+    editor::cast(world, from, Vec3::NEG_Y, skip, true).map(|h| h.t - 2.0)
+}
+
+/// Raised above this, a thing keeps its height over the surface when moved; below it, it rests on it.
+pub(crate) const RESTING: f32 = 8.0;
+
+/// Moved things land on the surface under their new place, and a thing that was raised keeps its height
+/// above that surface; turning and sizing are left as they are.
 fn surface_snap(world: &mut World, items: &mut [TfItem]) {
     let skip: HashSet<u64> = items.iter().map(|i| i.id).collect();
     for it in items.iter_mut() {
         let Some(o) = it.origin else { continue };
         let Some(p) = world.resource::<Ents>().pick.get(&it.id).cloned() else { continue };
+        let Some(old) = world.resource::<editor::Editor>().doc.get(it.id).and_then(|e| e.vec3("origin")) else { continue };
         let b = Vec3::from_array(scene::to_bevy32(o));
-        let top = b.y + (p.hi.y - p.lo.y) + 200.0;
-        if let Some(h) = editor::cast(world, Vec3::new(b.x, top, b.z), Vec3::NEG_Y, &skip, true) {
-            let ground = top - h.t;
+        let b0 = Vec3::from_array(scene::to_bevy32(old));
+        let lift = height_above(world, it.id, &skip).filter(|h| *h > RESTING);
+        // the thing's bottom at its new place, before it is set down
+        // the middle of its foot, where its height above the ground is measured
+        let bottom = Vec3::new((p.lo.x + p.hi.x) * 0.5, p.lo.y, (p.lo.z + p.hi.z) * 0.5) + (b - b0);
+        // a raised thing looks for the surface from its own bottom down, so a crown or roof it hangs
+        // under is not taken for the ground
+        let found = match lift {
+            Some(_) => surface_below(world, bottom - Vec3::Y * 63.0, &skip, true),
+            None => surface_below(world, bottom, &skip, true),
+        };
+        let lift = lift.unwrap_or(0.0);
+        if let Some(ground) = found {
             let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
-            let y = ground - p.local_min.y * s;
+            let y = ground + lift - p.local_min.y * s;
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));
         }
     }
@@ -1690,58 +1727,50 @@ fn ui_system(
             let t = u.tool.clone();
             let set = &u.icons;
             let mut pick = None;
-            let mut to_catalog = false;
+            let to_catalog = false;
+            let mut run: Vec<Cmd> = Vec::new();
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 11] = [
-                (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
-                (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
-                (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
-                (Icon::ToolFaces, "Грани", tip(Cmd::ToolFaces, "Материал и текстура граней; Alt — пипетка"), Tool::Faces, ready),
-                (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа"), Tool::Place(String::new()), true),
-                (Icon::Light, "Свет", tip(Cmd::ToolLight, ""), Tool::Light, ready),
-                (Icon::Scatter, "Рассыпать", tip(Cmd::ToolScatter, "Кисть кладёт модели по земле; Ctrl+колесо — размер"), Tool::Scatter, ready),
-                (Icon::Erase, "Стереть", tip(Cmd::ToolErase, "Кисть убирает вещи выбранных видов"), Tool::Erase, ready),
-                (Icon::ToolTerrain, "Рельеф", tip(Cmd::ToolTerrain, "Кисть поднимает, опускает, сглаживает и красит землю"), Tool::Terrain, ready),
-                (Icon::Measure, "Линейка", tip(Cmd::ToolMeasure, ""), Tool::Measure, ready),
-                (Icon::Figure, "Фигура", tip(Cmd::ToolFigure, "72 единицы"), Tool::Figure, ready),
-            ];
             let same = |a: &Tool| match (a, &t) {
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
+            u.tg.follow(&t);
+            if let Some(g) = u.tg.req.take() {
+                u.tg.press(g, &mut run);
+            }
+            let groups: Vec<toolgroups::Group> = toolgroups::Group::ALL.into_iter().filter(|g| toolgroups::of(*g).next().is_some()).collect();
             // a short window or a large interface: the tiles shrink, down to icons only, so that Save and
             // Build stay on screen instead of scrolling away
             let tiles = if simple {
-                4 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
+                1 + groups.len() + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                [("edit", 5), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
+                1 + groups.len() + 4
             };
-            let fixed = if simple { 2.0 * 9.0 + 4.0 } else { 3.0 * 20.0 + 2.0 * 9.0 + 4.0 };
+            let fixed = 2.0 * 9.0 + 4.0;
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;
             let h = fit.min(if simple { 58.0 } else { 50.0 }).max(30.0).floor();
-            let mut run: Vec<Cmd> = Vec::new();
-            let mut fold: Option<&'static str> = None;
             // Undo, Save and Build below always keep their place; the tools above scroll when they do not fit
             let bottom_h = (4 + simple as usize) as f32 * (h + 2.0) + if simple { 3.0 } else { 2.0 } * 9.0 + 4.0;
             let tools_h = (ui.available_height() - bottom_h).max(h);
             egui::ScrollArea::vertical().id_salt("strip_tools").max_height(tools_h).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                if simple {
-                    let simple_tools = [
-                        (Icon::Move, "Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — поднять, Ctrl — по сетке"), Tool::Select),
-                        (Icon::Rotate, "Повернуть", tip(Cmd::ToolRotate, "Тяните кольцо вокруг вещи; Ctrl — по 15°"), Tool::Rotate),
-                        (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа и щёлкайте по земле"), Tool::Place(String::new())),
-                        (Icon::ToolTerrain, "Рельеф", tip(Cmd::ToolTerrain, "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, покрасить"), Tool::Terrain),
-                    ];
-                    for (icon, label, tip, tool) in simple_tools {
-                        if theme::tool_tile_sized(ui, set, icon, label, &tip, same(&tool), true, h) {
-                            match tool {
-                                Tool::Place(_) => to_catalog = true,
-                                other => pick = Some(other),
-                            }
-                        }
+                let (label, tip) = if simple {
+                    ("Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — по сетке"))
+                } else {
+                    ("Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"))
+                };
+                if theme::tool_tile_sized(ui, set, if simple { Icon::Move } else { Icon::Select }, label, &tip, t == Tool::Select, true, h) {
+                    pick = Some(Tool::Select);
+                }
+                theme::rule(ui);
+                for g in &groups {
+                    if toolgroups::tile(ui, &mut u.tg, set, *g, st, h) {
+                        u.tg.press(*g, &mut run);
                     }
+                }
+                if simple {
+                    theme::rule(ui);
                     if theme::tool_tile_sized(ui, set, Icon::Delete, "Удалить", &cmds::tip(Cmd::Delete, st), false, has_sel || brush_count > 0, h) {
                         run.push(Cmd::Delete);
                     }
@@ -1751,35 +1780,6 @@ fn ui_system(
                         let active = more::tool_of(d.cmd).is_some_and(|tl| same(&tl));
                         if theme::tool_tile_sized(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, true, h) {
                             run.push(d.cmd);
-                        }
-                    }
-                } else {
-                    for (key, title, range) in [("edit", "Правка", 0..5), ("world", "Мир", 5..9), ("measure", "Мерить", 9..11)] {
-                        let closed = u.strip_closed.contains(key);
-                        let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
-                        theme::mark(ui.ctx(), format!("strip:{key}"), hr);
-                        let col = if hresp.hovered() { theme::TEXT } else { theme::TEXT_FAINT };
-                        let c = egui::pos2(hr.left() + 12.0, hr.center().y);
-                        let tri = if closed { vec![c + egui::vec2(-2.5, -4.0), c + egui::vec2(3.0, 0.0), c + egui::vec2(-2.5, 4.0)] } else { vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 3.0)] };
-                        ui.painter().add(egui::Shape::convex_polygon(tri, col, egui::Stroke::NONE));
-                        ui.painter().text(egui::pos2(hr.left() + 20.0, hr.center().y), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(10.5), col);
-                        if hresp.on_hover_text(if closed { "Развернуть" } else { "Свернуть" }).clicked() {
-                            fold = Some(key);
-                        }
-                        if closed {
-                            continue;
-                        }
-                        for (icon, label, tip, tool, on) in tools[range].iter().cloned() {
-                            if theme::tool_tile_sized(ui, set, icon, label, &tip, same(&tool), on, h) {
-                                match tool {
-                                    Tool::Place(_) => to_catalog = true,
-                                    Tool::Scatter => {
-                                        to_catalog = true;
-                                        pick = Some(Tool::Scatter);
-                                    }
-                                    other => pick = Some(other),
-                                }
-                            }
                         }
                     }
                 }
@@ -1821,11 +1821,6 @@ fn ui_system(
             if more_click {
                 u.more_open = !u.more_open;
             }
-            if let Some(k) = fold {
-                if !u.strip_closed.remove(k) {
-                    u.strip_closed.insert(k);
-                }
-            }
             u.extra.cmds.extend(run);
             if let Some(t) = pick {
                 u.tool = t;
@@ -1838,6 +1833,12 @@ fn ui_system(
     });
 
     u.extra.marks.insert("tools", tools_r.response.rect);
+    theme::mark(&ctx, "strip", tools_r.response.rect);
+    {
+        let mut run = Vec::new();
+        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, tools_r.response.rect, simple, ready, &settings, &mut run);
+        u.extra.cmds.extend(run);
+    }
 
     // right panel
     let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
@@ -1951,7 +1952,7 @@ fn ui_system(
             groups: &groups,
             brush: brush_view,
         };
-        handles::paint(&ctx, &u.hd, zoom, view_rect);
+        handles::paint(&ctx, &mut u.hd, zoom, view_rect);
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;
@@ -2107,6 +2108,11 @@ fn ui_system(
                 }
             });
         });
+    }
+    // a clean save is not news worth a window that waits for «Понятно» and outlives the map
+    if actions.report.as_ref().is_some_and(|r| !r.error && r.warnings.is_empty() && r.title == "Сохранено") {
+        let rep = actions.report.take().unwrap();
+        u.toast = Some((std::iter::once(rep.title).chain(rep.lines).collect::<Vec<_>>().join(". "), std::time::Instant::now()));
     }
     if let Some(rep) = &actions.report {
         let mut close = false;

@@ -474,7 +474,7 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
             let kv = vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), parts::format(b))];
             for s in sides {
                 let (sid, text) = geom::solid_text(s, nl, &mut || ed.doc.alloc_id());
-                solids.push((sid, Some(text), SolidOwner::New { id: eid, kv: kv.clone() }));
+                solids.push((sid, Some(text), SolidOwner::New { id: eid, kv: kv.clone(), conn: String::new() }));
             }
         }
     }
@@ -487,7 +487,7 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
 fn ground(world: &World, p: V2, from: f64) -> Option<f64> {
     let b = world.get_resource::<crate::brushes::Brushes>()?;
     let skip: HashSet<u64> = world.resource::<BuiltCache>().parts.iter().flat_map(|f| f.solids.iter().copied()).collect();
-    b.ground_z(p[0], p[1], from, &skip)
+    b.ground_z(p[0], p[1], from, 0.0, &skip)
 }
 
 /// Bottom of a wall a–b: the lowest ground under it, less `sink`, never above base − sink.

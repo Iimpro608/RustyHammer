@@ -831,6 +831,10 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    pub fn saving(&self) -> bool {
+        matches!(self.job, Some(Job::Script { kind: ScriptKind::Save { .. }, .. })) || self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
+    }
+
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
@@ -922,6 +926,22 @@ pub(crate) fn main_cam_pub(world: &mut World) -> Option<(Entity, Transform)> {
     main_cam(world)
 }
 
+/// Where a copy goes when no offset is given: beside the original, to the right on screen, along the map
+/// axis nearest to the camera's right, one own size plus a gap away, rounded up to the grid. Source units;
+/// `lo`/`hi` is the original's box in view space.
+pub(crate) fn beside_offset(world: &mut World, lo: Vec3, hi: Vec3) -> [f32; 3] {
+    let g = world.resource::<ViewState>().grid.max(1.0);
+    let right = main_cam(world).map(|(_, t)| *t.right()).unwrap_or(Vec3::X);
+    let r = to_source(right);
+    let size = to_source(hi - lo).map(f32::abs);
+    let (axis, sign) = if r[0].abs() >= r[1].abs() { (0, r[0].signum()) } else { (1, r[1].signum()) };
+    let gap = (size[axis] * 0.25).clamp(8.0, 64.0);
+    let step = ((size[axis] + gap) / g).ceil() * g;
+    let mut off = [0.0; 3];
+    off[axis] = sign * step.max(g);
+    off
+}
+
 fn main_cam(world: &mut World) -> Option<(Entity, Transform)> {
     let mut q = world.query_filtered::<(Entity, &Transform), (With<MainCam>, Without<ShotCam>)>();
     q.single(world).ok().map(|(e, t)| (e, *t))
@@ -957,6 +977,10 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
         v["layer"] = json!(l.code());
     }
     v["mine"] = json!(ents.mine.contains(&id));
+    if let Some(p) = ents.pick.get(&id) {
+        let (a, b) = (to_source(p.lo), to_source(p.hi));
+        v["box"] = json!([[a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])], [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]]);
+    }
     if let Some(g) = world.get_resource::<tools::Groups>().and_then(|g| g.of.get(&id).copied()) {
         v["group"] = json!(g);
     }
@@ -1041,8 +1065,15 @@ fn status(world: &mut World) -> Value {
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
     v["minimap"] = world.resource::<crate::minimap::Minimap>().json();
+    let (moons, shadow_lights) = crate::lit::light_counts(world);
+    let glows = crate::litglow::count(world);
+    v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
+    v["listen"] = world.resource::<crate::listen::Listen>().json();
+    if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
+        v["light_check"] = c.json();
+    }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
@@ -1209,6 +1240,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    let hiding = crate::hidden::before(world, &action);
+    if let Some(r) = crate::hidden::undo_redo(world, &action) {
+        finish(world, p, r);
+        return None;
     }
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
@@ -1649,7 +1685,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     (it.id, Some(e))
                 })
                 .collect();
-            edited(world, "Перемещение", states)
+            let turned = items.iter().any(|i| i.angles.is_some());
+            let moved = items.iter().any(|i| i.origin.is_some());
+            let label = match (moved, turned) {
+                (false, true) => "Поворот",
+                (true, true) => "Перемещение и поворот",
+                _ => "Перемещение",
+            };
+            edited(world, label, states)
         })(),
         Action::Ground { ids } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -1676,8 +1719,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         })(),
         Action::Duplicate { ids, offset } => (|| {
             let ids = target_ids(world, &ids)?;
-            let g = world.resource::<ViewState>().grid.max(1.0);
-            let off = offset.unwrap_or([g, g, 0.0]);
+            let off = match offset {
+                Some(o) => o,
+                None => {
+                    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                    for id in &ids {
+                        if let Some(p) = world.resource::<Ents>().pick.get(id) {
+                            lo = lo.min(p.lo);
+                            hi = hi.max(p.hi);
+                        }
+                    }
+                    if lo.x > hi.x {
+                        let g = world.resource::<ViewState>().grid.max(1.0);
+                        [g, g, 0.0]
+                    } else {
+                        beside_offset(world, lo, hi)
+                    }
+                }
+            };
             let mut states = Vec::new();
             let mut new_ids = Vec::new();
             for id in &ids {
@@ -1950,15 +2009,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.entity_mut(cam).insert(tf2);
             Ok(camera_json(&tf2, world.resource::<CamCtl>()))
         })(),
-        Action::Env { night, sky } => {
-            if let Some(s) = sky {
-                crate::env::apply_sky(world, s);
-            }
-            if let Some(n) = night {
-                crate::env::set_night(world, n);
-            }
-            Ok(world.resource::<crate::env::EnvState>().info.clone())
-        }
+        Action::Env { night, sky } => crate::env::set_choice(world, night, sky),
         Action::Restore { apply } => (|| {
             let r = world.remove_resource::<crate::Restore>().ok_or("no autosave is waiting to be restored")?;
             if apply {
@@ -2182,6 +2233,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(json!({"quitting": true}))
         }
     };
+    crate::hidden::after(world, hiding, &r);
     finish(world, p, r);
     None
 }
@@ -2312,6 +2364,11 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
             ed.doc.path.display(),
             edit_vmf.display()
         ));
+    }
+    // the build reads the working copy and records the owner edits itself: a save in the middle would
+    // hand it another revision and race it on the same owner_edits.json
+    if crate::buildjob::running(world) {
+        return Err("идёт сборка: сохранить можно, когда она закончится".into());
     }
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();

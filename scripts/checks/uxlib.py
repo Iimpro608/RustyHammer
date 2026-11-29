@@ -1,0 +1,119 @@
+"""Shared client for the UI checks: the control port, real-event input, window shots.
+
+Every check drives the editor through `input` (the same messages a mouse and keyboard send);
+other port commands only set the scene up.
+"""
+import json, math, os, socket, sys, time
+
+PORT = int(os.environ.get('WF_PORT', '27760'))
+SHOTS = os.environ.get('WF_SHOTS', '.')
+TAG = os.environ.get('WF_TAG', 's100')
+
+
+class Ed:
+    def __init__(self, port=PORT):
+        for _ in range(120):
+            try:
+                self.sock = socket.create_connection(('127.0.0.1', port))
+                break
+            except OSError:
+                time.sleep(1)
+        self.f = self.sock.makefile('rwb')
+        self.n = 0
+        self.fails = []
+        self.zoom = 1.0
+
+    def call(self, **cmd):
+        self.n += 1
+        cmd['id'] = self.n
+        self.f.write((json.dumps(cmd, ensure_ascii=False) + '\n').encode())
+        self.f.flush()
+        r = json.loads(self.f.readline())
+        if not r['ok']:
+            raise RuntimeError(f"{cmd.get('cmd')}: {r['error']}")
+        return r['result']
+
+    def try_call(self, **cmd):
+        try:
+            return self.call(**cmd)
+        except RuntimeError as e:
+            return {'error': str(e)}
+
+    def wait_loaded(self):
+        for _ in range(600):
+            s = self.call(cmd='status')
+            if s.get('loaded') or s.get('state') == 'ready':
+                return s
+            time.sleep(0.5)
+        raise RuntimeError('map did not load')
+
+    def check(self, c, msg):
+        print(('ok   ' if c else 'FAIL ') + msg, flush=True)
+        if not c:
+            self.fails.append(msg)
+        return c
+
+    def settle(self, frames=3):
+        while self.call(cmd='status')['input_pending']:
+            time.sleep(0.02)
+        self.call(cmd='input', steps=[{'wait': frames}])
+        while self.call(cmd='status')['input_pending']:
+            time.sleep(0.02)
+
+    def inp(self, *steps, frames=3):
+        self.call(cmd='input', steps=list(steps))
+        self.settle(frames)
+
+    def ui(self):
+        return self.call(cmd='ui')
+
+    def shot(self, name):
+        p = f'{SHOTS}/{TAG}_{name}.png'
+        self.call(cmd='window_shot', path=p)
+        return p
+
+    def ent(self, i):
+        e = self.call(cmd='list', query=str(i), limit=5)['entities']
+        return next((x for x in e if x['id'] == i), None)
+
+    def status(self):
+        return self.call(cmd='status')
+
+    def key(self, k, frames=3):
+        self.inp({'key': k}, frames=frames)
+
+    def click(self, at, button='left', frames=4):
+        self.inp({'move': at}, {'wait': 2}, {'click': button}, frames=frames)
+
+    def rclick(self, at, frames=5):
+        self.inp({'move': at}, {'wait': 2}, {'press': 'right'}, {'wait': 2}, {'release': 'right'}, frames=frames)
+
+    def drag(self, a, b, frames=12, button='left'):
+        self.inp({'move': a}, {'wait': 2}, {'press': button}, {'wait': 1}, {'drag': {'to': b, 'frames': frames}}, {'wait': 2}, {'release': button}, frames=4)
+
+    def reset_input(self):
+        self.inp({'key_up': 'Shift'}, {'key_up': 'Control'}, {'key_up': 'Alt'}, {'release': 'left'}, {'release': 'right'}, frames=2)
+
+    def mark(self, name):
+        """A named interface area laid out last frame, in window pixels: (x0, y0, x1, y1) or None."""
+        m = self.ui().get('rects', {})
+        r = m.get(name)
+        return r
+
+    def done(self):
+        print('FAILS:', len(self.fails))
+        for f in self.fails:
+            print('  -', f)
+        return len(self.fails)
+
+
+def centre(r):
+    return [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]
+
+
+def lerp(a, b, t):
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+
+
+def dist(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])

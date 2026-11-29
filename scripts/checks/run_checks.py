@@ -1,5 +1,5 @@
 """Runs the check scripts against the sandbox editor (sb8), a fresh working copy for each. usage: run_checks.py [name ...]"""
-import os, re, shutil, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 import sb8lib
 from sb8lib import W, SB
@@ -9,9 +9,9 @@ UXOVL = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/qa_1129/scripts/uxov
 PY = sys.executable
 GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
 # python-only fixtures, then scripts that need a running editor
-PURE = ['review1', 'brush_rt', 'carry']
+PURE = ['review1', 'brush_rt', 'carry', 'ent18']
 LIVE = ['uxovl', 'hd', 'simple', 'fc', 'qa4', 'qa3', 'cx34', 'cx7', 'cx8', 'cx2']
-OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12', 'cx10']
+OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12', 'cx10', 'cx11', 'cx22']
 
 
 def fresh():
@@ -28,6 +28,23 @@ def fresh():
     shutil.copy2(SB + '/sb7/settings.json', W + '/settings.json')
     if os.path.exists(W + '/prefs.json'):
         os.remove(W + '/prefs.json')
+    # a check that switched layers off must not leave them off for the next one
+    proj = W + '/widows_field.rhproj'
+    if os.path.exists(proj):
+        j = json.load(open(proj, encoding='utf-8'))
+
+        def clear(x):
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    if k == 'layers_off':
+                        x[k] = []
+                    else:
+                        clear(v)
+            elif isinstance(x, list):
+                for v in x:
+                    clear(v)
+        clear(j)
+        json.dump(j, open(proj, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
 
 
 def prepared(name):

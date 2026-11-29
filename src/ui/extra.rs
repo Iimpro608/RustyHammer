@@ -884,7 +884,7 @@ pub fn problem_preview(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &E
     let Some(p) = pr.items.iter().find(|p| p.id == id && p.kind == kind) else { return };
     let Some(pi) = ents.pick.get(&id) else { return };
     let z = u.zoom;
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, "problem_preview".into())).with_clip_rect(view_rect);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "problem_preview".into())).with_clip_rect(view_rect);
     let Some(now) = box_lines(cam, gt, pi.lo, pi.hi, z) else { return };
     let cur = severity_color(kind);
     for l in &now {
@@ -925,7 +925,7 @@ pub fn problem_preview(ctx: &egui::Context, u: &UiState, pr: &Problems, ents: &E
         say = kind.why().to_string();
     }
     let g = painter.layout(say, egui::FontId::proportional(13.0), TEXT, 320.0);
-    let at = egui::pos2(label_at.x.max(view_rect.left() + 6.0), (label_at.y - g.size().y - 12.0).max(view_rect.top() + 6.0));
+    let at = egui::pos2(label_at.x.min(view_rect.right() - g.size().x - 14.0).max(view_rect.left() + 6.0), (label_at.y - g.size().y - 12.0).max(view_rect.top() + 6.0));
     let r = Rect::from_min_size(at, g.size()).expand2(vec2(8.0, 4.0));
     painter.rect(r, 5, Color32::from_rgba_unmultiplied(20, 21, 24, 235), egui::Stroke::new(1.0, cur), egui::StrokeKind::Inside);
     painter.galley(at, g, TEXT);

@@ -1,0 +1,96 @@
+"""«С чего начать» on a new map, through input: the five tiles show over the empty map; each opens its tool
+(«Рельеф», drawing water, «Растения», «Строить» on a room, the sun and fog in «Свойства»); the tiles step aside
+while a tool works, come back after Esc, go for the session with «Убрать», and do not show once the map has a
+thing of its own. Usage: newmap_starter.py [scale]"""
+import os, shutil, sys, time
+
+sys.path.insert(0, os.path.dirname(__file__))
+from nmlib import *  # noqa: F401,F403
+
+scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
+tag = f'nmst{int(scale * 10)}'
+shutil.rmtree(MAPS, ignore_errors=True)
+install_copy()
+
+KEYS = ['terrain', 'water', 'forest', 'house', 'sky']
+
+
+def no_tour(e):
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        if e.ui().get('tour') is not None:
+            e.key('Escape', frames=6)
+            break
+        e.settle(3)
+    e.settle(4)
+
+
+def back(e):
+    # leave whatever the tile opened: Esc, the move tool, nothing selected
+    e.key('Escape', frames=4)
+    e.call(cmd='water', op='draw', on=False)
+    e.call(cmd='tool', name='move')
+    e.call(cmd='select', clear=True)
+    e.settle(8)
+
+
+def shown(e):
+    return all(e.rect(f'starter:{k}') for k in KEYS)
+
+
+e = Ed(tag, scale=scale)
+try:
+    e.settle(5)
+    e.call(cmd='new_map', name='начало', size='small', dir=MAPS, force=True)
+    e.wait_loaded()
+    no_tour(e)
+    e.wait_rect('starter:terrain')
+    check(shown(e), 'five tiles over the empty map')
+    print(e.shot('tiles'))
+
+    e.click('starter:terrain', frames=8)
+    check(e.ui().get('tool') == 'Terrain', f'«Слепить рельеф» opens the terrain brush: {e.ui().get("tool")}')
+    check(not e.rect('starter:terrain'), 'tiles step aside while the brush is out')
+    print(e.shot('terrain'))
+    back(e)
+    check(shown(e), 'tiles back after Esc')
+
+    e.click('starter:water', frames=8)
+    w = e.call(cmd='water', op='info')
+    check(w.get('drawing') is True, f'«Налить воду» starts drawing water: {w.get("drawing")}')
+    print(e.shot('water'))
+    back(e)
+
+    e.click('starter:forest', frames=8)
+    check(e.ui().get('tool') == 'Foliage', f'«Посадить лес» opens «Растения»: {e.ui().get("tool")}')
+    print(e.shot('forest'))
+    back(e)
+
+    e.click('starter:house', frames=8)
+    check(e.ui().get('tool') == 'Build', f'«Построить дом» opens «Строить»: {e.ui().get("tool")}')
+    print(e.shot('house'))
+    back(e)
+
+    e.click('starter:sky', frames=10)
+    st = e.call(cmd='status')
+    ids = st.get('selected') or st.get('selection') or []
+    n = len(ids) if isinstance(ids, list) else ids
+    check(n == 2 and e.ui().get('tab') == 'props', f'«Небо и туман» selects sun and fog in «Свойства»: {n} {e.ui().get("tab")}')
+    print(e.shot('sky'))
+    back(e)
+
+    # a thing of its own: the tiles are done
+    check(shown(e), 'tiles there before anything is placed')
+    e.call(cmd='place', model='models/props_junk/wood_crate001a.mdl', pos=[256, 256, 0])
+    e.settle(10)
+    check(not e.rect('starter:terrain'), 'no tiles once the map has a thing')
+    e.key('Escape', frames=4)
+    e.call(cmd='undo')
+    e.call(cmd='select', clear=True)
+    e.settle(10)
+    check(shown(e), 'back after undo')
+    e.click('starter:close', frames=8)
+    check(not e.rect('starter:terrain'), '«Убрать» puts them away')
+finally:
+    e.stop()
+finish()

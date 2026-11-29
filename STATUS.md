@@ -2,7 +2,20 @@
 
 ## Installed build
 
-`target/release/wfedit.exe` (06:19), built from `main` at d334873, with `ux` merged. `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
+`target/release/wfedit.exe` (15:01), built from `main` at b3873a5 (step 1 of the 11-29 afternoon session). `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
+
+## Session log, afternoon 11-29
+
+Checks: `scripts/checks/run_checks.py` runs every script against a sandbox copy (`scratchpad/sb8`, port 27735, LOCALAPPDATA and all WF_* paths inside sb8, a renamed exe copy stopped by its own PID). `src/input.rs` is the full rig: every letter/digit/F-key, `text`, raw mouse motion.
+
+**Step 1 (installed, b3873a5).**
+- «Карта сверху» on a cold cache, through input (menu button): picture in 0.3 s after the click (render 120–160 ms), cache written; reopen 0.1–0.2 s; after a save and restart the outdated cached picture shows at once and is redrawn on open. Shots `sb8/shots/mm1_cold.png`, `mm2_after_save.png`.
+  - The picture on show stays until a new one comes out right; a frame that is ≥97 % one colour is retried (8 captures), then reported in the window with «Ещё раз» (Codex #6). Not forced through input: an empty first frame did not happen in these runs; covered by a unit test only.
+  - The cache is still keyed by VMF mtime, but an outdated picture is shown and redrawn instead of dropped. A picture of unsaved edits is written without a file stamp, so the next session redraws it; a save right after a draw restamps it.
+- QA #6 body drag: through input, a 100×180 px drag moved the thing 115 units and its pivot ends 14 px from the cursor.
+- QA #7: a press on the Z (or X/Y) arrow shaft where it crosses the selected thing's own body now drags the body; within 30 pt of the arrow tip the arrow still takes it. Reproduced on the old exe (grabbed `z`), passes on the new one. Script `q67.py`.
+- All check scripts pass except cx34's known leftover (delete, save, undo leaves remove_solid + add_solid; see Known problems).
+- `edits.py build` (outside git, copies in `tools/map-editor/py_history/`): the plain path now runs at normal priority on every core; `--gentle` keeps idle priority on half the cores, also for `--mode`.
 
 What `main` has:
 - **Stage 6a:**

@@ -742,7 +742,7 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new() });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(work::Finder::default());

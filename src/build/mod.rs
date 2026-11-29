@@ -220,6 +220,10 @@ pub struct BuildUi {
     /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
     pub plain: Option<(u64, Option<String>)>,
     pub adopt: bool,
+    /// The picked line part's ends in map units, for the exact fields of «Полный».
+    pub ends: Option<[V2; 2]>,
+    /// «Полный» mode: the card shows exact numbers.
+    pub expert: bool,
     sel_press: Option<Vec2>,
     rmb_press: Option<Vec2>,
     ghost_key: String,
@@ -284,6 +288,8 @@ impl Default for BuildUi {
             ehandles: Vec::new(),
             plain: None,
             adopt: false,
+            ends: None,
+            expert: false,
             sel_press: None,
             rmb_press: None,
             ghost_key: String::new(),
@@ -869,6 +875,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
         "info" => {
             let c = world.resource::<BuiltCache>();
             let u = world.resource::<BuildUi>();
+            let card = json!({"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h, "ends": u.ends, "expert": u.expert});
             Ok(json!({
                 "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
                 "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink, "plinth": u.plinth, "plinth_h": u.plinth_h,
@@ -887,7 +894,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
-                "card": {"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h},
+                "card": card,
             }))
         }
         "settings" => {

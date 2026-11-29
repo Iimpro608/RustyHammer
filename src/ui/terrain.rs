@@ -155,6 +155,7 @@ pub fn label(
             "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow,
             "paint_second": t.paint_second, "pair": t.pair.as_ref().map(|p| serde_json::json!([p.1, p.2])),
             "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
+            "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "allow": t.allow, "note": t.note, "auto_roles": t.auto_roles,
         });
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
@@ -224,6 +225,14 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     });
     if u.terrain.brush == Brush::Paint {
         ui.add_space(2.0);
+        crate::paint::card(ui, &mut u.terrain);
+    }
+    if u.terrain.brush == Brush::Auto {
+        ui.add_space(2.0);
+        let planned = u.terrain.auto_planned;
+        crate::autopaint::card(ui, &mut u.terrain, planned);
+    }
+    if u.terrain.brush == Brush::Paint && u.terrain.swatch.is_none() {
         match &u.terrain.pair {
             Some((_, a, Some(b))) => {
                 let (a, b) = (a.clone(), b.clone());

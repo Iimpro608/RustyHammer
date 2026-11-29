@@ -54,6 +54,8 @@ mod water;
 mod disp_stale;
 mod disp_make;
 mod disp_new;
+mod paint;
+mod autopaint;
 mod texture;
 mod idle;
 mod tools;
@@ -504,6 +506,8 @@ fn main() {
     water::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
+    paint::add(&mut app);
+    autopaint::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
     if !offscreen {

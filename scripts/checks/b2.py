@@ -37,28 +37,7 @@ def area_at(place, want_disp):
         return
     e.click(f'place:{place}', frames=10)
     e.settle(10)
-    e.key('F9', frames=8)
-    # «Собрать» waits for the plan of the open dialog
-    for _ in range(60):
-        if (bs().get('plan') or {}).get('area'):
-            break
-        time.sleep(1)
-    e.click('build:mode:area')
-    e.settle(4)
-
-    def started():
-        j = bs().get('job') or {}
-        return j.get('mode') == 'area' and j.get('running')
-
-    # the previous job stays readable until this one starts
-    for _ in range(2):
-        e.click('build:go', frames=8)
-        t0 = time.time()
-        while time.time() - t0 < 15 and not started():
-            time.sleep(0.5)
-        if started():
-            break
-    check(started(), f'{place}: area build started from the dialog: {bs().get("plan")}')
+    check(start('area'), f'{place}: area build started from the dialog: {bs().get("plan")}')
     j, dt = wait_job()
     a = (j or {}).get('area') or {}
     check(j and j['mode'] == 'area' and j.get('exit') == 0, f'{place}: area finished exit={j and j.get("exit")} in {dt:.0f} s, error={j and j.get("error")}')
@@ -97,6 +76,31 @@ def area_at(place, want_disp):
     check(text and 'leaked' not in text.lower(), f'{place}: vbsp ran without a leak')
     e.settle(6)
     print(e.shot(f'area_{place}'))
+
+
+def start(mode):
+    """F9, the mode, «Собрать»: True once a job of that mode runs. «Собрать» waits for the dialog's plan, and the
+    previous job stays readable until the new one starts."""
+    e.key('F9', frames=8)
+    for _ in range(60):
+        if (bs().get('plan') or {}).get(mode):
+            break
+        time.sleep(1)
+    e.click(f'build:mode:{mode}')
+    e.settle(4)
+
+    def running():
+        j = bs().get('job') or {}
+        return j.get('mode') == mode and j.get('running')
+
+    for _ in range(2):
+        e.click('build:go', frames=8)
+        t0 = time.time()
+        while time.time() - t0 < 15 and not running():
+            time.sleep(0.5)
+        if running():
+            return True
+    return False
 
 
 def wait_job(limit=900):
@@ -166,9 +170,7 @@ try:
         area_at(place, disp)
 
     # full, cancelled through the job window button
-    e.key('F9', frames=8)
-    e.click('build:mode:full')
-    e.click('build:go', frames=8)
+    check(start('full'), f'full build started from the dialog: {bs().get("plan")}')
     time.sleep(6)
     e.settle(4)
     for _ in range(20):

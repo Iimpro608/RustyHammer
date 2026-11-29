@@ -236,13 +236,16 @@ pub fn randomize(world: &mut World, ids: &[u64], yaw: f32, tilt: f32, scale: Opt
     let mut states = Vec::new();
     for id in ids {
         let mut e = actions::get_ent(world, *id);
-        let a = e.vec3("angles").unwrap_or([0.0; 3]);
-        let n = [
-            (a[0] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0),
-            (a[1] + rng.range(-yaw, yaw)).rem_euclid(360.0),
-            (a[2] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0),
-        ];
-        e.set("angles", fmt_vec3([r2(n[0]), r2(n[1]), r2(n[2])]));
+        // only what was asked for changes: «random size» alone leaves the angles as written
+        if yaw > 0.0 || tilt > 0.0 {
+            let a = e.vec3("angles").unwrap_or([0.0; 3]);
+            let n = [
+                if tilt > 0.0 { (a[0] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0) } else { a[0] },
+                if yaw > 0.0 { (a[1] + rng.range(-yaw, yaw)).rem_euclid(360.0) } else { a[1] },
+                if tilt > 0.0 { (a[2] + rng.range(-tilt, tilt)).clamp(-89.0, 89.0) } else { a[2] },
+            ];
+            e.set("angles", fmt_vec3([r2(n[0]), r2(n[1]), r2(n[2])]));
+        }
         if let Some(s) = scale {
             if scene::prop_model(&e).is_some() {
                 let (lo, hi) = (s[0].min(s[1]).clamp(0.05, 20.0), s[0].max(s[1]).clamp(0.05, 20.0));
@@ -368,14 +371,14 @@ impl Groups {
         out
     }
 
-    pub fn save(&self, doc: &crate::doc::Doc) {
-        let Some(f) = &self.file else { return };
+    pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
+        let Some(f) = &self.file else { return Ok(()) };
         let groups: Vec<Value> = self
             .list
             .values()
             .map(|ids| json!(ids.iter().filter_map(|id| doc.get(*id).map(|e| json!([id, sig(e)]))).collect::<Vec<_>>()))
             .collect();
-        let _ = std::fs::write(f, serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default());
+        crate::settings::write_atomic(f, &serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default())
     }
 }
 
@@ -417,7 +420,11 @@ pub fn load_groups(world: &mut World) {
 }
 
 pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
+    if !ungroup && ids.len() < 2 {
+        return Err("a group needs at least two entities".into());
+    }
     let mut g = world.remove_resource::<Groups>().unwrap_or_default();
+    let before = (g.list.clone(), g.of.clone());
     for id in ids {
         if let Some(k) = g.of.get(id).copied() {
             if let Some(v) = g.list.get_mut(&k) {
@@ -430,16 +437,16 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
     }
     let mut made = None;
     if !ungroup {
-        if ids.len() < 2 {
-            world.insert_resource(g);
-            return Err("a group needs at least two entities".into());
-        }
         let k = g.list.keys().next_back().copied().unwrap_or(0) + 1;
         g.list.insert(k, ids.to_vec());
         made = Some(k);
     }
     g.reindex();
-    g.save(&world.resource::<Editor>().doc);
+    if let Err(e) = g.save(&world.resource::<Editor>().doc) {
+        (g.list, g.of) = before;
+        world.insert_resource(g);
+        return Err(format!("группы не записаны: {e}"));
+    }
     let n = g.list.len();
     world.insert_resource(g);
     Ok(json!({"group": made, "groups": n}))

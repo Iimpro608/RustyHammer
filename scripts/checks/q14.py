@@ -1,4 +1,4 @@
-"""Codex #14: a 0.05-unit move is recorded in the owner edits on save, not swallowed by a 0.1 tolerance. Real input."""
+"""Review #14: a 0.05-unit move is recorded in the owner edits on save, not swallowed by a 0.1 tolerance. Real input."""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *

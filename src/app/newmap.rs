@@ -51,61 +51,28 @@ pub const GROUNDS: [GroundPreset; 6] = [
     GroundPreset { key: "snow", label: "Снег", material: "NATURE/SNOWFLOOR001A", rgb: [206, 210, 214] },
 ];
 
+/// The light, fog and shadow come from the «Мир» window's weather of the same name, so a new map starts
+/// on one of its tiles.
 pub struct TimePreset {
     pub key: &'static str,
     pub label: &'static str,
     pub sky: &'static str,
-    pub light: &'static str,
-    pub ambient: &'static str,
-    pub pitch: &'static str,
-    pub fog: &'static str,
-    pub fog_start: &'static str,
-    pub fog_end: &'static str,
-    pub shadow: &'static str,
+    /// `crate::world::PRESETS` code.
+    pub weather: &'static str,
     pub rgb: [u8; 3],
 }
 
 pub const TIMES: [TimePreset; 3] = [
-    TimePreset {
-        key: "night",
-        label: "Ночь",
-        sky: "sky_borealis01",
-        light: "120 138 190 70",
-        ambient: "34 40 62 45",
-        pitch: "-55",
-        fog: "16 18 26",
-        fog_start: "256",
-        fog_end: "5000",
-        shadow: "20 22 34",
-        rgb: [34, 40, 70],
-    },
-    TimePreset {
-        key: "dusk",
-        label: "Сумерки",
-        sky: "sky_day02_09",
-        light: "236 150 96 220",
-        ambient: "92 84 110 70",
-        pitch: "-18",
-        fog: "92 70 66",
-        fog_start: "512",
-        fog_end: "9000",
-        shadow: "50 40 48",
-        rgb: [168, 96, 70],
-    },
-    TimePreset {
-        key: "day",
-        label: "День",
-        sky: "sky_day01_01",
-        light: "255 240 214 400",
-        ambient: "150 170 200 120",
-        pitch: "-50",
-        fog: "170 180 190",
-        fog_start: "1024",
-        fog_end: "14000",
-        shadow: "70 70 80",
-        rgb: [140, 176, 210],
-    },
+    TimePreset { key: "night", label: "Ночь", sky: "sky_borealis01", weather: "moon_night", rgb: [34, 40, 70] },
+    TimePreset { key: "dusk", label: "Сумерки", sky: "sky_day02_09", weather: "dusk", rgb: [168, 96, 70] },
+    TimePreset { key: "day", label: "День", sky: "sky_day01_01", weather: "grey_day", rgb: [140, 176, 210] },
 ];
+
+impl TimePreset {
+    pub fn weather(&self) -> &'static crate::world::Preset {
+        crate::world::PRESETS.iter().find(|p| p.code == self.weather).expect("weather preset")
+    }
+}
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +88,9 @@ pub struct NewMapReq {
     /// night, dusk, day
     #[serde(default)]
     pub time: Option<String>,
+    /// flat, image: «image» opens «Рельеф из карты высот» once the map is up.
+    #[serde(default)]
+    pub relief: Option<String>,
     /// Folder the map's own folder goes into; default: [`maps_dir`].
     #[serde(default)]
     pub dir: Option<PathBuf>,
@@ -269,14 +239,16 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
     for (a, b, mat) in shell_boxes(lo, hi) {
         world.push_str(&box_of(&mut ids, a, b, mat, nl));
     }
-    let t = spec.time;
+    let t = spec.time.weather();
+    let num = |v: f32| if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v}") };
+    let fog = format!("{} {} {}", t.fog[0], t.fog[1], t.fog[2]);
     let mut out = String::new();
     out.push_str(&kv_block("versioninfo", &[("editorversion", "400".into()), ("editorbuild", "8456".into()), ("mapversion", "1".into()), ("formatversion", "100".into()), ("prefab", "0".into())], nl, 0));
     out.push_str(&format!("visgroups{nl}{{{nl}}}{nl}"));
     out.push_str(&kv_block("viewsettings", &[("bSnapToGrid", "1".into()), ("bShowGrid", "1".into()), ("bShowLogicalGrid", "0".into()), ("nGridSpacing", "64".into()), ("bShow3DGrid", "0".into())], nl, 0));
     out.push_str(&format!(
         "world{nl}{{{nl}\t\"id\" \"1\"{nl}\t\"mapversion\" \"1\"{nl}\t\"classname\" \"worldspawn\"{nl}\t\"skyname\" \"{}\"{nl}\t\"maxpropscreenwidth\" \"-1\"{nl}\t\"detailvbsp\" \"detail.vbsp\"{nl}\t\"detailmaterial\" \"detail/detailsprites\"{nl}{world}}}{nl}",
-        t.sky
+        spec.time.sky
     ));
     let mut ent = |kv: Vec<(&str, String)>| {
         let id = ids.next();
@@ -291,26 +263,27 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
         ("_ambient", t.ambient.into()),
         ("_ambientHDR", "-1 -1 -1 1".into()),
         ("_AmbientScaleHDR", "1".into()),
-        ("_light", t.light.into()),
+        ("_light", t.moon.into()),
         ("_lightHDR", "-1 -1 -1 1".into()),
         ("_lightscaleHDR", "1".into()),
         ("angles", "0 35 0".into()),
-        ("pitch", t.pitch.into()),
+        ("pitch", num(-t.height)),
         ("SunSpreadAngle", "5".into()),
         ("origin", format!("-64 0 {}", (spec.size.sky * 0.5).round())),
     ]);
     ent(vec![
         ("classname", "env_fog_controller".into()),
         ("angles", "0 0 0".into()),
-        ("farz", "-1".into()),
+        // as «Мир» sets it: the world ends a little past the solid fog
+        ("farz", num(((t.fog_end * 1.23) / 100.0).round() * 100.0)),
         ("fogblend", "0".into()),
-        ("fogcolor", t.fog.into()),
-        ("fogcolor2", t.fog.into()),
+        ("fogcolor", fog.clone()),
+        ("fogcolor2", fog),
         ("fogdir", "1 0 0".into()),
         ("fogenable", "1".into()),
-        ("fogstart", t.fog_start.into()),
-        ("fogend", t.fog_end.into()),
-        ("fogmaxdensity", "1".into()),
+        ("fogstart", num(t.fog_start)),
+        ("fogend", num(t.fog_end)),
+        ("fogmaxdensity", num(t.fog_density)),
         ("foglerptime", "0".into()),
         ("maxdxlevel", "0".into()),
         ("mindxlevel", "0".into()),
@@ -392,4 +365,23 @@ mod tests {
         assert_eq!(t.matches("TOOLS/TOOLSSKYBOX").count(), 5 * 6);
         assert!(d.points().any(|(_, e)| e.get("classname") == Some("info_player_start")));
     }
+
+    #[test]
+    fn times_are_world_weathers() {
+        for time in &TIMES {
+            let spec = Spec::of(&NewMapReq { time: Some(time.key.into()), ..Default::default() }).unwrap();
+            let d = crate::doc::Doc::from_text(PathBuf::from("x.vmf"), vmf_text(&spec).unwrap()).unwrap();
+            let w = time.weather();
+            let of = |c: &str| d.points().find(|(_, e)| e.get("classname") == Some(c)).map(|(_, e)| e.clone()).unwrap();
+            let sun = of("light_environment");
+            assert_eq!(sun.get("_light"), Some(w.moon));
+            assert_eq!(sun.get("_ambient"), Some(w.ambient));
+            assert_eq!(sun.get("pitch").and_then(|v| v.parse::<f32>().ok()), Some(-w.height));
+            let fog = of("env_fog_controller");
+            assert_eq!(fog.get("fogcolor"), Some(format!("{} {} {}", w.fog[0], w.fog[1], w.fog[2]).as_str()));
+            assert_eq!(fog.get("fogend").and_then(|v| v.parse::<f32>().ok()), Some(w.fog_end));
+            assert_eq!(of("shadow_control").get("color"), Some(w.shadow));
+        }
+    }
 }
+

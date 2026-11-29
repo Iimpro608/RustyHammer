@@ -5101,6 +5101,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_egui",
+ "image",
  "lzma-rs",
  "rayon",
  "resvg",

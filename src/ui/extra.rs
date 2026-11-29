@@ -22,6 +22,8 @@ use crate::{MainCam, Places};
 
 pub enum CtxTarget {
     Things,
+    /// A brush of the selected structure.
+    Structure,
     Ground(Vec3),
 }
 
@@ -41,6 +43,14 @@ pub struct Palette {
     pub cur: usize,
     pub fresh: bool,
     pub models: (String, Vec<String>),
+}
+
+/// Right button down: where, how far the mouse went since (raw counts and cursor pixels), when.
+pub struct RightPress {
+    pub at: Vec2,
+    pub raw: f32,
+    pub px: f32,
+    pub t: Instant,
 }
 
 #[derive(Default)]
@@ -69,8 +79,7 @@ pub struct ExtraUi {
     pub tour: Option<usize>,
     /// Where the big parts of the window are, for the tour.
     pub marks: HashMap<&'static str, Rect>,
-    /// Right button down: where, how far the mouse went since, when.
-    pub rpress: Option<(Vec2, f32, Instant)>,
+    pub rpress: Option<RightPress>,
     pub ortho: ortho::Views,
     /// Turn and size of the next placed copy when placement varies.
     pub jitter: (f32, f32),
@@ -81,6 +90,11 @@ pub struct ExtraUi {
     pub tour_checked: bool,
     /// Brushes selected last frame, to open the card when a brush selection starts.
     pub brush_seen: usize,
+    /// The list under the «Скрыто» chip, outlines of hidden things, the last hide step seen and its plate.
+    pub hidden_list: bool,
+    pub ghost_hidden: bool,
+    pub hide_seen: u64,
+    pub hide_plate: Option<(u64, std::time::Instant)>,
     /// Widgets marked last frame, for the control port.
     pub rects: Vec<(String, egui::Rect)>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.
@@ -177,7 +191,10 @@ pub fn run_cmds(world: &mut World) {
                 cmds::Need::SelProp => "сначала выберите модель",
                 _ => "карта ещё грузится",
             };
-            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {need}", cmds::def(c).label));
+            let msg = format!("{}: {need}", cmds::def(c).label);
+            world.resource_mut::<Actions>().last_ui = Some(msg.clone());
+            // the same refusal twice in a row shows again
+            world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
             continue;
         }
         if matches!(c, cmds::Cmd::Night | cmds::Cmd::Sky) && world.resource::<crate::env::EnvState>().game {
@@ -268,10 +285,23 @@ fn open_ctx(world: &mut World, p: Vec2) {
             }
             CtxTarget::Things
         }
+        Some(h) if on_selected_brush(world, ray.origin, *ray.direction, h.t) => CtxTarget::Structure,
         Some(h) => CtxTarget::Ground(ray.origin + *ray.direction * h.t),
         None => return,
     };
     world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, fresh: true });
+}
+
+/// Whether the ray meets a selected brush no farther than the world hit at `t`.
+fn on_selected_brush(world: &World, o: Vec3, d: Vec3, t: f32) -> bool {
+    let Some(sel) = world.get_resource::<crate::brushes::BrushSel>() else { return false };
+    if sel.ids.is_empty() {
+        return false;
+    }
+    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return false };
+    let (os, ds) = (to_source(o), to_source(d));
+    let hit = b.ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64], &std::collections::HashSet::new(), false);
+    hit.is_some_and(|(id, bt)| sel.ids.contains(&id) && bt <= t as f64 + 1.0)
 }
 
 // ------------------------------------------------------------------------------------------ menus
@@ -279,19 +309,23 @@ fn open_ctx(world: &mut World, p: Vec2) {
 const MENU_W: f32 = 290.0;
 
 fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys: &str, enabled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let col = if enabled { TEXT } else { TEXT_FAINT };
+    let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), col);
+    let keys = (!keys.is_empty()).then(|| ui.painter().layout_no_wrap(keys.to_string(), egui::FontId::proportional(11.5), TEXT_FAINT));
+    // a long name pushes the menu wider instead of running under its keys
+    let need = 30.0 + text.size().x + keys.as_ref().map_or(0.0, |k| 18.0 + k.size().x) + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W.max(need).max(ui.available_width()), 24.0), if enabled { Sense::click() } else { Sense::hover() });
     theme::mark(ui.ctx(), format!("ctx:{label}"), rect);
     let p = ui.painter();
     if resp.hovered() && enabled {
         p.rect_filled(rect, 3, SURFACE_HI);
     }
-    let col = if enabled { TEXT } else { TEXT_FAINT };
     if let Some(i) = icon {
         icons::paint(p, Rect::from_center_size(rect.left_center() + vec2(13.0, 0.0), vec2(15.0, 15.0)), i, if enabled { TEXT_DIM } else { TEXT_FAINT }, set);
     }
-    p.text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
-    if !keys.is_empty() {
-        p.text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, keys, egui::FontId::proportional(11.5), TEXT_FAINT);
+    p.galley(rect.left_center() + vec2(30.0, -text.size().y / 2.0), text, col);
+    if let Some(k) = keys {
+        p.galley(rect.right_center() - vec2(8.0 + k.size().x, k.size().y / 2.0), k, TEXT_FAINT);
     }
     resp.clicked()
 }
@@ -387,9 +421,10 @@ pub fn reroll(u: &mut UiState, s: &Settings) {
 pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let Some(menu) = u.extra.ctx.as_ref() else { return };
     let at = menu.at;
+    let structure = matches!(menu.target, CtxTarget::Structure);
     let ground = match menu.target {
         CtxTarget::Ground(p) => Some(p),
-        CtxTarget::Things => None,
+        _ => None,
     };
     let mut close = false;
     let mut out: Vec<Cmd> = Vec::new();
@@ -408,6 +443,56 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             ui.spacing_mut().item_spacing.y = 0.0;
             let icons = &u.icons;
             match ground {
+                None if structure => {
+                    let v = cx.brush.cloned().unwrap_or_default();
+                    let title = match (&v.name, v.structure, v.count) {
+                        (Some(n), _, _) => n.clone(),
+                        (None, true, _) => "Постройка".into(),
+                        (None, false, 1) => "Браш".into(),
+                        _ => format!("Браши: {}", v.count),
+                    };
+                    ui.label(egui::RichText::new(title).strong().size(13.0));
+                    ui.add_space(4.0);
+                    let req = |op: &str, deg: Option<f64>| Action::Brush(crate::brushes::BrushReq { op: op.into(), deg, ..Default::default() });
+                    if !v.structure && item(ui, icons, Some(Icon::Select), "Выбрать всю постройку", "двойной щелчок", true) {
+                        push.push(Action::Brush(crate::brushes::BrushReq { op: "grow".into(), ..Default::default() }));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::ToolFaces), "Материал и текстура…", "", true) {
+                        u.tool = Tool::Faces;
+                        close = true;
+                    }
+                    ui.separator();
+                    if item(ui, icons, Some(Icon::Rotate), "Повернуть на 90° влево", "", true) {
+                        push.push(req("rotate", Some(90.0)));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Rotate), "Повернуть на 90° вправо", "", true) {
+                        push.push(req("rotate", Some(-90.0)));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Ground), "Поставить на землю", "", true) {
+                        push.push(req("ground", None));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Copy), "Копия рядом", &cmds::keys_text(Cmd::Duplicate, set_ref), true) {
+                        push.push(req("duplicate", None));
+                        close = true;
+                    }
+                    ui.separator();
+                    if item(ui, icons, Some(Icon::Hide), "Скрыть", &cmds::keys_text(Cmd::Hide, set_ref), true) {
+                        push.push(req("hide", None));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Delete), "Удалить", &cmds::keys_text(Cmd::Delete, set_ref), true) {
+                        push.push(req("delete", None));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Close), "Снять выбор", "Esc", true) {
+                        push.push(req("clear", None));
+                        close = true;
+                    }
+                }
                 None => {
                     let n = cx.sel.ids.len();
                     let title = if n == 1 {
@@ -475,7 +560,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     let s = to_source(p);
                     ui.label(egui::RichText::new(format!("Земля · x {:.0}  y {:.0}  z {:.0}", s[0], s[1], s[2])).strong().size(13.0));
                     ui.add_space(4.0);
-                    ui.menu_button("Поставить сюда…", |ui| {
+                    // an empty button that opens the submenu; the row is painted like the others round it
+                    let place_btn = egui::Button::new("").frame(false).min_size(vec2(MENU_W.max(ui.available_width()), 24.0));
+                    let place_resp = egui::containers::menu::MenuButton::from_button(place_btn).ui(ui, |ui| {
                         ui.set_min_width(240.0);
                         let Some(cat) = cx.cat else {
                             ui.label(theme::dim("каталог ещё не готов"));
@@ -505,6 +592,14 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                             ui.label(theme::dim("Недавних и избранных пока нет — выберите модель в каталоге"));
                         }
                     });
+                    let r = place_resp.0.rect;
+                    if place_resp.0.hovered() || place_resp.1.is_some() {
+                        ui.painter().rect_filled(r, 3, SURFACE_HI);
+                    }
+                    icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(13.0, 0.0), vec2(15.0, 15.0)), Icon::Place, TEXT_DIM, icons);
+                    ui.painter().text(r.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, "Поставить сюда…", egui::FontId::proportional(13.0), TEXT);
+                    ui.painter().text(r.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "›", egui::FontId::proportional(14.0), TEXT_FAINT);
+                    theme::mark(ui.ctx(), "ctx:Поставить сюда…", r);
                     if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &cmds::keys_text(Cmd::Paste, set_ref), cx.clip) {
                         push.push(Action::Paste { pos: Some(s) });
                         close = true;
@@ -522,19 +617,21 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(Action::Goto { x: s[0], y: s[1], height: Some(160.0) });
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Measure), "Линейка отсюда", "", true) {
+                    // the ruler, light, figure and bookmarks are tools of the full layout and of «Ещё»
+                    let full = !set_ref.simple;
+                    if full && item(ui, icons, Some(Icon::Measure), "Линейка отсюда", "", true) {
                         measure_from = Some(p);
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Light), "Свет здесь", "", true) {
+                    if full && item(ui, icons, Some(Icon::Light), "Свет здесь", "", true) {
                         light_at = Some(p);
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Figure), "Фигура игрока здесь", "", true) {
+                    if full && item(ui, icons, Some(Icon::Figure), "Фигура игрока здесь", "", true) {
                         push.push(Action::Figure { pos: Some(s), clear: false });
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
+                    if full && item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
                         out.push(Cmd::Bookmark);
                         bookmark = true;
                         close = true;
@@ -725,13 +822,20 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
                 icons::paint(ui.painter(), r, Icon::Where, ACCENT, icons);
                 ui.label(egui::RichText::new(&f.label).strong());
                 ui.label(theme::dim(format!("на карте: {}", f.ids.len())));
+                // the counter keeps its widest size from the start, so the arrows stay under the pointer
+                let n = f.ids.len();
+                let font = egui::FontId::proportional(13.0);
+                let slot = ui.painter().layout_no_wrap(format!("· {n} из {n}"), font.clone(), TEXT_FAINT).size();
+                let (r, _) = ui.allocate_exact_size(slot, Sense::hover());
                 if let Some(c) = f.cur {
-                    ui.label(theme::faint(format!("· {} из {}", c + 1, f.ids.len())));
+                    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format!("· {} из {n}", c + 1), font, TEXT_FAINT);
                 }
                 if theme::icon_button_sized(ui, icons, Icon::Prev, &cmds::tip(Cmd::WherePrev, s), false, true, 22.0).clicked() {
                     step = Some(-1);
                 }
-                if theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0).clicked() {
+                let next = theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0);
+                theme::mark(ui.ctx(), "finder:next", next.rect);
+                if next.clicked() {
                     step = Some(1);
                 }
                 if theme::icon_button_sized(ui, icons, Icon::SelectAll, "Выбрать все найденные", false, true, 22.0).clicked() {
@@ -749,6 +853,8 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
     });
     let none = || Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None };
     if let Some(st) = step {
+        // the camera flies off; a «what is here» list would point at the old spot
+        u.overlay.pick = None;
         let mut a = none();
         if let Action::Where { step: s, .. } = &mut a {
             *s = Some(st);
@@ -1015,7 +1121,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let mut ignore_kind: Option<Trouble> = None;
     let mut ignore_item: Option<work::Problem> = None;
     let mut restore = false;
-    egui::Window::new("Проблемы").id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([500.0, 480.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("Проблемы").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([500.0, 480.0]).resizable(true).show(ctx, |ui| {
         let pr = cx.problems;
         let icons = &u.icons;
         ui.horizontal(|ui| {
@@ -1023,7 +1129,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 ui.spinner();
                 ui.label(theme::dim("проверяю…"));
             } else {
-                ui.label(theme::dim(format!("{} на {} вещах", pr.items.len(), pr.by_id.len())));
+                ui.label(theme::dim(format!("{} на {} {}", crate::names::count(pr.items.len(), "проблема", "проблемы", "проблем"), pr.by_id.len(), crate::names::plural(pr.by_id.len(), "вещи", "вещах", "вещах"))));
             }
             if ui.button("Проверить заново").clicked() {
                 rescan = true;
@@ -1081,12 +1187,18 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         ui.add_space(22.0);
                         let name = super::overlay::title(cx.ed, cx.cat, p.id);
                         let name = name.strip_prefix("Вещь: ").unwrap_or(&name).to_string();
-                        let resp = ui.add(egui::Label::new(format!("{name} — {}", p.detail)).truncate().sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
+                        // the buttons on the right keep their room; the name is cut before them, not under them
+                        let sp = ui.spacing().item_spacing.x;
+                        let fix_w = p.kind.fix_short().map_or(0.0, |f| ui.painter().layout_no_wrap(f.to_string(), egui::TextStyle::Small.resolve(ui.style()), TEXT).size().x + 2.0 * ui.spacing().button_padding.x + sp);
+                        let w = (ui.available_width() - fix_w - 2.0 * (18.0 + sp) - 4.0).max(40.0);
+                        let resp = ui.add_sized([w, 18.0], egui::Label::new(format!("{name} — {}", p.detail)).truncate().halign(egui::Align::LEFT).sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
                         if resp.clicked() {
                             focus = Some(p.id);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::icon_button_sized(ui, icons, Icon::Close, "Это не проблема — больше не отмечать эту вещь", false, true, 18.0).clicked() {
+                            let skip = theme::icon_button_sized(ui, icons, Icon::Close, "Это не проблема — больше не отмечать эту вещь", false, true, 18.0);
+                            theme::mark(ui.ctx(), format!("problem:skip:{}", p.id), skip.rect);
+                            if skip.clicked() {
                                 ignore_item = Some((*p).clone());
                             }
                             if theme::icon_button_sized(ui, icons, Icon::Focus, "Показать", false, true, 18.0).clicked() {
@@ -1094,6 +1206,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                             }
                             if let Some(f) = p.kind.fix_short() {
                                 let b = ui.small_button(f).on_hover_text(format!("{} Отменить — Ctrl+Z", fix_sentence(p)));
+                                theme::mark(ui.ctx(), format!("problem:fix:{}", p.id), b.rect);
                                 if b.hovered() {
                                     hover = Some((p.id, p.kind));
                                 }
@@ -1190,7 +1303,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         layer,
         expr,
     };
-    egui::Window::new("Статистика карты").id(egui::Id::new("stats")).open(&mut open).default_pos(view_corner(u, false)).default_size([480.0, 480.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("Статистика карты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("stats")).open(&mut open).default_pos(view_corner(u, false)).default_size([480.0, 480.0]).resizable(true).show(ctx, |ui| {
         let Some(st) = u.extra.stats.clone() else {
             ui.spinner();
             return;
@@ -1309,7 +1422,7 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     }
     let mut open = true;
     let mut goto = None;
-    egui::Window::new("История").id(egui::Id::new("history")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([360.0, 480.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("История").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("history")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([360.0, 480.0]).resizable(true).show(ctx, |ui| {
         let h = cx.hist;
         ui.label(theme::dim(format!("Шагов: {} · отменено и можно вернуть: {}", h.undo.len(), h.redo.len())));
         ui.label(theme::faint("Щелчок по шагу — вернуть карту к нему; дальше идти тоже можно"));
@@ -1363,7 +1476,7 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         for v in &u.extra.variants {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&v.name).size(13.0));
-                ui.label(theme::faint(format!("{} · {} вещей", ago(v.time), v.count)));
+                ui.label(theme::faint(format!("{} · {}", ago(v.time), crate::names::count(v.count, "вещь", "вещи", "вещей"))));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::icon_button_sized(ui, &u.icons, Icon::Delete, "Удалить вариант", false, true, 20.0).clicked() {
                         del = Some(v.name.clone());
@@ -1536,7 +1649,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
     let mut close = esc;
     let fresh = std::mem::take(&mut pal.fresh);
     let cur = pal.cur;
-    egui::Window::new("Найти команду").id(egui::Id::new("palette")).order(egui::Order::Foreground).title_bar(false).collapsible(false).resizable(false).fixed_size([540.0, 10.0]).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 70.0)).show(ctx, |ui| {
+    egui::Window::new("Найти команду").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("palette")).order(egui::Order::Foreground).title_bar(false).collapsible(false).resizable(false).fixed_size([540.0, 10.0]).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 70.0)).show(ctx, |ui| {
         let pal = u.extra.palette.as_mut().unwrap();
         let r = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("что сделать или найти: «на землю», «ночь», «хутор», «бочка», «№1234»").desired_width(f32::INFINITY));
         if fresh {
@@ -1646,7 +1759,7 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Клавиши").id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size([560.0, 560.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("Клавиши").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size([560.0, 560.0]).resizable(true).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::dim("Набор клавиш"));
             if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {

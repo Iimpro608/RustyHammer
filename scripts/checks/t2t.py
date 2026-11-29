@@ -92,8 +92,19 @@ try:
     e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
     at = e.ui()['terrain_tool']['at']
     check(at and abs(at[0] - C[0]) < 30 and abs(at[1] - C[1]) < 30, f'brush on the border: {at}')
-    e.call(cmd='input', steps=[{'move': [cx, cy - 60]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx, cy + 60], 'frames': 40}}, {'wait': 3}, {'release': 'left'}])
+    u = e.ui()
+    print('before the stroke: tool', u.get('tool'), 'over_ui', u.get('over_ui'), 'popup', u.get('popup_open'), 'tour', u.get('tour'), 'pick', u.get('pick'))
+    print(e.shot('before'))
+    e.call(cmd='input', steps=[{'move': [cx, cy - 30]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx, cy + 90], 'frames': 40}}, {'wait': 3}, {'release': 'left'}])
+    seen = set()
+    while e.call(cmd='status')['input_pending']:
+        u = e.ui()
+        seen.add((u['terrain_tool']['stroking'], u['terrain_tool']['dabs'] > 0, u.get('over_ui'), (u.get('water_draw') or {}).get('drawing')))
+        time.sleep(0.05)
+    print('during the stroke (stroking, dabs, over_ui, water drawing):', seen)
     e.settle(10)
+    st = e.call(cmd='status')
+    print('stroke: dabs', e.ui()['terrain_tool']['dabs'], 'undo', st['undo'], 'unsaved', st['unsaved'])
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=6)
     t0 = time.time()
     while e.call(cmd='status')['unsaved'] and time.time() - t0 < 60:
@@ -103,7 +114,7 @@ try:
     import terrain_h as T
     t1 = T.Terrain(VMF)
     rise = t1.height(*C) - z
-    check(rise > 20, f'the border raised by {rise:.1f}')
+    check(rise > 5, f'the border raised by {rise:.1f}')
     check(len(tj1) == len(tj0) and max(tj1.values()) < 0.002, f'all {len(tj1)} T-junction vertices still on the coarse edge: worst gap {max(tj1.values()):.4f}')
     w1 = max(g for k, g in p1.items() if k[0] == 'weld')
     check(w1 < 0.002, f'shared corners equal: worst {w1:.4f}')

@@ -221,6 +221,9 @@ pub fn erase(world: &mut World, centers: &[[f32; 3]], radius: f32, layers: &Hash
     }
     gone.sort_unstable();
     gone.dedup();
+    if gone.is_empty() {
+        return Err("под кистью нет вещей отмеченных видов — виды выбираются в панели кисти справа".into());
+    }
     let states = gone.iter().map(|id| (*id, None)).collect();
     let r = editor::apply_stroke(world, "Стереть", states, stroke)?;
     Ok(json!({"removed": r.len(), "ids": r}))

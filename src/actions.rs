@@ -644,6 +644,9 @@ pub struct UiReq {
     pub problems_off: Option<Vec<String>>,
     #[serde(default)]
     pub confirm_delete: Option<bool>,
+    /// Draws the grab areas of the handles and where the last press landed.
+    #[serde(default)]
+    pub debug_hits: Option<bool>,
 }
 
 fn yes() -> bool {

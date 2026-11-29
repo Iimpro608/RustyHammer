@@ -188,7 +188,7 @@ fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
 #[cfg(windows)]
 fn no_window(c: &mut Command) {
     use std::os::windows::process::CommandExt;
-    c.creation_flags(0x0800_0000);
+    c.creation_flags(0x0800_0000 | crate::bg::BELOW_NORMAL_PRIORITY_CLASS);
 }
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
@@ -207,19 +207,19 @@ fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String]) ->
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let s1 = state.clone();
-    let t1 = std::thread::spawn(move || {
+    let t1 = crate::bg::spawn(move || {
         for l in BufReader::new(out).lines().map_while(Result::ok) {
             take_line(&s1, l);
         }
     });
     let s2 = state.clone();
-    let t2 = std::thread::spawn(move || {
+    let t2 = crate::bg::spawn(move || {
         for l in BufReader::new(err).lines().map_while(Result::ok) {
             s2.lock().unwrap().lines.push(l);
         }
     });
     let s3 = state.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = t1.join();
         let _ = t2.join();
@@ -412,7 +412,7 @@ fn plan(world: &mut World) -> Result<Value, String> {
     std::fs::write(&tmp, ed.doc.render()).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let slot = Arc::new(Mutex::new(PlanState::default()));
     let s2 = slot.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let r = crate::owner::run(&python, &script, &["plan", &tmp.display().to_string()]).and_then(|(code, lines)| {
             let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
             if code != 0 {

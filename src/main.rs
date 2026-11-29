@@ -4,6 +4,7 @@
 mod actions;
 mod app;
 mod assets;
+mod bg;
 mod brush;
 mod bsp;
 mod litbsp;
@@ -251,6 +252,7 @@ fn attach_parent_console() {
 fn main() {
     #[cfg(windows)]
     attach_parent_console();
+    bg::init_pool();
     let migration = app::early_init();
     log::init();
     if let Some(from) = &migration.from {
@@ -449,12 +451,13 @@ fn main() {
         app.add_plugins(
             DefaultPlugins
                 .set(image_plugin)
+                .set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) })
                 .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
                 .disable::<WinitPlugin>(),
         )
         .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO));
     } else {
-        app.add_plugins(DefaultPlugins.set(image_plugin).set(WindowPlugin {
+        app.add_plugins(DefaultPlugins.set(image_plugin).set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) }).set(WindowPlugin {
             primary_window: Some(Window {
                 title: app::NAME.into(),
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
@@ -569,7 +572,7 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
     {
         let prog = prog.clone();
         let result = result.clone();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let r = (|| {
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();

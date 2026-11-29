@@ -647,7 +647,7 @@ impl FaceUi {
             let (tx, rx) = mpsc::channel::<String>();
             let (btx, brx) = mpsc::channel();
             let vfs = vfs.clone();
-            std::thread::spawn(move || {
+            crate::bg::spawn(move || {
                 while let Ok(n) = rx.recv() {
                     let d = crate::material::resolve(&vfs, &n);
                     let img = d.base.as_ref().and_then(|p| vfs.read(p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));

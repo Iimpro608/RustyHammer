@@ -60,7 +60,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                         if p.2 > 0.0 { format!("до {:.0} ед.", p.2) } else { "все".into() },
                         crate::lit::QUALITY[p.3].0
                     );
-                    let r = ui.selectable_label(on == Some(k), p.0).on_hover_text(tip);
+                    // the fast light at Высоко shadows four point lights: 25–40 fps where Средне runs at 150+
+                    let (name, tip) = if k == 2 { ("Высоко (тяжело)", format!("{tip}. В «Как в игре (быстро)» около 25–40 к/с, на «Средне» — 150 и больше")) } else { (p.0, tip) };
+                    let r = ui.selectable_label(on == Some(k), name).on_hover_text(tip);
                     theme::mark(ui.ctx(), format!("settings:preset{k}"), r.rect);
                     if r.clicked() {
                         s.preset = k as u8 + 1;

@@ -474,7 +474,7 @@ impl Catalog {
             .collect();
         let file = self.dir.join("tags.json");
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let t = Instant::now();
             let (m, fresh) = tagger::run(&vfs, &inputs, &file);
             let _ = tx.send((m, fresh, t.elapsed().as_secs_f32()));
@@ -710,7 +710,7 @@ fn start_slot(world: &mut World, k: usize) {
         let have_t = lib.have_tex();
         let tx = world.resource::<Catalog>().tx.clone();
         let paths = need_load;
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let mut st = scene::Stats::default();
             let b = scene::build_assets(&vfs, &paths, &[], &have_m, &have_t, None, &mut st);
             let _ = tx.send((paths, b));

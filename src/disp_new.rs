@@ -85,6 +85,14 @@ pub fn overlap(world: &World, r: [f64; 4], at: f64) -> Vec<[f64; 4]> {
 
 pub const OVERLAP: &str = "здесь уже есть земля — лепите её кистью";
 
+/// New terrain surfaces on top of `have` must stay within GMod's limit; shared by every tool that makes terrain.
+pub fn budget(have: usize, adding: usize) -> Result<(), String> {
+    if have + adding > DISP_LIMIT {
+        return Err(format!("столько рельефа карта не вместит: предел GMod — {DISP_LIMIT} участков, сейчас {have}, добавилось бы {adding}"));
+    }
+    Ok(())
+}
+
 /// How many squares a rectangle makes.
 pub fn count(r: [f64; 4]) -> usize {
     (cuts(r[0], r[2]).len() - 1) * (cuts(r[1], r[3]).len() - 1)
@@ -144,9 +152,7 @@ fn create(world: &mut World, rect: [f64; 4], at: f64) -> ActionResult {
     let seg = 1usize << power;
     let (cx, cy) = (cuts(x0, x1), cuts(y0, y1));
     let (nx, ny) = ((cx.len() - 1) * seg, (cy.len() - 1) * seg);
-    if world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len()) + count([x0, y0, x1, y1]) > DISP_LIMIT {
-        return Err(format!("столько рельефа карта не вместит: предел GMod — {DISP_LIMIT} участков"));
-    }
+    budget(world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len()), count([x0, y0, x1, y1]))?;
     // every vertex column / row of the whole rectangle, square by square
     let along = |c: &[f64]| -> Vec<f64> {
         let mut v = Vec::new();
@@ -389,4 +395,16 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_edge() {
+        assert!(budget(DISP_LIMIT - 2, 2).is_ok());
+        assert!(budget(DISP_LIMIT - 2, 3).is_err());
+        assert!(budget(DISP_LIMIT, 0).is_ok());
+    }
 }

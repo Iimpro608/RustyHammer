@@ -79,6 +79,9 @@ pub struct BrowserUi {
     /// Error of an expression typed in the map search.
     expr_error: Option<String>,
     kit_new: String,
+    /// The model a new kit is being named for.
+    pub kit_for: Option<String>,
+    kit_focus: bool,
 }
 
 impl Default for BrowserUi {
@@ -106,6 +109,8 @@ impl Default for BrowserUi {
             focus_search: false,
             expr_error: None,
             kit_new: String::new(),
+            kit_for: None,
+            kit_focus: false,
         }
     }
 }
@@ -399,15 +404,20 @@ pub fn panel(
 
     if u.browser.replace_for {
         egui::Frame::new().fill(ACCENT_BG).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), Icon::Replace, ACCENT, set);
                 ui.add_space(20.0);
-                ui.label(format!("Выберите модель — она встанет вместо выбранного ({})", sel.ids.len()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::icon_button_sized(ui, set, Icon::Close, "Не менять", false, true, 22.0).clicked() {
-                        u.browser.replace_for = false;
-                    }
-                });
+                ui.add(egui::Label::new(format!("Щёлкните модель — она встанет вместо выбранного ({})", sel.ids.len())).wrap());
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let r = ui.button("Отмена").on_hover_text("Не менять (Esc)");
+                theme::mark(ui.ctx(), "replace:cancel", r.rect);
+                if r.clicked() {
+                    u.browser.replace_for = false;
+                }
+                ui.label(theme::faint("или Esc"));
             });
         });
     }
@@ -529,6 +539,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     let mut edit = None;
     let mut where_model: Option<String> = None;
     let mut kit_edit: Option<(String, String, bool)> = None;
+    let mut kit_new_for: Option<String> = None;
     let replace_for = u.browser.replace_for;
     egui::ScrollArea::vertical().id_salt("cat_scroll").auto_shrink([false, false]).show_rows(ui, row_h, rows, |ui, range| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -591,14 +602,17 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                                     ui.close();
                                 }
                             }
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut u.browser.kit_new).hint_text("новый набор").desired_width(120.0));
-                                if ui.add_enabled(!u.browser.kit_new.trim().is_empty(), egui::Button::new("Создать")).clicked() {
-                                    kit_edit = Some((u.browser.kit_new.trim().to_string(), path.clone(), true));
-                                    u.browser.kit_new.clear();
-                                    ui.close();
-                                }
-                            });
+                            if !cat.kits.is_empty() {
+                                ui.separator();
+                            }
+                            // the name is typed in a window of its own: a text field inside a submenu
+                            // loses the submenu as soon as it takes the keyboard
+                            let b = ui.button("Новый набор…");
+                            theme::mark(ui.ctx(), "kit:new", b.rect);
+                            if b.clicked() {
+                                kit_new_for = Some(path.clone());
+                                ui.close();
+                            }
                         });
                     });
                 }
@@ -633,6 +647,11 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     }
     if let Some(m) = where_model {
         actions.push(Action::Where { ids: None, model: Some(m), class: None, step: Some(1), select_all: false, clear: false, exact: false, tag: None, site: None, layer: None, expr: None });
+    }
+    if let Some(m) = kit_new_for {
+        u.browser.kit_new.clear();
+        u.browser.kit_for = Some(m);
+        u.browser.kit_focus = true;
     }
     if let Some((k, m, add)) = kit_edit {
         let (a, r) = if add { (Some(vec![m]), None) } else { (None, Some(vec![m])) };
@@ -1046,5 +1065,39 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     });
     if !open {
         u.browser.tag_edit = None;
+    }
+}
+
+/// The small window that names a new kit for a model.
+pub fn kit_window(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&Catalog>) {
+    let Some(model) = u.browser.kit_for.clone() else { return };
+    let mut open = true;
+    let mut done = false;
+    egui::Window::new("Новый набор").collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -80.0)).show(ctx, |ui| {
+        let name = cat.map(|c| c.display(&model)).unwrap_or_else(|| model.clone());
+        ui.label(theme::dim(format!("Первая модель: {name}")));
+        let r = ui.add(egui::TextEdit::singleline(&mut u.browser.kit_new).hint_text("название набора").desired_width(220.0));
+        theme::mark(ui.ctx(), "kit:name", r.rect);
+        if u.browser.kit_focus {
+            r.request_focus();
+            u.browser.kit_focus = false;
+        }
+        let ok = !u.browser.kit_new.trim().is_empty();
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            let b = ui.add_enabled(ok, egui::Button::new("Создать"));
+            theme::mark(ui.ctx(), "kit:create", b.rect);
+            if b.clicked() || (enter && ok) {
+                actions.push(Action::Kit { name: Some(u.browser.kit_new.trim().to_string()), add: Some(vec![model.clone()]), remove: None, delete: false });
+                done = true;
+            }
+            if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                done = true;
+            }
+        });
+    });
+    if done || !open {
+        u.browser.kit_for = None;
+        u.browser.kit_new.clear();
     }
 }

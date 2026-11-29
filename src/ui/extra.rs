@@ -22,6 +22,8 @@ use crate::{MainCam, Places};
 
 pub enum CtxTarget {
     Things,
+    /// A brush of the selected structure.
+    Structure,
     Ground(Vec3),
 }
 
@@ -41,6 +43,14 @@ pub struct Palette {
     pub cur: usize,
     pub fresh: bool,
     pub models: (String, Vec<String>),
+}
+
+/// Right button down: where, how far the mouse went since (raw counts and cursor pixels), when.
+pub struct RightPress {
+    pub at: Vec2,
+    pub raw: f32,
+    pub px: f32,
+    pub t: Instant,
 }
 
 #[derive(Default)]
@@ -68,8 +78,7 @@ pub struct ExtraUi {
     pub tour: Option<usize>,
     /// Where the big parts of the window are, for the tour.
     pub marks: HashMap<&'static str, Rect>,
-    /// Right button down: where, how far the mouse went since, when.
-    pub rpress: Option<(Vec2, f32, Instant)>,
+    pub rpress: Option<RightPress>,
     pub ortho: ortho::Views,
     /// Turn and size of the next placed copy when placement varies.
     pub jitter: (f32, f32),
@@ -165,7 +174,10 @@ pub fn run_cmds(world: &mut World) {
                 cmds::Need::SelProp => "сначала выберите модель",
                 _ => "карта ещё грузится",
             };
-            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {need}", cmds::def(c).label));
+            let msg = format!("{}: {need}", cmds::def(c).label);
+            world.resource_mut::<Actions>().last_ui = Some(msg.clone());
+            // the same refusal twice in a row shows again
+            world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
             continue;
         }
         if ui_command(world, c) {
@@ -252,10 +264,23 @@ fn open_ctx(world: &mut World, p: Vec2) {
             }
             CtxTarget::Things
         }
+        Some(h) if on_selected_brush(world, ray.origin, *ray.direction, h.t) => CtxTarget::Structure,
         Some(h) => CtxTarget::Ground(ray.origin + *ray.direction * h.t),
         None => return,
     };
     world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, fresh: true });
+}
+
+/// Whether the ray meets a selected brush no farther than the world hit at `t`.
+fn on_selected_brush(world: &World, o: Vec3, d: Vec3, t: f32) -> bool {
+    let Some(sel) = world.get_resource::<crate::brushes::BrushSel>() else { return false };
+    if sel.ids.is_empty() {
+        return false;
+    }
+    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return false };
+    let (os, ds) = (to_source(o), to_source(d));
+    let hit = b.ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64], &std::collections::HashSet::new(), false);
+    hit.is_some_and(|(id, bt)| sel.ids.contains(&id) && bt <= t as f64 + 1.0)
 }
 
 // ------------------------------------------------------------------------------------------ menus
@@ -371,9 +396,10 @@ pub fn reroll(u: &mut UiState, s: &Settings) {
 pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let Some(menu) = u.extra.ctx.as_ref() else { return };
     let at = menu.at;
+    let structure = matches!(menu.target, CtxTarget::Structure);
     let ground = match menu.target {
         CtxTarget::Ground(p) => Some(p),
-        CtxTarget::Things => None,
+        _ => None,
     };
     let mut close = false;
     let mut out: Vec<Cmd> = Vec::new();
@@ -392,6 +418,56 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             ui.spacing_mut().item_spacing.y = 0.0;
             let icons = &u.icons;
             match ground {
+                None if structure => {
+                    let v = cx.brush.cloned().unwrap_or_default();
+                    let title = match (&v.name, v.structure, v.count) {
+                        (Some(n), _, _) => n.clone(),
+                        (None, true, _) => "Постройка".into(),
+                        (None, false, 1) => "Браш".into(),
+                        _ => format!("Браши: {}", v.count),
+                    };
+                    ui.label(egui::RichText::new(title).strong().size(13.0));
+                    ui.add_space(4.0);
+                    let req = |op: &str, deg: Option<f64>| Action::Brush(crate::brushes::BrushReq { op: op.into(), deg, ..Default::default() });
+                    if !v.structure && item(ui, icons, Some(Icon::Select), "Выбрать всю постройку", "двойной щелчок", true) {
+                        push.push(Action::Brush(crate::brushes::BrushReq { op: "grow".into(), ..Default::default() }));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::ToolFaces), "Материал и текстура…", "", true) {
+                        u.tool = Tool::Faces;
+                        close = true;
+                    }
+                    ui.separator();
+                    if item(ui, icons, Some(Icon::Rotate), "Повернуть на 90° влево", "", true) {
+                        push.push(req("rotate", Some(90.0)));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Rotate), "Повернуть на 90° вправо", "", true) {
+                        push.push(req("rotate", Some(-90.0)));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Ground), "Поставить на землю", "", true) {
+                        push.push(req("ground", None));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Copy), "Копия рядом", &cmds::keys_text(Cmd::Duplicate, set_ref), true) {
+                        push.push(req("duplicate", None));
+                        close = true;
+                    }
+                    ui.separator();
+                    if item(ui, icons, Some(Icon::Hide), "Скрыть", &cmds::keys_text(Cmd::Hide, set_ref), true) {
+                        push.push(req("hide", None));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Delete), "Удалить", &cmds::keys_text(Cmd::Delete, set_ref), true) {
+                        push.push(req("delete", None));
+                        close = true;
+                    }
+                    if item(ui, icons, Some(Icon::Close), "Снять выбор", "Esc", true) {
+                        push.push(req("clear", None));
+                        close = true;
+                    }
+                }
                 None => {
                     let n = cx.sel.ids.len();
                     let title = if n == 1 {

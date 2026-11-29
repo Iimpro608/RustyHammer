@@ -121,6 +121,11 @@ pub struct UiState {
     pub hit: Option<(Vec3, Vec3)>,
     over_ui: bool,
     typing: bool,
+    /// A menu or a drop-down of the interface is open: letter keys stay off the map.
+    popup_open: bool,
+    /// A refusal or an error shown over the view for a few seconds, and the status text it came from.
+    toast: Option<(String, std::time::Instant)>,
+    toast_src: Option<String>,
     view_rect: Option<egui::Rect>,
     tab: Tab,
     /// Simple layout this frame, from the settings.
@@ -176,6 +181,9 @@ impl UiState {
             hit: None,
             over_ui: false,
             typing: false,
+            popup_open: false,
+            toast: None,
+            toast_src: None,
             view_rect: None,
             tab: Tab::Browser,
             simple: true,
@@ -404,6 +412,7 @@ fn cam_control(
     mut ui: ResMut<UiState>,
     view: Res<ViewState>,
     set: Res<Settings>,
+    pointer: Res<crate::input::Pointer>,
     mut cam: Query<&mut Transform, With<MainCam>>,
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
@@ -412,18 +421,22 @@ fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() {
-        ui.extra.rpress = ui.cursor.map(|c| (c, 0.0, std::time::Instant::now()));
+        ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
         if let Some(r) = ui.extra.rpress.as_mut() {
-            r.1 += motion.delta.length();
+            r.raw += motion.delta.length();
+            if let Some(c) = pointer.pos {
+                r.px = r.px.max(c.distance(r.at));
+            }
         }
     }
     if buttons.just_released(MouseButton::Right) {
-        if let Some((at, moved, t)) = ui.extra.rpress.take() {
-            // raw mouse counts: a hand that only clicks still shakes a high-resolution mouse by several
-            if moved < 14.0 && t.elapsed().as_millis() < 600 {
-                ui.extra.ctx_req = Some(at);
+        if let Some(r) = ui.extra.rpress.take() {
+            // Judged by how far the cursor went in pixels: raw counts of a high-resolution mouse run to dozens
+            // under a hand that only clicks. Raw counts only catch a long turn where the cursor stays put.
+            if r.px < 6.0 && r.raw < 400.0 && r.t.elapsed().as_millis() < 900 {
+                ui.extra.ctx_req = Some(r.at);
             }
         }
     }
@@ -516,6 +529,8 @@ fn hotkeys(
     if jp(KeyCode::Escape) {
         if ui.extra.ctx.is_some() {
             ui.extra.ctx = None;
+        } else if ui.popup_open {
+            // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
             ui.extra.palette = None;
         } else if ui.more_open {
@@ -529,6 +544,8 @@ fn hotkeys(
             // their windows answer Esc themselves
         } else if ui.overlay.pick.is_some() {
             ui.overlay.pick = None;
+        } else if ui.browser.replace_for {
+            ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
         } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces) {
@@ -540,6 +557,9 @@ fn hotkeys(
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
         }
+        return;
+    }
+    if ui.extra.ctx.is_some() || ui.popup_open {
         return;
     }
     if jp(KeyCode::Tab) && !ctrl {
@@ -1272,6 +1292,11 @@ fn ui_system(
         u.last_sel = sel_vec.clone();
     }
 
+    // replacing needs something to replace and the catalogue in front
+    if u.browser.replace_for && (sel_vec.is_empty() || u.tab != Tab::Browser) {
+        u.browser.replace_for = false;
+    }
+
     let mut root = egui::Ui::new(ctx.clone(), "root".into(), egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(ctx.viewport_rect()));
 
     // top bar
@@ -1604,7 +1629,9 @@ fn ui_system(
                 actions.push(Action::Redo);
             }
             theme::rule(ui);
-            if theme::tool_tile_sized(ui, set, Icon::Save, "Сохранить", &format!("{}: карта и записанные правки", cmds::tip(Cmd::Save, st)), false, ready && !actions.busy(), h) {
+            // lit while there is something to save; a snapshot or a scan running does not grey it out
+            let save_tip = if dirty { format!("{}: есть несохранённые правки", cmds::tip(Cmd::Save, st)) } else { format!("{}: всё сохранено", cmds::tip(Cmd::Save, st)) };
+            if theme::tool_tile_sized(ui, set, Icon::Save, "Сохранить", &save_tip, dirty, ready && !actions.saving(), h) {
                 actions.push(Action::Save { path: None });
             }
             let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false);
@@ -1675,6 +1702,28 @@ fn ui_system(
     u.extra.marks.insert("side", side_r.response.rect);
     let view_rect = root.available_rect_before_wrap();
     u.extra.marks.insert("view", view_rect);
+    if actions.last_ui != u.toast_src {
+        u.toast_src = actions.last_ui.clone();
+        // plain confirmations stay in the status line; a refusal is easy to miss there
+        if let Some(m) = actions.last_ui.as_ref().filter(|m| *m != "Готово" && !m.starts_with("Снимок сохранён")) {
+            u.toast = Some((m.clone(), std::time::Instant::now()));
+        }
+    }
+    if let Some((m, t)) = &u.toast {
+        let age = t.elapsed().as_secs_f32();
+        if age > 4.0 {
+            u.toast = None;
+        } else {
+            ctx.request_repaint();
+            let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
+            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, view_rect.bottom() - 18.0)).show(&ctx, |ui| {
+                egui::Frame::new().fill(theme::SURFACE.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                    let r = ui.label(egui::RichText::new(m).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
+                    theme::mark(ui.ctx(), "toast", r.rect);
+                });
+            });
+        }
+    }
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
 
@@ -1992,6 +2041,7 @@ fn ui_system(
         }
     }
     extra::keys_window(&ctx, u, &mut settings);
+    browser::kit_window(&ctx, u, &mut actions, catalog.as_deref());
     extra::tour(&ctx, u, &mut settings);
     if u.confirm_exit {
         egui::Window::new("Выйти?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
@@ -2032,6 +2082,11 @@ fn ui_system(
             "over_ui": u.over_ui,
             "handles": u.hd.json(),
             "popup_open": egui::Popup::is_any_open(&ctx),
+            "replace_mode": u.browser.replace_for,
+            "view_rect": u.view_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),
+            "status_msg": actions.last_ui.clone(),
+            "toast": u.toast.as_ref().map(|t| t.0.clone()),
+            "kit_for": u.browser.kit_for.clone(),
             "rects": u.extra.rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
             "hover": titles(&u.overlay.hover),
             "hover_ids": u.overlay.hover.iter().take(12).collect::<Vec<_>>(),
@@ -2045,6 +2100,7 @@ fn ui_system(
             "palette": u.extra.palette.as_ref().map(|p| p.query.clone()),
             "menu": u.extra.ctx.as_ref().map(|m| match m.target {
                 extra::CtxTarget::Things => serde_json::json!({"target": "things", "at": [m.at.x, m.at.y]}),
+                extra::CtxTarget::Structure => serde_json::json!({"target": "structure", "at": [m.at.x, m.at.y]}),
                 extra::CtxTarget::Ground(p) => serde_json::json!({"target": "ground", "at": [m.at.x, m.at.y], "point": to_source(p)}),
             }),
             "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
@@ -2074,6 +2130,7 @@ fn ui_system(
         }
     }
     u.typing = ctx.text_edit_focused();
+    u.popup_open = egui::Popup::is_any_open(&ctx);
     Ok(())
 }
 

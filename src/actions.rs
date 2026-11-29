@@ -780,6 +780,10 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    pub fn saving(&self) -> bool {
+        matches!(self.job, Some(Job::Script { kind: ScriptKind::Save { .. }, .. })) || self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
+    }
+
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),

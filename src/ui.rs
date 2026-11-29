@@ -2107,6 +2107,11 @@ fn ui_system(
             });
         });
     }
+    // a clean save is not news worth a window that waits for «Понятно» and outlives the map
+    if actions.report.as_ref().is_some_and(|r| !r.error && r.warnings.is_empty() && r.title == "Сохранено") {
+        let rep = actions.report.take().unwrap();
+        u.toast = Some((std::iter::once(rep.title).chain(rep.lines).collect::<Vec<_>>().join(". "), std::time::Instant::now()));
+    }
     if let Some(rep) = &actions.report {
         let mut close = false;
         egui::Window::new(rep.title.clone()).constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(true).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {

@@ -64,7 +64,8 @@ pub struct ExtraUi {
     /// A right click without dragging, in window pixels: the menu opens there.
     pub ctx_req: Option<Vec2>,
     pub ctx: Option<CtxMenu>,
-    pub confirm_delete: Option<usize>,
+    /// The exact things the «delete many» question is about.
+    pub confirm_delete: Option<Vec<u64>>,
     pub tour: Option<usize>,
     /// Where the big parts of the window are, for the tour.
     pub marks: HashMap<&'static str, Rect>,
@@ -90,7 +91,8 @@ pub struct ExtraUi {
 
 /// Commands the interface carries out itself; false sends it on to [`cmds::to_action`].
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
-    let sel_n = world.resource::<Selection>().ids.len();
+    let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+    let sel_n = sel_ids.len();
     let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
     match c {
         Cmd::ToolSelect => u.tool = Tool::Select,
@@ -108,7 +110,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;
         }
-        Cmd::Delete if sel_n > 50 => u.extra.confirm_delete = Some(sel_n),
+        Cmd::Delete if sel_n > 50 => u.extra.confirm_delete = Some(sel_ids),
         Cmd::Replace => {
             u.browser.replace_for = true;
             u.tab = Tab::Browser;
@@ -1378,16 +1380,22 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
 // ------------------------------------------------------------------------------------------ confirm mass delete
 
 pub fn confirm_delete(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions) {
-    let Some(n) = u.extra.confirm_delete else { return };
+    let Some(ids) = u.extra.confirm_delete.clone() else { return };
+    let n = ids.len();
     let mut done = false;
-    egui::Window::new("Удалить много вещей?").order(egui::Order::Foreground).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::new("confirm_delete")).show(ctx, |ui| {
+        ui.label(egui::RichText::new("Удалить много вещей?").strong().size(16.0));
         ui.label(format!("Выбрано {n}. Удалить все? Отменить можно будет Ctrl+Z или в истории."));
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new(format!("Удалить {n}")).color(theme::ERROR)).clicked() {
-                actions.push(Action::Delete { ids: None });
+            let b = ui.button(egui::RichText::new(format!("Удалить {n}")).color(theme::ERROR));
+            theme::mark(ui.ctx(), "delete_many:yes", b.rect);
+            if b.clicked() {
+                actions.push(Action::Delete { ids: Some(ids.clone()) });
                 done = true;
             }
-            if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let c = ui.button("Отмена");
+            theme::mark(ui.ctx(), "delete_many:no", c.rect);
+            if c.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 done = true;
             }
         });

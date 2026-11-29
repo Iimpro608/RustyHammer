@@ -1,6 +1,7 @@
 //! «Что тяжёлое»: what makes the map heavy, from the last compiled BSP traced back to the document,
 //! with the hot faces drawn over the 3D view.
 
+pub mod fix;
 pub mod heavy;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -105,6 +106,17 @@ pub struct OptState {
     heat_ents: Vec<Entity>,
     heat_mat: Option<Handle<StandardMaterial>>,
     want: bool,
+    pub fix: Option<fix::Fix>,
+    fix_cmd: Option<FixCmd>,
+    /// Pieces already made separate models since the last read of the build.
+    pub done: Vec<usize>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FixCmd {
+    Check,
+    Apply,
 }
 
 impl Default for OptState {
@@ -128,6 +140,10 @@ impl Default for OptState {
             heat_ents: Vec::new(),
             heat_mat: None,
             want: false,
+            fix: None,
+            fix_cmd: None,
+            done: Vec::new(),
+            note: None,
         }
     }
 }
@@ -219,6 +235,9 @@ fn finish(world: &mut World) {
             st.report = Some(Arc::new(rep));
             st.heat_built = None;
             st.shown = None;
+            st.fix = None;
+            st.done.clear();
+            st.note = None;
         }
         Err(e) => {
             crate::wlog!("что тяжёлое: {e}");
@@ -322,10 +341,42 @@ fn drive(world: &mut World) {
         start(world);
     }
     finish(world);
+    run_fix(world);
     if let Some((lo, hi)) = world.resource_mut::<OptState>().fly.take() {
         let _ = focus_box(world, lo, hi);
     }
     heat(world);
+}
+
+fn run_fix(world: &mut World) {
+    let Some(mut f) = world.resource_mut::<OptState>().fix.take() else { return };
+    fix::poll(&mut f);
+    let cmd = world.resource_mut::<OptState>().fix_cmd.take();
+    let mut keep = true;
+    match cmd {
+        Some(FixCmd::Check) if f.checking().is_none() => {
+            if let Err(e) = fix::start_check(world, &mut f) {
+                f.checked = Some(Err(e));
+            }
+        }
+        Some(FixCmd::Apply) if f.checking().is_none() => match fix::apply(world, &f.ids) {
+            Ok(n) => {
+                crate::wlog!("отдельной моделью: {n} брашей");
+                let mut st = world.resource_mut::<OptState>();
+                st.done.push(f.piece);
+                st.note = Some(format!(
+                    "Сделано: {} теперь отдельная модель. Отменить — Ctrl+Z. Новые цифры будут после сборки.",
+                    crate::names::count(n, "браш", "браша", "брашей")
+                ));
+                keep = false;
+            }
+            Err(e) => f.checked = Some(Err(e)),
+        },
+        _ => {}
+    }
+    if keep {
+        world.resource_mut::<OptState>().fix = Some(f);
+    }
 }
 
 /// Camera on a box of the map, looking down at it from the current side.
@@ -480,6 +531,90 @@ fn show(st: &mut OptState, actions: &mut crate::actions::Actions, material: bool
     }
 }
 
+/// What «Облегчить» offers for a row: the change, the expected gain, the check build and its numbers.
+/// `cmd`: Some(None) closes the panel.
+fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, cmd: &mut Option<Option<FixCmd>>) {
+    ui.add_space(6.0);
+    let fr = egui::Frame::new().fill(theme::BG).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new("Сделать отдельной моделью").size(14.5).color(theme::TEXT));
+        ui.label(
+            egui::RichText::new(
+                "Эти браши станут отдельной моделью (func_brush). Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
+                 Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Если в игре на стыках внутри постройки заметны искры — отмените.",
+            )
+            .size(12.5)
+            .color(theme::TEXT_DIM),
+        );
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(format!("Ожидается: швов примерно −{} · переедет {}", fmt_n(f.est), crate::names::count(f.ids.len(), "браш", "браша", "брашей"))).size(13.5).color(theme::ACCENT));
+        let leaked = matches!(&f.checked, Some(Ok(c)) if c.leaked);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let busy = f.checking().is_some();
+            let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new("Проверить сборкой").size(13.5)).min_size(egui::vec2(150.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:fix:check", b.rect);
+            if b.on_hover_text("Собрать карту до и после во временной папке и сравнить. Около полуминуты; карта не меняется").clicked() {
+                *cmd = Some(Some(FixCmd::Check));
+            }
+            let b = ui.add_enabled(!busy && !leaked && !f.ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(110.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:fix:apply", b.rect);
+            if b.on_hover_text("Одним шагом; Ctrl+Z вернёт как было").clicked() {
+                *cmd = Some(Some(FixCmd::Apply));
+            }
+            let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:fix:cancel", b.rect);
+            if b.clicked() {
+                *cmd = Some(None);
+            }
+        });
+        if let Some(s) = f.checking() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::dim(format!("Проверяю сборкой: карта до и после, {s:.0} с…")));
+            });
+        }
+        match &f.checked {
+            Some(Ok(c)) => {
+                ui.add_space(4.0);
+                egui::Grid::new("opt_fix_res").num_columns(4).spacing(egui::vec2(18.0, 4.0)).show(ui, |ui| {
+                    for h in ["", "сейчас", "после", ""] {
+                        ui.label(theme::faint(h));
+                    }
+                    ui.end_row();
+                    for (k, name) in fix::SHOWN {
+                        let (b, a) = (c.before.get(k).copied().unwrap_or(0.0), c.after.get(k).copied().unwrap_or(0.0));
+                        let d = a - b;
+                        let col = if d == 0.0 { theme::TEXT_FAINT } else if d < 0.0 { theme::AXIS[1] } else { theme::WARN };
+                        ui.label(egui::RichText::new(name).size(13.0));
+                        ui.label(egui::RichText::new(fmt_n(b)).size(13.0));
+                        ui.label(egui::RichText::new(fmt_n(a)).size(13.0));
+                        ui.label(egui::RichText::new(if d == 0.0 { "—".into() } else { format!("{}{}", if d > 0.0 { "+" } else { "−" }, fmt_n(d.abs())) }).size(13.0).color(col));
+                        ui.end_row();
+                    }
+                });
+                if c.leaked {
+                    ui.colored_label(theme::ERROR, "С этой правкой карта протекает наружу — применять нельзя.");
+                } else {
+                    ui.label(theme::faint(format!("Проверено сборкой за {:.0} с, утечек нет.", c.sec)));
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::WARN, format!("Проверка не удалась: {e}"));
+            }
+            None => {}
+        }
+    });
+    theme::mark(ui.ctx(), "opt:fix:panel", fr.response.rect);
+    // brought into view when it opens and when the check result arrives
+    let key = egui::Id::new("opt_fix_seen");
+    let now = (f.piece, f.checked.is_some());
+    if ui.ctx().data(|d| d.get_temp::<(usize, bool)>(key)) != Some(now) {
+        ui.scroll_to_rect(fr.response.rect, None);
+        ui.ctx().data_mut(|d| d.insert_temp(key, now));
+    }
+}
+
 fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actions: ResMut<crate::actions::Actions>, ed: Option<Res<Editor>>) -> Result {
     if !st.open {
         return Ok(());
@@ -554,6 +689,11 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
         };
         order.sort_by(|a, b| val(*b).total_cmp(&val(*a)));
         let mut click = None;
+        let mut fix_open: Option<(usize, bool)> = None;
+        let mut fix_cmd: Option<Option<FixCmd>> = None;
+        if let Some(n) = &st.note {
+            ui.label(egui::RichText::new(n).size(13.0).color(theme::AXIS[1]));
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (k, &i) in order.iter().take(40).enumerate() {
                 let v = val(i);
@@ -576,9 +716,24 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                             if b.on_hover_text("Перелететь туда и выделить").clicked() {
                                 click = Some(r.piece);
                             }
+                            let p = &rep.pieces[r.piece];
+                            let can = !mats && m == Measure::Seams && p.world < p.solids.len() && !st.done.contains(&r.piece);
+                            if can {
+                                let on = st.fix.as_ref().is_some_and(|f| f.piece == r.piece);
+                                let b = ui.add(egui::Button::new(egui::RichText::new("Облегчить").size(13.5)).selected(on).min_size(egui::vec2(100.0, 30.0)));
+                                theme::mark(ui.ctx(), format!("opt:fix:{k}"), b.rect);
+                                if b.on_hover_text("Как убрать эти швы из предела").clicked() {
+                                    fix_open = Some((r.piece, !on));
+                                }
+                            } else if st.done.contains(&r.piece) {
+                                ui.label(egui::RichText::new("сделано").size(13.0).color(theme::AXIS[1]));
+                            }
                             ui.label(egui::RichText::new(format!("{} · {:.1} %", fmt_n(v), v / m.limit() * 100.0)).size(14.0).color(theme::ACCENT));
                         });
                     });
+                    if let Some(f) = st.fix.as_ref().filter(|f| f.piece == r.piece && !mats) {
+                        fix_panel(ui, f, &mut fix_cmd);
+                    }
                 });
                 theme::mark(ui.ctx(), format!("opt:row:{k}"), fr.response.rect);
                 ui.add_space(4.0);
@@ -586,6 +741,20 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
         });
         if let Some(i) = click {
             show(st, &mut actions, mats, i);
+        }
+        match fix_open {
+            Some((i, true)) => {
+                let ids = ed.as_ref().map(|e| fix::movable(&e.doc, &rep.pieces[i].solids)).unwrap_or_default();
+                st.fix = Some(fix::Fix::new(i, ids, rep.pieces[i].cost.tj));
+                st.note = None;
+            }
+            Some((_, false)) => st.fix = None,
+            None => {}
+        }
+        match fix_cmd {
+            Some(None) => st.fix = None,
+            Some(c) => st.fix_cmd = c,
+            None => {}
         }
     });
     if let Some(r) = resp {
@@ -618,7 +787,7 @@ pub struct OptReq {
 
 fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
     json!({
-        "title": r.title, "sub": r.sub, "kind": p.kind, "value": m.of(p),
+        "piece": r.piece, "title": r.title, "sub": r.sub, "kind": p.kind, "value": m.of(p),
         "tj": (p.cost.tj * 10.0).round() / 10.0, "faces": p.cost.faces.round(), "brushes": p.cost.brushes, "sides": p.cost.sides, "planes": p.cost.planes,
         "world": p.world, "same": p.same, "lo": p.lo, "hi": p.hi, "mats": p.mats.iter().take(4).collect::<Vec<_>>(),
         "solids": p.solids.len(), "hot_faces": p.faces.len(),
@@ -664,6 +833,7 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
                 "busy": busy, "open": st.open, "heat": st.heat, "heat_meshes": st.heat_ents.len(), "measure": m.code(), "view": if mats { "materials" } else { "things" },
                 "tj_lump": rep.tj_lump, "tj_orphan": rep.tj_orphan, "tj_faces": rep.tj_faces, "tj_untraced": rep.tj_untraced.round(), "faces": rep.faces, "solids": rep.solids,
                 "shown": st.shown.map(|(m, i)| json!({"materials": m, "piece": i})),
+                "fix": st.fix.as_ref().map(|f| f.json()), "done": st.done, "note": st.note,
                 "rows": order.iter().take(req.top.unwrap_or(10)).map(|r| piece_json(list(r), r, m)).collect::<Vec<_>>(),
             }))
         }

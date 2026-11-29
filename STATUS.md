@@ -8,6 +8,12 @@ Checks on that build: run_checks.py all green except cx34 (known), ux_run.sh 16/
 
 Merged after it, not installed yet: terrain item 2 (aef9d21: «Рельеф» brush, disp_edit). The real `edits.py` and `gen/owner_edits.py` were patched by `scripts/py/disp_edit_*.py`; the copies before that are `py_history/*.2026-11-29_before-disp-edit`.
 
+## «Область» with 0 brushes (fixed 11-29 evening)
+
+Cause: `buildmodes.py cut_area` judged a brush by its plane points, which for terrain give only the brush body (down to z −2600); the displaced surface is lifted off it by `distances` and `elevation`. On open ground every patch missed the box, so the cut kept 0 brushes and the player had no floor. Now `solid_bounds` widens a displacement brush by its largest |distance| + |elevation| before the box test (world solids and brush entities). Copy before the change: `py_history/buildmodes.py.2026-11-29_before-area-disp`.
+
+b2.py builds «Область» at three places picked through «Места» (marks `place:<key>`): field_o0 (20 ground patches kept, BSP 181 brushes / 20 displacements), hamlet_street (1171 / 16), crypt_hall_mid (2806 / 26); each with six sky walls, the map's light_environment and sky, one spawn inside the walls, sun and spawn in the compiled entities, no leak in vbsp.log.
+
 ## Session log, afternoon 11-29
 
 Checks: `scripts/checks/run_checks.py` runs every script against a sandbox copy (`scratchpad/sb8`, port 27735, LOCALAPPDATA and all WF_* paths inside sb8, a renamed exe copy stopped by its own PID). `src/input.rs` is the full rig: every letter/digit/F-key, `text`, raw mouse motion.

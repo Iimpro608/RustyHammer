@@ -144,19 +144,19 @@ pub fn take_pick(b: &mut BuildUi, f: &mut FaceUi) {
 
 /// The card's line about the map's t-junction budget, and whether it is short.
 pub fn seams_line(used: Option<f64>) -> Option<(String, bool)> {
-    use crate::build::{SEAM_LIMIT, SEAM_OPENING, SEAM_ROOF};
+    use crate::build::{SEAM_LIMIT, SEAM_ROOF, SEAM_ROOM};
     use crate::names::plural;
     let used = used?;
     let left = (SEAM_LIMIT - used).max(0.0) as usize;
     let pct = format!("{:.1}", used / SEAM_LIMIT * 100.0).replace('.', ",");
-    if left < SEAM_OPENING {
-        return Some((format!("Швы карты: {pct} %. Проёмы и крыши уже не поместятся — в игре будут щели"), true));
+    if left < SEAM_ROOM {
+        return Some((format!("Швы карты {pct} %: комнаты и крыши не поместятся"), true));
     }
-    let n_op = left / SEAM_OPENING;
+    let n_room = left / SEAM_ROOM;
     let n_roof = left / SEAM_ROOF;
-    let n_op = format!("{n_op} {}", plural(n_op, "проём", "проёма", "проёмов"));
+    let rooms = format!("{n_room} {}", plural(n_room, "комнату", "комнаты", "комнат"));
     let roofs = if n_roof == 0 { "ни одной крыши".to_string() } else { format!("{n_roof} {}", plural(n_roof, "крышу", "крыши", "крыш")) };
-    Some((format!("Швы карты: {pct} %. Места примерно на {n_op} или {roofs}; стены, лестницы, ограды — почти даром"), n_roof < 2))
+    Some((format!("Швы карты {pct} %: ещё ~{rooms} или {roofs}"), n_roof < 2))
 }
 
 pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>) {
@@ -191,7 +191,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         }
         if let Some((line, short)) = seams_line(b.seams) {
             let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(
-                "Оценка по последней сборке карты и постройкам с тех пор. Т-образные стыки граней латаются индексами (лумп 39, предел 65 536); при переполнении vbsp бросает их латать, и в игре видны щели.",
+                "Проёмы, лестницы, ограды — почти даром.\nОценка по последней сборке карты и постройкам с тех пор. Т-образные стыки граней латаются индексами (лумп 39, предел 65 536); при переполнении vbsp бросает их латать, и в игре видны щели, поэтому сверх запаса «Строить» не строит.",
             );
             theme::mark(ui.ctx(), "build:seams", r.rect);
         }
@@ -277,12 +277,46 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                     let r = ui.checkbox(&mut b.room_ceiling, "Потолок");
                     theme::mark(ui.ctx(), "build:room_ceiling", r.rect);
                 });
-                ui.label(theme::faint("Стрелки на стенах комнаты двигают стену; соседние стены, пол и потолок идут следом."))
+                ui.label(theme::faint("Стрелки на стенах двигают стену, остальное идёт следом."))
             }
             Kind::Floor => ui.label(theme::faint("Пол встаёт на 4 ед. выше основания стен; на земле уходит в неё на 12.")),
-            Kind::Ceiling => ui.label(theme::faint("Потолок толщиной 8 ед., верх вровень с верхом стен — на него ставят следующий этаж.")),
+            Kind::Ceiling => ui.label(theme::faint("Потолок толщиной 8 ед., верх на 1 ед. ниже верха стен — следующий этаж встаёт на стены.")),
             _ => ui.label(""),
         };
+    });
+    ui.add_space(8.0);
+    frame.show(ui, |ui| {
+        theme::section(ui, "Уровень");
+        let text = match b.level {
+            None => "по земле: стена встаёт туда, где щёлкнули".to_string(),
+            Some(z) => format!("этаж на высоте {z:.0} ед."),
+        };
+        ui.label(theme::dim(text));
+        ui.horizontal(|ui| {
+            let up = ui.add(egui::Button::new("Этаж выше")).on_hover_text("Рабочий уровень — верх последней стены");
+            theme::mark(ui.ctx(), "build:level_up", up.rect);
+            if up.clicked() {
+                b.level = Some(match (b.level, b.last_top) {
+                    (None, Some(t)) => t,
+                    (l, _) => l.or(b.last_base).unwrap_or(0.0) + b.height,
+                });
+                b.draw = None;
+            }
+            if b.level.is_some() {
+                let down = ui.button("Этаж ниже");
+                theme::mark(ui.ctx(), "build:level_down", down.rect);
+                if down.clicked() {
+                    b.level = b.level.map(|z| z - b.height);
+                    b.draw = None;
+                }
+                let ground = ui.button("По земле");
+                theme::mark(ui.ctx(), "build:level_ground", ground.rect);
+                if ground.clicked() {
+                    b.level = None;
+                    b.draw = None;
+                }
+            }
+        });
     });
     ui.add_space(8.0);
     if b.kind != Kind::Opening {
@@ -323,40 +357,6 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             }
         });
     }
-    ui.add_space(8.0);
-    frame.show(ui, |ui| {
-        theme::section(ui, "Уровень");
-        let text = match b.level {
-            None => "по земле: стена встаёт туда, где щёлкнули".to_string(),
-            Some(z) => format!("этаж на высоте {z:.0} ед."),
-        };
-        ui.label(theme::dim(text));
-        ui.horizontal(|ui| {
-            let up = ui.add(egui::Button::new("Этаж выше")).on_hover_text("Рабочий уровень — верх последней стены");
-            theme::mark(ui.ctx(), "build:level_up", up.rect);
-            if up.clicked() {
-                b.level = Some(match (b.level, b.last_top) {
-                    (None, Some(t)) => t,
-                    (l, _) => l.or(b.last_base).unwrap_or(0.0) + b.height,
-                });
-                b.draw = None;
-            }
-            if b.level.is_some() {
-                let down = ui.button("Этаж ниже");
-                theme::mark(ui.ctx(), "build:level_down", down.rect);
-                if down.clicked() {
-                    b.level = b.level.map(|z| z - b.height);
-                    b.draw = None;
-                }
-                let ground = ui.button("По земле");
-                theme::mark(ui.ctx(), "build:level_ground", ground.rect);
-                if ground.clicked() {
-                    b.level = None;
-                    b.draw = None;
-                }
-            }
-        });
-    });
     ui.add_space(8.0);
     if let Some(e) = &b.error {
         ui.colored_label(theme::ERROR, e);

@@ -22,6 +22,10 @@ pub struct Roof {
     /// Thickness of the walls under it, for the gables.
     pub wt: f64,
     pub fill: bool,
+    /// Edges of `rect` (`i`: from point `i` to `i + 1`) over a wall shared with the next room's roof: no
+    /// overhang there, the roof stops on the wall's centreline. Two overhangs crossing each other cost
+    /// hundreds of t-junctions.
+    pub stop: Vec<usize>,
     pub roof: String,
     pub under: String,
     pub edge: String,
@@ -105,11 +109,30 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
         }
         s => return Err(format!("{s}: неизвестная крыша")),
     }
+    let stops: Vec<(V2, V2)> = r
+        .stop
+        .iter()
+        .filter(|&&i| i < 4)
+        .map(|&i| {
+            let d = sub2(r.rect[(i + 1) % 4], r.rect[i]);
+            (r.rect[i], [d[1], -d[0]])
+        })
+        .collect();
+    let stopped = |mut p: Vec<(V2, Lab)>, lab: Lab| {
+        for (a, n) in &stops {
+            p = geom::clip_poly(&p, *a, *n, lab);
+        }
+        p
+    };
     let mut out = Vec::new();
     let flat = r.shape == "flat";
     for (poly, under) in &slopes {
+        let poly = stopped(poly.clone(), rim);
+        if poly.len() < 3 || area(&poly) < 1.0 {
+            continue;
+        }
         let pc = Piece {
-            poly: poly.clone(),
+            poly,
             lo: *under,
             hi: lifted(*under, if flat { r.thick } else { lift }),
             lo_mat: r.under.clone(),
@@ -133,7 +156,7 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
         ];
         for q in &ring {
             for (poly, under) in &slopes {
-                let mut p = q.clone();
+                let mut p = stopped(q.clone(), o);
                 let n = poly.len();
                 for k in 0..n {
                     let (a, b) = (poly[k].0, poly[(k + 1) % n].0);
@@ -149,6 +172,18 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
                 }
                 let rise = p.iter().map(|(v, _)| under.at(*v) - r.zb).fold(f64::MIN, f64::max);
                 if rise < 1.0 {
+                    continue;
+                }
+                // an eave wedge (its outer edge on the eave line) would only fill a hidden sliver over the
+                // wall top, and its corners would cost t-junctions
+                let (oa, ob) = (q[0].0, q[1].0);
+                let ol = geom::len2(sub2(ob, oa));
+                let outer_rise = p
+                    .iter()
+                    .filter(|(v, _)| (geom::cross2(sub2(ob, oa), sub2(*v, oa)) / ol).abs() < 0.01)
+                    .map(|(v, _)| under.at(*v) - r.zb)
+                    .fold(0.0, f64::max);
+                if outer_rise < 1.0 {
                     continue;
                 }
                 let pc = Piece { poly: p, lo: ZPlane::flat(r.zb), hi: *under, lo_mat: geom::NODRAW.into(), hi_mat: geom::NODRAW.into() };
@@ -221,6 +256,7 @@ mod tests {
             thick: 8.0,
             wt: 12.0,
             fill: true,
+            stop: Vec::new(),
             roof: "R".into(),
             under: "U".into(),
             edge: "E".into(),
@@ -246,7 +282,7 @@ mod tests {
 
     #[test]
     fn every_shape_makes_valid_brushes() {
-        for (shape, slopes, fills) in [("gable", 2, 2), ("hip", 4, 4), ("shed", 1, 3), ("flat", 1, 0)] {
+        for (shape, slopes, fills) in [("gable", 2, 2), ("hip", 4, 0), ("shed", 1, 2), ("flat", 1, 0)] {
             let b = roof_brushes(&roof(shape)).unwrap();
             assert!(b.len() >= slopes + fills, "{shape}: {} brushes", b.len());
             parse_all(&b);

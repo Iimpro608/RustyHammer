@@ -155,10 +155,12 @@ pub struct EndCut {
     pub q: V2,
     pub m: V2,
     pub contact: bool,
+    /// Stops against another wall's face (a T).
+    pub butt: bool,
 }
 
 fn free_end(w: &Wall, k: usize) -> EndCut {
-    EndCut { q: w.end(k), m: mul2(w.leaving(k), -1.0), contact: false }
+    EndCut { q: w.end(k), m: mul2(w.leaving(k), -1.0), contact: false, butt: false }
 }
 
 /// The cut where wall `i` stops against the face of wall `j` that runs through its end point.
@@ -168,7 +170,7 @@ fn butt(walls: &[Wall], i: usize, k: usize, j: usize) -> EndCut {
     let n = o.normal();
     let inside = add2(p, w.leaving(k));
     let side = if dot2(sub2(inside, o.a), n) >= 0.0 { 1.0 } else { -1.0 };
-    EndCut { q: add2(o.a, mul2(n, side * o.t / 2.0)), m: mul2(n, -side), contact: true }
+    EndCut { q: add2(o.a, mul2(n, side * o.t / 2.0)), m: mul2(n, -side), contact: true, butt: true }
 }
 
 fn mitre(walls: &[Wall], i: usize, k: usize, other: V2) -> EndCut {
@@ -178,14 +180,14 @@ fn mitre(walls: &[Wall], i: usize, k: usize, other: V2) -> EndCut {
     let s = add2(li, other);
     if len2(s) < 1e-6 {
         // straight on: a square end against the next wall's square end
-        return EndCut { q: p, m: mul2(li, -1.0), contact: true };
+        return EndCut { q: p, m: mul2(li, -1.0), contact: true, butt: false };
     }
     let b = unit2(s);
     let mut m = left(b);
     if dot2(m, li) > 0.0 {
         m = mul2(m, -1.0);
     }
-    EndCut { q: p, m, contact: true }
+    EndCut { q: p, m, contact: true, butt: false }
 }
 
 /// End cuts of every wall from the walls around it: two walls meeting at an end are mitred, a wall
@@ -241,7 +243,7 @@ pub fn joints(walls: &[Wall]) -> Vec<[EndCut; 2]> {
                 match best {
                     Some((x, y, c)) if c < -0.95 => {
                         if all[x].0 == i || all[y].0 == i {
-                            EndCut { q: p, m: mul2(li, -1.0), contact: true }
+                            EndCut { q: p, m: mul2(li, -1.0), contact: true, butt: false }
                         } else {
                             butt(walls, i, k, all[x].0)
                         }
@@ -589,8 +591,13 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
     if prev_end > ub - MIN_PIECE && !ops.is_empty() {
         return Err(format!("проём {} заходит на угол", ops.len()));
     }
-    let lo = ZPlane::flat(w.bottom);
-    let hi = ZPlane::flat(w.top);
+    // A wall standing in a T at both ends (the one between two rooms) is RECESS short at the top and the
+    // bottom, so its corners lie inside the other walls' faces instead of on their edges. Ceilings sit
+    // 2·RECESS down, below it (see RECESS).
+    let tee = cuts.iter().any(|c| c.butt) && cuts.iter().all(|c| c.butt || !c.contact);
+    let shrink = if tee { RECESS } else { 0.0 };
+    let lo = ZPlane::flat(w.bottom + shrink);
+    let hi = ZPlane::flat(w.top - shrink);
     let edge = w.mats.edge.clone();
     let along_pt = |u: f64| add2(w.a, mul2(d, u));
     // clip the footprint to a < u < b
@@ -608,7 +615,7 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
     let mut from: Option<(f64, bool)> = None;
     for o in &ops {
         out.push(Piece { poly: span(from, Some((o.u0(), true))), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
-        let mid = span(Some((o.u0(), false)), Some((o.u1(), false)));
+        let mid = recessed(w, span(Some((o.u0(), false)), Some((o.u1(), false))));
         let floor = w.base + o.z0;
         if floor - w.bottom >= 1.0 {
             out.push(Piece { poly: mid.clone(), lo, hi: ZPlane::flat(floor), lo_mat: NODRAW.into(), hi_mat: edge.clone() });
@@ -626,21 +633,52 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
             for k in 0..segs {
                 let (u_a, z_a) = pt(k);
                 let (u_b, z_b) = pt(k + 1);
-                let poly = span(Some((u_a, false)), Some((u_b, false)));
+                let poly = recessed(w, span(Some((u_a, false)), Some((u_b, false))));
                 // the chord as a plane: z = z_a + s (u - u_a), u = d·(p - a)
                 let s = (z_b - z_a) / (u_b - u_a);
                 let g = mul2(d, s);
                 let c = z_a - s * (u_a + dot2(w.a, d));
-                out.push(Piece { poly, lo: ZPlane { c, g }, hi, lo_mat: edge.clone(), hi_mat: edge.clone() });
+                out.push(Piece { poly, lo: ZPlane { c, g }, hi: ZPlane::flat(hi.c - RECESS), lo_mat: edge.clone(), hi_mat: edge.clone() });
             }
         } else if w.top - head >= 1.0 {
-            out.push(Piece { poly: mid, lo: ZPlane::flat(head), hi, lo_mat: edge.clone(), hi_mat: edge.clone() });
+            out.push(Piece { poly: mid, lo: ZPlane::flat(head), hi: ZPlane::flat(hi.c - RECESS), lo_mat: edge.clone(), hi_mat: edge.clone() });
         }
         from = Some((o.u1(), true));
     }
     out.push(Piece { poly: span(from, None), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
     out.retain(|p| p.poly.len() >= 3 && area(&p.poly) > 0.5);
     Ok(out)
+}
+
+/// Sills, lintels and arch wedges stand this far back from the piers' faces and top. A corner of theirs
+/// on the edge of a pier's face is a t-junction vbsp has to patch (BSP lump 39, nearly full on Widows
+/// Field); half a unit back it lies inside the pier's reveal instead.
+pub const RECESS: f64 = 0.5;
+
+fn recessed(w: &Wall, poly: Vec<(V2, Lab)>) -> Vec<(V2, Lab)> {
+    let n = w.normal();
+    let h = w.t / 2.0 - RECESS;
+    let p = clip_poly(&poly, add2(w.a, mul2(n, -h)), mul2(n, -1.0), Lab::Outer);
+    clip_poly(&p, add2(w.a, mul2(n, h)), n, Lab::Inner)
+}
+
+/// A floor or ceiling polygon inside a wall loop with its corners cut back by `RECESS`: a slab corner
+/// on the edge where two walls' faces meet is a t-junction (see `RECESS`). Convex corners get a small
+/// bevel, reflex ones step back along their bisector.
+pub fn clear_corners(poly: &[V2]) -> Vec<V2> {
+    let n = poly.len();
+    let mut out = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let (p, v, q) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
+        let (a, b) = (unit2(sub2(p, v)), unit2(sub2(q, v)));
+        if cross2(sub2(v, p), sub2(q, v)) >= 0.0 {
+            out.push(add2(v, mul2(a, RECESS)));
+            out.push(add2(v, mul2(b, RECESS)));
+        } else {
+            out.push(add2(v, mul2(unit2(add2(a, b)), -RECESS)));
+        }
+    }
+    out
 }
 
 /// Chords per side of an arch of half-width `ru`: 6–8 over openings wider than 96, 4 on narrower ones,

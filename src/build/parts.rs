@@ -134,7 +134,7 @@ pub fn format(b: &Built) -> String {
                 clean(&r.edge),
                 clean(&r.out),
                 clean(&r.inn)
-            )
+            ) + &if r.stop.is_empty() { String::new() } else { format!(" st={}", r.stop.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")) }
         }
     };
     if let Some(g) = &b.group {
@@ -212,6 +212,10 @@ pub fn parse(s: &str) -> Option<Built> {
                 thick: n("th")?,
                 wt: n("wt")?,
                 fill: get("f")? == "1",
+                stop: match get("st") {
+                    Some(v) => v.split(',').map(|i| i.parse().ok()).collect::<Option<Vec<usize>>>()?,
+                    None => Vec::new(),
+                },
                 roof: get("mr")?.into(),
                 under: get("mu")?.into(),
                 edge: get("me")?.into(),
@@ -261,6 +265,7 @@ mod tests {
                 thick: 8.0,
                 wt: 12.0,
                 fill: true,
+                stop: vec![1, 3],
                 roof: "WOOD/SHINGLES004".into(),
                 under: "U".into(),
                 edge: "E".into(),

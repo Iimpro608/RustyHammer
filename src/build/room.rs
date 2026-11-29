@@ -106,7 +106,7 @@ pub fn room(spec: &RoomSpec, walls: &[Wall], group: &str) -> Result<Vec<Built>, 
         let w = Wall { a, b, bottom: spec.base - 16.0, base: spec.base, top: spec.top, t: spec.t, mats: spec.mats.clone(), openings: vec![] };
         out.push(Built { part: Part::Wall(w), group: Some(group.into()) });
     }
-    let inner = geom::inset(&r, spec.t / 2.0).ok_or("комната уже толщины стен")?;
+    let inner = geom::clear_corners(&geom::inset(&r, spec.t / 2.0).ok_or("комната уже толщины стен")?);
     if spec.floor {
         out.push(slab("floor", inner.clone(), spec.base, spec.top, spec.upper, &spec.fm, &spec.mats.edge, &spec.cm, group));
     }
@@ -121,7 +121,9 @@ pub fn room(spec: &RoomSpec, walls: &[Wall], group: &str) -> Result<Vec<Built>, 
 #[allow(clippy::too_many_arguments)]
 pub fn slab(kind: &str, poly: Vec<V2>, base: f64, top: f64, upper: bool, mat: &str, edge: &str, under: &str, group: &str) -> Built {
     let s = if kind == "ceiling" {
-        Slab { kind: kind.into(), poly, z0: top - CEIL_T, z1: top, top: mat.into(), bottom: under.into(), rim: edge.into() }
+        // under the wall tops and under a wall between two rooms, so no corner of the gables or of that wall
+        // lands on its edge (see geom::RECESS)
+        Slab { kind: kind.into(), poly, z0: top - CEIL_T - 2.0 * geom::RECESS, z1: top - 2.0 * geom::RECESS, top: mat.into(), bottom: under.into(), rim: edge.into() }
     } else {
         let bottom = if upper { under.to_string() } else { geom::NODRAW.to_string() };
         Slab { kind: kind.into(), poly, z0: if upper { base } else { base - FLOOR_DOWN }, z1: base + FLOOR_UP, top: mat.into(), bottom, rim: edge.into() }
@@ -334,7 +336,7 @@ pub fn convex_parts(poly: &[V2]) -> Vec<Vec<V2>> {
 /// Floor or ceiling pieces filling a wall loop: inside the walls' faces, convex.
 pub fn fill(loop_pts: &[V2], walls: &[&Wall]) -> Result<Vec<Vec<V2>>, String> {
     let t = walls.iter().map(|w| w.t).fold(0.0, f64::max);
-    let inner = geom::inset(&simplify(loop_pts), t / 2.0).ok_or("комната уже толщины стен")?;
+    let inner = geom::clear_corners(&geom::inset(&simplify(loop_pts), t / 2.0).ok_or("комната уже толщины стен")?);
     if poly_area(&inner) <= 1.0 {
         return Err("комната уже толщины стен".into());
     }

@@ -2,7 +2,7 @@
 
 ## Installed build
 
-`target/release/wfedit.exe` (15:01), built from `main` at b3873a5 (step 1 of the 11-29 afternoon session). `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
+`target/release/wfedit.exe` (15:11), built from `main` at 03fa6bc (steps 1–2 of the 11-29 afternoon session). `maps_src/widows_field/build_hammer/open_wfedit.bat` starts it. The launcher picks `rusty-hammer.exe` first when one exists, and that file only appears after the `app` branch is merged.
 
 ## Session log, afternoon 11-29
 
@@ -16,6 +16,12 @@ Checks: `scripts/checks/run_checks.py` runs every script against a sandbox copy 
 - QA #7: a press on the Z (or X/Y) arrow shaft where it crosses the selected thing's own body now drags the body; within 30 pt of the arrow tip the arrow still takes it. Reproduced on the old exe (grabbed `z`), passes on the new one. Script `q67.py`.
 - All check scripts pass except cx34's known leftover (delete, save, undo leaves remove_solid + add_solid; see Known problems).
 - `edits.py build` (outside git, copies in `tools/map-editor/py_history/`): the plain path now runs at normal priority on every core; `--gentle` keeps idle priority on half the cores, also for `--mode`.
+
+**Step 2 (installed, 03fa6bc): `build` merged** (limits window, build modes dialog; branch commit 6d24eb0 made install opt-in).
+- Through input (`b2.py`): the status-bar chip opens «Лимиты движка» with numbers (shot `b2_limits.png`); «Собрать» opens the dialog with Черновик / Область / Полная and estimates, nothing ticked (install, launch, gentle all off; `b2_dialog.png`); Черновик from the dialog: exit 0 in 20 s, BSP in `sb8/out`; F9 → Область: exit 0 in 5 s; Полная cancelled with the job window's «Отменить». The game's maps folder was not touched.
+- The legacy `build` command and the MCP tool default to install=false; `gentle` added to both and to `compile`.
+- Plain `edits.py build` in the sandbox: 59 s, `-threads 16`, no `-low` (it was ~13 min under load).
+- Not run: a build with install, «Открыть в Garry's Mod», gentle mode timing; Область picked 0 brushes around that camera spot (149 entities) — not looked into.
 
 What `main` has:
 - **Stage 6a:**

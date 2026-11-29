@@ -92,16 +92,8 @@ try:
     e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
     at = e.ui()['terrain_tool']['at']
     check(at and abs(at[0] - C[0]) < 30 and abs(at[1] - C[1]) < 30, f'brush on the border: {at}')
-    u = e.ui()
-    print('before the stroke: tool', u.get('tool'), 'over_ui', u.get('over_ui'), 'popup', u.get('popup_open'), 'tour', u.get('tour'), 'pick', u.get('pick'))
-    print(e.shot('before'))
-    e.call(cmd='input', steps=[{'move': [cx, cy - 30]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx, cy + 90], 'frames': 40}}, {'wait': 3}, {'release': 'left'}])
-    seen = set()
-    while e.call(cmd='status')['input_pending']:
-        u = e.ui()
-        seen.add((u['terrain_tool']['stroking'], u['terrain_tool']['dabs'] > 0, u.get('over_ui'), (u.get('water_draw') or {}).get('drawing')))
-        time.sleep(0.05)
-    print('during the stroke (stroking, dabs, over_ui, water drawing):', seen)
+    # the press must land on the fine patches: 60 px up is already at their far edge (x 1152)
+    e.call(cmd='input', steps=[{'move': [cx, cy - 30]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx, cy + 60], 'frames': 40}}, {'wait': 3}, {'release': 'left'}])
     e.settle(10)
     st = e.call(cmd='status')
     print('stroke: dabs', e.ui()['terrain_tool']['dabs'], 'undo', st['undo'], 'unsaved', st['unsaved'])

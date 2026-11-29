@@ -1422,7 +1422,9 @@ fn ui_system(
             start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
                 for (key, _, _) in &places.0 {
-                    if ui.button(crate::place_label(key)).clicked() {
+                    let r = ui.button(crate::place_label(key));
+                    theme::mark(ui.ctx(), format!("place:{key}"), r.rect);
+                    if r.clicked() {
                         actions.push(Action::Teleport { name: Some(key.clone()) });
                         ui.close();
                     }
@@ -1712,9 +1714,9 @@ fn ui_system(
             // a short window or a large interface: the tiles shrink, down to icons only, so that Save and
             // Build stay on screen instead of scrolling away
             let tiles = if simple {
-                3 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
+                4 + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                [("edit", 5), ("world", 3), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
+                [("edit", 5), ("world", 4), ("measure", 2)].iter().filter(|(k, _)| !u.strip_closed.contains(*k)).map(|(_, n)| n).sum::<usize>() + 4
             };
             let fixed = if simple { 2.0 * 9.0 + 4.0 } else { 3.0 * 20.0 + 2.0 * 9.0 + 4.0 };
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;

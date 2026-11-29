@@ -76,6 +76,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolFigure => Tool::Figure,
         Cmd::ToolFaces => Tool::Faces,
         Cmd::ToolTerrain => Tool::Terrain,
+        Cmd::ToolBlock => Tool::Block,
         Cmd::ToolMove => Tool::Move,
         Cmd::ToolRotate => Tool::Rotate,
         Cmd::ToolPlace => Tool::Place(String::new()),

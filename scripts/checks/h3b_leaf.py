@@ -89,7 +89,7 @@ try:
     at1 = south()['ops'][0]['at']
     lv = leaves()
     dl = [l for l in lv if 'doora' in l['model']]
-    check(at1 != at0 and len(dl) == 1 and dl[0]['tag'] != door_tag and dl[0]['tag'].endswith(';' + str(int(at1)) if at1 == int(at1) else str(at1)),
+    check(at1 != at0 and len(dl) == 1 and dl[0]['tag'] != door_tag and float(dl[0]['tag'].split(';')[2]) == at1,
           f'leaf moved with the door: {at0} -> {at1}, {[l["tag"] for l in dl]}')
     check(len(lv) == 2, f'window leaf untouched: {len(lv)}')
     ctrl('z')
@@ -121,3 +121,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

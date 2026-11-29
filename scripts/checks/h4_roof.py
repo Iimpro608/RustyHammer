@@ -48,6 +48,8 @@ try:
     time.sleep(2)
     cam([-260, -1300, 900], [40, 90])
     ed.click('tool:Строить')
+    # these checks are about walls in the ground; the plinth has h_plinth.py
+    ed.house(op='settings', plinth=False)
     ed.click('seg:Комната')
     ed.click('build:room_ceiling')
     for a, b in ROOMS:
@@ -128,3 +130,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

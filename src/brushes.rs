@@ -1121,15 +1121,21 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         return Err("no brushes selected".into());
     }
     let (solids, ents) = moved_states(world, m);
-    let n = solids.len();
+    // built parts take their recipe along, or become plain brushes
+    let (solids, ents, remap) = crate::build::follow::follow(world, Some(m), solids, ents);
+    let n = solids.iter().filter(|s| s.1.is_some()).count();
     let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let ints_before = {
         let ed = world.resource::<Editor>();
         count(&mut solids.iter().filter_map(|(id, _, _)| ed.doc.solid(*id)).map(brushedit::integer_coords))
     };
     let ints = count(&mut solids.iter().filter_map(|(_, t, _)| t.as_deref()).map(brushedit::integer_coords));
-    let ids: Vec<u64> = solids.iter().map(|x| x.0).collect();
+    let ids: Vec<u64> = solids.iter().filter(|x| x.1.is_some()).map(|x| x.0).collect();
     editor::apply_mixed(world, label, ents.clone(), solids)?;
+    if !remap.is_empty() {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.ids = s.ids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
+    }
     {
         let mut b = world.resource_mut::<Brushes>();
         b.moved.retain(|g| !g.iter().any(|id| ids.contains(id)));
@@ -1386,6 +1392,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
+            let (solids, ents, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
             editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
             select(world, new_ids.clone(), false, new_ids.first().copied(), None);
             {
@@ -1413,6 +1420,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let ents: Vec<(u64, Option<Ent>)> = carried.iter().map(|id| (*id, None)).collect();
             let n = solids.len();
+            let (solids, ents, _) = crate::build::follow::follow(world, None, solids, ents);
             editor::apply_mixed(world, "Удалить браши", ents.clone(), solids)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len()}))

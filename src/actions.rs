@@ -2018,7 +2018,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Some(n) => match crate::cmds::by_id(&n) {
                 None => Err(format!("no command {n}; `run` without name lists them")),
                 Some(d) => {
-                    let (ready, sel, props) = crate::cmds::counts(world);
+                    let (ready, sel, props) = crate::cmds::counts_for(world, d.cmd);
                     if !crate::cmds::enabled(d.cmd, ready, sel, props) {
                         Err(format!("{n} needs {}", crate::cmds::need_text(d.need)))
                     } else if crate::ui::ui_command(world, d.cmd) {

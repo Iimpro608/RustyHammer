@@ -194,6 +194,13 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - «Проём» over a floor or ceiling cuts a hatch of the card's «Ширина» (across) and «Высота» (along), square to the slab; over a hole Delete fills it in. Whichever of wall and slab is nearer along the ray wins, so a hole can be picked while a wall shows through it;
   - ops `hole` (ent, at, w, h) and `remove_hole` (ent, idx); `info` lists each slab's holes;
   - check `scripts/checks/h6b_hole.py [1.0|1.5]`; vbsp++ on its map: exit 0, no problems, the ceiling with the stairwell is 4 brushes.
+- «Считать стеной»: in «Править» a click on a plain world brush puts «Простой брусок» on the card.
+  - A brush is adopted if it is a box with six faces, a level top and bottom, an upright rectangular plan, at most 128 thick, and taller than it is thick.
+  - a–b run through the middle of the long side. Its long faces give the outer material (right of a→b) and the inner one; its top gives the edge.
+  - Its foot stays where it was; its base is the ground at its middle when that lies between foot and top − 16.
+  - The brush is removed in the same undo step (`Plan.drop_solids`), and the new wall is picked.
+  - Ground, floors and anything lower than it is thick are not picked at all. Other refusals show the reason under a disabled button.
+  - op `adopt` (ent = solid id); `info.plain` = {solid, refused}; check `scripts/checks/h6c_adopt.py [1.0|1.5]`.
 
 ## Checks
 

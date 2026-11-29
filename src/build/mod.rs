@@ -217,6 +217,9 @@ pub struct BuildUi {
     pub sel: Option<edit::Sel>,
     pub egrab: Option<edit::EGrab>,
     pub ehandles: Vec<(String, Option<[f32; 2]>)>,
+    /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
+    pub plain: Option<(u64, Option<String>)>,
+    pub adopt: bool,
     sel_press: Option<Vec2>,
     rmb_press: Option<Vec2>,
     ghost_key: String,
@@ -279,6 +282,8 @@ impl Default for BuildUi {
             sel: None,
             egrab: None,
             ehandles: Vec::new(),
+            plain: None,
+            adopt: false,
             sel_press: None,
             rmb_press: None,
             ghost_key: String::new(),
@@ -294,7 +299,7 @@ impl BuildUi {
             self.ghost_key.clear();
             return true;
         }
-        self.draw.take().is_some() || self.sel.take().is_some()
+        self.draw.take().is_some() || self.sel.take().is_some() || self.plain.take().is_some()
     }
 
     /// What the card shows: the picked part's kind in «Править».
@@ -364,6 +369,7 @@ fn tidy(world: &mut World) {
         u.egrab = None;
         u.ghost_key.clear();
     }
+    u.plain = None;
 }
 
 fn draw_lines(mut g: Gizmos<GhostGizmos>, l: Res<GhostLines>, u: Option<Res<crate::ui::UiState>>) {
@@ -452,6 +458,8 @@ pub struct Plan {
     pub add: Vec<(Built, Vec<Vec<SideSpec>>)>,
     /// How many of `add` are neighbours redrawn for their joints.
     pub neighbours: usize,
+    /// Plain brushes the plan replaces («Считать стеной»).
+    pub drop_solids: Vec<u64>,
 }
 
 fn touches(w: &Wall, o: &Wall) -> bool {
@@ -557,7 +565,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
         out.push((b, sides));
     }
     let neighbours = out.len() - n_new;
-    Ok(Plan { remove, add: out, neighbours })
+    Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new() })
 }
 
 /// Writes a plan as one undo step. Returns the new entity ids.
@@ -574,6 +582,11 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
                         solids.push((*s, None, o.clone()));
                     }
                 }
+            }
+        }
+        for s in &p.drop_solids {
+            if let Some(o) = ed.doc.solid_owner(*s) {
+                solids.push((*s, None, o.clone()));
             }
         }
     }
@@ -871,6 +884,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
                 "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
                 "sel": u.sel.as_ref().map(|s| json!({"ent": s.ent, "room": s.room, "view": s.view.code(), "label": s.label})),
+                "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
                 "card": {"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h},
@@ -921,6 +935,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     u.draw = None;
                     u.sel = None;
                     u.egrab = None;
+                    u.plain = None;
                 }
             }
             Ok(json!({"kind": u.kind.code(), "height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h}))
@@ -1048,6 +1063,18 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let n = p.neighbours;
             commit(world, label, p)?;
             Ok(json!({"removed": e, "neighbours": n}))
+        }
+        "adopt" => {
+            let sid = r.ent.ok_or("ent")?;
+            let w = edit::as_wall(world, sid)?;
+            let mut p = plan(&world.resource::<BuiltCache>().parts, &[], vec![Built { part: Part::Wall(w), group: None }])?;
+            p.drop_solids = vec![sid];
+            let ents = commit(world, "Считать стеной", p)?;
+            world.resource_mut::<BuildUi>().plain = None;
+            if let Some(e) = ents.first() {
+                edit::select(world, *e, false)?;
+            }
+            Ok(json!({"ent": ents.first()}))
         }
         "select" => {
             match r.ent {

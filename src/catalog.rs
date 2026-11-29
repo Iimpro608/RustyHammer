@@ -100,6 +100,13 @@ pub struct Catalog {
     pub dir: PathBuf,
     cache_json: PathBuf,
     pub rendered: usize,
+    /// Cached PNGs are decoded on a worker: requests out, images back (None for a file that would not decode).
+    png_tx: mpsc::Sender<(String, PathBuf)>,
+    png_rx: Mutex<mpsc::Receiver<(String, Option<Image>)>>,
+    decoding: usize,
+    /// Thumbnails whose cached file was bad and are drawn again once; when each failed, so it can be tried later.
+    redraw: HashSet<String>,
+    failed_at: HashMap<String, Instant>,
     pub tags: HashMap<String, tagger::Auto>,
     pub tag_fix: HashMap<String, tagger::Fix>,
     /// The owner's Russian names for models.
@@ -158,6 +165,8 @@ struct Slot {
 
 pub const THUMB: u32 = 96;
 const SLOTS: usize = 8;
+/// A thumbnail that failed is asked for again after this long.
+const THUMB_RETRY: Duration = Duration::from_secs(120);
 
 /// Name for per-copy cache files: the map name plus a hash of the file's full path, so a test copy
 /// and the working copy never share an autosave or a picture.
@@ -219,6 +228,19 @@ impl Catalog {
         let _ = std::fs::create_dir_all(dir.join("thumbs"));
         let cache_json = dir.join("catalog.json");
         let (tx, rx) = mpsc::channel();
+        let (png_tx, jobs) = mpsc::channel::<(String, PathBuf)>();
+        let (done, png_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (key, file) in jobs {
+                let img = load_png(&file);
+                if img.is_none() {
+                    let _ = std::fs::remove_file(&file);
+                }
+                if done.send((key, img)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut c = Catalog {
             state: LoadState::Failed(String::new()),
             items: Vec::new(),
@@ -240,6 +262,11 @@ impl Catalog {
             first_build: false,
             cache_json,
             rendered: 0,
+            png_tx,
+            png_rx: Mutex::new(png_rx),
+            decoding: 0,
+            redraw: HashSet::new(),
+            failed_at: HashMap::new(),
             tags: HashMap::new(),
             tag_fix: HashMap::new(),
             names: HashMap::new(),
@@ -547,6 +574,15 @@ impl Catalog {
     pub fn thumb(&mut self, path: &str) -> Option<Handle<Image>> {
         match self.thumbs.get(path) {
             Some(ThumbState::Ready(h)) => Some(h.clone()),
+            // a model that would not draw may draw later (pipelines, a pack mounted since): try it again
+            Some(ThumbState::Failed) if self.failed_at.get(path).is_some_and(|t| t.elapsed() > THUMB_RETRY) => {
+                self.failed_at.remove(path);
+                self.attempts.remove(path);
+                self.redraw.remove(path);
+                self.thumbs.insert(path.to_string(), ThumbState::Waiting);
+                self.queue.push_back(path.to_string());
+                None
+            }
             Some(_) => None,
             None => {
                 self.thumbs.insert(path.to_string(), ThumbState::Waiting);
@@ -561,7 +597,12 @@ impl Catalog {
     }
 
     pub fn pending_thumbs(&self) -> usize {
-        self.queue.len() + self.slots.iter().filter(|s| s.is_some()).count()
+        self.queue.len() + self.decoding + self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn fail_thumb(&mut self, path: String) {
+        self.failed_at.insert(path.clone(), Instant::now());
+        self.thumbs.insert(path, ThumbState::Failed);
     }
 }
 
@@ -607,6 +648,23 @@ pub fn thumb_driver(world: &mut World) {
             cat.loading.remove(&p);
         }
     }
+    let decoded: Vec<(String, Option<Image>)> = {
+        let cat = world.resource::<Catalog>();
+        cat.png_rx.lock().unwrap().try_iter().collect()
+    };
+    for (path, img) in decoded {
+        let h = img.map(|i| world.resource_mut::<Assets<Image>>().add(i));
+        let mut cat = world.resource_mut::<Catalog>();
+        cat.decoding = cat.decoding.saturating_sub(1);
+        match h {
+            Some(h) => {
+                cat.thumbs.insert(path, ThumbState::Ready(h));
+            }
+            // the worker removed the bad file: draw the model again, once
+            None if cat.redraw.insert(path.clone()) => cat.queue.push_back(path),
+            None => cat.fail_thumb(path),
+        }
+    }
 
     for k in 0..SLOTS {
         let slot = world.resource_mut::<Catalog>().slots[k].take();
@@ -643,6 +701,8 @@ pub fn thumb_driver(world: &mut World) {
                     }
                 }
                 let done = got.is_some();
+                // still blank after the retries: no picture rather than an empty one, asked for again later
+                let blank = got == Some(true);
                 if done || s.frames > 600 {
                     world.entity_mut(s.cam).despawn();
                     world.entity_mut(s.root).despawn();
@@ -651,10 +711,16 @@ pub fn thumb_driver(world: &mut World) {
                     if !busy {
                         world.resource_mut::<Lib>().models.remove(&model);
                     }
+                    if blank {
+                        let _ = std::fs::remove_file(&s.file);
+                    }
                     let mut cat = world.resource_mut::<Catalog>();
-                    cat.rendered += done as usize;
-                    let st = if done { ThumbState::Ready(s.image.clone()) } else { ThumbState::Failed };
-                    cat.thumbs.insert(s.path.clone(), st);
+                    if done && !blank {
+                        cat.rendered += 1;
+                        cat.thumbs.insert(s.path.clone(), ThumbState::Ready(s.image.clone()));
+                    } else {
+                        cat.fail_thumb(s.path.clone());
+                    }
                 } else {
                     world.resource_mut::<Catalog>().slots[k] = Some(s);
                 }
@@ -694,11 +760,12 @@ fn start_slot(world: &mut World, k: usize) {
     };
     let Some((path, file, cached)) = next else { return };
     if cached {
-        let st = match load_png(&file) {
-            Some(img) => ThumbState::Ready(world.resource_mut::<Assets<Image>>().add(img)),
-            None => ThumbState::Failed,
-        };
-        world.resource_mut::<Catalog>().thumbs.insert(path, st);
+        let mut cat = world.resource_mut::<Catalog>();
+        if cat.png_tx.send((path.clone(), file)).is_ok() {
+            cat.decoding += 1;
+        } else {
+            cat.fail_thumb(path);
+        }
         return;
     }
     let model = thumb_key(&path).0.to_string();

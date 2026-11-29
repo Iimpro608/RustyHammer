@@ -425,6 +425,60 @@ pub fn key(text: &str) -> SolidKey {
     }
 }
 
+/// An axis-aligned block between two Source corners, as Hammer writes one: planes wound so the normal faces
+/// out, world-aligned texture axes at 0.25 scale. Ids come from `fresh`: the solid first, then its six sides.
+pub fn box_solid(lo: V3, hi: V3, material: &str, mut fresh: impl FnMut() -> u64) -> String {
+    let (x0, y0, z0) = (lo[0].min(hi[0]), lo[1].min(hi[1]), lo[2].min(hi[2]));
+    let (x1, y1, z1) = (lo[0].max(hi[0]), lo[1].max(hi[1]), lo[2].max(hi[2]));
+    let p = |x: f64, y: f64, z: f64| format!("({} {} {})", fmt(x, 3), fmt(y, 3), fmt(z, 3));
+    let floor = ("[1 0 0 0] 0.25", "[0 -1 0 0] 0.25");
+    let side_x = ("[0 1 0 0] 0.25", "[0 0 -1 0] 0.25");
+    let side_y = ("[1 0 0 0] 0.25", "[0 0 -1 0] 0.25");
+    let faces = [
+        (format!("{} {} {}", p(x0, y1, z1), p(x1, y1, z1), p(x1, y0, z1)), floor),
+        (format!("{} {} {}", p(x0, y0, z0), p(x1, y0, z0), p(x1, y1, z0)), floor),
+        (format!("{} {} {}", p(x0, y1, z1), p(x0, y0, z1), p(x0, y0, z0)), side_x),
+        (format!("{} {} {}", p(x1, y1, z0), p(x1, y0, z0), p(x1, y0, z1)), side_x),
+        (format!("{} {} {}", p(x1, y1, z1), p(x0, y1, z1), p(x0, y1, z0)), side_y),
+        (format!("{} {} {}", p(x1, y0, z0), p(x0, y0, z0), p(x0, y0, z1)), side_y),
+    ];
+    let mut t = format!("\tsolid\n\t{{\n\t\t\"id\" \"{}\"\n", fresh());
+    for (plane, (u, v)) in faces {
+        t += &format!(
+            "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"{plane}\"\n\t\t\t\"material\" \"{material}\"\n\t\t\t\"uaxis\" \"{u}\"\n\t\t\t\"vaxis\" \"{v}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}\n",
+            fresh()
+        );
+    }
+    t += "\t\teditor\n\t\t{\n\t\t\t\"color\" \"0 180 0\"\n\t\t\t\"visgroupshown\" \"1\"\n\t\t\t\"visgroupautoshown\" \"1\"\n\t\t}\n\t}\n";
+    t
+}
+
+/// The solid's own id: the first `"id"` line of the text.
+pub fn key_id(text: &str) -> Option<u64> {
+    text.lines().find_map(|l| kv_parts(l).filter(|p| p.1 == "id").and_then(|p| p.2.parse().ok()))
+}
+
+/// The solid with side `side` pushed `dist` units along its outward normal (negative pulls it in). None when
+/// the side has no face, or when afterwards any side would lose its face: the block would turn inside out or
+/// another side would be cut away.
+pub fn move_face(text: &str, side: usize, dist: f64) -> Option<String> {
+    let solid = parse(text)?;
+    let (faces, _) = crate::brush::solid_faces(&solid);
+    let n = faces.iter().find(|f| f.side_index == side)?.normal;
+    let sides = side_kvs(text);
+    let plane = sides.get(side)?.iter().find(|(k, _)| k == "plane")?.1.clone();
+    let pts = plane_points(&format!("\"plane\" \"{plane}\""));
+    if pts.len() != 3 {
+        return None;
+    }
+    let moved: Vec<String> = pts.iter().map(|p| format!("({} {} {})", fmt(p[0] + n[0] * dist, 3), fmt(p[1] + n[1] * dist, 3), fmt(p[2] + n[2] * dist, 3))).collect();
+    let out = set_side(text, side, &[("plane", moved.join(" "))]);
+    let after = parse(&out)?;
+    let (faces, _) = crate::brush::solid_faces(&after);
+    let whole = (0..sides.len()).all(|i| faces.iter().any(|f| f.side_index == i && f.verts.len() >= 3));
+    whole.then_some(out)
+}
+
 pub fn has_disp(text: &str) -> bool {
     text.lines().any(|l| l.trim() == "dispinfo")
 }
@@ -472,6 +526,43 @@ mod tests {
     use super::*;
 
     const S: &str = "\tsolid\n\t{\n\t\t\"id\" \"16360\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"16361\"\n\t\t\t\"plane\" \"(-8948 11738 636) (-8780 11738 636) (-8804.504 11850 636)\"\n\t\t\t\"material\" \"TOOLS/TOOLSNODRAW\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t\t\"rotation\" \"0\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"16362\"\n\t\t\t\"plane\" \"(-8948 11850 600) (-8780 11850 600) (-8780.005 11738 600)\"\n\t\t\t\"material\" \"Wood/WoodWall009a\"\n\t\t\t\"uaxis\" \"[1 0 0 12.5] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 -3] 0.25\"\n\t\t\t\"rotation\" \"0\"\n\t\t}\n\t}\n";
+
+    #[test]
+    fn box_solid_closes() {
+        let mut n = 100;
+        let t = box_solid([0.0, 0.0, 0.0], [64.0, 32.0, 16.0], "DEV/DEV_MEASUREGENERIC01B", || {
+            n += 1;
+            n
+        });
+        assert_eq!(key_id(&t), Some(101));
+        let planes: Vec<Vec<V3>> = t.lines().filter(|l| l.contains("\"plane\"")).map(plane_points).collect();
+        assert_eq!(planes.len(), 6);
+        // every plane meets the other five at real corners of the block, so all planes face out
+        let size = [64.0, 32.0, 16.0];
+        let corners = corner_points(&planes);
+        assert_eq!(corners.len(), 6);
+        for p in corners.iter().flatten() {
+            assert!((0..3).all(|k| p[k].abs() < 1e-9 || (p[k] - size[k]).abs() < 1e-9), "{corners:?}");
+        }
+        assert!(parse(&t).is_some());
+    }
+
+    #[test]
+    fn move_face_keeps_a_closed_block() {
+        let mut n = 0;
+        let t = box_solid([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "DEV/DEV_MEASUREGENERIC01B", || {
+            n += 1;
+            n
+        });
+        // side 0 is the top: up by 32
+        let up = move_face(&t, 0, 32.0).expect("taller");
+        assert!(up.contains("(0 64 96) (64 64 96) (64 0 96)"), "{up}");
+        // pulled down past the bottom, the block would turn inside out
+        assert!(move_face(&t, 0, -64.0).is_none());
+        assert!(move_face(&t, 0, -80.0).is_none());
+        assert!(move_face(&t, 0, -63.0).is_some());
+        assert!(move_face(&t, 9, 8.0).is_none());
+    }
 
     // values from owner_edits.py on the same text
     #[test]

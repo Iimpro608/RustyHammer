@@ -91,5 +91,22 @@ Mean |log ratio| 0.126 → 0.067.
 - Not light: the game draws the fire particles and detail grass, the editor does not.
 - Sheets: `<WF_SB>/capture_1129/cmp_*.jpg`, numbers in `report.json` (`report_srgb.json` before).
 
-## Where to resume
-Static props in LDR: the dark box in hamlet_house_in (vertex lighting of props, `lineartovertex`).
+## «Заселить», 2026-11-30
+`src/populate.rs`, card in `ui/foliage.rs`, check `scripts/checks/populate.py` (input at 1.0 and 1.5).
+- Recipes Лес с опушкой / Редколесье / Каменистый склон / Берег / Луг / свой рецепт (rows: set, layout
+  группами / по краю / вразброс, density, rule chips). Area: dragged rectangle, selected ground, whole map.
+- Plan on its own thread from a ground snapshot, deterministic by seed; keeps off things, water, buildings
+  and painted paths (path side of a blend read from `$surfaceprop`/`$surfaceprop2`, then texture names).
+- Preview rings by row, count line against 16 384, «Другой вариант», density 0.25–3×.
+- «Применить» lays in portions (96 a frame, 8 ms) joined into one undo step by a shared stroke id; a map
+  change meanwhile stops it with the count laid. Over the limit: refused with the reason.
+- Measured: whole map 6 292 things, planner 0.1–0.25 s, laid in 2.2 s with frames as idle; undo byte-exact;
+  owner_edits replay 0 differences; vbsp++ cut with all props in sprp.
+
+## Status at 03:20, 2026-11-30
+- Done and handed to wf-merge: «Заселить» (09e9d6a, efc1e1a), dark rooms (e39b47b), merges of main.
+- In progress: nothing open.
+- Next step: static props in LDR. In hamlet_house_in one box is black in the game and lit in the editor.
+  Static props get per-vertex light through `lineartovertex` (pow 1/2.2 × 0.5, mathlib
+  color_conversion.cpp); compare `prop_light` in wf.wgsl against that with the same four-variant capture
+  (`<WF_SB>/lit2/variants.ps1` pattern, game frames in `capture_1129/game`, no new game run needed).

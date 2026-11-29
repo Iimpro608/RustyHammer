@@ -9,6 +9,7 @@ use crate::actions::{Action, Actions};
 use crate::editor::Editor;
 use crate::ui::theme::{self, ACCENT, LINE, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT};
 use crate::world::{self, AFTER_LIGHT, AT_ONCE, FROM_FILE, GAME_ONLY, PRESETS, WorldReq, WorldUi};
+use crate::zones;
 
 /// One Source unit in metres, for the plain distances under the fog sliders.
 const METRE: f32 = 0.019;
@@ -216,12 +217,176 @@ fn add_button(ui: &mut egui::Ui, mark: &str, text: &str, tip: &str) -> bool {
     r.on_hover_text(tip).clicked()
 }
 
+
+fn play_button(ui: &mut egui::Ui, mark: &str, playing: bool) -> bool {
+    let r = ui.add_sized([30.0, 24.0], egui::Button::new(if playing { "■" } else { "▶" }).selected(playing));
+    theme::mark(ui.ctx(), mark, r.rect);
+    r.on_hover_text(if playing { "Остановить" } else { "Послушать, как это звучит в игре" }).clicked()
+}
+
+/// «Звуки места»: the zones of the soundscapes, what each plays, adding and taking away.
+fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<WorldReq>) {
+    heading(ui, "Звуки места", AT_ONCE);
+    let zs = zones::list(cx.ed);
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for z in &zs {
+        match kinds.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&z.name)) {
+            Some(k) => k.1 += 1,
+            None => kinds.push((z.name.clone(), 1)),
+        }
+    }
+    kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    ui.label(theme::dim(format!("Фон по местам: ветер, река, склеп. На карте {} зон, {} видов", zs.len(), kinds.len())));
+    let listening = cx.listen.and_then(|l| l.previewing()).map(str::to_string);
+
+    let mut on = w.zones_on;
+    let r = ui.checkbox(&mut on, "Показать зоны на карте");
+    theme::mark(ui.ctx(), "world:zones", r.rect);
+    if r.on_hover_text("Каждая зона — шар своего цвета вокруг места, откуда звучит; на виде сверху — круг").changed() {
+        reqs.push(WorldReq { op: "zones".into(), on: Some(on), ..Default::default() });
+    }
+    let holes = cx.listen.is_some_and(|l| l.holes_on());
+    let mut h = holes;
+    let r = ui.checkbox(&mut h, "Дыры: где тихо и где спорят");
+    theme::mark(ui.ctx(), "world:holes", r.rect);
+    if r.on_hover_text("По местам, куда может дойти игрок: красное — ни одна зона не берёт, жёлтое — спорят несколько").changed() {
+        reqs.push(WorldReq { op: "holes".into(), on: Some(h), ..Default::default() });
+    }
+    if holes {
+        let line = match cx.listen.and_then(|l| l.holes()) {
+            _ if cx.listen.is_some_and(|l| l.holes_busy()) => "считаю, где тихо…".to_string(),
+            Some((g, c)) => format!("Тихих мест: {} клеток, спорных: {} (клетка 10×10 м)", g.len(), c.len()),
+            None => "считаю, где тихо…".to_string(),
+        };
+        let r = ui.label(theme::faint(line));
+        theme::mark(ui.ctx(), "world:holes_line", r.rect);
+    }
+
+    // the kinds on the map, each to listen to
+    for (name, n) in &kinds {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 5.0, zones::c32(name));
+            let playing = listening.as_deref() == Some(name.as_str());
+            if play_button(ui, &format!("world:play:{name}"), playing) {
+                reqs.push(WorldReq { op: "listen".into(), scape: (!playing).then(|| name.clone()), ..Default::default() });
+            }
+            ui.label(egui::RichText::new(zones::title(name)).color(TEXT)).on_hover_text(name.as_str());
+            ui.label(theme::faint(format!("{n}")));
+        });
+    }
+
+    if w.zones_on {
+        ui.add_space(4.0);
+        let picked = zones::selected(cx.ed, cx.sel).and_then(|id| zs.iter().find(|z| z.id == id));
+        match picked {
+            None => {
+                ui.label(theme::dim("Щёлкните по зоне на карте или на виде сверху, чтобы её выбрать"));
+            }
+            Some(z) => {
+                egui::Frame::new().fill(SURFACE).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 6.0, zones::c32(&z.name));
+                        ui.label(egui::RichText::new("Выбранная зона").strong().color(TEXT));
+                    });
+                    ui.horizontal(|ui| {
+                        let playing = listening.as_deref() == Some(z.name.as_str());
+                        if play_button(ui, "world:zone_play", playing) {
+                            reqs.push(WorldReq { op: "listen".into(), scape: (!playing).then(|| z.name.clone()), ..Default::default() });
+                        }
+                        ui.label(egui::RichText::new(zones::title(&z.name)).size(14.0).color(TEXT)).on_hover_text(z.name.as_str());
+                    });
+                    ui.label(egui::RichText::new("Что здесь слышно").color(TEXT_DIM));
+                    let mut pick = |ui: &mut egui::Ui, n: &str| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 4.0, zones::c32(n));
+                            let r = ui.selectable_label(n.eq_ignore_ascii_case(&z.name), zones::title(n));
+                            theme::mark(ui.ctx(), format!("world:kind:{n}"), r.rect);
+                            if r.on_hover_text(n).clicked() && !n.eq_ignore_ascii_case(&z.name) {
+                                reqs.push(WorldReq { op: "zone_kind".into(), id: Some(z.id), scape: Some(n.to_string()), ..Default::default() });
+                            }
+                        });
+                    };
+                    let (own, rest): (Vec<&String>, Vec<&String>) = cx.names.iter().partition(|n| zones::KINDS.iter().any(|(k, _)| k.eq_ignore_ascii_case(n)));
+                    for n in &own {
+                        pick(ui, n);
+                    }
+                    if !rest.is_empty() {
+                        let r = egui::CollapsingHeader::new(format!("Другие звуки игры ({})", rest.len())).id_salt("world_zone_more").show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("world_zone_more_list").max_height(220.0).show(ui, |ui| {
+                                for n in &rest {
+                                    pick(ui, n);
+                                }
+                            });
+                        });
+                        theme::mark(ui.ctx(), "world:zone_more", r.header_response.rect);
+                    }
+                    let mut all = z.radius < 0.0;
+                    let r = ui.checkbox(&mut all, "Слышно везде, откуда видно");
+                    theme::mark(ui.ctx(), "world:zone_all", r.rect);
+                    if r.on_hover_text("Без края: берёт верх, где ни одна ближняя зона не достаёт").changed() {
+                        reqs.push(WorldReq { op: "zone_radius".into(), id: Some(z.id), radius: Some(if all { -1.0 } else { zones::NEW_RADIUS }), ..Default::default() });
+                    }
+                    if !all {
+                        let mut v = z.radius;
+                        let r = slider(ui, "zone_radius", "Насколько далеко слышно", &mut v, 128.0..=6000.0, "рядом", "далеко", true);
+                        if r.changed() {
+                            let s = w.stroke_for("zone_radius", r.drag_started());
+                            reqs.push(WorldReq { op: "zone_radius".into(), id: Some(z.id), radius: Some(v), stroke: Some(s), ..Default::default() });
+                        }
+                        ui.label(theme::faint(format!("до {} м от места", (z.radius * METRE).round())));
+                    }
+                    let r = ui.add_sized([ui.available_width().min(200.0), 28.0], egui::Button::new("Убрать эту зону"));
+                    theme::mark(ui.ctx(), "world:zone_remove", r.rect);
+                    if r.clicked() {
+                        reqs.push(WorldReq { op: "zone_remove".into(), id: Some(z.id), ..Default::default() });
+                    }
+                });
+            }
+        }
+        ui.add_space(4.0);
+        let new_kind = w.zone_kind.clone().or_else(|| picked.map(|z| z.name.clone())).unwrap_or_else(|| zones::KINDS[0].0.to_string());
+        let r = ui.add_sized([ui.available_width().min(260.0), 30.0], egui::Button::new(if w.zone_add { "Отменить: не ставить зону" } else { "Добавить зону…" }).selected(w.zone_add));
+        theme::mark(ui.ctx(), "world:zone_add", r.rect);
+        if r.on_hover_text("Следующий щелчок по земле ставит туда новую зону").clicked() {
+            reqs.push(WorldReq { op: "zone_arm".into(), on: Some(!w.zone_add), scape: Some(new_kind.clone()), ..Default::default() });
+        }
+        if w.zone_add {
+            ui.label(egui::RichText::new(format!("Щёлкните по земле — там встанет «{}»", zones::title(&new_kind))).color(ACCENT));
+        }
+    }
+}
+
+/// What «Звуки места» reads besides the panel state.
+pub struct SoundCx<'a> {
+    pub ed: &'a Editor,
+    pub sel: &'a crate::editor::Selection,
+    pub listen: Option<&'a crate::listen::Listen>,
+    /// Every soundscape the content knows, the map's own first.
+    pub names: Vec<String>,
+}
+
+pub fn scape_names(sounds: &mut crate::sound::Sounds, lib: Option<&crate::assets::Lib>) -> Vec<String> {
+    let mut v = lib.map(|l| sounds.scape_names(&l.vfs)).unwrap_or_default();
+    let own = |n: &String| zones::KINDS.iter().position(|(k, _)| k.eq_ignore_ascii_case(n)).unwrap_or(usize::MAX);
+    v.sort_by(|a, b| own(a).cmp(&own(b)).then(a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())));
+    v
+}
+
 /// The «Мир» tab of the right panel.
-pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Option<&crate::assets::Lib>, actions: &mut Actions) {
+#[allow(clippy::too_many_arguments)]
+pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Option<&crate::assets::Lib>, actions: &mut Actions, sel: &crate::editor::Selection, snd: &mut crate::sound::Sounds, listen: Option<&crate::listen::Listen>) {
     let Some(ed) = ed else {
         ui.label(theme::dim("Откройте карту — здесь будут её ночь, луна, туман и небо"));
         return;
     };
+    if w.scape_names.is_none() && lib.is_some() {
+        w.scape_names = Some(scape_names(snd, lib));
+    }
+    let mut scx = SoundCx { ed, sel, listen, names: w.scape_names.clone().unwrap_or_default() };
     let ctx = ui.ctx().clone();
     let info = world::info_of(ed, w.overview.is_some(), true);
     let sky = info["sky"].as_str().map(str::to_string);
@@ -510,8 +675,11 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
         }
 
         theme::rule(ui);
+        sounds(ui, w, &mut scx, &mut reqs);
+
+        theme::rule(ui);
         theme::section(ui, "Что ещё есть на карте");
-        for code in ["shadow", "eye", "sound"] {
+        for code in ["shadow", "eye"] {
             let p = part(code);
             let present = p["present"] == true;
             ui.horizontal(|ui| {
@@ -522,11 +690,7 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
                     ui.painter().circle_stroke(r.center(), 4.0, Stroke::new(1.0, TEXT_FAINT));
                 }
                 let title = p["title"].as_str().unwrap_or(code);
-                let extra = match code {
-                    "sound" if present => format!(" — {} мест, {} видов", p["count"], p["kinds"].as_object().map(|o| o.len()).unwrap_or(0)),
-                    _ if !present => " — нет".to_string(),
-                    _ => String::new(),
-                };
+                let extra = if present { String::new() } else { " — нет".to_string() };
                 ui.label(egui::RichText::new(format!("{title}{extra}")).color(if present { TEXT } else { TEXT_DIM }));
             });
             ui.indent(code, |ui| {

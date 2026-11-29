@@ -122,6 +122,7 @@ impl Handles {
             "pivot": self.shape.as_ref().map(|s| to_source(s.pivot)),
             "centre": self.shape.as_ref().map(|s| v(s.centre)),
             "tips": self.shape.as_ref().map(|s| s.tips.iter().map(|t| t.map(v)).collect::<Vec<_>>()),
+            "z_from": self.shape.as_ref().map(|s| s.z_from),
             "planes": self.shape.as_ref().map(|s| s.planes.iter().map(|q| q.map(|q| v((q[0] + q[1] + q[2] + q[3]) / 4.0))).collect::<Vec<_>>()),
             "ring": self.shape.as_ref().filter(|s| !s.ring.is_empty()).map(|s| s.ring.iter().step_by(8).map(|p| v(*p)).collect::<Vec<_>>()),
         })
@@ -141,6 +142,9 @@ pub struct Shape {
     pub unit: f32,
     /// The Z arrow points straight up the screen because the real one points at the eye (seen from above).
     pub z_on_screen: bool,
+    /// Share of the Z arrow's length covered by the selected thing on screen; the arrow is drawn and
+    /// taken only past it, the part over the thing belongs to the thing.
+    pub z_from: f32,
 }
 
 pub struct Drag {
@@ -208,7 +212,7 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     // world units for one window pixel at the pivot
     let unit = 1.0 / px;
     let k = zoom * unit;
-    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new(), unit, z_on_screen: false };
+    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new(), unit, z_on_screen: false, z_from: 0.22 };
     if rotate {
         let r = RING * k;
         s.ring = (0..=64).filter_map(|i| {
@@ -276,7 +280,50 @@ fn in_quad(p: Vec2, q: &[Vec2; 4]) -> bool {
 
 /// Where an arrow's grab area starts and ends on screen.
 fn arrow_span(s: &Shape, t: Vec2, k: f32) -> (Vec2, Vec2) {
-    (s.centre + (t - s.centre) * 0.22, t + (t - s.centre).normalize_or_zero() * 8.0 * k)
+    let from = if Some(t) == s.tips[2] { s.z_from } else { 0.22 };
+    (s.centre + (t - s.centre) * from, t + (t - s.centre).normalize_or_zero() * 8.0 * k)
+}
+
+/// Lengthens the Z arrow past the selected things as seen on screen, so a clear part of it always sticks
+/// out of a tall or near thing to lift it by.
+fn clear_z(world: &World, s: &mut Shape, cam: &Camera, gt: &GlobalTransform, k: f32) {
+    let Some(t) = s.tips[2] else { return };
+    let dir = (t - s.centre).normalize_or_zero();
+    let len = (t - s.centre).length();
+    let fwd = gt.forward().as_vec3();
+    let ents = world.resource::<Ents>();
+    let mut reach = 0.0f32;
+    for id in world.resource::<Selection>().ids.iter().take(64) {
+        let Some(p) = ents.pick.get(id) else { continue };
+        for i in 0..8 {
+            let v = Vec3::new(if i & 1 == 0 { p.lo.x } else { p.hi.x }, if i & 2 == 0 { p.lo.y } else { p.hi.y }, if i & 4 == 0 { p.lo.z } else { p.hi.z });
+            if (v - gt.translation()).dot(fwd) <= 1.0 {
+                continue;
+            }
+            if let Ok(q) = cam.world_to_viewport(gt, v) {
+                reach = reach.max((q - s.centre).dot(dir));
+            }
+        }
+    }
+    if reach <= 0.22 * len {
+        return;
+    }
+    // at least half an arrow sticks out past the thing, inside the view; when that does not fit (a tree
+    // filling the screen) the arrow keeps its length and wins over the thing along all of it
+    let full = len.max(reach + 0.5 * ARM * k);
+    let room = {
+        let u = world.resource::<UiState>();
+        u.view_rect.map(|r| {
+            let (min, max) = (Vec2::new(r.min.x, r.min.y) * u.zoom, Vec2::new(r.max.x, r.max.y) * u.zoom);
+            let along = |c: f32, d: f32, lo: f32, hi: f32| if d > 1e-4 { (hi - c) / d } else if d < -1e-4 { (lo - c) / d } else { f32::MAX };
+            along(s.centre.x, dir.x, min.x, max.x).min(along(s.centre.y, dir.y, min.y, max.y)) - 24.0 * u.zoom
+        })
+    };
+    if room.is_some_and(|room| full > room) {
+        return;
+    }
+    s.tips[2] = Some(s.centre + dir * full);
+    s.z_from = (reach / full).clamp(0.22, 0.9);
 }
 
 fn quad_dist(p: Vec2, q: &[Vec2; 4]) -> f32 {
@@ -398,7 +445,10 @@ pub fn update(world: &mut World) {
         }
         let piv = world.resource::<UiState>().hd.drag.as_ref().map(|d| d.pivot + d.t);
         let s = match (piv.or_else(|| pivot(world)), cam.as_ref()) {
-            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k).map(|mut s| {
+                clear_z(world, &mut s, c, gt, k);
+                s
+            }),
             _ => None,
         };
         world.resource_mut::<UiState>().hd.shape = s;
@@ -407,7 +457,12 @@ pub fn update(world: &mut World) {
 
     let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
     let s = match (on.then(|| pivot(world)).flatten(), cam.as_ref()) {
-        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k).map(|mut s| {
+            if crate::brushes::handle_pivot(world).is_none() {
+                clear_z(world, &mut s, c, gt, k);
+            }
+            s
+        }),
         _ => None,
     };
     let mut hover = match (&s, pointer, over_ui) {
@@ -416,13 +471,12 @@ pub fn update(world: &mut World) {
     };
     // An arrow drawn across the selected thing gives way to the thing: a press on its body drags it over
     // the ground. The outer part of the arrow, by the tip, stays the arrow.
-    // The Z arrow gives way only next to the centre: from mid-shaft on it is the one way up.
-    if let (Some(part @ (Part::X | Part::Y | Part::Z)), Some(s), Some(p), Some(r)) = (hover, &s, pointer, ray) {
+    // The Z arrow is taken only past the thing (clear_z), so it never gives way.
+    if let (Some(part @ (Part::X | Part::Y)), Some(s), Some(p), Some(r)) = (hover, &s, pointer, ray) {
         let i = AXES.iter().position(|a| *a == part).unwrap();
         if let Some(t) = s.tips[i] {
             let along = (p - s.centre).dot(t - s.centre) / (t - s.centre).length_squared().max(1.0);
-            let held = if part == Part::Z { 0.4 } else { 0.72 };
-            let by_tip = along > held || p.distance(t) <= TIP_GRAB * k;
+            let by_tip = along > 0.72 || p.distance(t) <= TIP_GRAB * k;
             if !by_tip && crate::brushes::handle_pivot(world).is_none() {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 if under.is_some_and(|id| world.resource::<Selection>().ids.contains(&id)) {
@@ -845,7 +899,13 @@ pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) 
             let col = if on { lighten(COL[i]) } else { COL[i] };
             let w = if on { 8.0 } else { 4.5 } * sz;
             let cone = 17.0 * sz;
-            let from = c + dir * (CENTRE + 3.0) * sz;
+            let mut from = c + dir * (CENTRE + 3.0) * sz;
+            if i == 2 && s.z_from > 0.23 {
+                // over the thing only a thin lead; the arrow proper starts past it
+                let start = c + (tip - c) * s.z_from;
+                painter.line_segment([from, start], Stroke::new(1.5 * sz, col.gamma_multiply(0.7)));
+                from = start;
+            }
             let base = tip - dir * cone;
             if on {
                 // a soft wide glow so the grabbed arrow cannot be mistaken
@@ -949,6 +1009,7 @@ mod tests {
             ring: Vec::new(),
             unit: 1.0,
             z_on_screen: false,
+            z_from: 0.22,
         }
     }
 

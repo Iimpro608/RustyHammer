@@ -30,14 +30,6 @@ pub fn can_apply(b: &Brushes, st: &Stale) -> bool {
     !st.sides.is_empty() && target(b, st).is_some()
 }
 
-fn kv(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim();
-    let t = t.strip_prefix('"')?;
-    let (k, rest) = t.split_once('"')?;
-    let v = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
-    Some((k, v))
-}
-
 /// Material and plane points to 0.01, as owner_edits.side_ref writes them.
 fn side_ref(material: &str, plane: &str) -> (String, String) {
     let nums: Vec<String> = plane
@@ -49,7 +41,7 @@ fn side_ref(material: &str, plane: &str) -> (String, String) {
     (material.to_uppercase(), nums.join(","))
 }
 
-fn render(name: &str, rec: &Value, depth: usize, nl: &str, out: &mut String) -> Option<()> {
+pub fn render(name: &str, rec: &Value, depth: usize, nl: &str, out: &mut String) -> Option<()> {
     let t = "\t".repeat(depth);
     out.push_str(&format!("{t}{name}{nl}{t}{{{nl}"));
     for p in rec.get("kv")?.as_array()? {
@@ -62,67 +54,10 @@ fn render(name: &str, rec: &Value, depth: usize, nl: &str, out: &mut String) -> 
     Some(())
 }
 
-/// A side of the brush text: its material, plane and the line span of its dispinfo block.
-struct Side {
-    material: String,
-    plane: String,
-    disp: Option<(usize, usize)>,
-    power: Option<String>,
-}
-
-fn sides(lines: &[&str]) -> Vec<Side> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].trim() != "side" {
-            i += 1;
-            continue;
-        }
-        let mut s = Side { material: String::new(), plane: String::new(), disp: None, power: None };
-        let mut depth = 0i32;
-        let mut j = i + 1;
-        let mut disp_at = None;
-        while j < lines.len() {
-            let l = lines[j].trim();
-            if l == "{" {
-                depth += 1;
-            } else if l == "}" {
-                depth -= 1;
-                if depth == 1 {
-                    if let Some(a) = disp_at.take() {
-                        s.disp = Some((a, j));
-                    }
-                }
-                if depth == 0 {
-                    break;
-                }
-            } else if depth == 1 {
-                if l == "dispinfo" {
-                    disp_at = Some(j);
-                } else if let Some((k, v)) = kv(l) {
-                    match k {
-                        "material" => s.material = v.to_string(),
-                        "plane" => s.plane = v.to_string(),
-                        _ => {}
-                    }
-                }
-            } else if depth == 2 && disp_at.is_some() {
-                if let Some(("power", v)) = kv(l) {
-                    s.power = Some(v.to_string());
-                }
-            }
-            j += 1;
-        }
-        out.push(s);
-        i = j + 1;
-    }
-    out
-}
-
 /// The brush text with the record's dispinfo blocks laid in, and how many sides took one.
 fn lay(text: &str, rec_sides: &[Value], nl: &str) -> Result<(String, usize), String> {
     let lines: Vec<&str> = text.split(nl).collect();
-    let found = sides(&lines);
+    let found = crate::disp_make::side_spans(&lines);
     let mut repl: Vec<(usize, usize, String)> = Vec::new();
     for rs in rec_sides {
         let want = rs.get("side").ok_or("record side")?;

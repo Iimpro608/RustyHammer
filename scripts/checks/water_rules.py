@@ -11,8 +11,7 @@ GAME = 'C:/Program Files (x86)/Steam/steamapps/common/GarrysMod/garrysmod'
 sys.path.insert(0, 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/gen')
 from sites.pipeline import search_dirs
 
-out = sys.argv[1]
-os.makedirs(out, exist_ok=True)
+out = '.'
 WATER, NODRAW, SKY, GROUND = 'WIDOWSFIELD/RIVER_WATER', 'TOOLS/TOOLSNODRAW', 'TOOLS/TOOLSSKYBOX', 'WIDOWSFIELD/FIELD_G'
 nid = [1]
 
@@ -75,29 +74,32 @@ def vmf(name, solids, start=(0, 0, 64)):
     return p[:-4]
 
 
-ROOM = ((-1024, -512, -256), (1024, 512, 512))
-maps = {}
-# two pools 64 apart in level, both in sight of the start
-maps['w2'] = vmf('w2', hull(*ROOM) + ground_with_pits([(-768, -256, -256, 256, -192), (256, -256, 768, 256, -192)])
-                 + [water((-768, -256, -192), (-256, 256, -96)), water((256, -256, -192), (768, 256, -32))])
-# a pool whose box runs out through the east wall of the hull into the void
-maps['wv'] = vmf('wv', hull(*ROOM) + ground_with_pits([(512, -256, 1024, 256, -192)])
-                 + [water((512, -256, -192), (1200, 256, -32))])
-# a pool whose top stands 48 over the ground on its west side: an open edge
-maps['wo'] = vmf('wo', hull(*ROOM) + ground_with_pits([(-256, -256, 256, 256, -192)])
-                 + [water((-384, -256, -192), (256, 256, 48))])
+if __name__ == '__main__':
+    out = sys.argv[1]
+    os.makedirs(out, exist_ok=True)
+    ROOM = ((-1024, -512, -256), (1024, 512, 512))
+    maps = {}
+    # two pools 64 apart in level, both in sight of the start
+    maps['w2'] = vmf('w2', hull(*ROOM) + ground_with_pits([(-768, -256, -256, 256, -192), (256, -256, 768, 256, -192)])
+                     + [water((-768, -256, -192), (-256, 256, -96)), water((256, -256, -192), (768, 256, -32))])
+    # a pool whose box runs out through the east wall of the hull into the void
+    maps['wv'] = vmf('wv', hull(*ROOM) + ground_with_pits([(512, -256, 1024, 256, -192)])
+                     + [water((512, -256, -192), (1200, 256, -32))])
+    # a pool whose top stands 48 over the ground on its west side: an open edge
+    maps['wo'] = vmf('wo', hull(*ROOM) + ground_with_pits([(-256, -256, 256, 256, -192)])
+                     + [water((-384, -256, -192), (256, 256, 48))])
 
-search = ','.join(str(d) for d in search_dirs())
-for name, base in maps.items():
-    print(f'==== {name}')
-    for tool, args in (('vbsp++', ['-insert_search_path', search]), ('vvis++', ['-fast'])):
-        if tool == 'vvis++' and not os.path.exists(base + '.bsp'):
-            print('   no bsp, vvis skipped')
-            continue
-        p = subprocess.run([f'{T}/{tool}.exe', '-game', GAME, *args, base], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
-        txt = p.stdout.decode('utf-8', 'replace')
-        open(f'{base}.{tool}.log', 'w', encoding='utf-8').write(txt)
-        lines = [ln.strip() for ln in txt.splitlines() if re.search(r'water|leak|error|warning|\*\*\*|fail', ln, re.I)]
-        print(f'   {tool}: exit {p.returncode}, bsp {os.path.exists(base + ".bsp")}, leak file {os.path.exists(base + ".lin")}')
-        for ln in lines:
-            print('     |', ln[:200])
+    search = ','.join(str(d) for d in search_dirs())
+    for name, base in maps.items():
+        print(f'==== {name}')
+        for tool, args in (('vbsp++', ['-insert_search_path', search]), ('vvis++', ['-fast'])):
+            if tool == 'vvis++' and not os.path.exists(base + '.bsp'):
+                print('   no bsp, vvis skipped')
+                continue
+            p = subprocess.run([f'{T}/{tool}.exe', '-game', GAME, *args, base], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+            txt = p.stdout.decode('utf-8', 'replace')
+            open(f'{base}.{tool}.log', 'w', encoding='utf-8').write(txt)
+            lines = [ln.strip() for ln in txt.splitlines() if re.search(r'water|leak|error|warning|\*\*\*|fail', ln, re.I)]
+            print(f'   {tool}: exit {p.returncode}, bsp {os.path.exists(base + ".bsp")}, leak file {os.path.exists(base + ".lin")}')
+            for ln in lines:
+                print('     |', ln[:200])

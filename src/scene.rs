@@ -883,7 +883,7 @@ pub fn default_paths() -> Paths {
         mount_cfg: hb.join("hammer_game/cfg/mount.cfg"),
         gmod: PathBuf::from("C:/Program Files (x86)/Steam/steamapps/common/GarrysMod"),
         python: PathBuf::from("C:/Users/user/AppData/Local/Microsoft/WindowsApps/python.exe"),
-        edits_py: hb.join("tools/edits.py"),
+        edits_py: std::env::var_os("WF_EDITS_PY").map(PathBuf::from).unwrap_or_else(|| hb.join("tools/edits.py")),
         shots_json: wf.join("build/shots.json"),
         edit_dir,
         map_name,

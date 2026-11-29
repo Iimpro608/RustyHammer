@@ -16,6 +16,9 @@ def env(extra=None):
         'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
         'LOCALAPPDATA': W + '/lad', 'WF_BACKUP_DIR': W + '/backup', 'PYTHONIOENCODING': 'utf-8',
     })
+    # the patched Python copies (scripts/py patches), when they are there
+    if os.path.exists(SB + '/py/edits_sb.py'):
+        e['WF_EDITS_PY'] = SB + '/py/edits_sb.py'
     e.pop('WF_SCALE', None)
     if os.environ.get('TER_SCALE'):
         e['WF_SCALE'] = os.environ['TER_SCALE']

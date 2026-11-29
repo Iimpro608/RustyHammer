@@ -89,3 +89,36 @@
   spill warning after +16×2, size drag, delete, history of exactly five steps, Ctrl+Z×5 byte-exact): 1.0 and 1.5.
 - The generator's river has 166 of 1270 edge points over lower ground (its east end runs off at x=14720); the card
   says so when the river is selected.
+
+## Item 3: faces into terrain (editor done; Python patch waiting for wf-rust, 2026-11-29)
+- `src/disp_make.rs`; hooks: `Action::Disp` / port command `disp` (ops info, power, make, remove, sew) in
+  actions.rs, `disp_make::card` at the top of the faces card (faces.rs), terrain faces now pickable with «Грани»
+  (faces.rs `pick` asks the terrain first when it is nearer), `WF_EDITS_PY` env override in scene.rs (sandbox only).
+- Card block «Рельеф» in «Грани»: «Густота» 5×5 / 9×9 / 17×17 (power 2/3/4), «Сделать рельефом» (a box face longer
+  than 512 is cut into squares of ≤512 first; the button says how many), «Сшить», «Убрать рельеф». One undo step each.
+  New terrain is flat, start corner at min x+y+z like the generator, so rows run the generator's way.
+- Refused in Russian (button hidden, reason shown, the port refuses too): a brush of an entity (func_detail etc.),
+  TOOLS/* faces (nodraw), non-quad faces, a face that is already terrain, power outside 2..4.
+- What the compiler does (`scripts/checks/disp_rules.py`, vbsp++ on a sealed room): a box whose top is a displacement
+  compiles with exit 0, one displacement, and the box's other faces are gone (32 → 17 faces). The hover text says
+  the other faces of that brush are not seen in the game.
+- «Сшить»: border vertices of the chosen terrain meet neighbours within 32 units of height (same spot → mean; a
+  vertex inside another patch's edge → onto that edge). Ground farther than 32 away is left alone.
+- Saving needs `scripts/py/disp_solids.py` on edits.py + owner_edits.py (on top of the disp_edit patches): brush
+  records keep each side's dispinfo; a brush from a replace_solid/add_solid record goes through that record even with
+  terrain on it (without this, saving such a brush failed with KeyError 'sides' and undoing a made square left a
+  duplicate add_solid). A face of a generator brush made into terrain becomes a replace_solid.
+- Checks: `t3.py` (through input: refusals for a triangle, nodraw and func_detail face; a 1024×512 top → two squares
+  of power 3; a second top power 4; «Сшить» closes all 17 meetings and changes only the two sewn squares; «Убрать
+  рельеф» gives the brush back byte for byte; Ctrl+Z×4 byte-exact, Ctrl+Y×4), `rt_disp.py <tools dir>` (fold and
+  replay byte for byte: 2 replace_solid + 1 add_solid, all carrying terrain).
+- Not done: «Новый рельеф» by drawing a rectangle on the ground (use «Создать воду»-style drawing later); a
+  replace_solid record whose brush came back to the generator's text stays (replays the same brush).
+
+## Item 6: terrain in the limits window (done, 2026-11-29)
+- `src/limits.rs`: the document scan counts displacement vertices (2^p+1)² and triangles 2·4^p from each power;
+  «Вершины рельефа» and «Треугольники рельефа» now get an estimate like «Displacement-поверхности» (last build +
+  change since). A count saved before this has no vertex numbers: those two rows then show no estimate.
+- The formula matches vbsp++: one power-3 displacement wrote 81 vertices and 128 triangles (disp_rules.py BSP).
+- Check `scripts/checks/t6.py`: a power-4 face made through input adds 1 / 289 / 512, Ctrl+Z takes them back, the
+  window opened from the status chip; 1.0 and 1.5. Unit test `limits::tests::disp_estimate`.

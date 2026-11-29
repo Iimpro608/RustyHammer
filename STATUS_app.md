@@ -41,7 +41,7 @@ Fixes: the unsaved-changes check compared every entity and brush each frame (now
 
 Stroke: seam links for the terrain are built on a thread after loading (were built on the first dab); changed entities and brushes are kept as sets updated by each edit; the crash copy is taken at most twice a second.
 
-Fast light: at Средне and below the moon has 2 cascades out to 3500 (Высоко keeps 3 to 7000); shadow slots go only to lights whose reach touches the view. Высоко stays 25–40 fps: each shadowed point light is 6 views at ~0.6 ms of render-thread CPU each (bevy's per-view cost, not GPU); `WF_GPU_TIMES=1` adds per-pass GPU times to `perf`. Reviewed by wf-light (lit.rs/env.rs).
+Fast light: at Средне and below the moon has 2 cascades out to 3500 (Высоко keeps 3 to 7000); shadow slots go only to lights whose reach touches the view. Высоко stays 25–40 fps: each shadowed point light is 6 views at ~0.6 ms of render-thread CPU each (bevy's per-view cost, not GPU); `WF_GPU_TIMES=1` adds per-pass GPU times to `perf`. Sent to wf-light for review (lit.rs/env.rs).
 
 First start: Средне, then 2 s of frames once the map is up (fps limit off meanwhile); a median frame under 50 fps gives Низко. Высоко is never picked by itself. Skipped with WF_LIGHT_QUALITY set or a hidden window; `WF_AUTO_PRESET=1/0` forces it.
 

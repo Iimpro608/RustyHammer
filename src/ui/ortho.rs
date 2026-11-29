@@ -197,6 +197,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     });
     let size = (ui.available_size() - vec2(2.0, 2.0)).max(vec2(160.0, 120.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    super::theme::mark(ui.ctx(), format!("ortho:{}", a.code()), rect);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_rgb(17, 18, 20));
 
@@ -319,13 +320,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     };
     let mut best: Option<(f32, f32, u64)> = None;
     for (id, pi) in &cx.ents.pick {
-        if cx.view.hidden.contains(id) {
+        if !shown(cx, *id) {
             continue;
         }
         let layer = cx.ents.layer.get(id);
-        if layer.is_some_and(|l| cx.view.layers_off.contains(l)) {
-            continue;
-        }
         let (lo, hi) = src_box(pi.lo, pi.hi);
         let (l0, l1) = a.flat(lo);
         let (h0, h1) = a.flat(hi);
@@ -439,7 +437,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                 let r = Rect::from_two_pos(*start, p);
                 let mut ids = Vec::new();
                 for (id, pi) in &cx.ents.pick {
-                    if cx.view.hidden.contains(id) {
+                    if !shown(cx, *id) {
                         continue;
                     }
                     let (lo, hi) = src_box(pi.lo, pi.hi);
@@ -492,6 +490,15 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     let v = &mut u.extra.ortho.v[ai];
     v.drawn = drawn;
     v.dots = dots;
+}
+
+/// Drawn and pickable in 2D exactly as in 3D: not hidden, its layer on, the only-mine filter; selected things always.
+fn shown(cx: &Cx, id: u64) -> bool {
+    if cx.view.hidden.contains(&id) {
+        return false;
+    }
+    cx.sel.ids.contains(&id)
+        || (!cx.ents.layer.get(&id).is_some_and(|l| cx.view.layers_off.contains(l)) && (!cx.view.only_mine || cx.ents.mine.contains(&id)))
 }
 
 fn snap_off(cx: &Cx, h: f32, v: f32) -> (f32, f32) {

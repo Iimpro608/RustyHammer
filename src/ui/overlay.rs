@@ -15,13 +15,16 @@ use crate::icons::{self, Icon};
 use crate::names;
 use crate::settings::Settings;
 
+/// A second click this close to the first (points) steps to the next thing under it.
+pub const CYCLE_PT: f32 = 8.0;
+
 /// Markers closer than this on screen (pixels, at marker size 1) count as one stack.
 const STACK_PX: f32 = 18.0;
 /// Stacks up to this many fan out; bigger ones become a badge with a count.
 const FAN_MAX: usize = 4;
 
 pub struct PickList {
-    /// Where the click was, in window pixels.
+    /// Where the click was, in points.
     pub at: egui::Pos2,
     pub ids: Vec<u64>,
     pub cur: usize,
@@ -35,6 +38,10 @@ pub struct Overlay {
     pub badges: Vec<(egui::Pos2, f32, Vec<u64>)>,
     pub hover: Vec<u64>,
     pub pick: Option<PickList>,
+    /// The last plain click and what was under it: a click on the same spot takes the next one.
+    pub cycle: Option<PickList>,
+    /// When the last plain click in the view was.
+    pub clicked_at: Option<std::time::Instant>,
 }
 
 pub fn title(ed: &editor::Editor, cat: Option<&Catalog>, id: u64) -> String {
@@ -52,6 +59,11 @@ pub fn title(ed: &editor::Editor, cat: Option<&Catalog>, id: u64) -> String {
 /// Everything under a window point: count badges, markers, then the model hit by the ray together
 /// with whatever box contains the hit point. Closest or smallest first.
 pub fn candidates(world: &World, at: Vec2, ray: Option<Ray3d>) -> Vec<u64> {
+    candidates_split(world, at, ray).0
+}
+
+/// [`candidates`], and how many of them at the front are markers or count badges.
+pub fn candidates_split(world: &World, at: Vec2, ray: Option<Ray3d>) -> (Vec<u64>, usize) {
     let u = world.resource::<UiState>();
     let p = egui::pos2(at.x / u.zoom, at.y / u.zoom);
     let mut out: Vec<u64> = Vec::new();
@@ -63,6 +75,9 @@ pub fn candidates(world: &World, at: Vec2, ray: Option<Ray3d>) -> Vec<u64> {
     let mut icons: Vec<(u64, f32)> = u.overlay.hits.iter().filter(|(_, q, r)| q.distance(p) <= *r).map(|(id, q, _)| (*id, q.distance(p))).collect();
     icons.sort_by(|a, b| a.1.total_cmp(&b.1));
     out.extend(icons.into_iter().map(|x| x.0));
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|id| seen.insert(*id));
+    let markers = out.len();
     if let Some(r) = ray {
         let o = r.origin;
         let d = *r.direction;
@@ -90,9 +105,10 @@ pub fn candidates(world: &World, at: Vec2, ray: Option<Ray3d>) -> Vec<u64> {
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|id| seen.insert(*id));
-    out
+    let mut models = out.split_off(markers);
+    models.retain(|id| seen.insert(*id));
+    out.extend(models);
+    (out, markers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -272,8 +288,17 @@ pub fn hover_label(ctx: &egui::Context, u: &UiState, ed: &editor::Editor, cat: O
     if u.overlay.pick.is_some() {
         return;
     }
-    let more = u.overlay.hover.len() - 1;
-    let text = title(ed, cat, first);
+    let n = u.overlay.hover.len();
+    // after a click on stacked things, name the one chosen and how to reach the next
+    let cyc = u.overlay.cycle.as_ref().filter(|c| c.at.distance(cursor) < CYCLE_PT);
+    let (first, more) = match cyc {
+        Some(c) => (c.ids[c.cur], 0),
+        None => (first, n - 1),
+    };
+    let mut text = title(ed, cat, first);
+    if let Some(c) = cyc {
+        text = format!("{text}   ·   {} из {} — щелчок: следующее", c.cur + 1, c.ids.len());
+    }
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "hover_label".into()));
     let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), TEXT);
     let extra = (more > 0).then(|| painter.layout_no_wrap(format!("+{more}"), egui::FontId::proportional(12.0), Color32::BLACK));
@@ -300,7 +325,7 @@ pub fn pick_list(ctx: &egui::Context, u: &mut UiState, ed: &editor::Editor, cat:
     egui::Area::new(egui::Id::new("pick_list")).order(egui::Order::Foreground).fixed_pos(pick.at + vec2(14.0, 10.0)).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
             ui.set_max_width(360.0);
-            ui.label(theme::faint(format!("Здесь {} — Tab или щелчок ещё раз", pick.ids.len())));
+            ui.label(theme::faint(format!("Здесь {} — выберите строку · ↑ ↓ или Tab · Enter — готово · Esc — закрыть", pick.ids.len())));
             for (k, id) in pick.ids.iter().enumerate().take(24) {
                 let on = k == pick.cur;
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(240.0), 24.0), egui::Sense::click());
@@ -315,6 +340,9 @@ pub fn pick_list(ctx: &egui::Context, u: &mut UiState, ed: &editor::Editor, cat:
                 ui.painter().text(r.right_center() - vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, format!("№{id}"), egui::FontId::proportional(11.0), TEXT_DIM);
                 if resp.clicked() {
                     chosen = Some(k);
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             }
             if pick.ids.len() > 24 {

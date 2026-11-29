@@ -623,8 +623,9 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
         actions.push(Action::Favorite { model: p, on });
     }
     if let Some(p) = replace {
-        actions.push(Action::Set { ids: None, model: Some(p), skin: None, class: None, kv: None });
-        u.browser.replace_for = false;
+        // the selection as it is now; the mode stays on until the replacement goes through
+        let ids: Vec<u64> = sel.ids.iter().copied().collect();
+        actions.push(Action::Set { ids: (!ids.is_empty()).then_some(ids), model: Some(p), skin: None, class: None, kv: None });
     }
     if let Some(p) = edit {
         u.browser.name_buf = cat.own_name(&p).unwrap_or_default();

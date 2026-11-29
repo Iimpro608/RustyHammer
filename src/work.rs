@@ -408,14 +408,53 @@ impl Trouble {
         }
     }
 
-    /// What the one-click fix does, or `None`.
+    /// What the one-click fix does, as the button says it, or `None`.
     pub fn fix(self) -> Option<&'static str> {
         match self {
-            Trouble::Floating | Trouble::Sunk => Some("поставить на землю"),
-            Trouble::Twin | Trouble::Outside => Some("удалить"),
-            Trouble::NotStatic => Some("сделать prop_dynamic"),
+            Trouble::Floating => Some("опустить на землю"),
+            Trouble::Sunk => Some("поднять на землю"),
+            Trouble::Twin => Some("удалить лишнюю копию"),
+            Trouble::Outside => Some("удалить"),
+            Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
             Trouble::Banned => None,
         }
+    }
+
+    /// The fix in a word or two, for a button in a row.
+    pub fn fix_short(self) -> Option<&'static str> {
+        match self {
+            Trouble::Floating => Some("Опустить"),
+            Trouble::Sunk => Some("Поднять"),
+            Trouble::Twin => Some("Удалить копию"),
+            Trouble::Outside => Some("Удалить"),
+            Trouble::NotStatic => Some("Сделать подвижной"),
+            Trouble::Banned => None,
+        }
+    }
+
+    /// Why it matters in the game, in plain words.
+    pub fn why(self) -> &'static str {
+        match self {
+            Trouble::Floating => "В игре вещь будет парить в воздухе — игроки это сразу заметят.",
+            Trouble::Sunk => "Вещь почти целиком под землёй: её не видно, а место на карте она занимает.",
+            Trouble::Twin => "Две одинаковые вещи в одной точке мерцают и вдвое нагружают карту.",
+            Trouble::Banned => "Эта модель запрещена на сервере. Замените её другой — кнопкой «Заменить» в карточке.",
+            Trouble::NotStatic => "Модель не умеет стоять неподвижной вещью: в игре она растопырится в позе привязки. Подвижная выглядит так же и стоит правильно.",
+            Trouble::Outside => "Вещь далеко за краем карты: её никто не увидит, а сборка карты может на неё ругаться.",
+        }
+    }
+
+    /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
+    pub fn severity(self) -> u8 {
+        match self {
+            Trouble::Banned | Trouble::NotStatic => 2,
+            Trouble::Floating | Trouble::Twin => 1,
+            Trouble::Sunk | Trouble::Outside => 0,
+        }
+    }
+
+    pub fn from_code(c: &str) -> Option<Trouble> {
+        Trouble::ALL.into_iter().find(|t| t.code() == c)
     }
 
     pub fn icon(self) -> crate::icons::Icon {
@@ -436,6 +475,13 @@ pub struct Problem {
     pub id: u64,
     pub kind: Trouble,
     pub detail: String,
+    /// For floating and sunk things: how far up (+) or down (-) the ground is, units.
+    pub lift: Option<f32>,
+}
+
+/// The key a single dismissed problem is kept under in the settings.
+pub fn ignore_key(id: u64, kind: Trouble) -> String {
+    format!("{id}:{}", kind.code())
 }
 
 #[derive(Resource, Default)]
@@ -497,26 +543,26 @@ pub fn scan(world: &mut World) -> ActionResult {
             let b = scene::to_bevy32(o);
             let b = Vec3::from_array(b);
             if (0..3).any(|k| b[k] < bounds.0[k] - OUTSIDE_MARGIN || b[k] > bounds.1[k] + OUTSIDE_MARGIN) {
-                items.push(Problem { id, kind: Trouble::Outside, detail: format!("{:.0} {:.0} {:.0}", o[0], o[1], o[2]) });
+                items.push(Problem { id, kind: Trouble::Outside, detail: format!("{:.0} {:.0} {:.0}", o[0], o[1], o[2]), lift: None });
                 continue;
             }
             let Some(m) = model_key(e) else { continue };
             let q = |v: f32| (v / TWIN_DIST).round() as i64;
             let key = (m.clone(), q(o[0]), q(o[1]), q(o[2]));
             if let Some(first) = twins.get(&key) {
-                items.push(Problem { id, kind: Trouble::Twin, detail: format!("та же модель, что у №{first}") });
+                items.push(Problem { id, kind: Trouble::Twin, detail: format!("та же модель, что у №{first}"), lift: None });
             } else {
                 twins.insert(key, id);
             }
             if let Some(c) = cat {
                 if c.item(&m).map(|i| i.banned).unwrap_or(false) {
-                    items.push(Problem { id, kind: Trouble::Banned, detail: c.display(&m) });
+                    items.push(Problem { id, kind: Trouble::Banned, detail: c.display(&m), lift: None });
                 }
             }
             if e.class().eq_ignore_ascii_case("prop_static") {
                 if let Some(rt) = lib.models.get(&m) {
                     if rt.info.ok && !rt.info.static_prop {
-                        items.push(Problem { id, kind: Trouble::NotStatic, detail: "в игре встанет в позу привязки".into() });
+                        items.push(Problem { id, kind: Trouble::NotStatic, detail: "в игре встанет в позу привязки".into(), lift: None });
                     }
                 }
             }
@@ -535,14 +581,21 @@ pub fn scan(world: &mut World) -> ActionResult {
                 // something under it may be holding it up: a table, a shelf, another prop
                 let held = editor::cast(world, Vec3::new(x, p.lo.y - 0.5, z), Vec3::NEG_Y, &[id].into_iter().collect(), true).map(|r| r.t < gap - 4.0).unwrap_or(false);
                 if !held {
-                    items.push(Problem { id, kind: Trouble::Floating, detail: format!("на {:.0} ед. ({:.1} м)", gap, gap / tools::UNITS_PER_M) });
+                    items.push(Problem { id, kind: Trouble::Floating, detail: format!("на {:.0} ед. ({:.1} м)", gap, gap / tools::UNITS_PER_M), lift: Some(-gap) });
                 }
-            } else if ground - p.lo.y > height * if dug_in(&m) { SUNK_SHARE_DEEP } else { SUNK_SHARE } && ground < p.hi.y + height {
-                items.push(Problem { id, kind: Trouble::Sunk, detail: format!("в земле {:.0} % высоты", ((ground - p.lo.y) / height * 100.0).min(100.0)) });
+            } else if ground - p.lo.y > height * if dug_in(&m) { SUNK_SHARE_DEEP } else { SUNK_SHARE } && ground < p.hi.y + height && ents.mine.contains(&id) {
+                // the generator sinks rocks, roots and ruins on purpose; only the owner's own things count
+                items.push(Problem { id, kind: Trouble::Sunk, detail: format!("в земле {:.0} % высоты", ((ground - p.lo.y) / height * 100.0).min(100.0)), lift: Some(ground - p.lo.y) });
             }
         }
     }
-    items.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.id.cmp(&b.id)));
+    {
+        let set = world.resource::<crate::settings::Settings>();
+        let kinds: HashSet<&str> = set.problems_ignored_kinds.iter().map(|s| s.as_str()).collect();
+        let one: HashSet<&str> = set.problems_ignored.iter().map(|s| s.as_str()).collect();
+        items.retain(|p| !kinds.contains(p.kind.code()) && !one.contains(ignore_key(p.id, p.kind).as_str()));
+    }
+    items.sort_by(|a, b| b.kind.severity().cmp(&a.kind.severity()).then(a.kind.cmp(&b.kind)).then(a.id.cmp(&b.id)));
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let rev = world.resource::<Editor>().revision;
     let mut by_id: HashMap<u64, Vec<Trouble>> = HashMap::new();
@@ -566,7 +619,7 @@ pub fn problems_json(pr: &Problems) -> Value {
         "total": pr.items.len(),
         "counts": counts,
         "ms": (pr.ms * 10.0).round() / 10.0,
-        "items": pr.items.iter().take(300).map(|p| json!({"id": p.id, "kind": p.kind.code(), "label": p.kind.label(), "detail": p.detail, "fix": p.kind.fix()})).collect::<Vec<_>>(),
+        "items": pr.items.iter().take(300).map(|p| json!({"id": p.id, "kind": p.kind.code(), "label": p.kind.label(), "detail": p.detail, "fix": p.kind.fix(), "why": p.kind.why(), "severity": p.kind.severity(), "lift": p.lift})).collect::<Vec<_>>(),
     })
 }
 
@@ -739,6 +792,12 @@ struct Snapshot {
     name: String,
     time: u64,
     ents: BTreeMap<u64, SnapEnt>,
+    /// Brushes that differed from the file, and that file's fingerprint: brush states only mean
+    /// something against the same file. Old checkpoints have neither.
+    #[serde(default)]
+    solids: Vec<crate::doc::SolidState>,
+    #[serde(default)]
+    base: u64,
 }
 
 #[derive(Clone)]
@@ -792,10 +851,14 @@ pub fn variant_save(world: &mut World, name: &str) -> ActionResult {
     }
     let name = if name.trim().is_empty() { format!("Вариант {}", variants(world).len() + 1) } else { name.trim().to_string() };
     let ents: BTreeMap<u64, SnapEnt> = world.resource::<Editor>().doc.points().map(|(id, e)| (id, SnapEnt { kv: e.kv.clone(), subs: e.subs.clone() })).collect();
+    let (solids, base) = {
+        let d = &world.resource::<Editor>().doc;
+        (d.solid_states(), d.base_hash())
+    };
     let n = ents.len();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!("{time}.json"));
-    std::fs::write(&file, serde_json::to_string(&Snapshot { name: name.clone(), time, ents }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    std::fs::write(&file, serde_json::to_string(&Snapshot { name: name.clone(), time, ents, solids, base }).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     std::fs::write(meta_file(&file), serde_json::to_string(&VariantMeta { name: name.clone(), time, count: n }).unwrap_or_default()).map_err(|e| e.to_string())?;
     let all = variants(world);
     for old in all.iter().skip(MAX_VARIANTS) {
@@ -848,12 +911,40 @@ pub fn variant_restore(world: &mut World, name: &str, force: bool) -> ActionResu
     if gone_share > 0.05 && !force {
         return Err(format!("variant «{}» does not match this working copy: {missing} of {} things never existed here (map regenerated?); force to restore anyway", s.name, s.ents.len()));
     }
-    let changes = states.len();
-    if changes == 0 {
-        return Ok(json!({"restored": s.name, "changes": 0}));
+    // brushes: back to the file, then the checkpoint's own states on top
+    let (solids, brushes_note) = {
+        let d = &world.resource::<Editor>().doc;
+        let same_file = s.base != 0 && s.base == d.base_hash();
+        let mut want: BTreeMap<u64, (Option<String>, crate::doc::SolidOwner)> = BTreeMap::new();
+        for id in d.changed_solids() {
+            if let Some(o) = d.solid_owner(id) {
+                want.insert(id, (d.solid_orig(id).map(str::to_string), o.clone()));
+            }
+        }
+        for (id, t, o) in &s.solids {
+            want.insert(*id, (t.clone(), o.clone()));
+        }
+        let out: Vec<crate::doc::SolidState> = want.into_iter().filter(|(id, (t, _))| d.solid(*id).map(str::to_string) != *t).map(|(id, (t, o))| (id, t, o)).collect();
+        if same_file {
+            (out, None)
+        } else if s.base == 0 {
+            (vec![], Some("старая точка: браши в ней не сохранены и не тронуты".to_string()))
+        } else if !s.solids.is_empty() && !force {
+            return Err(format!("variant «{}»: the map file was saved since, its brushes cannot be put back; force restores only the things", s.name));
+        } else {
+            (vec![], Some("файл сохранён после этой точки: браши не тронуты".to_string()))
+        }
+    };
+    if let Some(n) = &brushes_note {
+        world.resource_mut::<actions::Actions>().report = Some(actions::Report { title: format!("Вариант «{}»: только вещи", s.name), lines: vec![], warnings: vec![n.clone()], error: false });
     }
-    actions::edited(world, &format!("Вариант «{}»", s.name), states)?;
-    Ok(json!({"restored": s.name, "changes": changes, "things_now": now_ids}))
+    let changes = states.len() + solids.len();
+    if changes == 0 {
+        return Ok(json!({"restored": s.name, "changes": 0, "brushes_note": brushes_note}));
+    }
+    let nb = solids.len();
+    editor::apply_mixed(world, &format!("Вариант «{}»", s.name), states, solids)?;
+    Ok(json!({"restored": s.name, "changes": changes, "brushes": nb, "brushes_note": brushes_note, "things_now": now_ids}))
 }
 
 pub fn variant_delete(world: &World, name: &str) -> ActionResult {

@@ -365,11 +365,13 @@ pub struct BrushSet {
     pub pieces: Vec<(u64, Vec<(ChunkKey, Acc)>)>,
     /// Picking triangles that never change: the displacements.
     pub static_tris: Vec<[Vec3; 3]>,
-    pub geo: Vec<SolidGeo>,
+    /// Each brush with its comparison key and owner, worked out here rather than on the main thread.
+    pub geo: Vec<(SolidGeo, crate::brushedit::SolidKey, crate::doc::SolidOwner)>,
 }
 
 pub struct Scene {
     pub doc: Doc,
+    pub terrain: crate::terrain::Terrain,
     pub vfs: Arc<Vfs>,
     pub batch: AssetBatch,
     /// World-space draws: mesh and chunk key (material first).
@@ -603,8 +605,17 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     st.textures_missing.sort();
     st.textures_unsupported.sort();
     log(p, format!("Готово за {:.1} с", st.total_s));
+    let geo = geo
+        .into_par_iter()
+        .filter_map(|g| {
+            let key = crate::brushedit::key(doc.solid(g.id)?);
+            let owner = doc.solid_owner(g.id)?.clone();
+            Some((g, key, owner))
+        })
+        .collect();
     let brushes = BrushSet { ctx, pieces, static_tris, geo };
-    Ok(Scene { doc, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
+    let terrain = crate::terrain::Terrain::build(&doc);
+    Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
 }
 
 /// Models, the materials they and `extra_mats` need, and those materials' textures, minus what is

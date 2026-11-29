@@ -643,7 +643,7 @@ pub fn start_bake(world: &mut World) {
     };
     let (tx, rx) = mpsc::channel();
     let p = path.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Baked::load(&p));
     });
     let stamp = bsp_stamp(&path);
@@ -735,7 +735,7 @@ fn start_sky(world: &mut World) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         use rayon::prelude::*;
         let w = ((hi.x - lo.x) / SKY_CELL).ceil().max(1.0) as usize;
         let h = ((hi.z - lo.z) / SKY_CELL).ceil().max(1.0) as usize;
@@ -1086,14 +1086,40 @@ fn remove_shadow_lights(world: &mut World) {
 
 /// The lights nearest the camera also exist as engine lights with shadow maps; wf.wgsl takes back the
 /// share their shadow hides. The light's index rides in `radius` (index + 1).
+const SLOT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// When each light was last in the view, for [`SLOT_GRACE`].
+#[derive(Resource, Default)]
+struct ShadowSeen(HashMap<usize, std::time::Instant>);
+
 fn shadow_lights(world: &mut World) {
     let (n, _) = quality(world);
     let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
-    let Some(cam) = world.query_filtered::<&GlobalTransform, With<MainCam>>().iter(world).next().map(|t| t.translation()) else { return };
+    let Some((cam, frustum)) = world.query_filtered::<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<MainCam>>().iter(world).next().map(|(t, f)| (t.translation(), *f)) else { return };
+    // a light whose reach misses the view lights nothing on screen, so its shadow slot goes to the next
+    // one; a light that has a slot keeps it for SLOT_GRACE after leaving the view, so turning the camera
+    // does not rebuild shadow maps back and forth
+    let held: HashSet<usize> = world.query::<&ShadowLight>().iter(world).map(|s| s.0).collect();
+    let now = std::time::Instant::now();
+    let mut seen = world.get_resource_or_insert_with(ShadowSeen::default).0.clone();
     let mut near: Vec<(f32, usize)> = {
         let l = world.resource::<Lit>();
-        l.lights.iter().enumerate().map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i)).filter(|(d, i)| *d < l.lights[*i].reach()).collect()
+        l.lights
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                let on = frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: bv(x.origin).into(), radius: x.reach() }, false);
+                if on {
+                    seen.insert(*i, now);
+                }
+                on || (held.contains(i) && seen.get(i).is_some_and(|t| now.duration_since(*t) < SLOT_GRACE))
+            })
+            .map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i))
+            .filter(|(d, i)| *d < l.lights[*i].reach())
+            .collect()
     };
+    seen.retain(|_, t| now.duration_since(*t) < SLOT_GRACE);
+    world.resource_mut::<ShadowSeen>().0 = seen;
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     near.truncate(n);
     let want: HashSet<usize> = near.iter().map(|x| x.1).collect();

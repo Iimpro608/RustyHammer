@@ -5,6 +5,7 @@
 pub mod geom;
 pub mod parts;
 pub mod roof;
+pub mod site;
 pub mod room;
 
 use std::collections::{HashMap, HashSet};
@@ -32,10 +33,13 @@ pub enum Kind {
     Ceiling,
     Opening,
     Roof,
+    Stairs,
+    Fence,
+    Found,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening, Kind::Roof];
+    pub const ALL: [Kind; 9] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening, Kind::Roof, Kind::Stairs, Kind::Fence, Kind::Found];
 
     pub fn name(&self) -> &'static str {
         match self {
@@ -45,6 +49,9 @@ impl Kind {
             Kind::Ceiling => "Потолок",
             Kind::Opening => "Проём",
             Kind::Roof => "Крыша",
+            Kind::Stairs => "Лестница",
+            Kind::Fence => "Ограда",
+            Kind::Found => "Фундамент",
         }
     }
 }
@@ -59,6 +66,8 @@ pub enum Slot {
     Ceil,
     Roof,
     Under,
+    Stone,
+    StoneTop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,6 +155,15 @@ pub struct BuildUi {
     pub roof_turn: usize,
     pub mr: String,
     pub mu: String,
+    /// Stairs: rise to the next floor and width. Fence: kind (index into site::FENCES) and height.
+    /// Foundation: height above the highest ground under it, and its stone.
+    pub rise: f64,
+    pub stair_w: f64,
+    pub fence_kind: usize,
+    pub fence_h: f64,
+    pub found_h: f64,
+    pub stone: String,
+    pub stone_top: String,
     /// Working level: walls stand on this height instead of the ground.
     pub level: Option<f64>,
     pub draw: Option<Draw>,
@@ -197,6 +215,13 @@ impl Default for BuildUi {
             roof_turn: 0,
             mr: "WOOD/SHINGLES004".into(),
             mu: "WOOD/MILBEAMS003".into(),
+            rise: 144.0,
+            stair_w: 48.0,
+            fence_kind: 0,
+            fence_h: 48.0,
+            found_h: 16.0,
+            stone: "STONE/STONEWALL013".into(),
+            stone_top: "STONE/STONEFLOOR002".into(),
             level: None,
             draw: None,
             snap: None,
@@ -441,6 +466,8 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
                 vec![geom::slab_sides(&s.poly, s.z0, s.z1, &s.top, &s.bottom, &s.rim)]
             }
             Part::Roof(r) => roof::roof_brushes(r)?,
+            Part::Stair(s) => site::stair_brushes(s)?,
+            Part::Fence(f) => site::fence_brushes(f)?,
         };
         out.push((b, sides));
     }
@@ -583,6 +610,8 @@ fn part_json(f: &Found) -> Value {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
             "brushes": f.solids.len(), "group": f.built.group}),
     }
@@ -689,7 +718,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let ents = commit(world, "Стена", p)?;
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -700,13 +729,24 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 ("room", _) => "Комната",
                 ("opening", _) => "Проём",
                 ("roof", _) => "Крыша",
+                ("stair", _) => "Лестница",
+                ("fence", _) => "Ограда",
+                (_, Some("found")) => "Фундамент",
                 ("move_opening", _) => "Сдвинуть проём",
                 ("remove_opening", _) => "Заделать проём",
                 ("move_wall", _) => "Сдвинуть стену",
                 (_, Some("ceiling")) => "Потолок",
                 _ => "Пол",
             };
+            let found_top = p.add.iter().find_map(|(b, _)| match &b.part {
+                Part::Slab(s) if s.kind == "found" => Some(s.z1),
+                _ => None,
+            });
             let ents = commit(world, label, p)?;
+            // what is built next stands on the foundation
+            if let Some(z) = found_top {
+                world.resource_mut::<BuildUi>().level = Some(z);
+            }
             if r.op == "room" {
                 let mut u = world.resource_mut::<BuildUi>();
                 u.last_top = r.top.or(u.last_top);
@@ -783,6 +823,69 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             }
             plan(parts, &[], bs)
+        }
+        "slab" if r.kind.as_deref() == Some("found") => {
+            let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
+            let poly = room::rect(a, b);
+            let (dx, dy) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
+            if dx < 16.0 || dy < 16.0 {
+                return Err("фундамент меньше 16 единиц".into());
+            }
+            let h = r.h.unwrap_or(u.found_h);
+            let (z0, z1) = match u.level {
+                Some(l) => (l, l + h),
+                None => {
+                    let mut lo = f64::MAX;
+                    let mut hi = f64::MIN;
+                    let (nx, ny) = ((dx / 32.0).ceil() as usize, (dy / 32.0).ceil() as usize);
+                    for i in 0..=nx {
+                        for j in 0..=ny {
+                            let p = [a[0] + (b[0] - a[0]) * i as f64 / nx as f64, a[1] + (b[1] - a[1]) * j as f64 / ny as f64];
+                            if let Some(z) = ground(world, p, 1e5) {
+                                lo = lo.min(z);
+                                hi = hi.max(z);
+                            }
+                        }
+                    }
+                    if lo > hi {
+                        return Err("под фундаментом нет земли".into());
+                    }
+                    ((lo - u.sink).floor(), (hi + h).round())
+                }
+            };
+            for f in parts {
+                if let Part::Slab(s) = &f.built.part {
+                    if s.kind == "found" && s.z0 < z1 && s.z1 > z0 && (room::inside(&s.poly, mul2(add2(a, b), 0.5)) || room::inside(&poly, mul2(s.poly.iter().fold([0.0, 0.0], |x, q| add2(x, *q)), 1.0 / s.poly.len() as f64))) {
+                        return Err("здесь уже есть фундамент".into());
+                    }
+                }
+            }
+            let s = parts::Slab { kind: "found".into(), poly, z0, z1, top: u.stone_top.clone(), bottom: geom::NODRAW.into(), rim: u.stone.clone() };
+            plan(parts, &[], vec![Built { part: Part::Slab(s), group: Some(room::next_group(parts)) }])
+        }
+        "stair" => {
+            let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
+            let base = level_at(a)?;
+            // a stair started on a floor or foundation starts on its top
+            let on = parts.iter().filter_map(|f| match &f.built.part {
+                Part::Slab(s) if s.kind != "ceiling" && room::inside(&s.poly, a) && s.z1 >= base - 1.0 && s.z1 <= base + 24.0 => Some(s.z1),
+                _ => None,
+            }).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
+            let z0 = on.unwrap_or(base);
+            let w = r.w.unwrap_or(u.stair_w);
+            let z1 = z0 + r.h.unwrap_or(u.rise);
+            let bottom = if on.is_some() || u.level.is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
+            let s = site::Stair { a, b, w, bottom, z0, z1, tread: u.fm.clone(), side: u.mats.edge.clone() };
+            plan(parts, &[], vec![Built { part: Part::Stair(s), group: None }])
+        }
+        "fence" => {
+            let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
+            let base = level_at(a)?;
+            let h = r.h.unwrap_or(u.fence_h);
+            let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
+            let bottom = if u.level.is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
+            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone() };
+            plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
         "slab" => {
             let kind = r.kind.clone().unwrap_or_else(|| "floor".into());
@@ -1085,11 +1188,11 @@ fn show_ghost(world: &mut World, p: &Plan) {
 }
 
 fn ensure_mats(world: &mut World) {
-    let (m, fm, cm, mr, mu) = {
+    let (m, fm, cm, mr, mu, st, stt) = {
         let u = world.resource::<BuildUi>();
-        (u.mats.clone(), u.fm.clone(), u.cm.clone(), u.mr.clone(), u.mu.clone())
+        (u.mats.clone(), u.fm.clone(), u.cm.clone(), u.mr.clone(), u.mu.clone(), u.stone.clone(), u.stone_top.clone())
     };
-    for x in [&m.out, &m.inn, &m.edge, &fm, &cm, &mr, &mu] {
+    for x in [&m.out, &m.inn, &m.edge, &fm, &cm, &mr, &mu, &st, &stt] {
         crate::brushes::ensure_material(world, x);
     }
 }
@@ -1185,7 +1288,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
             }
         }
     }
-    let chain = if kind == Kind::Wall { draw.as_ref() } else { None };
+    let chain = if matches!(kind, Kind::Wall | Kind::Stairs | Kind::Fence) { draw.as_ref() } else { None };
     let sn = hit.map(|(p, _)| snap(&walls, p, ctrl || !use_grid, chain, grid, reach));
     {
         let mut u = world.resource_mut::<BuildUi>();
@@ -1223,6 +1326,9 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         opening_frame(world, f);
     } else if kind == Kind::Roof {
         roof_frame(world, f, typing);
+    } else if matches!(kind, Kind::Stairs | Kind::Fence) {
+        world.resource_mut::<GhostLines>().handles.clear();
+        line_frame(world, f, kind, draw);
     } else {
         area_frame(world, f, kind, draw);
     }
@@ -1506,6 +1612,100 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
     }
 }
 
+/// Stairs and fences: press and drag, or two clicks, from one end to the other.
+fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
+    let sn = f.sn;
+    let stairs = kind == Kind::Stairs;
+    let op = if stairs { "stair" } else { "fence" };
+    let pending = match (&draw, sn) {
+        (Some(d), Some(s)) if len2(sub2(s.p, d.start)) >= 8.0 => Some(HouseReq { op: op.into(), a: Some(d.start), b: Some(s.p), base: Some(d.base), ..Default::default() }),
+        _ => None,
+    };
+    let key = {
+        let u = world.resource::<BuildUi>();
+        format!(
+            "{op}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}",
+            pending.as_ref().map(|p| (p.a, p.b, p.base)),
+            u.level,
+            u.rise,
+            u.stair_w,
+            u.fence_kind,
+            u.fence_h,
+            u.sink,
+            u.fm,
+            u.mats,
+            world.resource::<BuiltCache>().rev
+        )
+    };
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        match &pending {
+            Some(r) => match op_plan(world, r) {
+                Ok(p) => show_ghost(world, &p),
+                Err(e) => {
+                    clear_ghost(world);
+                    error = Some(e);
+                }
+            },
+            None => clear_ghost(world),
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = pending.as_ref().and_then(|p| {
+            let l = len2(sub2(p.b?, p.a?));
+            Some(if stairs {
+                let n = ((u.rise / site::RISER).ceil() as usize).max(1);
+                format!("{n} ступ. по {} · проступь {} · длина {}", fmt_len(u.rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
+            } else {
+                format!("длина {}", fmt_len(l))
+            })
+        });
+        u.hint = match &draw {
+            Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена".into(),
+            Some(_) => "щелчок — второй конец · Esc — отмена".into(),
+            None if stairs => format!(
+                "тяните от низа к верху — лестница на {} · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
+                fmt_len(u.rise),
+                site::RISER,
+                site::ENGINE_STEP
+            ),
+            None => "тяните по земле — ограда · Esc — выйти".into(),
+        };
+    }
+    if f.left_down {
+        if let (Some(s), Some((px, _))) = (sn, f.ray) {
+            let (base, top, upper) = start_level(world, &f, &s);
+            let mut u = world.resource_mut::<BuildUi>();
+            match u.draw.as_mut() {
+                Some(d) => d.press = Some(px),
+                None => u.draw = Some(Draw { start: s.p, first: s.p, base, top, upper, press: Some(px), press_at: None, segs: 0 }),
+            }
+        }
+    }
+    if f.left_up {
+        let Some(mut d) = world.resource::<BuildUi>().draw.clone() else { return };
+        let Some(press) = d.press.take() else { return };
+        let moved = f.ray.is_some_and(|r| r.0.distance(press) >= 5.0);
+        let blocked = world.resource::<BuildUi>().error.is_some();
+        match pending {
+            Some(p) if !blocked && (moved || d.segs == 1) => {
+                world.resource_mut::<Actions>().push(Action::House(p));
+                world.resource_mut::<BuildUi>().draw = None;
+            }
+            _ => {
+                if !moved {
+                    d.segs = 1;
+                }
+                world.resource_mut::<BuildUi>().draw = Some(d);
+            }
+        }
+    }
+}
+
+
 /// Base and top of what a press starts: the working level, the wall snapped to, or the ground.
 fn start_level(world: &World, f: &Frame, s: &Snap) -> (f64, f64, bool) {
     let height = world.resource::<BuildUi>().height;
@@ -1629,7 +1829,12 @@ enum Pending {
 }
 
 fn pending_req(kind: Kind, p: &Pending) -> HouseReq {
-    let slab_kind = Some(if kind == Kind::Ceiling { "ceiling" } else { "floor" }.to_string());
+    let slab_kind = Some(match kind {
+        Kind::Ceiling => "ceiling",
+        Kind::Found => "found",
+        _ => "floor",
+    }
+    .to_string());
     match p {
         Pending::Room { a, b, base, top, upper } => HouseReq { op: "room".into(), a: Some(*a), b: Some(*b), base: Some(*base), top: Some(*top), upper: Some(*upper), ..Default::default() },
         Pending::Rect { a, b, base, top, upper } => HouseReq { op: "slab".into(), kind: slab_kind, a: Some(*a), b: Some(*b), base: Some(*base), top: Some(*top), upper: Some(*upper), ..Default::default() },
@@ -1729,7 +1934,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             let (a, b, base, top, upper) = (d.start, s.p, d.base, d.top, d.upper);
             if kind == Kind::Room { Pending::Room { a, b, base, top, upper } } else { Pending::Rect { a, b, base, top, upper } }
         })
-    } else if kind != Kind::Room && hot.is_none() {
+    } else if !matches!(kind, Kind::Room | Kind::Found) && hot.is_none() {
         f.raw.map(Pending::Fill)
     } else {
         None
@@ -1790,6 +1995,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         };
         let what = match kind {
             Kind::Floor => "пол",
+            Kind::Found => "фундамент",
             _ => "потолок",
         };
         u.hint = if grab.is_some() {
@@ -1800,6 +2006,8 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             if d.press.is_some() { "отпустите — поставить · ПКМ — отмена".into() } else { "щелчок — второй угол · Esc — отмена".into() }
         } else if kind == Kind::Room {
             "тяните по земле — комната · стрелки на стенах — сдвинуть стену · Esc — выйти".into()
+        } else if kind == Kind::Found {
+            "тяните по земле — фундамент; стены потом встанут на него · Esc — выйти".into()
         } else if u.fill_ok.is_some() {
             format!("щелчок — {what} на всю комнату · тяните — прямоугольник")
         } else {

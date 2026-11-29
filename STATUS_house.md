@@ -7,6 +7,9 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
     wall1 a=x,y b=x,y z=bottom,base,top t=12 mo=OUTER mi=INNER me=EDGE [g=GROUP] [o=kind,at,w,z0,h,arch|...]
     slab1 k=floor|ceiling p=x,y;... z=z0,z1 mt= mb= mr= [g=]
     roof1 k=gable|hip|shed|flat p=x,y;x,y;x,y;x,y s=SIDE z=ZB a=PITCH ov=OVER th=8 wt=WALL f=0|1 mr= mu= me= mo= mi= [g=]
+    stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=]
+    fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [g=]
+    (a foundation is slab1 with k=found)
 
 - The brushes are always made again from that line (`src/build/geom.rs`). An edit removes the old entity and adds a new one in one `apply_mixed` step, because edits.py does not record changed keys of an existing brush entity.
 - edits.py writes `add_solid` with `entity` = all keyvalues, and owner_edits.py replays it as a new brush entity with the same keys. No Python change was needed.
@@ -78,12 +81,31 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - Wall arrows now show only on the room under the cursor (or the one whose wall it is next to), so arrows of a neighbouring room no longer catch a press at a corner. The «Строить» kinds sit in rows of three, so the card keeps its width.
 - Op: `house` `roof` (at, kind=shape, idx=side, by=pitch, w=overhang, floor=gables).
 
+**Item 5, «Лестница», «Ограда», «Фундамент»:**
+- The «Строить» kinds are now nine, in rows of three. Stairs and fences draw like a wall: drag, or two clicks; snapping to 0/45/90° from the start; a right click drops the drag; Esc backs out.
+- «Лестница»:
+  - drag from the bottom to the top end; rise chips 48 / 96 / «на этаж» (the wall height), width 32–96;
+  - the steps are solid boxes, one brush each; riser ≤ 12 units. Engine step height: a player walks up 18 units without jumping (sv_stepsize 18), which the hint and card state;
+  - a stair started on a floor or foundation starts on its top; on bare ground the steps go down under the lowest ground;
+  - shallower than a 6-unit tread is refused while dragging («слишком круто…»);
+  - the readout shows steps, riser, tread and length.
+- «Ограда»:
+  - «Жерди»: 6×6 posts at most 64 apart, plus two rails (posts + 2 brushes);
+  - «Частокол»: stakes about 10 wide, their tops cut on alternating slants so they read as points, plus a binding rail on the inner side (about one brush per 10 units of length);
+  - height chips 32–96; posts go under the lowest ground along the fence.
+- «Фундамент»:
+  - drag a rectangle: a stone block from under the lowest ground to its height (chips 8–48) above the highest ground under it;
+  - materials STONE/STONEFLOOR002 on top and STONE/STONEWALL013 on the sides;
+  - afterwards the working level is its top, so rooms and walls stand on it with no foot. A second foundation in the same place is refused.
+- Ops: `house` `stair` (a, b, h=rise, w), `fence` (a, b, kind, h), `slab` with kind `found` (a, b, h).
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
 - `scripts/checks/h2_room.py [1.0|1.5]`: 23 input checks pass at both scales: room, undo/redo, arrow move and undo, shared wall, right click, L-shaped floor and ceiling fill, a refused duplicate, a storey, save and reopen. vbsp++ on its map (24 parts): exit 0, no problems.
 - `scripts/checks/h3_open.py [1.0|1.5]`: 12 input checks at both scales: door, window, ghost sliding, near a corner, drag, undo/redo, Delete, arch, save and reopen. vbsp++ on its map: exit 0, no problems.
 - `scripts/checks/h4_roof.py [1.0|1.5]`: 15 input checks at both scales: four rooms; gable, hip, single-pitch, flat by clicks; R turns the ridge; duplicate refused; wall arrow carries the roof; one undo; save and reopen. vbsp++ on its map: exit 0, no problems.
+- `scripts/checks/h5_site.py [1.0|1.5]`: 20 input checks at both scales: foundation and level, room on it, undo, a stair from a floor up 144 in 12 steps, the step-height hint, the too-steep refusal, the readout, a ground stair by two clicks, rail fence (7 brushes), right click, palisade by clicks, save and reopen. vbsp++ on its map: exit 0, no problems; brushes: stair 12 (72 sides) and 4 (24), rails 7 (42), palisade 27 (162).
 - `scripts/checks/h_replay.py`: on a sandbox copy of Widows Field (WF_EDIT_* in sbhouse), build a room and a wall, save through edits.py, then replay with owner_edits.apply_text. Result: 7 add_solid records, each with rh_part in its entity; 7704 brushes, the same as the saved copy; nothing stale; the replayed map opens with the same 7 parts.
 - `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
 - Unit tests in `build::geom`, `build::room`, `build::roof` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
@@ -91,6 +113,8 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 ## Not yet / known limits
 
+- A stair up a storey inside a room goes through the ceiling: there is no opening in a floor or ceiling yet (planned with item 6, editing).
+- Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.
 - Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined.
 - The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).
 

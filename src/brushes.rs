@@ -283,16 +283,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         }
         orig.insert(id, v);
     }
-    let info: HashMap<u64, Info> = {
-        let ed = world.resource::<Editor>();
-        geo.into_iter()
-            .filter_map(|g| {
-                let text = ed.doc.solid(g.id)?;
-                let owner = ed.doc.solid_owner(g.id)?.clone();
-                Some((g.id, Info { key: brushedit::key(text), geo: g, owner, cur: None }))
-            })
-            .collect()
-    };
+    let info: HashMap<u64, Info> = geo.into_iter().map(|(g, key, owner)| (g.id, Info { key, geo: g, owner, cur: None })).collect();
     let static_tris = Arc::new(static_tris);
     let (tx, rx) = mpsc::channel();
     let st = static_tris.clone();

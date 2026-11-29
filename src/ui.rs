@@ -949,7 +949,7 @@ fn icon_occlusion(world: &mut World) {
 
 fn close_requests(mut ev: MessageReader<WindowCloseRequested>, mut ui: ResMut<UiState>, ed: Option<Res<editor::Editor>>, mut exit: MessageWriter<AppExit>) {
     for _ in ev.read() {
-        let dirty = ed.as_ref().map(|e| e.doc.is_dirty()).unwrap_or(false);
+        let dirty = ed.as_ref().map(|e| e.needs_save()).unwrap_or(false);
         if dirty {
             ui.confirm_exit = true;
         } else {
@@ -1157,7 +1157,8 @@ fn ui_system(
     let simple = u.simple;
     let has_sel = !sel.ids.is_empty();
     let ready = loaded.done && ed.is_some() && loaded.error.is_none();
-    let dirty = ed.as_ref().map(|e| e.doc.is_dirty()).unwrap_or(false);
+    let dirty = ed.as_ref().map(|e| e.needs_save()).unwrap_or(false);
+    let unrecorded = ed.as_ref().is_some_and(|e| e.unrecorded.is_some());
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
 
     // the tour opens by itself once, when the map is up
@@ -1204,7 +1205,7 @@ fn ui_system(
             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
             ui.label(egui::RichText::new(name).strong());
-            let note = if dirty { "не сохранено" } else if ready { "сохранено" } else { "" };
+            let note = if unrecorded { "правки не записаны" } else if dirty { "не сохранено" } else if ready { "сохранено" } else { "" };
             let (nr, _) = ui.allocate_exact_size(egui::vec2(96.0, 20.0), egui::Sense::hover());
             ui.painter().text(nr.left_center(), egui::Align2::LEFT_CENTER, note, egui::FontId::proportional(12.0), theme::TEXT_FAINT);
             ui.add_space(4.0);
@@ -1923,7 +1924,7 @@ fn ui_system(
             ui.horizontal(|ui| {
                 if ui.button("Сохранить и выйти").clicked() {
                     actions.push(Action::Save { path: None });
-                    actions.push(Action::Quit);
+                    actions.quit_after_save = true;
                     u.confirm_exit = false;
                 }
                 if ui.button("Выйти без сохранения").clicked() {

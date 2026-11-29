@@ -24,6 +24,15 @@ pub struct Editor {
     pub saved_revision: u64,
     /// Entities changed in this session, saved or not ("my edits" together with the edits mark).
     pub touched: HashSet<u64>,
+    /// The file was written but edits.py did not record it: regeneration still uses the older log.
+    pub unrecorded: Option<String>,
+}
+
+impl Editor {
+    /// Something is not yet durable: unwritten changes, or written but not recorded.
+    pub fn needs_save(&self) -> bool {
+        self.doc.is_dirty() || self.unrecorded.is_some()
+    }
 }
 
 #[derive(Component)]
@@ -94,6 +103,8 @@ pub struct Group {
 pub struct History {
     pub undo: Vec<Group>,
     pub redo: Vec<Group>,
+    /// Why the last undo/redo could not be applied; the step stays where it was.
+    pub failed: Option<String>,
 }
 
 #[derive(Resource)]
@@ -480,8 +491,26 @@ pub fn apply_mixed_stroke(
 pub fn undo(world: &mut World, redo: bool) -> Option<String> {
     let g = {
         let mut h = world.resource_mut::<History>();
+        h.failed = None;
         if redo { h.redo.pop() } else { h.undo.pop() }
     }?;
+    // after a save the file is re-read: a brush gone from it comes back as a new one, inside its own entity
+    let blocked = {
+        let ed = world.resource::<Editor>();
+        g.solids.iter().find_map(|c| {
+            let state = if redo { &c.after } else { &c.before };
+            match (&c.owner, state.is_some() && ed.doc.solid_owner(c.id).is_none()) {
+                (crate::doc::SolidOwner::Entity(e), true) if !ed.doc.has_slot(*e) => Some(format!("браш {}: его объект-владелец {e} уже убран из файла", c.id)),
+                _ => None,
+            }
+        })
+    };
+    if let Some(why) = blocked {
+        let mut h = world.resource_mut::<History>();
+        h.failed = Some(why);
+        if redo { h.redo.push(g) } else { h.undo.push(g) }
+        return None;
+    }
     {
         let mut ed = world.resource_mut::<Editor>();
         // one step may change an entity more than once (a stroke): undo walks back, redo forward
@@ -494,7 +523,11 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
         for c in order {
             let state = if redo { c.after.clone() } else { c.before.clone() };
-            let _ = ed.doc.put_solid(c.id, state);
+            if ed.doc.solid_owner(c.id).is_some() {
+                let _ = ed.doc.put_solid(c.id, state);
+            } else if let Some(t) = state {
+                let _ = ed.doc.add_solid(c.id, t, c.owner.clone());
+            }
         }
         ed.revision += 1;
     }

@@ -1497,6 +1497,21 @@ pub fn info(world: &mut World) -> ActionResult {
 }
 
 /// Records to drop, passed to `edits.py save`; cleared once the save went through.
+/// Puts back a forget list whose save did not go through.
+pub fn restore_forget(world: &mut World, f: Vec<String>) {
+    if f.is_empty() {
+        return;
+    }
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+        for x in f {
+            if !b.forget.contains(&x) {
+                b.forget.push(x);
+            }
+        }
+        b.rev += 1;
+    }
+}
+
 pub fn take_forget(world: &mut World) -> Vec<String> {
     let Some(mut b) = world.get_resource_mut::<Brushes>() else { return vec![] };
     let f = std::mem::take(&mut b.forget);

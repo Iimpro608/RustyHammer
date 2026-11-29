@@ -751,8 +751,8 @@ pub fn natural(world: &mut World, ids: &[u64], seed: Option<u64>) -> ActionResul
 pub fn history_json(world: &World) -> Value {
     let h = world.resource::<History>();
     json!({
-        "undo": h.undo.iter().map(|g| json!({"label": g.label, "things": g.changes.len()})).collect::<Vec<_>>(),
-        "redo": h.redo.iter().rev().map(|g| json!({"label": g.label, "things": g.changes.len()})).collect::<Vec<_>>(),
+        "undo": h.undo.iter().map(|g| json!({"label": g.label, "things": g.changes.len(), "brushes": g.solids.len()})).collect::<Vec<_>>(),
+        "redo": h.redo.iter().rev().map(|g| json!({"label": g.label, "things": g.changes.len(), "brushes": g.solids.len()})).collect::<Vec<_>>(),
     })
 }
 

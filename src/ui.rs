@@ -190,6 +190,11 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// Bookmarks and variants are read again in a couple of frames.
+    pub fn refresh_lists(&mut self) {
+        self.extra.refresh_in = 2;
+    }
+
     fn new() -> Self {
         Self {
             tool: Tool::Select,

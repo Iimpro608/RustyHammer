@@ -88,6 +88,9 @@ pub struct NewMapReq {
     /// night, dusk, day
     #[serde(default)]
     pub time: Option<String>,
+    /// flat, image: «image» opens «Рельеф из карты высот» once the map is up.
+    #[serde(default)]
+    pub relief: Option<String>,
     /// Folder the map's own folder goes into; default: [`maps_dir`].
     #[serde(default)]
     pub dir: Option<PathBuf>,

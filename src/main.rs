@@ -44,6 +44,7 @@ mod perf;
 mod pick;
 mod plainbuild;
 mod bounds;
+mod heightmap;
 mod render;
 mod names;
 mod opt;
@@ -511,6 +512,7 @@ fn main() {
     sculpt::add(&mut app);
     water::add(&mut app);
     bounds::add(&mut app);
+    heightmap::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
     paint::add(&mut app);

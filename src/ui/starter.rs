@@ -79,6 +79,7 @@ pub fn system(
     water: Option<Res<crate::water::WaterDraw>>,
     ground: Option<Res<crate::disp_new::TerrainDraw>>,
     world: Option<Res<crate::world::WorldUi>>,
+    hm: Res<crate::heightmap::HeightmapState>,
     mut st: Local<Starter>,
 ) -> Result {
     let Some(ed) = ed else { return Ok(()) };
@@ -91,7 +92,7 @@ pub fn system(
         st.empty = is_empty(&ed.doc);
     }
     let path = ed.doc.path.clone();
-    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open();
+    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open() || hm.open;
     if !st.empty || busy || st.closed.contains(&path) {
         return Ok(());
     }

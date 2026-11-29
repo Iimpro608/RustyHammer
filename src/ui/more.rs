@@ -70,12 +70,15 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
     Some(match c {
         Cmd::ToolLight => Tool::Light,
         Cmd::ToolScatter => Tool::Scatter,
+        Cmd::ToolFoliage => Tool::Foliage,
         Cmd::ToolErase => Tool::Erase,
         Cmd::ToolMeasure => Tool::Measure,
         Cmd::ToolFigure => Tool::Figure,
         Cmd::ToolFaces => Tool::Faces,
         Cmd::ToolTerrain => Tool::Terrain,
         Cmd::ToolMove => Tool::Move,
+        Cmd::ToolRotate => Tool::Rotate,
+        Cmd::ToolPlace => Tool::Place(String::new()),
         _ => return None,
     })
 }

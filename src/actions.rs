@@ -288,6 +288,30 @@ pub enum Action {
         #[serde(default)]
         stroke: Option<u64>,
     },
+    /// The «Растения» brush: `op` "paint" lays the models in the circle, "erase" takes them (or, with
+    /// `erase_any`, any prop) away. Strokes with one `stroke` id are one undo step.
+    Foliage {
+        op: String,
+        center: [f32; 3],
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default = "foliage_radius")]
+        radius: f32,
+        #[serde(default)]
+        density: Option<f32>,
+        #[serde(default)]
+        spacing: Option<f32>,
+        #[serde(default)]
+        scale: Option<[f32; 2]>,
+        #[serde(default)]
+        lean: bool,
+        #[serde(default)]
+        erase_any: bool,
+        #[serde(default)]
+        seed: Option<u64>,
+        #[serde(default)]
+        stroke: Option<u64>,
+    },
     /// Random turn (`yaw` = up to that many degrees either way, 180 = any) and tilt, optional size range.
     Randomize {
         #[serde(default)]
@@ -696,6 +720,10 @@ fn yes() -> bool {
     true
 }
 
+fn foliage_radius() -> f32 {
+    384.0
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TfItem {
@@ -713,7 +741,7 @@ impl Action {
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile", "foliage",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
@@ -765,6 +793,7 @@ pub enum ToolReq {
     Figure,
     Faces,
     Terrain,
+    Foliage,
 }
 
 #[derive(Resource)]
@@ -1098,6 +1127,7 @@ fn status(world: &mut World) -> Value {
     let glows = crate::litglow::count(world);
     v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
     v["listen"] = world.resource::<crate::listen::Listen>().json();
+    v["foliage"] = crate::foliage::status(world);
     if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
         v["light_check"] = c.json();
     }
@@ -1954,6 +1984,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ls = layer_list(&layers)?.unwrap_or_else(|| Layer::ALL.into_iter().filter(|l| l.is_entity_layer() && *l != Layer::Lights && *l != Layer::Other).collect());
             tools::erase(world, &cs, radius, &ls, stroke)
         })(),
+        Action::Foliage { op, center, models, radius, density, spacing, scale, lean, erase_any, seed, stroke } => match op.as_str() {
+            "paint" => crate::foliage::paint(
+                world,
+                crate::foliage::Paint {
+                    center,
+                    models,
+                    radius,
+                    density: density.unwrap_or(0.1),
+                    spacing: spacing.unwrap_or(120.0).max(0.0),
+                    scale: scale.unwrap_or([0.85, 1.2]),
+                    lean,
+                    seed,
+                    stroke,
+                },
+            ),
+            "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
+            o => Err(format!("op must be paint or erase, not {o}")),
+        },
         Action::Randomize { ids, yaw, tilt, scale, seed } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)
@@ -2144,6 +2192,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "figure" => Some(ToolReq::Figure),
                 "faces" => Some(ToolReq::Faces),
                 "terrain" => Some(ToolReq::Terrain),
+                "foliage" => Some(ToolReq::Foliage),
                 _ => None,
             };
             match t {
@@ -2160,8 +2209,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Some(patch) => match cur.merged(&patch) {
                     Ok(n) => {
                         let v = n.json();
-                        *world.resource_mut::<crate::settings::Settings>() = n;
-                        Ok(json!({"settings": v, "file": crate::settings::file()}))
+                        match n.save() {
+                            Ok(()) => {
+                                *world.resource_mut::<crate::settings::Settings>() = n;
+                                Ok(json!({"settings": v, "file": crate::settings::file()}))
+                            }
+                            Err(e) => Err(format!("настройки не записаны: {e}")),
+                        }
                     }
                     Err(e) => Err(e),
                 },
@@ -2229,7 +2283,16 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             (_, _, Some(n)) => crate::work::variant_delete(world, &n),
             _ => Ok(crate::work::variants_json(world)),
         },
-        Action::Bookmark { save, go, delete } => crate::work::bookmark(world, save, go, delete),
+        Action::Bookmark { save, go, delete } => {
+            let changed = save.is_some() || delete.is_some();
+            let r = crate::work::bookmark(world, save, go, delete);
+            if changed {
+                if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+                    u.refresh_lists();
+                }
+            }
+            r
+        }
         Action::Kit { name, add, remove, delete } => (|| {
             let mut c = world.get_resource_mut::<Catalog>().ok_or("the catalogue is not loaded")?;
             let Some(n) = name else {
@@ -2468,10 +2531,15 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
     if p.reply.is_none() {
         let mut a = world.resource_mut::<Actions>();
         a.last_ui = Some(match &r {
-            Ok(v) => match v.get("path").and_then(|x| x.as_str()) {
-                Some(path) => format!("Снимок сохранён: {path}"),
-                None => "Готово".into(),
-            },
+            Ok(v) => {
+                let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map_or(0, |a| a.len());
+                match v.get("path").and_then(|x| x.as_str()) {
+                    Some(path) => format!("Снимок сохранён: {path}"),
+                    None if n("no_ground_below") > 0 => format!("Сделано не со всем: нет земли внизу, не сдвинуто: {}", n("no_ground_below")),
+                    None if n("skipped") > 0 => format!("Сделано не со всем, пропущено: {}", n("skipped")),
+                    None => "Готово".into(),
+                }
+            }
             Err(e) => format!("Не вышло: {}", crate::log::ru_ui(e)),
         });
         if let Err(e) = &r {
@@ -2552,6 +2620,7 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                     }
                     if ok {
                         world.resource_mut::<Editor>().unrecorded = None;
+                        editor::read_recorded(world);
                         if quit {
                             world.resource_mut::<Actions>().push(Action::Quit);
                         }

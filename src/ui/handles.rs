@@ -86,6 +86,10 @@ pub struct Handles {
     /// When that press was: the second press of a double click belongs to the world, not to handles that
     /// the first one brought up under it.
     last_press_at: Option<std::time::Instant>,
+    /// Height of the one selected thing above the surface under it, when it is raised; and a press on
+    /// the tag's «на землю».
+    pub above: Option<f32>,
+    pub ground_req: bool,
 }
 
 impl Handles {
@@ -112,11 +116,13 @@ impl Handles {
             "drag": self.drag.as_ref().map(|d| d.part.code()),
             "readout": self.readout.as_ref().map(|r| r.1.clone()),
             "size": self.size,
+            "above": self.above,
             "debug": self.debug,
             "last_press": self.last_press.map(|(p, part)| serde_json::json!({"at": [p.x, p.y], "part": part.map(Part::code)})),
             "pivot": self.shape.as_ref().map(|s| to_source(s.pivot)),
             "centre": self.shape.as_ref().map(|s| v(s.centre)),
             "tips": self.shape.as_ref().map(|s| s.tips.iter().map(|t| t.map(v)).collect::<Vec<_>>()),
+            "z_from": self.shape.as_ref().map(|s| s.z_from),
             "planes": self.shape.as_ref().map(|s| s.planes.iter().map(|q| q.map(|q| v((q[0] + q[1] + q[2] + q[3]) / 4.0))).collect::<Vec<_>>()),
             "ring": self.shape.as_ref().filter(|s| !s.ring.is_empty()).map(|s| s.ring.iter().step_by(8).map(|p| v(*p)).collect::<Vec<_>>()),
         })
@@ -132,6 +138,13 @@ pub struct Shape {
     /// XY, XZ, YZ squares; none when seen edge-on.
     pub planes: [Option<[Vec2; 4]>; 3],
     pub ring: Vec<Vec2>,
+    /// World units per window pixel at the pivot.
+    pub unit: f32,
+    /// The Z arrow points straight up the screen because the real one points at the eye (seen from above).
+    pub z_on_screen: bool,
+    /// Share of the Z arrow's length covered by the selected thing on screen; the arrow is drawn and
+    /// taken only past it, the part over the thing belongs to the thing.
+    pub z_from: f32,
 }
 
 pub struct Drag {
@@ -145,6 +158,13 @@ pub struct Drag {
     t: Vec3,
     base: Vec3,
     lifting: bool,
+    /// Alt was held at some point: the drag lifted the thing, and it is not set down at the end.
+    lifted: bool,
+    /// Height by pointer travel, for a lift seen from above where no ray runs along the vertical:
+    /// the window point it was taken from and world units per pixel.
+    by_px: Option<(Vec2, f32, Vec2)>,
+    /// Normal of the upright plane a body drag runs in when the level one runs along the view.
+    facing: Option<Vec3>,
     phi: f32,
     yaw: f32,
 }
@@ -192,7 +212,7 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     // world units for one window pixel at the pivot
     let unit = 1.0 / px;
     let k = zoom * unit;
-    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new() };
+    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new(), unit, z_on_screen: false, z_from: 0.22 };
     if rotate {
         let r = RING * k;
         s.ring = (0..=64).filter_map(|i| {
@@ -211,6 +231,15 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
                 s.tips[i] = Some(t);
             }
         }
+    }
+    // seen from above the Z arrow would be a dot under the thing: it is drawn up the screen instead, so
+    // lifting is never out of reach
+    if s.tips[2].is_none() {
+        // into the empty quarter, away from the X and Y arrows and the square between them
+        let away = -[s.tips[0], s.tips[1]].iter().flatten().map(|t| (*t - c).normalize_or_zero()).sum::<Vec2>();
+        let dir = if away.length() > 0.3 { away.normalize() } else { Vec2::NEG_Y };
+        s.tips[2] = Some(c + dir * 0.8 * ARM * zoom);
+        s.z_on_screen = true;
     }
     for (n, (_, i, j)) in PLANES.iter().enumerate() {
         let (lo, hi) = (PLANE_LO * k, PLANE_HI * k);
@@ -251,7 +280,50 @@ fn in_quad(p: Vec2, q: &[Vec2; 4]) -> bool {
 
 /// Where an arrow's grab area starts and ends on screen.
 fn arrow_span(s: &Shape, t: Vec2, k: f32) -> (Vec2, Vec2) {
-    (s.centre + (t - s.centre) * 0.22, t + (t - s.centre).normalize_or_zero() * 8.0 * k)
+    let from = if Some(t) == s.tips[2] { s.z_from } else { 0.22 };
+    (s.centre + (t - s.centre) * from, t + (t - s.centre).normalize_or_zero() * 8.0 * k)
+}
+
+/// Lengthens the Z arrow past the selected things as seen on screen, so a clear part of it always sticks
+/// out of a tall or near thing to lift it by.
+fn clear_z(world: &World, s: &mut Shape, cam: &Camera, gt: &GlobalTransform, k: f32) {
+    let Some(t) = s.tips[2] else { return };
+    let dir = (t - s.centre).normalize_or_zero();
+    let len = (t - s.centre).length();
+    let fwd = gt.forward().as_vec3();
+    let ents = world.resource::<Ents>();
+    let mut reach = 0.0f32;
+    for id in world.resource::<Selection>().ids.iter().take(64) {
+        let Some(p) = ents.pick.get(id) else { continue };
+        for i in 0..8 {
+            let v = Vec3::new(if i & 1 == 0 { p.lo.x } else { p.hi.x }, if i & 2 == 0 { p.lo.y } else { p.hi.y }, if i & 4 == 0 { p.lo.z } else { p.hi.z });
+            if (v - gt.translation()).dot(fwd) <= 1.0 {
+                continue;
+            }
+            if let Ok(q) = cam.world_to_viewport(gt, v) {
+                reach = reach.max((q - s.centre).dot(dir));
+            }
+        }
+    }
+    if reach <= 0.22 * len {
+        return;
+    }
+    // at least half an arrow sticks out past the thing, inside the view; when that does not fit (a tree
+    // filling the screen) the arrow keeps its length and wins over the thing along all of it
+    let full = len.max(reach + 0.5 * ARM * k);
+    let room = {
+        let u = world.resource::<UiState>();
+        u.view_rect.map(|r| {
+            let (min, max) = (Vec2::new(r.min.x, r.min.y) * u.zoom, Vec2::new(r.max.x, r.max.y) * u.zoom);
+            let along = |c: f32, d: f32, lo: f32, hi: f32| if d > 1e-4 { (hi - c) / d } else if d < -1e-4 { (lo - c) / d } else { f32::MAX };
+            along(s.centre.x, dir.x, min.x, max.x).min(along(s.centre.y, dir.y, min.y, max.y)) - 24.0 * u.zoom
+        })
+    };
+    if room.is_some_and(|room| full > room) {
+        return;
+    }
+    s.tips[2] = Some(s.centre + dir * full);
+    s.z_from = (reach / full).clamp(0.22, 0.9);
 }
 
 fn quad_dist(p: Vec2, q: &[Vec2; 4]) -> f32 {
@@ -325,6 +397,11 @@ fn plane_normal(p: Part) -> Vec3 {
     }
 }
 
+/// A ray close to vertical: along the vertical it gives no usable height, the pointer's travel does.
+fn steep(ray: Ray3d) -> bool {
+    ray.direction.y.abs() > 0.9
+}
+
 fn snap(v: f32, step: f32) -> f32 {
     (v / step).round() * step
 }
@@ -346,17 +423,36 @@ pub fn update(world: &mut World) {
     };
     let rotate = tool == Tool::Rotate;
 
+    if std::mem::take(&mut world.resource_mut::<UiState>().hd.ground_req) {
+        world.resource_mut::<Actions>().push(Action::Ground { ids: None });
+    }
+    let above = {
+        let ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+        match (ids.as_slice(), world.resource::<UiState>().hd.drag.is_none()) {
+            ([id], true) => super::height_above(world, *id, &ids.iter().copied().collect()).filter(|h| *h > super::RESTING),
+            _ => None,
+        }
+    };
+    world.resource_mut::<UiState>().hd.above = above;
+
     if world.resource::<UiState>().hd.drag.is_some() {
         if keys.just_pressed(KeyCode::Escape) || buttons.just_pressed(MouseButton::Right) {
             end(world, false);
         } else if !buttons.pressed(MouseButton::Left) {
+            // a move or a modifier change in the release frame is part of the drag: take it before committing
+            if let (Some(r), Some(p)) = (ray, pointer) {
+                drag_to(world, r, p, &keys);
+            }
             end(world, true);
         } else if let (Some(r), Some(p)) = (ray, pointer) {
             drag_to(world, r, p, &keys);
         }
         let piv = world.resource::<UiState>().hd.drag.as_ref().map(|d| d.pivot + d.t);
         let s = match (piv.or_else(|| pivot(world)), cam.as_ref()) {
-            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k).map(|mut s| {
+                clear_z(world, &mut s, c, gt, k);
+                s
+            }),
             _ => None,
         };
         world.resource_mut::<UiState>().hd.shape = s;
@@ -365,7 +461,12 @@ pub fn update(world: &mut World) {
 
     let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
     let s = match (on.then(|| pivot(world)).flatten(), cam.as_ref()) {
-        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k).map(|mut s| {
+            if crate::brushes::handle_pivot(world).is_none() {
+                clear_z(world, &mut s, c, gt, k);
+            }
+            s
+        }),
         _ => None,
     };
     let mut hover = match (&s, pointer, over_ui) {
@@ -374,7 +475,8 @@ pub fn update(world: &mut World) {
     };
     // An arrow drawn across the selected thing gives way to the thing: a press on its body drags it over
     // the ground. The outer part of the arrow, by the tip, stays the arrow.
-    if let (Some(part @ (Part::X | Part::Y | Part::Z)), Some(s), Some(p), Some(r)) = (hover, &s, pointer, ray) {
+    // The Z arrow is taken only past the thing (clear_z), so it never gives way.
+    if let (Some(part @ (Part::X | Part::Y)), Some(s), Some(p), Some(r)) = (hover, &s, pointer, ray) {
         let i = AXES.iter().position(|a| *a == part).unwrap();
         if let Some(t) = s.tips[i] {
             let along = (p - s.centre).dot(t - s.centre) / (t - s.centre).length_squared().max(1.0);
@@ -406,7 +508,7 @@ pub fn update(world: &mut World) {
             u.hd.last_press_at = Some(now);
         }
         if let (Some(part), Some(r)) = (hover, ray) {
-            start(world, part, r, None);
+            start(world, part, r, None, pointer);
             world.resource_mut::<UiState>().press = None;
             return;
         } else if matches!(tool, Tool::Select | Tool::Move) {
@@ -439,13 +541,13 @@ pub fn update(world: &mut World) {
         world.resource_mut::<Actions>().push(a);
     }
     let Ok(r0) = c.viewport_to_world(gt, p0) else { return };
-    start(world, Part::Body, r0, Some(ids));
+    start(world, Part::Body, r0, Some(ids), Some(p0));
     if let Some(r) = ray {
         drag_to(world, r, p, &keys);
     }
 }
 
-fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
+fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: Option<Vec2>) {
     let brushes = ids.is_none() && crate::brushes::handle_pivot(world).is_some();
     let target = if brushes {
         crate::brushes::drag_begin(world);
@@ -461,8 +563,10 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
         Target::Ents(v) if part == Part::Body => v.iter().map(|x| x.2.translation).sum::<Vec3>() / v.len().max(1) as f32,
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
-    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, phi: 0.0, yaw: 0.0 };
+    let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
+    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0 };
     match part {
+        Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == part).unwrap();
             d.s0 = axis_param(ray, pivot, axis(i)).unwrap_or(0.0);
@@ -470,7 +574,21 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
         Part::XY | Part::XZ | Part::YZ => d.anchor = ray_plane(ray, pivot, plane_normal(part)).unwrap_or(pivot),
         // a level plane through the thing, not the ground behind it: at a grazing view the ground
         // hit runs off by hundreds of units per pixel
-        Part::Centre | Part::Body => d.anchor = ray_plane(ray, pivot, Vec3::Y).unwrap_or(pivot),
+        Part::Centre | Part::Body => {
+            // under about 12 degrees between the eye and the thing a pixel moves it tens of units
+            let off = pivot - ray.origin;
+            let level = off.y.abs() > 0.2 * Vec2::new(off.x, off.z).length();
+            match ray_plane(ray, pivot, Vec3::Y).filter(|_| level) {
+                Some(h) => d.anchor = h,
+                // the thing is near eye level and its level plane runs along the view: it is carried
+                // across the screen instead, in the upright plane facing the eye
+                None => {
+                    let f = Vec3::new(ray.direction.x, 0.0, ray.direction.z).normalize_or(Vec3::X);
+                    d.facing = Some(f);
+                    d.anchor = ray_plane(ray, pivot, f).unwrap_or(pivot);
+                }
+            }
+        }
         Part::Ring => {
             let h = ray_plane(ray, pivot, Vec3::Y).unwrap_or(pivot + Vec3::Z);
             d.phi = (h.x - pivot.x).atan2(h.z - pivot.z);
@@ -494,6 +612,14 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     };
     let Some(mut d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
     match d.part {
+        Part::Z if d.by_px.is_some() => {
+            let (p0, unit, dir) = d.by_px.unwrap();
+            let mut v = (p - p0).dot(dir) * unit;
+            if snap_on {
+                v = snap(v, grid);
+            }
+            d.t = Vec3::Y * v;
+        }
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == d.part).unwrap();
             if let Some(s) = axis_param(ray, d.pivot, axis(i)) {
@@ -517,10 +643,19 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             if alt {
                 if !d.lifting {
                     d.lifting = true;
+                    d.lifted = true;
                     d.base = d.t;
                     d.s0 = axis_param(ray, d.pivot + d.base, Vec3::Y).unwrap_or(0.0);
+                    let unit = world.resource::<UiState>().hd.shape.as_ref().map(|s| s.unit).unwrap_or(1.0);
+                    d.by_px = steep(ray).then_some((p, unit, Vec2::NEG_Y));
                 }
-                if let Some(s) = axis_param(ray, d.pivot + d.base, Vec3::Y) {
+                if let Some((p0, unit, dir)) = d.by_px {
+                    let mut v = (p - p0).dot(dir) * unit;
+                    if snap_on {
+                        v = snap(v, grid);
+                    }
+                    d.t = d.base + Vec3::Y * v;
+                } else if let Some(s) = axis_param(ray, d.pivot + d.base, Vec3::Y) {
                     let mut v = s - d.s0;
                     if snap_on {
                         v = snap(v, grid);
@@ -530,11 +665,13 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             } else {
                 if d.lifting {
                     d.lifting = false;
+                    d.by_px = None;
                     d.base = d.t;
-                    d.anchor = ray_plane(ray, d.pivot + d.t, Vec3::Y).unwrap_or(d.anchor);
+                    d.anchor = ray_plane(ray, d.pivot + d.t, d.facing.unwrap_or(Vec3::Y)).unwrap_or(d.anchor);
                 }
-                if let Some(h) = ray_plane(ray, d.anchor, Vec3::Y) {
+                if let Some(h) = ray_plane(ray, d.anchor, d.facing.unwrap_or(Vec3::Y)) {
                     let mut m = h - d.anchor;
+                    m.y = 0.0;
                     if shift {
                         // along whichever ground axis the drag has gone further
                         let full = d.base + m;
@@ -645,7 +782,7 @@ fn end(world: &mut World, commit: bool) {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
-            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifting) {
+            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted) {
                 surface_snap(world, &mut out);
             }
             world.resource_mut::<Actions>().push(Action::Transform { items: out });
@@ -669,7 +806,7 @@ fn part_hint(p: Part) -> &'static str {
         Part::XY => "двигать по земле",
         Part::XZ => "двигать в стене X–Z",
         Part::YZ => "двигать в стене Y–Z",
-        Part::Centre | Part::Body => "двигать по земле за мышью",
+        Part::Centre | Part::Body => "двигать по земле за мышью · Alt — выше/ниже",
         Part::Ring => "повернуть",
     }
 }
@@ -684,7 +821,25 @@ fn label(painter: &egui::Painter, at: egui::Pos2, text: &str, col: Color32, view
     painter.galley(r.min + egui::vec2(7.0, 3.0), g, Color32::WHITE);
 }
 
-pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
+pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) {
+    if let (Some(a), Some(s), None) = (h.above, &h.shape, &h.drag) {
+        // a raised thing says so, and is set down with one click
+        let at = egui::pos2(s.centre.x / zoom, s.centre.y / zoom) + egui::vec2(-20.0, 22.0) * h.size.max(0.5);
+        let mut down = false;
+        egui::Area::new(egui::Id::new("lift_tag")).order(egui::Order::Middle).pivot(egui::Align2::RIGHT_TOP).fixed_pos(at).show(ctx, |ui| {
+            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(20, 21, 24, 225)).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.label(egui::RichText::new(format!("над землёй: {}", crate::names::num(a as f64, 0))).size(12.5).color(theme::TEXT));
+                    theme::mark(ui.ctx(), "lift:tag", r.rect);
+                    let b = ui.small_button("на землю").on_hover_text("Опустить на то, что под ней (End)");
+                    theme::mark(ui.ctx(), "lift:ground", b.rect);
+                    down = b.clicked();
+                });
+            });
+        });
+        h.ground_req |= down;
+    }
+    let h = &*h;
     let Some(s) = &h.shape else { return };
     let sz = h.size.max(0.5);
     match (&h.drag, h.hover) {
@@ -748,7 +903,13 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
             let col = if on { lighten(COL[i]) } else { COL[i] };
             let w = if on { 8.0 } else { 4.5 } * sz;
             let cone = 17.0 * sz;
-            let from = c + dir * (CENTRE + 3.0) * sz;
+            let mut from = c + dir * (CENTRE + 3.0) * sz;
+            if i == 2 && s.z_from > 0.23 {
+                // over the thing only a thin lead; the arrow proper starts past it
+                let start = c + (tip - c) * s.z_from;
+                painter.line_segment([from, start], Stroke::new(1.5 * sz, col.gamma_multiply(0.7)));
+                from = start;
+            }
             let base = tip - dir * cone;
             if on {
                 // a soft wide glow so the grabbed arrow cannot be mistaken
@@ -850,6 +1011,9 @@ mod tests {
             tips: [Some(c + Vec2::X * ARM), Some(c - Vec2::Y * ARM), Some(c + Vec2::new(-0.3, 0.3) * ARM)],
             planes: [Some(sq(Vec2::X, -Vec2::Y)), None, None],
             ring: Vec::new(),
+            unit: 1.0,
+            z_on_screen: false,
+            z_from: 0.22,
         }
     }
 

@@ -117,6 +117,19 @@ impl Default for Settings {
     }
 }
 
+/// Writes beside the target and renames over it, so a failed write leaves the old file whole.
+pub fn write_atomic(f: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let tmp = f.with_extension("tmp-write");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, f).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", f.display())
+    })
+}
+
 pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
 
 /// Picture presets: name, draw distance, trees and bushes up to (0 — all), shadow setting of
@@ -141,12 +154,8 @@ impl Settings {
         std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped()
     }
 
-    pub fn save(&self) {
-        let f = file();
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(&f, serde_json::to_string_pretty(self).unwrap_or_default());
+    pub fn save(&self) -> Result<(), String> {
+        write_atomic(&file(), &serde_json::to_string_pretty(self).unwrap_or_default())
     }
 
     pub fn clamped(mut self) -> Settings {
@@ -198,6 +207,8 @@ pub fn apply(
     mut view: ResMut<ViewState>,
     mut ctl: ResMut<CamCtl>,
     mut autosave: ResMut<Autosave>,
+    mut brush: Option<ResMut<crate::brushes::BrushSel>>,
+    mut brushes: Option<ResMut<crate::brushes::Brushes>>,
     lit: Option<ResMut<crate::lit::Lit>>,
 ) {
     let first = last.is_none();
@@ -230,8 +241,18 @@ pub fn apply(
         }
     }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
+    if !first && prev.take_along != set.take_along {
+        if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
+            b.take_along = set.take_along;
+            if let Some(bs) = brushes.as_mut() {
+                bs.rev += 1;
+            }
+        }
+    }
     if !first {
-        set.save();
+        if let Err(e) = set.save() {
+            warn!("settings not saved: {e}");
+        }
     }
     *last = Some(set.clone());
 }

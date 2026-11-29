@@ -1,4 +1,4 @@
-"""Codex #12: an autosave is offered back only against the map it was taken from. One left by a crash is
+"""Review #12: an autosave is offered back only against the map it was taken from. One left by a crash is
 offered; the same file made against another generation of the map (most things gone by id) is not. Real input."""
 import glob, os, re, sys, time
 sys.path.insert(0, os.path.dirname(__file__))

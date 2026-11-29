@@ -20,7 +20,7 @@ Checks: `scripts/checks/run_checks.py` runs every script against a sandbox copy 
 
 **Step 1 (installed, b3873a5).**
 - «Карта сверху» on a cold cache, through input (menu button): picture in 0.3 s after the click (render 120–160 ms), cache written; reopen 0.1–0.2 s; after a save and restart the outdated cached picture shows at once and is redrawn on open. Shots `sb8/shots/mm1_cold.png`, `mm2_after_save.png`.
-  - The picture on show stays until a new one comes out right; a frame that is ≥97 % one colour is retried (8 captures), then reported in the window with «Ещё раз» (Codex #6). Not forced through input: an empty first frame did not happen in these runs; covered by a unit test only.
+  - The picture on show stays until a new one comes out right; a frame that is ≥97 % one colour is retried (8 captures), then reported in the window with «Ещё раз» (review #6). Not forced through input: an empty first frame did not happen in these runs; covered by a unit test only.
   - The cache is still keyed by VMF mtime, but an outdated picture is shown and redrawn instead of dropped. A picture of unsaved edits is written without a file stamp, so the next session redraws it; a save right after a draw restamps it.
 - QA #6 body drag: through input, a 100×180 px drag moved the thing 115 units and its pivot ends 14 px from the cursor.
 - QA #7: a press on the Z (or X/Y) arrow shaft where it crosses the selected thing's own body now drags the body; within 30 pt of the arrow tip the arrow still takes it. Reproduced on the old exe (grabbed `z`), passes on the new one. Script `q67.py`.
@@ -67,7 +67,7 @@ What `main` has:
   - eyedropper (Alt+click).
   - With no face picked, «Сменить…» paints every side of the selected brushes.
   - The brush card has a button that opens the tool; in Простой mode that button is the only way in.
-- **Fixes from the review of 37aef68** (`../CODEX_REVIEW.md`):
+- **Fixes from the review of 37aef68** (the code review list beside the repo):
   - **#1**: a class change, for example prop_static to prop_dynamic, is one change record, not a removal (`edits.py`).
   - **Replay**: additions survive removal of the last original entity (`owner_edits.py`).
   - **#4**: a failed edits.py run leaves the editor unsaved (status `unrecorded`, title «правки не записаны»). The forget list stays for the retry. «Сохранить и выйти» quits only after a recorded save.
@@ -87,7 +87,7 @@ What `main` has:
   - **#3:** a structure keeps the set of things it carried when it was selected, so moving it never picks up more. A copy carries the copies of those things, so deleting the copy leaves the originals.
   - **#4:** Delete, Ctrl+D, H and «На землю» work on a brush selection (keys, strip button, `run`).
   - **#5:** `edits.py open` without `base/<map>.gen.vmf`: when the generator's build VMF predates every edit, it is used and copied as the base. The real folder only has the old `…b1.gen.vmf`.
-  - **#2 and #11:** fixed by Codex #7.
+  - **#2 and #11:** fixed by review #7.
 - **edits.py:**
   - brushes are compared by their texture axes too, so a texture-only edit gets saved;
   - a brush that is both moved and recoloured is saved as `replace_solid`.
@@ -101,12 +101,12 @@ The Python files `maps_src/widows_field/gen/owner_edits.py` and `build_hammer/to
   - QA #4 (Ctrl+D and Delete keys, qa4.py);
   - the regression scripts uxovl.py, hd.py and simple.py on the installed build.
 - **Through the control port only:**
-  - Codex #3 and #4 (cx34.py);
+  - review #3 and #4 (cx34.py);
   - #8 (cx8.py);
   - #2 (cx2.py: crash, then restart);
   - #7 (cx7.py: set, save, replay);
   - QA #3 (qa3.py).
-- **Python fixtures only:** Codex #1 and the replay additions (codex1.py), QA #5 (open with an empty base folder against the real generator VMF, read-only).
+- **Python fixtures only:** review #1 and the replay additions (review1.py), QA #5 (open with an empty base folder against the real generator VMF, read-only).
 - All the scripts are in `scripts/checks/`. Sandbox: sb7 on control port 27735, started with `sb7run.sh`.
 
 ## Branches
@@ -117,7 +117,7 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
 
 - **Leftover from #3:** a brush deleted, saved, then brought back by undo is saved as `remove_solid` plus `add_solid`. The geometry is right, but the pair does not cancel out.
 - **Texture comparison:** the new texture-axis check in `same_solid` has not been tried on a file saved by Hammer itself. If Hammer rounds the axes differently, untouched brushes would show up as changed. The shift tolerance is 0.05 texel.
-- **Open review items (`../CODEX_REVIEW.md`):**
+- **Open review items (the code review list beside the repo):**
   - #5 and #6 (minimap) belong to wf-ux;
   - closed on 11-29, each with a check in `scripts/checks/`:
     - #10: headless, `where` and `problems` work, and `input`/`ui`/`explain` are refused (cx10);
@@ -130,14 +130,24 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
     - #22: «забыть» is an undo step and counts as unsaved (cx22);
     - #23a: parallel ray;
     - #28: a reload resets search results and problem bounds; catalogue requests before the first map answer instead of crashing (cx10).
-  - Still open: #9 (probably covered by QA #4), #17, #18, #19, #20, #21, #23, #24–#27. Also open in #11: an immutable build input and a lock on the recorder, against Hammer or a second editor.
+  - closed on 11-29, second batch:
+    - #9: delete, copy, hide and ground work on a brush selection from the tile, the key and the command palette (cx9);
+    - #17: a structure turned by a free angle replays to the same brush texts, so its name still finds it (cx17);
+    - #19: «моё» comes from the owner records found at open plus what changed this session, so it survives a restart and an undo past the save takes it off (cx19, q10);
+    - #21: the catalogue's «on the map» flags follow placing, deleting and opening another map (cx21);
+    - #24: a move that arrives in the release frame ends the drag where the cursor was let go (cx24);
+    - #25: settings, groups and catalogue preferences are written atomically and report a failed write; take-along from the settings reaches the live selection; a refused group leaves groups alone; bookmarks refresh after any change (cx25);
+    - #26: the context menu opens at the fresh pointer position;
+    - #27: partial results say so, random size keeps the angles, the history counts brushes (cx27).
+  - #20 in part: a still cursor over an unchanged scene reuses its ground hit and hover list. Still synchronous: scatter dabs, ground/align, problem scan, structure adjacency, remesh input, the VMF write, model import on placement.
+  - Still open: #18 (a multi-solid brush entity split on replay), #23 (stale BVH published), the #21 thumbnail decode on the main thread, and in #11 an immutable build input with a lock on the recorder, against Hammer or a second editor.
 
 ## Where to resume
 
 - **Stage 6c** (not started): box by drag, face resize, vertex/edge move with a convexity check, clip, hollow, primitives, func_detail by default, tie to entity / move to world. Verify through `input` and with vbsp++ on a small test map.
 - **Then:** the 6d cost estimate, and the icon batch from the lead.
 - **New icon ids from 6b** (vector placeholders, no frame): `tool_faces`, `act_eyedrop`, `act_fit`, `act_align_world`, `act_align_face`.
-- **Regression scripts** are in the session scratchpad and may be gone: ovl.py, hd.py, simple.py, fc.py (faces), codex1.py, cx34.py, cx8.py, cx2.py, cx7.py, brush_rt.py, carry.py. They run against a sandbox copy on control port 27735, never against the owner's files.
+- **Regression scripts** are in the session scratchpad and may be gone: ovl.py, hd.py, simple.py, fc.py (faces), review1.py, cx34.py, cx8.py, cx2.py, cx7.py, brush_rt.py, carry.py. They run against a sandbox copy on control port 27735, never against the owner's files.
 
 ## Not done from the QA list
 

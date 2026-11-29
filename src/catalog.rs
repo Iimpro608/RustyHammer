@@ -315,6 +315,26 @@ impl Catalog {
         Ok(())
     }
 
+    /// The export process has ended and waits to be read.
+    pub fn export_done(&self) -> bool {
+        matches!(&self.state, LoadState::Exporting(p, _) if p.done())
+    }
+
+    /// «Уже стоит на карте» from the models the map uses now; models built into the map stay flagged.
+    pub fn refresh_on_map(&mut self, map_models: &HashSet<String>) {
+        let mut changed = false;
+        for it in self.items.iter_mut().filter(|i| i.pack != "map") {
+            let on = map_models.contains(&it.path);
+            if it.on_map != on {
+                it.on_map = on;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rev += 1;
+        }
+    }
+
     /// True on the frame the export finished, either way.
     pub fn poll_export(&mut self, map_models: &HashSet<String>) -> bool {
         let LoadState::Exporting(p, _) = &self.state else { return false };
@@ -344,7 +364,9 @@ impl Catalog {
     pub fn save_prefs(&mut self) {
         self.rev += 1;
         let p = Prefs { favorites: self.favorites.clone(), recent: self.recent.clone(), tag_fix: self.tag_fix.clone(), names: self.names.clone(), kits: self.kits.clone(), structures: self.structures.clone() };
-        let _ = std::fs::write(prefs_file(), serde_json::to_string_pretty(&p).unwrap_or_default());
+        if let Err(e) = crate::settings::write_atomic(&prefs_file(), &serde_json::to_string_pretty(&p).unwrap_or_default()) {
+            warn!("catalogue preferences not saved: {e}");
+        }
     }
 
     /// Adds models to a set (made if new) or takes them out; an emptied set stays until deleted.

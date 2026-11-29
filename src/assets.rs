@@ -34,7 +34,8 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
     let (mode, cutoff) = match m.mode {
         Mode::Opaque => (AlphaMode::Opaque, 0.0),
         Mode::Mask(r) => (AlphaMode::Mask(r), r),
-        Mode::Blend => (AlphaMode::Blend, 0.0),
+        // negative: the depth and shadow passes cut at this alpha, the colour pass blends
+        Mode::Blend => (AlphaMode::Blend, -0.5),
         Mode::Add => (AlphaMode::Add, 0.0),
     };
     // VMT colours are gamma-space; the shader works in linear light

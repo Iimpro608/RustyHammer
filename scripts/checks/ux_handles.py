@@ -103,6 +103,14 @@ p, pid = find_prop()
 if pid:
     e.call(cmd='settings', set={'handle_size': 2.0})
     e.click(p)
+    # the Z arrow wins over the thing along all of its drawn length (lifting is never out of reach):
+    # the click spot is taken off it
+    for dx, dy in ((0, 0), (40, 0), (-40, 0), (0, 40), (60, 30), (-60, 30), (0, -40)):
+        q = [p[0] + dx, p[1] + dy]
+        e.inp({'move': q}, frames=3)
+        if e.ui()['handles'].get('hover') is None and pid in (e.ui().get('hover_ids') or []):
+            p = q
+            break
     o0 = e.ent(pid)['origin']
     e.drag(p, [p[0] + 100, p[1] + 30], frames=12)
     o1 = e.ent(pid)['origin']

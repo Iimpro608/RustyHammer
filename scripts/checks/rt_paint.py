@@ -39,7 +39,7 @@ if own_t5p:
     check(ops.get('replace_solid', 0) == 2 and ops.get('disp_edit', 0) >= 1 and set(ops) == {'replace_solid', 'disp_edit'},
           'two faces with another blend: whole brushes held to their terrain; painted in place: reshape records')
 else:
-    check(ops and set(ops) <= {'replace_solid', 'disp_edit'} and not rep['warnings'], 'painted terrain: only terrain records, no warnings')
+    check(ops and set(ops) <= {'replace_solid', 'disp_edit', 'change'} and not rep['warnings'], 'reshaped or painted terrain: terrain records (and things that followed the ground), no warnings')
 check(all(r.get('disp_base') for r in data['edits'] if r['op'] == 'replace_solid'), 'the whole-brush records carry the generator terrain they replace')
 new, r = OE.apply_text(base_text, data['edits'])
 check(not r['stale'], f'replay: nothing stale ({r["applied"]})')

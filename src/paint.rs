@@ -454,6 +454,7 @@ pub fn report(world: &World) -> Value {
     json!({
         "pairs": p.pairs.iter().map(|x| json!([x.mat, x.a, x.b])).collect::<Vec<_>>(),
         "swatches": p.swatches.iter().map(|s| json!([s.tex, s.name])).collect::<Vec<_>>(),
+        "rgb": p.swatches.iter().map(|s| (s.tex.clone(), s.rgb)).collect::<std::collections::BTreeMap<_, _>>(),
     })
 }
 

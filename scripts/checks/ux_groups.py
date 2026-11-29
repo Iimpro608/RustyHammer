@@ -152,6 +152,12 @@ for simple in (False, True):
     e.check(r is not None and lm is not None and lm[0] >= r[2] - 2, f'{mode}: key 4 opens «Свет» with the light bar after its tools {r} {lm}')
     e.shot(f'groups_{mode}_light')
     # game light widens the bar (check, overlay, quality in «Полный»); it stays over the view, not the card
+    # with the wide «Мир» panel docked when the build has it
+    wt = e.mark('tab:world')
+    if wt:
+        e.click(centre(wt))
+        e.settle(8)
+        lm = e.mark('light:mode')
     if lm:
         w = (lm[2] - lm[0]) / 3
         e.click([lm[0] + w * 1.5, (lm[1] + lm[3]) / 2])
@@ -170,6 +176,11 @@ for simple in (False, True):
         if lm:
             e.click([lm[0] + (lm[2] - lm[0]) / 6, (lm[1] + lm[3]) / 2])
             e.settle(10)
+    for k in ('tab:props', 'tab:things', 'seg:Вещи'):
+        if wt and e.mark(k):
+            e.click(centre(e.mark(k)))
+            e.settle(4)
+            break
     # eyes on: the bar stays after Esc and after another group is opened
     eb = e.mark('light:eyes')
     if eb:

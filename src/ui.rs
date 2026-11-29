@@ -514,6 +514,8 @@ fn cam_control(
                 t.strength = (t.strength + notches * 5.0).clamp(*crate::sculpt::STRENGTH.start(), *crate::sculpt::STRENGTH.end()).round();
             } else if t.brush == crate::sculpt::Brush::Ramp {
                 t.ramp_width = (t.ramp_width * 1.15f32.powf(notches)).clamp(*crate::shapes::WIDTH.start(), *crate::shapes::WIDTH.end());
+            } else if t.brush == crate::sculpt::Brush::Trail {
+                t.path_width = (t.path_width * 1.15f32.powf(notches)).clamp(*crate::trail::WIDTH.start(), *crate::trail::WIDTH.end());
             } else {
                 t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
             }
@@ -606,6 +608,8 @@ fn hotkeys(
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
             ui.terrain.ramp_a = None;
+        } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {
+            ui.terrain.path_clear = true;
         } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain) {
             ui.tool = Tool::Select;
         } else if finder.active() {
@@ -648,6 +652,17 @@ fn hotkeys(
         }
         if jp(KeyCode::KeyX) {
             ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
+            return;
+        }
+    }
+    // the path being drawn takes Enter (lay it) and Backspace (take the last point back)
+    if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() && !ctrl && !alt {
+        if jp(KeyCode::Enter) || jp(KeyCode::NumpadEnter) {
+            ui.terrain.path_apply = true;
+            return;
+        }
+        if jp(KeyCode::Backspace) {
+            ui.terrain.path_pop = true;
             return;
         }
     }

@@ -269,3 +269,47 @@ Each was reproduced first; each check fails on the code before the fix.
   recovery window and t2 failed under it.
 - Seen twice, not reproduced since: PermissionError on the map file when a check started right after a crashed
   run.
+
+## «Тропа» (done in the editor, 2026-11-30)
+
+- `src/trail.rs`: brush «Тропа» (code `path`) in «Рельеф».
+- Points:
+  - A click on the ground adds a point; a press near a point grabs it, and dragging moves it.
+  - Backspace takes the last point back and Esc drops them all; the tool stays.
+  - Points write nothing. A ghost shows the middle and both edges along a Catmull-Rom curve, and a ring at each
+    point.
+- Laying it:
+  - Enter or «Проложить тропу».
+  - The ground is levelled across the width and eased into the slope beside it (shoulder = half the width, at
+    least 64).
+  - Along the path the height follows the ground, evened out over about the width.
+  - The texture covers the inner 60% of the width with a soft edge.
+  - One undo step, things on the ground follow, the points clear. Only existing vertices move.
+- Texture:
+  - Chosen on the card, or «сама подберётся».
+  - The automatic one is the palette texture whose colour differs most from what the path covers. It counts only
+    faces that take it without losing a texture elsewhere on the face.
+  - First version took the texture that changed alphas most. On this field both textures of FIELD_G are almost
+    one colour, so the path did not show. Unit test `the_default_path_shows`; t8p checks the screen.
+  - With a chosen texture on a face that shows both of its textures, the path replaces the one it covers less on
+    the whole face. The card says so.
+- Limit seen on Вдовье поле: on FIELD_G faces showing both textures, the only texture that goes on without
+  loss is the other dirt. The path then shows faintly (screen change 8 levels of grey, 0 beside it). A path in
+  a texture of another blend is a choice on the card.
+- Hooks:
+  - main.rs: `mod trail` and `trail::add`.
+  - disp_make.rs: op `path`.
+  - paint.rs: the palette report has `rgb`.
+  - ui.rs: wheel sets the path width; Esc drops the points; Enter and Backspace while points exist.
+  - sculpt.rs: `Brush::Trail`, SculptUi path fields, viewport route.
+  - ui/terrain.rs: card and report.
+- Checks:
+  - `t8p.py`: ALL OK at 1.0 and 1.5.
+    - Clicks, drag, Backspace, Esc.
+    - Across a hill flank that tilted up to 50, the path is level to 2.1. Bend along ≤ 0.6 per 16 units.
+    - One texture down the middle (34/34). Colour off the covered ground 0.10. Screen band changed.
+    - Ground beside untouched (1169 vertices). A chosen texture: 34/34.
+    - No displacement added; undo all gives the file back byte for byte.
+  - `rt_paint.py <py> sbter/pathed.vmf`: ALL OK.
+  - vbsp++ cut: CUT OK.
+  - t1, t2, t3, t4w, t5p, t5a, t7s pass; cargo test 73.

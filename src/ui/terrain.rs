@@ -157,6 +157,7 @@ pub fn label(
             "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
             "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "allow": t.allow, "note": t.note, "auto_roles": t.auto_roles,
             "ramp_width": t.ramp_width, "ramp_a": t.ramp_a, "stamp": t.stamp.code(), "stamp_yaw": t.stamp_yaw,
+            "path_pts": t.path_pts, "path_width": t.path_width, "path_swatch": t.path_swatch, "path_pick": t.path_pick,
         });
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
@@ -216,6 +217,8 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     ui.add_space(4.0);
     if u.terrain.brush == Brush::Ramp {
         ramp_card(ui, u);
+    } else if u.terrain.brush == Brush::Trail {
+        crate::trail::card(ui, &mut u.terrain);
     } else {
         brush_rows(ui, u);
     }

@@ -220,6 +220,8 @@ pub struct BuildUi {
     /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
     pub plain: Option<(u64, Option<String>)>,
     pub adopt: bool,
+    /// The map the card's materials were last set for.
+    pub preset_for: Option<std::path::PathBuf>,
     /// The picked line part's ends in map units, for the exact fields of «Полный».
     pub ends: Option<[V2; 2]>,
     /// «Полный» mode: the card shows exact numbers.
@@ -272,8 +274,8 @@ impl Default for BuildUi {
             plinth: true,
             plinth_h: 16.0,
             stone: "STONE/STONEWALL013".into(),
-            // defaults come from the game's own archives: the map's content is not there in a plain install
             stone_top: "CONCRETE/CONCRETEFLOOR001A".into(),
+            preset_for: None,
             level: None,
             draw: None,
             snap: None,
@@ -1662,6 +1664,13 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     if !world.contains_resource::<crate::brushes::Brushes>() {
         return;
     }
+    let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+    if path != world.resource::<BuildUi>().preset_for {
+        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
+        let mut u = world.resource_mut::<BuildUi>();
+        u.preset_for = path;
+        default_materials(&mut u, widows);
+    }
     refresh(world);
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
@@ -2152,6 +2161,19 @@ fn show_ghost_lines(world: &mut World, p: &Plan) {
 }
 
 /// The roof tool: the room under the cursor gets the card's roof on a click; R turns the ridge.
+/// The card's materials for a new map. Any map gets materials from the game's own archives (hl2_misc,
+/// garrysmod), which every install has; Widows Field ships its content, so it gets its own set.
+fn default_materials(u: &mut BuildUi, widows: bool) {
+    let m = if widows {
+        ["CS_ITALY/STONEWALL02", "CS_ITALY/MARKETWALL03B", "WOOD/MILBEAMS002", "WOOD/WOODFLOOR007A", "WOOD/MILBEAMS003", "WOOD/SHINGLES004", "WOOD/MILBEAMS003", "STONE/STONEWALL013", "STONE/STONEFLOOR002"]
+    } else {
+        ["STONE/STONEWALL006A", "PLASTER/PLASTERWALL003A", "WOOD/WOODBEAM001A", "WOOD/WOODFLOOR008A", "WOOD/MILBEAMS001", "WOOD/WOODWALL003A", "WOOD/MILBEAMS001", "CONCRETE/CONCRETEWALL001A", "CONCRETE/CONCRETEFLOOR001A"]
+    };
+    let [out, inn, edge, fm, cm, mr, mu, stone, stone_top] = m.map(String::from);
+    u.mats = Mats { out, inn, edge };
+    (u.fm, u.cm, u.mr, u.mu, u.stone, u.stone_top) = (fm, cm, mr, mu, stone, stone_top);
+}
+
 /// Where the roof tool points: the first room the ray enters below the top of its walls. The ground
 /// point (`Frame::raw`) looks through built walls and would find the room behind the one under the
 /// cursor; roofs are passed through, so one can aim over a roofed room at the next.

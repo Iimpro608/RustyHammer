@@ -231,13 +231,19 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - item 6, «Править»: stage A (pick, handles, card), B (holes in floors and ceilings), C («Считать стеной»);
   - roof room pick (wf-ux finding); integration merged into house;
   - item 7, first piece: exact ends in «Полный» (6a69e4b), and a corner moves as one.
-- In progress: item 7, expert mode. Its next pieces are general brush tools; the editor has none of them yet.
-- Exact next step: a path to add plain world brushes in one undo step. `Plan` already removes them (`drop_solids`); it needs an `add_solids: Vec<String>` written as world `solid` blocks by `commit`, ids from the doc's counter like `geom::solid_text`. On top of that, in this order:
-  1. «Пустотелый» for a picked plain brush (card button next to «Считать стеной», wall thickness field): piece i keeps every plane of the brush and adds plane i turned inward by t; the original is dropped. Check: 6 pieces from a box, vbsp++ clean.
-  2. Primitives in «Полный» (wedge, cylinder of n sides, arch of n pieces), drawn like «Фундамент», written as plain brushes.
-  3. Clip: two clicks on a picked plain brush give a vertical plane; keep front, back or both. The cut side takes the material of the face under the first click.
-  4. Vertex and edge move: drag a corner of a picked plain brush. Rebuild the planes from the hull of the moved points, and refuse when a face would bend or the brush turn concave.
-  5. Tie to entity (func_detail / func_brush / func_illusionary) and the func_detail switch for built parts. That second one needs the storage decided first: built parts are func_detail entities carrying `rh_part`, and a world part would need its recipe kept elsewhere.
+- In progress: item 7, expert mode.
+  - Block, face grips, «Вершины», «Резать», «Сделать полым» and «В мир»/«В сущность» already exist as wf-rust's stage 6c, in integration since batch 3. Do not build them again.
+  - My part is to make these tools coexist with recipe-managed parts, and to add only what is missing.
+- Exact next step:
+  1. Find where stage 6c's tools act on a solid (integration: `src/brushedit.rs` and the 6c files). For a solid owned by a built part (`BuiltCache` lookup by solid id), either:
+     - route the change through the recipe: a move or resize of a wall's face → `EditSet` a/b/height/thick, like the «Править» handles; or
+     - when it cannot be expressed (a vertex move, a clip, hollow), turn the part into plain brushes first, with a notice on the card: «станет простыми брашами: маркеры и стыки пропадут», and one undo step.
+  2. Then only the missing primitives as recipes: cylinder (n sides), wedge, arch (n pieces), drawn like «Фундамент», stored as an `rh_part` kind of their own so «Править» can change them.
+  3. The func_detail switch for built parts needs the storage decided first: the recipe lives on the func_detail entity.
+- Default materials:
+  - Any map gets a set from the game's own archives (hl2_misc, garrysmod): stonewall006a, plasterwall003a, woodbeam001a, woodfloor008a, milbeams001, woodwall003a (roof), concretewall001a, concretefloor001a.
+  - Only a map whose file name contains `widowsfield` gets the Widows Field set (cs_italy walls, shingles004, milbeams003, stonefloor002), because it ships that content.
+  - Applied when the open map changes (`BuildUi.preset_for`, `default_materials` in build/mod.rs). content_cstrike_dir / content_hl2_dir are not relied on.
 
 ## Not yet / known limits
 

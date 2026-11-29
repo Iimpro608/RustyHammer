@@ -49,6 +49,8 @@ try:
     time.sleep(2)
     cam([-300, -1100, 640], [38, 80])
     ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
+    # these checks are about walls in the ground; the plinth has h_plinth.py
+    ed.house(op='settings', plinth=False)
     ed.click('seg:Комната')
     check(info()['kind'] == 'Room', 'the card switches to «Комната»')
 
@@ -177,3 +179,4 @@ finally:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

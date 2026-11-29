@@ -1,5 +1,5 @@
 """«С чего начать» on a new map, through input: the five tiles show over the empty map; each opens its tool
-(«Рельеф», drawing water, «Растения», «Строить» on a room, the sun and fog in «Свойства»); the tiles step aside
+(«Рельеф», drawing water, «Растения», «Строить» on a room, the «Мир» window); the tiles step aside
 while a tool works, come back after Esc, go for the session with «Убрать», and do not show once the map has a
 thing of its own. Usage: newmap_starter.py [scale]"""
 import os, shutil, sys, time
@@ -72,12 +72,19 @@ try:
     back(e)
 
     e.click('starter:sky', frames=10)
-    st = e.call(cmd='status')
-    ids = st.get('selected') or st.get('selection') or []
-    n = len(ids) if isinstance(ids, list) else ids
-    check(n == 2 and e.ui().get('tab') == 'props', f'«Небо и туман» selects sun and fog in «Свойства»: {n} {e.ui().get("tab")}')
+    w = e.call(cmd='world', op='info')
+    check(w.get('open') is True, f'«Настроить небо и туман» opens «Мир»: {w.get("open")}')
+    check(not e.rect('starter:terrain'), 'tiles step aside while «Мир» is open')
     print(e.shot('sky'))
+    e.call(cmd='run', name='view.world')
     back(e)
+    check(not e.call(cmd='world', op='info').get('open'), '«Мир» closed again')
+
+    e.call(cmd='bounds', show=True)
+    e.settle(6)
+    check(not e.rect('starter:terrain'), 'tiles step aside while «Границы мира» is open')
+    e.call(cmd='bounds', show=False)
+    e.settle(6)
 
     # a thing of its own: the tiles are done
     check(shown(e), 'tiles there before anything is placed')

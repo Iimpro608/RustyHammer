@@ -121,8 +121,6 @@ pub struct Brushes {
     pub info: HashMap<u64, Info>,
     ctx: BrushCtx,
     orig: HashMap<u64, Vec<(ChunkKey, Acc)>>,
-    /// Chunks of the displacement brushes, whose faces are not kept in orig.
-    disp_keys: HashMap<u64, Vec<ChunkKey>>,
     chunks: HashMap<ChunkKey, (Entity, Vec<u64>)>,
     detached: HashSet<u64>,
     live: HashMap<u64, Entity>,
@@ -280,7 +278,7 @@ pub fn add(app: &mut App) {
 
 /// After the map is on screen: the brush index, the chunk entities and the stale records.
 pub fn install(world: &mut World, set: BrushSet) {
-    let BrushSet { ctx, pieces, disp_keys, static_tris, geo } = set;
+    let BrushSet { ctx, pieces, static_tris, geo } = set;
     let mut chunks: HashMap<ChunkKey, (Entity, Vec<u64>)> = {
         let mut q = world.query::<(Entity, &WorldChunk)>();
         q.iter(world).map(|(e, c)| (c.0.clone(), (e, Vec::new()))).collect()
@@ -294,28 +292,11 @@ pub fn install(world: &mut World, set: BrushSet) {
         }
         orig.insert(id, v);
     }
-    let disp_keys: HashMap<u64, Vec<ChunkKey>> = disp_keys.into_iter().collect();
-    for (id, keys) in &disp_keys {
-        for k in keys {
-            if let Some(c) = chunks.get_mut(k) {
-                c.1.push(*id);
-            }
-        }
-    }
-    let info: HashMap<u64, Info> = {
-        let ed = world.resource::<Editor>();
-        geo.into_iter()
-            .filter_map(|g| {
-                let text = ed.doc.solid(g.id)?;
-                let owner = ed.doc.solid_owner(g.id)?.clone();
-                Some((g.id, Info { key: brushedit::key(text), geo: g, owner, cur: None }))
-            })
-            .collect()
-    };
+    let info: HashMap<u64, Info> = geo.into_iter().map(|(g, key, owner)| (g.id, Info { key, geo: g, owner, cur: None })).collect();
     let static_tris = Arc::new(static_tris);
     let (tx, rx) = mpsc::channel();
     let st = static_tris.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
     let stale = read_stale(world);
@@ -326,7 +307,6 @@ pub fn install(world: &mut World, set: BrushSet) {
         info,
         ctx,
         orig,
-        disp_keys,
         chunks,
         detached: HashSet::new(),
         live: HashMap::new(),
@@ -701,10 +681,7 @@ fn detach(world: &mut World, ids: &[u64]) {
         let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
         for id in &fresh {
             b.detached.insert(*id);
-            let keys: Vec<ChunkKey> = match b.orig.get(id) {
-                Some(v) => v.iter().map(|(k, _)| k.clone()).collect(),
-                None => b.disp_keys.get(id).cloned().unwrap_or_default(),
-            };
+            let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
             b.dirty_chunks.extend(keys);
         }
         fresh
@@ -716,8 +693,6 @@ fn detach(world: &mut World, ids: &[u64]) {
 
 fn rebuild_chunks(world: &mut World) {
     let keys: Vec<ChunkKey> = world.resource_mut::<Brushes>().dirty_chunks.drain().collect();
-    // displacements are meshed again from the document, once each however many chunks they are in
-    let mut disp: HashMap<u64, HashMap<ChunkKey, Acc>> = HashMap::new();
     for k in keys {
         let (ent, acc) = {
             let b = world.resource::<Brushes>();
@@ -727,22 +702,8 @@ fn rebuild_chunks(world: &mut World) {
                 if b.detached.contains(m) {
                     continue;
                 }
-                if let Some(v) = b.orig.get(m) {
-                    for (kk, a) in v {
-                        if *kk == k {
-                            acc.append(a);
-                        }
-                    }
-                } else if b.disp_keys.contains_key(m) {
-                    let map = disp.entry(*m).or_insert_with(|| {
-                        let mut map = HashMap::new();
-                        let text = world.get_resource::<Editor>().and_then(|ed| ed.doc.solid(*m).map(str::to_string));
-                        if let Some(solid) = text.as_deref().and_then(brushedit::parse) {
-                            scene::mesh_solid(&solid, &b.ctx, &mut map, &mut scene::MeshCount::default());
-                        }
-                        map
-                    });
-                    if let Some(a) = map.get(&k) {
+                for (kk, a) in b.orig.get(m).into_iter().flatten() {
+                    if *kk == k {
                         acc.append(a);
                     }
                 }
@@ -773,7 +734,7 @@ fn start_bvh(b: &mut Brushes) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(tris));
     });
     b.bvh_job = Some(Mutex::new(rx));
@@ -920,7 +881,7 @@ pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) 
     let tris = Arc::new(tris);
     let (tx, rx) = mpsc::channel();
     let st = tris.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Bvh::new(st.as_ref().clone()));
     });
     b.static_tris = tris;
@@ -1266,17 +1227,23 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let _s = info_span!("brushes_moved_states").entered();
         moved_states(world, m)
     };
-    let n = solids.len();
+    // built parts take their recipe along, or become plain brushes
+    let (solids, ents, remap) = crate::build::follow::follow(world, Some(m), solids, ents);
+    let n = solids.iter().filter(|s| s.1.is_some()).count();
     let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let ints_before = {
         let ed = world.resource::<Editor>();
         count(&mut solids.iter().filter_map(|(id, _, _)| ed.doc.solid(*id)).map(brushedit::integer_coords))
     };
     let ints = count(&mut solids.iter().filter_map(|(_, t, _)| t.as_deref()).map(brushedit::integer_coords));
-    let ids: Vec<u64> = solids.iter().map(|x| x.0).collect();
+    let ids: Vec<u64> = solids.iter().filter(|x| x.1.is_some()).map(|x| x.0).collect();
     {
         let _s = info_span!("brushes_apply_mixed").entered();
         editor::apply_mixed(world, label, ents.clone(), solids)?;
+    }
+    if !remap.is_empty() {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.ids = s.ids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
     }
     {
         let mut b = world.resource_mut::<Brushes>();
@@ -1539,6 +1506,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
+            let (solids, ents, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
             editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
             select(world, new_ids.clone(), false, new_ids.first().copied(), None);
             {
@@ -1566,6 +1534,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let ents: Vec<(u64, Option<Ent>)> = carried.iter().map(|id| (*id, None)).collect();
             let n = solids.len();
+            let (solids, ents, _) = crate::build::follow::follow(world, None, solids, ents);
             editor::apply_mixed(world, "Удалить браши", ents.clone(), solids)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len()}))

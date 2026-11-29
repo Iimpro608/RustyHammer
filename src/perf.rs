@@ -23,11 +23,13 @@ pub struct Perf {
     /// Longest frames with their time, for hitch hunting.
     worst: Vec<(f32, f32)>,
     slept: usize,
+    /// Wall-clock start of the last frames, Unix ms: the wake checks match them to input they sent.
+    stamps: VecDeque<f64>,
 }
 
 impl Default for Perf {
     fn default() -> Self {
-        Self { since: Instant::now(), last: None, frames: VecDeque::new(), cpu0: cpu_seconds(), worst: Vec::new(), slept: 0 }
+        Self { since: Instant::now(), last: None, frames: VecDeque::new(), cpu0: cpu_seconds(), worst: Vec::new(), slept: 0, stamps: VecDeque::new() }
     }
 }
 
@@ -73,6 +75,7 @@ impl Perf {
             "ram_mb": (ws as f64 / 1048576.0).round(),
             "private_mb": (private as f64 / 1048576.0).round(),
             "gpu_mem": gpu,
+            "frame_at_ms": self.stamps.iter().copied().collect::<Vec<_>>(),
             "awake": crate::idle::REASONS.lock().map(|v| v.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
@@ -107,9 +110,17 @@ fn sample(mut p: ResMut<Perf>) {
         }
     }
     p.last = Some(now);
+    if p.stamps.len() == 64 {
+        p.stamps.pop_front();
+    }
+    p.stamps.push_back(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0));
 }
 
 pub fn add(app: &mut App) {
+    // GPU time per render pass in `perf` (timestamp queries; for measuring only)
+    if std::env::var("WF_GPU_TIMES").is_ok_and(|v| v == "1") {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.init_resource::<Perf>().add_systems(First, sample).add_systems(Last, speed_line);
 }
 

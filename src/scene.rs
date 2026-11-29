@@ -363,15 +363,15 @@ pub fn solid_geo(s: &source_vmf::prelude::Solid) -> SolidGeo {
 pub struct BrushSet {
     pub ctx: BrushCtx,
     pub pieces: Vec<(u64, Vec<(ChunkKey, Acc)>)>,
-    /// Chunks each displacement brush is merged into; its faces are not kept apart, a rebuilt chunk meshes it again.
-    pub disp_keys: Vec<(u64, Vec<ChunkKey>)>,
     /// Picking triangles that never change: the displacements.
     pub static_tris: Vec<[Vec3; 3]>,
-    pub geo: Vec<SolidGeo>,
+    /// Each brush with its comparison key and owner, worked out here rather than on the main thread.
+    pub geo: Vec<(SolidGeo, crate::brushedit::SolidKey, crate::doc::SolidOwner)>,
 }
 
 pub struct Scene {
     pub doc: Doc,
+    pub terrain: crate::terrain::Terrain,
     pub vfs: Arc<Vfs>,
     pub batch: AssetBatch,
     /// World-space draws: mesh and chunk key (material first).
@@ -524,30 +524,20 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     struct Partial {
         map: HashMap<Key, Acc>,
         pieces: Vec<(u64, Vec<(Key, Acc)>)>,
-        disp_keys: Vec<(u64, Vec<Key>)>,
         n: MeshCount,
     }
     let partials: Vec<Partial> = solids
         .par_chunks(256)
         .map(|chunk| {
-            let mut out = Partial { map: HashMap::new(), pieces: Vec::new(), disp_keys: Vec::new(), n: MeshCount::default() };
+            let mut out = Partial { map: HashMap::new(), pieces: Vec::new(), n: MeshCount::default() };
+            // terrain too: a brush edited later is taken out of its merged chunk, or the old surface stays drawn
+            // over the new one (a lowered or repainted patch would not show)
             for solid in chunk {
-                if solid.sides.iter().any(|s| s.dispinfo.is_some()) {
-                    let mut own = HashMap::new();
-                    mesh_solid(solid, &ctx, &mut own, &mut out.n);
-                    let mut keys = Vec::with_capacity(own.len());
-                    for (k, a) in own {
-                        out.map.entry(k.clone()).or_default().append(&a);
-                        keys.push(k);
-                    }
-                    out.disp_keys.push((solid.id, keys));
-                } else {
-                    let mut own = HashMap::new();
-                    mesh_solid(solid, &ctx, &mut own, &mut out.n);
-                    let mut v: Vec<(Key, Acc)> = own.into_iter().collect();
-                    v.sort_by(|a, b| a.0.cmp(&b.0));
-                    out.pieces.push((solid.id, v));
-                }
+                let mut own = HashMap::new();
+                mesh_solid(solid, &ctx, &mut own, &mut out.n);
+                let mut v: Vec<(Key, Acc)> = own.into_iter().collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                out.pieces.push((solid.id, v));
             }
             tick(Some(&prog), chunk.len());
             out
@@ -556,7 +546,6 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
 
     let mut merged: HashMap<Key, Acc> = HashMap::new();
     let mut pieces = Vec::new();
-    let mut disp_keys = Vec::new();
     for p in partials {
         st.brush_faces += p.n.faces;
         st.disp_faces += p.n.disp;
@@ -571,7 +560,6 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
             }
         }
         pieces.extend(p.pieces);
-        disp_keys.extend(p.disp_keys);
     }
     let mut world = Vec::new();
     let mut keys: Vec<Key> = merged.keys().cloned().collect();
@@ -615,8 +603,17 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     st.textures_missing.sort();
     st.textures_unsupported.sort();
     log(p, format!("Готово за {:.1} с", st.total_s));
-    let brushes = BrushSet { ctx, pieces, disp_keys, static_tris, geo };
-    Ok(Scene { doc, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
+    let geo = geo
+        .into_par_iter()
+        .filter_map(|g| {
+            let key = crate::brushedit::key(doc.solid(g.id)?);
+            let owner = doc.solid_owner(g.id)?.clone();
+            Some((g, key, owner))
+        })
+        .collect();
+    let brushes = BrushSet { ctx, pieces, static_tris, geo };
+    let terrain = crate::terrain::Terrain::build(&doc);
+    Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
 }
 
 /// Models, the materials they and `extra_mats` need, and those materials' textures, minus what is

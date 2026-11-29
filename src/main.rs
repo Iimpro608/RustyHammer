@@ -4,6 +4,7 @@
 mod actions;
 mod app;
 mod assets;
+mod bg;
 mod brush;
 mod bsp;
 mod litbsp;
@@ -45,6 +46,7 @@ mod plainbuild;
 mod bounds;
 mod render;
 mod names;
+mod opt;
 mod scene;
 mod settings;
 mod sound;
@@ -55,12 +57,16 @@ mod water;
 mod disp_stale;
 mod disp_make;
 mod disp_new;
+mod paint;
+mod autopaint;
 mod texture;
 mod idle;
 mod tools;
 mod ui;
 mod vfs;
 mod work;
+mod world;
+mod world_ui;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -259,6 +265,7 @@ fn attach_parent_console() {
 fn main() {
     #[cfg(windows)]
     attach_parent_console();
+    bg::init_pool();
     let migration = app::early_init();
     log::init();
     if let Some(from) = &migration.from {
@@ -457,12 +464,13 @@ fn main() {
         app.add_plugins(
             DefaultPlugins
                 .set(image_plugin)
+                .set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) })
                 .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
                 .disable::<WinitPlugin>(),
         )
         .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO));
     } else {
-        app.add_plugins(DefaultPlugins.set(image_plugin).set(WindowPlugin {
+        app.add_plugins(DefaultPlugins.set(image_plugin).set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) }).set(WindowPlugin {
             primary_window: Some(Window {
                 title: app::NAME.into(),
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
@@ -494,6 +502,7 @@ fn main() {
     eyes::add(&mut app);
     foliage::add(&mut app);
     listen::add(&mut app);
+    world::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
@@ -504,6 +513,8 @@ fn main() {
     bounds::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
+    paint::add(&mut app);
+    autopaint::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
@@ -544,13 +555,14 @@ fn main() {
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
-        .add_systems(Last, settings::limit)
+        .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
         app.add_systems(Update, bench_driver.after(poll_loader));
     } else {
         ui::add(&mut app);
         limits::add(&mut app);
+        opt::add(&mut app);
         buildjob::add(&mut app);
     }
     app.run();
@@ -583,7 +595,7 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
     {
         let prog = prog.clone();
         let result = result.clone();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let r = (|| {
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
@@ -733,7 +745,7 @@ fn poll_loader(world: &mut World) {
             em.despawn();
         }
     }
-    let Scene { doc, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
+    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
@@ -749,11 +761,13 @@ fn poll_loader(world: &mut World) {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+                let _s = info_span!("load_upload").entered();
                 lib.upload(batch, &mut images, &mut meshes, &mut mats);
             })
         });
         lib.stats = stats;
         let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
+        let _s = info_span!("load_world_parts").entered();
         for (m, key) in parts {
             let mat = lib.mats.get(&key.0).cloned().unwrap_or_else(|| missing.clone());
             let (mesh, aabb) = render::make_world_mesh(m);
@@ -771,9 +785,9 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::read_recorded(world);
-    editor::spawn_all(world);
-    brushes::install(world, brush_set);
-    terrain::install(world);
+    info_span!("load_spawn_all").in_scope(|| editor::spawn_all(world));
+    info_span!("load_brushes").in_scope(|| brushes::install(world, brush_set));
+    info_span!("load_terrain").in_scope(|| terrain::install(world, terrain));
     {
         let mut a = world.resource_mut::<Autosave>();
         a.revision = 0;
@@ -788,7 +802,7 @@ fn poll_loader(world: &mut World) {
         g.timings.push(("Сцена собрана (главный поток)".into(), t0.elapsed().as_secs_f32()));
         g.timings.push((format!("сборка на главном потоке {:.2} с", t.elapsed().as_secs_f32()), t0.elapsed().as_secs_f32()));
     }
-    tools::load_groups(world);
+    info_span!("load_groups").in_scope(|| tools::load_groups(world));
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();

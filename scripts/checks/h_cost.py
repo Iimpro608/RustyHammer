@@ -3,7 +3,9 @@ Widows Field the editor builds, step by step, a foundation, two rooms, doors wit
 gable roofs, a stair and 512 units of palisade; after each step the map is saved to its own file and
 compiled with the real build's vbsp++ flags into the sandbox. The lumps are read from each BSP, so the
 cost of every part kind is the difference to the step before.
-usage: h_cost.py [--only-compile]   (writes sbhouse/cost/cost.json)"""
+usage: h_cost.py [--only-compile] [--nofound] [--noplinth] [--sink N]   (writes sbhouse/cost/cost<variant>.json)
+--nofound: the house without the foundation (its step is the bare map), so the rooms take their own plinth;
+--noplinth: and without that plinth, the walls straight in the ground; --sink N: walls N into the ground."""
 import json, os, re, shutil, struct, subprocess, sys, time
 from pathlib import Path
 
@@ -19,15 +21,23 @@ CD = Path(W) / 'cost'
 CD.mkdir(exist_ok=True)
 BASE = CD / 'wf_base.vmf'
 STEPS = ['base', 'found', 'rooms', 'openings', 'roofs', 'stair', 'palisade']
+NOFOUND = '--nofound' in sys.argv
+NOPLINTH = '--noplinth' in sys.argv
+SINK = float(sys.argv[sys.argv.index('--sink') + 1]) if '--sink' in sys.argv else None
+VAR = ('_nf' if NOFOUND else '') + ('_np' if NOPLINTH else '') + (f'_s{SINK:g}' if SINK is not None else '')
+
+
+def stem(step):
+    return 'wf_base' if step == 'base' else f'wf{VAR}_{step}'
 
 
 def compile_(vmf):
     for old in CD.glob(vmf.stem + '.*'):
         if old.suffix != '.vmf':
             old.unlink()
-    args = B.tool_args('vbsp', str(vmf.with_suffix('')), 'full')
+    args = low_threads(B.tool_args('vbsp', str(vmf.with_suffix('')), 'full'))
     t = time.time()
-    r = subprocess.run(args, capture_output=True, text=True, errors='replace', cwd=str(CD))
+    r = subprocess.run(args, creationflags=BELOW_NORMAL, capture_output=True, text=True, errors='replace', cwd=str(CD))
     (CD / (vmf.stem + '.vbsp.txt')).write_text(r.stdout + r.stderr, encoding='utf-8')
     bsp = vmf.with_suffix('.bsp')
     print(f'  vbsp++ {vmf.name}: exit {r.returncode}, {time.time() - t:.0f} s')
@@ -53,7 +63,7 @@ if '--only-compile' not in sys.argv:
                 break
             time.sleep(0.5)
         time.sleep(2)
-        shutil.copyfile(work, CD / f'wf_{step}.vmf')
+        shutil.copyfile(work, CD / f'{stem(step)}.vmf')
 
     def walls():
         return [p for p in ed.house(op='info')['parts'] if p['kind'] == 'wall']
@@ -67,6 +77,10 @@ if '--only-compile' not in sys.argv:
             x0, y0 = sx + dx, sy + dy
             try:
                 ed.house(op='slab', kind='found', a=[x0, y0], b=[x0 + 640, y0 + 384], h=16)
+                if NOFOUND:
+                    ed.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
+                    check(not [p for p in ed.house(op='info')['parts'] if p['kind'] == 'found'], 'foundation undone')
+                    ed.house(op='settings', clear_level=True)
                 site = (x0, y0)
                 break
             except RuntimeError as e:
@@ -74,6 +88,9 @@ if '--only-compile' not in sys.argv:
         check(site is not None, f'foundation near the player start: {site}')
         x0, y0 = site
         save('found')
+        if SINK is not None:
+            ed.house(op='settings', sink=SINK)
+        ed.house(op='settings', plinth=not NOPLINTH)
         ed.house(op='room', a=[x0 + 32, y0 + 32], b=[x0 + 352, y0 + 352])
         ed.house(op='room', a=[x0 + 352, y0 + 32], b=[x0 + 608, y0 + 352])
         check(len(walls()) == 7, f'two rooms sharing a wall: {len(walls())} walls')
@@ -105,10 +122,10 @@ if '--only-compile' not in sys.argv:
 
 res = {}
 for s in STEPS:
-    f = CD / f'wf_{s}.vmf'
+    f = CD / f'{stem(s)}.vmf'
     if f.exists():
         res[s] = compile_(f)
-json.dump(res, open(CD / 'cost.json', 'w'), indent=1)
+json.dump(res, open(CD / f'cost{VAR}.json', 'w'), indent=1)
 keys = ['brushes', 'brushsides', 'planes', 'faces', 'origfaces', 'vertexes', 'edges', 'surfedges', 'primitives', 'primverts', 'primindices', 'leaffaces', 'leafbrushes', 'nodes', 'leaves', 'texinfo']
 print('step'.ljust(10) + ''.join(k[:11].rjust(12) for k in keys))
 prev = None
@@ -125,3 +142,4 @@ if prev:
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
+sys.exit(1 if FAILS else 0)

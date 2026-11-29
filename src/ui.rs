@@ -211,6 +211,11 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// Something is being carried by its handles.
+    pub fn carrying(&self) -> bool {
+        self.hd.drag.is_some()
+    }
+
     /// The 3D view between the panels as of the last frame, in interface points.
     pub fn view_area(&self) -> Option<egui::Rect> {
         self.extra.marks.get("view").copied()

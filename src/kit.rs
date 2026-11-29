@@ -148,10 +148,166 @@ pub fn add(app: &mut App) {
     // seen through the pieces: the seam is where two of them touch
     app.insert_gizmo_config(KitLines, GizmoConfig { depth_bias: -1.0, line: GizmoLineConfig { width: 2.5, ..default() }, ..default() });
     app.add_systems(Update, draw);
+    app.add_systems(bevy_egui::EguiPrimaryContextPass, row_handles);
+}
+
+// ------------------------------------------------------------------------------------------ rows
+
+/// More than this in one pull is a slip of the hand.
+const MAX_ROW: u32 = 64;
+
+/// `count` copies of the things, each `step` (Source units) further on, as one undo step; the last copies stay
+/// selected so the row can go on from its end.
+pub fn row(world: &mut World, ids: &Option<Vec<u64>>, step: [f32; 3], count: u32) -> crate::actions::ActionResult {
+    if count == 0 || count > MAX_ROW {
+        return Err(format!("в ряду от 1 до {MAX_ROW} копий"));
+    }
+    let ids = crate::actions::target_ids(world, ids)?;
+    let mut states = Vec::new();
+    let mut last = Vec::new();
+    for k in 1..=count {
+        last.clear();
+        for id in &ids {
+            let mut e = crate::editor::clone_for_copy(&crate::actions::get_ent(world, *id));
+            let o = e.vec3("origin").unwrap_or([0.0; 3]);
+            let kf = k as f32;
+            e.set("origin", crate::doc::fmt_vec3([o[0] + step[0] * kf, o[1] + step[1] * kf, o[2] + step[2] * kf]));
+            let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
+            last.push(nid);
+            states.push((nid, Some(e)));
+        }
+    }
+    let r = crate::actions::edited(world, "Ряд", states)?;
+    world.resource_mut::<crate::editor::Selection>().ids = last.into_iter().collect();
+    Ok(r)
+}
+
+/// A pull in progress: which piece, along which way, how many copies so far.
+struct Pull {
+    id: u64,
+    centre: Vec3,
+    dir: Vec3,
+    len: f32,
+    count: u32,
+}
+
+/// Ghost boxes of a row being pulled, drawn like the landing box.
+static ROW: Mutex<Option<(Vec<(Vec3, Vec3)>, std::time::Instant)>> = Mutex::new(None);
+
+fn ray_param(ray: Ray3d, o: Vec3, a: Vec3) -> Option<f32> {
+    // closest point of the line o + s·a to the ray
+    let d = ray.direction.as_vec3();
+    let w = ray.origin - o;
+    let (b, c) = (a.dot(d), d.dot(d));
+    let den = c - b * b;
+    (den.abs() > 1e-6).then(|| (a.dot(w) * c - b * d.dot(w)) / den)
+}
+
+/// The one selected kit piece: centre, its long ground axis and length along it, its box.
+fn piece(ents: &Ents, sel: &crate::editor::Selection) -> Option<(u64, Vec3, Vec3, f32, Vec3, Vec3)> {
+    if sel.ids.len() != 1 {
+        return None;
+    }
+    let id = *sel.ids.iter().next()?;
+    let p = ents.pick.get(&id).filter(|p| p.model.is_some())?;
+    step_of(p.lo, p.hi)?;
+    let m = p.world_from_local;
+    let e = p.local_max - p.local_min;
+    let along = if e.x >= e.z { Vec3::X * e.x } else { Vec3::Z * e.z };
+    let v = m.transform_vector3(along);
+    let flat = Vec3::new(v.x, 0.0, v.z);
+    let len = flat.length();
+    if len < 1.0 {
+        return None;
+    }
+    let centre = m.transform_point3((p.local_min + p.local_max) * 0.5);
+    Some((id, centre, flat / len, len, p.lo, p.hi))
+}
+
+/// «Продолжить ряд»: a round handle past each end of the one selected kit piece. Pulled, it lays copies end to end
+/// along the piece; let go, they go in as one step.
+#[allow(clippy::too_many_arguments)]
+fn row_handles(
+    mut ctxs: bevy_egui::EguiContexts,
+    ents: Res<Ents>,
+    sel: Res<crate::editor::Selection>,
+    ui: Option<Res<crate::ui::UiState>>,
+    cams: Query<(&Camera, &GlobalTransform), With<crate::MainCam>>,
+    mut actions: ResMut<crate::actions::Actions>,
+    mut pull: Local<Option<Pull>>,
+) {
+    use bevy_egui::egui;
+    let Ok(ctx) = ctxs.ctx_mut() else { return };
+    let Some(ui) = ui else { return };
+    let Ok((cam, gt)) = cams.single() else { return };
+    let tool_ok = matches!(ui.tool, crate::ui::Tool::Select | crate::ui::Tool::Move);
+    let Some((id, centre, dir, len, lo, hi)) = piece(&ents, &sel).filter(|_| tool_ok && !ui.carrying()) else {
+        *pull = None;
+        return;
+    };
+    if pull.as_ref().is_some_and(|p| p.id != id) {
+        *pull = None;
+    }
+    let zoom = ctx.zoom_factor();
+    let mid_y = (lo.y + hi.y) * 0.5;
+    let accent = egui::Color32::from_rgb(232, 178, 82);
+    for (sign, name) in [(1.0f32, "kit:row:+"), (-1.0, "kit:row:-")] {
+        let d = dir * sign;
+        let end = Vec3::new(centre.x, mid_y, centre.z) + d * (len * 0.5 + 14.0);
+        let Ok(px) = cam.world_to_viewport(gt, end) else { continue };
+        let at = egui::pos2(px.x / zoom, px.y / zoom);
+        let size = 26.0;
+        egui::Area::new(egui::Id::new(name)).order(egui::Order::Foreground).fixed_pos(at - egui::vec2(size, size) * 0.5).show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::drag());
+            crate::ui::theme::mark(ui.ctx(), name, r);
+            let hot = resp.hovered() || resp.dragged();
+            let p = ui.painter();
+            p.circle_filled(r.center(), size * 0.5, if hot { accent } else { egui::Color32::from_rgba_unmultiplied(30, 26, 22, 230) });
+            p.circle_stroke(r.center(), size * 0.5, egui::Stroke::new(2.0, accent));
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(18.0), if hot { egui::Color32::BLACK } else { accent });
+            let resp = resp.on_hover_text("Потяните — продолжить ряд такими же");
+            if resp.drag_started() {
+                *pull = Some(Pull { id, centre, dir: d, len, count: 0 });
+            }
+            let mine = pull.as_ref().is_some_and(|p| p.dir.dot(d) > 0.9);
+            if resp.dragged() && mine {
+                if let (Some(pos), Some(pl)) = (ui.ctx().pointer_interact_pos(), pull.as_mut()) {
+                    if let Ok(ray) = cam.viewport_to_world(gt, Vec2::new(pos.x * zoom, pos.y * zoom)) {
+                        if let Some(s) = ray_param(ray, pl.centre, pl.dir) {
+                            pl.count = (((s - pl.len * 0.5) / pl.len) + 0.5).floor().clamp(0.0, MAX_ROW as f32) as u32;
+                        }
+                    }
+                    let boxes = (1..=pl.count).map(|k| (lo + pl.dir * pl.len * k as f32, hi + pl.dir * pl.len * k as f32)).collect();
+                    *ROW.lock().unwrap() = Some((boxes, std::time::Instant::now()));
+                    egui::Area::new(egui::Id::new("kit:row:count")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(16.0, -10.0)).show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(format!("+{}", pl.count)).size(16.0).strong()).wrap_mode(egui::TextWrapMode::Extend));
+                        });
+                    });
+                }
+            }
+            if resp.drag_stopped() && mine {
+                if let Some(pl) = pull.take() {
+                    if pl.count > 0 {
+                        let s = crate::scene::to_source(pl.dir * pl.len);
+                        actions.push(crate::actions::Action::Row { ids: Some(vec![pl.id]), step: s, count: pl.count });
+                    }
+                }
+                *ROW.lock().unwrap() = None;
+            }
+        });
+    }
 }
 
 /// The landing box, and each seam as an upright frame over the face where the pieces meet.
 fn draw(mut g: Gizmos<KitLines>) {
+    if let Some((boxes, at)) = ROW.lock().unwrap().clone() {
+        if at.elapsed().as_secs_f32() < 0.25 {
+            for (lo, hi) in boxes {
+                g.cube(Transform::from_translation((lo + hi) * 0.5).with_scale(hi - lo), Color::srgba(0.98, 0.78, 0.30, 0.8));
+            }
+        }
+    }
     let Some(h) = current() else { return };
     let gold = Color::srgb(0.98, 0.78, 0.30);
     let up = Vec3::Y * (h.hi.y - h.lo.y);

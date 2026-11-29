@@ -189,6 +189,13 @@ pub enum Action {
         #[serde(default)]
         offset: Option<[f32; 3]>,
     },
+    /// A row: `count` copies of the things, each `step` (Source units) further on, as one undo step.
+    Row {
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+        step: [f32; 3],
+        count: u32,
+    },
     Delete {
         #[serde(default)]
         ids: Option<Vec<u64>>,
@@ -762,7 +769,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "assets",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "assets", "row",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1861,6 +1868,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
             Ok(r)
         })(),
+        Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();

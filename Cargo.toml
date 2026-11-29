@@ -27,6 +27,7 @@ resvg = { version = "0.45", default-features = false }
 rodio = { version = "0.22", default-features = false }
 lzma-rs = "0.3"
 rfd = { version = "0.15", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 winit = { version = "0.30", default-features = false }
 
 [profile.dev]

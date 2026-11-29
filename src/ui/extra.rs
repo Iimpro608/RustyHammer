@@ -198,6 +198,13 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::TerrainImage => {
+            drop(u);
+            let mut h = world.resource_mut::<crate::heightmap::HeightmapState>();
+            h.open = true;
+            h.made = false;
+            h.note = None;
+        }
         Cmd::TerrainNew => {
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));

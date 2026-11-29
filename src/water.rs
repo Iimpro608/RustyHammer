@@ -147,7 +147,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
     let mut warnings = Vec::new();
     let tops: BTreeSet<i64> = geos.iter().map(|g| g.hi[2].round() as i64).collect();
     if tops.len() > 1 {
-        warnings.push(format!("Части этой воды стоят на разной высоте ({} уровня): видно разом — одна из них будет без отражения.", tops.len()));
+        warnings.push(format!("Части этой воды стоят на разной высоте ({} уровня). Сборка это пропускает; как такая вода выглядит в игре, здесь не проверено — надёжнее один уровень.", tops.len()));
     }
     // other water seen together with this one at another height
     let lo = [geos.iter().map(|g| g.lo[0]).fold(f64::MAX, f64::min), geos.iter().map(|g| g.lo[1]).fold(f64::MAX, f64::min)];
@@ -175,7 +175,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
     if let Some(o) = other {
         let d = o - level;
         warnings.push(format!(
-            "Рядом вода на другой высоте ({:.0} ед. {}). Если обе видны разом, отражение у одной из них пропадёт — лучше один уровень.",
+            "Рядом вода на другой высоте ({:.0} ед. {}). Сборка это пропускает; как две глади разной высоты выглядят вместе в игре, здесь не проверено — надёжнее один уровень, как у реки.",
             d.abs(),
             if d > 0.0 { "выше" } else { "ниже" }
         ));
@@ -215,7 +215,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
     }
     if open > 0 {
         warnings.push(format!(
-            "Край воды висит в воздухе ({open} из {total} точек края): там видна стена воды. Опустите уровень или поднимите берег."
+            "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает. Опустите уровень или поднимите берег."
         ));
     }
     Some(WaterView { count: ids.len(), level, bottom, size, warnings, open_at })
@@ -247,6 +247,9 @@ fn rim_level(b: &Brushes, r: [f64; 4], from: f64) -> Option<f64> {
 }
 
 /// Lowest ground inside a rectangle, on a grid of at most 65×65 probes.
+/// Ground lower than this under the probe height does not count as a pool's bed.
+const DEEPEST: f64 = 576.0;
+
 fn floor_level(b: &Brushes, r: [f64; 4], from: f64) -> Option<f64> {
     let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
     let [x0, y0, x1, y1] = r;
@@ -256,7 +259,8 @@ fn floor_level(b: &Brushes, r: [f64; 4], from: f64) -> Option<f64> {
     for i in 0..=nx {
         for j in 0..=ny {
             let (x, y) = (x0 + (x1 - x0) * i as f64 / nx as f64, y0 + (y1 - y0) * j as f64 / ny as f64);
-            if let Some(z) = ground_top(b, x, y, from, &skip) {
+            // a hole far down (a cave mouth, a gap in the ground) is not the pool's bed: the box would fill it
+            if let Some(z) = ground_top(b, x, y, from, &skip).filter(|z| *z > from - DEEPEST) {
                 low = Some(low.map_or(z, |l: f64| l.min(z)));
             }
         }

@@ -109,7 +109,18 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
 - **Texture comparison:** the new texture-axis check in `same_solid` has not been tried on a file saved by Hammer itself. If Hammer rounds the axes differently, untouched brushes would show up as changed. The shift tolerance is 0.05 texel.
 - **Open review items (`../CODEX_REVIEW.md`):**
   - #5 and #6 (minimap) belong to wf-ux;
-  - #9–#29 are open: #11 save/build race, #12 recovery identity after Open, #13 VMF grammar and escaping, #14 small edits under the 0.1 tolerance, #15 property cache keyed by selection size, #16 2D box ignores layers, #17 hash of named structures after a free turn, #18 one brush entity split on replay, #19 «only mine», #20 main-thread stalls, #21 thumbnail and catalogue staleness, #22 forget is not undoable, #23 stale BVH publication, #23a parallel ray miss, #24–#29 smaller UX and protocol gaps.
+  - closed on 11-29, each with a check in `scripts/checks/`:
+    - #10: headless, `where` and `problems` work, and `input`/`ui`/`explain` are refused (cx10);
+    - #11: no save of the working copy while a build runs (cx11);
+    - #12: a restore offer is dropped on opening another file, and an autosave from another generation of the map (over 10 % of things deleted, or over 25 % changed) is not offered (q12);
+    - #13: one parser for `"id"` lines, with any spacing; keys and values with quotes or line breaks are refused (unit tests);
+    - #14: edits.py forgives only the float32 rounding of point values, so a 0.05 move is recorded (q14). Brush coordinates keep 0.1;
+    - #15, #29: the property cache and mass delete keep the exact ids;
+    - #16 and switched-off layers: brushes and water are not picked in 3D, things are not taken by the 2D box, and 2D Top asks for its own picture (q16);
+    - #22: «забыть» is an undo step and counts as unsaved (cx22);
+    - #23a: parallel ray;
+    - #28: a reload resets search results and problem bounds; catalogue requests before the first map answer instead of crashing (cx10).
+  - Still open: #9 (probably covered by QA #4), #17, #18, #19, #20, #21, #23, #24–#27. Also open in #11: an immutable build input and a lock on the recorder, against Hammer or a second editor.
 
 ## Where to resume
 

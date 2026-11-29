@@ -83,7 +83,7 @@ impl Tool {
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
-            Tool::Block => ("Блок", "тяните по земле — основание по сетке, высота 128; Esc — хватит"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите браш и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
         }
@@ -169,6 +169,10 @@ pub struct UiState {
     pub measure: (Option<Vec3>, Option<Vec3>),
     /// Where the base of a new block was pressed (Bevy).
     pub block: Option<Vec3>,
+    /// What «Блок» draws: the shape, a cylinder's sides and the height.
+    pub block_shape: &'static str,
+    pub block_sides: u32,
+    pub block_height: f32,
     /// A cut line being drawn: the press (ray and screen point) and the ends so far, Source units.
     pub clip: Option<(Ray3d, Vec2)>,
     pub clip_line: Option<([f64; 3], [f64; 3])>,
@@ -248,6 +252,9 @@ impl UiState {
             stroke: None,
             measure: (None, None),
             block: None,
+            block_shape: "block",
+            block_sides: 8,
+            block_height: BLOCK_HEIGHT,
             clip: None,
             clip_line: None,
             grips: Default::default(),
@@ -792,7 +799,7 @@ struct HoverKey {
 
 /// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): the base snapped
 /// outward to the grid, the bottom at the lower of the two ground heights. None for a base under one cell.
-pub fn block_corners(a: Vec3, b: Vec3, grid: f32) -> Option<([f64; 3], [f64; 3])> {
+pub fn block_corners(a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<([f64; 3], [f64; 3])> {
     let (sa, sb) = (to_source(a), to_source(b));
     let g = grid.max(1.0) as f64;
     let lo = |k: usize| ((sa[k].min(sb[k]) as f64) / g).floor() * g;
@@ -803,7 +810,7 @@ pub fn block_corners(a: Vec3, b: Vec3, grid: f32) -> Option<([f64; 3], [f64; 3])
     }
     // whole units keep the planes integer, as vbsp likes them; the block sits a little into the ground
     let z = (sa[2].min(sb[2]) as f64).floor();
-    Some(([x0, y0, z], [x1, y1, z + BLOCK_HEIGHT as f64]))
+    Some(([x0, y0, z], [x1, y1, z + height.max(1.0).round() as f64]))
 }
 
 /// An end of a cut line in Source units, snapped to the grid across the ground.
@@ -1051,11 +1058,15 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let start = world.resource_mut::<UiState>().block.take();
                 let (Some(a), Some((b, _))) = (start, hit) else { return };
                 let grid = world.resource::<ViewState>().grid;
-                let Some((lo, hi)) = block_corners(a, b, grid) else {
+                let (shape, sides, height) = {
+                    let u = world.resource::<UiState>();
+                    (u.block_shape, u.block_sides, u.block_height)
+                };
+                let Some((lo, hi)) = block_corners(a, b, grid, height) else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
                     return;
                 };
-                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), ..Default::default() }));
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), ..Default::default() }));
             }
         }
         Tool::Clip => {
@@ -1447,13 +1458,14 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     if ui.tool == Tool::Block {
         if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
             let c = Color::srgb(0.55, 0.85, 1.0);
-            match block_corners(a, b, view_grid) {
+            match block_corners(a, b, view_grid, ui.block_height) {
                 Some((lo, hi)) => {
-                    let lo = crate::scene::to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]);
-                    let hi = crate::scene::to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]);
-                    let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
-                    let (mn, mx) = (lo.min(hi), lo.max(hi));
-                    gizmos.cube(Transform::from_translation((mn + mx) * 0.5).with_scale(mx - mn), c);
+                    // the shape's own outline: its corners joined where they share two faces
+                    let pts = crate::reshape::shape_points(ui.block_shape, lo, hi, ui.block_sides).unwrap_or_default();
+                    let at = |p: [f64; 3]| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
+                    for (i, j) in crate::reshape::point_edges(&pts) {
+                        gizmos.line(at(pts[i]), at(pts[j]), c);
+                    }
                 }
                 None => {
                     gizmos.line(a, b, c.with_alpha(0.5));
@@ -2653,6 +2665,33 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Terrain => {
             frame.show(ui, |ui| terrain::options(ui, u));
+        }
+        Tool::Block => {
+            frame.show(ui, |ui| {
+                theme::section(ui, "Новый браш");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for (code, label) in crate::reshape::SHAPES {
+                        let r = theme::chip(ui, &u.icons, None, label, None, u.block_shape == code);
+                        theme::mark(ui.ctx(), format!("block:shape:{code}"), r.rect);
+                        if r.clicked() {
+                            u.block_shape = code;
+                        }
+                    }
+                });
+                egui::Grid::new("block_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(kb("Высота"));
+                    let r = ui.add(egui::DragValue::new(&mut u.block_height).range(1.0..=4096.0).speed(1.0).suffix(" ед."));
+                    theme::mark(ui.ctx(), "block:height", r.rect);
+                    ui.end_row();
+                    if u.block_shape == "cylinder" {
+                        ui.label(kb("Сторон"));
+                        let r = ui.add(egui::DragValue::new(&mut u.block_sides).range(3..=64).speed(0.2));
+                        theme::mark(ui.ctx(), "block:sides", r.rect);
+                        ui.end_row();
+                    }
+                });
+            });
         }
         Tool::Erase => {
             frame.show(ui, |ui| {

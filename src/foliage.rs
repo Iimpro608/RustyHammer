@@ -82,11 +82,13 @@ pub struct Brush {
     pub lean: bool,
     pub erase_any: bool,
     pub preset: Option<&'static str>,
+    /// The owner's own set (a catalogue kit) the brush was filled from.
+    pub own: Option<String>,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Brush { models: Vec::new(), radius: 384.0, density: 0.1, level: Some(Density::Medium), spacing: 120.0, scale: [0.85, 1.2], lean: false, erase_any: false, preset: None }
+        Brush { models: Vec::new(), radius: 384.0, density: 0.1, level: Some(Density::Medium), spacing: 120.0, scale: [0.85, 1.2], lean: false, erase_any: false, preset: None, own: None }
     }
 }
 
@@ -97,6 +99,7 @@ impl Brush {
         self.scale = p.scale;
         self.lean = p.lean;
         self.preset = Some(p.key);
+        self.own = None;
         self.density = p.density * self.level.unwrap_or(Density::Medium).factor();
     }
     pub fn set_level(&mut self, d: Density, presets: &[Preset]) {
@@ -230,6 +233,54 @@ fn ground_ok(world: &World, top: Vec3, depth: f32, houses: &[(Vec3, Vec3)]) -> R
     Ok((p, n))
 }
 
+/// Building props are not in the world trace: their boxes near the circle, to keep out of.
+fn houses(world: &World, cb: Vec3, radius: f32) -> Vec<(Vec3, Vec3)> {
+    let ents = world.resource::<Ents>();
+    let r = radius + 64.0;
+    ents.pick
+        .iter()
+        .filter(|(id, _)| ents.layer.get(id) == Some(&Layer::Buildings))
+        .map(|(_, p)| (p.lo, p.hi))
+        .filter(|(lo, hi)| lo.x < cb.x + r && hi.x > cb.x - r && lo.z < cb.z + r && hi.z > cb.z - r)
+        .collect()
+}
+
+fn lift(radius: f32) -> f32 {
+    radius.min(512.0) * 0.85 + 48.0
+}
+
+/// Why nothing could grow under the brush here: the centre and eight points at half the radius are all
+/// refused for the same kind of ground. None when any of them is fine.
+pub fn blocked(world: &World, center: Vec3, radius: f32) -> Option<&'static str> {
+    let houses = houses(world, center, radius);
+    let lift = lift(radius);
+    let mut why: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for k in 0..9 {
+        let off = if k == 0 {
+            Vec3::ZERO
+        } else {
+            let a = k as f32 / 8.0 * std::f32::consts::TAU;
+            Vec3::new(a.cos(), 0.0, a.sin()) * radius * 0.5
+        };
+        match ground_ok(world, center + off + Vec3::Y * lift, lift * 2.0 + 512.0, &houses) {
+            Ok(_) => return None,
+            Err(w) => *why.entry(w).or_default() += 1,
+        }
+    }
+    why.into_iter().max_by_key(|(_, n)| *n).map(|(w, _)| w)
+}
+
+pub fn reason_words(w: &str) -> &'static str {
+    match w {
+        "water" => "здесь вода",
+        "tool_texture" => "здесь служебный браш, не земля",
+        "too_steep" => "слишком круто",
+        "under_roof" => "под крышей",
+        "in_building" => "внутри постройки",
+        _ => "нет земли под кистью",
+    }
+}
+
 pub struct Paint {
     pub center: [f32; 3],
     pub models: Vec<String>,
@@ -290,17 +341,7 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
             .filter(|o| Vec2::new(o.x - cb.x, o.z - cb.z).length() <= r && (o.y - cb.y).abs() < r + 1024.0)
             .collect()
     };
-    // building props are not in the world trace: keep out of their boxes
-    let houses: Vec<(Vec3, Vec3)> = {
-        let ents = world.resource::<Ents>();
-        let r = a.radius + 64.0;
-        ents.pick
-            .iter()
-            .filter(|(id, _)| ents.layer.get(id) == Some(&Layer::Buildings))
-            .map(|(_, p)| (p.lo, p.hi))
-            .filter(|(lo, hi)| lo.x < cb.x + r && hi.x > cb.x - r && lo.z < cb.z + r && hi.z > cb.z - r)
-            .collect()
-    };
+    let houses = houses(world, cb, a.radius);
     let area = std::f32::consts::PI * a.radius * a.radius;
     let want = a.density * area / 10000.0;
     let mut count = want.floor() as usize;
@@ -309,7 +350,7 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
     }
     let clamped = count > room;
     let count = count.min(room);
-    let lift = a.radius.min(512.0) * 0.85 + 48.0;
+    let lift = lift(a.radius);
     let mut why: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut states = Vec::new();
     let mut tries = 0;
@@ -405,10 +446,11 @@ pub fn status(world: &World) -> Value {
     let brush = world.get_resource::<crate::ui::UiState>().map(|u| {
         let b = &u.foliage;
         json!({"on": u.tool == crate::ui::Tool::Foliage, "models": b.models, "radius": b.radius, "density": b.density, "spacing": b.spacing,
-            "scale": b.scale, "lean": b.lean, "erase_any": b.erase_any, "preset": b.preset, "level": b.level.map(|d| d.label())})
+            "scale": b.scale, "lean": b.lean, "erase_any": b.erase_any, "preset": b.preset, "own": b.own, "level": b.level.map(|d| d.label())})
     });
     json!({
         "brush": brush,
+        "blocked": world.get_resource::<crate::ui::UiState>().and_then(|u| u.foliage_block),
         "stroke": t.id, "placed": t.placed, "removed": t.removed, "refused": t.refused, "rejected": t.why,
         "static_props": have, "static_limit": static_limit(), "presets": presets,
     })

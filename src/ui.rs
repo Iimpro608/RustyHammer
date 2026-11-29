@@ -163,6 +163,10 @@ pub struct UiState {
     /// The brush ring laid on the ground, and the fainter half ring.
     pub foliage_ring: (Vec<Vec3>, Vec<Vec3>),
     pub foliage_erasing: bool,
+    /// Why nothing can be put under the brush where it stands, and where that was looked up.
+    pub foliage_block: Option<&'static str>,
+    pub foliage_kit_name: Option<String>,
+    foliage_probe_at: Option<(Vec3, f32, Option<&'static str>)>,
     erase_layers: HashSet<Layer>,
     erase_radius: f32,
     pub terrain: crate::sculpt::SculptUi,
@@ -242,6 +246,9 @@ impl UiState {
             foliage_live: Default::default(),
             foliage_ring: Default::default(),
             foliage_erasing: false,
+            foliage_block: None,
+            foliage_kit_name: None,
+            foliage_probe_at: None,
             erase_layers: [Layer::Trees, Layer::Plants, Layer::Rocks].into_iter().collect(),
             erase_radius: 192.0,
             terrain: Default::default(),
@@ -1355,7 +1362,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
         if let Some((p, n)) = ui.hit {
             if ui.tool == Tool::Foliage {
                 // the same look as the terrain brush: a ring on the ground, a fainter one at half, a tick up
-                let c = if ui.foliage_erasing { Color::srgb(1.0, 0.45, 0.4) } else { Color::srgb(0.5, 0.95, 0.5) };
+                let c = if ui.foliage_erasing || ui.foliage_block.is_some() { Color::srgb(1.0, 0.45, 0.4) } else { Color::srgb(0.5, 0.95, 0.5) };
                 for (ring, a) in [(&ui.foliage_ring.0, 1.0), (&ui.foliage_ring.1, 0.45)] {
                     if ring.len() > 1 {
                         gizmos.linestrip(ring.iter().copied(), c.with_alpha(a));
@@ -1941,7 +1948,7 @@ fn ui_system(
             u.tab = if k == 0 { Tab::Browser } else { Tab::Props };
         }
         ui.add_space(6.0);
-        tool_options(ui, u, &figs, &mut actions);
+        tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
         if u.tool == Tool::Faces {
             if let Some(lib) = lib.as_deref() {
                 egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
@@ -2471,7 +2478,7 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
 }
 
 /// Settings of the brush, ruler and figure tools above the panel.
-fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions) {
+fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
     match u.tool {
         Tool::Scatter => {
@@ -2528,7 +2535,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| terrain::options(ui, u));
         }
         Tool::Foliage => {
-            frame.show(ui, |ui| foliage::options(ui, u));
+            frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex));
         }
         Tool::Erase => {
             frame.show(ui, |ui| {
@@ -2619,7 +2626,10 @@ fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)
                 .map(|k| {
                     let a = k as f32 / 72.0 * std::f32::consts::TAU;
                     let top = Vec3::new(p.x + rr * a.cos(), p.y + rr.min(512.0) + 64.0, p.z + rr * a.sin());
-                    let y = ed.world_bvh.ray(top, Vec3::NEG_Y, rr.min(512.0) * 2.0 + 256.0).map(|h| top.y - h.t).unwrap_or(p.y);
+                    let depth = rr.min(512.0) * 2.0 + 256.0;
+                    // over water the ring lies on its surface, not on the bed under it
+                    let y = ed.world_bvh.ray(top, Vec3::NEG_Y, depth).map(|h| top.y - h.t).unwrap_or(p.y);
+                    let y = ed.water_bvh.ray(top, Vec3::NEG_Y, depth).map(|h| y.max(top.y - h.t)).unwrap_or(y);
                     Vec3::new(top.x, y + 3.0, top.z)
                 })
                 .collect()
@@ -2627,6 +2637,25 @@ fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)
         (lay(r), lay(r * 0.5))
     });
     world.resource_mut::<UiState>().foliage_ring = ring.unwrap_or_default();
+    // looked up again only when the brush moved or changed size: nine traces and surface lookups
+    let block = match hit {
+        Some((p, _)) if !shift && !alt => {
+            let (r, last) = {
+                let u = world.resource::<UiState>();
+                (u.foliage.radius, u.foliage_probe_at)
+            };
+            match last {
+                Some((at, rr, w)) if at.distance(p) < 8.0 && rr == r => w,
+                _ => {
+                    let w = crate::foliage::blocked(world, p, r);
+                    world.resource_mut::<UiState>().foliage_probe_at = Some((p, r, w));
+                    w
+                }
+            }
+        }
+        _ => None,
+    };
+    world.resource_mut::<UiState>().foliage_block = block;
     if buttons.just_released(MouseButton::Left) {
         world.resource_mut::<UiState>().stroke = None;
     }

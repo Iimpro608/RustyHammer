@@ -140,6 +140,22 @@ def find_spot(e, base):
     raise RuntimeError('no open ground found')
 
 
+def water_spot(text):
+    """The middle of the widest water brush top: (x, y, z)."""
+    best = None
+    for m in re.finditer(r'\n\tsolid\n\t\{\n.*?\n\t\}(?=\n)', text, re.S):
+        body = m.group(0)
+        if not re.search(r'"material" "[^"]*water[^"]*"', body, re.I):
+            continue
+        pts = [tuple(map(float, q.split())) for q in re.findall(r'\(([^)]*)\)', ' '.join(re.findall(r'"plane" "([^"]*)"', body)))]
+        lo = [min(q[k] for q in pts) for k in range(3)]
+        hi = [max(q[k] for q in pts) for k in range(3)]
+        area = (hi[0] - lo[0]) * (hi[1] - lo[1])
+        if best is None or area > best[0]:
+            best = (area, [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hi[2]])
+    return best[1] if best else None
+
+
 def spacing_ok(pts, d):
     worst = min((math.dist(p[:2], q[:2]) for i, p in enumerate(pts) for q in pts[i + 1:]), default=1e9)
     return worst >= d - 0.6, worst
@@ -215,6 +231,55 @@ def run(scale):
         check(d_sparse < d_med < d_dense, f'[{scale}] редко < средне < густо: {d_sparse:.3f} {d_med:.3f} {d_dense:.3f}')
         e.click('foliage:density:2', frames=4)
         s.shot('card_forest')
+
+        # «Простой»: the fine numbers wait behind «Тонко…»
+        if e.ui().get('simple', True) and e.rect('foliage:fine'):
+            hidden = e.rect('foliage:density_value') is None
+            e.click('foliage:fine', frames=15)
+            shown = e.rect('foliage:density_value') is not None
+            s.shot('card_fine')
+            check(hidden and shown, f'[{scale}] in «Простой» density, spacing and size open from «Тонко…» (hidden {hidden}, shown {shown})')
+            e.click('foliage:fine', frames=15)
+        else:
+            check(e.rect('foliage:density_value') is not None, f'[{scale}] in «Полный» the fine numbers are on the card')
+        check(all(e.rect(f'foliage:model:{k}') for k in range(len(presets['forest']['models']))), f'[{scale}] each brush model has its picture chip')
+        t_0 = time.time()
+        while time.time() - t_0 < 240 and not (s.st().get('catalog') or {}).get('ready'):
+            time.sleep(2)
+
+        # the owner's own set: «+ свой набор», a name, Enter; the tile fills the brush back
+        e.click('foliage:own_new', frames=4)
+        e.click('foliage:own_name', frames=3)
+        e.inp({'text': 'moi les'}, {'key': 'Enter'}, frames=6)
+        kits = e.call(cmd='kit')
+        check(kits.get('moi les') == presets['forest']['models'], f'[{scale}] «+ свой набор» saved the brush as a set: {list(kits)}')
+        e.click('foliage:preset:rocks', frames=4)
+        own = [k for k in range(8) if e.rect(f'foliage:own:{k}')]
+        if own:
+            e.click(f'foliage:own:{own[-1]}', frames=4)
+        b = s.fol()['brush']
+        check(b['own'] == 'moi les' and b['models'] == presets['forest']['models'], f'[{scale}] the own tile fills the brush again: {b["own"]}')
+        s.shot('card_own')
+
+        # over water the ring turns red with the reason, and a stroke there lays nothing
+        wet = water_spot(t0.decode('utf-8'))
+        if wet:
+            # nearly straight down: trees on the bank would hide the ring from a slant
+            s.cam([wet[0] - 100, wet[1] - 100, wet[2] + 1100], [82, 45])
+            v = s.view()
+            c = [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]
+            # a small brush in the middle of the water, so no edge of it reaches the bank
+            e.inp({'move': c}, {'wait': 2}, {'wheel': -10}, {'wait': 4}, frames=6)
+            blocked = s.fol()['blocked']
+            p = s.shot('water')
+            check(blocked == 'water' and e.rect('foliage:count'), f'[{scale}] over water: blocked {blocked}, the reason beside the cursor ({p})')
+            u_w = s.st()['undo']
+            s.stroke([c[0] - 10, c[1]], [c[0] + 10, c[1]], frames=6)
+            check(s.fol()['placed'] == 0 and s.st()['undo'] == u_w, f'[{scale}] a stroke over water lays nothing')
+            e.inp({'wheel': 10}, frames=4)
+            s.cam(**CAM)
+        else:
+            check(False, f'[{scale}] no water brush found on the map')
 
         # the wheel over the map sizes the brush
         v = s.view()

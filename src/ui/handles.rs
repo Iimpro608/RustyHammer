@@ -453,7 +453,9 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
             d.s0 = axis_param(ray, pivot, axis(i)).unwrap_or(0.0);
         }
         Part::XY | Part::XZ | Part::YZ => d.anchor = ray_plane(ray, pivot, plane_normal(part)).unwrap_or(pivot),
-        Part::Centre | Part::Body => d.anchor = ground(world, ray, &d.skip, brushes, pivot).unwrap_or(pivot),
+        // a level plane through the thing, not the ground behind it: at a grazing view the ground
+        // hit runs off by hundreds of units per pixel
+        Part::Centre | Part::Body => d.anchor = ray_plane(ray, pivot, Vec3::Y).unwrap_or(pivot),
         Part::Ring => {
             let h = ray_plane(ray, pivot, Vec3::Y).unwrap_or(pivot + Vec3::Z);
             d.phi = (h.x - pivot.x).atan2(h.z - pivot.z);
@@ -513,9 +515,9 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
                 if d.lifting {
                     d.lifting = false;
                     d.base = d.t;
-                    d.anchor = ground(world, ray, &d.skip, brushes, d.pivot + d.t).unwrap_or(d.anchor);
+                    d.anchor = ray_plane(ray, d.pivot + d.t, Vec3::Y).unwrap_or(d.anchor);
                 }
-                if let Some(h) = ground(world, ray, &d.skip, brushes, d.anchor) {
+                if let Some(h) = ray_plane(ray, d.anchor, Vec3::Y) {
                     let mut m = h - d.anchor;
                     if shift {
                         // along whichever ground axis the drag has gone further
@@ -627,7 +629,7 @@ fn end(world: &mut World, commit: bool) {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
-            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) {
+            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifting) {
                 surface_snap(world, &mut out);
             }
             world.resource_mut::<Actions>().push(Action::Transform { items: out });

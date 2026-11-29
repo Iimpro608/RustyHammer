@@ -30,6 +30,8 @@ pub struct Minimap {
     pub rendered_rev: Option<u64>,
     pub map_file: Option<PathBuf>,
     pub busy: bool,
+    /// The UI asked for a picture and the action has not run yet; only `request` sets `busy`.
+    pub queued: bool,
     pub render_ms: Option<f32>,
     cam: Option<Entity>,
     frames: u32,
@@ -105,12 +107,33 @@ pub fn try_disk(world: &mut World) {
     m.map_file = Some(png);
 }
 
+/// Drops a drawing that never finished, so the next request starts over.
+pub fn cancel(world: &mut World) {
+    let cam = {
+        let mut m = world.resource_mut::<Minimap>();
+        m.busy = false;
+        m.queued = false;
+        m.started = None;
+        m.cam.take()
+    };
+    if let Some(c) = cam {
+        if let Ok(e) = world.get_entity_mut(c) {
+            e.despawn();
+        }
+    }
+}
+
 /// Starts drawing the picture; [`drive`] finishes it a few frames later.
 pub fn request(world: &mut World) -> Result<(), String> {
-    if world.resource::<Minimap>().busy {
+    // `busy` is also set by the UI when it only queued the request, so only a live camera means in flight
+    world.resource_mut::<Minimap>().queued = false;
+    if world.resource::<Minimap>().cam.is_some() {
         return Ok(());
     }
-    let (lo, hi) = world_bounds(world).ok_or("no world geometry")?;
+    let Some((lo, hi)) = world_bounds(world) else {
+        world.resource_mut::<Minimap>().busy = false;
+        return Err("no world geometry".into());
+    };
     let pad = 128.0;
     let (w_units, d_units) = (hi.x - lo.x + 2.0 * pad, hi.z - lo.z + 2.0 * pad);
     let (w, h) = if w_units >= d_units {

@@ -2473,6 +2473,8 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
             let saved = m.map_file.as_ref().map(|f| f.is_file()).unwrap_or(false);
             if m.busy || (path.is_some() && !saved) {
                 if Instant::now() > until {
+                    // let the button try again instead of spinning forever
+                    crate::minimap::cancel(world);
                     finish(world, pending, Err("the top-down map was not drawn in time".into()));
                     return None;
                 }

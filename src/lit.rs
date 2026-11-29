@@ -749,7 +749,7 @@ fn start_sky(world: &mut World) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    crate::bg::spawn(move || {
+    crate::bg::spawn(move || crate::bg::low_pool().install(|| {
         use rayon::prelude::*;
         let w = ((hi.x - lo.x) / SKY_CELL).ceil().max(1.0) as usize;
         let h = ((hi.z - lo.z) / SKY_CELL).ceil().max(1.0) as usize;
@@ -786,7 +786,7 @@ fn start_sky(world: &mut World) {
             })
             .collect();
         let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
-    });
+    }));
     let tag = sky_for(world);
     world.resource_mut::<Lit>().sky_job = Some((Mutex::new(rx), tag));
 }
@@ -946,7 +946,7 @@ fn prop_records(world: &mut World) -> Vec<f32> {
             .collect()
     };
     use rayon::prelude::*;
-    let recs: Vec<[f32; PROP_REC]> = roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect();
+    let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect());
     let mut out = Vec::with_capacity(recs.len() * PROP_REC);
     let mut tags = HashMap::new();
     for (k, ((id, root, _), r)) in roots.iter().zip(recs.iter()).enumerate() {
@@ -1122,9 +1122,21 @@ fn shadow_cap(world: &mut World, n: usize) -> usize {
         let set = world.resource::<crate::settings::Settings>();
         if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit }
     };
-    let (median, frames) = world.resource::<crate::perf::Perf>().median_ms(1.0);
+    // a slow map gives few frames a second: take a longer window then, so the cut can still start
+    let (median, frames, window) = {
+        let p = world.resource::<crate::perf::Perf>();
+        let (m, n) = p.median_ms(1.0);
+        if n >= 10 { (m, n, 1.0) } else { let (m, n) = p.median_ms(5.0); (m, n, 5.0) }
+    };
     let busy = world.resource::<crate::actions::Actions>().saving() || world.resource::<Lit>().busy();
+    let auto = world.resource::<crate::settings::Settings>().shadow_auto_cut;
     let mut l = world.resource_mut::<Lit>();
+    if !auto {
+        l.shadow_cap = None;
+        l.cap_for = None;
+        l.cap_probe = None;
+        return n;
+    }
     if l.cap_for != Some(key) {
         l.cap_for = Some(key);
         l.shadow_cap = None;
@@ -1138,8 +1150,9 @@ fn shadow_cap(world: &mut World, n: usize) -> usize {
     }
     // a frame limit near the threshold would read as slowness
     let limited = limit > 0 && 1000.0 / limit as f32 > SLOW_MS * 0.7;
-    let settled = l.cap_held.1.is_some_and(|t| now.duration_since(t) > Duration::from_millis(1200));
-    let measured = settled && !limited && !busy && frames >= 10;
+    // the window must hold only frames drawn with the current number of shadows
+    let settled = l.cap_held.1.is_some_and(|t| now.duration_since(t).as_secs_f32() > window + 0.2);
+    let measured = settled && !limited && !busy && frames >= 8;
     if let Some((prev, before, at)) = l.cap_probe {
         if measured {
             l.cap_probe = None;

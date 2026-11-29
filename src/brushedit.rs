@@ -231,11 +231,17 @@ fn tf_axis(m: &Rigid, s: &str) -> String {
 }
 
 /// One `"key" "value"` line split into indent, key, value and what follows the closing quote.
-fn kv_parts(line: &str) -> Option<(&str, &str, &str, &str)> {
+/// A `"key" "value"` line: indent, key, value, the rest. Any spaces or tabs may stand between key and value.
+pub fn kv_parts(line: &str) -> Option<(&str, &str, &str, &str)> {
     let ind_end = line.len() - line.trim_start().len();
     let rest = line[ind_end..].strip_prefix('"')?;
     let k_end = rest.find('"')?;
-    let after = rest[k_end + 1..].strip_prefix(" \"")?;
+    let gap = &rest[k_end + 1..];
+    let after = gap.trim_start_matches([' ', '\t']);
+    if after.len() == gap.len() {
+        return None;
+    }
+    let after = after.strip_prefix('"')?;
     let v_end = after.find('"')?;
     Some((&line[..ind_end], &rest[..k_end], &after[..v_end], &after[v_end + 1..]))
 }

@@ -3,6 +3,7 @@
 //! pushed as an [`Action`], the same commands the control port takes.
 
 mod browser;
+pub(crate) mod build;
 mod card;
 mod extra;
 mod handles;
@@ -60,6 +61,7 @@ pub enum Tool {
     Figure,
     Faces,
     Terrain,
+    Build,
 }
 
 impl Tool {
@@ -77,6 +79,7 @@ impl Tool {
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
+            Tool::Build => ("Строить", "тяните по земле — стена"),
         }
     }
 
@@ -260,6 +263,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -307,6 +311,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Figure => Tool::Figure,
             ToolReq::Faces => Tool::Faces,
             ToolReq::Terrain => Tool::Terrain,
+            ToolReq::Build => Tool::Build,
         };
     }
 }
@@ -460,7 +465,8 @@ pub(crate) fn cam_control(
     let looking = buttons.pressed(MouseButton::Right);
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() {
+    // in the build tool a right click steps back instead
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && ui.tool != Tool::Build {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
@@ -602,6 +608,8 @@ fn hotkeys(
             ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if ui.tool == Tool::Build {
+            // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if !matches!(ui.tool, Tool::Select) {
@@ -650,6 +658,10 @@ fn hotkeys(
             ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
             return;
         }
+    }
+    // the build tool turns what it is about to put down (a roof's ridge) with R
+    if ui.tool == Tool::Build && !ctrl && !alt && jp(KeyCode::KeyR) {
+        return;
     }
     for code in keys.get_just_pressed() {
         if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt) {
@@ -923,6 +935,7 @@ fn viewport_input(world: &mut World) {
             world.resource_mut::<UiState>().ghost_origin = None;
             crate::sculpt::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left));
         }
+        Tool::Build => crate::build::viewport(world, ray, over_ui, typing),
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
@@ -1351,7 +1364,7 @@ type ExtraRes<'w, 's> = (
     Res<'w, Figures>,
     Res<'w, CamCtl>,
 );
-type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>);
+type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>, ResMut<'w, crate::build::BuildUi>);
 type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>, Option<Res<'w, crate::hidden::HideSteps>>);
 
 fn sound_tidy(world: &mut World) {
@@ -1375,7 +1388,7 @@ fn ui_system(
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
-    let (mut sounds, mut settings, mut face_ui, face_view) = more;
+    let (mut sounds, mut settings, mut face_ui, face_view, mut build_ui) = more;
     let (finder, problems, brush_boxes, brush_view, hide_steps) = stage;
     let hide_steps = hide_steps.as_deref();
     // pictures for the rows of the hidden list
@@ -1774,7 +1787,7 @@ fn ui_system(
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
-            u.tg.follow(&t);
+            u.tg.follow(&t, build_ui.kind);
             if let Some(g) = u.tg.req.take() {
                 u.tg.press(g, &mut run);
             }
@@ -1888,6 +1901,10 @@ fn ui_system(
         }
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions);
+        if u.tool == Tool::Build {
+            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            return;
+        }
         if u.tool == Tool::Faces {
             if let Some(lib) = lib.as_deref() {
                 egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
@@ -2267,6 +2284,7 @@ fn ui_system(
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
             crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+            build::take_pick(&mut build_ui, &mut face_ui);
         }
         extra::history_window(&ctx, u, &mut cx);
         extra::problems_window(&ctx, u, &mut cx);

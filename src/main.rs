@@ -14,6 +14,7 @@ mod litcheck;
 mod litglow;
 mod brushedit;
 mod brushes;
+mod build;
 mod buildjob;
 mod catalog;
 mod cmds;
@@ -494,6 +495,7 @@ fn main() {
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
+    build::add(&mut app);
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);

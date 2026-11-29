@@ -199,6 +199,19 @@ icon_table! {
     Fit "act_fit" 14 "Текстура по размеру грани";
     AlignWorld "act_align_world" 14 "Текстура по осям мира";
     AlignFace "act_align_face" 14 "Текстура в плоскости грани";
+    // building (walls, rooms, floors)
+    ToolBuild "tool_build" 22 "Строить: стены и комнаты";
+    BuildWall "build_wall" 18 "Стена";
+    BuildRoom "build_room" 18 "Комната";
+    BuildFloor "build_floor" 18 "Пол";
+    BuildCeiling "build_ceiling" 18 "Потолок";
+    BuildOpening "build_opening" 18 "Проём, дверь, окно";
+    BuildRoof "build_roof" 18 "Крыша";
+    BuildStairs "build_stairs" 18 "Лестница";
+    BuildFence "build_fence" 18 "Ограда";
+    BuildFound "build_found" 18 "Фундамент";
+    LevelUp "build_level_up" 14 "Этаж выше";
+    LevelDown "build_level_down" 14 "Этаж ниже";
     // files, projects and the program
     FileOpen "file_open" 18 "Открыть карту";
     FileSaveAs "file_save_as" 18 "Сохранить как";
@@ -902,6 +915,56 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             p.line_segment([pt(-0.95, 0.15), pt(0.3, 0.15)], egui::Stroke::new(w * 1.4, c));
             arrow(pt(0.65, 0.0), pt(0.65, -0.85));
             arrow(pt(0.65, 0.0), pt(0.65, 0.85));
+        }
+        Icon::ToolBuild | Icon::BuildRoom => {
+            // a wall corner seen from above-front: two courses of blocks
+            p.add(egui::Shape::closed_line(vec![pt(-0.85, 0.8), pt(-0.85, -0.3), pt(0.0, -0.75), pt(0.85, -0.3), pt(0.85, 0.8)], s));
+            p.line_segment([pt(0.0, -0.75), pt(0.0, 0.8)], s);
+            p.line_segment([pt(-0.85, 0.25), pt(0.85, 0.25)], egui::Stroke::new(1.0, c));
+            p.line_segment([pt(-0.42, 0.25), pt(-0.42, 0.8)], egui::Stroke::new(1.0, c));
+            p.line_segment([pt(0.42, -0.3), pt(0.42, 0.25)], egui::Stroke::new(1.0, c));
+        }
+        Icon::BuildWall => {
+            rect((-0.9, -0.5), (0.9, 0.5));
+            p.line_segment([pt(-0.9, 0.0), pt(0.9, 0.0)], egui::Stroke::new(1.0, c));
+            p.line_segment([pt(-0.3, -0.5), pt(-0.3, 0.0)], egui::Stroke::new(1.0, c));
+            p.line_segment([pt(0.3, 0.0), pt(0.3, 0.5)], egui::Stroke::new(1.0, c));
+        }
+        Icon::BuildFloor | Icon::BuildCeiling => {
+            let y = if icon == Icon::BuildFloor { 0.55 } else { -0.55 };
+            p.add(egui::Shape::closed_line(vec![pt(-0.9, y), pt(-0.4, y - 0.35), pt(0.9, y - 0.35), pt(0.4, y)], s));
+            p.line_segment([pt(-0.8, -y), pt(-0.8, y)], egui::Stroke::new(1.0, c));
+            p.line_segment([pt(0.8, -y), pt(0.8, y - 0.35)], egui::Stroke::new(1.0, c));
+        }
+        Icon::BuildRoof => {
+            p.add(egui::Shape::line(vec![pt(-0.95, 0.1), pt(0.0, -0.75), pt(0.95, 0.1)], s));
+            p.add(egui::Shape::line(vec![pt(-0.65, -0.1), pt(-0.65, 0.8), pt(0.65, 0.8), pt(0.65, -0.1)], s));
+        }
+        Icon::BuildStairs => {
+            p.add(egui::Shape::line(vec![pt(-0.85, 0.8), pt(-0.85, 0.35), pt(-0.3, 0.35), pt(-0.3, -0.1), pt(0.25, -0.1), pt(0.25, -0.55), pt(0.85, -0.55), pt(0.85, 0.8)], s));
+        }
+        Icon::BuildFence => {
+            for x in [-0.7, 0.0, 0.7] {
+                p.add(egui::Shape::line(vec![pt(x, 0.8), pt(x, -0.55), pt(x + 0.12, -0.8)], s));
+            }
+            p.line_segment([pt(-0.95, -0.2), pt(0.95, -0.2)], s);
+            p.line_segment([pt(-0.95, 0.35), pt(0.95, 0.35)], s);
+        }
+        Icon::BuildFound => {
+            rect((-0.9, 0.15), (0.9, 0.75));
+            p.line_segment([pt(-0.3, 0.15), pt(-0.3, 0.75)], s);
+            p.line_segment([pt(0.4, 0.15), pt(0.4, 0.75)], s);
+            p.add(egui::Shape::dashed_line(&[pt(-0.7, 0.15), pt(-0.7, -0.75), pt(0.7, -0.75), pt(0.7, 0.15)], egui::Stroke::new(1.0, c), 2.5, 2.0));
+        }
+        Icon::BuildOpening => {
+            rect((-0.9, -0.8), (0.9, 0.8));
+            p.add(egui::Shape::closed_line(vec![pt(-0.35, 0.8), pt(-0.35, -0.2), pt(0.0, -0.45), pt(0.35, -0.2), pt(0.35, 0.8)], s));
+        }
+        Icon::LevelUp | Icon::LevelDown => {
+            let up = icon == Icon::LevelUp;
+            p.line_segment([pt(-0.85, 0.75), pt(0.3, 0.75)], s);
+            p.line_segment([pt(-0.85, -0.05), pt(0.3, -0.05)], s);
+            if up { arrow(pt(0.65, 0.6), pt(0.65, -0.8)) } else { arrow(pt(0.65, -0.6), pt(0.65, 0.8)) }
         }
         _ => return false,
     }

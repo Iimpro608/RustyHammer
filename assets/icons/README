@@ -171,6 +171,18 @@ act_eyedrop                 14  Пипетка: взять вид грани
 act_fit                     14  Текстура по размеру грани
 act_align_world             14  Текстура по осям мира
 act_align_face              14  Текстура в плоскости грани
+tool_build                  22  Строить: стены и комнаты
+build_wall                  18  Стена
+build_room                  18  Комната
+build_floor                 18  Пол
+build_ceiling               18  Потолок
+build_opening               18  Проём, дверь, окно
+build_roof                  18  Крыша
+build_stairs                18  Лестница
+build_fence                 18  Ограда
+build_found                 18  Фундамент
+build_level_up              14  Этаж выше
+build_level_down            14  Этаж ниже
 file_open                   18  Открыть карту
 file_save_as                18  Сохранить как
 file_version                18  Сохранить версию (имя_v012.vmf)

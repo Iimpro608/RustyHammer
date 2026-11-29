@@ -2,6 +2,7 @@
 //! with the hot faces drawn over the 3D view.
 
 pub mod fix;
+pub mod props;
 pub mod heavy;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -111,6 +112,14 @@ pub struct OptState {
     /// Pieces already made separate models since the last read of the build.
     pub done: Vec<usize>,
     pub note: Option<String>,
+    /// «Модели» instead of the brush measures.
+    pub models: bool,
+    pub props: Vec<props::Row>,
+    /// Per fix: the copies it would change and their triangles.
+    pub pfix: Vec<(props::Kind, Vec<u64>, usize)>,
+    props_rev: Option<u64>,
+    pcmd: Option<props::Kind>,
+    pub pnote: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,6 +153,12 @@ impl Default for OptState {
             fix_cmd: None,
             done: Vec::new(),
             note: None,
+            models: false,
+            props: Vec::new(),
+            pfix: Vec::new(),
+            props_rev: None,
+            pcmd: None,
+            pnote: None,
         }
     }
 }
@@ -342,10 +357,55 @@ fn drive(world: &mut World) {
     }
     finish(world);
     run_fix(world);
+    run_props(world);
     if let Some((lo, hi)) = world.resource_mut::<OptState>().fly.take() {
         let _ = focus_box(world, lo, hi);
     }
     heat(world);
+}
+
+/// The «Модели» list and its fixes: counted again after each edit, applied as one undo step.
+fn run_props(world: &mut World) {
+    let (open, on, cmd, seen) = {
+        let st = world.resource::<OptState>();
+        (st.open, st.models, st.pcmd, st.props_rev)
+    };
+    if !open || !on {
+        return;
+    }
+    let Some(rev) = world.get_resource::<Editor>().map(|e| e.revision) else { return };
+    if cmd.is_none() && seen == Some(rev) {
+        return;
+    }
+    let facts = props::facts(world);
+    if let Some(k) = cmd {
+        let list = props::changes(&world.resource::<Editor>().doc, &facts, k);
+        let r = props::apply(world, k, list);
+        let mut st = world.resource_mut::<OptState>();
+        st.pcmd = None;
+        st.pnote = Some(match r {
+            Ok(n) => {
+                crate::wlog!("модели: {} — {n}", k.title());
+                format!("Сделано: «{}» — {}. Отменить — Ctrl+Z.", k.title(), crate::names::count(n, "копия", "копии", "копий"))
+            }
+            Err(e) => format!("Не сделано: {e}"),
+        });
+    }
+    let Some(ed) = world.get_resource::<Editor>() else { return };
+    let rev = ed.revision;
+    let rows = props::rows(&ed.doc, &facts);
+    let fixes: Vec<_> = props::Kind::ALL
+        .into_iter()
+        .map(|k| {
+            let ch = props::changes(&ed.doc, &facts, k);
+            let tris = ch.iter().filter_map(|(_, e)| e.get("model")).map(|m| facts.get(&m.to_ascii_lowercase().replace('\\', "/")).map(|f| f.tris).unwrap_or(0)).sum();
+            (k, ch.into_iter().map(|c| c.0).collect(), tris)
+        })
+        .collect();
+    let mut st = world.resource_mut::<OptState>();
+    st.props = rows;
+    st.pfix = fixes;
+    st.props_rev = Some(rev);
 }
 
 fn run_fix(world: &mut World) {
@@ -534,6 +594,105 @@ fn show(st: &mut OptState, actions: &mut crate::actions::Actions, material: bool
     }
 }
 
+fn select_ids(actions: &mut crate::actions::Actions, ids: &[u64]) {
+    for a in [json!({"cmd": "select", "ids": ids}), json!({"cmd": "focus", "ids": ids})] {
+        if let Ok(a) = serde_json::from_value::<crate::actions::Action>(a) {
+            actions.push(a);
+        }
+    }
+}
+
+fn model_name(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".mdl");
+    let folder = path.trim_start_matches("models/").rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if folder.is_empty() { file.to_string() } else { format!("{file}  ({folder})") }
+}
+
+/// «Модели»: the fixes for all copies at once, then the models that draw the most triangles.
+fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions::Actions) {
+    ui.label(egui::RichText::new("Модели не входят в пределы BSP, но их треугольники рисуются каждый кадр. Ниже — что можно облегчить для всех копий разом, затем самые тяжёлые модели.").size(12.5).color(theme::TEXT_DIM));
+    if let Some(n) = &st.pnote {
+        ui.label(egui::RichText::new(n).size(13.0).color(theme::AXIS[1]));
+    }
+    if st.props_rev.is_none() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(theme::dim("Считаю модели…"));
+        });
+        return;
+    }
+    let mut apply = None;
+    let mut sel: Option<Vec<u64>> = None;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for (kind, ids, tris) in &st.pfix {
+            let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(kind.title()).size(14.5).color(theme::TEXT));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let b = ui.add_enabled(!ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(104.0, 30.0)));
+                        theme::mark(ui.ctx(), format!("opt:prop:{}:apply", kind.code()), b.rect);
+                        if b.on_hover_text("Одним шагом; отменить — Ctrl+Z").clicked() {
+                            apply = Some(*kind);
+                        }
+                        let b = ui.add_enabled(!ids.is_empty(), egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
+                        theme::mark(ui.ctx(), format!("opt:prop:{}:show", kind.code()), b.rect);
+                        if b.on_hover_text("Выделить эти копии").clicked() {
+                            sel = Some(ids.clone());
+                        }
+                    });
+                });
+                let gain = match kind {
+                    props::Kind::Fade => format!("{} · {} треугольников перестанут рисоваться вдали", crate::names::count(ids.len(), "копия", "копии", "копий"), fmt_n(*tris as f64)),
+                    props::Kind::Shadows => format!("{} без тени в свете карты", crate::names::count(ids.len(), "копия", "копии", "копий")),
+                    props::Kind::Static => format!("−{} на сервере", crate::names::count(ids.len(), "сущность", "сущности", "сущностей")),
+                };
+                ui.label(egui::RichText::new(if ids.is_empty() { "нечего менять".to_string() } else { gain }).size(13.0).color(if ids.is_empty() { theme::TEXT_FAINT } else { theme::ACCENT }));
+                ui.label(egui::RichText::new(kind.what()).size(12.0).color(theme::TEXT_DIM));
+            });
+            theme::mark(ui.ctx(), format!("opt:prop:{}", kind.code()), fr.response.rect);
+            ui.add_space(4.0);
+        }
+        theme::rule(ui);
+        ui.label(egui::RichText::new("Самые тяжёлые модели").size(14.5).color(theme::TEXT));
+        for (k, r) in st.props.iter().take(40).enumerate() {
+            if r.tris == 0 {
+                break;
+            }
+            let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("{}.", k + 1)).size(14.0).color(theme::TEXT_FAINT));
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(model_name(&r.model)).size(14.0).color(theme::TEXT));
+                        let lod = if r.facts.lods > 1 { format!("LOD: {}", r.facts.lods - 1) } else { "без LOD — вдали рисуется целиком".to_string() };
+                        ui.label(egui::RichText::new(format!("{} × {} треуг. · {lod}", crate::names::count(r.ids.len(), "копия", "копии", "копий"), fmt_n(r.facts.tris as f64))).size(12.0).color(if r.facts.lods > 1 { theme::TEXT_DIM } else { theme::WARN }));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
+                        theme::mark(ui.ctx(), format!("opt:model:{k}:show"), b.rect);
+                        if b.on_hover_text("Выделить все копии").clicked() {
+                            sel = Some(r.ids.clone());
+                        }
+                        ui.label(egui::RichText::new(fmt_n(r.tris as f64)).size(14.0).color(theme::ACCENT));
+                    });
+                });
+            });
+            theme::mark(ui.ctx(), format!("opt:model:{k}"), fr.response.rect);
+            ui.add_space(4.0);
+        }
+    });
+    if let Some(ids) = sel {
+        select_ids(actions, &ids);
+    }
+    if let Some(k) = apply {
+        st.pcmd = Some(k);
+        st.pnote = None;
+    }
+}
+
 /// What «Облегчить» offers for a row: the change, the expected gain, the check build and its numbers.
 /// `cmd`: Some(None) closes the panel.
 fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<FixCmd>>) {
@@ -643,6 +802,19 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
     let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
+        ui.horizontal(|ui| {
+            for (on, name, code) in [(false, "Браши и швы", "brushes"), (true, "Модели", "models")] {
+                let r = ui.add(egui::Button::new(egui::RichText::new(name).size(14.5)).selected(st.models == on).min_size(egui::vec2(140.0, 32.0)));
+                theme::mark(ui.ctx(), format!("opt:part:{code}"), r.rect);
+                if r.clicked() {
+                    st.models = on;
+                }
+            }
+        });
+        if st.models {
+            models_ui(ui, st, &mut actions);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             let txt = if st.busy {
                 "Читаю последнюю сборку…".to_string()
@@ -791,7 +963,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct OptReq {
-    /// heavy or wait: the report (`measure`, `view`, `top`).
+    /// heavy or wait: the report (`measure`, `view`, `top`); models: the «Модели» part (`top`).
     pub op: String,
     #[serde(default)]
     pub open: Option<bool>,
@@ -805,6 +977,9 @@ pub struct OptReq {
     pub top: Option<usize>,
     #[serde(default)]
     pub heat: Option<bool>,
+    /// Switch to «Модели» (true) or «Браши и швы».
+    #[serde(default)]
+    pub models: Option<bool>,
 }
 
 fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
@@ -824,6 +999,9 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         }
         if let Some(h) = req.heat {
             st.heat = h;
+        }
+        if let Some(m) = req.models {
+            st.models = m;
         }
         if let Some(m) = req.measure.as_deref() {
             st.measure = Measure::parse(m).ok_or_else(|| format!("measure: tj, faces, brushes or planes, not {m}"))?;
@@ -869,6 +1047,11 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
                 "rows": order.iter().take(req.top.unwrap_or(10)).map(|r| piece_json(list(r), r, m)).collect::<Vec<_>>(),
             }))
         }
-        o => Err(format!("op: heavy or wait, not {o}")),
+        "models" => Ok(json!({
+            "open": st.open, "models": st.models, "ready": st.props_rev.is_some() && st.pcmd.is_none(), "note": st.pnote,
+            "fixes": st.pfix.iter().map(|(k, ids, tris)| json!({"kind": k.code(), "copies": ids.len(), "tris": tris, "ids": ids.iter().take(2000).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "rows": st.props.iter().take(req.top.unwrap_or(10)).map(props::row_json).collect::<Vec<_>>(),
+        })),
+        o => Err(format!("op: heavy, wait or models, not {o}")),
     }
 }

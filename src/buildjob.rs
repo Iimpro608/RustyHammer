@@ -80,6 +80,8 @@ pub struct JobState {
     pub finished: Option<Value>,
     pub area: Option<Value>,
     pub pak: Option<Value>,
+    /// What the build kept from the last one, in words for the window.
+    pub reused: Vec<String>,
     pub exit: Option<i32>,
     pub cancelled: bool,
     pub stage_started: Option<Instant>,
@@ -268,6 +270,7 @@ fn take_line(st: &Arc<Mutex<JobState>>, l: String) {
         "finished" => s.finished = Some(v.clone()),
         "area" => s.area = Some(v.clone()),
         "pak" => s.pak = Some(v.clone()),
+        "reuse" => s.reused.extend(v.get("items").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from))),
         _ => {}
     }
 }
@@ -438,7 +441,7 @@ fn status_json(b: &BuildUi) -> Value {
             "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
-            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak,
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
         })
     });
@@ -635,6 +638,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         });
         if !st.why.is_empty() {
             ui.label(theme::faint(&st.why));
+        }
+        for r in &st.reused {
+            ui.label(theme::faint(format!("· {r}")));
         }
         if let Some(a) = &st.area {
             ui.label(theme::faint(format!(

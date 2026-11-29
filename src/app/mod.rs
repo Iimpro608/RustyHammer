@@ -27,6 +27,18 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTHOR: &str = "IOBI";
 pub const GITHUB: &str = "https://github.com/Iimpro608";
 
+/// A folder shipped with the program (`scripts`, `assets/icons`): next to the exe in an installed copy,
+/// a few levels up from a cargo build, else the source tree it was built from. `probe` is a file
+/// that must be inside, so an unrelated folder of the same name is skipped.
+pub fn resource_dir(rel: &str, probe: &str) -> Option<PathBuf> {
+    let mut c = Vec::new();
+    if let Some(exe) = std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)) {
+        c.extend(exe.ancestors().skip(1).take(6).map(|d| d.join(rel)));
+    }
+    c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel));
+    c.into_iter().find(|d| d.join(probe).is_file()).map(|d| d.to_string_lossy().trim_start_matches(r"\\?\").into())
+}
+
 /// How the open map is saved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MapMode {
@@ -62,6 +74,8 @@ impl MapMode {
 pub enum After {
     Open { path: PathBuf },
     WorkingCopy,
+    /// The working copy made anew by edits.py from the generator's base and the recorded edits.
+    Rebuild,
     Close,
     Quit,
 }
@@ -71,6 +85,7 @@ impl After {
         match self {
             After::Open { path } => format!("открыть {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
             After::WorkingCopy => "открыть рабочую копию Вдовьего поля".into(),
+            After::Rebuild => "пересобрать рабочую копию Вдовьего поля".into(),
             After::Close => "закрыть карту".into(),
             After::Quit => "выйти".into(),
         }
@@ -143,6 +158,9 @@ pub enum AppReq {
     WorkingCopy {
         #[serde(default)]
         force: bool,
+        /// Make the copy anew (edits.py open) even when it exists: the way out of a broken copy.
+        #[serde(default)]
+        rebuild: bool,
     },
     /// Close the map and go back to the start screen.
     Close {
@@ -247,12 +265,12 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
     match req {
         AppReq::State => AppOut::Done(Ok(state_json(world))),
         AppReq::Open { path, force } => open(world, path, force),
-        AppReq::WorkingCopy { force } => {
+        AppReq::WorkingCopy { force, rebuild } => {
             if dirty(world) && !force {
-                return ask(world, After::WorkingCopy);
+                return ask(world, if rebuild { After::Rebuild } else { After::WorkingCopy });
             }
             world.resource_mut::<Session>().error = None;
-            AppOut::Then(Action::Open { path: None, fresh: false, force: true })
+            AppOut::Then(Action::Open { path: None, fresh: rebuild, force: true })
         }
         AppReq::Close { force } => {
             if !has_map(world) {
@@ -315,6 +333,7 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
     let Some(after) = world.resource_mut::<Session>().confirm.take() else {
         return AppOut::Done(Err("nothing is being asked".into()));
     };
+    crate::wlog!("несохранённые изменения, ответ «{choice}»: {}", after.text());
     match choice {
         "save" => {
             let mut a = world.resource_mut::<Actions>();
@@ -335,6 +354,7 @@ fn run_after(world: &mut World, after: After) -> AppOut {
     match after {
         After::Open { path } => open(world, path, true),
         After::WorkingCopy => AppOut::Then(Action::Open { path: None, fresh: false, force: true }),
+        After::Rebuild => AppOut::Then(Action::Open { path: None, fresh: true, force: true }),
         After::Close => close_after_shot(world),
         After::Quit => AppOut::Then(Action::Quit),
     }
@@ -387,6 +407,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
 pub fn save_plain(world: &mut World) -> ActionResult {
     let path = world.resource::<Editor>().doc.path.clone();
     let r = files::write_doc(world, &path, project::backups_keep(world))?;
+    crate::wlog!("сохранено: {}", path.display());
     after_write(world, &path);
     world.resource_mut::<Actions>().last_ui = Some(format!("Сохранено: {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
     Ok(json!({"written": r, "mode": "plain"}))

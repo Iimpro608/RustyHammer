@@ -1,29 +1,22 @@
-# Branch app: status on 2026-11-29 06:40
-
-Written by the lead at stop. The `wip:` commit 63221b0 holds batch 3 (src/ui/explain.rs) complete: checked after the commit, it compiles, 40 tests pass, and it was verified through input (shots b3_* in the sandbox). The list of what cannot be selected and why went to the lead in the batch 3 report.
+# Branch app: status on 2026-11-29 15:05
 
 ## Done (verified through input unless noted)
-- Batch 1 (7943cb9): name Rusty Hammer, exe rusty-hammer.exe, «О программе», data folder copy to %LOCALAPPDATA%/RustyHammer, start screen with recent maps, drag-and-drop, File menu, plain-map lossless save, Save As, unsaved-changes dialog. Launchers open_wfedit.bat / open_rusty_hammer.bat in build_hammer.
-- Batch 2 (e988328): «Проект» window (mounts, per-map settings, relative paths), Сохранить версию, «Копии карты» with diff and restore, export selection / import VMF (control commands only), GMA mount, MCP tools project/save_version/backups/export_vmf/import_vmf.
+- Batch 1 (7943cb9): name Rusty Hammer, exe rusty-hammer.exe, «О программе», data folder %LOCALAPPDATA%/RustyHammer, start screen with recent maps, drag-and-drop, File menu, plain-map lossless save, Save As, unsaved-changes dialog.
+- Batch 2 (e988328): «Проект» window, Сохранить версию, «Копии карты», export/import VMF, GMA mount, MCP tools.
+- Batch 3 (63221b0): explain-in-place (why a thing cannot be selected).
+- Batch 4 (this commit), main merged first (e5c9dca):
+  - Emblem: `scripts/make_app_icon.py` builds `assets/app/rusty_hammer.ico` (16, 20, 24, 32, 40, 48, 64, 128, 256), `rusty_hammer.png` (256) and `rusty_hammer_small.png` (64, no plate) from `assets/brand/emblem.png`. 32 px and below use the drawing without the «IOBI» plate; 16–20 px also crop the tooth tips. build.rs embeds the .ico in every exe; the window icon comes from that resource. Start screen header 64 pt, About 96 pt, top bar 22 pt; the program scales the emblem to the exact pixel size (area average plus a light unsharp mask).
+  - Self-sufficient exe: release builds are window programs (no console) and attach to the parent console when there is one. `app::resource_dir` finds `scripts/` and `assets/` next to the exe, then a few levels up (cargo), then the source tree. wf_export.py takes the Hammer tools folder as an argument (from the project's edits.py path), so it no longer depends on where the script lies.
+  - Catalogue: Russian message, first-build note, «Повторить» button; the raw output (traceback) goes to the log once per failure, not every frame.
+  - Install: `scripts/install.ps1` / `uninstall.ps1`, launcher `src/bin/rusty-hammer-launcher.rs` (installed as RustyHammer.exe). Layout `<target>/versions/<ver-stamp>/` + `current.txt`; a running copy keeps its folder; an old folder in use is kept (rename test), the rest pruned to the last two.
+  - QA #5: «Файл → Пересобрать рабочую копию» and the same button under a start-screen error about the working copy; edits.py failure shows its own last line, the full output goes to the log. #26: status-line errors without a Russian wording say «действие не выполнено, подробности в журнале»; a few more wordings. #32: «Как пользоваться» opens by itself only on the very first start. #33: exit and «Сохранить изменения?» questions are modal (backdrop click does nothing, Esc cancels, hotkeys blocked); answers and saves are logged. #36: «Сбросить настройки» with a confirmation, outside the scroll; keeps the tour flag and «не проблема» marks; «Постройка везёт вещи» switch added.
+  - Input rig: new step `"close_window"` (the window's close button).
 
-## Not done
-- Emblem `assets/brand/emblem.png` (owner's logo, committed in the wip commit) → embedded exe icon (.ico 16–256), window icon, start screen, About, top bar.
-- Exe self-sufficient outside cargo's tree: `catalog.rs:178` compiles in the path to scripts/wf_export.py, so a moved exe has no catalogue (QA rig note).
-- Install script to a stable folder (e.g. tools/map-editor/RustyHammer/) with Start-menu and Desktop shortcuts «Rusty Hammer»; the owner wants to start an exe/shortcut, not a .bat.
-- Batch 3 leftovers: the tool-texture brush reason is untested in the app. Brushes stay clickable with the «Браши мира»/«Вода» layer off (brushes::click and Brushes::ray ignore layers_off; brushes.rs belongs to wf-rust).
-- Main not merged into app since 63221b0.
-- QA items in this area: #5 (no UI way to rebuild the working copy), #26, #32, #33, #36.
+## Verified (sandbox install, port 27800, --hidden, shots in scratchpad/app2/shots)
+Installed copy via its launcher on fresh profiles: start screen with emblem (i1), About (i2), first catalogue build from the installed scripts (i3, log shows `versions/…/scripts/wf_export.py`), top bar (i4, i18), recent with picture and date (i5), second launch without help (i6), exit modal (i7, i17), settings reset (i11), catalogue failure with unwritable data folder → Russian text + Повторить → built (i12–i14), rebuild of the working copy from the File menu (i15, i16), install while running ×2, next start runs the new version, uninstall. Embedded icon extracted from the exe resources: scratchpad/app2/exeicon/exe_icon_{16,32,256}_view.png. 40 tests pass.
 
 ## Untested
-Native file dialogs, taskbar icon in a visible window, GitHub link click, launchers with the real exe.
+Taskbar, Alt+Tab and Explorer view of the icon (hidden window; the owner sees it). Native file dialogs, GitHub link click, a real double-click on the shortcut, a console attached from cmd.exe (output went through redirected handles in tests). Shortcuts were written only into sandbox folders.
 
 ## Not merged into main
-Merge needs the regression scripts in `wfedit/scripts/checks/` run afterwards.
-
-## Update 06:41: batch 3 is done
-Commit 63221b0 is the final batch 3 code: it compiles, 40 tests pass (per the branch author). Explain-in-place: the status line shows a lock icon, the reason and a fix button; control/MCP `explain {at:[x,y]}`. Untested: a tool-texture brush.
-
-What cannot be selected and why:
-1. Hidden with H (editor.rs:579). 2. Layer switched off (main.rs:863). 3. «Только мои правки» on. 4. Past the foliage limit. 5. Something nearer in front; clicking again steps to the next. 6. Box selection takes only visible things whose origin is inside the frame, never brushes (ui.rs:955).
-7. Displacements: never selectable or editable (brushes.rs:405, 1162). 8. Brushes with tools/ on every side (scene.rs:348, brushes.rs:412). 9. Brushes hidden with brush «hide». 10. A brush with a displacement or the ground more than 1 unit in front (brushes.rs:1561). 11. A brush entity has no marker of its own. 12. Undo of a brush whose owning entity left the file after a save is refused (editor.rs:503).
-Inconsistency, not fixed: with «Браши мира» or «Вода» off, brushes are invisible but still selectable (`brushes::click`, `Brushes::ray` ignore `layers_off`).
+Merge needs the regression scripts in `wfedit/scripts/checks/` run afterwards. Inconsistency left from batch 3: with «Браши мира»/«Вода» off, brushes are invisible but still selectable (brushes.rs, wf-rust's area).

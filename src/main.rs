@@ -1,3 +1,6 @@
+// A release build is a window program: no console pops up when it is started from Explorer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod app;
 mod assets;
@@ -212,7 +215,23 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+/// Started from a terminal, a window program has no stdout; borrow the parent's console so
+/// `--control`/`--headless` output and usage errors still show up there.
+#[cfg(windows)]
+fn attach_parent_console() {
+    unsafe extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: plain Win32 call; fails harmlessly when there is no parent console or one is attached
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
     let migration = app::early_init();
     log::init();
     if let Some(from) = &migration.from {
@@ -510,10 +529,12 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
                     let (code, lines) = owner::run(&py, &script, &["open", "--no-launch"]).map_err(|e| anyhow::anyhow!(e))?;
                     for l in &lines {
-                        eprintln!("[edits] {l}");
+                        wlog!("[edits] {l}");
                     }
                     if code != 0 {
-                        anyhow::bail!("edits.py open: {}", lines.join(" | "));
+                        // the script's own last line says why in Russian; a traceback stays in the log
+                        let why = lines.iter().rev().find(|l| !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with("Traceback")).cloned().unwrap_or_default();
+                        anyhow::bail!("рабочая копия не собралась: {why}");
                     }
                 }
                 if !la.vmf.exists() {
@@ -708,7 +729,8 @@ fn poll_loader(world: &mut World) {
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     if !world.contains_resource::<Catalog>() {
         let py = world.resource::<AppPaths>().0.python.clone();
-        world.insert_resource(Catalog::new(&py, &map_models));
+        let tools = world.resource::<AppPaths>().0.edits_py.parent().map(Path::to_path_buf).unwrap_or_default();
+        world.insert_resource(Catalog::new(&py, &tools, &map_models));
     }
     // a cached catalogue is ready at once, so catalog_poll never sees it change
     if world.resource::<Catalog>().ready() {
@@ -783,7 +805,7 @@ fn check_autosave(world: &mut World) {
     world.insert_resource(Restore { file, age_min, states, solids });
 }
 
-fn catalog_poll(world: &mut World) {
+fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
     let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
     if was_ready {
         let idle = world.resource::<Catalog>().tag_state == catalog::TagState::Idle;
@@ -799,10 +821,17 @@ fn catalog_poll(world: &mut World) {
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     world.resource_mut::<Catalog>().poll_export(&map_models);
     if world.resource::<Catalog>().ready() {
+        *logged = None;
         editor::relayer(world);
         wlog!("каталог: {} моделей", world.resource::<Catalog>().items.len());
     } else if let catalog::LoadState::Failed(e) = &world.resource::<Catalog>().state {
-        wlog!("каталог не собран: {e}");
+        // the state stays Failed until «Повторить»: one line per failure, not per frame
+        if logged.as_deref() != Some(e.as_str()) {
+            wlog!("каталог не собран: {e}");
+            *logged = Some(e.clone());
+        }
+    } else {
+        *logged = None;
     }
 }
 

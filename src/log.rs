@@ -94,5 +94,33 @@ pub fn ru(e: &str) -> String {
     if l.contains("no ground") {
         return "под точкой нет земли".into();
     }
+    if l.contains("top-down map was not drawn") {
+        return "карта сверху не успела нарисоваться — попробуйте ещё раз".into();
+    }
+    if l.contains("only the working copy can be built") {
+        return "собрать в игру можно только рабочую копию Вдовьего поля".into();
+    }
+    if l.contains("nothing to focus on") {
+        return "не на что навести камеру".into();
+    }
+    if l.contains("catalogue is still loading") || l.contains("tags are still being computed") {
+        return "каталог ещё собирается — подождите немного".into();
+    }
+    if l.contains("nothing to undo") {
+        return "отменять нечего".into();
+    }
+    if l.contains("nothing to redo") {
+        return "повторять нечего".into();
+    }
     e.to_string()
+}
+
+/// For the status line: `ru`, and when no Russian wording is known the English text stays in the log only.
+pub fn ru_ui(e: &str) -> String {
+    let t = ru(e);
+    if t.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')) {
+        t
+    } else {
+        "действие не выполнено, подробности в журнале программы".into()
+    }
 }

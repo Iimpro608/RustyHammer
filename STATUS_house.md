@@ -4,7 +4,7 @@
 
 Every part (one straight wall for now) is its own `func_detail` brush entity. Its key `rh_part` says what it is:
 
-    wall1 a=x,y b=x,y z=bottom,base,top t=12 mo=OUTER mi=INNER me=EDGE [g=GROUP] [o=kind,at,w,z0,h,arch|...]
+    wall1 a=x,y b=x,y z=bottom,base,top t=12 mo=OUTER mi=INNER me=EDGE [g=GROUP] [o=kind,at,w,z0,h,arch[,leaf]|...]
     slab1 k=floor|ceiling p=x,y;... z=z0,z1 mt= mb= mr= [g=]
     roof1 k=gable|hip|shed|flat p=x,y;x,y;x,y;x,y s=SIDE z=ZB a=PITCH ov=OVER th=8 wt=WALL f=0|1 mr= mu= me= mo= mi= [g=]
     stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=]
@@ -15,6 +15,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - edits.py writes `add_solid` with `entity` = all keyvalues, and owner_edits.py replays it as a new brush entity with the same keys. No Python change was needed.
 - vbsp++ merges `func_detail` into the world and drops the entity: `h_vbsp.py` finds no `rh_part` in the BSP.
 - A part without the key is an ordinary brush entity: the tool simply does not see it.
+- A door, window or gate leaf is a prop with the key `rh_leaf` = `ax,ay;bx,by;at` (the wall's ends and the opening's place). Whenever a wall is written again its leaves are matched by that key: unchanged ones are left alone, moved ones replaced, gone ones removed, in the same undo step. vbsp++ drops the key (no warning, not in the BSP).
 
 ## Done
 
@@ -66,10 +67,12 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - A click cuts the opening: the wall is made again from piers, a sill or threshold, and a lintel. An arch gets wedges whose bottoms are chord planes. The neighbours' joints are made again in the same step.
 - Hovering an opening outlines it. Dragging slides it along the wall. Delete fills it in, and the wall goes back to one brush when nothing is left in it.
 - Ops: `opening` (ent, u, kind door/window/arch/gate, w, h, z0, arch), `move_opening` (ent, idx, u), `remove_opening` (ent, idx).
-- Door and window leaves as models are not placed yet. Models from the catalogue that would fit:
-  - doors: `models/batrexus/gothic/g2/static/door_nw_poor_01.mdl`, `door_nw_normal_01.mdl` (anim/ versions too), `models/batrexus/gothic/g1/static/door_wooden.mdl`, `models/skyrimznalecc/farmhousedoor.mdl`;
-  - windows: `models/batrexus/gothic/g2/static/nw_city_window_wood_out_01.mdl` / `_in_01`;
-  - gates: `models/niridious/props/wood/palisade/palisade_gate_door_close.mdl`, `models/props_farm/s_barn_door_left/right.mdl`.
+- Arches are rounder: up to 8 chords per quarter for openings wider than 96, fewer for narrow ones, each wedge at least 2 units high. The crown is closed: a unit test samples points above the curve, and h3 compares pixels over the crown with the wall beside it from outside, inside and low down. The «hole» in the earlier shot was the view through the opening over the far wall of a room with no ceiling.
+- «Со створкой» (off by default; not for an arch): a leaf model stands in the opening and the opening takes its size. Models are from the content the map mounts (hammer_game mount.cfg), because players would see a missing-model error for anything else:
+  - дверь `models/props/cs_italy/it_doora.mdl` (50×104);
+  - окно `models/props/de_dust/du_window_6x8_shutters.mdl`;
+  - ворота `models/props/cs_militia/sheddoor01.mdl`.
+  The Gothic, Skyrim and niridious models from the catalogue are not mounted for the map, so they cannot be used. The leaf slides with the opening, goes when the opening is filled in, and is one undo step with the wall. A model built as a static prop is placed as prop_static, otherwise prop_dynamic. The `opening` op takes `leaf`.
 
 **Item 4, «Крыша»:**
 - Shapes: Двускатная, Четырёхскатная, Односкатная, Плоская. Pitch chips 25/35/40/45/55°, overhang chips none/8/16/32, «Заложить фронтоны». Materials: Кровля (default WOOD/SHINGLES004), Изнанка, Торец и верх.
@@ -109,7 +112,10 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - `scripts/checks/h_replay.py`: on a sandbox copy of Widows Field (WF_EDIT_* in sbhouse), build a room and a wall, save through edits.py, then replay with owner_edits.apply_text. Result: 7 add_solid records, each with rh_part in its entity; 7704 brushes, the same as the saved copy; nothing stale; the replayed map opens with the same 7 parts.
 - `scripts/checks/h_vbsp.py <vmf>`: vbsp++ into `sbhouse/vbsp`. On the room plus the slope wall: exit 0, no leak or bad-brush lines, 1 brush and 6 sides per wall.
 - Unit tests in `build::geom`, `build::room`, `build::roof` and `build::parts`: mitre, T, door and window splitting, arch wedges, closed room, diagonal, key round trip.
-- Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are counted with no extra hook.
+- `scripts/checks/h3b_leaf.py [1.0|1.5]`: 11 input checks at both scales: leaf off by default, door with a leaf cut to the model, the leaf in the opening, window leaf, dragging the door carries its leaf and one undo puts both back, Delete takes the leaf, a plain door has none, save and reopen. vbsp++: exit 0, no warnings, no `rh_` in the BSP.
+- `scripts/checks/h_resave.py`: three sessions on a sandbox copy of Widows Field through edits.py. Session 1 builds a room with a door and its leaf; sessions 2 and 3 move a wall and the door. The owner edits file stays at 1 `add` + 9 `add_solid` every time, with no remove or replace records; the replay gives the saved brushes (7706) and the same parts and leaf.
+- `scripts/checks/h_stats.py [1.0|1.5]`: statistics list built parts by kind and their brushes; the limits estimate names their parts, brushes and sides, which are already inside the brush and side counts; the leaf counts as a static prop; clicking the limits line selects exactly the built brushes.
+- Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are in the counts; it also returns `built` (parts, brushes, sides), shown as a line in «Лимиты движка». «Статистика карты» → «Мои правки» lists built parts by kind with their brushes. Parts are found by `rh_part`, so they show after reopening too.
 
 ## Not yet / known limits
 
@@ -119,5 +125,5 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).
 
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
-- The thumbnail of milbeams003 in the card stays dark; it shows correctly in the 3D view.
+- The milbeams003 thumbnail is dark because the texture is: the map ships its own `content-build/iobi_map/materials/wood/milbeams003` (plain LightmappedGeneric, opaque DXT1, mean colour 67,63,52) instead of the HL2 one. Not a thumbnail bug.
 - New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_roof`, `build_stairs`, `build_fence`, `build_found`, `build_level_up`, `build_level_down`.

@@ -586,6 +586,11 @@ pub enum Action {
     ExportVmf(crate::app::history::ExportReq),
     /// Everything of another VMF pasted into the map as one group.
     ImportVmf(crate::app::history::ImportReq),
+    /// Why the thing at a window point is not selected by a click there; without t, the note on screen.
+    Explain {
+        #[serde(default)]
+        at: Option<[f32; 2]>,
+    },
     Quit,
 }
 
@@ -688,7 +693,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1298,6 +1303,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Backups(r) => crate::app::history::backups(world, r),
         Action::ExportVmf(r) => crate::app::history::export(world, r),
         Action::ImportVmf(r) => crate::app::history::import(world, r),
+        Action::Explain { at } => crate::ui::explain::cmd(world, at),
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {

@@ -442,7 +442,7 @@ fn cycle_pick(u: &mut UiState, actions: &mut Actions, step: isize) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cam_control(
+pub(crate) fn cam_control(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,

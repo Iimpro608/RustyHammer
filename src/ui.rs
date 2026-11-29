@@ -2034,6 +2034,13 @@ fn ui_system(
             u.toast = Some((m.clone(), std::time::Instant::now()));
         }
     }
+    // the working-copy save waits for edits.py for seconds: say so for as long as it runs
+    const SAVING: &str = "Сохраняю… записываю правки";
+    if actions.saving() {
+        u.toast = Some((SAVING.into(), std::time::Instant::now()));
+    } else if u.toast.as_ref().is_some_and(|t| t.0 == SAVING) {
+        u.toast = None;
+    }
     if let Some((m, t)) = &u.toast {
         let age = t.elapsed().as_secs_f32();
         if age > 4.0 {

@@ -883,7 +883,7 @@ impl Actions {
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
-            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохранение и запись правок…"),
+            Some(Job::Script { kind: ScriptKind::Save { .. }, .. }) => Some("Сохраняю… записываю правки"),
             Some(Job::Script { kind: ScriptKind::Open { .. }, .. }) => Some("Готовлю рабочую копию карты…"),
             Some(Job::Reopen { .. }) => Some("Загрузка карты…"),
             Some(Job::Thumbs { .. }) => Some("Значки каталога…"),
@@ -1030,6 +1030,20 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
         v["group"] = json!(g);
     }
     v
+}
+
+fn perf_report(world: &mut World) -> Value {
+    let mut r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+    let gpu: Vec<Value> = world
+        .resource::<DiagnosticsStore>()
+        .iter()
+        .filter(|d| d.path().as_str().starts_with("render/") && d.path().as_str().contains("elapsed"))
+        .filter_map(|d| d.average().map(|v| json!([d.path().as_str(), (v * 100.0).round() / 100.0])))
+        .collect();
+    if !gpu.is_empty() {
+        r["gpu_ms"] = json!(gpu);
+    }
+    r
 }
 
 fn status(world: &mut World) -> Value {
@@ -1309,7 +1323,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         }
         Action::Status => Ok(status(world)),
         Action::Perf { reset } => {
-            let r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+            let r = perf_report(world);
             if reset {
                 world.resource_mut::<crate::perf::Perf>().reset();
             }
@@ -2737,7 +2751,7 @@ pub fn run_actions(world: &mut World) {
             let s = status(world);
             p.answer(Ok(s));
         } else if let Action::Perf { reset } = p.action {
-            let r = world.resource::<crate::perf::Perf>().report(world.get_resource::<bevy::render::renderer::RenderDevice>());
+            let r = perf_report(world);
             if reset {
                 world.resource_mut::<crate::perf::Perf>().reset();
             }

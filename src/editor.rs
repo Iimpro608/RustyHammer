@@ -241,6 +241,12 @@ pub fn kind_of(e: &Ent) -> Kind {
 /// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
+    spawn_model_with(world, path, skin, (tf, Visibility::default()), layers)
+}
+
+/// [`spawn_model`] with the root's own components given at once, so the root is not moved between
+/// archetypes as they are added one by one.
+fn spawn_model_with(world: &mut World, path: &str, skin: usize, root: impl Bundle, layers: Option<RenderLayers>) -> Entity {
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
@@ -254,7 +260,7 @@ pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, la
             .iter()
             .map(|(m, aabb, skins)| (m.clone(), *aabb, skins.get(skin).or_else(|| skins.first()).cloned().unwrap()))
             .collect();
-        let root = world.spawn((tf, Visibility::default())).id();
+        let root = world.spawn(root).id();
         if let Some(l) = &layers {
             world.entity_mut(root).insert(l.clone());
         }
@@ -271,16 +277,13 @@ pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, la
 fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
     let tf = ent_transform(e);
     let kind = kind_of(e);
+    let vis = if world.resource::<ViewState>().hidden.contains(&id) { Visibility::Hidden } else { Visibility::default() };
+    let bundle = (tf, vis, EntRoot { id }, kind.clone());
     let root = match &kind {
-        Kind::Model { path, skin } => spawn_model(world, path, *skin, tf, None),
+        Kind::Model { path, skin } => spawn_model_with(world, path, *skin, bundle, None),
         // drawn as icons over the view; the pick box stands in for the body
-        Kind::Marker(_) => world.spawn((tf, Visibility::default())).id(),
+        Kind::Marker(_) => world.spawn(bundle).id(),
     };
-    world.entity_mut(root).insert((EntRoot { id }, kind.clone()));
-    let hidden = world.resource::<ViewState>().hidden.contains(&id);
-    if hidden {
-        world.entity_mut(root).insert(Visibility::Hidden);
-    }
     update_pick(world, id, &tf, &kind);
     root
 }

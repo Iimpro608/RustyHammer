@@ -131,6 +131,9 @@ fn busy(world: &World) -> Option<&'static str> {
     if !world.resource::<crate::Loaded>().done {
         return Some("loading");
     }
+    if crate::settings::PICKING.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some("preset pick");
+    }
     if world.resource::<crate::actions::Actions>().working() {
         return Some("command");
     }

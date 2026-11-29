@@ -973,7 +973,7 @@ static PICKED: Mutex<Option<(String, Option<PathBuf>)>> = Mutex::new(None);
 fn pick(world: &mut World, what: String) -> Result<Value, String> {
     let start = world.resource::<ProjectState>().cur.as_ref().map(|l| l.base());
     let w = what.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let mut d = rfd::FileDialog::new();
         if let Some(s) = &start {
             d = d.set_directory(s);

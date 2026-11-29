@@ -78,6 +78,12 @@ pub struct Stale {
     /// disp_edit: why the terrain shape was not laid on (changed, power, missing)
     #[serde(default)]
     pub reason: String,
+    /// disp_edit: the stored sides that did not lie on, {side, dispinfo}
+    #[serde(default)]
+    pub sides: Vec<Value>,
+    /// disp_edit: other sides of the record did lie on, so the record stays and is rebased on save
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -213,6 +219,8 @@ pub struct BProblem {
     pub ids: Vec<u64>,
     pub at: [f64; 3],
     pub can_apply: bool,
+    /// asks before applying: it overwrites what the generator made
+    pub confirm: bool,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -968,8 +976,12 @@ fn refresh_view(world: &mut World) {
             })
         };
         let at = st.missing.first().map(|m| m.target).unwrap_or([0.0; 3]);
-        let can_apply = st.op != "disp_edit" && (st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some()));
-        v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply });
+        let can_apply = if st.op == "disp_edit" {
+            crate::disp_stale::can_apply(b, st)
+        } else {
+            st.op == "replace_solid" && st.solid.is_some() || st.missing.iter().any(|m| candidate(b, m, &HashSet::new()).is_some())
+        };
+        v.problems.push(BProblem { kind: BKind::Stale, key: st.id.clone(), text, ids: vec![], at, can_apply, confirm: st.op == "disp_edit" });
         for m in &st.missing {
             // the box of the moved brush: extents through the absolute rotation
             let size = match &st.transform {
@@ -994,6 +1006,7 @@ fn refresh_view(world: &mut World) {
                     ids: ids.into_iter().collect(),
                     at: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]],
                     can_apply: true,
+                    confirm: false,
                 });
             }
         }
@@ -1505,8 +1518,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
             let mut forget = Vec::new();
             match st.op.as_str() {
-                // its shape is in the edits file, not in the map: putting the brush back would only forget it
-                "disp_edit" => return Err("рельеф из правки пока не накладывается из редактора".into()),
+                "disp_edit" => {
+                    let (id, t, o) = crate::disp_stale::apply(world, &st)?;
+                    solids.push((id, Some(t), o));
+                    // a record no side of which lay on is replaced by the one this save makes from the new shape;
+                    // a partly laid one is kept and rebased side by side
+                    if !st.partial {
+                        forget.push(rec.clone());
+                    }
+                }
                 "replace_solid" | "add_solid" => {
                     let sides = st.solid.as_ref().ok_or("the record has no brush to put back")?;
                     let n = sides.get("sides").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -1540,9 +1560,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err("nothing like the missing brushes is near their last place".into());
             }
             let n = solids.len();
-            editor::apply_mixed(world, "Применить правку браша", vec![], solids)?;
+            let label = if st.op == "disp_edit" { "Наложить рельеф из правки" } else { "Применить правку браша" };
+            editor::apply_mixed(world, label, vec![], solids)?;
             // one step: undoing the move also takes back dropping the old record
-            editor::queue_forget(world, "Применить правку браша", forget, true);
+            editor::queue_forget(world, label, forget, true);
             world.resource_mut::<Brushes>().rev += 1;
             let mut v = info(world)?;
             v["applied"] = json!(n);
@@ -1877,7 +1898,11 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
                     let r = ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий браш у старого места (или браш из правки встанет туда)");
                     theme::mark(ui.ctx(), format!("stale:apply:{}", p.key), r.rect);
                     if r.clicked() {
-                        actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
+                        if p.confirm {
+                            crate::disp_stale::ask(ui.ctx(), &p.key);
+                        } else {
+                            actions.push(Action::Brush(BrushReq { op: "stale_apply".into(), rec: Some(p.key.clone()), ..Default::default() }));
+                        }
                     }
                     let r = ui.button("забыть").on_hover_text("Убрать эту правку из файла правок при сохранении; отменяется как любая правка");
                     theme::mark(ui.ctx(), format!("stale:forget:{}", p.key), r.rect);

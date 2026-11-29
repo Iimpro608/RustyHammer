@@ -944,6 +944,11 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
         }
         ui.horizontal(|ui| {
             ui.checkbox(&mut st.only_bad, "только близкие к пределу");
+            let r = ui.button("Что тяжёлое…").on_hover_text("Какие постройки и материалы съедают пределы — с показом на карте");
+            theme::mark(ui.ctx(), "limits:heavy", r.rect);
+            if r.clicked() {
+                crate::opt::open_window();
+            }
         });
         theme::rule(ui);
         let mut sorted: Vec<&Row> = rows.iter().filter(|r| !st.only_bad || r.level != Level::Ok).collect();

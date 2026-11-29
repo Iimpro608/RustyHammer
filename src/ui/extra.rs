@@ -153,6 +153,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.extra.stats_open = !u.extra.stats_open;
             u.extra.stats = None;
         }
+        Cmd::Heavy => crate::opt::open_window(),
         Cmd::Problems => u.extra.problems_open = !u.extra.problems_open,
         Cmd::History => {
             u.extra.history_open = !u.extra.history_open;

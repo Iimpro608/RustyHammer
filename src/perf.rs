@@ -110,6 +110,10 @@ fn sample(mut p: ResMut<Perf>) {
 }
 
 pub fn add(app: &mut App) {
+    // GPU time per render pass in `perf` (timestamp queries; for measuring only)
+    if std::env::var("WF_GPU_TIMES").is_ok_and(|v| v == "1") {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     app.init_resource::<Perf>().add_systems(First, sample).add_systems(Last, speed_line);
 }
 

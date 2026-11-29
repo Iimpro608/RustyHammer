@@ -224,6 +224,21 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - `scripts/checks/h_stats.py [1.0|1.5]`: statistics list built parts by kind and their brushes; the limits estimate names their parts, brushes and sides, which are already inside the brush and side counts; the leaf counts as a static prop; clicking the limits line selects exactly the built brushes.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are in the counts; it also returns `built` (parts, brushes, sides), shown as a line in «Лимиты движка». «Статистика карты» → «Мои правки» lists built parts by kind with their brushes. Parts are found by `rh_part`, so they show after reopening too.
 
+## Where it stands (2026-11-30, 03:20)
+
+- Done:
+  - items 1–5, seams, Review 2, plinth;
+  - item 6, «Править»: stage A (pick, handles, card), B (holes in floors and ceilings), C («Считать стеной»);
+  - roof room pick (wf-ux finding); integration merged into house;
+  - item 7, first piece: exact ends in «Полный» (6a69e4b), and a corner moves as one.
+- In progress: item 7, expert mode. Its next pieces are general brush tools; the editor has none of them yet.
+- Exact next step: a path to add plain world brushes in one undo step. `Plan` already removes them (`drop_solids`); it needs an `add_solids: Vec<String>` written as world `solid` blocks by `commit`, ids from the doc's counter like `geom::solid_text`. On top of that, in this order:
+  1. «Пустотелый» for a picked plain brush (card button next to «Считать стеной», wall thickness field): piece i keeps every plane of the brush and adds plane i turned inward by t; the original is dropped. Check: 6 pieces from a box, vbsp++ clean.
+  2. Primitives in «Полный» (wedge, cylinder of n sides, arch of n pieces), drawn like «Фундамент», written as plain brushes.
+  3. Clip: two clicks on a picked plain brush give a vertical plane; keep front, back or both. The cut side takes the material of the face under the first click.
+  4. Vertex and edge move: drag a corner of a picked plain brush. Rebuild the planes from the hull of the moved points, and refuse when a face would bend or the brush turn concave.
+  5. Tie to entity (func_detail / func_brush / func_illusionary) and the func_detail switch for built parts. That second one needs the storage decided first: built parts are func_detail entities carrying `rh_part`, and a world part would need its recipe kept elsewhere.
+
 ## Not yet / known limits
 
 - Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.

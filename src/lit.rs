@@ -153,6 +153,14 @@ pub struct Lit {
     exposure_range: (f32, f32),
     exposure_aim: f32,
     exposure_probe: Option<(Vec3, Instant)>,
+    /// Lamps allowed a shadow when the quality's count made frames too slow; see [`shadow_cap`].
+    pub shadow_cap: Option<usize>,
+    cap_for: Option<(usize, Option<Instant>)>,
+    cap_held: (usize, Option<Instant>),
+    /// A cut on trial: the cap before it, the median frame before it, when it was made.
+    cap_probe: Option<(Option<usize>, f32, Instant)>,
+    cap_cool: Option<Instant>,
+    cap_raise: Option<Instant>,
 }
 
 impl Default for Lit {
@@ -193,6 +201,12 @@ impl Default for Lit {
             exposure_range: TONEMAP_DEFAULT,
             exposure_aim: 1.0,
             exposure_probe: None,
+            shadow_cap: None,
+            cap_for: None,
+            cap_held: (0, None),
+            cap_probe: None,
+            cap_cool: None,
+            cap_raise: None,
         }
     }
 }
@@ -1092,9 +1106,77 @@ const SLOT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 #[derive(Resource, Default)]
 struct ShadowSeen(HashMap<usize, std::time::Instant>);
 
+/// Frames slower than this with lamp shadows on halve the lamps that keep one.
+const SLOW_MS: f32 = 28.0;
+
+/// Every shadowed lamp is six more views, and bevy's cost per view grows with the map, not with what the
+/// lamp lights: 4 lamps take a 16k-prop map from 75 to 15 fps. While the median frame of the last second
+/// stays over [`SLOW_MS`] with lamps shadowed, half of them lose the shadow for a try; the cut stays only
+/// if frames got clearly faster (other load on the machine is not the lamps' doing), until quality or map
+/// change.
+fn shadow_cap(world: &mut World, n: usize) -> usize {
+    let key = (world.resource::<Lit>().quality, world.resource::<Lit>().loaded_at);
+    let held = world.query_filtered::<(), With<ShadowLight>>().iter(world).count();
+    let limit = {
+        let focused = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
+        let set = world.resource::<crate::settings::Settings>();
+        if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit }
+    };
+    let (median, frames) = world.resource::<crate::perf::Perf>().median_ms(1.0);
+    let busy = world.resource::<crate::actions::Actions>().saving() || world.resource::<Lit>().busy();
+    let mut l = world.resource_mut::<Lit>();
+    if l.cap_for != Some(key) {
+        l.cap_for = Some(key);
+        l.shadow_cap = None;
+        l.cap_probe = None;
+        l.cap_cool = None;
+        l.cap_raise = None;
+    }
+    let now = Instant::now();
+    if l.cap_held.0 != held || l.cap_held.1.is_none() {
+        l.cap_held = (held, Some(now));
+    }
+    // a frame limit near the threshold would read as slowness
+    let limited = limit > 0 && 1000.0 / limit as f32 > SLOW_MS * 0.7;
+    let settled = l.cap_held.1.is_some_and(|t| now.duration_since(t) > Duration::from_millis(1200));
+    let measured = settled && !limited && !busy && frames >= 10;
+    if let Some((prev, before, at)) = l.cap_probe {
+        if measured {
+            l.cap_probe = None;
+            if median < before * 0.75 {
+                info!("lamp shadows: cut kept, median frame {before:.0} -> {median:.0} ms");
+                l.cap_raise = Some(now + Duration::from_secs(60));
+            } else {
+                info!("lamp shadows: cut undone, median frame {before:.0} -> {median:.0} ms");
+                l.shadow_cap = prev;
+                l.cap_cool = Some(now + Duration::from_secs(30));
+            }
+            l.cap_held = (held, Some(now));
+        } else if now.duration_since(at) > Duration::from_secs(10) {
+            l.cap_probe = None;
+            l.shadow_cap = prev;
+        }
+    } else if let Some(c) = l.shadow_cap.filter(|_| measured && median < SLOW_MS * 0.5 && l.cap_raise.is_some_and(|t| now > t)) {
+        // the machine may have been busy with something else when the cut was made: give one lamp back
+        // now and then while there is plenty of headroom; a slow result is cut again the normal way
+        info!("lamp shadows {c} -> {}: median frame {median:.0} ms", c + 1);
+        l.shadow_cap = if c + 1 >= n { None } else { Some(c + 1) };
+        l.cap_raise = Some(now + Duration::from_secs(60));
+        l.cap_held = (held, Some(now));
+    } else if held > 0 && measured && median > SLOW_MS && l.cap_cool.is_none_or(|t| now > t) {
+        let cap = held / 2;
+        info!("lamp shadows {held} -> {cap} for a try: median frame {median:.0} ms");
+        l.cap_probe = Some((l.shadow_cap, median, now));
+        l.shadow_cap = Some(cap);
+        l.cap_held = (held, Some(now));
+    }
+    l.shadow_cap.map_or(n, |c| n.min(c))
+}
+
 fn shadow_lights(world: &mut World) {
     let (n, _) = quality(world);
     let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
+    let n = if n > 0 { shadow_cap(world, n) } else { n };
     let Some((cam, frustum)) = world.query_filtered::<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<MainCam>>().iter(world).next().map(|(t, f)| (t.translation(), *f)) else { return };
     // a light whose reach misses the view lights nothing on screen, so its shadow slot goes to the next
     // one; a light that has a slot keeps it for SLOT_GRACE after leaving the view, so turning the camera
@@ -1201,7 +1283,7 @@ impl Lit {
             || self.job.is_some()
             || self.sky_job.is_some()
             || (self.mode != Mode::Flat && self.buffer_dirty)
-            || (self.mode == Mode::Baked && (self.bake.is_none() && self.error.is_none() || self.stats.meshes_left > 0 || self.stats.meshes_cut == 0))
+            || (self.mode == Mode::Baked && self.error.is_none() && (self.bake.is_none() || self.stats.meshes_left > 0 || self.stats.meshes_cut == 0))
     }
 }
 
@@ -1209,7 +1291,13 @@ impl Lit {
 pub fn status(l: &Lit) -> String {
     match l.mode {
         Mode::Flat => String::new(),
-        Mode::Fast => format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников")),
+        Mode::Fast => {
+            let mut s = format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников"));
+            if let Some(c) = l.shadow_cap.filter(|c| *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
+                s += &format!(" · тени у ламп: {c} из {}, больше эта карта не тянет", QUALITY[l.quality.min(QUALITY.len() - 1)].1);
+            }
+            s
+        }
         Mode::Baked => {
             if let Some(e) = &l.error {
                 return e.clone();

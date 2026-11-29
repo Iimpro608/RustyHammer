@@ -80,8 +80,12 @@ pub enum DocKey {
     StaticProps,
     Brushes,
     Disp,
+    DispVerts,
+    DispTris,
     EntData,
     Models,
+    /// t-junction indices the build tool's parts are expected to cost
+    Seams,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,7 +117,7 @@ pub const DEFS: &[Def] = &[
     Def { id: "primindices", title: "Индексы швов (t-junction)", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
         what: "Треугольники, которыми vbsp латает Т-образные стыки граней (лумп 39). У нас уже переполнялся на 65 536: vbsp тогда бросает латать швы, и в игре видны щели. Ест мелкая кладка func_detail вплотную к крупным граням.",
         advice: "Преврати мелкую кладку в модель (prop_static); не прижимай мелкие браши к большим плоскостям; объедини соседние мелкие браши в один.",
-        est: Est::Never, attr: Attr::BrushCells },
+        est: Est::Delta(DocKey::Seams), attr: Attr::BrushCells },
     Def { id: "primitives", title: "Заплатки швов", limit: Some(32_768), unit: Unit::Count, proof: Proof::Sdk,
         what: "Сами заплатки Т-образных стыков (лумп 37), к ним относятся индексы швов.",
         advice: BRUSH_ADVICE, est: Est::Never, attr: Attr::BrushCells },
@@ -184,10 +188,10 @@ pub const DEFS: &[Def] = &[
         est: Est::Delta(DocKey::Disp), attr: Attr::DispCells },
     Def { id: "dispverts", title: "Вершины рельефа", limit: Some(16_384 * 289), unit: Unit::Count, proof: Proof::Derived,
         what: "Вершины всех полотен рельефа: предел полотен × 289 (полотно степени 4).",
-        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Never, attr: Attr::DispCells },
+        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Delta(DocKey::DispVerts), attr: Attr::DispCells },
     Def { id: "disptris", title: "Треугольники рельефа", limit: Some(16_384 * 512), unit: Unit::Count, proof: Proof::Derived,
         what: "Треугольники всех полотен рельефа: предел полотен × 512.",
-        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Never, attr: Attr::DispCells },
+        advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Delta(DocKey::DispTris), attr: Attr::DispCells },
     Def { id: "overlays", title: "Наклейки (info_overlay)", limit: Some(512), unit: Unit::Count, proof: Proof::Sdk,
         what: "info_overlay. Source SDK 2013 — 512; vbsp++ пишет до 8192, но что примет движок GMod, не проверено.",
         advice: "Объединяй соседние наклейки в одну.", est: Est::Never, attr: Attr::None },
@@ -370,8 +374,16 @@ pub struct DocCounts {
     pub brushes: usize,
     pub sides: usize,
     pub disp: usize,
+    /// Vertices and triangles of the displacements, (2^p+1)² and 2·4^p each; usize::MAX in a count saved before
+    /// these were counted.
+    #[serde(default = "not_counted")]
+    pub disp_verts: usize,
+    #[serde(default = "not_counted")]
+    pub disp_tris: usize,
     pub entdata: usize,
     pub models: usize,
+    #[serde(default)]
+    pub seams: usize,
 }
 
 impl DocCounts {
@@ -381,10 +393,30 @@ impl DocCounts {
             DocKey::StaticProps => self.static_props,
             DocKey::Brushes => self.brushes,
             DocKey::Disp => self.disp,
+            DocKey::DispVerts => self.disp_verts,
+            DocKey::DispTris => self.disp_tris,
             DocKey::EntData => self.entdata,
             DocKey::Models => self.models,
+            DocKey::Seams => self.seams,
         }
     }
+}
+
+fn not_counted() -> usize {
+    usize::MAX
+}
+
+/// Vertices and triangles of the displacements of a brush text, from their powers.
+pub fn disp_size(text: &str) -> (usize, usize) {
+    let (mut v, mut t) = (0, 0);
+    for l in text.lines() {
+        if let Some(p) = l.trim_start().strip_prefix("\"power\" \"").and_then(|r| r.trim_end().strip_suffix('"')).and_then(|x| x.parse::<u32>().ok()) {
+            let n = (1usize << p.min(4)) + 1;
+            v += n * n;
+            t += 2 * (n - 1) * (n - 1);
+        }
+    }
+    (v, t)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -394,6 +426,19 @@ pub struct DocScan {
     pub disp_cells: Vec<Group>,
     pub props: Vec<Group>,
     pub classes: Vec<Group>,
+    /// Parts of the build tool (brush entities with `rh_part`): parts, brushes, sides; already in `counts`.
+    pub built: BuiltCount,
+}
+
+#[derive(Default, Clone, Debug, serde::Serialize)]
+pub struct BuiltCount {
+    pub parts: usize,
+    pub brushes: usize,
+    pub sides: usize,
+    /// Expected t-junction indices (`crate::build::seam_cost`).
+    pub seams: usize,
+    #[serde(skip)]
+    pub solids: Vec<u64>,
 }
 
 /// Classes vbsp folds away: they never reach the entity lump.
@@ -447,7 +492,15 @@ fn top(map: HashMap<String, (usize, Vec<u64>)>, brushes: bool, n: usize) -> Vec<
     g
 }
 
+/// Per-brush figures of `solid_stats`, by (doc epoch, brush id) with the text version.
+pub type StatCache = HashMap<(u64, u64), (u32, (usize, usize, [f64; 3]))>;
+
 pub fn scan(doc: &Doc) -> DocScan {
+    scan_cached(doc, &mut StatCache::new())
+}
+
+pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
+    cache.retain(|k, _| k.0 == doc.epoch);
     let mut c = DocCounts { entities: 1, models: 1, ..Default::default() };
     let world_kv: Vec<(String, String)> = Vec::new();
     c.entdata += kv_bytes(&world_kv) + 64;
@@ -473,14 +526,28 @@ pub fn scan(doc: &Doc) -> DocScan {
         s.1.push(id);
     }
     let mut owners: HashMap<u64, ()> = HashMap::new();
+    let mut built = BuiltCount::default();
+    let mut is_built: HashMap<u64, bool> = HashMap::new();
+    let part_of = |kv: &[(String, String)]| kv.iter().find(|(k, _)| k.eq_ignore_ascii_case(crate::build::parts::KEY)).map(|(_, v)| v.clone());
     let mut cells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     let mut dcells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     for (sid, owner) in doc.solids() {
         let Some(text) = doc.solid(sid) else { continue };
-        let (sides, disp, mid) = solid_stats(text);
+        let ver = doc.solid_ver(sid);
+        let (sides, disp, mid) = match cache.get(&(doc.epoch, sid)) {
+            Some((v, st)) if *v == ver => *st,
+            _ => {
+                let st = solid_stats(text);
+                cache.insert((doc.epoch, sid), (ver, st));
+                st
+            }
+        };
         let key = ((mid[0] / CELL).floor() as i64, (mid[1] / CELL).floor() as i64);
         if disp > 0 {
             c.disp += disp;
+            let (v, t) = disp_size(text);
+            c.disp_verts += v;
+            c.disp_tris += t;
             let s = dcells.entry(key).or_default();
             s.0 += disp;
             s.1.push(sid);
@@ -490,6 +557,27 @@ pub fn scan(doc: &Doc) -> DocScan {
             let s = cells.entry(key).or_default();
             s.0 += sides;
             s.1.push(sid);
+            if let Some(eid) = owner.entity() {
+                let b = match is_built.get(&eid) {
+                    Some(b) => *b,
+                    None => {
+                        let key = match owner {
+                            SolidOwner::New { kv, .. } => part_of(kv),
+                            _ => doc.get(eid).and_then(|e| part_of(&e.kv)),
+                        };
+                        if let Some(p) = key.as_deref().and_then(crate::build::parts::parse) {
+                            built.seams += crate::build::seam_cost(&p.part);
+                        }
+                        is_built.insert(eid, key.is_some());
+                        key.is_some()
+                    }
+                };
+                if b {
+                    built.brushes += 1;
+                    built.sides += sides;
+                    built.solids.push(sid);
+                }
+            }
         }
         if let Some(eid) = owner.entity() {
             if owners.insert(eid, ()).is_none() {
@@ -513,7 +601,9 @@ pub fn scan(doc: &Doc) -> DocScan {
     }
     let cells = cells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
     let dcells = dcells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
-    DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10) }
+    built.parts = is_built.values().filter(|b| **b).count();
+    c.seams = built.seams;
+    DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10), built }
 }
 
 // ---------------------------------------------------------------- rows
@@ -583,6 +673,7 @@ pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&Doc
             }
             let est = match (d.est, now) {
                 (Est::Delta(k), Some(n)) => match (l, snap) {
+                    (_, Some(s)) if s.get(k) == usize::MAX => None,
                     (Some(lv), Some(s)) => Some((lv + n.get(k) as f64 - s.get(k) as f64).max(0.0)),
                     (_, None) => Some(n.get(k) as f64),
                     (None, Some(_)) => Some(n.get(k) as f64),
@@ -675,12 +766,13 @@ pub struct LimitsState {
     snap_seen: Option<SystemTime>,
     pub only_bad: bool,
     pub expanded: Option<&'static str>,
+    stats: StatCache,
 }
 
 impl Default for LimitsState {
     fn default() -> Self {
         let past = Instant::now() - Duration::from_secs(60);
-        Self { open: false, last: None, last_job: None, bsp_seen: None, checked: past, scan: None, scan_rev: None, scanned: past, snap: None, snap_mem: None, snap_seen: None, only_bad: false, expanded: None }
+        Self { open: false, last: None, last_job: None, bsp_seen: None, checked: past, scan: None, scan_rev: None, scanned: past, snap: None, snap_mem: None, snap_seen: None, only_bad: false, expanded: None, stats: StatCache::new() }
     }
 }
 
@@ -722,7 +814,7 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
             let slot = Arc::new(Mutex::new(None));
             st.last_job = Some(slot.clone());
             let out2 = out.clone();
-            std::thread::spawn(move || {
+            crate::bg::spawn(move || {
                 let lb = read_last(&out2);
                 *slot.lock().unwrap() = Some(lb);
             });
@@ -735,9 +827,12 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
         }
     }
     if let Some(ed) = ed.as_deref() {
-        let key = (ed.revision, ed.doc.changed_solids().len());
+        let key = (ed.revision, ed.doc.changed_solid_count());
         if st.scan_rev != Some(key) && st.scanned.elapsed() > Duration::from_millis(1500) {
-            let s = scan(&ed.doc);
+            let s = {
+                let st = &mut *st;
+                scan_cached(&ed.doc, &mut st.stats)
+            };
             if st.snap_mem.is_none() && st.last.is_some() {
                 st.snap_mem = Some(s.counts.clone());
             }
@@ -831,6 +926,15 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
             .collect();
             if !parts.is_empty() {
                 ui.label(egui::RichText::new(format!("{}: {}", if st.snap.is_some() { "После сборки" } else { "С открытия редактора" }, parts.join(", "))).color(theme::ACCENT));
+            }
+        }
+        if let Some(b) = st.scan.as_ref().map(|s| s.built.clone()).filter(|b| b.parts > 0) {
+            let r = ui
+                .add(egui::Label::new(theme::dim(format!("Из них постройки «Строить»: {} частей · {} брашей · {} сторон", b.parts, b.brushes, b.sides))).sense(egui::Sense::click()))
+                .on_hover_text("Щелчок — выделить их браши");
+            theme::mark(ui.ctx(), "limits:built", r.rect);
+            if r.clicked() {
+                select_group(&mut actions, &Group { label: String::new(), amount: b.brushes, ids: b.solids.clone(), brushes: true });
             }
         }
         if let Some(b) = last.as_deref() {
@@ -983,6 +1087,7 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
         "bsp_error": last.and_then(|b| b.error.clone()),
         "notes": last.map(|b| b.notes.clone()).unwrap_or_default(),
         "doc": st.scan.as_ref().map(|s| serde_json::to_value(&s.counts).unwrap_or(Value::Null)),
+        "built": st.scan.as_ref().map(|s| serde_json::to_value(&s.built).unwrap_or(Value::Null)),
         "doc_at_build": st.base().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)),
         "baseline": if st.snap.is_some() { "build" } else if st.snap_mem.is_some() { "editor_open" } else { "none" },
         "over": rows.iter().filter(|r| r.level == Level::Over).map(|r| r.def.id).collect::<Vec<_>>(),
@@ -1027,6 +1132,22 @@ mod tests {
         assert_eq!(sp.est, Some(9186.0));
         let pl = r.iter().find(|r| r.def.id == "planes").unwrap();
         assert_eq!(pl.est, Some(44000.0));
+    }
+
+    #[test]
+    fn disp_estimate() {
+        // power 3: 81 vertices and 128 triangles, as vbsp++ wrote them for scripts/checks/disp_rules.py
+        let t = "side\n{\ndispinfo\n{\n\t\"power\" \"3\"\n}\n}\nside\n{\ndispinfo\n{\n\t\"power\" \"2\"\n}\n}\n";
+        assert_eq!(disp_size(t), (81 + 25, 128 + 32));
+        let mut lb = LastBuild::default();
+        lb.values.insert("dispverts", 1000.0);
+        let now = DocCounts { disp_verts: 1081, ..Default::default() };
+        let r = rows(Some(&lb), Some(&now), Some(&DocCounts { disp_verts: 1000, ..Default::default() }));
+        assert_eq!(r.iter().find(|r| r.def.id == "dispverts").unwrap().est, Some(1081.0));
+        // a count saved before vertices were counted gives no estimate
+        let old: DocCounts = serde_json::from_str(r#"{"entities":1,"static_props":0,"brushes":0,"sides":0,"disp":5,"entdata":0,"models":1}"#).unwrap();
+        let r = rows(Some(&lb), Some(&now), Some(&old));
+        assert_eq!(r.iter().find(|r| r.def.id == "dispverts").unwrap().est, None);
     }
 
     #[test]

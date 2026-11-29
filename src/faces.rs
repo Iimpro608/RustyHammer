@@ -306,7 +306,14 @@ fn face_poly(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
 /// The face a Source ray meets first.
 pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize)> {
     let b = world.get_resource::<Brushes>()?;
-    let (id, t) = b.pick_ray(o, d)?;
+    let hit = b.pick_ray(o, d);
+    // terrain is not in the brush picking: its face wins when it is nearer
+    if let Some((id, side, td)) = crate::disp_make::pick(world, o, d) {
+        if hit.is_none_or(|(_, t)| td < t) {
+            return Some((id, side));
+        }
+    }
+    let (id, t) = hit?;
     let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     let text = world.resource::<Editor>().doc.solid(id)?.to_string();
     let solid = brushedit::parse(&text)?;
@@ -617,6 +624,9 @@ pub struct FaceUi {
     rx: Option<Mutex<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>>,
     stroke: u64,
     dragging: Option<u64>,
+    /// Another tool asked for a material: a pick goes to `picked` instead of onto faces.
+    pub target: bool,
+    pub picked: Option<String>,
 }
 
 /// Folders of materials that never go on a brush.
@@ -642,12 +652,12 @@ impl FaceUi {
         &self.all
     }
 
-    fn thumb(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, name: &str) -> Option<egui::TextureId> {
+    pub fn thumb(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, name: &str) -> Option<egui::TextureId> {
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
             let (btx, brx) = mpsc::channel();
             let vfs = vfs.clone();
-            std::thread::spawn(move || {
+            crate::bg::spawn(move || {
                 while let Ok(n) = rx.recv() {
                     let d = crate::material::resolve(&vfs, &n);
                     let img = d.base.as_ref().and_then(|p| vfs.read(p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));
@@ -762,6 +772,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
             });
         });
     });
+    crate::disp_make::card(ui, actions);
     let Some(m) = v.map.clone() else { return };
     ui.add_space(8.0);
     let mut out: Vec<FaceReq> = Vec::new();
@@ -885,10 +896,18 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         });
     });
     if let Some(n) = pick {
-        actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+        if f.target {
+            f.remember(&n);
+            f.picked = Some(n);
+            f.target = false;
+            f.browser = false;
+        } else {
+            actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+        }
     }
     if !open {
         f.browser = false;
+        f.target = false;
     }
 }
 

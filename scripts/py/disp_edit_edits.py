@@ -66,6 +66,10 @@ rep('''    for sid, (owner, sa) in a.items():
                     # the snapshot still holds the generator's own dispinfo of this side
                     e = dict(side=at, base=OE.disp_fp(dx))
                     r['sides'].append(e)
+                elif OE.disp_fp(dx) not in (e['base'], OE.disp_fp(OE.block_from_record('dispinfo', e['dispinfo']))):
+                    # the record did not lie on this side (the generator remade it) and the owner shaped it again,
+                    # or laid the stored shape on anyway: from now on it counts from the generator's new ground
+                    e['base'] = OE.disp_fp(dx)
                 if OE.disp_fp(dy) == e['base']:
                     r['sides'].remove(e)
                 else:
@@ -95,6 +99,11 @@ rep('''        else:
             if r['op'] == 'disp_edit':
                 v['reason'] = st.get('reason', 'missing')
                 v['label'] = 'рельеф'
+                bad = {x['n'] for x in st['sides']} if st.get('sides') else set(range(len(r['sides'])))
+                v['sides'] = [dict(side=x['side'], dispinfo=x['dispinfo']) for n, x in enumerate(r['sides'])
+                              if n in bad and 'dispinfo' in x]
+                # some sides did lie on: the record lives on and is rebased side by side, not forgotten
+                v['partial'] = len(bad) < len(r['sides'])
             out.append(v)''')
 
 rep('''def stale_line(st):

@@ -432,7 +432,7 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         return;
     }
     let mut open = true;
-    egui::Window::new("О программе").id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    egui::Window::new("О программе").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         ui.set_width(540.0);
         ui.set_max_width(540.0);
         ui.horizontal(|ui| {

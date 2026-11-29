@@ -836,7 +836,7 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
     }
     let mut open = true;
     let mut pick: Option<String> = None;
-    egui::Window::new("Материалы").open(&mut open).default_size([620.0, 560.0]).collapsible(false).show(ctx, |ui| {
+    egui::Window::new("Материалы").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size([620.0, 560.0]).collapsible(false).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Поиск: кирпич, wood, stone…").desired_width(300.0));
             theme::mark(ui.ctx(), "mat:search", r.rect);

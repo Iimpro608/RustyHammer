@@ -1045,7 +1045,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     let Some(path) = u.browser.tag_edit.clone() else { return };
     let mut open = true;
     let set = &u.icons;
-    egui::Window::new("Метки модели").id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+    egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
             match tex.get(&path) {
@@ -1122,7 +1122,7 @@ pub fn kit_window(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, c
     let Some(model) = u.browser.kit_for.clone() else { return };
     let mut open = true;
     let mut done = false;
-    egui::Window::new("Новый набор").collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -80.0)).show(ctx, |ui| {
+    egui::Window::new("Новый набор").constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).open(&mut open).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -80.0)).show(ctx, |ui| {
         let name = cat.map(|c| c.display(&model)).unwrap_or_else(|| model.clone());
         ui.label(theme::dim(format!("Первая модель: {name}")));
         let r = ui.add(egui::TextEdit::singleline(&mut u.browser.kit_new).hint_text("название набора").desired_width(220.0));

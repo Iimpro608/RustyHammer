@@ -47,6 +47,8 @@ fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<
         Slot::Edge => b.mats.edge.clone(),
         Slot::Floor => b.fm.clone(),
         Slot::Ceil => b.cm.clone(),
+        Slot::Roof => b.mr.clone(),
+        Slot::Under => b.mu.clone(),
     };
     ui.horizontal(|ui| {
         let side = 40.0;
@@ -68,6 +70,8 @@ fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<
             Slot::Edge => "edge",
             Slot::Floor => "floor",
             Slot::Ceil => "ceil",
+            Slot::Roof => "roof",
+            Slot::Under => "under",
         };
         theme::mark(ui.ctx(), format!("build:mat:{mark}"), r);
         ui.vertical(|ui| {
@@ -79,6 +83,36 @@ fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<
             b.picking = Some(slot);
             f.target = true;
             f.browser = true;
+        }
+    });
+}
+
+/// A row of named choices.
+fn chips(ui: &mut egui::Ui, label: &str, mark: &str, v: &mut usize, names: &[&str]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::dim(label));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (k, n) in names.iter().enumerate() {
+            let r = ui.selectable_label(*v == k, *n);
+            theme::mark(ui.ctx(), format!("build:{mark}:{k}"), r.rect);
+            if r.clicked() {
+                *v = k;
+            }
+        }
+    });
+}
+
+/// A row of ready values.
+fn value_chips(ui: &mut egui::Ui, label: &str, mark: &str, v: &mut f64, values: &[(f64, &str)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::dim(label));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (x, n) in values {
+            let r = ui.selectable_label((*v - *x).abs() < 0.01, *n);
+            theme::mark(ui.ctx(), format!("build:{mark}:{x}"), r.rect);
+            if r.clicked() {
+                *v = *x;
+            }
         }
     });
 }
@@ -96,6 +130,8 @@ pub fn take_pick(b: &mut BuildUi, f: &mut FaceUi) {
         Some(Slot::Edge) => b.mats.edge = n,
         Some(Slot::Floor) => b.fm = n,
         Some(Slot::Ceil) => b.cm = n,
+        Some(Slot::Roof) => b.mr = n,
+        Some(Slot::Under) => b.mu = n,
         None => {}
     }
 }
@@ -110,9 +146,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildFloor, Kind::Floor.name(), "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник"),
             (Icon::BuildCeiling, Kind::Ceiling.name(), "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник"),
             (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
+            (Icon::BuildRoof, Kind::Roof.name(), "Щелчок по прямоугольной комнате — крыша на её стены"),
         ];
         let cur = Kind::ALL.iter().position(|k| *k == b.kind).unwrap_or(0);
-        if let Some(k) = theme::segmented(ui, set, &kinds, cur) {
+        // rows of three keep the card as narrow as the other cards
+        let mut picked = None;
+        for (row, items) in kinds.chunks(3).enumerate() {
+            let here = cur.checked_sub(row * 3).filter(|c| *c < items.len()).unwrap_or(usize::MAX);
+            if let Some(k) = theme::segmented(ui, set, items, here) {
+                picked = Some(row * 3 + k);
+            }
+        }
+        if let Some(k) = picked {
             b.kind = Kind::ALL[k];
             b.draw = None;
             b.grab = None;
@@ -142,6 +187,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
         }
         let walls = matches!(b.kind, Kind::Wall | Kind::Room);
+        if b.kind == Kind::Roof {
+            chips(ui, "Форма", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
+            ui.add_space(4.0);
+            let mut pitch = b.pitch;
+            value_chips(ui, "Уклон", "pitch", &mut pitch, &[(25.0, "25°"), (35.0, "35°"), (40.0, "40°"), (45.0, "45°"), (55.0, "55°")]);
+            b.pitch = pitch;
+            value_chips(ui, "Свес", "over", &mut b.over, &[(0.0, "нет"), (8.0, "8"), (16.0, "16"), (32.0, "32")]);
+            let r = ui.checkbox(&mut b.gables, "Заложить фронтоны");
+            theme::mark(ui.ctx(), "build:gables", r.rect);
+            ui.label(theme::faint("Крыша встаёт на верх стен прямоугольной комнаты; R поворачивает конёк, у односкатной — низкую сторону."));
+            return;
+        }
         if b.kind == Kind::Opening {
             return;
         }
@@ -167,18 +224,22 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             }
             Kind::Floor => ui.label(theme::faint("Пол встаёт на 4 ед. выше основания стен; на земле уходит в неё на 12.")),
             Kind::Ceiling => ui.label(theme::faint("Потолок толщиной 8 ед., верх вровень с верхом стен — на него ставят следующий этаж.")),
-            Kind::Opening => ui.label(""),
+            Kind::Opening | Kind::Roof => ui.label(""),
         };
     });
     ui.add_space(8.0);
     if b.kind != Kind::Opening {
         frame.show(ui, |ui| {
             theme::section(ui, "Материал");
+            if b.kind == Kind::Roof {
+                material_row(ui, b, f, vfs, Slot::Roof, "Кровля", "Верх скатов: дранка, черепица, солома");
+                material_row(ui, b, f, vfs, Slot::Under, "Изнанка", "Низ скатов, виден изнутри без потолка");
+            }
             if matches!(b.kind, Kind::Wall | Kind::Room) {
                 material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
                 material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
             }
-            if b.kind != Kind::Wall {
+            if !matches!(b.kind, Kind::Wall | Kind::Roof) {
                 material_row(ui, b, f, vfs, Slot::Floor, "Пол", "Верх пола; у потолка — его верх, пол следующего этажа");
                 if b.kind != Kind::Floor || b.level.is_some() {
                     material_row(ui, b, f, vfs, Slot::Ceil, "Потолок", "Низ потолка и низ пола на верхнем этаже");

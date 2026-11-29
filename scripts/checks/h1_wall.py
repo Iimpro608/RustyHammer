@@ -81,7 +81,10 @@ try:
     ed.inp({'move': f}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': g, 'frames': 10}}, {'click': 'right'}, {'wait': 2}, {'release': 'left'}, frames=6)
     check(len(parts()) == n0 and ed.house(op='info')['drawing'] is None, 'right click during the drag: no wall, nothing being drawn')
     click(f)
-    check(ed.house(op='info')['drawing'] is not None, 'a click starts a chain')
+    i = ed.house(op='info')
+    if i['drawing'] is None:
+        print('   debug:', ed.ui().get('tool'), i['kind'], i['hint'], i['snap'], f)
+    check(i['drawing'] is not None, 'a click starts a chain')
     ed.key('Escape')
     i = ed.house(op='info')
     check(i['drawing'] is None and ed.ui().get('tool') == 'Build', 'Esc drops the chain and keeps the tool')

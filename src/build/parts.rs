@@ -5,8 +5,11 @@
 //! `rh_part` holds space-separated `key=value` tokens after a kind word:
 //!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch|...]
 //!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [g=GROUP]
+//!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
+//!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
 
 use super::geom::{Mats, Opening, V2, Wall, fmt};
+use super::roof::Roof;
 
 pub const KEY: &str = "rh_part";
 
@@ -26,6 +29,7 @@ pub struct Slab {
 pub enum Part {
     Wall(Wall),
     Slab(Slab),
+    Roof(Roof),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +81,26 @@ pub fn format(b: &Built) -> String {
             let p: Vec<String> = s.poly.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect();
             format!("slab1 k={} p={} z={},{} mt={} mb={} mr={}", s.kind, p.join(";"), fmt(s.z0), fmt(s.z1), clean(&s.top), clean(&s.bottom), clean(&s.rim))
         }
+        Part::Roof(r) => {
+            let p: Vec<String> = r.rect.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect();
+            format!(
+                "roof1 k={} p={} s={} z={} a={} ov={} th={} wt={} f={} mr={} mu={} me={} mo={} mi={}",
+                clean(&r.shape),
+                p.join(";"),
+                r.side,
+                fmt(r.zb),
+                fmt(r.pitch),
+                fmt(r.over),
+                fmt(r.thick),
+                fmt(r.wt),
+                r.fill as u8,
+                clean(&r.roof),
+                clean(&r.under),
+                clean(&r.edge),
+                clean(&r.out),
+                clean(&r.inn)
+            )
+        }
     };
     if let Some(g) = &b.group {
         t.push_str(&format!(" g={}", clean(g)));
@@ -126,6 +150,26 @@ pub fn parse(s: &str) -> Option<Built> {
             let poly: Option<Vec<V2>> = get("p")?.split(';').map(v2).collect();
             Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into() })
         }
+        "roof1" => {
+            let n = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok());
+            let rect: Option<Vec<V2>> = get("p")?.split(';').map(v2).collect();
+            Part::Roof(Roof {
+                shape: get("k")?.into(),
+                rect: rect?,
+                side: get("s")?.parse().ok()?,
+                zb: n("z")?,
+                pitch: n("a")?,
+                over: n("ov")?,
+                thick: n("th")?,
+                wt: n("wt")?,
+                fill: get("f")? == "1",
+                roof: get("mr")?.into(),
+                under: get("mu")?.into(),
+                edge: get("me")?.into(),
+                out: get("mo")?.into(),
+                inn: get("mi")?.into(),
+            })
+        }
         _ => return None,
     };
     Some(Built { part, group })
@@ -154,5 +198,25 @@ mod tests {
         let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into() }), group: None };
         assert_eq!(parse(&format(&s)), Some(s));
         assert_eq!(parse("wall1 a=0,0"), None);
+        let r = Built {
+            part: Part::Roof(Roof {
+                shape: "hip".into(),
+                rect: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]],
+                side: 1,
+                zb: 144.0,
+                pitch: 35.0,
+                over: 16.0,
+                thick: 8.0,
+                wt: 12.0,
+                fill: true,
+                roof: "WOOD/SHINGLES004".into(),
+                under: "U".into(),
+                edge: "E".into(),
+                out: "O".into(),
+                inn: "I".into(),
+            }),
+            group: Some("r2".into()),
+        };
+        assert_eq!(parse(&format(&r)), Some(r));
     }
 }

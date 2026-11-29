@@ -4,6 +4,7 @@
 
 pub mod geom;
 pub mod parts;
+pub mod roof;
 pub mod room;
 
 use std::collections::{HashMap, HashSet};
@@ -30,10 +31,11 @@ pub enum Kind {
     Floor,
     Ceiling,
     Opening,
+    Roof,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening];
+    pub const ALL: [Kind; 6] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening, Kind::Roof];
 
     pub fn name(&self) -> &'static str {
         match self {
@@ -42,6 +44,7 @@ impl Kind {
             Kind::Floor => "Пол",
             Kind::Ceiling => "Потолок",
             Kind::Opening => "Проём",
+            Kind::Roof => "Крыша",
         }
     }
 }
@@ -54,6 +57,8 @@ pub enum Slot {
     Edge,
     Floor,
     Ceil,
+    Roof,
+    Under,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,7 +134,18 @@ pub struct BuildUi {
     pub op_arch: bool,
     pub slide: Option<Slide>,
     pub hover_op: Option<(u64, usize)>,
+    /// The room whose wall arrows are shown.
+    pub active_room: Option<String>,
     place: Option<HouseReq>,
+    /// The roof card: shape (index into roof::SHAPES), pitch in degrees, overhang, gables filled, the
+    /// ridge turned by R, and the cover and underside materials.
+    pub roof_shape: usize,
+    pub pitch: f64,
+    pub over: f64,
+    pub gables: bool,
+    pub roof_turn: usize,
+    pub mr: String,
+    pub mu: String,
     /// Working level: walls stand on this height instead of the ground.
     pub level: Option<f64>,
     pub draw: Option<Draw>,
@@ -172,7 +188,15 @@ impl Default for BuildUi {
             op_arch: OPENINGS[0].5,
             slide: None,
             hover_op: None,
+            active_room: None,
             place: None,
+            roof_shape: 0,
+            pitch: 40.0,
+            over: 16.0,
+            gables: true,
+            roof_turn: 0,
+            mr: "WOOD/SHINGLES004".into(),
+            mu: "WOOD/MILBEAMS003".into(),
             level: None,
             draw: None,
             snap: None,
@@ -416,6 +440,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
                 }
                 vec![geom::slab_sides(&s.poly, s.z0, s.z1, &s.top, &s.bottom, &s.rim)]
             }
+            Part::Roof(r) => roof::roof_brushes(r)?,
         };
         out.push((b, sides));
     }
@@ -558,6 +583,8 @@ fn part_json(f: &Found) -> Value {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
+            "brushes": f.solids.len(), "group": f.built.group}),
     }
 }
 
@@ -662,7 +689,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let ents = commit(world, "Стена", p)?;
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -672,6 +699,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let label = match (r.op.as_str(), r.kind.as_deref()) {
                 ("room", _) => "Комната",
                 ("opening", _) => "Проём",
+                ("roof", _) => "Крыша",
                 ("move_opening", _) => "Сдвинуть проём",
                 ("remove_opening", _) => "Заделать проём",
                 ("move_wall", _) => "Сдвинуть стену",
@@ -842,6 +870,65 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             w.openings.sort_by(|a, b| a.at.total_cmp(&b.at));
             plan(parts, &[e], vec![Built { part: Part::Wall(w), group: f.built.group.clone() }])
         }
+        "roof" => {
+            let at = r.at.ok_or("at")?;
+            let loops = room::loops_at(&walls, at);
+            let (lp, ws) = loops.first().ok_or("вокруг точки нет замкнутых стен")?;
+            let mut rect = room::simplify(lp);
+            if rect.len() != 4 {
+                return Err("крыша встаёт только на прямоугольную комнату".into());
+            }
+            // from the lowest corner, so a stored side means the same edge every time
+            let first = (0..4).min_by(|&i, &j| (rect[i][1], rect[i][0]).partial_cmp(&(rect[j][1], rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+            rect.rotate_left(first);
+            let wl: Vec<&Wall> = ws.iter().map(|i| &walls[*i]).collect();
+            let zb = wl.iter().map(|w| w.top).fold(f64::MAX, f64::min);
+            let wt = wl.iter().map(|w| w.t).fold(0.0, f64::max);
+            let shape_i = r.kind.as_deref().and_then(|k| roof::SHAPES.iter().position(|s| s.0 == k)).unwrap_or(u.roof_shape);
+            let shape = roof::SHAPES[shape_i.min(roof::SHAPES.len() - 1)].0.to_string();
+            let side = match r.idx {
+                Some(s) => s,
+                None if shape == "shed" => {
+                    // the low eave on the side nearest the cursor
+                    (0..4).min_by(|&i, &j| seg_dist(at, rect[i], rect[(i + 1) % 4]).0.total_cmp(&seg_dist(at, rect[j], rect[(j + 1) % 4]).0)).unwrap_or(0) + u.roof_turn
+                }
+                None => {
+                    let long = if len2(sub2(rect[1], rect[0])) >= len2(sub2(rect[2], rect[1])) { 0 } else { 1 };
+                    long + u.roof_turn
+                }
+            } % 4;
+            for f in parts {
+                if let Part::Roof(o) = &f.built.part {
+                    let c = mul2(o.rect.iter().fold([0.0, 0.0], |a, q| add2(a, *q)), 0.25);
+                    if (o.zb - zb).abs() < 1.0 && room::inside(&rect, c) {
+                        return Err("здесь уже есть крыша".into());
+                    }
+                }
+            }
+            let all = walls_of(parts);
+            let groups: HashSet<Option<String>> = ws.iter().map(|i| all.get(*i).and_then(|(e, _)| parts.iter().find(|f| f.ent == *e)).and_then(|f| f.built.group.clone())).collect();
+            let group = match groups.into_iter().collect::<Vec<_>>().as_slice() {
+                [Some(g)] => g.clone(),
+                _ => room::next_group(parts),
+            };
+            let roof = roof::Roof {
+                shape,
+                rect,
+                side,
+                zb,
+                pitch: r.by.unwrap_or(u.pitch),
+                over: r.w.unwrap_or(u.over),
+                thick: 8.0,
+                wt,
+                fill: r.floor.unwrap_or(u.gables),
+                roof: u.mr.clone(),
+                under: u.mu.clone(),
+                edge: u.mats.edge.clone(),
+                out: wl[0].mats.out.clone(),
+                inn: wl[0].mats.inn.clone(),
+            };
+            plan(parts, &[], vec![Built { part: Part::Roof(roof), group: Some(group) }])
+        }
         other => Err(format!("no plan for {other}")),
     }
 }
@@ -998,11 +1085,11 @@ fn show_ghost(world: &mut World, p: &Plan) {
 }
 
 fn ensure_mats(world: &mut World) {
-    let (m, fm, cm) = {
+    let (m, fm, cm, mr, mu) = {
         let u = world.resource::<BuildUi>();
-        (u.mats.clone(), u.fm.clone(), u.cm.clone())
+        (u.mats.clone(), u.fm.clone(), u.cm.clone(), u.mr.clone(), u.mu.clone())
     };
-    for x in [&m.out, &m.inn, &m.edge, &fm, &cm] {
+    for x in [&m.out, &m.inn, &m.edge, &fm, &cm, &mr, &mu] {
         crate::brushes::ensure_material(world, x);
     }
 }
@@ -1134,6 +1221,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         wall_frame(world, f, draw);
     } else if kind == Kind::Opening {
         opening_frame(world, f);
+    } else if kind == Kind::Roof {
+        roof_frame(world, f, typing);
     } else {
         area_frame(world, f, kind, draw);
     }
@@ -1354,6 +1443,69 @@ fn show_ghost_lines(world: &mut World, p: &Plan) {
     world.resource_mut::<GhostLines>().lines = lines;
 }
 
+/// The roof tool: the room under the cursor gets the card's roof on a click; R turns the ridge.
+fn roof_frame(world: &mut World, f: Frame, typing: bool) {
+    world.resource_mut::<GhostLines>().handles.clear();
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    if !typing && keys.just_pressed(KeyCode::KeyR) && !keys.pressed(KeyCode::ControlLeft) {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.roof_turn = (u.roof_turn + 1) % 4;
+    }
+    let req = f.raw.map(|p| HouseReq { op: "roof".into(), at: Some(p), ..Default::default() });
+    let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
+    let room_key = f.raw.map(|p| room::loops_at(&walls, p).first().map(|l| l.0.clone()));
+    // a single-pitch roof also depends on the side the cursor is nearest
+    let side_key = f.raw.map(|p| (p[0] / 64.0).round() as i64 * 1000 + (p[1] / 64.0).round() as i64);
+    let key = {
+        let u = world.resource::<BuildUi>();
+        format!("roof|{room_key:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}", u.roof_shape, u.pitch, u.over, u.gables, u.roof_turn, u.mr, u.mu, u.mats, if u.roof_shape == 2 { side_key.unwrap_or(0) } else { 0 }, world.resource::<BuiltCache>().rev)
+    };
+    let mut ok = world.resource::<BuildUi>().fill_ok.is_some();
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        ok = false;
+        match &req {
+            Some(r) => match op_plan(world, r) {
+                Ok(p) => {
+                    show_ghost(world, &p);
+                    ok = true;
+                }
+                Err(e) => {
+                    clear_ghost(world);
+                    if !e.starts_with("вокруг") {
+                        error = Some(e);
+                    }
+                }
+            },
+            None => clear_ghost(world),
+        }
+        let mut u = world.resource_mut::<BuildUi>();
+        u.error = error;
+        u.fill_ok = if ok { f.raw } else { None };
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = ok.then(|| format!("уклон {:.0}° · свес {}", u.pitch, fmt_len(u.over)));
+        u.hint = if ok {
+            "щелчок — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
+        } else {
+            "наведите на прямоугольную комнату из стен · Esc — выйти".into()
+        };
+    }
+    if f.left_down {
+        world.resource_mut::<BuildUi>().fill_at = if ok { f.raw } else { None };
+    }
+    if f.left_up {
+        let at = world.resource_mut::<BuildUi>().fill_at.take();
+        if let (Some(_), true) = (at, ok) {
+            if let Some(r) = req {
+                world.resource_mut::<Actions>().push(Action::House(r));
+            }
+        }
+    }
+}
+
 /// Base and top of what a press starts: the working level, the wall snapped to, or the ground.
 fn start_level(world: &World, f: &Frame, s: &Snap) -> (f64, f64, bool) {
     let height = world.resource::<BuildUi>().height;
@@ -1486,14 +1638,45 @@ fn pending_req(kind: Kind, p: &Pending) -> HouseReq {
     }
 }
 
-/// Grab arrows on the middle of room walls, and the one under the cursor.
-fn handles(world: &mut World, cursor: Option<Vec2>, live: bool) -> Option<(u64, V2, f64)> {
-    let ws: Vec<(u64, Wall)> = world.resource::<BuiltCache>().parts.iter().filter(|f| f.built.group.is_some()).filter_map(|f| match &f.built.part {
-        Part::Wall(w) => Some((f.ent, w.clone())),
+/// Grab arrows on the middle of the walls of the room under the cursor (or of the room whose wall the
+/// cursor is next to), and the arrow under the cursor.
+fn handles(world: &mut World, cursor: Option<Vec2>, at: Option<V2>, live: bool) -> Option<(u64, V2, f64)> {
+    let all: Vec<(u64, Wall, Option<String>)> = world.resource::<BuiltCache>().parts.iter().filter_map(|f| match &f.built.part {
+        Part::Wall(w) => Some((f.ent, w.clone(), f.built.group.clone())),
         _ => None,
     }).collect();
+    let keep = world.resource::<BuildUi>().grab.as_ref().map(|g| g.ent);
+    let found: Option<String> = at.and_then(|p| {
+        let walls: Vec<Wall> = all.iter().map(|x| x.1.clone()).collect();
+        let inside = room::loops_at(&walls, p).into_iter().next().and_then(|(_, ws)| ws.iter().find_map(|i| all[*i].2.clone()));
+        inside.or_else(|| {
+            all.iter()
+                .filter(|x| x.2.is_some())
+                .map(|x| (seg_dist(p, x.1.a, x.1.b).0, x.2.clone()))
+                .filter(|x| x.0 < 48.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .and_then(|x| x.1)
+        })
+    });
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
     let Ok((cam, gt)) = q.single(world) else { return None };
+    let (cam, gt) = (cam.clone(), *gt);
+    let (cam, gt) = (&cam, &gt);
+    let handle_px = |w: &Wall| {
+        let m = mul2(add2(w.a, w.b), 0.5);
+        cam.world_to_viewport(gt, Vec3::from_array(to_bevy([m[0], m[1], w.top + 10.0]))).ok()
+    };
+    // the room stays active while the cursor is on one of its arrows, which stand over the ground
+    // outside it
+    let prev = world.resource::<BuildUi>().active_room.clone();
+    let on_prev = prev.is_some() && cursor.is_some_and(|c| all.iter().any(|x| x.2 == prev && handle_px(&x.1).is_some_and(|h| h.distance(c) < 16.0)));
+    let active = if on_prev { prev } else { found };
+    world.resource_mut::<BuildUi>().active_room = active.clone();
+    let ws: Vec<(u64, Wall)> = all
+        .iter()
+        .filter(|x| x.2.is_some() && (x.2 == active || Some(x.0) == keep))
+        .map(|x| (x.0, x.1.clone()))
+        .collect();
     let mut shown = Vec::new();
     let mut best: Option<(f32, u64, V2, f64)> = None;
     for (e, w) in &ws {
@@ -1519,8 +1702,10 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
     let sn = f.sn;
     let grab = world.resource::<BuildUi>().grab.clone();
     let hot = if kind == Kind::Room {
-        let live = draw.is_none() && grab.is_none() && !f.over_ui;
-        handles(world, f.ray.map(|r| r.0), live)
+        // a corner under the cursor is a precise target: it wins over an arrow drawn over it
+        let corner = sn.is_some_and(|s| s.kind == SnapKind::End);
+        let live = draw.is_none() && grab.is_none() && !f.over_ui && !corner;
+        handles(world, f.ray.map(|r| r.0), f.raw, live)
     } else {
         world.resource_mut::<GhostLines>().handles.clear();
         None

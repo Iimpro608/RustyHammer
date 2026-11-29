@@ -79,6 +79,7 @@ try:
 
     # 2. the east wall's arrow drags the wall 64 east: neighbours and slabs follow
     cam([-300, -1100, 640], [38, 80])
+    ed.inp({'move': px((-64, -96, 0))[0]}, {'wait': 4}, frames=4)
     h = info()['handles']
     east = next((x for x in parts('wall') if x['a'][0] == 128 and x['b'][0] == 128), None)
     hp = next((x['px'] for x in h if east and x['ent'] == east['ent']), None)
@@ -104,9 +105,13 @@ try:
         ctrl('y')
 
     # 3. a room against it shares the wall at x 192
+    cam([100, -1000, 760], [42, 90])
     a, b = px((192, -256, 0), (448, 64, 0))
     drag(a, b)
     p = parts()
+    if len(p) != 11:
+        i = info()
+        print('   debug:', i['error'], i['drawing'], i['grab'], i['hint'], [(x['kind'], x.get('a'), x.get('b')) for x in p])
     check(len(p) == 6 + 3 + 2, f'second room adds 3 walls (the shared one stays) + 2 slabs: {len(p)}')
     cam([150, -900, 700], [45, 90])
     ed.shot('4_two_rooms')

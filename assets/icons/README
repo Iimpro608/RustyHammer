@@ -173,6 +173,10 @@ build_room                  18  Комната
 build_floor                 18  Пол
 build_ceiling               18  Потолок
 build_opening               18  Проём, дверь, окно
+build_roof                  18  Крыша
+build_stairs                18  Лестница
+build_fence                 18  Ограда
+build_found                 18  Фундамент
 build_level_up              14  Этаж выше
 build_level_down            14  Этаж ниже
 file_open                   18  Открыть карту

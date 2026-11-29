@@ -1749,14 +1749,14 @@ fn ui_system(
 
     // the map from above
     if mm.show {
-        if ready && mm.image.is_none() && !mm.busy {
+        if ready && mm.image.is_none() && !mm.busy && !mm.queued {
             actions.push(Action::Minimap { show: None, refresh: true, path: None });
-            mm.busy = true;
+            mm.queued = true;
         }
         let mut open = true;
         egui::Window::new("Карта сверху").open(&mut open).default_size([560.0, 560.0]).resizable(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
             ui.horizontal(|ui| {
-                if mm.busy {
+                if mm.busy || mm.queued {
                     ui.spinner();
                     ui.label("рисую…");
                 } else if mm.stale(rev) {

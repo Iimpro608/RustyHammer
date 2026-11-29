@@ -92,7 +92,8 @@ try:
     e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
     at = e.ui()['terrain_tool']['at']
     check(at and abs(at[0] - C[0]) < 30 and abs(at[1] - C[1]) < 30, f'brush on the border: {at}')
-    e.call(cmd='input', steps=[{'move': [cx, cy - 60]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx, cy + 60], 'frames': 40}}, {'wait': 3}, {'release': 'left'}])
+    # the press must land on the fine patches: 60 px up is already at their far edge (x 1152)
+    e.call(cmd='input', steps=[{'move': [cx, cy - 30]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [cx, cy + 60], 'frames': 40}}, {'wait': 3}, {'release': 'left'}])
     e.settle(10)
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=6)
     t0 = time.time()

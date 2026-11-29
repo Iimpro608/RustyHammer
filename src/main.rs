@@ -888,9 +888,19 @@ fn check_autosave(world: &mut World) {
     world.insert_resource(Restore { file, age_min, states, solids });
 }
 
-fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
+fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>) {
     let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
     if was_ready {
+        // placing, deleting or opening another map changes which models are on it
+        let now = world.get_resource::<editor::Editor>().map(|e| (e.revision, e.doc.path.clone()));
+        if now.is_some() && *seen != now {
+            let first = seen.is_none();
+            *seen = now;
+            if !first {
+                let models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+                world.resource_mut::<Catalog>().refresh_on_map(&models);
+            }
+        }
         let idle = world.resource::<Catalog>().tag_state == catalog::TagState::Idle;
         if idle {
             if let Some(vfs) = world.get_resource::<assets::Lib>().map(|l| l.vfs.clone()) {
@@ -901,8 +911,10 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
         }
         return;
     }
-    let map_models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
-    world.resource_mut::<Catalog>().poll_export(&map_models);
+    if world.resource::<Catalog>().export_done() {
+        let map_models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+        world.resource_mut::<Catalog>().poll_export(&map_models);
+    }
     if world.resource::<Catalog>().ready() {
         *logged = None;
         editor::relayer(world);

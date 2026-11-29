@@ -5,7 +5,7 @@ SB = 'C:/rh_sandbox'
 W = SB + '/sb8'
 SHOTS = W + '/shots'
 PORT = 27735
-BUILT = SB + '/rusttarget/release/wfedit.exe'
+BUILT = SB + '/rusttarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfqa.exe'
 
 
@@ -86,7 +86,7 @@ class Ed:
         return self.call(cmd='ui')
 
     def rect(self, name):
-        return self.ui()['rects'].get(name)
+        return ((self.ui() or {}).get('rects') or {}).get(name)
 
     def click_at(self, x, y, frames=4):
         self.inp({'move': [x, y]}, {'wait': 2}, {'click': 'left'}, frames=frames)

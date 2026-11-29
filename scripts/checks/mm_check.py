@@ -4,6 +4,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *
 
 mmdir = W + '/lad/wfedit/minimap'
+shutil.rmtree(W + '/lad/RustyHammer/minimap', ignore_errors=True)
 shutil.rmtree(mmdir, ignore_errors=True)
 
 

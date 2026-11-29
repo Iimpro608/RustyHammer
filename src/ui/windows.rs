@@ -143,6 +143,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             row(ui, "Значки проблем", |ui| {
                 ui.checkbox(&mut s.problem_marks, "").on_hover_text("Висит, утонула, двойник, запрещённая, за краем карты — значок над вещью");
             });
+            row(ui, "Постройка везёт вещи", |ui| {
+                ui.checkbox(&mut s.take_along, "").on_hover_text("Сдвинутая или скопированная постройка берёт с собой вещи внутри и на ней");
+            });
             if ui.small_button("Показать знакомство ещё раз").clicked() {
                 tour = true;
             }
@@ -158,11 +161,35 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             });
             keys_grid(ui, s);
             ui.add_space(6.0);
-            if ui.button("Вернуть всё как было").clicked() {
-                *s = Settings::default();
-                zoom = 1.0;
-            }
             ui.add(egui::Label::new(theme::faint(crate::settings::file().display().to_string())).wrap());
+        });
+        // outside the scroll, so it is found without scrolling past the key list
+        ui.separator();
+        let ask = egui::Id::new("settings_reset_ask");
+        let asking = ui.data(|d| d.get_temp::<bool>(ask).unwrap_or(false));
+        ui.horizontal(|ui| {
+            if !asking {
+                let b = ui.button("Сбросить настройки").on_hover_text("Вернуть настройки как при первом запуске. Знакомство и отметки «не проблема» останутся");
+                theme::mark(ui.ctx(), "settings:reset", b.rect);
+                if b.clicked() {
+                    ui.data_mut(|d| d.insert_temp(ask, true));
+                }
+            } else {
+                ui.label("Сбросить все настройки?");
+                let b = ui.add(egui::Button::new(egui::RichText::new("Сбросить").color(theme::ACCENT)));
+                theme::mark(ui.ctx(), "settings:reset_yes", b.rect);
+                if b.clicked() {
+                    let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone());
+                    *s = Settings::default();
+                    (s.tour_done, s.problems_ignored_kinds, s.problems_ignored) = keep;
+                    zoom = 1.0;
+                    crate::wlog!("настройки сброшены");
+                    ui.data_mut(|d| d.insert_temp(ask, false));
+                }
+                if ui.button("Отмена").clicked() {
+                    ui.data_mut(|d| d.insert_temp(ask, false));
+                }
+            }
         });
     });
     if tour {

@@ -268,7 +268,7 @@ fn bar(
                     let items = [
                         (Icon::Sky, Mode::Flat.label(), "Свет редактора: всё видно одинаково"),
                         (Icon::EntLight, Mode::Fast.label(), "Луна, небо и источники света карты сейчас, с тенями от ближних; без отражённого света"),
-                        (Icon::Build, Mode::Baked.label(), "Свет последней сборки карты, как в игре; изменённое после сборки — штриховкой"),
+                        (Icon::Build, Mode::Baked.label(), "Свет последней сборки карты; изменённое после сборки — штриховкой. Яркость с игрой ещё не сверена: в игре может быть светлее или темнее"),
                     ];
                     let cur = match lit.mode {
                         Mode::Flat => 0,
@@ -1023,7 +1023,7 @@ pub fn status(l: &Lit) -> String {
             let Some(b) = &l.bake else { return "читаю свет сборки…".into() };
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
-            let mut s = format!("свет от сборки {age}, {changed} {} изменено", things(changed));
+            let mut s = format!("не сверено с игрой · свет от сборки {age}, {changed} {} изменено", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }

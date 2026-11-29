@@ -70,7 +70,7 @@ tools = sorted(k for k in u['rects'] if k.startswith('tool:'))
 print('strip:', tools)
 check(set(tools) >= {'tool:Двигать', 'tool:Повернуть', 'tool:Поставить', 'tool:Удалить', 'tool:Отменить', 'tool:Вернуть', 'tool:Сохранить', 'tool:Собрать', 'tool:Ещё'} and 'tool:Свет' not in tools, 'simple strip has the everyday tools only')
 menus = sorted(k for k in u['rects'] if k.startswith('menu:'))
-check(menus == ['menu:Карта сверху', 'menu:Места'], f'top bar menus: {menus}')
+check(menus == ['menu:Карта сверху', 'menu:Места', 'menu:Файл'], f'top bar menus: {menus}')
 shot('empty')
 
 # 1. place: «Поставить», pick the kind «дерево»… whatever kind is first, then the first model, click the ground

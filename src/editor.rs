@@ -22,13 +22,25 @@ pub struct Editor {
     /// Bumped on every change, so autosave and the UI know when to look again.
     pub revision: u64,
     pub saved_revision: u64,
-    /// Entities changed in this session, saved or not ("my edits" together with the edits mark).
+    /// Entities that differ from how this session found them, saved or not ("my edits" together with the edits mark).
     pub touched: HashSet<u64>,
+    /// How this session found each entity it changed, so undoing back to it clears the mark.
+    pub found: HashMap<u64, Option<Ent>>,
     /// The file was written but edits.py did not record it: regeneration still uses the older log.
     pub unrecorded: Option<String>,
 }
 
 impl Editor {
+    /// Re-mark one entity after a change or an undo; `prev` is its state just before.
+    fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
+        let found = self.found.entry(id).or_insert_with(|| prev.clone());
+        if self.doc.get(id) == found.as_ref() {
+            self.touched.remove(&id);
+        } else {
+            self.touched.insert(id);
+        }
+    }
+
     /// Something is not yet durable: unwritten changes, or written but not recorded.
     pub fn needs_save(&self) -> bool {
         self.doc.is_dirty() || self.unrecorded.is_some()
@@ -381,7 +393,7 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
             ed.revision += 1;
         }
         for c in &changes {
-            ed.touched.insert(c.id);
+            ed.retouch(c.id, &c.before);
         }
     }
     let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
@@ -453,7 +465,7 @@ pub fn apply_mixed_stroke(
             ed.revision += 1;
         }
         for c in &changes {
-            ed.touched.insert(c.id);
+            ed.retouch(c.id, &c.before);
         }
     }
     for c in &changes {
@@ -517,8 +529,9 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let order: Box<dyn Iterator<Item = &Change>> = if redo { Box::new(g.changes.iter()) } else { Box::new(g.changes.iter().rev()) };
         for c in order {
             let state = if redo { c.after.clone() } else { c.before.clone() };
+            let prev = ed.doc.get(c.id).cloned();
             let _ = ed.doc.put(c.id, state);
-            ed.touched.insert(c.id);
+            ed.retouch(c.id, &prev);
         }
         let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
         for c in order {

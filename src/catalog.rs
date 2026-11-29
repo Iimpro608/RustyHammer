@@ -111,6 +111,11 @@ pub struct Catalog {
     pub tag_state: TagState,
     /// Goes up whenever tags, names or favourites change, so views can cache their lists.
     pub rev: u64,
+    python: PathBuf,
+    /// The Hammer palette scripts (wf_palette.py, check_mounts.py) the export imports.
+    tools: PathBuf,
+    /// No catalogue on disk yet: the first build takes longer, so the browser says so.
+    pub first_build: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,11 +176,29 @@ pub fn prefs_file() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("wfedit")
+    crate::app::data::dir()
 }
 
-fn script_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts")
+fn export_script() -> Option<PathBuf> {
+    crate::app::resource_dir("scripts", "wf_export.py").map(|d| d.join("wf_export.py"))
+}
+
+/// What the browser says when the export failed; the raw output only goes to the log.
+pub fn failure_text(e: &str) -> String {
+    let l = e.to_ascii_lowercase();
+    if l.contains("no_script") {
+        "Не найдена папка scripts рядом с программой. Переустановите Rusty Hammer.".into()
+    } else if l.contains("python") && (l.contains("os error 2") || l.contains("os error 3") || l.contains("not found")) {
+        "Не найден Python: без него каталог моделей не собрать. Поставьте Python 3 и нажмите «Повторить».".into()
+    } else if l.contains("permissionerror") || l.contains("permission denied") {
+        "Нет права записи в папку данных программы (%LOCALAPPDATA%\\RustyHammer). Проверьте права на эту папку и нажмите «Повторить».".into()
+    } else if l.contains("modulenotfounderror") || l.contains("no module named") {
+        "Не найдены скрипты палитры Hammer (build_hammer/tools). Проверьте, что папка Вдовьего поля на месте.".into()
+    } else if l.contains("mount") || l.contains("garrysmod") || l.contains("filenotfounderror") {
+        "Не найдены игровые файлы (Garry's Mod или пакеты из mount.cfg). Проверьте настройки проекта.".into()
+    } else {
+        "Каталог моделей не собрался. Подробности в журнале программы.".into()
+    }
 }
 
 fn thumb_name(path: &str) -> String {
@@ -191,7 +214,7 @@ fn thumb_name(path: &str) -> String {
 }
 
 impl Catalog {
-    pub fn new(python: &std::path::Path, map_models: &HashSet<String>) -> Catalog {
+    pub fn new(python: &std::path::Path, tools: &std::path::Path, map_models: &HashSet<String>) -> Catalog {
         let dir = cache_dir();
         let _ = std::fs::create_dir_all(dir.join("thumbs"));
         let cache_json = dir.join("catalog.json");
@@ -212,6 +235,9 @@ impl Catalog {
             tx,
             slots: (0..SLOTS).map(|_| None).collect(),
             dir,
+            python: python.to_path_buf(),
+            tools: tools.to_path_buf(),
+            first_build: false,
             cache_json,
             rendered: 0,
             tags: HashMap::new(),
@@ -241,13 +267,25 @@ impl Catalog {
         if fresh && c.read_json(map_models).is_ok() {
             c.state = LoadState::Ready;
         } else {
-            let out = c.cache_json.display().to_string();
-            c.state = match owner::spawn(python, &script_dir().join("wf_export.py"), &[&out]) {
-                Ok(p) => LoadState::Exporting(p, Instant::now()),
-                Err(e) => LoadState::Failed(e),
-            };
+            c.start_export();
         }
         c
+    }
+
+    /// Runs the export again (the «Повторить» button and a first start).
+    pub fn start_export(&mut self) {
+        self.first_build = !self.cache_json.is_file();
+        let out = self.cache_json.display().to_string();
+        let tools = self.tools.display().to_string();
+        let Some(script) = export_script() else {
+            self.state = LoadState::Failed("no_script: scripts/wf_export.py is not next to the program".into());
+            return;
+        };
+        crate::wlog!("каталог: собираю ({})", script.display());
+        self.state = match owner::spawn(&self.python, &script, &[&out, &tools]) {
+            Ok(p) => LoadState::Exporting(p, Instant::now()),
+            Err(e) => LoadState::Failed(e),
+        };
     }
 
     fn read_json(&mut self, map_models: &HashSet<String>) -> Result<(), String> {
@@ -277,21 +315,22 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn poll_export(&mut self, map_models: &HashSet<String>) {
-        if let LoadState::Exporting(p, _) = &self.state {
-            if !p.done() {
-                return;
-            }
-            let code = p.exit();
-            let lines = p.lines();
-            self.state = match code {
-                Some(0) => match self.read_json(map_models) {
-                    Ok(()) => LoadState::Ready,
-                    Err(e) => LoadState::Failed(e),
-                },
-                _ => LoadState::Failed(lines.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join("\n")),
-            };
+    /// True on the frame the export finished, either way.
+    pub fn poll_export(&mut self, map_models: &HashSet<String>) -> bool {
+        let LoadState::Exporting(p, _) = &self.state else { return false };
+        if !p.done() {
+            return false;
         }
+        let code = p.exit();
+        let lines = p.lines();
+        self.state = match code {
+            Some(0) => match self.read_json(map_models) {
+                Ok(()) => LoadState::Ready,
+                Err(e) => LoadState::Failed(e),
+            },
+            _ => LoadState::Failed(lines.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n")),
+        };
+        true
     }
 
     pub fn ready(&self) -> bool {

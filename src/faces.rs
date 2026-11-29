@@ -705,7 +705,7 @@ fn req(op: &str) -> FaceReq {
 fn num(ui: &mut egui::Ui, f: &mut FaceUi, label: &str, mark: &str, val: f64, speed: f64, suffix: &str) -> Option<(f64, Option<u64>)> {
     ui.label(theme::dim(label));
     let mut x = val;
-    let resp = ui.add(egui::DragValue::new(&mut x).speed(speed).max_decimals(3).suffix(suffix));
+    let resp = ui.add(egui::DragValue::new(&mut x).update_while_editing(false).speed(speed).max_decimals(3).suffix(suffix));
     theme::mark(ui.ctx(), format!("face:{mark}"), resp.rect);
     if resp.drag_started() {
         f.stroke += 1;

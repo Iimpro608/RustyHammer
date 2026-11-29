@@ -633,6 +633,9 @@ pub enum Action {
     Recent(crate::app::RecentReq),
     /// Game, content, tools and per-map settings of the open map's project (see app::project::ProjectReq).
     Project(crate::app::project::ProjectReq),
+    /// «Ресурсы проекта»: op state, import (paths), card (title, usage, surface, second_image, second_texture),
+    /// create, cancel, remove (rel), reveal (rel), pick, pick_result (paths). See content::AssetsReq.
+    Assets(crate::content::AssetsReq),
     /// A numbered copy beside the map: name_v012.vmf.
     SaveVersion(crate::app::history::VersionReq),
     /// Backups, autosaves and saved variants of the open map: list, compare, restore.
@@ -759,7 +762,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "assets",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1448,6 +1451,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
         Action::Project(r) => crate::app::project::execute(world, r),
+        Action::Assets(r) => crate::content::execute(world, r),
         Action::SaveVersion(r) => crate::app::history::save_version(world, r),
         Action::Backups(r) => crate::app::history::backups(world, r),
         Action::ExportVmf(r) => crate::app::history::export(world, r),

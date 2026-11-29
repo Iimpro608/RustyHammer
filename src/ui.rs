@@ -13,6 +13,7 @@ mod more;
 mod newmap;
 mod ortho;
 pub(crate) mod overlay;
+pub(crate) mod resources;
 mod hidden_ui;
 pub(crate) mod explain;
 mod files_win;

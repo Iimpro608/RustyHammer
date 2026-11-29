@@ -606,6 +606,10 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
             });
         }
+        if let Some(l) = crate::content::pack_line() {
+            let r = ui.label(theme::dim(l)).on_hover_text("Модели, материалы и звуки из папки проекта, которые стоят на карте: они упакуются в файл карты");
+            theme::mark(ui.ctx(), "build:own", r.rect);
+        }
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
@@ -771,6 +775,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             let map = f.get("map").and_then(|x| x.as_str()).unwrap_or(crate::limits::TEST_NAME);
             let mb = f.get("mb").and_then(|x| x.as_f64()).map(|m| format!(", {m:.0} МБ")).unwrap_or_default();
             ui.label(egui::RichText::new(format!("Карта собрана{mb}.")).color(theme::AXIS[1]));
+            if let Some(n) = st.pak.as_ref().and_then(|p| p.get("own_files")).and_then(|n| n.as_u64()) {
+                let bytes = st.pak.as_ref().and_then(|p| p.get("own_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
+                let r = ui.label(theme::dim(format!("Свои ресурсы в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
+                theme::mark(ui.ctx(), "job:own", r.rect);
+            }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
                     ui.label(theme::faint("Файлы карты не менялись — упаковка взята из прошлой сборки."));

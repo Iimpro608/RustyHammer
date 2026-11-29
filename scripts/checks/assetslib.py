@@ -1,0 +1,334 @@
+"""Sandbox runs for the «Ресурсы проекта» checks: a renamed exe copy on a free port of 27980–27999, every data path
+under scratchpad/sbassets, a small test map with its own project, driven through the control port and real input
+events, stopped by its own PID."""
+import glob, json, os, shutil, socket, struct, subprocess, sys, time, zlib
+
+SB = 'C:/rh_sandbox'
+W = SB + '/sbassets'
+SHOTS = W + '/shots'
+MAPS = W + '/maps'
+FILES = W + '/files'
+BUILT = SB + '/assetstarget/release/rusty-hammer.exe'
+EXE = W + '/bin/wfassets.exe'
+PORTS = range(27980, 28000)
+
+
+def env(extra=None):
+    e = dict(os.environ)
+    e.update({
+        'WF_EDIT_BASE': W + '/base', 'WF_AUTOSAVE_DIR': W + '/autosave', 'WF_EDIT_DIR': W + '/edit', 'WF_OUT_DIR': W + '/out',
+        'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
+        'LOCALAPPDATA': W + '/lad', 'WF_MAPS_DIR': MAPS, 'PYTHONIOENCODING': 'utf-8',
+    })
+    if extra:
+        e.update(extra)
+    return e
+
+
+def install_copy(src=BUILT):
+    os.makedirs(W + '/bin', exist_ok=True)
+    os.makedirs(SHOTS, exist_ok=True)
+    shutil.copy2(src, EXE)
+
+
+def free_port():
+    for p in PORTS:
+        s = socket.socket()
+        try:
+            s.bind(('127.0.0.1', p))
+            return p
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError('no free port in 27980-27999')
+
+
+def log_text():
+    out = ''
+    for f in glob.glob(W + '/lad/**/rusty-hammer.log', recursive=True):
+        out += open(f, encoding='utf-8', errors='replace').read()
+    return out
+
+
+# ------------------------------------------------------------------------------------------ test files
+
+def png(path, w, h, pixel):
+    """A plain RGB(A) PNG written by hand: pixel(x, y) -> (r, g, b) or (r, g, b, a)."""
+    first = pixel(0, 0)
+    alpha = len(first) == 4
+    rows = []
+    for y in range(h):
+        row = bytearray([0])
+        for x in range(w):
+            row.extend(pixel(x, y))
+        rows.append(bytes(row))
+    raw = zlib.compress(b''.join(rows), 6)
+
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+
+    hdr = struct.pack('>IIBBBBB', w, h, 8, 6 if alpha else 2, 0, 0, 0)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', hdr) + chunk(b'IDAT', raw) + chunk(b'IEND', b''))
+    return path
+
+
+def brick(x, y):
+    row = y // 24
+    off = 24 if row % 2 else 0
+    mortar = y % 24 < 3 or (x + off) % 48 < 3
+    return (200, 196, 186) if mortar else (150 + (x * 7 + y * 3) % 30, 62 + (x + y) % 15, 40)
+
+
+def grass(x, y):
+    return (40 + (x * 13 + y * 7) % 40, 110 + (x * 5 + y * 11) % 60, 30)
+
+
+def dirt(x, y):
+    return (110 + (x * 3 + y * 17) % 30, 80 + (x * 11 + y) % 20, 50)
+
+
+def box(x1, y1, z1, x2, y2, z2, mat, sid):
+    planes = [
+        ((x1, y2, z2), (x2, y2, z2), (x2, y1, z2), '[1 0 0 0] 0.25', '[0 -1 0 0] 0.25'),
+        ((x1, y1, z1), (x2, y1, z1), (x2, y2, z1), '[1 0 0 0] 0.25', '[0 -1 0 0] 0.25'),
+        ((x1, y2, z2), (x1, y1, z2), (x1, y1, z1), '[0 1 0 0] 0.25', '[0 0 -1 0] 0.25'),
+        ((x2, y2, z1), (x2, y1, z1), (x2, y1, z2), '[0 1 0 0] 0.25', '[0 0 -1 0] 0.25'),
+        ((x2, y2, z2), (x1, y2, z2), (x1, y2, z1), '[1 0 0 0] 0.25', '[0 0 -1 0] 0.25'),
+        ((x2, y1, z1), (x1, y1, z1), (x1, y1, z2), '[1 0 0 0] 0.25', '[0 0 -1 0] 0.25'),
+    ]
+    out = [f'\tsolid\n\t{{\n\t\t"id" "{sid}"\n']
+    for k, (a, b, c, u, v) in enumerate(planes):
+        p = ' '.join(f'({q[0]} {q[1]} {q[2]})' for q in (a, b, c))
+        out.append(f'\t\tside\n\t\t{{\n\t\t\t"id" "{sid * 10 + k}"\n\t\t\t"plane" "{p}"\n\t\t\t"material" "{mat}"\n'
+                   f'\t\t\t"uaxis" "{u}"\n\t\t\t"vaxis" "{v}"\n\t\t\t"rotation" "0"\n\t\t\t"lightmapscale" "16"\n\t\t\t"smoothing_groups" "0"\n\t\t}}\n')
+    out.append('\t}\n')
+    return ''.join(out)
+
+
+WALL = 'BRICK/BRICKWALL001A'
+
+
+def make_map(name='rhtest'):
+    """A closed room 512×512×256 with a spawn and a light, and its own project file beside it."""
+    d = f'{MAPS}/{name}'
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    t = 16
+    solids = [
+        box(-t, -t, -t, 512 + t, 512 + t, 0, WALL, 2),
+        box(-t, -t, 256, 512 + t, 512 + t, 256 + t, WALL, 3),
+        box(-t, -t, 0, 0, 512 + t, 256, WALL, 4),
+        box(512, -t, 0, 512 + t, 512 + t, 256, WALL, 5),
+        box(0, -t, 0, 512, 0, 256, WALL, 6),
+        box(0, 512, 0, 512, 512 + t, 256, WALL, 7),
+    ]
+    vmf = ('versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
+           'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n'
+           + ''.join(solids) + '}\n'
+           'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "256 256 8"\n}\n'
+           'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 240 220 400"\n\t"origin" "256 256 200"\n}\n')
+    open(f'{d}/{name}.vmf', 'w', newline='\r\n').write(vmf)
+    json.dump({'format': 1, 'name': name, 'game_content': True, 'mounts': [], 'output': 'out'}, open(f'{d}/{name}.rhproj', 'w'), indent=1)
+    return f'{d}/{name}.vmf'
+
+
+# ------------------------------------------------------------------------------------------ the editor
+
+class Ed:
+    def __init__(self, tag, args=(), extra_env=None, scale=None, size=None):
+        self.tag = tag
+        self.port = free_port()
+        s = {}
+        p = W + '/settings.json'
+        if os.path.exists(p):
+            s = json.load(open(p, encoding='utf-8'))
+        s['ui_scale'] = scale or 1.0
+        s['tour_done'] = True
+        json.dump(s, open(p, 'w', encoding='utf-8'))
+        ex = dict(extra_env or {})
+        if size:
+            ex['WF_WINDOW'] = size
+        mark = len(log_text())
+        log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
+        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
+                                     creationflags=0x4000)
+        self.n = 0
+        t0 = time.time()
+        while True:
+            try:
+                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
+                break
+            except OSError:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f'editor exited {self.proc.returncode}')
+                if time.time() - t0 > 120:
+                    raise RuntimeError('no control port')
+                time.sleep(0.3)
+        self.f = self.sock.makefile('rwb')
+        for _ in range(40):
+            if f'127.0.0.1:{self.port}' in log_text()[mark:]:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f'port {self.port}: not in this editor log')
+        print(f'[{tag}] pid {self.proc.pid} port {self.port}', flush=True)
+        self.zoom = scale or 1.0
+
+    def call(self, **cmd):
+        self.n += 1
+        cmd['id'] = self.n
+        self.f.write((json.dumps(cmd, ensure_ascii=False) + '\n').encode())
+        self.f.flush()
+        line = self.f.readline()
+        if not line:
+            raise RuntimeError(f'connection closed on {cmd.get("cmd")} (exit {self.proc.poll()})')
+        r = json.loads(line)
+        if not r['ok']:
+            raise RuntimeError(f"{cmd.get('cmd')} {cmd.get('op', '')}: {r['error']}")
+        return r['result']
+
+    def try_call(self, **cmd):
+        try:
+            return True, self.call(**cmd)
+        except RuntimeError as e:
+            return False, str(e)
+
+    def settle(self, frames=3):
+        self.call(cmd='input', steps=[{'wait': frames}])
+        while self.call(cmd='status')['input_pending']:
+            time.sleep(0.02)
+
+    def inp(self, *steps, frames=3):
+        self.call(cmd='input', steps=list(steps))
+        self.settle(frames)
+
+    def view(self):
+        return self.call(cmd='ui')['view_rect']
+
+    def rects(self):
+        return (self.call(cmd='ui') or {}).get('rects') or {}
+
+    def rect(self, name):
+        return self.rects().get(name)
+
+    def wait_rect(self, name, timeout=20):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            r = self.rect(name)
+            if r:
+                return r
+            self.settle(2)
+        raise RuntimeError(f'no rect {name}')
+
+    def click_at(self, x, y, frames=4, button='left'):
+        self.inp({'move': [x, y]}, {'wait': 2}, {'click': button}, frames=frames)
+
+    def click(self, name, frames=4, button='left'):
+        r = self.wait_rect(name)
+        self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames, button)
+
+    def key(self, k, frames=4):
+        self.inp({'key': k}, frames=frames)
+
+    def ctrl(self, k, frames=8):
+        """Ctrl held while a key is pressed, as a hand does it."""
+        self.inp({'key_down': 'Control'}, {'key': k}, {'key_up': 'Control'}, frames=frames)
+
+    def unsaved(self):
+        return self.call(cmd='status').get('unsaved')
+
+    def drop(self, *paths):
+        """Files dragged from Explorer and let go over the middle of the window."""
+        steps = [{'move': [700, 400]}]
+        for p in paths:
+            steps.append({'drag_file': p})
+        for p in paths:
+            steps.append({'drop': p})
+        self.inp(*steps, frames=6)
+
+    def assets(self, **kw):
+        return self.call(cmd='assets', **kw)
+
+    def wait_loaded(self, timeout=300):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            ok, s = self.try_call(cmd='status')
+            if ok and s.get('loaded', s.get('ready')):
+                ok2, a = self.try_call(cmd='app', op='state')
+                if not ok2 or not a.get('start_screen'):
+                    return s
+            time.sleep(0.5)
+        raise RuntimeError('not loaded')
+
+    def shot(self, name):
+        p = f'{SHOTS}/{self.tag}_{name}.png'
+        self.call(cmd='window_shot', path=p)
+        return p
+
+    def stop(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(60)
+
+
+FAILS = []
+
+
+def check(c, msg):
+    print(('ok   ' if c else 'FAIL ') + msg, flush=True)
+    if not c:
+        FAILS.append(msg)
+
+
+def finish():
+    if FAILS:
+        print(f'{len(FAILS)} FAILED:', *FAILS, sep='\n  ')
+        sys.exit(1)
+    print('all ok')
+
+
+# ------------------------------------------------------------------------------------------ BSP
+
+def bsp_lump(data, i):
+    ofs, ln, _v, _cc = struct.unpack_from('<iiii', data, 8 + i * 16)
+    return data[ofs:ofs + ln]
+
+
+def bsp_pak_names(path):
+    import io, zipfile
+    data = open(path, 'rb').read()
+    z = zipfile.ZipFile(io.BytesIO(bsp_lump(data, 40)))
+    return {n.lower(): z.read(n) for n in z.namelist()}
+
+
+def bsp_texdata_names(path):
+    """Material names the compiled faces use (texdata string table)."""
+    data = open(path, 'rb').read()
+    table = bsp_lump(data, 44)
+    strings = bsp_lump(data, 43)
+    out = set()
+    for k in range(len(table) // 4):
+        o = struct.unpack_from('<i', table, k * 4)[0]
+        end = strings.index(b'\0', o)
+        out.add(strings[o:end].decode('latin1').lower())
+    return out
+
+
+def bsp_static_props(path):
+    """Model names of the static prop lump (game lump 'sprp')."""
+    data = open(path, 'rb').read()
+    gl = bsp_lump(data, 35)
+    n = struct.unpack_from('<i', gl, 0)[0]
+    for k in range(n):
+        gid, flags, ver, ofs, ln = struct.unpack_from('<iHHii', gl, 4 + k * 16)
+        if gid == 0x73707270:
+            sp = data[ofs:ofs + ln]
+            cnt = struct.unpack_from('<i', sp, 0)[0]
+            return [sp[4 + i * 128:4 + i * 128 + 128].split(b'\0')[0].decode('latin1').lower() for i in range(cnt)]
+    return []

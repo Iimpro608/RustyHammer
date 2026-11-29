@@ -22,6 +22,8 @@ mod doc;
 mod editor;
 mod faces;
 mod env;
+mod eyes;
+mod listen;
 mod icons;
 mod input;
 mod kv;
@@ -468,6 +470,8 @@ fn main() {
     lit::add(&mut app);
     litcheck::add(&mut app);
     litglow::add(&mut app);
+    eyes::add(&mut app);
+    listen::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);

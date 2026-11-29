@@ -250,6 +250,8 @@ fn bar(
     mut contexts: bevy_egui::EguiContexts,
     mut lit: ResMut<Lit>,
     mut check: ResMut<crate::litcheck::Check>,
+    mut eyes: ResMut<crate::eyes::Eyes>,
+    mut listen: ResMut<crate::listen::Listen>,
     mut icons: Local<Option<crate::icons::IconSet>>,
     ed: Option<Res<crate::editor::Editor>>,
 ) -> Result {
@@ -283,6 +285,17 @@ fn bar(
                     theme::mark(ui.ctx(), "light:mode", r.response.rect);
                     if let Some(k) = r.inner {
                         lit.want = Some([Mode::Flat, Mode::Fast, Mode::Baked][k]);
+                    }
+                    let tip = "Глазами игрока: камера на высоте глаз (64 ед.) над землёй, обзор как в игре (75°); клавиши полёта ходят по земле";
+                    let r = theme::icon_button(ui, set, Icon::Figure, tip, eyes.on, true);
+                    theme::mark(ui.ctx(), "light:eyes", r.rect);
+                    if r.clicked() {
+                        eyes.want = Some(!eyes.on);
+                    }
+                    let r = theme::icon_button(ui, set, Icon::EntSoundscape, "Звук окружения: слушать, что играет здесь, и зоны на земле", listen.open, true);
+                    theme::mark(ui.ctx(), "listen:open", r.rect);
+                    if r.clicked() {
+                        listen.open = !listen.open;
                     }
                     if lit.mode != Mode::Flat {
                         let mut ov = lit.overlay;

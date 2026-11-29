@@ -40,6 +40,8 @@ pub enum Step {
     /// Each character as a key press and release.
     Text(String),
     Wheel(f32),
+    /// Raw mouse counts without a cursor move: a high-resolution mouse, or one shaking under a still hand.
+    Raw([f32; 2]),
     Leave,
     Wait(u32),
     /// A file dragged over the window from Explorer, then let go (`drop`) or taken away (`drop_cancel`).
@@ -246,6 +248,9 @@ fn feed(
             let m = MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y, window, phase: TouchPhase::Moved };
             ev.write(WindowEvent::MouseWheel(m));
             wheel.write(m);
+        }
+        Step::Raw(d) => {
+            motion.write(MouseMotion { delta: Vec2::from_array(d) });
         }
         Step::Leave => {
             *p = None;

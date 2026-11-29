@@ -97,6 +97,20 @@ pub fn icon_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bo
 }
 
 /// Remembers where a widget was this frame, so the checks over the control port can aim the mouse at it.
+static WORK: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+
+/// The window area between the top bar and the status line: windows are kept inside it, so a large
+/// interface never pushes one over the menus.
+pub fn work_rect() -> Rect {
+    WORK.lock().ok().and_then(|w| *w).unwrap_or(Rect::EVERYTHING)
+}
+
+pub fn set_work_rect(r: Rect) {
+    if let Ok(mut w) = WORK.lock() {
+        *w = Some(r);
+    }
+}
+
 pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects")).push((name.into(), r)));
 }
@@ -161,10 +175,19 @@ pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip:
         ui.painter().rect_filled(bar, 1, ACCENT);
     }
     let big = h >= 56.0;
+    // below this the caption does not fit: the icon alone, its name goes into the tooltip
+    let bare = h < 44.0;
     let isz = if big { 28.0 } else { 24.0 };
-    let ir = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + isz / 2.0 + if big { 2.0 } else { 1.0 }), vec2(isz, isz));
+    let ir = if bare {
+        Rect::from_center_size(rect.center(), vec2(isz, isz))
+    } else {
+        Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + isz / 2.0 + if big { 2.0 } else { 1.0 }), vec2(isz, isz))
+    };
     icons::paint(ui.painter(), ir, icon, fg, set);
-    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, label, FontId::proportional(if big { 12.5 } else { 11.5 }), fg);
+    if !bare {
+        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, label, FontId::proportional(if big { 12.5 } else { 11.5 }), fg);
+    }
+    let tip = if bare { format!("{label}\n{tip}") } else { tip.to_string() };
     let resp = if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) };
     enabled && resp.clicked()
 }

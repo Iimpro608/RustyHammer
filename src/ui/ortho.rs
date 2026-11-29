@@ -170,7 +170,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
         let h = (view_rect.height() * 0.42).clamp(200.0, 420.0);
         let pos = egui::pos2(view_rect.left() + 12.0 + k as f32 * (w + 8.0), view_rect.bottom() - h - 44.0);
         let mut open = true;
-        let mut win = egui::Window::new(a.title()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size([w, h]).default_pos(pos).collapsible(true);
+        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size([w, h]).default_pos(pos).collapsible(true);
         if std::mem::take(&mut u.extra.ortho.v[a.index()].arrange) {
             win = win.current_pos(pos);
         }
@@ -233,12 +233,14 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     }
     // zoom about the cursor, pan with the middle or right button
     let hover = resp.hover_pos();
+    crate::ui::theme::mark(ui.ctx(), format!("ortho:{}", a.code()), rect);
     if let Some(hp) = hover {
         let sd = ui.input(|i| i.smooth_scroll_delta.y);
         if sd != 0.0 {
             let v = &mut u.extra.ortho.v[ai];
             let before = to_world(v, rect, hp);
-            v.scale = (v.scale * 1.0015f32.powf(sd)).clamp(0.002, 8.0);
+            // about a fifth per wheel notch
+            v.scale = (v.scale * 1.004f32.powf(sd)).clamp(0.002, 8.0);
             let after = to_world(v, rect, hp);
             v.center.0 += before.0 - after.0;
             v.center.1 += before.1 - after.1;

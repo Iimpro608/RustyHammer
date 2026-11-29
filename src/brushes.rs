@@ -928,7 +928,7 @@ fn refresh_view(world: &mut World) {
             continue;
         }
         let text = if st.op == "move_structure" {
-            format!("{} ×{} брашей: {} не найдены", if st.label.is_empty() { "постройка" } else { &st.label }, st.total, st.missing.len())
+            format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
         } else {
             format!("браш не найден ({})", match st.op.as_str() {
                 "remove_solid" => "удаление",
@@ -1333,11 +1333,17 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             commit(world, "Переместить браши", &m)
         }
         "duplicate" => {
-            let d = r.delta.unwrap_or_else(|| {
-                let v = world.resource::<BrushView>();
-                let g = world.resource::<ViewState>().grid.max(1.0) as f64;
-                [((v.hi[0] - v.lo[0] + 32.0) / g).ceil() * g, 0.0, 0.0]
-            });
+            let d = match r.delta {
+                Some(d) => d,
+                None => {
+                    let (lo, hi) = {
+                        let v = world.resource::<BrushView>();
+                        (v.lo, v.hi)
+                    };
+                    let (lo, hi) = (Vec3::from_array(crate::scene::to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32])), Vec3::from_array(crate::scene::to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32])));
+                    crate::actions::beside_offset(world, lo.min(hi), lo.max(hi)).map(|x| x as f64)
+                }
+            };
             let m = Rigid::translate(d);
             let (mut solids, mut ents) = moved_states(world, &m);
             let mut new_ids = Vec::new();
@@ -1396,7 +1402,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(json!({"deleted": n, "carried_deleted": ents.len()}))
         }
         "hide" => {
-            let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+            let ids: Vec<u64> = match &r.ids {
+                Some(v) => v.iter().copied().filter(|id| world.resource::<Brushes>().info.contains_key(id)).collect(),
+                None => world.resource::<BrushSel>().ids.iter().copied().collect(),
+            };
             {
                 let mut b = world.resource_mut::<Brushes>();
                 b.hidden.extend(ids.iter().copied());
@@ -1410,6 +1419,21 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, vec![], false, None, None);
             refresh_boxes(world);
             Ok(json!({"hidden": world.resource::<Brushes>().hidden.len()}))
+        }
+        "show" => {
+            let want = r.ids.clone().unwrap_or_default();
+            let ids: Vec<u64> = {
+                let mut b = world.resource_mut::<Brushes>();
+                let ids: Vec<u64> = want.into_iter().filter(|id| b.hidden.remove(id)).collect();
+                b.bvh_dirty = true;
+                b.rev += 1;
+                ids
+            };
+            for id in &ids {
+                respawn(world, *id);
+            }
+            refresh_boxes(world);
+            Ok(json!({"shown": ids.len()}))
         }
         "show_all" => {
             let ids: Vec<u64> = world.resource_mut::<Brushes>().hidden.drain().collect();
@@ -1714,7 +1738,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             };
             ui.label(egui::RichText::new(title).size(17.0).strong());
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
-            ui.label(theme::dim(format!("{} брашей · {:.0}×{:.0}×{:.0} ед. · {}", v.count, size[0], size[1], size[2], v.owners)));
+            ui.label(theme::dim(format!("{} · {:.0}×{:.0}×{:.0} ед. · {}", crate::names::count(v.count, "браш", "браша", "брашей"), size[0], size[1], size[2], v.owners)));
         });
     });
     if !v.mats.is_empty() {
@@ -1762,7 +1786,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if theme::icon_button(ui, set, Icon::Ground, "Поставить на землю по нижней грани", false, true).clicked() {
             actions.push(req("ground"));
         }
-        if theme::icon_button(ui, set, Icon::Hide, "Скрыть в редакторе", false, true).clicked() {
+        if theme::icon_button(ui, set, Icon::Hide, crate::ui::hidden_tip(), false, true).clicked() {
             actions.push(req("hide"));
         }
         if theme::icon_button(ui, set, Icon::Delete, "Удалить", false, true).clicked() {

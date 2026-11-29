@@ -1419,7 +1419,9 @@ fn ui_system(
             start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
                 for (key, _, _) in &places.0 {
-                    if ui.button(crate::place_label(key)).clicked() {
+                    let r = ui.button(crate::place_label(key));
+                    theme::mark(ui.ctx(), format!("place:{key}"), r.rect);
+                    if r.clicked() {
                         actions.push(Action::Teleport { name: Some(key.clone()) });
                         ui.close();
                     }

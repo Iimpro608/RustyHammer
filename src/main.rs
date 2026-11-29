@@ -45,6 +45,7 @@ mod sound;
 mod tagger;
 mod terrain;
 mod sculpt;
+mod water;
 mod texture;
 mod tools;
 mod ui;
@@ -480,6 +481,7 @@ fn main() {
     faces::add(&mut app);
     terrain::add(&mut app);
     sculpt::add(&mut app);
+    water::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));

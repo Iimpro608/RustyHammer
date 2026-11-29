@@ -328,6 +328,10 @@ fn snap(v: f32, step: f32) -> f32 {
 }
 
 pub fn update(world: &mut World) {
+    // drawing new water takes the mouse: a press on a thing must not grab it
+    if world.resource::<crate::water::WaterDraw>().armed {
+        return;
+    }
     let tool = world.resource::<UiState>().tool.clone();
     let pointer = world.resource::<crate::input::Pointer>().pos;
     let over_ui = world.resource::<UiState>().over_ui;

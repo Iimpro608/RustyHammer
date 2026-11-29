@@ -49,3 +49,19 @@
   displacement errors, no leak). t2/t2t/t2s pass at 1.0 and 1.5; rt passes on the patched copies.
 - Limits: raise speed is 6×strength units/s (default 210/s); «применить всё равно» from the editor is not there yet
   (force is a field of the record).
+
+## Item 4: water (done in the editor, 2026-11-29)
+- `src/water.rs`. A click on water (Move tool) takes the whole body: water brushes whose boxes touch (1 unit). Card
+  «Вода»: «Уровень воды» (drag or type; −16/+16) moves every top and keeps the bottoms, one undo step per drag or
+  per typed value; «Размер» for a one-piece rectangular body; copy, delete; moving uses the structure handles.
+- «Создать воду» (Ctrl+K, «Ещё» → Вода, the «Рельеф» card, the water card): drag a rectangle on the ground; the
+  outline and hatched surface show through the ground while dragging. Level = lowest point of the rectangle's edge
+  (so it does not spill), or typed; bottom = level − depth (128), lowered under the deepest ground inside. Top side
+  gets the map's water material (most used on its water brushes), the other five nodraw.
+- Warnings in the card: parts of one body at different heights; other open-air water at another height within
+  6000 units (cave pools under ground are left out) — the engine reflects one water height per view; edge points
+  where the ground is below the level (a wall of water / spill into the void), with a count.
+- Check `scripts/checks/t4.py` (river body of 99 brushes, level drag/type/undo byte-exact, pool in a dip,
+  spill warning after +16×2, size drag, delete, history of exactly five steps, Ctrl+Z×5 byte-exact): 1.0 and 1.5.
+- The generator's river has 166 of 1270 edge points over lower ground (its east end runs off at x=14720); the card
+  says so when the river is selected.

@@ -68,6 +68,7 @@ impl Brush {
 /// Brush settings, kept in the interface state so the tool card and the wheel reach them.
 #[derive(Clone, Debug)]
 pub struct SculptUi {
+    pub create_water: bool,
     pub brush: Brush,
     pub radius: f32,
     /// 1..100.
@@ -82,7 +83,7 @@ pub struct SculptUi {
 
 impl Default for SculptUi {
     fn default() -> Self {
-        Self { brush: Brush::Raise, radius: 256.0, strength: 35.0, follow: true, paint_second: true, pair: None }
+        Self { create_water: false, brush: Brush::Raise, radius: 256.0, strength: 35.0, follow: true, paint_second: true, pair: None }
     }
 }
 

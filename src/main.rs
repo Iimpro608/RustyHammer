@@ -530,7 +530,7 @@ fn main() {
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
-        .add_systems(Last, settings::limit)
+        .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
         app.add_systems(Update, bench_driver.after(poll_loader));

@@ -36,7 +36,7 @@ pub fn unit2(a: V2) -> V2 {
 pub fn left(a: V2) -> V2 {
     [-a[1], a[0]]
 }
-fn cross2(a: V2, b: V2) -> f64 {
+pub fn cross2(a: V2, b: V2) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
 fn sub3(a: V3, b: V3) -> V3 {

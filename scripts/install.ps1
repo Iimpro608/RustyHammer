@@ -101,8 +101,8 @@ if ($manifest -and $manifest.shortcuts) {
     foreach ($l in $manifest.shortcuts) { if ($links -notcontains $l -and (Test-Path $l)) { $links += $l } }
 }
 
-# 5. old versions: keep the current and the previous one; a folder in use cannot be deleted and stays
-$keep = 2
+# 5. old versions: keep the current and the two before it; a folder in use cannot be deleted and stays
+$keep = 3
 Get-ChildItem (Join-Path $TargetDir "versions") -Directory -Filter *.old | ForEach-Object { Remove-Item -Recurse -Force $_.FullName -ErrorAction SilentlyContinue }
 $all = Get-ChildItem (Join-Path $TargetDir "versions") -Directory | Where-Object { $_.Name -ne $name -and $_.Name -notlike "*.old" } | Sort-Object CreationTime -Descending
 foreach ($v in ($all | Select-Object -Skip ($keep - 1))) {

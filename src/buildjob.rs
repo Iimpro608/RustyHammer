@@ -524,6 +524,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
     let mut go = false;
+    let mut close_for_settings = false;
     egui::Window::new("Собрать карту").constrain_to(crate::ui::theme::work_rect()).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         for (id, label, about) in MODES {
             if b.plain && id == "area" {
@@ -581,11 +582,11 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             ui.colored_label(theme::WARN, format!("Время не посчитать: {}", crate::log::ru(e)));
         }
         theme::rule(ui);
+        let missing: Vec<String> = match (&plan, b.plain) {
+            (Some(Ok(p)), true) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         if b.plain {
-            let missing: Vec<String> = match &plan {
-                Some(Ok(p)) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-                _ => Vec::new(),
-            };
             for x in &missing {
                 ui.colored_label(theme::ERROR, x);
             }
@@ -594,6 +595,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 theme::mark(ui.ctx(), "build:settings", r.rect);
                 if r.clicked() {
                     crate::ui::buildset::open();
+                    close_for_settings = true;
                 }
             }
             ui.label(theme::faint("Готовая карта ляжет в папку сборки проекта, в игру она не кладётся."));
@@ -620,7 +622,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };
-            let r = ui.add(egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0)));
+            let r = ui.add_enabled(missing.is_empty(), egui::Button::new(egui::RichText::new(label).size(14.0)).min_size(egui::vec2(120.0, 30.0)));
             theme::mark(ui.ctx(), "build:go", r.rect);
             if r.clicked() {
                 go = true;
@@ -636,7 +638,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         }
         push(actions, v);
     }
-    if !open {
+    if !open || close_for_settings {
         b.dialog = false;
     }
 }

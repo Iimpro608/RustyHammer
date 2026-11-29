@@ -2,7 +2,7 @@
 
 ## Installed build
 
-Rusty Hammer 0.9.0 in `tools/map-editor/RustyHammer/versions/0.9.0-20261130-002217` (`current.txt` points there; the two previous versions are kept), built from `main` at 6a57b75: everything merged so far (terrain items 1 and 2, light, ux, app) plus the review fixes listed below. `target/release/` holds the same build as `rusty-hammer.exe` and `wfedit.exe`.
+Rusty Hammer 0.9.0 in `tools/map-editor/RustyHammer/versions/0.9.0-20261130-012045` (`current.txt` points there; the two previous versions are kept), built from `main` at a16c90b: everything merged so far (terrain items 1 and 2, light, ux, app, 6c «Блок» and face grips) plus the review fixes listed below. `target/release/` holds the same build as `rusty-hammer.exe` and `wfedit.exe`.
 
 Checks on that build: run_checks.py all green except cx34 (known), ux_run.sh 16/16 at 1.0 and 1.5. The real `edits.py` and `gen/owner_edits.py` carry terrain's disp_edit patch (copies before it: `py_history/*.2026-11-29_before-disp-edit`); `buildmodes.py` carries the «Область» fix below.
 
@@ -11,7 +11,12 @@ The sandbox project file (`widows_field.rhproj` beside the test settings) keeps 
 ## Stage 6c (branch `stage-6c`, worktree in the session scratchpad)
 
 - Step 1, «Блок» (d0f85ca): the strip tile in «Правка» (Hammer preset Shift+B) drags a base on the ground; the block is grid-snapped outward, its bottom at the lower ground height rounded down to a whole unit, 128 high, func_detail, material `DEV/DEV_MEASUREGENERIC01B`. One undo step «Новый блок». Port: `brush op=box lo hi [material] [detail]`. Check s6c1: input drag, undo/redo, save and record (`add_solid`), restart, area build through vbsp with no leak or brush complaint.
-- Next: face resize, vertex/edge move with a convexity check, clip, hollow, primitives, tie to entity / move to world.
+- Step 2, face grips (2c96e49, installed): a selected brush shows a square on each face turned to the camera; dragging it moves the face along its normal by the grid. A face that would turn the brush inside out or lose another face is refused. Port: `brush op=face_move brush side dist`. Check s6c2.
+- Step 3, «Вершины» (929d673, Hammer Shift+V): corner and edge-midpoint grips; the drag moves on the ground plane, Alt for height, Esc cancels. The new hull must keep every corner (`reshape::move_corners`, refusals Merged/Flat/Concave). Port: `brush op=corners` / `op=corners_move brush from to`. Check s6c3.
+- Step 4, «Резать» (caf11ad, Hammer Shift+X): a line drawn on the level of the selection splits every selected brush by an upright plane; both halves keep the owner. Port: `brush op=clip lo hi [ids]`. Check s6c4. The «box» op now loads the material, otherwise a new block had no faces until restart.
+- Step 5, the card's «Форма» (4852e19): «Сделать полым» with a thickness (default 16, refused when the walls would fill the brush), «В мир», «В сущность» with func_detail / func_brush / func_illusionary; each one undo step, the moved brushes get new ids. Palette commands, Hammer Ctrl+T and Ctrl+Shift+W. Port: `op=hollow dist`, `op=to_world`, `op=tie class`. Check s6c5.
+- Step 6, shapes of «Блок» (e55e7a9): block, wedge, cylinder (3–64 sides), pyramid and the height in the tool options; the drag outline is the shape. Port: `op=box shape sides`. Check s6c6.
+- Steps 3–5 are merged into main (9d9ccd8), full run pending; step 6 is on the branch only.
 
 ## «Область» with 0 brushes (fixed 11-29 evening)
 
@@ -149,7 +154,7 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
 
 ## Where to resume
 
-- **Stage 6c** (step 1 «Блок» done on branch stage-6c, see above): box by drag, face resize, vertex/edge move with a convexity check, clip, hollow, primitives, func_detail by default, tie to entity / move to world. Verify through `input` and with vbsp++ on a small test map.
+- **Stage 6c**: all steps are done on the branch (see above). Left: merge e55e7a9, full run, install.
 - **Then:** the 6d cost estimate, and the icon batch from the lead.
 - **New icon ids from 6b** (vector placeholders, no frame): `tool_faces`, `act_eyedrop`, `act_fit`, `act_align_world`, `act_align_face`.
 - **Regression scripts** are in the session scratchpad and may be gone: ovl.py, hd.py, simple.py, fc.py (faces), review1.py, cx34.py, cx8.py, cx2.py, cx7.py, brush_rt.py, carry.py. They run against a sandbox copy on control port 27735, never against the owner's files.

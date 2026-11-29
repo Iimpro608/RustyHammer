@@ -1338,9 +1338,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         SolidOwner::World => SolidOwner::World,
                         own => {
                             let src = own.entity().unwrap();
-                            let kv = ed.doc.owner_kv(&own).unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect();
                             let id = *new_owner.entry(src).or_insert_with(|| ed.doc.alloc_id());
-                            SolidOwner::New { id, kv }
+                            ed.doc.copy_owner(&own, id)
                         }
                     };
                 }

@@ -244,7 +244,7 @@ fn plan(now: &Snap, other: &Doc) -> Plan {
                 if now.brush_ents.contains(&eid) {
                     SolidOwner::Entity(eid)
                 } else {
-                    SolidOwner::New { id: eid, kv: other.owner_kv(o).unwrap_or_default() }
+                    SolidOwner::New { id: eid, kv: other.owner_kv(o).unwrap_or_default(), conn: other.owner_conn(o) }
                 }
             }
         };
@@ -531,8 +531,7 @@ pub fn import(world: &mut World, r: ImportReq) -> ActionResult {
                 None => SolidOwner::World,
                 Some(src) => {
                     let id = *owner_ids.entry(src).or_insert_with(|| ed.doc.alloc_id());
-                    let kv = other.owner_kv(owner).unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect();
-                    SolidOwner::New { id, kv }
+                    other.copy_owner(owner, id)
                 }
             };
             solids.push((first, Some(fresh), o));

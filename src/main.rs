@@ -828,7 +828,7 @@ fn check_autosave(world: &mut World) {
             continue;
         }
         let owner = match owner {
-            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default() },
+            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
             o => o.clone(),
         };
         solids.push((id, text, owner));

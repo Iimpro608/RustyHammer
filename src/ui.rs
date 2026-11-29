@@ -95,6 +95,7 @@ impl Tool {
 enum Tab {
     Browser,
     Props,
+    World,
 }
 
 #[derive(Component)]
@@ -208,11 +209,6 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
-    /// The 3D view between the panels as of the last frame, in interface points.
-    pub fn view_area(&self) -> Option<egui::Rect> {
-        self.extra.marks.get("view").copied()
-    }
-
     /// Bookmarks and variants are read again in a couple of frames.
     pub fn refresh_lists(&mut self) {
         self.extra.refresh_in = 2;
@@ -1483,7 +1479,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths, explain): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>),
+    (mut session, paths, explain, mut world_ui): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1994,11 +1990,24 @@ fn ui_system(
 
     // right panel
     let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
-        let cur = if u.tab == Tab::Browser { 0 } else { 1 };
+        let cur = match u.tab {
+            Tab::Browser => 0,
+            Tab::Props => 1,
+            Tab::World => 2,
+        };
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
-        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного")], cur) {
-            u.tab = if k == 0 { Tab::Browser } else { Tab::Props };
+        let was = u.tab;
+        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
+            u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
         }
+        let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
+        if let Some(r) = seg {
+            theme::mark(ui.ctx(), "tab:world", r);
+        }
+        if u.tab == Tab::World && was != Tab::World && !env.game {
+            actions.push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
+        }
+        world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
         if u.tool == Tool::Build {
@@ -2019,6 +2028,7 @@ fn ui_system(
                 &mut actions,
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
+            Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions),
         }
     });
 

@@ -73,6 +73,7 @@ fn handle(line: &str, tx: &mpsc::Sender<Pending>) -> Value {
     if tx.send(Pending { action, reply: Some(rtx) }).is_err() {
         return json!({"id": id, "ok": false, "error": "editor is shutting down"});
     }
+    crate::idle::wake();
     match rrx.recv_timeout(REPLY_TIMEOUT) {
         Ok(Ok(result)) => json!({"id": id, "ok": true, "result": result}),
         Ok(Err(e)) => json!({"id": id, "ok": false, "error": e}),

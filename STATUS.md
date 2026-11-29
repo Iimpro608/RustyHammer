@@ -130,7 +130,17 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
     - #22: «забыть» is an undo step and counts as unsaved (cx22);
     - #23a: parallel ray;
     - #28: a reload resets search results and problem bounds; catalogue requests before the first map answer instead of crashing (cx10).
-  - Still open: #9 (probably covered by QA #4), #17, #18, #19, #20, #21, #23, #24–#27. Also open in #11: an immutable build input and a lock on the recorder, against Hammer or a second editor.
+  - closed on 11-29, second batch:
+    - #9: delete, copy, hide and ground work on a brush selection from the tile, the key and the command palette (cx9);
+    - #17: a structure turned by a free angle replays to the same brush texts, so its name still finds it (cx17);
+    - #19: «моё» comes from the owner records found at open plus what changed this session, so it survives a restart and an undo past the save takes it off (cx19, q10);
+    - #21: the catalogue's «on the map» flags follow placing, deleting and opening another map (cx21);
+    - #24: a move that arrives in the release frame ends the drag where the cursor was let go (cx24);
+    - #25: settings, groups and catalogue preferences are written atomically and report a failed write; take-along from the settings reaches the live selection; a refused group leaves groups alone; bookmarks refresh after any change (cx25);
+    - #26: the context menu opens at the fresh pointer position;
+    - #27: partial results say so, random size keeps the angles, the history counts brushes (cx27).
+  - #20 in part: a still cursor over an unchanged scene reuses its ground hit and hover list. Still synchronous: scatter dabs, ground/align, problem scan, structure adjacency, remesh input, the VMF write, model import on placement.
+  - Still open: #18 (a multi-solid brush entity split on replay), #23 (stale BVH published), the #21 thumbnail decode on the main thread, and in #11 an immutable build input with a lock on the recorder, against Hammer or a second editor.
 
 ## Where to resume
 

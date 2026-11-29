@@ -6,6 +6,7 @@ mod browser;
 pub(crate) mod build;
 pub(crate) mod buildset;
 mod bounds;
+mod starter;
 mod card;
 mod extra;
 pub(crate) mod foliage;
@@ -290,7 +291,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 

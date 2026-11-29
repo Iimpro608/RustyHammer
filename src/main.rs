@@ -41,6 +41,7 @@ mod scene;
 mod settings;
 mod sound;
 mod tagger;
+mod terrain;
 mod texture;
 mod tools;
 mod ui;
@@ -472,6 +473,7 @@ fn main() {
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
+    terrain::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
@@ -716,6 +718,7 @@ fn poll_loader(world: &mut World) {
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);
     brushes::install(world, brush_set);
+    terrain::install(world);
     {
         let mut a = world.resource_mut::<Autosave>();
         a.revision = 0;

@@ -194,6 +194,11 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// The 3D view between the panels as of the last frame, in interface points.
+    pub fn view_area(&self) -> Option<egui::Rect> {
+        self.extra.marks.get("view").copied()
+    }
+
     /// Bookmarks and variants are read again in a couple of frames.
     pub fn refresh_lists(&mut self) {
         self.extra.refresh_in = 2;

@@ -172,6 +172,18 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
         Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
+        Cmd::WorldPanel => {
+            drop(u);
+            let open = {
+                let mut w = world.resource_mut::<crate::world::WorldUi>();
+                w.open = !w.open;
+                w.open
+            };
+            // the panel is about the night: in the flat view it brings the moon, the fog and the sky in
+            if open && !world.resource::<crate::env::EnvState>().game {
+                world.resource_mut::<Actions>().push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
+            }
+        }
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),

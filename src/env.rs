@@ -38,9 +38,13 @@ pub struct EnvState {
     pub sky: bool,
     /// A game-light view is on: night and sky are forced, the two switches are locked.
     pub game: bool,
+    /// «Весь мир» of the «Мир» panel: the whole map in view, without the fog that would hide it.
+    pub no_fog: bool,
     day_clear: Color,
     sky_image: Option<Handle<Image>>,
     sky_error: Option<String>,
+    /// The skyname the sky image was made from; another one (the «Мир» sky picker) makes it anew.
+    sky_name: Option<String>,
     applied: Option<View>,
     pub info: Value,
 }
@@ -51,9 +55,11 @@ impl Default for EnvState {
             night: false,
             sky: false,
             game: false,
+            no_fog: false,
             day_clear: Color::srgb(0.47, 0.52, 0.57),
             sky_image: None,
             sky_error: None,
+            sky_name: None,
             applied: None,
             info: json!({"night": false, "sky": false}),
         }
@@ -73,6 +79,7 @@ struct View {
     game: bool,
     sky: bool,
     moon_shadow: bool,
+    no_fog: bool,
 }
 
 pub fn main_layers() -> RenderLayers {
@@ -150,6 +157,7 @@ fn want(world: &mut World) -> View {
         game,
         sky: has_map && (game || st.sky),
         moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
+        no_fog: st.no_fog,
     }
 }
 
@@ -165,6 +173,13 @@ pub fn sync(world: &mut World) {
         let mut st = world.resource_mut::<EnvState>();
         st.sky_image = None;
         st.sky_error = None;
+    }
+    let sky_name = world.get_resource::<Editor>().and_then(|e| e.doc.world_key("skyname"));
+    if world.resource::<EnvState>().sky_name != sky_name {
+        let mut st = world.resource_mut::<EnvState>();
+        st.sky_image = None;
+        st.sky_error = None;
+        st.sky_name = sky_name;
     }
     world.resource_mut::<EnvState>().game = v.game;
     let params = if v.moon { world.get_resource::<Editor>().map(read_params) } else { None };
@@ -201,7 +216,7 @@ pub fn sync(world: &mut World) {
             info["ambient"] = json!(p.ambient);
             info["moon_shadow"] = json!(v.moon_shadow);
             clear = Color::srgb(0.05, 0.06, 0.08);
-            if let Some((c, start, end, dens)) = p.fog {
+            if let Some((c, start, end, dens)) = p.fog.filter(|_| !v.no_fog) {
                 fog = Some(DistanceFog { color: Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, dens), falloff: FogFalloff::Linear { start, end }, ..default() });
                 clear = Color::srgb(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0);
                 info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});

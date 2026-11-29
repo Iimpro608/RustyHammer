@@ -118,6 +118,8 @@ pub struct Group {
     pub stroke: Option<u64>,
     /// Brush records this step queued for dropping at save.
     pub forget: Vec<String>,
+    /// World keyvalues (the sky): key, before, after.
+    pub world: Vec<(String, Option<String>, Option<String>)>,
 }
 
 #[derive(Resource, Default)]
@@ -466,7 +468,7 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
         h.branch += 1;
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.changes.extend(changes),
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new() }),
         }
     }
     Ok(ids)
@@ -551,9 +553,28 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new() }),
         }
     }
+    Ok(())
+}
+
+/// A world keyvalue (the sky) changed as one undo step.
+pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String) -> Result<(), String> {
+    let before = {
+        let mut ed = world.resource_mut::<Editor>();
+        let before = ed.doc.world_key(key);
+        if before.as_deref() == Some(value.as_str()) {
+            return Ok(());
+        }
+        ed.doc.set_world_key(key, Some(value.clone()))?;
+        ed.revision += 1;
+        before
+    };
+    let mut h = world.resource_mut::<History>();
+    h.redo.clear();
+    h.branch += 1;
+    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))] });
     Ok(())
 }
 
@@ -572,7 +593,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys });
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new() });
         }
     }
 }
@@ -614,6 +635,10 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             let prev = ed.doc.get(c.id).cloned();
             let _ = ed.doc.put(c.id, state);
             ed.retouch(c.id, &prev);
+        }
+        let order: Box<dyn Iterator<Item = &(String, Option<String>, Option<String>)>> = if redo { Box::new(g.world.iter()) } else { Box::new(g.world.iter().rev()) };
+        for (k, before, after) in order {
+            let _ = ed.doc.set_world_key(k, if redo { after.clone() } else { before.clone() });
         }
         let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
         for c in order {

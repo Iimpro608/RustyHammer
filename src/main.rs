@@ -59,6 +59,8 @@ mod tools;
 mod ui;
 mod vfs;
 mod work;
+mod world;
+mod world_ui;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -492,6 +494,7 @@ fn main() {
     eyes::add(&mut app);
     foliage::add(&mut app);
     listen::add(&mut app);
+    world::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);

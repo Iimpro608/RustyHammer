@@ -30,8 +30,11 @@ pub struct Editor {
     pub unrecorded: Option<String>,
     /// Brush records (or rec:hash) to drop from the owner edits on the next save.
     pub forget: Vec<String>,
-    /// Entities the owner edits file holds a record for, as of the last save (edits.py's id map).
+    /// Entities with a record in the owner edits that already had one when the map was opened; a record made
+    /// this session counts through `touched`, so an undo past the save takes the thing back off «моё».
     pub recorded: HashSet<u64>,
+    /// The records found at open; `None` until the first read.
+    pub opened_recorded: Option<HashSet<u64>>,
 }
 
 impl Editor {
@@ -381,6 +384,11 @@ pub fn read_recorded(world: &mut World) {
         .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
         .map(|m| m.keys().filter_map(|k| k.parse().ok()).collect())
         .unwrap_or_default();
+    let ids: HashSet<u64> = {
+        let mut ed = world.resource_mut::<Editor>();
+        let at_open = ed.opened_recorded.get_or_insert_with(|| ids.clone());
+        ids.intersection(at_open).copied().collect()
+    };
     let mine: Vec<(u64, bool)> = {
         let ed = world.resource::<Editor>();
         let all: HashSet<u64> = ed.recorded.union(&ids).copied().collect();

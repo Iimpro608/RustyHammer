@@ -489,6 +489,15 @@ pub enum Action {
         #[serde(default)]
         top: Option<usize>,
     },
+    /// Engine limits: last build (exact) and the document now (estimate); `id` one limit, `open` the window.
+    Limits {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        open: Option<bool>,
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Problems: scans the map; `fix` applies the one-click fix to these ids (only of `kind` if given).
     Problems {
         #[serde(default)]
@@ -558,6 +567,9 @@ pub enum Action {
     /// name / select_named / forget_name (name), move (delta), rotate (deg, pivot), transform (r, t), duplicate
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
+    /// Build modes: op plan (time per mode), start (mode draft/area/full; box, around camera/selection,
+    /// radius, spawn; install; launch), status, cancel, dialog.
+    Compile(crate::buildjob::CompileReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -662,7 +674,7 @@ impl Action {
         "status", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "input",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "input", "limits", "compile",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -670,7 +682,7 @@ impl Action {
             self,
             Action::Status | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
-                | Action::Kit { .. } | Action::Run { name: None }
+                | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
         )
     }
 }
@@ -1243,6 +1255,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Err(e) => Err(e),
         },
         Action::Build { install } => build(world, install),
+        Action::Compile(req) => crate::buildjob::action(world, req),
         Action::List { query, layer, mine, class, model, min, max, selected, limit, expr } => (|| {
             let expr = match expr.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
                 Some(x) => Some(crate::work::parse_expr(x)?),
@@ -1982,6 +1995,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             crate::work::where_find(world, crate::work::WhereQuery { ids, model, class, exact, tag, site, layer, expr }, step, select_all, clear)
         }
         Action::Stats { top } => Ok(crate::work::stats_json(world, top.unwrap_or(50))),
+        Action::Limits { id, open, refresh } => crate::limits::action(world, open, refresh, id),
         Action::Problems { fix, kind } => (|| {
             let kind = match kind {
                 Some(k) => Some(crate::work::Trouble::ALL.into_iter().find(|t| t.code() == k).ok_or_else(|| format!("no kind {k}"))?),

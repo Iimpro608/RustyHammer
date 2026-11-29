@@ -408,7 +408,6 @@ impl Doc {
     }
 
     /// Live brushes with their owners.
-    #[cfg(test)]
     pub fn solids(&self) -> impl Iterator<Item = (u64, &SolidOwner)> {
         self.solids.iter().filter(|(_, s)| s.cur.is_some()).map(|(id, s)| (*id, &s.owner))
     }

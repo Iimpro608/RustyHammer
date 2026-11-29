@@ -1,8 +1,10 @@
 mod actions;
 mod assets;
 mod brush;
+mod bsp;
 mod brushedit;
 mod brushes;
+mod buildjob;
 mod catalog;
 mod cmds;
 mod control;
@@ -13,6 +15,7 @@ mod icons;
 mod input;
 mod kv;
 mod layers;
+mod limits;
 mod log;
 mod material;
 mod minimap;
@@ -423,6 +426,8 @@ fn main() {
         app.add_systems(Update, bench_driver.after(poll_loader));
     } else {
         ui::add(&mut app);
+        limits::add(&mut app);
+        buildjob::add(&mut app);
     }
     app.run();
 }

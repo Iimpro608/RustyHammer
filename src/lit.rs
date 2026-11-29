@@ -994,10 +994,17 @@ fn remove_shadow_lights(world: &mut World) {
 fn shadow_lights(world: &mut World) {
     let (n, _) = quality(world);
     let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
-    let Some(cam) = world.query_filtered::<&GlobalTransform, With<MainCam>>().iter(world).next().map(|t| t.translation()) else { return };
+    let Some((cam, frustum)) = world.query_filtered::<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<MainCam>>().iter(world).next().map(|(t, f)| (t.translation(), *f)) else { return };
+    // a light whose reach misses the view lights nothing on screen, so its shadow slot goes to the next one
     let mut near: Vec<(f32, usize)> = {
         let l = world.resource::<Lit>();
-        l.lights.iter().enumerate().map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i)).filter(|(d, i)| *d < l.lights[*i].reach()).collect()
+        l.lights
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: bv(x.origin).into(), radius: x.reach() }, false))
+            .map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i))
+            .filter(|(d, i)| *d < l.lights[*i].reach())
+            .collect()
     };
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     near.truncate(n);

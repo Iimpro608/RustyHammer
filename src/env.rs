@@ -73,6 +73,8 @@ struct View {
     game: bool,
     sky: bool,
     moon_shadow: bool,
+    /// Средне and below: moon shadows end at 3500 in two cascades, a quarter of the frame cheaper in the forest.
+    moon_short: bool,
 }
 
 pub fn main_layers() -> RenderLayers {
@@ -150,6 +152,7 @@ fn want(world: &mut World) -> View {
         game,
         sky: has_map && (game || st.sky),
         moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
+        moon_short: world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.quality <= 1),
     }
 }
 
@@ -186,7 +189,8 @@ pub fn sync(world: &mut World) {
             let light = DirectionalLight { color: Color::linear_rgb(moon.x, moon.y, moon.z), illuminance: 1.0, shadow_maps_enabled: v.moon_shadow, ..default() };
             let tf = Transform::IDENTITY.looking_to(p.ray, if p.ray.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
             let layers = if v.moon_shadow { RenderLayers::from_layers(&[0, MOON_LAYER]) } else { RenderLayers::layer(MOON_LAYER) };
-            let cascades = CascadeShadowConfigBuilder { num_cascades: 3, first_cascade_far_bound: 900.0, maximum_distance: 7000.0, ..default() }.build();
+            let (nc, first, maxd) = if v.moon_short { (2, 900.0, 3500.0) } else { (3, 900.0, 7000.0) };
+            let cascades = CascadeShadowConfigBuilder { num_cascades: nc, first_cascade_far_bound: first, maximum_distance: maxd, ..default() }.build();
             match keep {
                 Some(e) => {
                     world.entity_mut(e).insert((light, tf, layers, cascades));

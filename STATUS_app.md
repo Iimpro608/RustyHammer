@@ -1,4 +1,4 @@
-# Branch app: status on 2026-11-29 15:05
+# Branch app: status on 2026-11-29 15:50
 
 ## Done (verified through input unless noted)
 - Batch 1 (7943cb9): name Rusty Hammer, exe rusty-hammer.exe, «О программе», data folder %LOCALAPPDATA%/RustyHammer, start screen with recent maps, drag-and-drop, File menu, plain-map lossless save, Save As, unsaved-changes dialog.
@@ -11,12 +11,18 @@
   - Install: `scripts/install.ps1` / `uninstall.ps1`, launcher `src/bin/rusty-hammer-launcher.rs` (installed as RustyHammer.exe). Layout `<target>/versions/<ver-stamp>/` + `current.txt`; a running copy keeps its folder; an old folder in use is kept (rename test), the rest pruned to the last two.
   - QA #5: «Файл → Пересобрать рабочую копию» and the same button under a start-screen error about the working copy; edits.py failure shows its own last line, the full output goes to the log. #26: status-line errors without a Russian wording say «действие не выполнено, подробности в журнале»; a few more wordings. #32: «Как пользоваться» opens by itself only on the very first start. #33: exit and «Сохранить изменения?» questions are modal (backdrop click does nothing, Esc cancels, hotkeys blocked); answers and saves are logged. #36: «Сбросить настройки» with a confirmation, outside the scroll; keeps the tour flag and «не проблема» marks; «Постройка везёт вещи» switch added.
   - Input rig: new step `"close_window"` (the window's close button).
+- Batch 5 (this commit):
+  - Start screen redrawn: emblem and title column with the filled main action (Открыть карту, or the working copy when there are no recent maps), the latest map as a large picture card with «Продолжить · Enter», the rest as a grid of picture cards (name, folder with the end kept, date, counts, «рабочая копия» chip); hover and keyboard selection; right click: Открыть / Показать в папке / Убрать из списка. Arrows move the selection, Enter opens it, the mouse moving onto a card selects it. Empty state: «С чего начать», three steps. Background: the latest map's view blurred and darkened; without maps a faint warm glow. Version and «О программе» in the bottom-left corner. Map pictures are now 960×540.
+  - Loading from the start screen: card with the map picture, «Открываю …», stage, bar (counted stages fill, the rest run back and forth), seconds, the previous finished line. The last stage «Расставляю объекты на сцене» is shown before the main-thread build (1–2 s on big maps) holds the window.
+  - Crash fix: the first catalogue build finishing after the map was closed panicked in `editor::relayer` (no Editor).
+  - Rig: `window_shot` runs while a map loads; `WF_WINDOW=WxH` sets the window size; ArrowLeft/ArrowRight keys.
 
 ## Verified (sandbox install, port 27800, --hidden, shots in scratchpad/app2/shots)
 Installed copy via its launcher on fresh profiles: start screen with emblem (i1), About (i2), first catalogue build from the installed scripts (i3, log shows `versions/…/scripts/wf_export.py`), top bar (i4, i18), recent with picture and date (i5), second launch without help (i6), exit modal (i7, i17), settings reset (i11), catalogue failure with unwritable data folder → Russian text + Повторить → built (i12–i14), rebuild of the working copy from the File menu (i15, i16), install while running ×2, next start runs the new version, uninstall. Embedded icon extracted from the exe resources: scratchpad/app2/exeicon/exe_icon_{16,32,256}_view.png. 40 tests pass.
+Batch 5 (build exe, not the installer): 0/1/6 recent maps at scale 1.0, 1.5 and a 2560×1440 window (m{0,1,6}_{s10,s15,2560}.png), arrows/hover selection (status `selected`), right-click menu and «Убрать из списка» (s6_menu, s6_removed), Enter opens the selected map, loading of a 190 MB map (s7_loading_*, s7_sheet), the catalogue-after-close crash reproduced and gone.
 
 ## Untested
-Taskbar, Alt+Tab and Explorer view of the icon (hidden window; the owner sees it). Native file dialogs, GitHub link click, a real double-click on the shortcut, a console attached from cmd.exe (output went through redirected handles in tests). Shortcuts were written only into sandbox folders.
+Taskbar, Alt+Tab and Explorer view of the icon (hidden window; the owner sees it). Native file dialogs, GitHub link click, a real double-click on the shortcut, a console attached from cmd.exe (output went through redirected handles in tests). Shortcuts were written only into sandbox folders. «Показать в папке» (opens Explorer; not clicked in tests). The frame during the main-thread build itself cannot be shot (the window is held).
 
 ## Not merged into main
 Merge needs the regression scripts in `wfedit/scripts/checks/` run afterwards. Inconsistency left from batch 3: with «Браши мира»/«Вода» off, brushes are invisible but still selectable (brushes.rs, wf-rust's area).

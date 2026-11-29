@@ -25,7 +25,7 @@ try:
         e.settle(10)
     check(e.rect('status:limits') is not None, 'limits chip present')
     # «Простой» shows the light bar only while game light is on
-    check(e.rect('light:mode') is None, 'simple layout, flat light: no light bar')
+    check((e.ui().get('rects') or {}).get('light:mode') is None, 'simple layout, flat light: no light bar until «Свет» is opened')
     e.click('status:limits', frames=8)
     print(e.shot('limits'))
     e.call(cmd='limits', open=False)

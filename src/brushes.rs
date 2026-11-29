@@ -897,9 +897,11 @@ fn refresh_view(world: &mut World) {
         let s = world.resource::<BrushSel>();
         (s.ids.iter().copied().collect::<Vec<u64>>(), s.take_along)
     };
+    // a thing hidden after the list was made stays behind, like one hidden before
     let carried = if world.resource::<BrushSel>().carried_key.as_ref() == Some(&key) {
         let ed = world.resource::<Editor>();
-        world.resource::<BrushSel>().carried.iter().copied().filter(|id| ed.doc.get(*id).is_some()).collect()
+        let hidden = &world.resource::<crate::editor::ViewState>().hidden;
+        world.resource::<BrushSel>().carried.iter().copied().filter(|id| ed.doc.get(*id).is_some() && !hidden.contains(id)).collect()
     } else {
         carried(world)
     };
@@ -1039,9 +1041,10 @@ fn carried(world: &mut World) -> Vec<u64> {
     let Some((lo, hi)) = b.bounds(&s.ids) else { return vec![] };
     let boxes: Vec<([f64; 3], [f64; 3])> = s.ids.iter().filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo, i.geo.hi)).collect();
     let ed = world.resource::<Editor>();
+    let hidden = &world.resource::<crate::editor::ViewState>().hidden;
     let mut out = Vec::new();
     for (id, e) in ed.doc.points() {
-        if GLOBAL_CLASSES.contains(&e.class()) {
+        if GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) {
             continue;
         }
         let Some(o) = e.vec3("origin") else { continue };
@@ -1106,7 +1109,8 @@ fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwn
     }
     let q = src_m3_to_bevy_quat(&m.r);
     let mut ents = Vec::new();
-    for id in &s.carried {
+    let hidden = &world.resource::<crate::editor::ViewState>().hidden;
+    for id in s.carried.iter().filter(|id| !hidden.contains(id)) {
         let Some(e) = ed.doc.get(*id) else { continue };
         let mut e = e.clone();
         let mut tf = editor::ent_transform(&e);

@@ -23,6 +23,8 @@ pub struct Step {
     pub at: Instant,
     /// Document steps done before this one: a hide is undone only when it is the newest thing done.
     undo_len: usize,
+    /// The history branch it was undone on: any new step since then drops its redo.
+    branch: u64,
 }
 
 #[derive(Resource, Default)]
@@ -79,7 +81,7 @@ fn make_step(world: &World, ents: Vec<u64>, brushes: Vec<u64>) -> Step {
         None => Vec::new(),
     };
     let (label, model) = label(world, &ents, brushes.len());
-    Step { seq: 0, label, ents, brushes, boxes, model, at: Instant::now(), undo_len: world.resource::<History>().undo.len() }
+    Step { seq: 0, label, ents, brushes, boxes, model, at: Instant::now(), undo_len: world.resource::<History>().undo.len(), branch: 0 }
 }
 
 fn label(world: &World, ents: &[u64], brushes: usize) -> (String, Option<String>) {
@@ -130,13 +132,20 @@ pub fn undo_redo(world: &mut World, a: &Action) -> Option<ActionResult> {
         Action::Redo => true,
         _ => return None,
     };
-    let n = world.resource::<History>().undo.len();
+    let (n, branch) = {
+        let h = world.resource::<History>();
+        (h.undo.len(), h.branch)
+    };
     let mut s = world.resource_mut::<HideSteps>();
+    if s.redo.last().is_some_and(|t| t.branch != branch) {
+        s.redo.clear();
+    }
     let top = if redo { s.redo.last() } else { s.list.last() };
     if top.is_none_or(|t| t.undo_len != n) {
         return None;
     }
-    let step = if redo { s.redo.pop() } else { s.list.pop() }.unwrap();
+    let mut step = if redo { s.redo.pop() } else { s.list.pop() }.unwrap();
+    step.branch = branch;
     set_hidden(world, &step.ents, &step.brushes, redo);
     let label = format!("Скрыть: {}", step.label);
     let mut s = world.resource_mut::<HideSteps>();

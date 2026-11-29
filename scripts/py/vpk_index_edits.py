@@ -44,11 +44,12 @@ helper = '''class shared_vpks:
         return False
 
     def vpk(self, path):
-        import pickle, tempfile, srctools
+        import pickle, tempfile
+        from importlib.metadata import version
         from srctools.filesys import VPKFileSystem
         path = Path(path)
         st = path.stat()
-        key = (str(path.resolve()).lower(), st.st_size, st.st_mtime_ns, getattr(srctools, '__version__', ''))
+        key = (str(path.resolve()).lower(), st.st_size, st.st_mtime_ns, version('srctools'))
         if key in self._made:
             return self._made[key]
         root = Path(os.environ.get('WF_VPK_CACHE') or Path(tempfile.gettempdir()) / 'wf_vpk_index')

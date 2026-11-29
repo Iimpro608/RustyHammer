@@ -40,7 +40,8 @@ pub struct CardUi {
     new_key: String,
     new_val: String,
     /// Keys over a selection of several: key, the shared value or `None` when they differ, how many have it.
-    multi_kv: Option<(u64, usize, Vec<(String, Option<String>, usize)>)>,
+    /// Shared keys of the selection: revision, the ids they were read from, rows.
+    multi_kv: Option<(u64, Vec<u64>, Vec<(String, Option<String>, usize)>)>,
     multi_edit: HashMap<String, String>,
     nudge: [f32; 3],
     turn: f32,
@@ -706,7 +707,8 @@ fn new_key_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
 /// Keys of several selected things side by side; a value typed here goes to all of them.
 fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, sel: &Selection) {
     let rev = ed.revision;
-    if !matches!(&u.card.multi_kv, Some((r, n, _)) if *r == rev && *n == sel.ids.len()) {
+    let ids: Vec<u64> = sel.ids.iter().copied().collect();
+    if !matches!(&u.card.multi_kv, Some((r, i, _)) if *r == rev && *i == ids) {
         let mut seen: std::collections::BTreeMap<String, (Option<String>, usize, bool)> = Default::default();
         let ents: Vec<&Ent> = sel.ids.iter().filter_map(|id| ed.doc.get(*id)).collect();
         for e in &ents {
@@ -723,7 +725,7 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
             }
         }
         let rows = seen.into_iter().map(|(k, (v, n, same))| (k, if same && n == ents.len() { v } else { None }, n)).collect();
-        u.card.multi_kv = Some((rev, sel.ids.len(), rows));
+        u.card.multi_kv = Some((rev, ids.clone(), rows));
         u.card.multi_edit.clear();
     }
     let total = sel.ids.len();
@@ -753,17 +755,20 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
         }
     });
     new_key_row(ui, u, actions);
+    // the edit goes to the things the rows were read from, even if the selection moved on meanwhile
     if let Some((k, v)) = commit {
         if k == "classname" {
-            actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(v), kv: None });
+            actions.push(Action::Set { ids: Some(ids.clone()), model: None, skin: None, class: Some(v), kv: None });
         } else {
-            set_kv(actions, &[(k.as_str(), v)]);
+            let mut kv = serde_json::Map::new();
+            kv.insert(k, serde_json::Value::String(v));
+            actions.push(Action::Set { ids: Some(ids.clone()), model: None, skin: None, class: None, kv: Some(kv) });
         }
     }
     if let Some(k) = remove {
         let mut kv = serde_json::Map::new();
         kv.insert(k, serde_json::Value::Null);
-        actions.push(Action::Set { ids: None, model: None, skin: None, class: None, kv: Some(kv) });
+        actions.push(Action::Set { ids: Some(ids), model: None, skin: None, class: None, kv: Some(kv) });
     }
 }
 

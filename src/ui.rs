@@ -288,7 +288,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
 }
 
 /// `ui` commands from the control port: panel switches and the stand-in pointer.
-fn ui_requests(mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: ResMut<Settings>, mut problems: ResMut<Problems>, mut script: ResMut<crate::input::Script>) {
+fn ui_requests(sel: Res<Selection>, mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: ResMut<Settings>, mut problems: ResMut<Problems>, mut script: ResMut<crate::input::Script>) {
     for r in std::mem::take(&mut actions.ui_req) {
         if let Some(q) = &r.palette {
             u.extra.palette = Some(extra::Palette { query: q.clone(), fresh: true, ..Default::default() });
@@ -343,7 +343,7 @@ fn ui_requests(mut actions: ResMut<Actions>, mut u: ResMut<UiState>, mut set: Re
             u.hd.debug = b;
         }
         if let Some(b) = r.confirm_delete {
-            u.extra.confirm_delete = b.then_some(0);
+            u.extra.confirm_delete = b.then(|| sel.ids.iter().copied().collect());
         }
         if let Some(s) = &r.source {
             u.browser.source = if s == "map" { browser::Source::Map } else { browser::Source::Catalog };
@@ -2127,7 +2127,7 @@ fn ui_system(
             }),
             "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
             "problems": problems.items.len(),
-            "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete},
+            "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete.as_ref().map(|v| v.len())},
             "tour": u.extra.tour,
             "views": ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots})).collect::<Vec<_>>(),
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),

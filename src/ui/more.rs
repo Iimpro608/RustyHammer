@@ -16,6 +16,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::ToolScatter, "Рассыпать", "Кисть раскладывает деревья, траву, камни"),
             (Cmd::ToolErase, "Стереть", "Кисть убирает вещи выбранных видов"),
             (Cmd::ToolFaces, "Грани", "Материал и текстура граней построек, пипетка"),
+            (Cmd::ToolTerrain, "Рельеф", "Кисть: поднять, опустить, сгладить, выровнять, шум, краска"),
             (Cmd::ToolMeasure, "Линейка", "Расстояние между двумя точками, в метрах"),
             (Cmd::ToolFigure, "Фигура", "Человек в полный рост — для масштаба"),
             (Cmd::ToolMove, "Стрелки", "Двигать только стрелками, без рамки выбора"),
@@ -29,7 +30,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::Align, "По склону", "Наклонить по земле, поворот остаётся"),
             (Cmd::Natural, "Естественно", "Немного разный поворот, размер и наклон"),
             (Cmd::Group, "Группа", "Связать выбранное, чтобы двигалось вместе"),
-            (Cmd::Hide, "Скрыть", "Спрятать выбранное в редакторе"),
+            (Cmd::Hide, "Скрыть", "Убрать с глаз в редакторе; найти — плашка «Скрыто» внизу"),
             (Cmd::ShowAll, "Показать всё", "Вернуть всё скрытое"),
             (Cmd::Where, "Где такие же", "Найти на карте такие же вещи"),
             (Cmd::Checkpoint, "Вариант", "Запомнить всю карту как вариант"),
@@ -39,6 +40,8 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
         "Вид",
         &[
             (Cmd::Night, "Ночь", "Посмотреть карту ночью"),
+            (Cmd::LitGame, "Свет как в игре", "Луна, небо и лампы карты с тенями; ещё раз — ровный свет"),
+            (Cmd::TerrainView, "Рельеф", "Подсветить землю-рельеф и границы его участков"),
             (Cmd::Legend, "Значки", "Что значат значки на карте"),
             (Cmd::ViewTop, "2D сверху", "Окно плана, как в Hammer"),
             (Cmd::Bookmark, "Закладка", "Запомнить, откуда смотрит камера"),
@@ -71,6 +74,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolMeasure => Tool::Measure,
         Cmd::ToolFigure => Tool::Figure,
         Cmd::ToolFaces => Tool::Faces,
+        Cmd::ToolTerrain => Tool::Terrain,
         Cmd::ToolMove => Tool::Move,
         _ => return None,
     })
@@ -83,7 +87,7 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
     let mut open = true;
     let mut run = None;
     let set = &u.icons;
-    let resp = egui::Window::new("Ещё инструменты").id(egui::Id::new("more_tools")).open(&mut open).collapsible(false).resizable(false).default_pos(egui::pos2(100.0, 90.0)).show(ctx, |ui| {
+    let resp = egui::Window::new("Ещё инструменты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("more_tools")).open(&mut open).collapsible(false).resizable(false).default_pos(egui::pos2(100.0, 90.0)).show(ctx, |ui| {
         ui.label(theme::faint("Звёздочка закрепляет инструмент на панели слева"));
         for (title, items) in ITEMS {
             theme::section(ui, title);

@@ -472,7 +472,7 @@ fn queue_thumb(world: &mut World, path: &Path) {
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    world.resource_mut::<Actions>().push_quiet(Action::Shot { path: f, pos: None, ang: None, width: Some(384), height: Some(216) });
+    world.resource_mut::<Actions>().push_quiet(Action::Shot { path: f, pos: None, ang: None, width: Some(960), height: Some(540) });
 }
 
 /// The last view goes into the recent list as a picture, then the map closes.
@@ -518,6 +518,7 @@ pub fn close_map(world: &mut World) {
     world.insert_resource(crate::work::Problems::default());
     world.insert_resource(crate::work::Finder::default());
     world.resource_mut::<crate::editor::ViewState>().hidden.clear();
+    world.insert_resource(crate::hidden::HideSteps::default());
     crate::forget_crash_state();
     *world.resource_mut::<Loaded>() = Loaded { done: true, ..Default::default() };
     world.insert_resource(NoMap);

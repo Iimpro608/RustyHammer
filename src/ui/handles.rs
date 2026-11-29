@@ -5,7 +5,6 @@
 //! part nearest the pointer wins. Positions here are window pixels (logical); egui draws in points, window
 //! pixels divided by the interface scale. Every size is also multiplied by the handle size setting.
 
-
 use std::f32::consts::TAU;
 
 use bevy::prelude::*;
@@ -84,6 +83,9 @@ pub struct Handles {
     pub debug: bool,
     /// Where the last left press in the 3D view landed and which part took it.
     pub last_press: Option<(Vec2, Option<Part>)>,
+    /// When that press was: the second press of a double click belongs to the world, not to handles that
+    /// the first one brought up under it.
+    last_press_at: Option<std::time::Instant>,
 }
 
 impl Handles {
@@ -348,6 +350,10 @@ pub fn update(world: &mut World) {
         if keys.just_pressed(KeyCode::Escape) || buttons.just_pressed(MouseButton::Right) {
             end(world, false);
         } else if !buttons.pressed(MouseButton::Left) {
+            // a move or a modifier change in the release frame is part of the drag: take it before committing
+            if let (Some(r), Some(p)) = (ray, pointer) {
+                drag_to(world, r, p, &keys);
+            }
             end(world, true);
         } else if let (Some(r), Some(p)) = (ray, pointer) {
             drag_to(world, r, p, &keys);
@@ -366,10 +372,25 @@ pub fn update(world: &mut World) {
         (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k),
         _ => None,
     };
-    let hover = match (&s, pointer, over_ui) {
+    let mut hover = match (&s, pointer, over_ui) {
         (Some(s), Some(p), false) => hit(s, p, k),
         _ => None,
     };
+    // An arrow drawn across the selected thing gives way to the thing: a press on its body drags it over
+    // the ground. The outer part of the arrow, by the tip, stays the arrow.
+    if let (Some(part @ (Part::X | Part::Y | Part::Z)), Some(s), Some(p), Some(r)) = (hover, &s, pointer, ray) {
+        let i = AXES.iter().position(|a| *a == part).unwrap();
+        if let Some(t) = s.tips[i] {
+            let along = (p - s.centre).dot(t - s.centre) / (t - s.centre).length_squared().max(1.0);
+            let by_tip = along > 0.72 || p.distance(t) <= TIP_GRAB * k;
+            if !by_tip && crate::brushes::handle_pivot(world).is_none() {
+                let under = overlay::candidates(world, p, Some(r)).first().copied();
+                if under.is_some_and(|id| world.resource::<Selection>().ids.contains(&id)) {
+                    hover = None;
+                }
+            }
+        }
+    }
     {
         let mut u = world.resource_mut::<UiState>();
         u.hd.shape = s;
@@ -377,29 +398,18 @@ pub fn update(world: &mut World) {
     }
 
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
+        let now = std::time::Instant::now();
         if let Some(p) = pointer {
-            world.resource_mut::<UiState>().hd.last_press = Some((p, hover));
-        }
-        // an arrow shaft drawn across the selected thing's own body: the press grabs the body, only
-        // the end of the arrow still takes the axis
-        let shaft_over_body = match (hover, pointer, ray, &world.resource::<UiState>().hd.shape) {
-            (Some(part @ (Part::X | Part::Y | Part::Z)), Some(p), Some(r), Some(s)) => {
-                let i = AXES.iter().position(|a| *a == part).unwrap();
-                let near_tip = s.tips[i].is_some_and(|t| p.distance(t) <= TIP_GRAB * k);
-                if near_tip {
-                    None
-                } else {
-                    editor::cast(world, r.origin, *r.direction, &Default::default(), true)
-                        .and_then(|h| h.id)
-                        .filter(|id| world.resource::<Selection>().ids.contains(id))
-                }
+            let mut u = world.resource_mut::<UiState>();
+            let second = u.hd.last_press.zip(u.hd.last_press_at).is_some_and(|((q, part), t)| part.is_none() && q.distance(p) < 8.0 && t.elapsed().as_secs_f32() < 0.5);
+            if second {
+                hover = None;
+                u.hd.hover = None;
             }
-            _ => None,
-        };
-        if let (Some(id), Some(p)) = (shaft_over_body, pointer) {
-            world.resource_mut::<UiState>().hd.press = Some((p, id));
-            world.resource_mut::<UiState>().hd.last_press = Some((p, Some(Part::Body)));
-        } else if let (Some(part), Some(r)) = (hover, ray) {
+            u.hd.last_press = Some((p, hover));
+            u.hd.last_press_at = Some(now);
+        }
+        if let (Some(part), Some(r)) = (hover, ray) {
             start(world, part, r, None);
             world.resource_mut::<UiState>().press = None;
             return;
@@ -420,8 +430,12 @@ pub fn update(world: &mut World) {
         return;
     }
     // the press became a drag: the thing under it moves, with the rest of the selection if it was part of it
-    world.resource_mut::<UiState>().hd.press = None;
-    world.resource_mut::<UiState>().press = None;
+    {
+        let mut u = world.resource_mut::<UiState>();
+        u.hd.press = None;
+        u.press = None;
+        u.overlay.pick = None;
+    }
     let selected = world.resource::<Selection>().ids.contains(&id);
     let ids: Vec<u64> = if selected { world.resource::<Selection>().ids.iter().copied().collect() } else { vec![id] };
     if !selected {
@@ -470,6 +484,8 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>) {
     u.drag = Some(false);
     u.hd.hover = None;
     u.hd.drag = Some(d);
+    // a drag means the choice is made
+    u.overlay.pick = None;
 }
 
 fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) {
@@ -681,7 +697,7 @@ pub fn paint(ctx: &egui::Context, h: &Handles, zoom: f32, view: egui::Rect) {
         _ => {}
     }
     // the ring can be wider than the view; the panels stay on top of it
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("wf_handles"))).with_clip_rect(view);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("wf_handles"))).with_clip_rect(view);
     let pt = |p: Vec2| egui::pos2(p.x / zoom, p.y / zoom);
     let active = h.drag.as_ref().map(|d| d.part).or(h.hover);
     let shadow = Color32::from_black_alpha(150);

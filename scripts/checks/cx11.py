@@ -1,4 +1,4 @@
-"""Codex #11: no save while a build of the working copy runs (it would race the build on the file and the owner
+"""Review #11: no save while a build of the working copy runs (it would race the build on the file and the owner
 edits); after the build, the edit still waits and saves. Real input: F9 → full → «Собрать», edit, Ctrl+S, cancel."""
 import os, sys, time
 sys.path.insert(0, os.path.dirname(__file__))

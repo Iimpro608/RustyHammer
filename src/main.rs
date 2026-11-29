@@ -21,6 +21,8 @@ mod control;
 mod doc;
 mod editor;
 mod faces;
+mod ground;
+mod hidden;
 mod env;
 mod eyes;
 mod listen;
@@ -42,6 +44,8 @@ mod scene;
 mod settings;
 mod sound;
 mod tagger;
+mod terrain;
+mod sculpt;
 mod texture;
 mod tools;
 mod ui;
@@ -117,6 +121,8 @@ pub struct Loader {
     result: Arc<Mutex<Option<anyhow::Result<Scene>>>>,
     pub started: Instant,
     first: bool,
+    /// Frames since the scene was read; the build after them holds the window for a moment.
+    placing: u8,
 }
 
 #[derive(Resource, Default)]
@@ -450,12 +456,17 @@ fn main() {
             primary_window: Some(Window {
                 title: app::NAME.into(),
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
-                resolution: match std::env::var("WF_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
-                    Some(f) => {
-                        let f = f.clamp(0.5, 3.0);
-                        bevy::window::WindowResolution::new((1600.0 * f) as u32, (900.0 * f) as u32).with_scale_factor_override(f)
+                // WF_WINDOW=2560x1440 sets the window size in pixels for the same kind of check
+                resolution: {
+                    let (w, h) = std::env::var("WF_WINDOW").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))).unwrap_or((1600, 900));
+                    match std::env::var("WF_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
+                        Some(f) => {
+                            let f = f.clamp(0.5, 3.0);
+                            let px = |v: u32| if std::env::var_os("WF_WINDOW").is_some() { v } else { (v as f32 * f) as u32 };
+                            bevy::window::WindowResolution::new(px(w), px(h)).with_scale_factor_override(f)
+                        }
+                        None => (w, h).into(),
                     }
-                    None => (1600u32, 900u32).into(),
                 },
                 present_mode: PresentMode::AutoVsync,
                 visible: !hidden,
@@ -475,6 +486,8 @@ fn main() {
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
+    terrain::add(&mut app);
+    sculpt::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
@@ -504,11 +517,13 @@ fn main() {
         .init_resource::<Selection>()
         .init_resource::<History>()
         .init_resource::<ViewState>()
+        .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
         .init_resource::<work::Problems>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Last, settings::limit)
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
@@ -588,13 +603,13 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
             *result.lock().unwrap() = Some(r);
         });
     }
-    Loader { map: vmf.display().to_string(), prog, result, started, first }
+    Loader { map: vmf.display().to_string(), prog, result, started, first, placing: 0 }
 }
 
 impl Loader {
     /// Nothing to load: the start screen.
     fn idle() -> Loader {
-        Loader { map: String::new(), prog: Arc::new(Mutex::new(scene::Progress::default())), result: Arc::new(Mutex::new(None)), started: Instant::now(), first: true }
+        Loader { map: String::new(), prog: Arc::new(Mutex::new(scene::Progress::default())), result: Arc::new(Mutex::new(None)), started: Instant::now(), first: true, placing: 0 }
     }
 }
 
@@ -660,6 +675,17 @@ fn poll_loader(world: &mut World) {
     if world.resource::<Loaded>().done {
         return;
     }
+    // one frame with the last stage named, so the loading screen does not freeze on «Готово»
+    let ready = world.resource::<Loader>().result.lock().unwrap().as_ref().is_some_and(|r| r.is_ok());
+    if ready && world.resource::<Loader>().placing < 3 {
+        let mut l = world.resource_mut::<Loader>();
+        l.placing += 1;
+        let mut g = l.prog.lock().unwrap();
+        g.stage = "Расставляю объекты на сцене".into();
+        g.done = 0;
+        g.total = 0;
+        return;
+    }
     let Some(r) = world.resource::<Loader>().result.lock().unwrap().take() else { return };
     let (started, first) = {
         let l = world.resource::<Loader>();
@@ -716,15 +742,18 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new() });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(work::Finder::default());
     world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
+    world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
+    editor::read_recorded(world);
     editor::spawn_all(world);
     brushes::install(world, brush_set);
+    terrain::install(world);
     {
         let mut a = world.resource_mut::<Autosave>();
         a.revision = 0;
@@ -831,7 +860,7 @@ fn check_autosave(world: &mut World) {
             continue;
         }
         let owner = match owner {
-            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default() },
+            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
             o => o.clone(),
         };
         solids.push((id, text, owner));
@@ -870,7 +899,7 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
         }
         return;
     }
-    let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
+    let map_models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
     world.resource_mut::<Catalog>().poll_export(&map_models);
     if world.resource::<Catalog>().ready() {
         *logged = None;

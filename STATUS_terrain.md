@@ -1,0 +1,51 @@
+# Terrain and water branch (`terrain`): status
+
+## Item 0: «На землю» / «По склону» (done, 2026-11-29)
+- Cause: the probe started at the top of the thing's box and took the first hit down, entities included. From the
+  top of a tree it met neighbouring crowns (trees jumped 300-860 units up); a crate under a roof met the roof;
+  brush selections probed from 320 units above their bottom.
+- Fix (`src/ground.rs`, used by `editor::ground_origin`, `tools::align_to_ground`, `Brushes::ground_z`): probe down
+  from base + min(half height, 96); trees/plants and markers never carry things; a base sunk into a hill comes up
+  (first surface above within the thing's height is terrain); nothing below keeps the height; footprint samples
+  take the highest surface no more than the lift above the centre.
+- Sweep over every 40th prop_static (port `ground`, setup only): 110 of 225 landed >24 units off the ground before, 5 after
+  (a stone in a cliff, a candle on a table, a vine on a wall, a big rock and a cypress resting on the highest point of their footprint).
+- Check `scripts/checks/g0.py` (terlib sandbox, port 27860): hump, buried barrel, steep slope beside trees, tree among
+  trees, room under a roof, nothing below, По склону via Ctrl+K. Passes at WF_SCALE 1.0 and 1.5 (TER_SCALE=1.5).
+- `list` entities now carry `box` (Source-space pick box) for checks.
+
+## Item 1: «Что это?» and the «Рельеф» view (done, 2026-11-29)
+- `src/terrain.rs`: every displaced side as a patch grid (built in parallel after `brushes::install`), its own ray pick,
+  and the «Рельеф» view: one translucent tint mesh per 4096 cell (colour per patch, lifted 1.5 units), patch borders as
+  gizmo lines within 6000 units of the camera.
+- `src/ui/terrain.rs`: the surface under the cursor when no thing is there: «Рельеф · <материал>», «Вода», «Блок · <материал>»,
+  as a label next to the cursor; `ui` reports `surface`, `surface_label`, `terrain_view`. Status-line text for terrain now
+  starts with «Рельеф».
+- Command `view.terrain` «Показать рельеф» (Ctrl+K, «Ещё» → Вид → Рельеф). New icons (vector placeholders):
+  `kind_terrain`, `kind_water`, `kind_block`, `view_terrain`.
+- Check `scripts/checks/t1.py` (input: cursor moves, rest, click, Ctrl+K): passes at 1.0 and 1.5.
+
+## Item 2: the «Рельеф» brush and disp_edit (editor done; Python waiting for wf-rust, 2026-11-29)
+- Tool «Рельеф» (`src/sculpt.rs`, `src/ui/terrain.rs`, icon `tool_terrain`): Поднять, Опустить, Сгладить, Выровнять,
+  Шум, Краска (towards «a» or «b» of the patch's blend, names shown). Wheel: radius ×1.15; Shift+wheel: strength ±5.
+  Ring at r and r/2 draped on the ground. A stroke is one undo step; «вещи идут за землёй» (on) moves point things
+  standing on the changed ground in the same step.
+- Which ground: floors (normal z ≥ 0.5) joined to the hit patch by shared borders inside the circle; walls and cave
+  ceilings stop the walk; a vertex under another floor of the same surface (hill over a cave mouth) is left alone.
+- Seams: border vertices at one spot (XY 0.05, Z 16) take one height; a finer border vertex inside a coarser edge
+  is put back on that edge (T-junction), around the touched patches only. Gaps the generator left (up to ~15 units)
+  are closed only where a stroke reaches.
+- Writing: only the changed tokens of the touched rows, in the generator's format (distances 3 decimals, normals 6,
+  alphas 2); untouched brushes byte for byte.
+- disp_edit (`scripts/py/disp_edit_owner_edits.py`, `scripts/py/disp_edit_edits.py` patch the two Python files):
+  one record per sculpted brush, each side by material + plane, the generator's dispinfo fingerprint `base` and the
+  owner's full dispinfo. Replay splices it when the fingerprint matches; otherwise stale ('changed', 'power',
+  'missing'), the record and its text kept, `force` on a side applies it (same power). Shaped back to the base: the
+  side and then the record are dropped. Other disp changes keep the warning («Рельеф изменён не только кистью»).
+  The editor lists such a record as «рельеф не наложен: …», without «применить» (stale_apply refuses it).
+- Checks: `t2.py` (plateau strokes, undo, paint, follow, save; cave-mouth stroke), `t2t.py` (made map, 64 against 32
+  spacing: T-junctions stay on the edge), `t2s.py` (stale record in the problems), `rt.py <tools dir>` (round trip
+  on the patched copies), `cut.py` (vbsp++ of a cut: sculpted, pristine and the T-junction map compile, no
+  displacement errors, no leak). t2/t2t/t2s pass at 1.0 and 1.5; rt passes on the patched copies.
+- Limits: raise speed is 6×strength units/s (default 210/s); «применить всё равно» from the editor is not there yet
+  (force is a field of the record).

@@ -95,7 +95,8 @@ try:
         e.inp({'move': p}, frames=3)
         under = e.ui()['hover_ids'][:3]
         print(f'  {p}: part {part}, under {under}')
-        if part == 'z' and under[:1] == [PROP] and best is None:
+        # the shaft's middle over the body no longer counts as the arrow (only near its tip): any body point on it
+        if under[:1] == [PROP] and best is None:
             best = p
     e.call(cmd='select', ids=[PROP]); e.settle(6)
     check(best is not None, '#7 found a point on the Z shaft over the body')

@@ -5,6 +5,8 @@ mod bsp;
 mod lightcheck;
 mod lit;
 mod litbake;
+mod litcheck;
+mod litglow;
 mod brushedit;
 mod brushes;
 mod catalog;
@@ -404,6 +406,8 @@ fn main() {
     embedded_asset!(app, "wf.wgsl");
     embedded_asset!(app, "wf_prepass.wgsl");
     lit::add(&mut app);
+    litcheck::add(&mut app);
+    litglow::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);

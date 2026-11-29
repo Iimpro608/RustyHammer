@@ -65,12 +65,24 @@ impl Mode {
 /// Shadowed lights near the camera and the moon's shadow, by quality step.
 pub const QUALITY: [(&str, usize, bool); 4] = [("без теней", 0, false), ("низкое", 0, true), ("среднее", 4, true), ("высокое", 12, true)];
 
-struct SkyGrid {
+pub struct SkyGrid {
     x0: f32,
     z0: f32,
     w: usize,
     h: usize,
     top: Vec<f32>,
+}
+
+impl SkyGrid {
+    /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`.
+    pub fn open(&self, p: Vec3) -> f32 {
+        let gx = ((p.x - self.x0) / SKY_CELL).floor();
+        let gz = ((p.z - self.z0) / SKY_CELL).floor();
+        if gx < 0.0 || gz < 0.0 || gx >= self.w as f32 || gz >= self.h as f32 {
+            return 1.0;
+        }
+        if p.y < self.top[gz as usize * self.w + gx as usize] - 24.0 { 0.0 } else { 1.0 }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -107,7 +119,7 @@ pub struct Lit {
     mat_names: HashMap<AssetId<WfMaterial>, String>,
     pub lights: Vec<DocLight>,
     pub sun: Option<litbake::DocSun>,
-    sky: Option<Arc<SkyGrid>>,
+    pub sky: Option<Arc<SkyGrid>>,
     sky_job: Option<Mutex<mpsc::Receiver<SkyGrid>>>,
     buffer_rev: Option<u64>,
     buffer_dirty: bool,
@@ -115,6 +127,11 @@ pub struct Lit {
     prop_tags: HashMap<u64, u32>,
     pub records: Vec<f32>,
     pub loaded_at: Option<Instant>,
+    /// HDR exposure the engine's auto exposure would settle on, and its allowed range.
+    pub exposure: f32,
+    exposure_range: (f32, f32),
+    exposure_aim: f32,
+    exposure_probe: Option<(Vec3, Instant)>,
 }
 
 impl Default for Lit {
@@ -148,12 +165,72 @@ impl Default for Lit {
             prop_tags: HashMap::new(),
             records: Vec::new(),
             loaded_at: None,
+            exposure: 1.0,
+            exposure_range: TONEMAP_DEFAULT,
+            exposure_aim: 1.0,
+            exposure_probe: None,
         }
     }
 }
 
 #[derive(Component)]
 struct ShadowLight(usize);
+
+/// mat_autoexposure_min / max when no env_tonemap_controller input changes them.
+const TONEMAP_DEFAULT: (f32, f32) = (0.5, 2.0);
+
+/// Auto exposure range set through the map's env_tonemap_controller inputs (SetAutoExposureMin/Max).
+fn tonemap_range(doc: &crate::doc::Doc) -> (f32, f32) {
+    let names: Vec<String> = doc
+        .points()
+        .filter(|(_, e)| e.class().eq_ignore_ascii_case("env_tonemap_controller"))
+        .filter_map(|(_, e)| e.get("targetname").map(|s| s.to_ascii_lowercase()))
+        .collect();
+    let (mut lo, mut hi) = TONEMAP_DEFAULT;
+    for (_, e) in doc.points() {
+        for line in e.subs.lines() {
+            // "OnMapSpawn" "target,input,parameter,delay,times"
+            let Some(v) = line.trim().rsplit('"').nth(1) else { continue };
+            let f: Vec<&str> = v.split(',').collect();
+            if f.len() < 3 || !names.contains(&f[0].trim().to_ascii_lowercase()) {
+                continue;
+            }
+            let Ok(x) = f[2].trim().parse::<f32>() else { continue };
+            if f[1].eq_ignore_ascii_case("SetAutoExposureMin") {
+                lo = x;
+            } else if f[1].eq_ignore_ascii_case("SetAutoExposureMax") {
+                hi = x;
+            }
+        }
+    }
+    (lo, hi.max(lo))
+}
+
+/// Exposure from the light on a player at the camera: the frame's middle grey is mostly what lights the eye.
+fn tonemap(world: &mut World) {
+    let Some(cam) = world.query_filtered::<&GlobalTransform, With<MainCam>>().iter(world).next().map(|t| t.translation()) else { return };
+    let dt = world.resource::<Time>().delta_secs().min(0.25);
+    let again = world.resource::<Lit>().exposure_probe.is_none_or(|(p, t)| p.distance(cam) > 32.0 || t.elapsed() > Duration::from_secs(1));
+    if again {
+        let s = crate::litcheck::Sampler::new(world.resource::<Lit>(), world.resource::<crate::editor::Editor>());
+        let mut l = world.resource_mut::<Lit>();
+        l.exposure_probe = Some((cam, Instant::now()));
+        if let Some(s) = s {
+            // Source aims the frame's 60th-percentile pixel at about 0.6; with surfaces near 0.3 albedo that is 2 / light
+            let level = s.player(cam - Vec3::Y * 36.0).unwrap_or(0.0);
+            let (lo, hi) = l.exposure_range;
+            l.exposure_aim = (2.0 / level.max(1e-4)).clamp(lo, hi);
+        }
+    }
+    let mut l = world.resource_mut::<Lit>();
+    // the engine adapts at about one stop a second
+    let (cur, aim) = (l.exposure.max(1e-3).log2(), l.exposure_aim.max(1e-3).log2());
+    let step = (aim - cur).clamp(-dt, dt);
+    let next = 2f32.powf(cur + step);
+    if (next - l.exposure).abs() > 0.005 {
+        l.exposure = next;
+    }
+}
 
 pub fn add(app: &mut App) {
     app.init_resource::<Lit>()
@@ -165,7 +242,13 @@ pub fn add(app: &mut App) {
 }
 
 /// The light switch over the bottom of the 3D view, with the light-level legend when the overlay is on.
-fn bar(mut contexts: bevy_egui::EguiContexts, mut lit: ResMut<Lit>, mut icons: Local<Option<crate::icons::IconSet>>, ed: Option<Res<crate::editor::Editor>>) -> Result {
+fn bar(
+    mut contexts: bevy_egui::EguiContexts,
+    mut lit: ResMut<Lit>,
+    mut check: ResMut<crate::litcheck::Check>,
+    mut icons: Local<Option<crate::icons::IconSet>>,
+    ed: Option<Res<crate::editor::Editor>>,
+) -> Result {
     use crate::icons::Icon;
     use crate::ui::theme;
     use bevy_egui::egui;
@@ -219,6 +302,11 @@ fn bar(mut contexts: bevy_egui::EguiContexts, mut lit: ResMut<Lit>, mut icons: L
                             }
                         });
                         theme::mark(ui.ctx(), "light:quality", r.response.rect);
+                        let r = theme::icon_button(ui, set, Icon::Search, "Проверка света: щуп, самые тёмные места, источники, которые ничего не освещают", check.open, true);
+                        theme::mark(ui.ctx(), "light:check", r.rect);
+                        if r.clicked() {
+                            check.open = !check.open;
+                        }
                     }
                 });
                 let st = status(&lit);
@@ -363,6 +451,7 @@ fn drive(world: &mut World) {
         cut_meshes(world, Duration::from_millis(40));
     }
     shadow_lights(world);
+    tonemap(world);
     camera_flag(world);
 }
 
@@ -395,7 +484,14 @@ pub fn set_mode(world: &mut World, m: Mode) {
             start_bake(world);
         }
     }
-    world.resource_mut::<Lit>().buffer_dirty = true;
+    {
+        let mut l = world.resource_mut::<Lit>();
+        l.buffer_dirty = true;
+        // start where the engine would have settled instead of fading in
+        l.exposure_probe = None;
+        l.exposure = l.exposure_range.1;
+        l.exposure_aim = l.exposure;
+    }
     camera_flag(world);
     sky_level(world);
 }
@@ -537,8 +633,9 @@ fn get_fn(e: &crate::doc::Ent) -> impl Fn(&str) -> Option<String> + '_ {
 
 fn rebuild_buffer(world: &mut World) {
     let t = Instant::now();
-    let (lights, sun) = {
+    let (lights, sun, range) = {
         let ed = world.resource::<crate::editor::Editor>();
+        let range = tonemap_range(&ed.doc);
         let mut lights = Vec::new();
         let mut sun = None;
         for (id, e) in ed.doc.points() {
@@ -549,8 +646,9 @@ fn rebuild_buffer(world: &mut World) {
                 lights.push(l);
             }
         }
-        (lights, sun)
+        (lights, sun, range)
     };
+    world.resource_mut::<Lit>().exposure_range = range;
     let mut buf = vec![0.0f32; HEADER];
     // world lights for the fast view
     let lights_off = buf.len();
@@ -880,9 +978,9 @@ fn shadow_lights(world: &mut World) {
 }
 
 fn camera_flag(world: &mut World) {
-    let (mode, overlay, hatch) = {
+    let (mode, overlay, hatch, exposure) = {
         let l = world.resource::<Lit>();
-        (l.mode, l.overlay, l.hatch)
+        (l.mode, l.overlay, l.hatch, l.exposure)
     };
     // shot cameras see what the main view sees
     let cams: Vec<Entity> = world.query_filtered::<Entity, Or<(With<MainCam>, With<crate::actions::ShotCam>)>>().iter(world).collect();
@@ -891,7 +989,7 @@ fn camera_flag(world: &mut World) {
             world.entity_mut(c).remove::<AmbientLight>();
         } else {
             let a = AmbientLight {
-                color: Color::linear_rgba(mode.code(), if std::env::var_os("WF_LIGHT_DEBUG_COLORS").is_some() { 2.0 } else if overlay { 1.0 } else { 0.0 }, if hatch { 1.0 } else { 0.0 }, -1.0),
+                color: Color::linear_rgba(mode.code(), if std::env::var_os("WF_LIGHT_DEBUG_COLORS").is_some() { 2.0 } else if overlay { 1.0 } else { 0.0 }, if hatch { -exposure } else { exposure }, -1.0),
                 brightness: 1.0,
                 ..default()
             };

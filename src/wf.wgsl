@@ -234,7 +234,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     var light = vec3<f32>(0.38 + 0.14 * sky + 0.62 * max(dot(n, normalize(SUN)), 0.0));
     var out = vec4<f32>(c.rgb * light, c.a);
     if (flag < -0.5 && flag > -1.5) {
-        // game light (lit.rs): r = mode (baked 1, fast 2), g = light-level overlay, b = hatch what the build lacks
+        // game light (lit.rs): r = mode (baked 1, fast 2), g = light-level overlay,
+        // b = HDR exposure, negative to hatch what the build lacks
         let mode = lights.ambient_color.r;
         let wp = in.world_position.xyz;
         let ns = vec3<f32>(n.x, -n.z, n.y);
@@ -261,12 +262,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         if (!baked) {
             light = fast_light(wp, n, ns, in.position, view_z);
         }
-        var rgb = c.rgb * light;
+        let eb = lights.ambient_color.b;
+        let hatch = eb < 0.0;
+        let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
+        var rgb = c.rgb * light * expo;
         if (lights.ambient_color.g > 0.5) {
             // light level overlay: the light that falls on the surface, albedo left out
             rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
         }
-        if (mode > 0.5 && mode < 1.5 && !baked && lights.ambient_color.b > 0.5) {
+        if (mode > 0.5 && mode < 1.5 && !baked && hatch) {
             // not in the last build: faint diagonal hatching in world space
             let s = fract((wp.x + wp.y + wp.z) / 48.0);
             rgb = mix(rgb, vec3<f32>(0.55, 0.25, 0.65) * max(dot(rgb, vec3<f32>(0.33)), 0.04), select(0.0, 0.35, s < 0.5));

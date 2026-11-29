@@ -89,3 +89,14 @@ QA #9 (one undo step per keystroke in card fields), #10 (dirty flag and «Моё
 - A fallback worktree `tools/map-editor/wfedit-noux` (1636145 + the QA #3/#4 commit, without ux) was built for comparison only and is not installed. It can be removed with `git worktree remove`.
 - `app` 7943cb9 is not merged. It renames the exe to rusty-hammer.exe, moves the data folder to %LOCALAPPDATA%/RustyHammer and adds the start screen. That is too large for the last window; merge it next session and run the regressions afterwards.
 - `build` and `light` have no commits beyond main.
+
+## Final decision (06:29)
+
+- **Installed exe:** `target/release/wfedit.exe` (06:19:45) is built from d334873, which is main with ux merged up to 7872884, including the hd fix 30e4515. The commit after it, 726abb7, only adds this file.
+- **Not merged, for next session:**
+  - ux 5d34d86 (QA #6: body drag follows a flat plane);
+  - build 1f8bcb6 + 4ba351e (limits panel, build modes; the dialog defaults to install);
+  - light d40920b + 611f584 (game-light view);
+  - app 7943cb9 + 9739df8.
+  
+  Each one needs the regression scripts run after it is merged.

@@ -140,6 +140,12 @@ pub fn busy() -> bool {
     BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Any build of the working copy still running, mode build or the older plain one.
+pub fn running(world: &World) -> bool {
+    world.get_resource::<BuildUi>().is_some_and(|b| b.job.as_ref().is_some_and(|j| j.running()))
+        || world.get_resource::<Actions>().is_some_and(|a| a.build.as_ref().is_some_and(|b| !b.proc.done()))
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<BuildUi>().add_systems(Update, (open_requests, after_finish)).add_systems(EguiPrimaryContextPass, windows);
 }

@@ -500,6 +500,8 @@ fn main() {
         .init_resource::<Selection>()
         .init_resource::<History>()
         .init_resource::<ViewState>()
+        .init_resource::<work::Finder>()
+        .init_resource::<work::Problems>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
@@ -710,9 +712,11 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new() });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
+    world.insert_resource(work::Finder::default());
+    world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);

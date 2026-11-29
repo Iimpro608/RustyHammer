@@ -2044,6 +2044,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let fol = !v.layers_off.contains(&Layer::Trees) || !v.layers_off.contains(&Layer::Plants);
             Ok(json!({"foliage": fol, "foliage_distance": v.foliage_distance, "snap": v.snap, "grid": v.grid, "angle_snap": v.angle_snap}))
         }
+        Action::Catalog { .. } | Action::Favorite { .. } if !world.contains_resource::<Catalog>() => Err("the catalogue is not loaded yet: it comes with the first map".into()),
         Action::Catalog { query, cat, pack, show_hidden, limit, offset } => {
             let c = world.resource::<Catalog>();
             if !c.ready() {
@@ -2349,6 +2350,11 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
             edit_vmf.display()
         ));
     }
+    // the build reads the working copy and records the owner edits itself: a save in the middle would
+    // hand it another revision and race it on the same owner_edits.json
+    if crate::buildjob::running(world) {
+        return Err("идёт сборка: сохранить можно, когда она закончится".into());
+    }
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
@@ -2635,6 +2641,10 @@ pub fn run_actions(world: &mut World) {
             return;
         }
         let p = world.resource_mut::<Actions>().queue.pop_front().unwrap();
+        if world.resource::<crate::Cli>().offscreen && matches!(p.action, Action::Input { .. } | Action::Ui(_) | Action::Explain { .. }) {
+            finish(world, p, Err("no window in this mode: input, ui and explain need the editor window".into()));
+            continue;
+        }
         if front {
             if let Some(e) = failed {
                 // the start screen has a window to look at and click on

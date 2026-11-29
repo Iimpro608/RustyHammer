@@ -1,0 +1,842 @@
+//! «Что тяжёлое»: what makes the map heavy, from the last compiled BSP traced back to the document,
+//! with the hot faces drawn over the 3D view.
+
+pub mod fix;
+pub mod heavy;
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
+
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::doc::SolidOwner;
+use crate::editor::Editor;
+use crate::limits::fmt_n;
+use crate::scene::to_bevy;
+use crate::ui::theme;
+use heavy::{Piece, Report};
+
+/// What a row is measured by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Measure {
+    Seams,
+    Faces,
+    Brushes,
+    Planes,
+}
+
+impl Measure {
+    pub const ALL: [Measure; 4] = [Measure::Seams, Measure::Faces, Measure::Brushes, Measure::Planes];
+    pub fn code(self) -> &'static str {
+        match self {
+            Measure::Seams => "tj",
+            Measure::Faces => "faces",
+            Measure::Brushes => "brushes",
+            Measure::Planes => "planes",
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Measure::Seams => "Швы",
+            Measure::Faces => "Грани",
+            Measure::Brushes => "Браши",
+            Measure::Planes => "Плоскости",
+        }
+    }
+    fn limit(self) -> f64 {
+        match self {
+            Measure::Seams | Measure::Faces | Measure::Brushes | Measure::Planes => 65_536.0,
+        }
+    }
+    fn what(self) -> &'static str {
+        match self {
+            Measure::Seams => "Где угол одного браша касается ребра другого, компилятор латает щель: всю грань режет на треугольники. Чем больше таких касаний на грани, тем дороже. Предел — 65 536; сверх него в игре видны щели.",
+            Measure::Faces => "Видимые грани после резки. Каждая грань — отдельный кусок освещения и отрисовки.",
+            Measure::Brushes => "Браши документа. Мировые (не func_detail) ещё и режут дерево видимости.",
+            Measure::Planes => "Разные плоскости сторон. Косые и повёрнутые браши дают новые.",
+        }
+    }
+    fn of(self, p: &Piece) -> f64 {
+        match self {
+            Measure::Seams => p.cost.tj,
+            Measure::Faces => p.cost.faces,
+            Measure::Brushes => p.cost.brushes as f64,
+            Measure::Planes => p.cost.planes as f64,
+        }
+    }
+    fn parse(s: &str) -> Option<Measure> {
+        Measure::ALL.into_iter().find(|m| m.code() == s)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Things,
+    Materials,
+}
+
+/// A row as the window and the control port show it.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub title: String,
+    pub sub: String,
+    pub piece: usize,
+}
+
+#[derive(Resource)]
+pub struct OptState {
+    pub open: bool,
+    pub measure: Measure,
+    pub view: View,
+    pub heat: bool,
+    pub report: Option<Arc<Report>>,
+    pub rows: Vec<Row>,
+    pub mrows: Vec<Row>,
+    pub error: Option<String>,
+    pub bsp_when: Option<SystemTime>,
+    job: Option<Arc<Mutex<Option<Result<Report, String>>>>>,
+    job_started: Option<Instant>,
+    pub busy: bool,
+    pub shown: Option<(bool, usize)>,
+    fly: Option<(heavy::V3, heavy::V3)>,
+    heat_built: Option<(usize, Option<(bool, usize)>)>,
+    heat_ents: Vec<Entity>,
+    heat_mat: Option<Handle<StandardMaterial>>,
+    want: bool,
+    pub fix: Option<fix::Fix>,
+    fix_cmd: Option<FixCmd>,
+    /// Pieces already made separate models since the last read of the build.
+    pub done: Vec<usize>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FixCmd {
+    Check,
+    Apply,
+}
+
+impl Default for OptState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            measure: Measure::Seams,
+            view: View::Things,
+            heat: true,
+            report: None,
+            rows: Vec::new(),
+            mrows: Vec::new(),
+            error: None,
+            bsp_when: None,
+            job: None,
+            job_started: None,
+            busy: false,
+            shown: None,
+            fly: None,
+            heat_built: None,
+            heat_ents: Vec::new(),
+            heat_mat: None,
+            want: false,
+            fix: None,
+            fix_cmd: None,
+            done: Vec::new(),
+            note: None,
+        }
+    }
+}
+
+fn open_cell() -> &'static Mutex<bool> {
+    static C: OnceLock<Mutex<bool>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(false))
+}
+
+/// Opens the window (from «Ещё», the limits window or the command palette).
+pub fn open_window() {
+    *open_cell().lock().unwrap() = true;
+}
+
+pub fn add(app: &mut App) {
+    app.init_resource::<OptState>().add_systems(Update, drive).add_systems(EguiPrimaryContextPass, window_system);
+}
+
+fn bsp_path(world: &World) -> std::path::PathBuf {
+    crate::limits::out_dir(&world.resource::<crate::AppPaths>().0).join(format!("{}.bsp", crate::limits::TEST_NAME))
+}
+
+fn solids_of(ed: &Editor) -> Vec<heavy::SolidIn> {
+    let doc = &ed.doc;
+    let class_of = |o: &SolidOwner| -> (u64, String) {
+        match o {
+            SolidOwner::World => (0, "worldspawn".into()),
+            SolidOwner::Entity(id) => (*id, doc.get(*id).map(|e| e.class().to_string()).unwrap_or_default()),
+            SolidOwner::New { id, kv, .. } => (*id, kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.clone()).unwrap_or_default()),
+        }
+    };
+    doc.solids()
+        .filter_map(|(id, o)| {
+            let text = doc.solid(id)?.to_string();
+            let (owner, class) = class_of(o);
+            Some(heavy::SolidIn { id, owner, class, text })
+        })
+        .collect()
+}
+
+/// Starts reading the last build in the background.
+fn start(world: &mut World) {
+    if world.resource::<OptState>().job.is_some() {
+        return;
+    }
+    let Some(ed) = world.get_resource::<Editor>() else {
+        world.resource_mut::<OptState>().error = Some("карта ещё не открыта".into());
+        return;
+    };
+    let solids = solids_of(ed);
+    let path = bsp_path(world);
+    let when = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let slot = Arc::new(Mutex::new(None));
+    let s2 = slot.clone();
+    let spawned = std::thread::Builder::new().name("wfedit-heavy".into()).spawn(move || {
+        let r = crate::bsp::Bsp::read(&path).and_then(|b| heavy::read_faces(&b)).map(|f| heavy::analyse(f, &solids));
+        *s2.lock().unwrap() = Some(r);
+    });
+    let mut st = world.resource_mut::<OptState>();
+    if spawned.is_ok() {
+        st.job = Some(slot);
+        st.job_started = Some(Instant::now());
+        st.busy = true;
+        st.bsp_when = when;
+        st.error = None;
+    }
+}
+
+fn finish(world: &mut World) {
+    let Some(job) = world.resource::<OptState>().job.clone() else { return };
+    let Some(r) = job.lock().unwrap().take() else { return };
+    let places = places(world);
+    let mut st = world.resource_mut::<OptState>();
+    st.job = None;
+    st.busy = false;
+    match r {
+        Ok(rep) => {
+            crate::wlog!(
+                "что тяжёлое: {} граней, швы {} (без граней {}), прослежено до брашей {:.0}, кусков {}, за {:.1} с",
+                rep.faces,
+                rep.tj_lump,
+                rep.tj_orphan,
+                rep.tj_faces as f64 - rep.tj_untraced,
+                rep.pieces.len(),
+                st.job_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0)
+            );
+            st.rows = rep.pieces.iter().enumerate().map(|(i, p)| Row { title: title(p), sub: sub(p, &places), piece: i }).collect();
+            st.mrows = rep.materials.iter().enumerate().map(|(i, p)| Row { title: p.mats.first().map(|m| m.0.clone()).unwrap_or_default(), sub: format!("{} · {}", mat_words(p.mats.first().map(|m| m.0.as_str()).unwrap_or("")), names_faces(p.cost.faces)), piece: i }).collect();
+            st.report = Some(Arc::new(rep));
+            st.heat_built = None;
+            st.shown = None;
+            st.fix = None;
+            st.done.clear();
+            st.note = None;
+        }
+        Err(e) => {
+            crate::wlog!("что тяжёлое: {e}");
+            st.error = Some(e);
+        }
+    }
+}
+
+fn names_faces(n: f64) -> String {
+    crate::names::count(n.round() as usize, "грань", "грани", "граней")
+}
+
+fn places(world: &World) -> Vec<(String, [f32; 2])> {
+    world
+        .get_resource::<crate::Places>()
+        .map(|p| p.0.iter().map(|(k, at, _)| (crate::place_label(k).to_string(), [at[0], at[1]])).collect())
+        .unwrap_or_default()
+}
+
+/// A plain word for what a material looks like.
+pub fn mat_words(m: &str) -> &'static str {
+    let m = m.to_ascii_lowercase();
+    let has = |w: &[&str]| w.iter().any(|x| m.contains(x));
+    if has(&["beam"]) {
+        "балки"
+    } else if has(&["shingle", "roof", "thatch"]) {
+        "кровля"
+    } else if has(&["water"]) {
+        "вода"
+    } else if has(&["brick"]) {
+        "кирпич"
+    } else if has(&["metal"]) {
+        "металл"
+    } else if has(&["wood", "plank", "board"]) {
+        "дерево"
+    } else if has(&["plaster", "marketwall", "concrete"]) {
+        "штукатурка"
+    } else if has(&["rock", "cliff", "cave"]) {
+        "скала"
+    } else if has(&["stone", "cble", "cobble", "castle", "wall"]) {
+        "камень"
+    } else if has(&["field", "grass", "dirt", "ground", "mud", "sand"]) {
+        "земля"
+    } else {
+        "разное"
+    }
+}
+
+fn title(p: &Piece) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for (m, _) in p.mats.iter().take(4) {
+        let w = mat_words(m);
+        if !words.contains(&w) && words.len() < 2 {
+            words.push(w);
+        }
+    }
+    let what = if words.is_empty() { "служебные браши".to_string() } else { words.join(", ") };
+    let head = if p.kind == "area" {
+        "Часть большого"
+    } else if p.world * 2 > p.cost.brushes {
+        "Мировые браши"
+    } else if p.cost.brushes >= 8 {
+        "Постройка"
+    } else {
+        "Браши"
+    };
+    format!("{head}: {what}")
+}
+
+fn sub(p: &Piece, places: &[(String, [f32; 2])]) -> String {
+    let c = [(p.lo[0] + p.hi[0]) * 0.5, (p.lo[1] + p.hi[1]) * 0.5];
+    let near = places
+        .iter()
+        .map(|(n, at)| (n, ((at[0] as f64 - c[0]).powi(2) + (at[1] as f64 - c[1]).powi(2)).sqrt()))
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    // 1 unit = 1.905 cm
+    let place = match near {
+        Some((n, d)) if d < 6000.0 => format!("у «{n}», {} м", (d * 0.01905).round()),
+        _ => format!("x {} y {}", fmt_n(c[0]), fmt_n(c[1])),
+    };
+    let mut s = format!("{} · {place}", crate::names::count(p.cost.brushes, "браш", "браша", "брашей"));
+    if p.same > 0 {
+        s += &format!(" · ещё {} таких же", p.same);
+    }
+    if p.world > 0 && p.world * 2 <= p.cost.brushes {
+        s += &format!(" · мировых {}", p.world);
+    }
+    s
+}
+
+fn drive(world: &mut World) {
+    if std::mem::take(&mut *open_cell().lock().unwrap()) {
+        world.resource_mut::<OptState>().open = true;
+    }
+    let (open, have, busy, want) = {
+        let st = world.resource::<OptState>();
+        (st.open, st.report.is_some(), st.job.is_some(), st.want)
+    };
+    if open && !busy && (!have && world.resource::<OptState>().error.is_none() || want) && world.contains_resource::<Editor>() {
+        world.resource_mut::<OptState>().want = false;
+        start(world);
+    }
+    finish(world);
+    run_fix(world);
+    if let Some((lo, hi)) = world.resource_mut::<OptState>().fly.take() {
+        let _ = focus_box(world, lo, hi);
+    }
+    heat(world);
+}
+
+fn run_fix(world: &mut World) {
+    let Some(mut f) = world.resource_mut::<OptState>().fix.take() else { return };
+    fix::poll(&mut f);
+    let cmd = world.resource_mut::<OptState>().fix_cmd.take();
+    let mut keep = true;
+    match cmd {
+        Some(FixCmd::Check) if f.checking().is_none() => {
+            if let Err(e) = fix::start_check(world, &mut f) {
+                f.checked = Some(Err(e));
+            }
+        }
+        Some(FixCmd::Apply) if f.checking().is_none() => match fix::apply(world, &f.ids) {
+            Ok(n) => {
+                crate::wlog!("отдельной моделью: {n} брашей");
+                let mut st = world.resource_mut::<OptState>();
+                st.done.push(f.piece);
+                st.note = Some(format!(
+                    "Сделано: {} теперь отдельная модель. Отменить — Ctrl+Z. Новые цифры будут после сборки.",
+                    crate::names::count(n, "браш", "браша", "брашей")
+                ));
+                keep = false;
+            }
+            Err(e) => f.checked = Some(Err(e)),
+        },
+        _ => {}
+    }
+    if keep {
+        world.resource_mut::<OptState>().fix = Some(f);
+    }
+}
+
+/// Camera on a box of the map, looking down at it from the current side.
+fn focus_box(world: &mut World, lo: heavy::V3, hi: heavy::V3) -> Result<Value, String> {
+    let a = Vec3::from_array(to_bevy(lo));
+    let b = Vec3::from_array(to_bevy(hi));
+    let (l, h) = (a.min(b), a.max(b));
+    let c = (l + h) * 0.5;
+    let r = ((h - l).length() * 0.5).max(64.0);
+    let (cam, tf) = crate::actions::main_cam_pub(world).ok_or("no camera")?;
+    let mut dir = tf.forward().as_vec3();
+    if dir.y > -0.35 {
+        dir = Vec3::new(dir.x, 0.0, dir.z).normalize_or(Vec3::NEG_Z) * 0.85 + Vec3::new(0.0, -0.53, 0.0);
+        dir = dir.normalize();
+    }
+    let eye = c - dir * (r * 2.2);
+    let mut tf2 = tf;
+    let pitch = -dir.y.asin().to_degrees();
+    let yaw = (-dir.z).atan2(dir.x).to_degrees();
+    world.resource_scope(|_, mut ctl: Mut<crate::CamCtl>| crate::place_camera(&mut tf2, &mut ctl, eye, pitch, yaw));
+    world.entity_mut(cam).insert(tf2);
+    Ok(json!({"eye": crate::scene::to_source(eye)}))
+}
+
+/// Lift of the heat faces off the surface they cover, units.
+const HEAT_LIFT: f32 = 0.6;
+
+#[derive(Component)]
+pub struct HeatFace;
+
+fn heat_color(t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0).sqrt();
+    [1.0, 0.86 - 0.7 * t, 0.25 - 0.15 * t, 0.42 + 0.33 * t]
+}
+
+fn heat(world: &mut World) {
+    let (on, key) = {
+        let st = world.resource::<OptState>();
+        let on = st.open && st.heat && st.report.is_some();
+        (on, st.report.as_ref().map(|r| (Arc::as_ptr(r) as usize, st.shown)))
+    };
+    let built = world.resource::<OptState>().heat_built;
+    if on && built == key {
+        return;
+    }
+    if !on && built.is_none() && world.resource::<OptState>().heat_ents.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut world.resource_mut::<OptState>().heat_ents);
+    for e in old {
+        if let Ok(e) = world.get_entity_mut(e) {
+            e.despawn();
+        }
+    }
+    world.resource_mut::<OptState>().heat_built = None;
+    if !on {
+        return;
+    }
+    let Some(rep) = world.resource::<OptState>().report.clone() else { return };
+    let shown = world.resource::<OptState>().shown;
+    let mut mark = vec![false; rep.bsp.faces.len()];
+    if let Some((mat, i)) = shown {
+        let list = if mat { rep.materials.get(i) } else { rep.pieces.get(i) };
+        for &f in list.map(|p| p.faces.as_slice()).unwrap_or(&[]) {
+            mark[f as usize] = true;
+        }
+    }
+    let mut cells: std::collections::HashMap<(i32, i32), crate::scene::Acc> = std::collections::HashMap::new();
+    for (fi, f) in rep.bsp.faces.iter().enumerate() {
+        if f.tj == 0 || f.pts.len() < 3 {
+            continue;
+        }
+        let p0 = [f.pts[0][0] as f64, f.pts[0][1] as f64, f.pts[0][2] as f64];
+        let acc = cells.entry(crate::scene::cell_of(p0)).or_default();
+        let base = acc.pos.len() as u32;
+        let mut col = heat_color(rep.heat[fi]);
+        // the shown thing stays bright, the rest of the map fades
+        if shown.is_some() && !mark[fi] {
+            col[3] *= 0.35;
+        }
+        let nb = to_bevy([f.n[0] as f64, f.n[1] as f64, f.n[2] as f64]);
+        for p in &f.pts {
+            let q = [p[0] + f.n[0] * HEAT_LIFT, p[1] + f.n[1] * HEAT_LIFT, p[2] + f.n[2] * HEAT_LIFT];
+            acc.pos.push(to_bevy([q[0] as f64, q[1] as f64, q[2] as f64]));
+            acc.nrm.push(nb);
+            acc.uv.push([0.0, 0.0]);
+            acc.col.push(col);
+        }
+        for k in 1..f.pts.len() as u32 - 1 {
+            acc.idx.extend_from_slice(&[base, base + k, base + k + 1]);
+        }
+    }
+    let mat = match world.resource::<OptState>().heat_mat.clone() {
+        Some(m) => m,
+        None => {
+            let m = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+                base_color: Color::WHITE,
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            world.resource_mut::<OptState>().heat_mat = Some(m.clone());
+            m
+        }
+    };
+    let mut ents = Vec::new();
+    for (_, acc) in cells {
+        let (mesh, aabb) = crate::render::make_world_mesh(acc.into_mesh(true));
+        let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        ents.push(world.spawn((Mesh3d(h), MeshMaterial3d(mat.clone()), Transform::IDENTITY, aabb, HeatFace)).id());
+    }
+    let mut st = world.resource_mut::<OptState>();
+    st.heat_ents = ents;
+    st.heat_built = key;
+}
+
+fn ago_ru(t: Option<SystemTime>) -> String {
+    let Some(d) = t.and_then(|w| w.elapsed().ok()) else { return String::new() };
+    let m = d.as_secs() / 60;
+    if m < 1 {
+        "только что".into()
+    } else if m < 60 {
+        format!("{m} мин назад")
+    } else if m < 48 * 60 {
+        format!("{} ч назад", m / 60)
+    } else {
+        format!("{} дн назад", m / 60 / 24)
+    }
+}
+
+/// The lump value of the last build for a measure.
+fn total(rep: &Report, m: Measure, ed_brushes: usize) -> f64 {
+    match m {
+        Measure::Seams => rep.tj_lump as f64,
+        Measure::Faces => rep.faces as f64,
+        Measure::Brushes => ed_brushes as f64,
+        Measure::Planes => rep.pieces.iter().map(|p| p.cost.planes as f64).sum(),
+    }
+}
+
+fn show(st: &mut OptState, actions: &mut crate::actions::Actions, material: bool, i: usize) {
+    let Some(rep) = st.report.clone() else { return };
+    let Some(p) = (if material { rep.materials.get(i) } else { rep.pieces.get(i) }) else { return };
+    st.shown = Some((material, i));
+    st.fly = Some((p.lo, p.hi));
+    if !p.solids.is_empty() {
+        if let Ok(a) = serde_json::from_value::<crate::actions::Action>(json!({"cmd": "brush", "op": "select", "ids": p.solids})) {
+            actions.push(a);
+        }
+    }
+}
+
+/// What «Облегчить» offers for a row: the change, the expected gain, the check build and its numbers.
+/// `cmd`: Some(None) closes the panel.
+fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, cmd: &mut Option<Option<FixCmd>>) {
+    ui.add_space(6.0);
+    let fr = egui::Frame::new().fill(theme::BG).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new("Сделать отдельной моделью").size(14.5).color(theme::TEXT));
+        ui.label(
+            egui::RichText::new(
+                "Эти браши станут отдельной моделью (func_brush). Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
+                 Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Если в игре на стыках внутри постройки заметны искры — отмените.",
+            )
+            .size(12.5)
+            .color(theme::TEXT_DIM),
+        );
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(format!("Ожидается: швов примерно −{} · переедет {}", fmt_n(f.est), crate::names::count(f.ids.len(), "браш", "браша", "брашей"))).size(13.5).color(theme::ACCENT));
+        let leaked = matches!(&f.checked, Some(Ok(c)) if c.leaked);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let busy = f.checking().is_some();
+            let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new("Проверить сборкой").size(13.5)).min_size(egui::vec2(150.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:fix:check", b.rect);
+            if b.on_hover_text("Собрать карту до и после во временной папке и сравнить. Около полуминуты; карта не меняется").clicked() {
+                *cmd = Some(Some(FixCmd::Check));
+            }
+            let b = ui.add_enabled(!busy && !leaked && !f.ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(110.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:fix:apply", b.rect);
+            if b.on_hover_text("Одним шагом; Ctrl+Z вернёт как было").clicked() {
+                *cmd = Some(Some(FixCmd::Apply));
+            }
+            let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:fix:cancel", b.rect);
+            if b.clicked() {
+                *cmd = Some(None);
+            }
+        });
+        if let Some(s) = f.checking() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::dim(format!("Проверяю сборкой: карта до и после, {s:.0} с…")));
+            });
+        }
+        match &f.checked {
+            Some(Ok(c)) => {
+                ui.add_space(4.0);
+                egui::Grid::new("opt_fix_res").num_columns(4).spacing(egui::vec2(18.0, 4.0)).show(ui, |ui| {
+                    for h in ["", "сейчас", "после", ""] {
+                        ui.label(theme::faint(h));
+                    }
+                    ui.end_row();
+                    for (k, name) in fix::SHOWN {
+                        let (b, a) = (c.before.get(k).copied().unwrap_or(0.0), c.after.get(k).copied().unwrap_or(0.0));
+                        let d = a - b;
+                        let col = if d == 0.0 { theme::TEXT_FAINT } else if d < 0.0 { theme::AXIS[1] } else { theme::WARN };
+                        ui.label(egui::RichText::new(name).size(13.0));
+                        ui.label(egui::RichText::new(fmt_n(b)).size(13.0));
+                        ui.label(egui::RichText::new(fmt_n(a)).size(13.0));
+                        ui.label(egui::RichText::new(if d == 0.0 { "—".into() } else { format!("{}{}", if d > 0.0 { "+" } else { "−" }, fmt_n(d.abs())) }).size(13.0).color(col));
+                        ui.end_row();
+                    }
+                });
+                if c.leaked {
+                    ui.colored_label(theme::ERROR, "С этой правкой карта протекает наружу — применять нельзя.");
+                } else {
+                    ui.label(theme::faint(format!("Проверено сборкой за {:.0} с, утечек нет.", c.sec)));
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::WARN, format!("Проверка не удалась: {e}"));
+            }
+            None => {}
+        }
+    });
+    theme::mark(ui.ctx(), "opt:fix:panel", fr.response.rect);
+    // brought into view when it opens and when the check result arrives
+    let key = egui::Id::new("opt_fix_seen");
+    let now = (f.piece, f.checked.is_some());
+    if ui.ctx().data(|d| d.get_temp::<(usize, bool)>(key)) != Some(now) {
+        ui.scroll_to_rect(fr.response.rect, None);
+        ui.ctx().data_mut(|d| d.insert_temp(key, now));
+    }
+}
+
+fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actions: ResMut<crate::actions::Actions>, ed: Option<Res<Editor>>) -> Result {
+    if !st.open {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    let mut open = st.open;
+    let brushes = ed.as_ref().map(|e| e.doc.solids().count()).unwrap_or(0);
+    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
+        let st = &mut *st;
+        ui.horizontal_wrapped(|ui| {
+            let txt = if st.busy {
+                "Читаю последнюю сборку…".to_string()
+            } else if st.report.is_some() {
+                format!("По последней сборке {}", ago_ru(st.bsp_when))
+            } else {
+                "Сборки ещё нет".to_string()
+            };
+            ui.label(theme::dim(txt));
+            let r = ui.add_enabled(!st.busy, egui::Button::new("Обновить")).on_hover_text("Прочитать последнюю собранную карту заново");
+            theme::mark(ui.ctx(), "opt:refresh", r.rect);
+            if r.clicked() {
+                st.want = true;
+            }
+        });
+        if let Some(e) = &st.error {
+            ui.colored_label(theme::WARN, format!("Не прочитать сборку: {e}. Собери карту («Собрать»), потом «Обновить»."));
+        }
+        let Some(rep) = st.report.clone() else { return };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for m in Measure::ALL {
+                let on = st.measure == m;
+                let r = ui.add(egui::Button::new(egui::RichText::new(m.title()).size(14.0)).selected(on).min_size(egui::vec2(96.0, 30.0)));
+                theme::mark(ui.ctx(), format!("opt:measure:{}", m.code()), r.rect);
+                if r.clicked() {
+                    st.measure = m;
+                }
+            }
+        });
+        let m = st.measure;
+        let tot = total(&rep, m, brushes);
+        let frac = (tot / m.limit()) as f32;
+        let col = if frac > 1.0 { theme::ERROR } else if frac >= 0.8 { theme::WARN } else { theme::AXIS[1] };
+        ui.add(egui::ProgressBar::new(frac.min(1.0)).fill(col).desired_height(10.0));
+        ui.label(egui::RichText::new(format!("{}: {} из {} ({:.0} %)", m.title(), fmt_n(tot), fmt_n(m.limit()), frac * 100.0)).size(14.0).color(col));
+        ui.label(egui::RichText::new(m.what()).size(12.5).color(theme::TEXT_DIM));
+        if m == Measure::Seams && rep.tj_orphan > 0 {
+            ui.label(egui::RichText::new(format!("Из них {} ({:.0} %) — заплатки, которые компилятор оставил без граней. Правкой карты их не убрать.", fmt_n(rep.tj_orphan as f64), rep.tj_orphan as f64 / m.limit() * 100.0)).size(12.5).color(theme::TEXT_FAINT));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (v, name) in [(View::Things, "Что на карте"), (View::Materials, "Материалы")] {
+                let r = ui.add(egui::Button::new(name).selected(st.view == v).min_size(egui::vec2(120.0, 26.0)));
+                theme::mark(ui.ctx(), format!("opt:view:{}", if v == View::Things { "things" } else { "materials" }), r.rect);
+                if r.clicked() {
+                    st.view = v;
+                }
+            }
+            let r = ui.checkbox(&mut st.heat, "Подсветить на виде");
+            theme::mark(ui.ctx(), "opt:heat", r.rect);
+        });
+        theme::rule(ui);
+        let mats = st.view == View::Materials;
+        if mats && matches!(m, Measure::Brushes | Measure::Planes) {
+            ui.label(theme::faint("По материалам — только швы и грани."));
+        }
+        let mut order: Vec<usize> = (0..if mats { st.mrows.len() } else { st.rows.len() }).collect();
+        let val = |i: usize| -> f64 {
+            let r = if mats { &st.mrows[i] } else { &st.rows[i] };
+            let p = if mats { &rep.materials[r.piece] } else { &rep.pieces[r.piece] };
+            m.of(p)
+        };
+        order.sort_by(|a, b| val(*b).total_cmp(&val(*a)));
+        let mut click = None;
+        let mut fix_open: Option<(usize, bool)> = None;
+        let mut fix_cmd: Option<Option<FixCmd>> = None;
+        if let Some(n) = &st.note {
+            ui.label(egui::RichText::new(n).size(13.0).color(theme::AXIS[1]));
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (k, &i) in order.iter().take(40).enumerate() {
+                let v = val(i);
+                if v <= 0.0 {
+                    break;
+                }
+                let r = if mats { &st.mrows[i] } else { &st.rows[i] };
+                let shown = st.shown == Some((mats, r.piece));
+                let fr = egui::Frame::new().fill(if shown { theme::ACCENT_BG } else { theme::SURFACE }).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("{}.", k + 1)).size(14.0).color(theme::TEXT_FAINT));
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(&r.title).size(14.5).color(theme::TEXT));
+                            ui.label(egui::RichText::new(&r.sub).size(12.0).color(theme::TEXT_DIM));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
+                            theme::mark(ui.ctx(), format!("opt:show:{k}"), b.rect);
+                            if b.on_hover_text("Перелететь туда и выделить").clicked() {
+                                click = Some(r.piece);
+                            }
+                            let p = &rep.pieces[r.piece];
+                            let can = !mats && m == Measure::Seams && p.world < p.solids.len() && !st.done.contains(&r.piece);
+                            if can {
+                                let on = st.fix.as_ref().is_some_and(|f| f.piece == r.piece);
+                                let b = ui.add(egui::Button::new(egui::RichText::new("Облегчить").size(13.5)).selected(on).min_size(egui::vec2(100.0, 30.0)));
+                                theme::mark(ui.ctx(), format!("opt:fix:{k}"), b.rect);
+                                if b.on_hover_text("Как убрать эти швы из предела").clicked() {
+                                    fix_open = Some((r.piece, !on));
+                                }
+                            } else if st.done.contains(&r.piece) {
+                                ui.label(egui::RichText::new("сделано").size(13.0).color(theme::AXIS[1]));
+                            }
+                            ui.label(egui::RichText::new(format!("{} · {:.1} %", fmt_n(v), v / m.limit() * 100.0)).size(14.0).color(theme::ACCENT));
+                        });
+                    });
+                    if let Some(f) = st.fix.as_ref().filter(|f| f.piece == r.piece && !mats) {
+                        fix_panel(ui, f, &mut fix_cmd);
+                    }
+                });
+                theme::mark(ui.ctx(), format!("opt:row:{k}"), fr.response.rect);
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(i) = click {
+            show(st, &mut actions, mats, i);
+        }
+        match fix_open {
+            Some((i, true)) => {
+                let ids = ed.as_ref().map(|e| fix::movable(&e.doc, &rep.pieces[i].solids)).unwrap_or_default();
+                st.fix = Some(fix::Fix::new(i, ids, rep.pieces[i].cost.tj));
+                st.note = None;
+            }
+            Some((_, false)) => st.fix = None,
+            None => {}
+        }
+        match fix_cmd {
+            Some(None) => st.fix = None,
+            Some(c) => st.fix_cmd = c,
+            None => {}
+        }
+    });
+    if let Some(r) = resp {
+        theme::mark(&ctx, "opt:win", r.response.rect);
+    }
+    st.open = open;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- control port
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OptReq {
+    /// heavy or wait: the report (`measure`, `view`, `top`).
+    pub op: String,
+    #[serde(default)]
+    pub open: Option<bool>,
+    #[serde(default)]
+    pub refresh: bool,
+    #[serde(default)]
+    pub measure: Option<String>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub top: Option<usize>,
+    #[serde(default)]
+    pub heat: Option<bool>,
+}
+
+fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
+    json!({
+        "piece": r.piece, "title": r.title, "sub": r.sub, "kind": p.kind, "value": m.of(p),
+        "tj": (p.cost.tj * 10.0).round() / 10.0, "faces": p.cost.faces.round(), "brushes": p.cost.brushes, "sides": p.cost.sides, "planes": p.cost.planes,
+        "world": p.world, "same": p.same, "lo": p.lo, "hi": p.hi, "mats": p.mats.iter().take(4).collect::<Vec<_>>(),
+        "solids": p.solids.len(), "hot_faces": p.faces.len(),
+    })
+}
+
+pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
+    {
+        let mut st = world.resource_mut::<OptState>();
+        if let Some(o) = req.open {
+            st.open = o;
+        }
+        if let Some(h) = req.heat {
+            st.heat = h;
+        }
+        if let Some(m) = req.measure.as_deref() {
+            st.measure = Measure::parse(m).ok_or_else(|| format!("measure: tj, faces, brushes or planes, not {m}"))?;
+        }
+        match req.view.as_deref() {
+            Some("things") => st.view = View::Things,
+            Some("materials") => st.view = View::Materials,
+            Some(v) => return Err(format!("view: things or materials, not {v}")),
+            None => {}
+        }
+        if req.refresh {
+            st.want = true;
+        }
+    }
+    let st = world.resource::<OptState>();
+    let busy = st.job.is_some() || st.want;
+    match req.op.as_str() {
+        "heavy" | "wait" => {
+            let Some(rep) = st.report.clone() else {
+                return Ok(json!({"busy": busy, "error": st.error, "open": st.open}));
+            };
+            let m = st.measure;
+            let mats = st.view == View::Materials;
+            let rows = if mats { &st.mrows } else { &st.rows };
+            let list = |r: &Row| if mats { &rep.materials[r.piece] } else { &rep.pieces[r.piece] };
+            let mut order: Vec<&Row> = rows.iter().collect();
+            order.sort_by(|a, b| m.of(list(b)).total_cmp(&m.of(list(a))));
+            Ok(json!({
+                "busy": busy, "open": st.open, "heat": st.heat, "heat_meshes": st.heat_ents.len(), "measure": m.code(), "view": if mats { "materials" } else { "things" },
+                "tj_lump": rep.tj_lump, "tj_orphan": rep.tj_orphan, "tj_faces": rep.tj_faces, "tj_untraced": rep.tj_untraced.round(), "faces": rep.faces, "solids": rep.solids,
+                "shown": st.shown.map(|(m, i)| json!({"materials": m, "piece": i})),
+                "fix": st.fix.as_ref().map(|f| f.json()), "done": st.done, "note": st.note,
+                "rows": order.iter().take(req.top.unwrap_or(10)).map(|r| piece_json(list(r), r, m)).collect::<Vec<_>>(),
+            }))
+        }
+        o => Err(format!("op: heavy or wait, not {o}")),
+    }
+}

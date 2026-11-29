@@ -100,7 +100,7 @@ const fn tm(id: &'static str, group: Group, cmd: Cmd, icon: Icon, label: &'stati
 pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush, kind: Kind) -> Option<&'static str> {
     match tool {
         Tool::Build => Some(kind.code()),
-        Tool::Terrain => Some(if brush == crate::sculpt::Brush::Paint { "paint" } else { "sculpt" }),
+        Tool::Terrain => Some(if matches!(brush, crate::sculpt::Brush::Paint | crate::sculpt::Brush::Auto) { "paint" } else { "sculpt" }),
         _ => None,
     }
 }
@@ -109,8 +109,8 @@ pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush, kind: Kind) -> Option<
 pub fn apply_mode(u: &mut super::UiState, mode: &str) {
     use crate::sculpt::Brush;
     match (&u.tool, mode) {
-        (Tool::Terrain, "paint") => u.terrain.brush = Brush::Paint,
-        (Tool::Terrain, "sculpt") if u.terrain.brush == Brush::Paint => u.terrain.brush = Brush::Raise,
+        (Tool::Terrain, "paint") if u.terrain.brush != Brush::Auto => u.terrain.brush = Brush::Paint,
+        (Tool::Terrain, "sculpt") if matches!(u.terrain.brush, Brush::Paint | Brush::Auto) => u.terrain.brush = Brush::Raise,
         _ => {}
     }
 }
@@ -232,6 +232,11 @@ impl Groups {
             run.push(d.cmd);
             self.mode_req = d.mode;
         }
+    }
+
+    /// The row of the tool in hand, as the ui report's `tool_row`.
+    pub fn held_row(&self) -> Option<&'static str> {
+        self.held_id
     }
 
     /// The row on screen: the open one, or «Свет» while the light bar has to stay.

@@ -18,6 +18,7 @@ mod reshape;
 mod brushes;
 mod build;
 mod buildjob;
+mod lessons;
 mod catalog;
 mod content;
 mod kit;
@@ -517,6 +518,7 @@ fn main() {
     brushes::add(&mut app);
     faces::add(&mut app);
     build::add(&mut app);
+    lessons::add(&mut app);
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);

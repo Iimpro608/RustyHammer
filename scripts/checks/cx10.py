@@ -18,6 +18,14 @@ open(L.W + '/edit/.snapshot.json', 'w').write('{"_solids": {}, "_stale": []}')
 
 e = L.Ed('cx10', extra_env={'WF_EDIT_BASE': base}, args=['--headless'])
 try:
+    # Codex #28: asked before the map (and so the catalogue) has loaded
+    for c, kw in [('catalog', {'query': 'barrel'}), ('favorite', {'model': 'models/x.mdl', 'on': True})]:
+        try:
+            e.call(cmd=c, **kw)
+            print(f'{c} before load: answered (already loaded)')
+        except RuntimeError as x:
+            print(f'{c} before load: {x}')
+    L.check(e.proc.poll() is None, 'catalogue requests before the load do not kill the editor')
     e.wait_loaded()
     m = e.call(cmd='list', expr='class=prop_static & model~barrel', limit=1)['entities'][0]['model']
     r = e.call(cmd='where', model=m)

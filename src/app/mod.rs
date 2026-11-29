@@ -515,12 +515,8 @@ pub fn close_map(world: &mut World) {
     world.insert_resource(crate::editor::Selection::default());
     world.insert_resource(crate::editor::History::default());
     world.insert_resource(crate::work::BrushBoxes::default());
-    if world.contains_resource::<crate::work::Problems>() {
-        world.insert_resource(crate::work::Problems::default());
-    }
-    if world.contains_resource::<crate::work::Finder>() {
-        world.insert_resource(crate::work::Finder::default());
-    }
+    world.insert_resource(crate::work::Problems::default());
+    world.insert_resource(crate::work::Finder::default());
     world.resource_mut::<crate::editor::ViewState>().hidden.clear();
     crate::forget_crash_state();
     *world.resource_mut::<Loaded>() = Loaded { done: true, ..Default::default() };

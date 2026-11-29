@@ -69,6 +69,9 @@ pub struct Progress {
     pub lines: Vec<String>,
     pub finished: bool,
     pub failed: Option<String>,
+    /// When each stage began, seconds from the first one.
+    pub timings: Vec<(String, f32)>,
+    pub t0: Option<std::time::Instant>,
 }
 
 pub type SharedProgress = Arc<Mutex<Progress>>;
@@ -79,6 +82,8 @@ fn set_stage(p: Option<&SharedProgress>, stage: &str, total: usize) {
     g.stage = stage.to_string();
     g.done = 0;
     g.total = total;
+    let t0 = *g.t0.get_or_insert_with(std::time::Instant::now);
+    g.timings.push((stage.to_string(), t0.elapsed().as_secs_f32()));
     eprintln!("[wfedit] {stage}");
 }
 fn log(p: Option<&SharedProgress>, line: String) {

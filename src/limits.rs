@@ -735,7 +735,7 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
         }
     }
     if let Some(ed) = ed.as_deref() {
-        let key = (ed.revision, ed.doc.changed_solids().len());
+        let key = (ed.revision, ed.doc.changed_solid_count());
         if st.scan_rev != Some(key) && st.scanned.elapsed() > Duration::from_millis(1500) {
             let s = scan(&ed.doc);
             if st.snap_mem.is_none() && st.last.is_some() {

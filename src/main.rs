@@ -37,6 +37,7 @@ mod minimap;
 mod model;
 mod outline;
 mod owner;
+mod perf;
 mod pick;
 mod render;
 mod names;
@@ -489,6 +490,7 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     input::add(&mut app);
+    perf::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
     app.init_resource::<brushes::BrushViewRev>();
@@ -760,6 +762,13 @@ fn poll_loader(world: &mut World) {
     }
     let ents = world.resource::<Ents>().roots.len();
     wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
+    {
+        let l = world.resource::<Loader>();
+        let mut g = l.prog.lock().unwrap();
+        let t0 = *g.t0.get_or_insert(l.started);
+        g.timings.push(("Сцена собрана (главный поток)".into(), t0.elapsed().as_secs_f32()));
+        g.timings.push((format!("сборка на главном потоке {:.2} с", t.elapsed().as_secs_f32()), t0.elapsed().as_secs_f32()));
+    }
     tools::load_groups(world);
     minimap::cancel(world);
     {

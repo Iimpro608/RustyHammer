@@ -34,6 +34,17 @@ for sc in 1.0 1.5; do
     sleep 3
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null
+    # an editor still closing would answer the next check on the same port
+    $PY -c "
+import socket, time
+t = time.time()
+while time.time() - t < 60:
+    try:
+        socket.create_connection(('127.0.0.1', $PORT), timeout=1).close()
+        time.sleep(1)
+    except OSError:
+        break
+"
   done
 done
 exit $fails

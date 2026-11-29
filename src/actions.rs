@@ -282,6 +282,30 @@ pub enum Action {
         #[serde(default)]
         stroke: Option<u64>,
     },
+    /// The «Растения» brush: `op` "paint" lays the models in the circle, "erase" takes them (or, with
+    /// `erase_any`, any prop) away. Strokes with one `stroke` id are one undo step.
+    Foliage {
+        op: String,
+        center: [f32; 3],
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default = "foliage_radius")]
+        radius: f32,
+        #[serde(default)]
+        density: Option<f32>,
+        #[serde(default)]
+        spacing: Option<f32>,
+        #[serde(default)]
+        scale: Option<[f32; 2]>,
+        #[serde(default)]
+        lean: bool,
+        #[serde(default)]
+        erase_any: bool,
+        #[serde(default)]
+        seed: Option<u64>,
+        #[serde(default)]
+        stroke: Option<u64>,
+    },
     /// Random turn (`yaw` = up to that many degrees either way, 180 = any) and tilt, optional size range.
     Randomize {
         #[serde(default)]
@@ -690,6 +714,10 @@ fn yes() -> bool {
     true
 }
 
+fn foliage_radius() -> f32 {
+    384.0
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TfItem {
@@ -707,7 +735,7 @@ impl Action {
         "status", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "face", "input", "limits", "compile", "foliage",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain",
     ];
 
@@ -1068,6 +1096,7 @@ fn status(world: &mut World) -> Value {
     let glows = crate::litglow::count(world);
     v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
     v["listen"] = world.resource::<crate::listen::Listen>().json();
+    v["foliage"] = crate::foliage::status(world);
     if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
         v["light_check"] = c.json();
     }
@@ -1917,6 +1946,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ls = layer_list(&layers)?.unwrap_or_else(|| Layer::ALL.into_iter().filter(|l| l.is_entity_layer() && *l != Layer::Lights && *l != Layer::Other).collect());
             tools::erase(world, &cs, radius, &ls, stroke)
         })(),
+        Action::Foliage { op, center, models, radius, density, spacing, scale, lean, erase_any, seed, stroke } => match op.as_str() {
+            "paint" => crate::foliage::paint(
+                world,
+                crate::foliage::Paint {
+                    center,
+                    models,
+                    radius,
+                    density: density.unwrap_or(0.1),
+                    spacing: spacing.unwrap_or(120.0).max(0.0),
+                    scale: scale.unwrap_or([0.85, 1.2]),
+                    lean,
+                    seed,
+                    stroke,
+                },
+            ),
+            "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
+            o => Err(format!("op must be paint or erase, not {o}")),
+        },
         Action::Randomize { ids, yaw, tilt, scale, seed } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)

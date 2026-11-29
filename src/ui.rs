@@ -152,7 +152,7 @@ pub struct UiState {
     /// A refusal or an error shown over the view for a few seconds, and the status text it came from.
     toast: Option<(String, std::time::Instant)>,
     toast_src: Option<String>,
-    view_rect: Option<egui::Rect>,
+    pub(crate) view_rect: Option<egui::Rect>,
     tab: Tab,
     /// Simple layout this frame, from the settings.
     pub simple: bool,

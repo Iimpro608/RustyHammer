@@ -76,8 +76,38 @@ def tool():
     return ((e.ui() or {}).get('tool') or '').lower()
 
 
+def undo_n():
+    return e.call(cmd='status').get('undo', 0)
+
+
+def last_label():
+    h = e.call(cmd='history').get('undo') or []
+    return h[-1].get('label') if h else None
+
+
+def drag(a, b, frames=16):
+    e.inp({'move': a}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': b, 'frames': frames}}, {'wait': 3}, {'release': 'left'}, frames=8)
+
+
+def label_of(row_id):
+    return next((l for i, l in ROWS.items() if i == row_id), None)
+
+
+ROWS = {'build.found': 'Фундамент', 'build.room': 'Комната', 'build.opening': 'Проём', 'build.roof': 'Крыша',
+        'build.stairs': 'Лестница', 'build.fence': 'Ограда', 'build.wall': 'Стена'}
+
+
+def after_tool(where):
+    """Which tool the hand holds after a one-off command, for the report."""
+    print(f'  {where}: tool {tool()}, row {e.ui().get("tool_row")}, open {[k for k in rects() if k.startswith("group:row:")]}')
+
+
+ONLY = {int(x) for x in os.environ.get('WALK_ONLY', '').split(',') if x}
+
+
 def stage(k):
-    return k <= UNTIL
+    """WALK_UNTIL stops after a stage; WALK_ONLY=1,7 runs just those (1 opens the map)."""
+    return k <= UNTIL and (not ONLY or k in ONLY)
 
 
 # ---------------------------------------------------------------- 1. start screen, open the map
@@ -175,18 +205,36 @@ if stage(4):
         e.settle(4)
         hid = e.call(cmd='layers').get('hidden', 0)
         e.check(hid == 1, f'4 H hides it ({hid})')
+        # on the plate first: it keeps waiting under the pointer, however slow the shot is
+        r = wait_mark('hidden:plate:back', tries=4, frames=2)
+        if r:
+            e.inp({'move': centre(r)}, frames=3)
         shot('hidden')
         if click('hidden:plate:back', frames=6):
             e.settle(4)
             e.check(e.call(cmd='layers').get('hidden', 0) == 0, '4 «Вернуть» brings it back')
         e.inp({'key': 'Escape'}, frames=3)
 
+if stage(4):
+    # a stroke of «Растения» along the edge of the camp
+    e.inp({'key': '1'}, frames=4)
+    if click('tool:Растения', frames=6):
+        shot('foliage_card')
+        click('foliage:preset:forest', frames=4)
+        n0 = undo_n()
+        a, b = vp(0.80, 0.52), vp(0.96, 0.60)
+        e.inp({'move': a}, {'wait': 3}, {'press': 'left'}, *[{'move': [a[0] + (b[0] - a[0]) * k / 24, a[1] + (b[1] - a[1]) * k / 24]} for k in range(25)], {'release': 'left'}, frames=8)
+        e.settle(10)
+        e.check(undo_n() > n0, f'4 a stroke of «Растения» plants ({last_label()})')
+        shot('foliage')
+    e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=3)
+
 # ---------------------------------------------------------------- 5. a hill, smoothed, and a pond
 if stage(5):
     e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=3)
     e.inp({'key': '3'}, frames=4)
     shot('ground_row')
-    if click('tool:Рельеф', frames=6):
+    if click('tool:Лепить', frames=6):
         e.check('terrain' in tool(), f'5 «Рельеф» taken ({tool()})')
         shot('terrain_card')
         if click('terrain:brush:raise'):
@@ -202,18 +250,99 @@ if stage(5):
         hist = [g.get('label') for g in (e.call(cmd='history').get('undo') or [])][-3:]
         print('history:', hist)
         e.check(any('ельеф' in (h or '') or 'емл' in (h or '') for h in hist), f'5 sculpting is in the undo history ({hist})')
-    water = [k for k in rects() if 'вод' in k.lower() or 'water' in k.lower()]
-    if not water:
-        note('5 no way to make a pond: «Вода» is not in this build (terrain water not in main yet)')
-    e.inp({'key': 'Escape'}, frames=3)
+    # a pond at the foot of the hill: «Вода» arms a rectangle on the ground
+    n0 = undo_n()
+    if click('tool:Вода', frames=6):
+        armed = wait_mark('water:depth', tries=6, frames=4) is not None
+        e.check(armed, '5 «Вода» asks for a rectangle')
+        shot('water_armed')
+        drag(vp(0.30, 0.86), vp(0.46, 0.95))
+        e.settle(10)
+        e.check(undo_n() > n0, f'5 a pond is made ({last_label()})')
+        shot('pond')
+        after_tool('5 after the pond')
+    # new ground to sculpt, beside the hill
+    n0 = undo_n()
+    if click('tool:Новый рельеф', frames=6):
+        shot('new_terrain_armed')
+        drag(vp(0.52, 0.66), vp(0.86, 0.93))
+        e.settle(10)
+        made = undo_n() > n0
+        if not made:
+            note('5 «Новый рельеф» refuses on the open field: «здесь уже есть земля» — the map is all terrain, so a beginner finds no place for it')
+            e.inp({'key': 'Escape'}, frames=3)
+        shot('new_terrain')
+        after_tool('5 after the new ground')
+        if made and click('tool:Лепить', frames=6):
+            p0 = vp(0.70, 0.80)
+            e.inp({'move': p0}, {'wait': 3}, {'press': 'left'}, *[{'move': [p0[0] + 5 * (k % 5), p0[1] - 2 * (k % 3)]} for k in range(30)], {'release': 'left'}, frames=8)
+            e.settle(6)
+            e.check(last_label() and 'ельеф' in last_label(), f'5 the new ground takes the brush ({last_label()})')
+            shot('new_terrain_sculpted')
+    e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=3)
 
 # ---------------------------------------------------------------- 6. the house
+def build_tool(label):
+    """Takes a «Строить» kind from the row, opening «…» when it hides there."""
+    if not rects().get('group:row:build'):
+        e.inp({'key': '2'}, frames=4)
+    if not rects().get(f'tool:{label}'):
+        if rects().get('group:more:build'):
+            print(f'  6 «{label}» from «…»')
+            click('group:more:build', frames=4)
+    ok = click(f'tool:{label}', frames=6)
+    if ok:
+        e.check(e.ui().get('tool_row', '') and label_of(e.ui().get('tool_row')) == label, f'6 «{label}» in hand ({e.ui().get("tool_row")})')
+    return ok
+
+
+def step(what, fn):
+    n0 = undo_n()
+    fn()
+    e.settle(8)
+    grew = undo_n() > n0
+    e.check(grew, f'6 {what} ({last_label()})')
+    return grew
+
+
 if stage(6):
+    click('menu:Места', frames=6)
+    click('place:field_o0', frames=20)
+    e.settle(20)
+    shot('house_site')
     e.inp({'key': '2'}, frames=4)
     shot('build_row')
-    if not any(k in rects() for k in ('tool:Комната', 'tool:Стена', 'tool:Строить')):
-        note('6 no house tools: «Строить» has only «Грани» (house branch not in main yet)')
-    e.inp({'key': '2'}, {'key': 'Escape'}, frames=3)
+    # the plot right of the graves: foundation, two rooms side by side on it
+    if build_tool('Фундамент'):
+        step('a foundation', lambda: drag(vp(0.64, 0.60), vp(0.96, 0.82)))
+        shot('foundation')
+    if build_tool('Комната'):
+        step('the first room', lambda: drag(vp(0.66, 0.62), vp(0.80, 0.80)))
+        step('the second room', lambda: drag(vp(0.80, 0.62), vp(0.94, 0.80)))
+        shot('rooms')
+    if build_tool('Проём'):
+        click('build:op:door', frames=4)
+        step('a door', lambda: e.inp({'move': vp(0.74, 0.71)}, {'wait': 3}, {'click': 'left'}, frames=6))
+        click('build:op:window', frames=4)
+        step('a window', lambda: e.inp({'move': vp(0.87, 0.76)}, {'wait': 3}, {'click': 'left'}, frames=6))
+        step('a second window', lambda: e.inp({'move': vp(0.68, 0.70)}, {'wait': 3}, {'click': 'left'}, frames=6))
+        shot('openings')
+    if build_tool('Крыша'):
+        click('build:roof:0', frames=4)
+        step('a gable roof on the first room', lambda: e.inp({'move': vp(0.73, 0.70)}, {'wait': 3}, {'click': 'left'}, frames=6))
+        # the room is found on the ground behind the walls, so pointing at a room's wall from the side
+        # roofs the room behind it and pointing at its top finds nothing — routed to wf-house
+        step('a gable roof on the second room', lambda: e.inp({'move': vp(0.87, 0.70)}, {'wait': 3}, {'click': 'left'}, frames=6))
+        shot('roof')
+    if build_tool('Лестница'):
+        step('a stair up to the foundation', lambda: drag(vp(0.72, 0.92), vp(0.72, 0.84)))
+        shot('stair')
+    if build_tool('Ограда'):
+        step('a fence', lambda: drag(vp(0.58, 0.95), vp(0.98, 0.95)))
+        shot('fence')
+    e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=3)
+    after_tool('6 after Esc')
+    shot('house')
 
 # ---------------------------------------------------------------- 7. light as in the game, day and night, a dark corner
 if stage(7):
@@ -230,11 +359,16 @@ if stage(7):
         mode = (e.call(cmd='status').get('light') or {}).get('mode')
         e.check((mode or '').startswith('Как в игре'), f'7 «Как в игре (быстро)» on ({mode})')
         shot('game_light')
+        # the bar grows with «Проверка света» and quality; it must stay over the view, not the card
+        v = view()
+        over = {k: r for k, r in rects().items() if k.startswith(('light:', 'listen:')) and r[2] > v[2] + 1}
+        e.check(not over, f'7 the light bar stays inside the view ({over}, view right {v[2]:.0f})')
         env0 = e.call(cmd='status').get('env') or {}
         e.inp({'key': 'n'}, frames=8)
         env1 = e.call(cmd='status').get('env') or {}
         if env0.get('night') == env1.get('night'):
-            note(f'7 N does not switch day/night while the light is «как в игре» (night locked: {env1})')
+            # settled: the game-light modes follow the map's own sky (edited in «Мир»), N only says so
+            print('  7 N under «Как в игре» keeps the map sky')
         shot('night_key')
         if click('light:check', frames=8):
             shot('light_check')

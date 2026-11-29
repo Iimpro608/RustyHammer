@@ -48,7 +48,7 @@ try:
     ed.wait_loaded()
     time.sleep(2)
     cam([-300, -1100, 640], [38, 80])
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.click('seg:Комната')
     check(info()['kind'] == 'Room', 'the card switches to «Комната»')
 

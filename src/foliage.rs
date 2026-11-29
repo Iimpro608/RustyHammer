@@ -18,6 +18,12 @@ use crate::tools::{Rng, seed_now};
 
 /// GMod drops prop_static above this («clamping to 16384»).
 pub const STATIC_LIMIT: usize = 16_384;
+/// The limit the brush keeps to; WF_STATIC_LIMIT lowers it so checks can reach it without 16 000 props.
+pub fn static_limit() -> usize {
+    static L: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *L.get_or_init(|| std::env::var("WF_STATIC_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(STATIC_LIMIT).min(STATIC_LIMIT))
+}
+
 /// Kept free for everything else the map still needs.
 const STATIC_RESERVE: usize = 384;
 /// Anything above a sample within this height is a roof: nothing grows under it.
@@ -76,11 +82,13 @@ pub struct Brush {
     pub lean: bool,
     pub erase_any: bool,
     pub preset: Option<&'static str>,
+    /// The owner's own set (a catalogue kit) the brush was filled from.
+    pub own: Option<String>,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Brush { models: Vec::new(), radius: 384.0, density: 0.1, level: Some(Density::Medium), spacing: 120.0, scale: [0.85, 1.2], lean: false, erase_any: false, preset: None }
+        Brush { models: Vec::new(), radius: 384.0, density: 0.1, level: Some(Density::Medium), spacing: 120.0, scale: [0.85, 1.2], lean: false, erase_any: false, preset: None, own: None }
     }
 }
 
@@ -91,6 +99,7 @@ impl Brush {
         self.scale = p.scale;
         self.lean = p.lean;
         self.preset = Some(p.key);
+        self.own = None;
         self.density = p.density * self.level.unwrap_or(Density::Medium).factor();
     }
     pub fn set_level(&mut self, d: Density, presets: &[Preset]) {
@@ -189,7 +198,7 @@ pub fn static_count(ed: &Editor) -> usize {
 }
 
 /// Why a ground sample is refused, or None when a thing may stand there.
-fn ground_ok(world: &World, top: Vec3, depth: f32) -> Result<(Vec3, Vec3), &'static str> {
+fn ground_ok(world: &World, top: Vec3, depth: f32, houses: &[(Vec3, Vec3)]) -> Result<(Vec3, Vec3), &'static str> {
     use crate::ui::terrain::{Kind, surface_at};
     let ed = world.resource::<Editor>();
     let Some(h) = ed.world_bvh.ray(top, Vec3::NEG_Y, depth) else { return Err("no_ground") };
@@ -218,7 +227,58 @@ fn ground_ok(world: &World, top: Vec3, depth: f32) -> Result<(Vec3, Vec3), &'sta
     if ed.world_bvh.ray(p + Vec3::Y * 4.0, Vec3::Y, ROOF_CHECK).is_some() {
         return Err("under_roof");
     }
+    if houses.iter().any(|(lo, hi)| p.x > lo.x && p.x < hi.x && p.z > lo.z && p.z < hi.z && p.y > lo.y - 16.0 && p.y < hi.y) {
+        return Err("in_building");
+    }
     Ok((p, n))
+}
+
+/// Building props are not in the world trace: their boxes near the circle, to keep out of.
+fn houses(world: &World, cb: Vec3, radius: f32) -> Vec<(Vec3, Vec3)> {
+    let ents = world.resource::<Ents>();
+    let r = radius + 64.0;
+    ents.pick
+        .iter()
+        .filter(|(id, _)| ents.layer.get(id) == Some(&Layer::Buildings))
+        .map(|(_, p)| (p.lo, p.hi))
+        .filter(|(lo, hi)| lo.x < cb.x + r && hi.x > cb.x - r && lo.z < cb.z + r && hi.z > cb.z - r)
+        .collect()
+}
+
+fn lift(radius: f32) -> f32 {
+    radius.min(512.0) * 0.85 + 48.0
+}
+
+/// Why nothing could grow under the brush here: the centre and eight points at half the radius are all
+/// refused for the same kind of ground. None when any of them is fine.
+pub fn blocked(world: &World, center: Vec3, radius: f32) -> Option<&'static str> {
+    let houses = houses(world, center, radius);
+    let lift = lift(radius);
+    let mut why: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for k in 0..9 {
+        let off = if k == 0 {
+            Vec3::ZERO
+        } else {
+            let a = k as f32 / 8.0 * std::f32::consts::TAU;
+            Vec3::new(a.cos(), 0.0, a.sin()) * radius * 0.5
+        };
+        match ground_ok(world, center + off + Vec3::Y * lift, lift * 2.0 + 512.0, &houses) {
+            Ok(_) => return None,
+            Err(w) => *why.entry(w).or_default() += 1,
+        }
+    }
+    why.into_iter().max_by_key(|(_, n)| *n).map(|(w, _)| w)
+}
+
+pub fn reason_words(w: &str) -> &'static str {
+    match w {
+        "water" => "здесь вода",
+        "tool_texture" => "здесь служебный браш, не земля",
+        "too_steep" => "слишком круто",
+        "under_roof" => "под крышей",
+        "in_building" => "внутри постройки",
+        _ => "нет земли под кистью",
+    }
 }
 
 pub struct Paint {
@@ -253,9 +313,10 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
     }
     tally_begin(world, a.stroke);
     let have = static_count(world.resource::<Editor>());
-    let room = STATIC_LIMIT.saturating_sub(STATIC_RESERVE).saturating_sub(have);
+    let limit = static_limit();
+    let room = limit.saturating_sub(STATIC_RESERVE).saturating_sub(have);
     if room == 0 {
-        let why = format!("на карте уже {have} статичных моделей из {STATIC_LIMIT}: больше движок не покажет, сначала уберите лишнее");
+        let why = format!("на карте уже {have} статичных моделей из {limit}, остальное место нужно карте: сначала уберите лишнее");
         world.resource_mut::<StrokeTally>().refused = Some(why.clone());
         return Err(why);
     }
@@ -280,14 +341,16 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
             .filter(|o| Vec2::new(o.x - cb.x, o.z - cb.z).length() <= r && (o.y - cb.y).abs() < r + 1024.0)
             .collect()
     };
+    let houses = houses(world, cb, a.radius);
     let area = std::f32::consts::PI * a.radius * a.radius;
     let want = a.density * area / 10000.0;
     let mut count = want.floor() as usize;
     if rng.f() < want.fract() {
         count += 1;
     }
+    let clamped = count > room;
     let count = count.min(room);
-    let lift = a.radius.min(512.0) * 0.85 + 48.0;
+    let lift = lift(a.radius);
     let mut why: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut states = Vec::new();
     let mut tries = 0;
@@ -296,7 +359,7 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
         let r = a.radius * rng.f().sqrt();
         let t = rng.f() * std::f32::consts::TAU;
         let top = Vec3::new(cb.x + r * t.cos(), cb.y + lift, cb.z + r * t.sin());
-        let (p, n) = match ground_ok(world, top, lift * 2.0 + 512.0) {
+        let (p, n) = match ground_ok(world, top, lift * 2.0 + 512.0, &houses) {
             Ok(x) => x,
             Err(w) => {
                 *why.entry(w).or_default() += 1;
@@ -330,8 +393,10 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
     for (k, v) in &why {
         *t.why.entry(k).or_default() += v;
     }
-    t.refused = (placed.len() < count && count == room).then(|| format!("у предела статичных моделей: осталось место для {room}"));
-    Ok(json!({"placed": placed.len(), "ids": placed, "rejected": why, "static_props": have + placed.len(), "static_limit": STATIC_LIMIT}))
+    if clamped {
+        t.refused = Some(format!("у предела статичных моделей: мазок положил {} из {}, больше места нет", placed.len(), want.ceil() as usize));
+    }
+    Ok(json!({"placed": placed.len(), "ids": placed, "rejected": why, "static_props": have + placed.len(), "static_limit": limit}))
 }
 
 /// Things of the brush's models (or any thing with a model) inside the circle.
@@ -378,8 +443,15 @@ pub fn status(world: &World) -> Value {
     let t = world.resource::<StrokeTally>();
     let have = world.get_resource::<Editor>().map(static_count).unwrap_or(0);
     let presets: Vec<Value> = world.resource::<Presets>().list.iter().map(|p| json!({"key": p.key, "label": p.label, "models": p.models})).collect();
+    let brush = world.get_resource::<crate::ui::UiState>().map(|u| {
+        let b = &u.foliage;
+        json!({"on": u.tool == crate::ui::Tool::Foliage, "models": b.models, "radius": b.radius, "density": b.density, "spacing": b.spacing,
+            "scale": b.scale, "lean": b.lean, "erase_any": b.erase_any, "preset": b.preset, "own": b.own, "level": b.level.map(|d| d.label())})
+    });
     json!({
+        "brush": brush,
+        "blocked": world.get_resource::<crate::ui::UiState>().and_then(|u| u.foliage_block),
         "stroke": t.id, "placed": t.placed, "removed": t.removed, "refused": t.refused, "rejected": t.why,
-        "static_props": have, "static_limit": STATIC_LIMIT, "presets": presets,
+        "static_props": have, "static_limit": static_limit(), "presets": presets,
     })
 }

@@ -57,7 +57,7 @@ try:
     ed.wait_loaded()
     time.sleep(2)
     cam([-260, -1300, 900], [40, 90])
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
 
     # 1. foundation, then a room standing on it
     ed.click('seg:Фундамент')
@@ -147,7 +147,7 @@ try:
     ed.shot('4b_fences_back')
 
     before = sorted((p['kind'], str(p.get('a', p.get('poly')))) for p in info()['parts'])
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ctrl('s')
     time.sleep(1)
     ed.stop()

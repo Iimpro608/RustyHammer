@@ -47,7 +47,7 @@ try:
     ed.wait_loaded()
     time.sleep(2)
     cam([-260, -1300, 900], [40, 90])
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.click('seg:Комната')
     ed.click('build:room_ceiling')
     for a, b in ROOMS:

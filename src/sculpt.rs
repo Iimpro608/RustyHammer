@@ -23,10 +23,26 @@ pub enum Brush {
     Noise,
     Paint,
     Auto,
+    Blur,
+    Plateau,
+    Ramp,
+    Stamp,
 }
 
 impl Brush {
-    pub const ALL: [Brush; 7] = [Brush::Raise, Brush::Lower, Brush::Smooth, Brush::Flatten, Brush::Noise, Brush::Paint, Brush::Auto];
+    pub const ALL: [Brush; 11] = [
+        Brush::Raise,
+        Brush::Lower,
+        Brush::Smooth,
+        Brush::Blur,
+        Brush::Flatten,
+        Brush::Plateau,
+        Brush::Noise,
+        Brush::Ramp,
+        Brush::Stamp,
+        Brush::Paint,
+        Brush::Auto,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +51,10 @@ impl Brush {
             Brush::Smooth => "Сгладить",
             Brush::Flatten => "Выровнять",
             Brush::Noise => "Шум",
+            Brush::Blur => "Размыть",
+            Brush::Plateau => "Площадка",
+            Brush::Ramp => "Склон",
+            Brush::Stamp => "Штамп",
             Brush::Paint => "Краска",
             Brush::Auto => "Авто-краска",
         }
@@ -47,6 +67,10 @@ impl Brush {
             Brush::Smooth => "Сглаживает бугры и ямы",
             Brush::Flatten => "Тянет землю к высоте точки, где мазок начался",
             Brush::Noise => "Добавляет неровности",
+            Brush::Blur => "Убирает мелкие бугры, а гребни и большие формы оставляет",
+            Brush::Plateau => "Ровная площадка на высоте, где мазок начался; края уходят откосом",
+            Brush::Ramp => "Щелчок — начало, второй щелчок — конец: ровный склон между ними",
+            Brush::Stamp => "Холм, яма, воронка… щелчком; R — повернуть, колесо — размер",
             Brush::Paint => "Смешивает две текстуры участка",
             Brush::Auto => "Камень на склонах, трава на ровном, грязь у воды; что получится, видно до щелчка",
         }
@@ -59,6 +83,10 @@ impl Brush {
             Brush::Smooth => "smooth",
             Brush::Flatten => "flatten",
             Brush::Noise => "noise",
+            Brush::Blur => "blur",
+            Brush::Plateau => "plateau",
+            Brush::Ramp => "ramp",
+            Brush::Stamp => "stamp",
             Brush::Paint => "paint",
             Brush::Auto => "auto",
         }
@@ -105,6 +133,12 @@ pub struct SculptUi {
     pub auto_apply: bool,
     pub auto_cancel: bool,
     pub auto_planned: (usize, bool),
+    /// «Склон»: its width, and its first point once clicked.
+    pub ramp_width: f32,
+    pub ramp_a: Option<V3>,
+    /// «Штамп»: the shape and how far it is turned, degrees.
+    pub stamp: crate::shapes::Stamp,
+    pub stamp_yaw: f32,
 }
 
 impl Default for SculptUi {
@@ -131,6 +165,10 @@ impl Default for SculptUi {
             auto_apply: false,
             auto_cancel: false,
             auto_planned: (0, false),
+            ramp_width: 192.0,
+            ramp_a: None,
+            stamp: crate::shapes::Stamp::Hill,
+            stamp_yaw: 0.0,
         }
     }
 }
@@ -199,6 +237,10 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     }
     if world.resource::<UiState>().terrain.brush == Brush::Auto && world.resource::<Stroke>().id.is_none() {
         crate::autopaint::viewport(world, hit.map(|(i, _)| i), at, over_ui, just_pressed);
+        return;
+    }
+    if matches!(world.resource::<UiState>().terrain.brush, Brush::Ramp | Brush::Stamp) && world.resource::<Stroke>().id.is_none() {
+        crate::shapes::viewport(world, under, at, over_ui, just_pressed);
         return;
     }
     let active = world.resource::<Stroke>().id.is_some();
@@ -330,6 +372,25 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             let p = &mut t.patches[pi];
             let old: Vec<f64> = p.pos.iter().map(|v| v[2]).collect();
             let mut any = false;
+            // «Размыть»: a whole smoothing step and a slightly larger step back (Taubin's λ|μ), mixed in by the brush
+            // weight. Bumps a few vertices across lose height; broad forms such as ridges and hills keep it, where
+            // plain smoothing wears them down. The steps must be whole: scaled down, the pair amplifies bumps.
+            let blurred: Vec<f64> = if brush == Brush::Blur {
+                let e: Vec<f64> = (0..old.len())
+                    .map(|k| {
+                        if !reach[k] {
+                            return 0.0;
+                        }
+                        let v = p.pos[k];
+                        let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
+                        ease(s / 100.0 * 8.0, 0.5 * (1.0 + (std::f64::consts::PI * d / r).cos()))
+                    })
+                    .collect();
+                let full = taubin(&old, p.n);
+                (0..old.len()).map(|k| old[k] + e[k] * (full[k] - old[k])).collect()
+            } else {
+                Vec::new()
+            };
             let to = match (&ui.swatch, paint) {
                 (Some(sw), true) => *paint_to.entry(pi).or_insert_with(|| match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
                     crate::paint::Plan::Alpha(to) => Some(to),
@@ -382,7 +443,16 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         let scale = (r / 2.5).max(24.0);
                         z + s * RATE * dt * w * (value_noise(v[0] / scale, v[1] / scale) * 2.0 - 1.0)
                     }
-                    Brush::Paint | Brush::Auto => z,
+                    Brush::Blur => blurred[k],
+                    Brush::Plateau => {
+                        // toward the height the stroke began at, from the ground as the stroke found it; a stroke
+                        // only ever brings the ground nearer to it, so going back over its own path changes nothing
+                        let base = before.get(&pi).map_or(z, |b| b[k][2]);
+                        let f = 1.0 - smooth(0.65, 1.0, d / r);
+                        let goal = base + (flat_z - base) * f;
+                        if (flat_z - goal).abs() < (flat_z - z).abs() { goal } else { z }
+                    }
+                    Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp => z,
                 };
                 if (nz - z).abs() > 1e-9 {
                     if !before.contains_key(&pi) {
@@ -587,6 +657,17 @@ fn kv_parts(line: &str) -> Option<(&str, &str, &str, &str)> {
     Some((&line[..ind_end], k, &rest[..v_end], &rest[v_end + 1..]))
 }
 
+/// One λ|μ pass over a patch's heights.
+fn taubin(z: &[f64], n: usize) -> Vec<f64> {
+    let step = |z: &[f64], f: f64| -> Vec<f64> { (0..z.len()).map(|k| z[k] + f * (neighbour_mean(z, n, k) - z[k])).collect() };
+    step(&step(z, 0.6), -0.63)
+}
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn neighbour_mean(z: &[f64], n: usize, k: usize) -> f64 {
     let (r, c) = ((k / n) as i64, (k % n) as i64);
     let mut sum = 0.0;
@@ -638,7 +719,7 @@ fn finish(world: &mut World) {
 }
 
 /// Things whose base stood on the changed ground move up or down by as much as the ground did under them.
-fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>, stroke: Option<u64>) {
+pub(crate) fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>, stroke: Option<u64>) {
     let mut states = Vec::new();
     {
         let t = world.resource::<Terrain>();
@@ -717,6 +798,9 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
         return;
     }
     let Some(c) = stroke.at else { return };
+    if ui.terrain.brush == Brush::Ramp {
+        return;
+    }
     let r = ui.terrain.radius as f64;
     let col = if matches!(ui.terrain.brush, Brush::Paint | Brush::Auto) { Color::srgb(0.45, 0.75, 1.0) } else { Color::srgb(1.0, 0.82, 0.35) };
     for (rr, a) in [(r, 1.0), (r * 0.5, 0.45)] {
@@ -737,6 +821,28 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blur_keeps_broad_forms() {
+        // a ridge 24 vertices across with small bumps on it
+        let n = 33;
+        let ridge = |k: usize| 100.0 * (std::f64::consts::PI * ((k % n) as f64 - 4.0) / 24.0).sin().max(0.0);
+        let bump = |k: usize| if (k / n + k % n) % 2 == 0 { 6.0 } else { -6.0 };
+        let z0: Vec<f64> = (0..n * n).map(|k| ridge(k) + bump(k)).collect();
+        // as the brush does it: a small share of a whole pass every frame
+        let e = 0.05;
+        let (mut blur, mut plain) = (z0.clone(), z0.clone());
+        for _ in 0..300 {
+            let t = super::taubin(&blur, n);
+            blur = (0..n * n).map(|k| blur[k] + e * (t[k] - blur[k])).collect();
+            plain = (0..n * n).map(|k| plain[k] + e * (super::neighbour_mean(&plain, n, k) - plain[k])).collect();
+        }
+        let crest = 16 * n + 16;
+        let rough = |z: &[f64]| (0..n * n).filter(|k| (k % n) > 1 && (k % n) < n - 2 && k / n > 1 && k / n < n - 2).map(|k| (z[k] - super::neighbour_mean(z, n, k)).abs()).sum::<f64>();
+        assert!(rough(&blur) < rough(&z0) * 0.5, "bumps stay: {} of {}", rough(&blur), rough(&z0));
+        assert!(blur[crest] > ridge(crest) - 3.0, "crest worn to {}", blur[crest]);
+        assert!(plain[crest] < blur[crest] - 3.0, "plain smoothing should wear the crest more: {} vs {}", plain[crest], blur[crest]);
+    }
+
     #[test]
     fn paint_stops_at_its_target() {
         // the signed step this replaced pushed an alpha of 0 painted toward 0 up by a whole step

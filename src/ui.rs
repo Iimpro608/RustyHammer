@@ -512,6 +512,8 @@ fn cam_control(
             let t = &mut ui.terrain;
             if shift {
                 t.strength = (t.strength + notches * 5.0).clamp(*crate::sculpt::STRENGTH.start(), *crate::sculpt::STRENGTH.end()).round();
+            } else if t.brush == crate::sculpt::Brush::Ramp {
+                t.ramp_width = (t.ramp_width * 1.15f32.powf(notches)).clamp(*crate::shapes::WIDTH.start(), *crate::shapes::WIDTH.end());
             } else {
                 t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
             }
@@ -602,6 +604,8 @@ fn hotkeys(
             ui.settings_open = false;
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
+        } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
+            ui.terrain.ramp_a = None;
         } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces | Tool::Terrain) {
             ui.tool = Tool::Select;
         } else if finder.active() {
@@ -646,6 +650,11 @@ fn hotkeys(
             ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
             return;
         }
+    }
+    // R turns the stamp in hand instead of opening the ruler
+    if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Stamp && !ctrl && !alt && jp(KeyCode::KeyR) {
+        ui.terrain.stamp_yaw = (ui.terrain.stamp_yaw + if shift { -45.0 } else { 45.0 }).rem_euclid(360.0);
+        return;
     }
     for code in keys.get_just_pressed() {
         if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt) {

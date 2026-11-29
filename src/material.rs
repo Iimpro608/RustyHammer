@@ -20,6 +20,12 @@ pub struct MatDesc {
     pub parse_failed: bool,
 }
 
+/// Shaders the engine draws without lighting.
+pub fn is_unlit(d: &MatDesc) -> bool {
+    let s = d.shader.to_ascii_lowercase();
+    d.additive || s.contains("unlit") || s.starts_with("sprite") || s == "sky" || s.contains("monitorscreen")
+}
+
 fn is_true(v: Option<&str>) -> bool {
     match v {
         Some(s) => {

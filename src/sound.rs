@@ -96,6 +96,11 @@ impl Sounds {
         self.index.as_mut().unwrap()
     }
 
+    /// A soundscape block by name, as written.
+    pub fn scape(&mut self, vfs: &Vfs, name: &str) -> Option<Node> {
+        self.index(vfs).scapes.get(&name.to_ascii_lowercase()).cloned()
+    }
+
     /// Files a soundscape plays, following `playsoundscape` a few levels down.
     pub fn soundscape(&mut self, vfs: &Vfs, name: &str) -> Option<Vec<Wave>> {
         let idx = self.index(vfs);

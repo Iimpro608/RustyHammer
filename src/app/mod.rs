@@ -597,7 +597,7 @@ fn poll_dialog(world: &mut World) {
     }
 }
 
-/// A .vmf dropped on the window opens like a pick in the file dialog.
+/// A .vmf dropped on the window opens like a pick in the file dialog; resources go into the project.
 fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut actions: ResMut<Actions>) {
     for e in ev.read() {
         match e {
@@ -605,7 +605,13 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
             FileDragAndDrop::HoveredFileCanceled { .. } => s.drop_hover = None,
             FileDragAndDrop::DroppedFile { path_buf, .. } => {
                 s.drop_hover = None;
-                actions.push(Action::App(AppReq::Open { path: path_buf.clone(), force: false }));
+                // pictures, models and sounds go into the open map's project; a map file opens
+                let vmf = path_buf.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
+                if crate::content::accepting() && !vmf {
+                    crate::content::queue_drop(path_buf.clone());
+                } else {
+                    actions.push(Action::App(AppReq::Open { path: path_buf.clone(), force: false }));
+                }
             }
         }
     }

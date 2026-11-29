@@ -17,6 +17,7 @@ mod more;
 mod newmap;
 mod ortho;
 pub(crate) mod overlay;
+pub(crate) mod resources;
 mod hidden_ui;
 pub(crate) mod explain;
 mod files_win;
@@ -236,6 +237,16 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// Something is being carried by its handles.
+    pub fn carrying(&self) -> bool {
+        self.hd.drag.is_some()
+    }
+
+    /// The 3D view between the panels as of the last frame, in interface points.
+    pub fn view_area(&self) -> Option<egui::Rect> {
+        self.extra.marks.get("view").copied()
+    }
+
     /// Bookmarks and variants are read again in a couple of frames.
     pub fn refresh_lists(&mut self) {
         self.extra.refresh_in = 2;
@@ -736,6 +747,14 @@ fn hotkeys(
             ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
             return;
         }
+        if jp(KeyCode::KeyR) {
+            ui.place_yaw = (ui.place_yaw + if shift { 45.0 } else { 90.0 }).rem_euclid(360.0);
+            return;
+        }
+    }
+    // a carried thing takes R to turn (handles)
+    if ui.hd.drag.is_some() && jp(KeyCode::KeyR) {
+        return;
     }
     // the build tool turns what it is about to put down (a roof's ridge) with R
     if ui.tool == Tool::Build && !ctrl && !alt && jp(KeyCode::KeyR) {
@@ -1021,7 +1040,15 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             if let (Some(p), Some(m)) = (origin, &place_model) {
                 let info = world.resource::<Lib>().models.get(m).map(|r| r.info.clone());
                 if let Some(info) = info {
-                    let o = Vec3::new(p.x, p.y - info.min.y * js, p.z);
+                    let mut o = Vec3::new(p.x, p.y - info.min.y * js, p.z);
+                    // a kit piece lands flush against the pieces around it; Ctrl puts it down freely
+                    let rot = scene::angles_to_quat(0.0, yaw, 0.0);
+                    let (lo, hi) = crate::pick::transform_aabb(&Mat4::from_scale_rotation_translation(Vec3::splat(js), rot, o), info.min, info.max);
+                    let kit = (!ctrl).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
+                    if let Some(h) = &kit {
+                        o += h.by;
+                    }
+                    crate::kit::set_last(kit);
                     ghost_origin = Some(o);
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -2707,6 +2734,7 @@ fn ui_system(
             "pointer": u.cursor.map(|p| [p.x, p.y]),
             "over_ui": u.over_ui,
             "handles": u.hd.json(),
+            "kit_snap": crate::kit::last_json(),
             "popup_open": egui::Popup::is_any_open(&ctx),
             "replace_mode": u.browser.replace_for,
             "view_rect": u.view_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),

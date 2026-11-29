@@ -36,12 +36,15 @@ pub struct Project {
     pub tools: Tools,
     /// Where compiled maps go.
     pub output: String,
+    /// The project's own resources (models, materials, sounds dropped into the editor); empty = `content` beside
+    /// the project file.
+    pub content: String,
     pub maps: BTreeMap<String, MapState>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { format: 1, name: String::new(), base: String::new(), game: String::new(), game_content: true, mounts: Vec::new(), tools: Tools::default(), output: String::new(), maps: BTreeMap::new() }
+        Self { format: 1, name: String::new(), base: String::new(), game: String::new(), game_content: true, mounts: Vec::new(), tools: Tools::default(), output: String::new(), content: String::new(), maps: BTreeMap::new() }
     }
 }
 
@@ -186,6 +189,20 @@ impl Located {
     /// An absolute path as the project writes it: relative to the base when under it.
     pub fn rel(&self, p: &Path) -> String {
         relative(p, &self.base()).unwrap_or_else(|| p.display().to_string()).replace('\\', "/")
+    }
+
+    /// The project's own resources folder (it may not exist yet: the first import makes it). A test copy of the
+    /// working copy keeps it beside its settings, never in build_hammer.
+    pub fn content_dir(&self) -> PathBuf {
+        if !self.proj.content.trim().is_empty() {
+            return self.abs(&self.proj.content);
+        }
+        if self.kind == Kind::WidowsField && std::env::var_os("WF_EDIT_DIR").is_some() {
+            if let Some(d) = crate::settings::file().parent() {
+                return d.join("content");
+            }
+        }
+        clean(&self.base().join("content"))
     }
 
     pub fn map_key(&self, map: &Path) -> String {
@@ -355,6 +372,8 @@ pub struct Content {
     pub required: Vec<PathBuf>,
     /// Compared to tell whether a map can keep the content already in memory.
     pub key: String,
+    /// The project's own resources, in front of everything else.
+    pub own: PathBuf,
 }
 
 pub fn content(l: &Located) -> Content {
@@ -387,8 +406,9 @@ pub fn content(l: &Located) -> Content {
             sources.extend(vfs::game_sources(g));
         }
     }
-    let key = format!("{sources:?}");
-    Content { sources, required, key }
+    let own = l.content_dir();
+    let key = format!("{sources:?} {own:?}");
+    Content { sources, required, key, own }
 }
 
 /// The content in memory, or a reason in Russian why it cannot be read.
@@ -398,7 +418,9 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
             return Err(format!("не найден mount.cfg: {} — без него не найти модели и текстуры", r.display()));
         }
     }
-    Ok(vfs::Vfs::build(&c.sources))
+    let v = vfs::Vfs::build(&c.sources);
+    v.set_project(Some(c.own.clone()));
+    Ok(v)
 }
 
 // ------------------------------------------------------------------------------------------ Steam

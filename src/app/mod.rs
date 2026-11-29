@@ -4,6 +4,8 @@
 
 pub mod data;
 pub mod files;
+pub mod history;
+pub mod project;
 pub mod recent;
 pub mod time;
 
@@ -80,6 +82,10 @@ impl After {
 pub enum DialogKind {
     Open,
     SaveAs,
+    /// The selection into a VMF of its own.
+    Export,
+    /// Another VMF pasted into the map.
+    Import,
 }
 
 #[derive(Resource, Default)]
@@ -185,8 +191,26 @@ pub enum AppOut {
     Then(Action),
 }
 
+/// Any save of the open map, whichever path wrote it, counts for «сохранено N мин назад».
+fn saved_now(ed: Option<Res<Editor>>, mut s: ResMut<Session>, mut last: Local<Option<(PathBuf, u64)>>) {
+    let Some(ed) = ed else {
+        *last = None;
+        return;
+    };
+    let now = (ed.doc.path.clone(), ed.saved_revision);
+    if let Some((p, r)) = last.as_ref() {
+        if *p == now.0 && *r != now.1 && !ed.doc.is_dirty() {
+            s.saved_at = Some(SystemTime::now());
+        }
+    }
+    *last = Some(now);
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<Session>()
+        .init_resource::<project::ProjectState>()
+        .init_resource::<history::Diffs>()
+        .add_systems(Update, (project::track, project::poll_pick, saved_now).after(crate::actions::run_actions))
         .add_systems(Update, (watch_load, poll_dialog, drops).chain().after(crate::actions::run_actions))
         .add_systems(Update, window_title)
         .add_systems(Update, window_icon)
@@ -249,6 +273,17 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
                     let r = save_as(world, &p);
                     if let Err(e) = &r {
                         world.resource_mut::<Actions>().report = Some(crate::actions::Report { title: "Не сохранено".into(), lines: vec![e.clone()], warnings: vec![], error: true });
+                    }
+                    AppOut::Done(r)
+                }
+                (k @ (DialogKind::Export | DialogKind::Import), Some(p)) => {
+                    let (r, title) = if k == DialogKind::Export {
+                        (history::export(world, history::ExportReq { path: p, ids: None, brushes: None }), "Выбранное не сохранено")
+                    } else {
+                        (history::import(world, history::ImportReq { path: p }), "Карта не вставлена")
+                    };
+                    if let Err(e) = &r {
+                        world.resource_mut::<Actions>().report = Some(crate::actions::Report { title: title.into(), lines: vec![e.clone()], warnings: vec![], error: true });
                     }
                     AppOut::Done(r)
                 }
@@ -341,7 +376,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     if mode_of(world, &path) == MapMode::WorkingCopy && !recent::same_path(&was, &path) {
         return Err("Это файл рабочей копии Вдовьего поля: его нельзя перезаписать другой картой. Выберите другое имя.".into());
     }
-    let r = files::write_doc(world, &path, files::DEFAULT_BACKUPS)?;
+    let r = files::write_doc(world, &path, project::backups_keep(world))?;
     after_write(world, &path);
     crate::wlog!("сохранено как {} (было {})", path.display(), was.display());
     let mode = mode_of(world, &path);
@@ -351,7 +386,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
 /// Saving a map that is not the working copy: the file itself, with a backup.
 pub fn save_plain(world: &mut World) -> ActionResult {
     let path = world.resource::<Editor>().doc.path.clone();
-    let r = files::write_doc(world, &path, files::DEFAULT_BACKUPS)?;
+    let r = files::write_doc(world, &path, project::backups_keep(world))?;
     after_write(world, &path);
     world.resource_mut::<Actions>().last_ui = Some(format!("Сохранено: {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
     Ok(json!({"written": r, "mode": "plain"}))
@@ -432,6 +467,7 @@ fn close_after_shot(world: &mut World) -> AppOut {
 
 /// Back to the start screen: the map's things leave the scene and the editor forgets the document.
 pub fn close_map(world: &mut World) {
+    project::closed(world);
     if let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
         if let Some(view) = camera_view(world) {
             world.resource_mut::<Session>().recent = recent::update(&path, |e| e.view = Some(view));
@@ -479,7 +515,7 @@ fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
     if world.resource::<Session>().dialog_open() {
         return Err("a file dialog is already open".into());
     }
-    if kind == DialogKind::SaveAs && !has_map(world) {
+    if kind != DialogKind::Open && !has_map(world) {
         return Err("no map is open".into());
     }
     let cur = world.get_resource::<Editor>().map(|e| e.doc.path.clone());
@@ -498,6 +534,11 @@ fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
             }
             let r = match kind {
                 DialogKind::Open => d.set_title("Открыть карту").pick_file(),
+                DialogKind::Import => d.set_title("Вставить карту в открытую").pick_file(),
+                DialogKind::Export => {
+                    let stem = name.as_deref().and_then(|n| n.rsplit_once('.')).map(|(s, _)| s.to_string()).unwrap_or_else(|| "map".into());
+                    d.set_title("Сохранить выбранное").set_file_name(format!("{stem}_part.vmf")).save_file()
+                }
                 DialogKind::SaveAs => {
                     let d = d.set_title("Сохранить карту как");
                     match name {
@@ -564,6 +605,7 @@ fn watch_load(world: &mut World) {
         let mut s = world.resource_mut::<Session>();
         s.error = Some(words.clone());
         s.opening = None;
+        world.resource_mut::<project::ProjectState>().pending = None;
         // a failed load leaves the previous map in place; autosave goes back to it
         match world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
             Some(old) => {
@@ -578,6 +620,7 @@ fn watch_load(world: &mut World) {
     world.resource_mut::<Actions>().last_ui = None;
     let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) else { return };
     world.remove_resource::<NoMap>();
+    project::loaded(world);
     let mode = mode_of(world, &path);
     let new_map = !world.resource::<Session>().current.as_ref().is_some_and(|c| recent::same_path(c, &path));
     let places = if mode == MapMode::WorkingCopy { world.resource::<Session>().wf_places.clone().unwrap_or_default() } else { Vec::new() };

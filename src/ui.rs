@@ -9,6 +9,7 @@ mod handles;
 mod more;
 mod ortho;
 mod overlay;
+mod files_win;
 mod start;
 pub(crate) mod theme;
 mod windows;
@@ -221,7 +222,8 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, start::system.after(ui_system));
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system)))
+        .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
 /// Clicks in the view mean something only while a map is open, not on the start screen.

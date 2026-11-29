@@ -880,11 +880,18 @@ fn bookmarks_file(world: &World) -> PathBuf {
     state_dir().join("bookmarks").join(format!("{}.json", map_key(world)))
 }
 
+/// The map's project keeps them; the file beside the settings is for when there is none.
 pub fn bookmarks(world: &World) -> Vec<Bookmark> {
+    if let Some(list) = crate::app::project::bookmarks(world) {
+        return list;
+    }
     std::fs::read_to_string(bookmarks_file(world)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 fn write_bookmarks(world: &World, list: &[Bookmark]) -> Result<(), String> {
+    if crate::app::project::set_bookmarks(world, list)? {
+        return Ok(());
+    }
     let f = bookmarks_file(world);
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;

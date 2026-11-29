@@ -408,7 +408,6 @@ impl Doc {
     }
 
     /// Live brushes with their owners.
-    #[cfg(test)]
     pub fn solids(&self) -> impl Iterator<Item = (u64, &SolidOwner)> {
         self.solids.iter().filter(|(_, s)| s.cur.is_some()).map(|(id, s)| (*id, &s.owner))
     }
@@ -629,6 +628,11 @@ impl Doc {
 
 /// Writes through a temporary file and a rename; the previous file goes to `backup_dir` first.
 pub fn write_atomic(path: &Path, text: &str, backup_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    write_atomic_keep(path, text, backup_dir, 30)
+}
+
+/// Like `write_atomic`, keeping `keep` backups of the file.
+pub fn write_atomic_keep(path: &Path, text: &str, backup_dir: Option<&Path>, keep: usize) -> Result<Option<PathBuf>, String> {
     let mut backup = None;
     if let (Some(dir), true) = (backup_dir, path.exists()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -636,7 +640,7 @@ pub fn write_atomic(path: &Path, text: &str, backup_dir: Option<&Path>) -> Resul
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let b = dir.join(format!("{stem}.{stamp}.vmf"));
         std::fs::copy(path, &b).map_err(|e| format!("backup {}: {e}", b.display()))?;
-        prune_backups(dir, &stem, 30);
+        prune_backups(dir, &stem, keep.max(1));
         backup = Some(b);
     }
     let tmp = path.with_extension("vmf.wfedit-tmp");

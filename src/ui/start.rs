@@ -506,6 +506,27 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
             ui.close();
         }
+        if item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
+            actions.push(Action::SaveVersion(app::history::VersionReq {}));
+            ui.close();
+        }
+        if item(ui, Cmd::FileBackups, "Копии карты…", ready) {
+            actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
+            ui.close();
+        }
+        ui.separator();
+        if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
+            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
+            ui.close();
+        }
+        if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
+            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
+            ui.close();
+        }
+        if item(ui, Cmd::Project, "Проект…", ready) {
+            actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
+            ui.close();
+        }
         ui.separator();
         if wf {
             let r = ui.button("Рабочая копия Вдовьего поля");

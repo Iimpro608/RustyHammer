@@ -226,6 +226,7 @@ fn main() {
     let mut control: Option<u16> = None;
     let mut headless = false;
     let mut hidden = false;
+    let (mut cli_mount, mut cli_gmod) = (None, None);
     let mut size = (1600u32, 900u32);
     let mut i = 0;
     let f = |s: &String| s.parse::<f32>().unwrap_or_else(|_| usage());
@@ -233,10 +234,12 @@ fn main() {
         match args[i].as_str() {
             "--mount" => {
                 paths.mount_cfg = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage()));
+                cli_mount = Some(paths.mount_cfg.clone());
                 i += 2;
             }
             "--gmod" => {
                 paths.gmod = PathBuf::from(args.get(i + 1).unwrap_or_else(|| usage()));
+                cli_gmod = Some(paths.gmod.clone());
                 i += 2;
             }
             "--shot" => {
@@ -347,7 +350,16 @@ fn main() {
     let offscreen = headless || bench.is_some() || !shots.is_empty();
     // scripted runs without a file keep opening the working copy, as they always did
     let empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
-    let loader = if empty { Loader::idle() } else { spawn_loader(&paths, paths.vmf.clone(), None, true) };
+    app::project::set_cli(cli_mount, cli_gmod);
+    let mut projects = app::project::ProjectState::default();
+    let loader = if empty {
+        Loader::idle()
+    } else {
+        let l = app::project::locate(&paths, &paths.vmf);
+        let c = app::project::content(&l);
+        projects.pending = Some((l, c.key.clone()));
+        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), true)
+    };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
         actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1) });
@@ -427,6 +439,7 @@ fn main() {
         .insert_resource(Cli { offscreen, bench, control_port, shots_dir })
         .insert_resource(sound::Sounds::with_dirs(vec![paths.wf.join("build/out/scripts")]))
         .insert_resource(AppPaths(paths))
+        .insert_resource(projects)
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
@@ -474,7 +487,7 @@ fn read_places(path: &Path) -> Places {
     Places(out)
 }
 
-fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, first: bool) -> Loader {
+fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, first: bool) -> Loader {
     let started = Instant::now();
     let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
     let result = Arc::new(Mutex::new(None));
@@ -499,6 +512,14 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                 if !la.vmf.exists() {
                     anyhow::bail!("файл карты не найден: {} — откройте карту через 1_open_map.bat или укажите путь к .vmf", la.vmf.display());
                 }
+                let vfs = match (vfs, &content) {
+                    (Some(v), _) => Some(v),
+                    (None, Some(c)) => {
+                        prog.lock().unwrap().stage = "Индекс контента проекта".into();
+                        Some(Arc::new(app::project::build_vfs(c).map_err(|e| anyhow::anyhow!(e))?))
+                    }
+                    (None, None) => None,
+                };
                 if vfs.is_none() && !la.mount_cfg.exists() {
                     anyhow::bail!("не найден mount.cfg: {} — без него не найти модели и текстуры", la.mount_cfg.display());
                 }
@@ -527,12 +548,12 @@ impl Loader {
 /// Starts loading another file (or the same one again); the current map stays on screen until it is ready.
 /// Another file than the one open is a fresh start: its own camera place and autosave.
 pub fn start_reload(world: &mut World, vmf: PathBuf) {
-    let vfs = world.get_resource::<Lib>().map(|l| l.vfs.clone());
+    let (content, vfs) = app::project::prepare(world, &vmf);
     let first = !world.get_resource::<editor::Editor>().is_some_and(|e| app::recent::same_path(&e.doc.path, &vmf));
     if first {
         app::retarget_autosave(world, &vmf);
     }
-    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, first);
+    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
 }
@@ -613,7 +634,8 @@ fn poll_loader(world: &mut World) {
     }
     let Scene { doc, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes));
-    if !world.contains_resource::<Lib>() {
+    // another project's content: the library of loaded models and textures starts over
+    if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
         let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();

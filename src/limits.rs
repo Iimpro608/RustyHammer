@@ -82,6 +82,8 @@ pub enum DocKey {
     Disp,
     EntData,
     Models,
+    /// t-junction indices the build tool's parts are expected to cost
+    Seams,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,7 +115,7 @@ pub const DEFS: &[Def] = &[
     Def { id: "primindices", title: "Индексы швов (t-junction)", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
         what: "Треугольники, которыми vbsp латает Т-образные стыки граней (лумп 39). У нас уже переполнялся на 65 536: vbsp тогда бросает латать швы, и в игре видны щели. Ест мелкая кладка func_detail вплотную к крупным граням.",
         advice: "Преврати мелкую кладку в модель (prop_static); не прижимай мелкие браши к большим плоскостям; объедини соседние мелкие браши в один.",
-        est: Est::Never, attr: Attr::BrushCells },
+        est: Est::Delta(DocKey::Seams), attr: Attr::BrushCells },
     Def { id: "primitives", title: "Заплатки швов", limit: Some(32_768), unit: Unit::Count, proof: Proof::Sdk,
         what: "Сами заплатки Т-образных стыков (лумп 37), к ним относятся индексы швов.",
         advice: BRUSH_ADVICE, est: Est::Never, attr: Attr::BrushCells },
@@ -372,6 +374,8 @@ pub struct DocCounts {
     pub disp: usize,
     pub entdata: usize,
     pub models: usize,
+    #[serde(default)]
+    pub seams: usize,
 }
 
 impl DocCounts {
@@ -383,6 +387,7 @@ impl DocCounts {
             DocKey::Disp => self.disp,
             DocKey::EntData => self.entdata,
             DocKey::Models => self.models,
+            DocKey::Seams => self.seams,
         }
     }
 }
@@ -403,6 +408,8 @@ pub struct BuiltCount {
     pub parts: usize,
     pub brushes: usize,
     pub sides: usize,
+    /// Expected t-junction indices (`crate::build::seam_cost`).
+    pub seams: usize,
     #[serde(skip)]
     pub solids: Vec<u64>,
 }
@@ -486,6 +493,7 @@ pub fn scan(doc: &Doc) -> DocScan {
     let mut owners: HashMap<u64, ()> = HashMap::new();
     let mut built = BuiltCount::default();
     let mut is_built: HashMap<u64, bool> = HashMap::new();
+    let part_of = |kv: &[(String, String)]| kv.iter().find(|(k, _)| k.eq_ignore_ascii_case(crate::build::parts::KEY)).map(|(_, v)| v.clone());
     let mut cells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     let mut dcells: HashMap<(i64, i64), (usize, Vec<u64>)> = HashMap::new();
     for (sid, owner) in doc.solids() {
@@ -504,13 +512,20 @@ pub fn scan(doc: &Doc) -> DocScan {
             s.0 += sides;
             s.1.push(sid);
             if let Some(eid) = owner.entity() {
-                let b = *is_built.entry(eid).or_insert_with(|| {
-                    let has = |kv: &[(String, String)]| kv.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::build::parts::KEY));
-                    match owner {
-                        SolidOwner::New { kv, .. } => has(kv),
-                        _ => doc.get(eid).is_some_and(|e| has(&e.kv)),
+                let b = match is_built.get(&eid) {
+                    Some(b) => *b,
+                    None => {
+                        let key = match owner {
+                            SolidOwner::New { kv, .. } => part_of(kv),
+                            _ => doc.get(eid).and_then(|e| part_of(&e.kv)),
+                        };
+                        if let Some(p) = key.as_deref().and_then(crate::build::parts::parse) {
+                            built.seams += crate::build::seam_cost(&p.part);
+                        }
+                        is_built.insert(eid, key.is_some());
+                        key.is_some()
                     }
-                });
+                };
                 if b {
                     built.brushes += 1;
                     built.sides += sides;
@@ -541,6 +556,7 @@ pub fn scan(doc: &Doc) -> DocScan {
     let cells = cells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
     let dcells = dcells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
     built.parts = is_built.values().filter(|b| **b).count();
+    c.seams = built.seams;
     DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10), built }
 }
 

@@ -78,15 +78,17 @@ if '--only-compile' not in sys.argv:
         ed.house(op='room', a=[x0 + 352, y0 + 32], b=[x0 + 608, y0 + 352])
         check(len(walls()) == 7, f'two rooms sharing a wall: {len(walls())} walls')
         save('rooms')
-        south = sorted((w for w in walls() if w['a'][1] == w['b'][1] == y0 + 32), key=lambda w: min(w['a'][0], w['b'][0]))
-        for w in south:
-            ln = abs(w['b'][0] - w['a'][0])
-            ed.house(op='opening', ent=w['ent'], u=ln * 0.3, kind='door', leaf=True)
-            w2 = next(v for v in walls() if v['a'] == w['a'] and v['b'] == w['b'])
-            ed.house(op='opening', ent=w2['ent'], u=ln * 0.72, kind='window')
-        north = [w for w in walls() if w['a'][1] == w['b'][1] == y0 + 352]
-        for w in north:
-            ed.house(op='opening', ent=w['ent'], u=abs(w['b'][0] - w['a'][0]) / 2, kind='window')
+        def at(a, b):
+            return next(v for v in walls() if v['a'] == a and v['b'] == b)
+
+        south = [(w['a'], w['b']) for w in walls() if w['a'][1] == w['b'][1] == y0 + 32]
+        north = [(w['a'], w['b']) for w in walls() if w['a'][1] == w['b'][1] == y0 + 352]
+        for a, b in south:
+            ln = abs(b[0] - a[0])
+            ed.house(op='opening', ent=at(a, b)['ent'], u=ln * 0.3, kind='door', leaf=True)
+            ed.house(op='opening', ent=at(a, b)['ent'], u=ln * 0.72, kind='window')
+        for a, b in north:
+            ed.house(op='opening', ent=at(a, b)['ent'], u=abs(b[0] - a[0]) / 2, kind='window')
         check(sum(len(w['ops']) for w in walls()) == 6, f'2 doors, 4 windows: {sum(len(w["ops"]) for w in walls())}')
         save('openings')
         ed.house(op='roof', at=[x0 + 192, y0 + 192], kind='gable', by=40, w=16, floor=True)

@@ -1675,7 +1675,7 @@ fn ui_system(
                     settings.foliage_distance = d;
                 }
                 theme::section(ui, "Свет и небо");
-                // the game-light views show the map as the game does: always night, always the sky
+                // the game-light views show the light, sky and fog the map itself sets
                 let mut night = env.night || env.game;
                 let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
                 theme::mark(ui.ctx(), "view:night", r.rect);

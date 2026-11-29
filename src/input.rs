@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
+use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::window::{CursorLeft, CursorMoved, PrimaryWindow, WindowEvent};
@@ -37,6 +37,8 @@ pub enum Step {
     KeyDown(String),
     KeyUp(String),
     Key(String),
+    /// Each character as a key press and release.
+    Text(String),
     Wheel(f32),
     Leave,
     Wait(u32),
@@ -88,30 +90,62 @@ fn button(s: &str) -> Option<MouseButton> {
     })
 }
 
-fn key(s: &str) -> Option<(KeyCode, Key, Option<&'static str>)> {
-    let ch = |c: &'static str, k: KeyCode| Some((k, Key::Character(c.into()), Some(c)));
+fn key(s: &str) -> Option<(KeyCode, Key, Option<String>)> {
+    let named = |k: KeyCode, l: Key| Some((k, l, None));
     match s {
-        "Escape" => Some((KeyCode::Escape, Key::Escape, None)),
-        "Enter" => Some((KeyCode::Enter, Key::Enter, None)),
-        "Tab" => Some((KeyCode::Tab, Key::Tab, None)),
-        "Delete" => Some((KeyCode::Delete, Key::Delete, None)),
-        "ArrowUp" => Some((KeyCode::ArrowUp, Key::ArrowUp, None)),
-        "ArrowDown" => Some((KeyCode::ArrowDown, Key::ArrowDown, None)),
-        "Space" => Some((KeyCode::Space, Key::Space, Some(" "))),
-        "Shift" => Some((KeyCode::ShiftLeft, Key::Shift, None)),
-        "Control" => Some((KeyCode::ControlLeft, Key::Control, None)),
-        "Alt" => Some((KeyCode::AltLeft, Key::Alt, None)),
-        "[" => ch("[", KeyCode::BracketLeft),
-        "]" => ch("]", KeyCode::BracketRight),
-        "d" => ch("d", KeyCode::KeyD),
-        "g" => ch("g", KeyCode::KeyG),
-        "h" => ch("h", KeyCode::KeyH),
-        "k" => ch("k", KeyCode::KeyK),
-        "r" => ch("r", KeyCode::KeyR),
-        "w" => ch("w", KeyCode::KeyW),
-        "z" => ch("z", KeyCode::KeyZ),
-        _ => None,
+        "Escape" => return named(KeyCode::Escape, Key::Escape),
+        "Enter" => return Some((KeyCode::Enter, Key::Enter, None)),
+        "Tab" => return named(KeyCode::Tab, Key::Tab),
+        "Delete" => return named(KeyCode::Delete, Key::Delete),
+        "Backspace" => return named(KeyCode::Backspace, Key::Backspace),
+        "Shift" => return named(KeyCode::ShiftLeft, Key::Shift),
+        "Control" => return named(KeyCode::ControlLeft, Key::Control),
+        "Alt" => return named(KeyCode::AltLeft, Key::Alt),
+        "Left" => return named(KeyCode::ArrowLeft, Key::ArrowLeft),
+        "Right" => return named(KeyCode::ArrowRight, Key::ArrowRight),
+        "Up" | "ArrowUp" => return named(KeyCode::ArrowUp, Key::ArrowUp),
+        "Down" | "ArrowDown" => return named(KeyCode::ArrowDown, Key::ArrowDown),
+        "Home" => return named(KeyCode::Home, Key::Home),
+        "End" => return named(KeyCode::End, Key::End),
+        "PageUp" => return named(KeyCode::PageUp, Key::PageUp),
+        "PageDown" => return named(KeyCode::PageDown, Key::PageDown),
+        "Space" => return Some((KeyCode::Space, Key::Space, Some(" ".into()))),
+        "F1" => return named(KeyCode::F1, Key::F1),
+        "F2" => return named(KeyCode::F2, Key::F2),
+        "F3" => return named(KeyCode::F3, Key::F3),
+        "F4" => return named(KeyCode::F4, Key::F4),
+        "F5" => return named(KeyCode::F5, Key::F5),
+        "F6" => return named(KeyCode::F6, Key::F6),
+        "F7" => return named(KeyCode::F7, Key::F7),
+        "F8" => return named(KeyCode::F8, Key::F8),
+        "F9" => return named(KeyCode::F9, Key::F9),
+        "F10" => return named(KeyCode::F10, Key::F10),
+        "F11" => return named(KeyCode::F11, Key::F11),
+        "F12" => return named(KeyCode::F12, Key::F12),
+        _ => {}
     }
+    let mut it = s.chars();
+    let c = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    let lc = c.to_ascii_lowercase();
+    let code = match lc {
+        'a' => KeyCode::KeyA, 'b' => KeyCode::KeyB, 'c' => KeyCode::KeyC, 'd' => KeyCode::KeyD, 'e' => KeyCode::KeyE,
+        'f' => KeyCode::KeyF, 'g' => KeyCode::KeyG, 'h' => KeyCode::KeyH, 'i' => KeyCode::KeyI, 'j' => KeyCode::KeyJ,
+        'k' => KeyCode::KeyK, 'l' => KeyCode::KeyL, 'm' => KeyCode::KeyM, 'n' => KeyCode::KeyN, 'o' => KeyCode::KeyO,
+        'p' => KeyCode::KeyP, 'q' => KeyCode::KeyQ, 'r' => KeyCode::KeyR, 's' => KeyCode::KeyS, 't' => KeyCode::KeyT,
+        'u' => KeyCode::KeyU, 'v' => KeyCode::KeyV, 'w' => KeyCode::KeyW, 'x' => KeyCode::KeyX, 'y' => KeyCode::KeyY,
+        'z' => KeyCode::KeyZ,
+        '0' => KeyCode::Digit0, '1' => KeyCode::Digit1, '2' => KeyCode::Digit2, '3' => KeyCode::Digit3, '4' => KeyCode::Digit4,
+        '5' => KeyCode::Digit5, '6' => KeyCode::Digit6, '7' => KeyCode::Digit7, '8' => KeyCode::Digit8, '9' => KeyCode::Digit9,
+        '[' => KeyCode::BracketLeft, ']' => KeyCode::BracketRight, '-' => KeyCode::Minus, '=' => KeyCode::Equal,
+        '.' => KeyCode::Period, ',' => KeyCode::Comma, '/' => KeyCode::Slash, ';' => KeyCode::Semicolon, '`' => KeyCode::Backquote,
+        '+' => KeyCode::NumpadAdd, '?' => KeyCode::Slash,
+        // other characters (Cyrillic and so on) come as text on a key the editor has no shortcut for
+        _ => KeyCode::F24,
+    };
+    Some((code, Key::Character(c.to_string().into()), Some(c.to_string())))
 }
 
 /// One step a frame, as an OS would deliver them.
@@ -122,6 +156,7 @@ fn feed(
     win: Query<Entity, With<PrimaryWindow>>,
     mut ev: MessageWriter<WindowEvent>,
     mut moved: MessageWriter<CursorMoved>,
+    mut motion: MessageWriter<MouseMotion>,
     mut left: MessageWriter<CursorLeft>,
     mut buttons: MessageWriter<MouseButtonInput>,
     mut wheel: MessageWriter<MouseWheel>,
@@ -137,6 +172,10 @@ fn feed(
     let mut mv = |to: Vec2, p: &mut Option<Vec2>, ev: &mut MessageWriter<WindowEvent>| {
         let m = CursorMoved { window, position: to, delta: p.map(|a| to - a) };
         *p = Some(to);
+        if let Some(d) = m.delta {
+            // a real mouse reports raw motion along with the cursor
+            motion.write(MouseMotion { delta: d });
+        }
         ev.write(WindowEvent::CursorMoved(m.clone()));
         moved.write(m);
     };
@@ -189,6 +228,11 @@ fn feed(
         Step::Key(n) => {
             k(&n, ButtonState::Pressed, &mut ev);
             s.steps.push_front(Step::KeyUp(n));
+        }
+        Step::Text(t) => {
+            for c in t.chars().rev() {
+                s.steps.push_front(Step::Key(c.to_string()));
+            }
         }
         Step::Wheel(y) => {
             let m = MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y, window, phase: TouchPhase::Moved };

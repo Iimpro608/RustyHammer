@@ -359,7 +359,7 @@ fn run_fix(world: &mut World) {
                 f.checked = Some(Err(e));
             }
         }
-        Some(FixCmd::Apply) if f.checking().is_none() => match fix::apply(world, &f.ids) {
+        Some(FixCmd::Apply) if f.checking().is_none() => match fix::ready(&f, world.resource::<Editor>().revision).and_then(|_| fix::apply(world, &f.ids)) {
             Ok(n) => {
                 crate::wlog!("отдельной моделью: {n} брашей");
                 let mut st = world.resource_mut::<OptState>();
@@ -370,7 +370,10 @@ fn run_fix(world: &mut World) {
                 ));
                 keep = false;
             }
-            Err(e) => f.checked = Some(Err(e)),
+            Err(e) => {
+                crate::wlog!("отдельной моделью: не применено: {e}");
+                world.resource_mut::<OptState>().note = Some(format!("Не применено: {e}"));
+            }
         },
         _ => {}
     }
@@ -533,22 +536,30 @@ fn show(st: &mut OptState, actions: &mut crate::actions::Actions, material: bool
 
 /// What «Облегчить» offers for a row: the change, the expected gain, the check build and its numbers.
 /// `cmd`: Some(None) closes the panel.
-fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, cmd: &mut Option<Option<FixCmd>>) {
+fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<FixCmd>>) {
     ui.add_space(6.0);
     let fr = egui::Frame::new().fill(theme::BG).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(egui::RichText::new("Сделать отдельной моделью").size(14.5).color(theme::TEXT));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Сделать отдельной моделью").size(14.5).color(theme::TEXT));
+            ui.label(egui::RichText::new("не сверено с игрой").size(12.0).color(theme::WARN)).on_hover_text("В игре этот приём ещё не смотрели: после сборки пройдите по постройке и проверьте стыки");
+        });
         ui.label(
             egui::RichText::new(
                 "Эти браши станут отдельной моделью (func_brush). Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
-                 Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Если в игре на стыках внутри постройки заметны искры — отмените.",
+                 Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Применить можно только после проверки сборкой.",
             )
             .size(12.5)
             .color(theme::TEXT_DIM),
         );
         ui.add_space(2.0);
-        ui.label(egui::RichText::new(format!("Ожидается: швов примерно −{} · переедет {}", fmt_n(f.est), crate::names::count(f.ids.len(), "браш", "браша", "брашей"))).size(13.5).color(theme::ACCENT));
-        let leaked = matches!(&f.checked, Some(Ok(c)) if c.leaked);
+        let seams = match &f.checked {
+            Some(Ok(c)) => format!("−{} швов", fmt_n(c.before.get("primindices").copied().unwrap_or(0.0) - c.after.get("primindices").copied().unwrap_or(0.0))),
+            _ => format!("примерно −{} швов", fmt_n(f.est)),
+        };
+        ui.label(egui::RichText::new(format!("{seams}; +1 сущность; возможны тонкие искры на стыках внутри постройки — посмотрите в игре")).size(13.5).color(theme::ACCENT));
+        ui.label(theme::faint(format!("Переедет {}", crate::names::count(f.ids.len(), "браш", "браша", "брашей"))));
+        let ready = fix::ready(f, rev);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let busy = f.checking().is_some();
@@ -557,7 +568,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, cmd: &mut Option<Option<FixCmd>>) 
             if b.on_hover_text("Собрать карту до и после во временной папке и сравнить. Около полуминуты; карта не меняется").clicked() {
                 *cmd = Some(Some(FixCmd::Check));
             }
-            let b = ui.add_enabled(!busy && !leaked && !f.ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(110.0, 32.0)));
+            let b = ui.add_enabled(ready.is_ok() && !f.ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(110.0, 32.0)));
             theme::mark(ui.ctx(), "opt:fix:apply", b.rect);
             if b.on_hover_text("Одним шагом; Ctrl+Z вернёт как было").clicked() {
                 *cmd = Some(Some(FixCmd::Apply));
@@ -593,10 +604,17 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, cmd: &mut Option<Option<FixCmd>>) 
                         ui.end_row();
                     }
                 });
-                if c.leaked {
-                    ui.colored_label(theme::ERROR, "С этой правкой карта протекает наружу — применять нельзя.");
-                } else {
-                    ui.label(theme::faint(format!("Проверено сборкой за {:.0} с, утечек нет.", c.sec)));
+                let (near, refuse) = fix::verdict(c);
+                for n in &near {
+                    ui.colored_label(theme::WARN, format!("Близко к пределу — {n}"));
+                }
+                match refuse {
+                    Some(why) => {
+                        ui.colored_label(theme::ERROR, format!("Применять нельзя: {why}."));
+                    }
+                    None => {
+                        ui.label(theme::faint(format!("Проверено сборкой за {:.0} с, утечек нет.", c.sec)));
+                    }
                 }
             }
             Some(Err(e)) => {
@@ -622,6 +640,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = st.open;
     let brushes = ed.as_ref().map(|e| e.doc.solids().count()).unwrap_or(0);
+    let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
     let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
         ui.horizontal_wrapped(|ui| {
@@ -732,7 +751,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                         });
                     });
                     if let Some(f) = st.fix.as_ref().filter(|f| f.piece == r.piece && !mats) {
-                        fix_panel(ui, f, &mut fix_cmd);
+                        fix_panel(ui, f, rev, &mut fix_cmd);
                     }
                 });
                 theme::mark(ui.ctx(), format!("opt:row:{k}"), fr.response.rect);
@@ -759,6 +778,9 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     });
     if let Some(r) = resp {
         theme::mark(&ctx, "opt:win", r.response.rect);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.egui_wants_keyboard_input() {
+        open = false;
     }
     st.open = open;
     Ok(())
@@ -816,6 +838,7 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
             st.want = true;
         }
     }
+    let rev = world.get_resource::<Editor>().map(|e| e.revision).unwrap_or(0);
     let st = world.resource::<OptState>();
     let busy = st.job.is_some() || st.want;
     match req.op.as_str() {
@@ -833,7 +856,16 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
                 "busy": busy, "open": st.open, "heat": st.heat, "heat_meshes": st.heat_ents.len(), "measure": m.code(), "view": if mats { "materials" } else { "things" },
                 "tj_lump": rep.tj_lump, "tj_orphan": rep.tj_orphan, "tj_faces": rep.tj_faces, "tj_untraced": rep.tj_untraced.round(), "faces": rep.faces, "solids": rep.solids,
                 "shown": st.shown.map(|(m, i)| json!({"materials": m, "piece": i})),
-                "fix": st.fix.as_ref().map(|f| f.json()), "done": st.done, "note": st.note,
+                "fix": st.fix.as_ref().map(|f| {
+                    let mut v = f.json();
+                    v["ready"] = json!(fix::ready(f, rev).err().unwrap_or_default());
+                    if let Some(Ok(c)) = &f.checked {
+                        let (near, refuse) = fix::verdict(c);
+                        v["near"] = json!(near);
+                        v["refuse"] = json!(refuse);
+                    }
+                    v
+                }), "done": st.done, "note": st.note,
                 "rows": order.iter().take(req.top.unwrap_or(10)).map(|r| piece_json(list(r), r, m)).collect::<Vec<_>>(),
             }))
         }

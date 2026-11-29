@@ -3,7 +3,7 @@ import json, math, socket, sys, time
 
 SB = 'C:/rh_sandbox'
 SHOTS = SB + '/sb3/shots'
-sock = socket.create_connection(('127.0.0.1', 27735))
+sock = socket.create_connection(('127.0.0.1', int(__import__('os').environ.get('WF_PORT', 27735))))
 f = sock.makefile('rwb')
 n = 0
 fails = []

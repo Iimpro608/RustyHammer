@@ -73,6 +73,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
     Some(match c {
         Cmd::ToolLight => Tool::Light,
         Cmd::ToolScatter => Tool::Scatter,
+        Cmd::ToolFoliage => Tool::Foliage,
         Cmd::ToolErase => Tool::Erase,
         Cmd::ToolMeasure => Tool::Measure,
         Cmd::ToolFigure => Tool::Figure,

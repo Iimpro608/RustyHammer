@@ -68,12 +68,16 @@ inp({'move': [700, 600]}, frames=6)
 u = ui()
 tools = sorted(k for k in u['rects'] if k.startswith('tool:'))
 print('strip:', tools)
-check(set(tools) >= {'tool:Двигать', 'tool:Повернуть', 'tool:Поставить', 'tool:Удалить', 'tool:Отменить', 'tool:Вернуть', 'tool:Сохранить', 'tool:Собрать', 'tool:Ещё'} and 'tool:Свет' not in tools, 'simple strip has the everyday tools only')
+# tools sit in groups («Вещи», «Строить», «Земля», «Свет»); a group's row opens beside the strip
+groups = sorted(k for k in u['rects'] if k.startswith('group:') and not k.startswith('group:row:'))
+print('groups:', groups)
+check(set(tools) >= {'tool:Двигать', 'tool:Удалить', 'tool:Отменить', 'tool:Вернуть', 'tool:Сохранить', 'tool:Собрать', 'tool:Ещё'} and 'group:things' in groups and not any(k.startswith('group:row:') for k in u['rects']), 'simple strip: «Двигать», the groups, Delete, Undo/Redo, Save/Build, More')
 menus = sorted(k for k in u['rects'] if k.startswith('menu:'))
 check(menus == ['menu:Карта сверху', 'menu:Места', 'menu:Слои', 'menu:Файл'], f'top bar menus: {menus}')
 shot('empty')
 
-# 1. place: «Поставить», pick the kind «дерево»… whatever kind is first, then the first model, click the ground
+# 1. place: «Вещи» → «Поставить», pick the kind «дерево»… whatever kind is first, then the first model, click the ground
+inp({'key': '1'}, frames=4)
 click('tool:Поставить')
 u = ui()
 kinds = [k for k in u['rects'] if k.startswith('kind:')]
@@ -107,7 +111,8 @@ o1 = [e for e in call(cmd='list', mine=True, limit=2000)['entities'] if e['id'] 
 check(math.hypot(o1[0] - o0[0], o1[1] - o0[1]) > 20, f'moved: {o0} -> {o1}')
 
 # 3. turn
-click('tool:Повернуть')
+inp({'key': '1'}, frames=4)
+click('tool:Вращать')
 settle(3)
 h = ui()['handles']
 ring = h['ring']
@@ -133,7 +138,10 @@ click('tool:Удалить', frames=6)
 gone = not [e for e in call(cmd='list', mine=True, limit=2000)['entities'] if e['id'] == new['id']]
 check(gone, 'deleted with the strip button')
 
-# «Ещё»: open, pin «Линейка», it shows on the strip, unpin
+# «Ещё»: open, pin «Линейка», it shows on the strip, unpin (with «Вращать» put down, so the «Вещи» row with
+# its own «Линейка» is closed)
+inp({'key': 'Escape'}, frames=3)
+inp({'key': 'Escape'}, frames=3)
 click('tool:Ещё')
 u = ui()
 check('more:tool.measure' in u['rects'], 'more tools window open')
@@ -152,11 +160,12 @@ u = ui()
 m = u['rects']['mode']
 inp({'click_at': [m[2] - 20, (m[1] + m[3]) / 2]}, frames=4)
 u = ui()
-check('menu:Слои' in u['rects'] and 'tool:Свет' in u['rects'], 'full layout: layers menu and all tools')
+check('menu:Слои' in u['rects'] and 'group:light' in u['rects'], 'full layout: layers menu and the tool groups')
 shot('full')
-click('strip:world')
-check('tool:Свет' not in ui()['rects'], 'full: a strip section folds')
-click('strip:world')
+inp({'key': '4'}, frames=4)
+check('group:row:light' in ui()['rects'], 'full: key 4 opens the «Свет» row')
+inp({'key': '4'}, frames=4)
+check('group:row:light' not in ui()['rects'], 'full: key 4 again closes it')
 inp({'click_at': [m[0] + 20, (m[1] + m[3]) / 2]}, frames=4)
-check('tool:Свет' not in ui()['rects'], 'back to simple')
+check('tool:Выбор' not in ui()['rects'] and 'tool:Двигать' in ui()['rects'], 'back to simple')
 print('FAILS:', fails)

@@ -157,9 +157,14 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
                             Some(t) => {
                                 ui.painter().rect_filled(r, 3, Color32::from_gray(96));
                                 ui.painter().image(*t, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                theme::mark(ui.ctx(), format!("hidden:thumb:{}", st.seq), r);
                             }
+                            // the catalogue picture is still being drawn, or there is no model
                             None => {
-                                crate::icons::paint(ui.painter(), r.shrink(7.0), if st.brushes.is_empty() { Icon::Hide } else { Icon::Build }, theme::TEXT_DIM, &u.icons);
+                                ui.painter().rect_filled(r, 3, theme::SURFACE_HI);
+                                let icon = if !st.brushes.is_empty() { Icon::Build } else if st.model.is_some() { Icon::Place } else { Icon::Hide };
+                                crate::icons::paint(ui.painter(), r.shrink(7.0), icon, theme::TEXT_DIM, &u.icons);
+                                theme::mark(ui.ctx(), format!("hidden:icon:{}", st.seq), r);
                             }
                         }
                         ui.add(egui::Label::new(&st.label).truncate()).on_hover_text(&st.label);

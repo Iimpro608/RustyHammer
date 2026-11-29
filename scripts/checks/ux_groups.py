@@ -1,0 +1,145 @@
+"""Tool groups on the strip: «Вещи / Строить / Земля / Свет».
+
+A group's row opens to the right of the strip and stays while one of its tools is in hand; one click on a
+tool takes it; the group remembers its last tool; Esc goes back to «Двигать»; in «Простой» a row shows at
+most five tools and the rest behind «…»; keys 1–4 open the groups; the light bar sits in the «Свет» row
+and stays while game light, the player's eyes or listening is on. Also at 1366×768.
+
+usage: ux_groups.py   (env WF_PORT, WF_SHOTS, WF_TAG)
+"""
+import sys
+sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
+from uxlib import Ed, centre
+
+e = Ed()
+e.wait_loaded()
+
+
+def tool():
+    return (e.ui().get('tool') or '').lower()
+
+
+def row(code):
+    return e.mark(f'group:row:{code}')
+
+
+def inside(a, b):
+    return a[0] >= b[0] - 1 and a[1] >= b[1] - 1 and a[2] <= b[2] + 1 and a[3] <= b[3] + 1
+
+
+def fresh():
+    e.reset_input()
+    for _ in range(3):
+        e.inp({'key': 'Escape'}, frames=2)
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+
+
+for simple in (False, True):
+    mode = 'simple' if simple else 'full'
+    e.call(cmd='settings', set={'simple': simple})
+    e.settle(6)
+    fresh()
+    for code in ('things', 'build', 'ground', 'light'):
+        e.check(e.mark(f'group:{code}') is not None, f'{mode}: group tile «{code}» on the strip')
+    tools = e.mark('strip')
+    e.check(row('things') is None, f'{mode}: no row open at rest')
+
+    # a click on the group opens its row to the right of the strip
+    e.click(centre(e.mark('group:things')))
+    e.settle(4)
+    r = row('things')
+    e.check(r is not None and tools and r[0] >= tools[2] - 1, f'{mode}: «Вещи» opens its row right of the strip {r}')
+    e.shot(f'groups_{mode}_things')
+    t = e.mark('tool:Вращать')
+    e.check(t is not None and r is not None and inside(t, r), f'{mode}: «Вращать» is in the row')
+    if t:
+        e.click(centre(t))
+        e.settle(4)
+        e.check('rotate' in tool(), f'{mode}: one click takes the tool ({tool()})')
+        e.check(row('things') is not None, f'{mode}: the row stays while its tool is in hand')
+    # a click in the 3D view leaves the row as it is
+    v = e.ui()['view_rect']
+    z = e.ui().get('zoom') or 1
+    e.click([(v[0] + (v[2] - v[0]) * 0.6) * z, (v[1] + (v[3] - v[1]) * 0.4) * z])
+    e.settle(4)
+    e.check(row('things') is not None, f'{mode}: a click in the view leaves the row')
+    e.inp({'key': 'Escape'}, frames=4)
+    e.settle(3)
+    e.check('select' in tool() and row('things') is None, f'{mode}: Esc goes back to «Двигать» and closes the row ({tool()})')
+
+    # the group remembers its last tool
+    e.inp({'key': '1'}, frames=4)
+    e.settle(4)
+    e.check(row('things') is not None and 'rotate' in tool(), f'{mode}: key 1 opens «Вещи» with its last tool ({tool()})')
+    e.inp({'key': '1'}, frames=4)
+    e.settle(4)
+    e.check(row('things') is None and 'select' in tool(), f'{mode}: key 1 again closes it ({tool()})')
+
+    # in «Простой» at most five tools, the rest behind «…»
+    if simple:
+        e.inp({'key': '1'}, frames=4)
+        e.settle(4)
+        r = row('things')
+        m = e.mark('group:more:things')
+        e.check(m is not None, 'simple: «…» in the «Вещи» row')
+        e.check(e.mark('tool:Фигура') is None, 'simple: «Фигура» is behind «…»')
+        if m:
+            e.click(centre(m))
+            e.settle(4)
+            e.check(e.mark('tool:Фигура') is not None, 'simple: «…» shows the rest of the row')
+            e.shot('groups_simple_more')
+        fresh()
+
+    # «Земля»: «Рельеф» in its row, one click takes it
+    e.inp({'key': '3'}, frames=4)
+    e.settle(4)
+    t = e.mark('tool:Рельеф')
+    e.check(row('ground') is not None and t is not None, f'{mode}: key 3 opens «Земля» with «Рельеф»')
+    if t:
+        e.click(centre(t))
+        e.settle(4)
+        e.check('terrain' in tool(), f'{mode}: «Рельеф» taken ({tool()})')
+    fresh()
+
+    # «Свет»: the light bar sits in its row
+    e.inp({'key': '4'}, frames=4)
+    e.settle(6)
+    r = row('light')
+    lm = e.mark('light:mode')
+    e.check(r is not None and lm is not None and lm[0] >= r[2] - 2, f'{mode}: key 4 opens «Свет» with the light bar after its tools {r} {lm}')
+    e.shot(f'groups_{mode}_light')
+    # eyes on: the bar stays after Esc and after another group is opened
+    eb = e.mark('light:eyes')
+    if eb:
+        e.click(centre(eb))
+        e.settle(8)
+        e.inp({'key': 'Escape'}, frames=4)
+        e.settle(4)
+        e.check(e.mark('light:eyes') is not None, f'{mode}: with the eyes on the light bar stays after Esc')
+        e.inp({'key': '1'}, frames=4)
+        e.settle(4)
+        e.inp({'key': 'Escape'}, frames=4)
+        e.settle(4)
+        e.check(e.mark('light:eyes') is not None, f'{mode}: with the eyes on the light bar stays after another group')
+        eb = e.mark('light:eyes')
+        e.click(centre(eb))
+        e.settle(8)
+        fresh()
+        e.check(e.mark('light:mode') is None, f'{mode}: eyes off, the light bar goes with the «Свет» row')
+    # listening
+    e.inp({'key': '4'}, frames=4)
+    e.settle(4)
+    lb = e.mark('listen:open')
+    if lb:
+        e.click(centre(lb))
+        e.settle(6)
+        fresh()
+        e.check(e.mark('listen:open') is not None, f'{mode}: while listening the light bar stays')
+        e.click(centre(e.mark('listen:open')))
+        e.settle(6)
+        fresh()
+    fresh()
+
+e.call(cmd='settings', set={'simple': False})
+sys.exit(1 if e.done() else 0)

@@ -19,7 +19,7 @@ fn cut(in: prepass_io::VertexOutput) {
     let uv = vec3<f32>(in.uv, 1.0);
     let uv1 = vec2<f32>(dot(p.xf1a.xyz, uv), dot(p.xf1b.xyz, uv));
     let a = textureSampleLevel(t1, s1, uv1, 0.0).a * p.tint.a;
-    if (p.flags.x > 0.0 && p.flags.y > 0.5 && a < p.flags.x) {
+    if (p.flags.x != 0.0 && p.flags.y > 0.5 && a < abs(p.flags.x)) {
         discard;
     }
 #endif

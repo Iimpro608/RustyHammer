@@ -312,9 +312,9 @@ pub fn fit(f: &Found, lo: [f64; 2], hi: [f64; 2], top: f64) -> Option<Fit> {
 }
 
 /// The brushes that make the map fill `b`: the shell's six slabs and the ground squares along the moved edges.
-fn changes(ed: &mut Editor, f: &Found, b: &Fit) -> Vec<(u64, Option<String>, SolidOwner)> {
+fn changes(doc: &mut Doc, f: &Found, b: &Fit) -> Vec<(u64, Option<String>, SolidOwner)> {
     let Some(s) = &f.shell else { return Vec::new() };
-    let nl = ed.doc.line_break();
+    let nl = doc.line_break();
     let lo = [b.lo[0], b.lo[1], s.lo[2]];
     let hi = [b.hi[0], b.hi[1], b.top];
     let mut out = Vec::new();
@@ -334,6 +334,7 @@ fn changes(ed: &mut Editor, f: &Found, b: &Fit) -> Vec<(u64, Option<String>, Sol
     }
     let (z0, z1) = (f.tiles[0].lo[2], f.tiles[0].hi[2]);
     let taken: std::collections::HashSet<(i64, i64)> = f.tiles.iter().map(|t| ((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64)).collect();
+    let edge = Edge::of(doc, f);
     let (i0, i1) = ((lo[0] / TILE).round() as i64, (hi[0] / TILE).round() as i64);
     let (j0, j1) = ((lo[1] / TILE).round() as i64, (hi[1] / TILE).round() as i64);
     for i in i0..i1 {
@@ -341,17 +342,80 @@ fn changes(ed: &mut Editor, f: &Found, b: &Fit) -> Vec<(u64, Option<String>, Sol
             if taken.contains(&(i, j)) {
                 continue;
             }
-            let sid = ed.doc.alloc_id();
-            let sides: Vec<u64> = (0..6).map(|_| ed.doc.alloc_id()).collect();
+            let sid = doc.alloc_id();
+            let sides: Vec<u64> = (0..6).map(|_| doc.alloc_id()).collect();
             let a = [i as f64 * TILE, j as f64 * TILE, z0];
             let z = [(i + 1) as f64 * TILE, (j + 1) as f64 * TILE, z1];
-            let t = crate::water::box_text(sid, &sides, a, z, &f.material, nl);
-            if let Ok(t) = crate::disp_make::with_disp_rows(&t, 0, POWER, None) {
+            let mid = [(a[0] + z[0]) / 2.0, (a[1] + z[1]) / 2.0];
+            let t = crate::water::box_text(sid, &sides, a, z, edge.material(mid).unwrap_or(&f.material), nl);
+            if let Some(t) = edge.square(&t, sid, z1) {
                 out.push((sid, Some(t), SolidOwner::World));
             }
         }
     }
     out
+}
+
+/// The ground as it was before the move: a new square at the edge carries the nearest edge's heights outward,
+/// so there is no step, and takes the material of the square it grows from.
+struct Edge {
+    lo: [f64; 2],
+    hi: [f64; 2],
+    cells: HashMap<(i64, i64), (crate::terrain::Patch, String)>,
+    power: u32,
+}
+
+impl Edge {
+    fn of(doc: &Doc, f: &Found) -> Edge {
+        let mut e = Edge { lo: [f64::MAX; 2], hi: [f64::MIN; 2], cells: HashMap::new(), power: 0 };
+        for t in &f.tiles {
+            for k in 0..2 {
+                e.lo[k] = e.lo[k].min(t.lo[k]);
+                e.hi[k] = e.hi[k].max(t.hi[k]);
+            }
+            let Some(text) = doc.solid(t.id) else { continue };
+            let mat = parse(text).and_then(|i| i.mats.into_iter().find(|m| !m.starts_with("TOOLS/"))).unwrap_or_else(|| f.material.clone());
+            if let Some(p) = crate::terrain::patches_of(t.id, text).into_iter().next() {
+                e.power = e.power.max(p.power);
+                e.cells.insert(((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64), (p, mat));
+            }
+        }
+        if e.power == 0 {
+            e.power = POWER;
+        }
+        e
+    }
+
+    /// The old square nearest to (x, y) and the point on it.
+    fn near(&self, x: f64, y: f64) -> Option<(&(crate::terrain::Patch, String), f64, f64)> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        let cx = x.clamp(self.lo[0] + 0.01, self.hi[0] - 0.01);
+        let cy = y.clamp(self.lo[1] + 0.01, self.hi[1] - 0.01);
+        self.cells.get(&((cx / TILE).floor() as i64, (cy / TILE).floor() as i64)).map(|c| (c, cx, cy))
+    }
+
+    fn material(&self, at: [f64; 2]) -> Option<&str> {
+        self.near(at[0], at[1]).map(|(c, _, _)| c.1.as_str())
+    }
+
+    /// The square 	ext (flat box, top side 0) as a displacement at the old ground's power, its heights taken
+    /// straight across from the old edge.
+    fn square(&self, text: &str, id: u64, top: f64) -> Option<String> {
+        let flat = crate::disp_make::with_disp_rows(text, 0, self.power, None).ok()?;
+        let p = crate::terrain::patches_of(id, &flat).into_iter().next()?;
+        let d: Vec<f64> = p
+            .pos
+            .iter()
+            .map(|q| self.near(q[0], q[1]).and_then(|(c, x, y)| c.0.height_at(x, y, 1.0e6)).map(|h| ((h - top) * 10.0).round() / 10.0).unwrap_or(0.0))
+            .collect();
+        if d.iter().all(|v| *v == 0.0) {
+            return Some(flat);
+        }
+        let rows: Vec<Vec<f64>> = d.chunks(p.n).map(|r| r.to_vec()).collect();
+        crate::disp_make::with_disp_rows(text, 0, self.power, Some(&rows)).ok()
+    }
 }
 
 #[derive(Resource, Default)]
@@ -488,7 +552,7 @@ pub fn op(world: &mut World, r: BoundsReq) -> ActionResult {
         let b = fit(&f, want_lo, want_hi, r.top.unwrap_or(s.hi[2])).ok_or("нет неба-коробки")?;
         let same = b.lo == [s.lo[0], s.lo[1]] && b.hi == [s.hi[0], s.hi[1]] && (b.top - s.hi[2]).abs() < EPS;
         if !same {
-            let solids = changes(&mut world.resource_mut::<Editor>(), &f, &b);
+            let solids = changes(&mut world.resource_mut::<Editor>().doc, &f, &b);
             editor::apply_mixed_stroke(world, "Границы мира", vec![], solids, r.stroke)?;
         }
         world.resource_mut::<BoundsState>().note = b.note.clone();
@@ -544,5 +608,36 @@ mod tests {
         // the spawn at the centre keeps the box from closing over it
         let tight = fit(&f, [512.0, 512.0], [1024.0, 1024.0], 3072.0).unwrap();
         assert!(tight.lo[0] <= 0.0 && tight.lo[1] <= 0.0, "{tight:?}");
+    }
+
+    #[test]
+    fn new_edge_squares_carry_the_edge() {
+        // a ramp from the heightmap code, then the east edge out by two squares
+        let mut d = small();
+        let f = find(&d, &mut InfoCache::new());
+        let a = crate::heightmap::area(&d, &f).unwrap();
+        let h = crate::heightmap::Heights { w: 2, h: 2, bits: 16, v: vec![0.0, 1.0, 0.0, 1.0] };
+        let p = crate::heightmap::plan(&a, &h);
+        let g = crate::heightmap::grid(&a, &p, &h, 800.0, 0);
+        for (id, text, _) in crate::heightmap::solids(&mut d, &a, &p, &g).unwrap() {
+            match text {
+                Some(t) => d.add_solid(id, t.replace("NATURE/BLENDDIRTGRASS001A", "NATURE/ROCKFLOOR001A"), SolidOwner::World).unwrap(),
+                None => d.put_solid(id, None).unwrap(),
+            }
+        }
+        let f = find(&d, &mut InfoCache::new());
+        let b = fit(&f, [-2048.0, -2048.0], [3072.0, 2048.0], 3072.0).unwrap();
+        let out = changes(&mut d, &f, &b);
+        let made: Vec<_> = out.iter().filter(|c| c.1.is_some() && !f.tiles.iter().any(|t| t.id == c.0)).filter_map(|c| c.1.clone().map(|t| (c.0, t))).filter(|(_, t)| crate::brushedit::has_disp(t)).collect();
+        assert_eq!(made.len(), 16, "two columns of eight");
+        for (id, t) in made {
+            assert!(t.contains("NATURE/ROCKFLOOR001A"), "material of the square it grows from");
+            for patch in crate::terrain::patches_of(id, &t) {
+                assert_eq!(patch.power, p.power);
+                for q in &patch.pos {
+                    assert!((q[2] - 800.0).abs() < 0.2, "flat at the east edge's height: {q:?}");
+                }
+            }
+        }
     }
 }

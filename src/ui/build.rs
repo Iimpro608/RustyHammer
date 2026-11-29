@@ -208,6 +208,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             b.slide = None;
             b.sel = None;
             b.egrab = None;
+            b.plain = None;
         }
         if let Some((line, short)) = card_seams(b) {
             let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(

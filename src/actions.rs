@@ -2435,8 +2435,8 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
                 let n = |k: &str| v.get(k).and_then(|x| x.as_array()).map_or(0, |a| a.len());
                 match v.get("path").and_then(|x| x.as_str()) {
                     Some(path) => format!("Снимок сохранён: {path}"),
-                    None if n("no_ground_below") > 0 => format!("Сделано не со всем: под {} вещами нет земли, они остались на месте", n("no_ground_below")),
-                    None if n("skipped") > 0 => format!("Сделано не со всем: пропущено {}", n("skipped")),
+                    None if n("no_ground_below") > 0 => format!("Сделано не со всем: нет земли внизу, не сдвинуто: {}", n("no_ground_below")),
+                    None if n("skipped") > 0 => format!("Сделано не со всем, пропущено: {}", n("skipped")),
                     None => "Готово".into(),
                 }
             }

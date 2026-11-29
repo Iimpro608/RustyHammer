@@ -122,14 +122,22 @@ fn prune(dir: &Path, stem: &str, keep: usize) {
 pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value, String> {
     let (text, changed, changed_brushes) = {
         let ed = world.get_resource::<Editor>().ok_or("no map is open")?;
-        (ed.doc.render(), ed.doc.changed_ids().len(), ed.doc.changed_solids().len())
+        let _s = bevy::log::info_span!("save_render").entered();
+        (ed.doc.render(), ed.doc.changed_ent_count(), ed.doc.changed_solid_count())
     };
-    let backup = backup(target, &backups_dir(target), keep)?;
-    doc::write_atomic(target, &text, None)?;
+    let backup = {
+        let _s = bevy::log::info_span!("save_backup").entered();
+        backup(target, &backups_dir(target), keep)?
+    };
+    {
+        let _s = bevy::log::info_span!("save_write").entered();
+        doc::write_atomic(target, &text, None)?;
+    }
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
         ed.doc.path = target.to_path_buf();
+        let _s = bevy::log::info_span!("save_rebase").entered();
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }

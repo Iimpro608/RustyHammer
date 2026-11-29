@@ -1403,6 +1403,7 @@ enum PalItem {
     Setting(&'static str),
     Model(String),
     Thing(u64),
+    Structure(String),
 }
 
 const SETTING_WORDS: &[(&str, &str)] = &[
@@ -1477,6 +1478,11 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
             }
         }
         if let Some(cat) = cx.cat {
+            for n in cat.structures.keys() {
+                if let Some(s) = score(&q, n, "постройка браши здание имя") {
+                    items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
+                }
+            }
             let qs = pal.query.trim().to_lowercase();
             if qs.chars().count() >= 2 {
                 if pal.models.0 != qs {
@@ -1542,6 +1548,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
                     PalItem::Cmd(c) => u.extra.cmds.push(c),
                     PalItem::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
                     PalItem::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
+                    PalItem::Structure(n) => cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "select_named".into(), name: Some(n), ..Default::default() })),
                     PalItem::Setting(l) => {
                         if l.contains("Hammer") {
                             u.extra.keys_open = true;

@@ -155,6 +155,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.browser.focus_search = true;
         }
         Cmd::Tour => u.extra.tour = Some(0),
+        Cmd::GroupThings => u.tg.req = Some(super::toolgroups::Group::Things),
+        Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
+        Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
+        Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),

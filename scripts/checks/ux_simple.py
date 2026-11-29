@@ -53,8 +53,12 @@ for simple in (False, True):
     e.inp({'key': 'Escape'}, frames=3)
     e.settle(3)
     r = e.ui().get('rects', {})
-    lit = 'light:mode' in r
-    e.check(lit != simple, f'{mode}: the light switch over the view is {"hidden" if simple else "shown"}')
+    e.check('light:mode' not in r, f'{mode}: with flat light the light switch is out of the way until «Свет» is opened')
+    e.inp({'key': '4'}, frames=4)
+    e.settle(3)
+    e.check('light:mode' in e.ui().get('rects', {}), f'{mode}: key 4 opens «Свет» with the light switch')
+    e.inp({'key': 'Escape'}, frames=3)
+    e.settle(3)
     e.shot(f'base_{mode}')
 
 # game light from «Ещё» brings the switch back, and it goes away again with flat light

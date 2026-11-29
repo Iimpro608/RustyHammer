@@ -126,6 +126,8 @@ pub struct History {
     pub redo: Vec<Group>,
     /// Why the last undo/redo could not be applied; the step stays where it was.
     pub failed: Option<String>,
+    /// Bumped by every new step: what was undone before it can no longer be redone.
+    pub branch: u64,
 }
 
 #[derive(Resource)]
@@ -461,6 +463,7 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
     if !changes.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
+        h.branch += 1;
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.changes.extend(changes),
             _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new() }),
@@ -534,6 +537,7 @@ pub fn apply_mixed_stroke(
     if !changes.is_empty() || !sch.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
+        h.branch += 1;
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
@@ -564,6 +568,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         Some(g) if join_last => g.forget.extend(keys),
         _ => {
             h.redo.clear();
+            h.branch += 1;
             h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys });
         }
     }

@@ -98,6 +98,7 @@ pub struct OptState {
     pub mrows: Vec<Row>,
     pub error: Option<String>,
     pub bsp_when: Option<SystemTime>,
+    pub bsp_area: bool,
     job: Option<Arc<Mutex<Option<Result<Report, String>>>>>,
     job_started: Option<Instant>,
     pub busy: bool,
@@ -140,6 +141,7 @@ impl Default for OptState {
             mrows: Vec::new(),
             error: None,
             bsp_when: None,
+            bsp_area: false,
             job: None,
             job_started: None,
             busy: false,
@@ -177,8 +179,26 @@ pub fn add(app: &mut App) {
     app.init_resource::<OptState>().add_systems(Update, drive).add_systems(EguiPrimaryContextPass, window_system);
 }
 
+/// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
 fn bsp_path(world: &World) -> std::path::PathBuf {
-    crate::limits::out_dir(&world.resource::<crate::AppPaths>().0).join(format!("{}.bsp", crate::limits::TEST_NAME))
+    let out = crate::limits::out_dir(&world.resource::<crate::AppPaths>().0);
+    let name = format!("{}.bsp", crate::limits::TEST_NAME);
+    let all = [out.join(&name), out.join("area").join(&name), out.join("final").join(&name), out.join("area/final").join(&name)];
+    all.iter()
+        .filter_map(|p| Some((std::fs::metadata(p).and_then(|m| m.modified()).ok()?, p)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p.clone())
+        .unwrap_or_else(|| all[0].clone())
+}
+
+fn read_error_ru(e: &str) -> String {
+    if e.contains("os error 2") || e.contains("os error 3") {
+        "собранной карты нет".into()
+    } else if e.contains("os error 32") || e.contains("os error 33") {
+        "файл карты занят сборкой".into()
+    } else {
+        format!("файл карты не читается ({e})")
+    }
 }
 
 fn solids_of(ed: &Editor) -> Vec<heavy::SolidIn> {
@@ -211,6 +231,7 @@ fn start(world: &mut World) {
     let solids = solids_of(ed);
     let path = bsp_path(world);
     let when = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let area = path.components().any(|c| c.as_os_str() == "area");
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
     let spawned = std::thread::Builder::new().name("wfedit-heavy".into()).spawn(move || {
@@ -223,6 +244,7 @@ fn start(world: &mut World) {
         st.job_started = Some(Instant::now());
         st.busy = true;
         st.bsp_when = when;
+        st.bsp_area = area;
         st.error = None;
     }
 }
@@ -819,7 +841,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
             let txt = if st.busy {
                 "Читаю последнюю сборку…".to_string()
             } else if st.report.is_some() {
-                format!("По последней сборке {}", ago_ru(st.bsp_when))
+                format!("По последней сборке {}{}", ago_ru(st.bsp_when), if st.bsp_area { " (сборка участка: видно только то, что в него вошло)" } else { "" })
             } else {
                 "Сборки ещё нет".to_string()
             };
@@ -831,7 +853,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
             }
         });
         if let Some(e) = &st.error {
-            ui.colored_label(theme::WARN, format!("Не прочитать сборку: {e}. Собери карту («Собрать»), потом «Обновить»."));
+            ui.colored_label(theme::WARN, format!("Не прочитать сборку: {}. Собери карту («Собрать»), потом «Обновить».", read_error_ru(&e.to_string())));
         }
         let Some(rep) = st.report.clone() else { return };
         ui.add_space(4.0);
@@ -1031,7 +1053,7 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
             let mut order: Vec<&Row> = rows.iter().collect();
             order.sort_by(|a, b| m.of(list(b)).total_cmp(&m.of(list(a))));
             Ok(json!({
-                "busy": busy, "open": st.open, "heat": st.heat, "heat_meshes": st.heat_ents.len(), "measure": m.code(), "view": if mats { "materials" } else { "things" },
+                "busy": busy, "open": st.open, "area": st.bsp_area, "heat": st.heat, "heat_meshes": st.heat_ents.len(), "measure": m.code(), "view": if mats { "materials" } else { "things" },
                 "tj_lump": rep.tj_lump, "tj_orphan": rep.tj_orphan, "tj_faces": rep.tj_faces, "tj_untraced": rep.tj_untraced.round(), "faces": rep.faces, "solids": rep.solids,
                 "shown": st.shown.map(|(m, i)| json!({"materials": m, "piece": i})),
                 "fix": st.fix.as_ref().map(|f| {

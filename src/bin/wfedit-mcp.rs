@@ -48,7 +48,20 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
             "Reopen the working copy (or another VMF). fresh=true rebuilds the working copy from generator output plus recorded edits. Refuses with unsaved changes unless force.",
             obj(json!({"path": {"type": "string"}, "fresh": {"type": "boolean"}, "force": {"type": "boolean"}}), &[]),
         ),
-        ("save", "Write the working copy (lossless, with a backup) and record the owner edits; returns the summary and warnings. path = write a copy to a new file instead.", obj(json!({"path": {"type": "string"}}), &[])),
+        (
+            "app",
+            "The program around the map. op: state (open map, mode, recent, start screen, pending question); open {path, force} any VMF, with a Russian reason when it cannot; working_copy {force}; close {force}; \
+answer {choice: save|discard|cancel} to the unsaved-changes question; about {show}; dialog {kind: open|save_as} shows the native file dialog (needs a person); \
+dialog_result {kind, path} feeds a chosen path into the same code as that dialog.",
+            obj(
+                json!({"op": {"type": "string", "enum": ["state", "open", "working_copy", "close", "answer", "about", "dialog", "dialog_result"]},
+                       "path": {"type": "string"}, "force": {"type": "boolean"}, "choice": {"type": "string"}, "kind": {"type": "string"}, "show": {"type": "boolean"}}),
+                &["op"],
+            ),
+        ),
+        ("save_as", "Write the open map to a new .vmf (extension added when missing) with a backup of any file it replaces; the editor then works on the new file.", obj(json!({"path": {"type": "string"}}), &["path"])),
+        ("recent", "Recently opened maps with counts and last view; remove = drop one path, clear = empty the list.", obj(json!({"remove": {"type": "string"}, "clear": {"type": "boolean"}}), &[])),
+        ("save", "Write the open map (lossless, with a backup). The Widows Field working copy also records the owner edits and returns the summary and warnings; any other VMF is just written back to its own file. path = write a copy to a new file instead.", obj(json!({"path": {"type": "string"}}), &[])),
         ("build", "Save, then compile the test map in the background (3_build_test_map). Progress via status.", obj(json!({"install": {"type": "boolean"}}), &[])),
         (
             "list",

@@ -69,6 +69,10 @@ pub enum Cmd {
     GridSmaller,
     GridBigger,
     Snap,
+    FileOpen,
+    FileSaveAs,
+    FileClose,
+    About,
 }
 
 /// A key with its modifiers; matched exactly (Ctrl+S does not fire S).
@@ -94,6 +98,9 @@ const fn alt(code: KeyCode) -> Key {
 }
 const fn ctrl_shift(code: KeyCode) -> Key {
     Key { code, ctrl: true, shift: true, alt: false }
+}
+const fn ctrl_alt(code: KeyCode) -> Key {
+    Key { code, ctrl: true, shift: false, alt: true }
 }
 
 /// When a command makes sense.
@@ -178,6 +185,10 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::GridSmaller, id: "view.grid_smaller", label: "Сетка мельче", words: "шаг привязки", icon: Icon::GridSmaller, need: Need::Always, keys: &[k(K::BracketLeft)], hammer: None },
     Def { cmd: Cmd::GridBigger, id: "view.grid_bigger", label: "Сетка крупнее", words: "шаг привязки", icon: Icon::GridBigger, need: Need::Always, keys: &[k(K::BracketRight)], hammer: None },
     Def { cmd: Cmd::Snap, id: "view.snap", label: "Привязка к сетке", words: "snap", icon: Icon::Snap, need: Need::Always, keys: &[], hammer: Some(&[shift(K::KeyW)]) },
+    Def { cmd: Cmd::FileOpen, id: "file.open", label: "Открыть карту…", words: "файл vmf загрузить open", icon: Icon::FileOpen, need: Need::Always, keys: &[ctrl(K::KeyO)], hammer: None },
+    Def { cmd: Cmd::FileSaveAs, id: "file.save_as", label: "Сохранить как…", words: "файл копия новое имя save as", icon: Icon::FileSaveAs, need: Need::Map, keys: &[ctrl_alt(K::KeyS)], hammer: None },
+    Def { cmd: Cmd::FileClose, id: "file.close", label: "Закрыть карту", words: "файл начальный экран close", icon: Icon::FileClose, need: Need::Map, keys: &[ctrl(K::KeyW)], hammer: None },
+    Def { cmd: Cmd::About, id: "app.about", label: "О программе", words: "версия автор лицензии about", icon: Icon::About, need: Need::Always, keys: &[], hammer: None },
 ];
 
 pub fn def(c: Cmd) -> &'static Def {
@@ -321,6 +332,10 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
             Action::View { foliage: None, foliage_distance: None, snap: None, grid: Some(steps[j]), angle_snap: None }
         }
         Cmd::Snap => Action::View { foliage: None, foliage_distance: None, snap: Some(!world.resource::<editor::ViewState>().snap), grid: None, angle_snap: None },
+        Cmd::FileOpen => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }),
+        Cmd::FileSaveAs => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::SaveAs }),
+        Cmd::FileClose => Action::App(crate::app::AppReq::Close { force: false }),
+        Cmd::About => Action::App(crate::app::AppReq::About { show: Some(true) }),
         _ => return None,
     })
 }

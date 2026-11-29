@@ -9,6 +9,7 @@ mod handles;
 mod more;
 mod ortho;
 mod overlay;
+mod start;
 pub(crate) mod theme;
 mod windows;
 
@@ -215,9 +216,15 @@ pub fn add(app: &mut App) {
         .insert_resource(UiState::new())
         .init_resource::<Finder>()
         .init_resource::<Problems>()
-        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update, viewport_input, extra::run_cmds).chain().before(actions::run_actions))
+        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, ui_system);
+        .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, start::system.after(ui_system));
+}
+
+/// Clicks in the view mean something only while a map is open, not on the start screen.
+fn map_open(ed: Option<Res<crate::editor::Editor>>, s: Res<crate::app::Session>) -> bool {
+    ed.is_some() && !s.start
 }
 
 /// Text search over an entity: id, class, model, targetname.
@@ -1109,6 +1116,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
+    (mut session, paths): (ResMut<crate::app::Session>, Res<crate::AppPaths>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1191,8 +1199,8 @@ fn ui_system(
             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
             ui.label(egui::RichText::new(name).strong());
-            let note = if dirty { "не сохранено" } else if ready { "сохранено" } else { "" };
-            let (nr, _) = ui.allocate_exact_size(egui::vec2(96.0, 20.0), egui::Sense::hover());
+            let note = start::saved_note(dirty, ready, &session);
+            let (nr, _) = ui.allocate_exact_size(egui::vec2(150.0, 20.0), egui::Sense::hover());
             ui.painter().text(nr.left_center(), egui::Align2::LEFT_CENTER, note, egui::FontId::proportional(12.0), theme::TEXT_FAINT);
             ui.add_space(4.0);
             let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
@@ -1203,6 +1211,7 @@ fn ui_system(
             }
             ui.add_space(10.0);
             egui::MenuBar::new().ui(ui, |ui| {
+            start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
                 for (key, _, _) in &places.0 {
                     if ui.button(crate::place_label(key)).clicked() {
@@ -1420,6 +1429,7 @@ fn ui_system(
                 if let Some(port) = cli.control_port {
                     ui.label(theme::faint(format!("порт {port}")));
                 }
+                start::mode_badge(ui, &session);
                 if has_sel {
                     ui.label(theme::dim(format!("выбрано {}", sel.ids.len())));
                 }

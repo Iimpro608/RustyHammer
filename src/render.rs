@@ -41,7 +41,7 @@ pub struct WfMaterial {
 
 impl Material for WfMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://wfedit/wf.wgsl".into()
+        concat!("embedded://", env!("CARGO_CRATE_NAME"), "/wf.wgsl").into()
     }
     fn alpha_mode(&self) -> AlphaMode {
         self.mode

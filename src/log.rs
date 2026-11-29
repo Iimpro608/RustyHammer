@@ -1,4 +1,4 @@
-//! The editor's own log in %LOCALAPPDATA%/wfedit/wfedit.log (also on stderr) and the crash path:
+//! The editor's own log in %LOCALAPPDATA%/RustyHammer/rusty-hammer.log (also on stderr) and the crash path:
 //! a panic is written to the log, and `main` writes the autosave before the process ends.
 
 use std::io::Write;
@@ -8,16 +8,16 @@ use std::sync::Mutex;
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
 pub fn path() -> PathBuf {
-    crate::catalog::cache_dir().join("wfedit.log")
+    crate::catalog::cache_dir().join("rusty-hammer.log")
 }
 
-/// Opens the log; the previous run's log is kept as wfedit.old.log.
+/// Opens the log; the previous run's log is kept as rusty-hammer.old.log.
 pub fn init() {
     let p = path();
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     // a second copy of the editor may be writing the same log, so it is only rotated when large
     if std::fs::metadata(&p).map(|m| m.len() > 4 << 20).unwrap_or(false) {
-        let _ = std::fs::rename(&p, p.with_file_name("wfedit.old.log"));
+        let _ = std::fs::rename(&p, p.with_file_name("rusty-hammer.old.log"));
     }
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
         *FILE.lock().unwrap() = Some(f);
@@ -40,7 +40,7 @@ pub fn init() {
 }
 
 pub fn line(s: &str) {
-    eprintln!("[wfedit] {s}");
+    eprintln!("[rusty-hammer] {s}");
     if let Ok(mut g) = FILE.lock() {
         if let Some(f) = g.as_mut() {
             let _ = writeln!(f, "{} [{}] {s}", crate::doc::chrono_stamp(), std::process::id());

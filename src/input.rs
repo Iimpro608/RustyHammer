@@ -12,7 +12,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
-use bevy::window::{CursorLeft, CursorMoved, PrimaryWindow, WindowEvent};
+use bevy::window::{CursorLeft, CursorMoved, FileDragAndDrop, PrimaryWindow, WindowEvent};
 use serde::Deserialize;
 
 /// The cursor in the main window, logical pixels; none while it is outside.
@@ -40,6 +40,10 @@ pub enum Step {
     Wheel(f32),
     Leave,
     Wait(u32),
+    /// A file dragged over the window from Explorer, then let go (`drop`) or taken away (`drop_cancel`).
+    DragFile(String),
+    Drop(String),
+    DropCancel,
 }
 
 #[derive(Resource, Default)]
@@ -104,7 +108,9 @@ fn key(s: &str) -> Option<(KeyCode, Key, Option<&'static str>)> {
         "g" => ch("g", KeyCode::KeyG),
         "h" => ch("h", KeyCode::KeyH),
         "k" => ch("k", KeyCode::KeyK),
+        "o" => ch("o", KeyCode::KeyO),
         "r" => ch("r", KeyCode::KeyR),
+        "s" => ch("s", KeyCode::KeyS),
         "w" => ch("w", KeyCode::KeyW),
         "z" => ch("z", KeyCode::KeyZ),
         _ => None,
@@ -123,6 +129,7 @@ fn feed(
     mut buttons: MessageWriter<MouseButtonInput>,
     mut wheel: MessageWriter<MouseWheel>,
     mut keys: MessageWriter<KeyboardInput>,
+    mut files: MessageWriter<FileDragAndDrop>,
 ) {
     if s.wait > 0 {
         s.wait -= 1;
@@ -199,5 +206,21 @@ fn feed(
             left.write(m);
         }
         Step::Wait(n) => s.wait = n,
+        Step::DragFile(path) | Step::Drop(path) if path.is_empty() => {}
+        Step::DragFile(path) => {
+            let m = FileDragAndDrop::HoveredFile { window, path_buf: path.into() };
+            ev.write(WindowEvent::FileDragAndDrop(m.clone()));
+            files.write(m);
+        }
+        Step::Drop(path) => {
+            let m = FileDragAndDrop::DroppedFile { window, path_buf: path.into() };
+            ev.write(WindowEvent::FileDragAndDrop(m.clone()));
+            files.write(m);
+        }
+        Step::DropCancel => {
+            let m = FileDragAndDrop::HoveredFileCanceled { window };
+            ev.write(WindowEvent::FileDragAndDrop(m.clone()));
+            files.write(m);
+        }
     }
 }

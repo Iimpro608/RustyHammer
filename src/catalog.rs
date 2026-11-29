@@ -171,7 +171,7 @@ pub fn prefs_file() -> PathBuf {
 }
 
 pub fn cache_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("wfedit")
+    crate::app::data::dir()
 }
 
 fn script_dir() -> PathBuf {

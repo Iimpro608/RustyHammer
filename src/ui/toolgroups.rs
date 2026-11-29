@@ -140,6 +140,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
+    t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
 ];
 
 /// At most this many tools of a group in «Простой»; the rest behind «…».

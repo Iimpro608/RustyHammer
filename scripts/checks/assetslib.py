@@ -395,6 +395,42 @@ def hl2_file(path):
     raise KeyError(path)
 
 
+# ------------------------------------------------------------------------------------------ kit pieces
+
+WALLM = 'models/props_debris/concrete_section128wall002a.mdl'
+ents = (f'entity\n{{\n\t"id" "300"\n\t"classname" "prop_static"\n\t"model" "{WALLM}"\n\t"origin" "256 128 64"\n\t"angles" "0 0 0"\n}}\n'
+        f'entity\n{{\n\t"id" "301"\n\t"classname" "prop_static"\n\t"model" "{WALLM}"\n\t"origin" "120 400 64"\n\t"angles" "0 0 0"\n}}\n')
+
+
+def ent(ed, i):
+    return [e for e in ed.call(cmd='list', model=WALLM)['entities'] if e['id'] == i][0]
+
+
+def mapping(ed):
+    """Window point of a ground point at the pieces' pivot height, from two pivots and where their handles show."""
+    pts = []
+    for i in (300, 301):
+        ed.call(cmd='select', ids=[i])
+        ed.settle(4)
+        h = ed.call(cmd='ui')['handles']
+        pts.append((h['pivot'], h['centre'], h['tips'][0]))
+    (w0, s0, tip), (w1, s1, _) = pts
+    wa, wb = complex(w0[0], w0[1]), complex(w1[0], w1[1])
+    sa, sb = complex(s0[0], s0[1]), complex(s1[0], s1[1])
+    # the screen's y runs down: the view can be a mirror image of the ground, which two points cannot tell;
+    # the X arrow says which way +X goes
+    plain = (sb - sa) / (wb - wa)
+    mirror = (sb - sa) / (wb - wa).conjugate()
+    want = complex(tip[0], tip[1]) - sa
+    flip = abs(mirror / abs(mirror) - want / abs(want)) < abs(plain / abs(plain) - want / abs(want))
+
+    def to_screen(x, y):
+        d = complex(x, y) - wa
+        z = sa + (mirror * d.conjugate() if flip else plain * d)
+        return [z.real, z.imag]
+    return to_screen
+
+
 # ------------------------------------------------------------------------------------------ BSP
 
 def bsp_lump(data, i):

@@ -103,6 +103,8 @@ fn key(s: &str) -> Option<(KeyCode, Key, Option<&'static str>)> {
         "Delete" => Some((KeyCode::Delete, Key::Delete, None)),
         "ArrowUp" => Some((KeyCode::ArrowUp, Key::ArrowUp, None)),
         "ArrowDown" => Some((KeyCode::ArrowDown, Key::ArrowDown, None)),
+        "ArrowLeft" => Some((KeyCode::ArrowLeft, Key::ArrowLeft, None)),
+        "ArrowRight" => Some((KeyCode::ArrowRight, Key::ArrowRight, None)),
         "Space" => Some((KeyCode::Space, Key::Space, Some(" "))),
         "Shift" => Some((KeyCode::ShiftLeft, Key::Shift, None)),
         "Control" => Some((KeyCode::ControlLeft, Key::Control, None)),

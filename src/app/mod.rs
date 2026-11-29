@@ -341,7 +341,10 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
             a.push(Action::App(AppReq::Continue { after: after.clone() }));
             AppOut::Done(Ok(json!({"saving": true, "then": after.text()})))
         }
-        "discard" => run_after(world, after),
+        "discard" => {
+            crate::drop_autosave(world, true);
+            run_after(world, after)
+        }
         "cancel" => AppOut::Done(Ok(json!({"cancelled": true}))),
         other => {
             world.resource_mut::<Session>().confirm = Some(after);
@@ -718,9 +721,14 @@ fn remember_on_exit(world: &mut World, mut ev: Local<bool>) {
         return;
     }
     *ev = true;
-    let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) else { return };
+    let Some((path, clean)) = world.get_resource::<Editor>().map(|e| (e.doc.path.clone(), !e.needs_save())) else { return };
     if let Some(view) = camera_view(world) {
         recent::update(&path, |e| e.view = Some(view));
+    }
+    if clean {
+        crate::drop_autosave(world, false);
+    } else if world.resource::<Actions>().discard_on_exit {
+        crate::drop_autosave(world, true);
     }
 }
 

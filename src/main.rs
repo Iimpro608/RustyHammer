@@ -762,6 +762,21 @@ fn poll_loader(world: &mut World) {
     *world.resource_mut::<Loaded>() = loaded;
 }
 
+/// The autosave holds nothing to offer back: the map was saved or undone to its file, or the owner
+/// chose to throw the changes away (then it is kept aside as .discarded.vmf).
+pub fn drop_autosave(world: &mut World, discarded: bool) {
+    let Some(a) = world.get_resource::<Autosave>() else { return };
+    let file = a.file.clone();
+    if !file.exists() {
+        return;
+    }
+    let r = if discarded { std::fs::rename(&file, file.with_extension("discarded.vmf")) } else { std::fs::remove_file(&file) };
+    match r {
+        Ok(()) => wlog!("автокопия {}: {}", if discarded { "отложена как .discarded.vmf" } else { "убрана, предлагать нечего" }, file.display()),
+        Err(e) => wlog!("автокопия {}: {e}", file.display()),
+    }
+}
+
 /// An autosave newer than the working copy that differs from it is offered back on start.
 fn check_autosave(world: &mut World) {
     let mut file = world.resource::<Autosave>().file.clone();

@@ -312,6 +312,23 @@ pub enum Action {
         #[serde(default)]
         stroke: Option<u64>,
     },
+    /// «Заселить»: `plan` an area by a recipe (or `rows`), `apply` the ready plan as one step, `cancel`.
+    Populate {
+        op: String,
+        #[serde(default)]
+        area: Option<crate::populate::AreaKind>,
+        /// Source x0, y0, x1, y1 for a rectangle.
+        #[serde(default)]
+        rect: Option<[f32; 4]>,
+        #[serde(default)]
+        recipe: Option<String>,
+        #[serde(default)]
+        rows: Option<Vec<crate::populate::Row>>,
+        #[serde(default)]
+        density: Option<f32>,
+        #[serde(default)]
+        seed: Option<u64>,
+    },
     /// Random turn (`yaw` = up to that many degrees either way, 180 = any) and tilt, optional size range.
     Randomize {
         #[serde(default)]
@@ -758,7 +775,7 @@ impl Action {
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings",
     ];
 
@@ -812,6 +829,9 @@ pub enum ToolReq {
     Terrain,
     Build,
     Foliage,
+    Block,
+    Vertex,
+    Clip,
 }
 
 #[derive(Resource)]
@@ -1146,6 +1166,7 @@ fn status(world: &mut World) -> Value {
     v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
     v["listen"] = world.resource::<crate::listen::Listen>().json();
     v["foliage"] = crate::foliage::status(world);
+    v["populate"] = crate::populate::status(world);
     if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
         v["light_check"] = c.json();
     }
@@ -2043,6 +2064,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
             o => Err(format!("op must be paint or erase, not {o}")),
         },
+        Action::Populate { op, area, rect, recipe, rows, density, seed } => match op.as_str() {
+            "plan" => (|| {
+                let key = recipe.clone().unwrap_or_else(|| if rows.is_some() { "own".into() } else { "forest_edge".into() });
+                let rows = match rows {
+                    Some(r) => r,
+                    None => crate::populate::recipe(&key).ok_or_else(|| format!("no recipe {key}"))?.rows,
+                };
+                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
+                crate::populate::start(world, spec)
+            })(),
+            "apply" => crate::populate::apply(world),
+            "items" => Ok(crate::populate::summary(world, true)),
+            "cancel" => {
+                crate::populate::cancel(world);
+                Ok(json!({"cancelled": true}))
+            }
+            o => Err(format!("op must be plan, apply, items or cancel, not {o}")),
+        },
         Action::Randomize { ids, yaw, tilt, scale, seed } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)
@@ -2235,6 +2274,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "terrain" => Some(ToolReq::Terrain),
                 "build" | "wall" => Some(ToolReq::Build),
                 "foliage" => Some(ToolReq::Foliage),
+                "block" => Some(ToolReq::Block),
+                "vertex" => Some(ToolReq::Vertex),
+                "clip" => Some(ToolReq::Clip),
                 _ => None,
             };
             match t {
@@ -2510,10 +2552,12 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
     if crate::buildjob::running(world) {
         return Err("идёт сборка: сохранить можно, когда она закончится".into());
     }
+    ed.doc.check_disk()?;
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
@@ -2551,9 +2595,11 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     }
     // the script records the edits itself before compiling, so the file just has to be current
     if ed.doc.is_dirty() {
+        ed.doc.check_disk()?;
         let text = ed.doc.render();
         doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }

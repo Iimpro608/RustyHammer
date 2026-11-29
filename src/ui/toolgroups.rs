@@ -96,6 +96,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
+    t("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, покрасить; колесо — размер", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
 ];
 
@@ -221,7 +222,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, stri
                         }
                     }
                     if !back.is_empty() && !g.more {
-                        let r = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, Icon::More, "Ещё", &format!("Ещё: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", ")), false, true, h));
+                        let r = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, Icon::More, "…", &format!("Остальные: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", ")), false, true, h));
                         theme::mark(ui.ctx(), format!("group:more:{}", open.code()), r.response.rect);
                         if r.inner {
                             g.more = true;

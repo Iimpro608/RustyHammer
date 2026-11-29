@@ -59,6 +59,7 @@ pub enum Tool {
     Measure,
     Figure,
     Faces,
+    Terrain,
 }
 
 impl Tool {
@@ -75,6 +76,7 @@ impl Tool {
             Tool::Measure => ("Линейка", "две точки"),
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
+            Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
         }
     }
 
@@ -153,6 +155,7 @@ pub struct UiState {
     pub scatter: ScatterUi,
     erase_layers: HashSet<Layer>,
     erase_radius: f32,
+    pub terrain: crate::sculpt::SculptUi,
     stroke: Option<(u64, Vec3)>,
     pub measure: (Option<Vec3>, Option<Vec3>),
     browser: browser::BrowserUi,
@@ -221,6 +224,7 @@ impl UiState {
             scatter: ScatterUi { models: Vec::new(), radius: 256.0, density: 0.3, scale: [0.85, 1.15], tilt: false, random_yaw: true, min_dist: 48.0, min_dist_props: 24.0, max_slope: 45.0 },
             erase_layers: [Layer::Trees, Layer::Plants, Layer::Rocks].into_iter().collect(),
             erase_radius: 192.0,
+            terrain: Default::default(),
             stroke: None,
             measure: (None, None),
             browser: browser::BrowserUi::default(),
@@ -297,6 +301,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Measure => Tool::Measure,
             ToolReq::Figure => Tool::Figure,
             ToolReq::Faces => Tool::Faces,
+            ToolReq::Terrain => Tool::Terrain,
         };
     }
 }
@@ -487,15 +492,25 @@ fn cam_control(
         ctl.yaw -= motion.delta.x * s;
         ctl.pitch = (ctl.pitch - dy * s).clamp(-1.55, 1.55);
     }
+    let raw = if scroll.delta.y == 0.0 && ui.tool == Tool::Terrain { scroll.delta.x } else { scroll.delta.y };
     let notches = match scroll.unit {
-        MouseScrollUnit::Line => scroll.delta.y,
-        MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
+        MouseScrollUnit::Line => raw,
+        MouseScrollUnit::Pixel => raw / 40.0,
     };
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
         if matches!(ui.tool, Tool::Place(_)) && !looking {
             let step = if view.angle_snap > 0.0 { view.angle_snap } else { 15.0 };
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
+        } else if ui.tool == Tool::Terrain && !looking {
+            // wheel sizes the terrain brush, Shift+wheel sets its strength
+            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            let t = &mut ui.terrain;
+            if shift {
+                t.strength = (t.strength + notches * 5.0).clamp(*crate::sculpt::STRENGTH.start(), *crate::sculpt::STRENGTH.end()).round();
+            } else {
+                t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
+            }
         } else if ui.tool.is_brush() && ctrl && !looking {
             // Ctrl+wheel sizes the brush
             let k = 1.15f32.powf(notches);
@@ -889,6 +904,10 @@ fn viewport_input(world: &mut World) {
                 }
             };
             world.resource_mut::<Actions>().push(a);
+        }
+        Tool::Terrain => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            crate::sculpt::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left));
         }
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
@@ -2105,7 +2124,9 @@ fn ui_system(
                     }
                 }
             });
-            if ui.button("Понятно").clicked() {
+            let ok = ui.button("Понятно");
+            theme::mark(ui.ctx(), "report:ok", ok.rect);
+            if ok.clicked() {
                 close = true;
             }
         });
@@ -2400,6 +2421,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
                     }
                 }
             });
+        }
+        Tool::Terrain => {
+            frame.show(ui, |ui| terrain::options(ui, u));
         }
         Tool::Erase => {
             frame.show(ui, |ui| {

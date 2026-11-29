@@ -41,12 +41,18 @@ class Patch:
         self.n = n
         nr, dr, orr = _rows(body, 'normals'), _rows(body, 'distances'), _rows(body, 'offsets')
         self.h = [[0.0] * n for _ in range(n)]
+        # full vertex positions: some patches push their vertices sideways too
+        self.pos = [[None] * n for _ in range(n)]
+        last = n - 1
         for r in range(n):
             for c in range(n):
-                nz = nr[r][c * 3 + 2] if r < len(nr) else 1.0
+                nv = nr[r][c * 3:c * 3 + 3] if r < len(nr) else [0.0, 0.0, 1.0]
                 d = dr[r][c] if r < len(dr) else 0.0
-                oz = orr[r][c * 3 + 2] if r < len(orr) and orr[r] else 0.0
-                self.h[r][c] = self.z + nz * d + oz
+                ov = orr[r][c * 3:c * 3 + 3] if r < len(orr) and orr[r] else [0.0, 0.0, 0.0]
+                fx = min(xs) + (max(xs) - min(xs)) * c / last
+                fy = min(ys) + (max(ys) - min(ys)) * r / last
+                self.pos[r][c] = (fx + nv[0] * d + ov[0], fy + nv[1] * d + ov[1], self.z + nv[2] * d + ov[2])
+                self.h[r][c] = self.pos[r][c][2]
         self.flat = abs(self.z - pts[1][2]) < 1e-6 and abs(self.z - pts[2][2]) < 1e-6
 
     def height(self, x, y):

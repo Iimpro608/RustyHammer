@@ -1,52 +1,66 @@
-﻿"""Draws the Rusty Hammer app icon: a rusty hammer on the editor's dark tile."""
+﻿"""Builds the program icons from the owner's emblem (assets/brand/emblem.png).
+
+Writes assets/app/rusty_hammer.ico (16..256, embedded into the exe by build.rs),
+assets/app/rusty_hammer.png (256, the window icon and the logo in the program) and
+assets/app/rusty_hammer_small.png (64, without the plate, for the top bar).
+At 32 px and below the plate with the letters is only a dark smudge, so those sizes
+use a simplified drawing: the hammer on the gear without the plate.
+Optional second argument: a folder for preview renders of every size.
+"""
 import sys
-from PIL import Image, ImageDraw
+from pathlib import Path
+from PIL import Image, ImageFilter
 
-out_dir = sys.argv[1]
-S = 1024
+root = Path(__file__).resolve().parent.parent
+src = Image.open(root / "assets/brand/emblem.png").convert("RGBA")
+preview = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+
+# The source has a few faint pixels far from the gear; crop by solid alpha.
+mask = src.split()[3].point(lambda a: 255 if a > 40 else 0)
+x0, y0, x1, y1 = mask.getbbox()
+side = max(x1 - x0, y1 - y0)
+cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+pad = side * 0.01
+full = src.crop((int(cx - side / 2 - pad), int(cy - side / 2 - pad), int(cx + side / 2 + pad), int(cy + side / 2 + pad)))
 
 
-def rot(pts, cx, cy, deg):
-    import math
-    a = math.radians(deg)
-    c, s = math.cos(a), math.sin(a)
-    return [(cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c) for x, y in pts]
+def simplified() -> Image.Image:
+    """The plate is replaced by the gear rim: copy the rim from the top (the gear is symmetric)."""
+    im = full.copy()
+    w, h = im.size
+    # the plate occupies the bottom middle; the gear tooth at the top is its mirror
+    box = (int(w * 0.36), int(h * 0.80), int(w * 0.64), int(h * 0.97))
+    top = im.transpose(Image.FLIP_TOP_BOTTOM).crop(box)
+    im.paste(top, box[:2])
+    return im
 
 
-img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-d = ImageDraw.Draw(img)
-# tile
-d.rounded_rectangle([40, 40, S - 40, S - 40], radius=200, fill=(29, 31, 34, 255), outline=(68, 56, 36, 255), width=24)
+def shrink(im: Image.Image, s: int) -> Image.Image:
+    # premultiplied alpha, so transparent black does not darken the edges
+    out = im.convert("RGBa").resize((s, s), Image.LANCZOS, reducing_gap=3.0).convert("RGBA")
+    if s <= 48:
+        out = out.filter(ImageFilter.UnsharpMask(radius=0.6, percent=60, threshold=1))
+    return out
 
-cx, cy = S / 2 + 20, S / 2 + 70
-ang = -40
-# handle
-handle = [(cx - 52, cy - 130), (cx + 52, cy - 130), (cx + 60, cy + 380), (cx - 60, cy + 380)]
-d.polygon(rot(handle, cx, cy, ang), fill=(150, 98, 58, 255))
-grain = [(cx - 14, cy - 80), (cx + 4, cy - 80), (cx + 6, cy + 340), (cx - 12, cy + 340)]
-d.polygon(rot(grain, cx, cy, ang), fill=(120, 76, 44, 255))
-grip = [(cx - 64, cy + 250), (cx + 64, cy + 250), (cx + 66, cy + 390), (cx - 66, cy + 390)]
-d.polygon(rot(grip, cx, cy, ang), fill=(74, 50, 34, 255))
-# head: a long block with a striking face on one side and a peen on the other
-head = [(cx - 210, cy - 330), (cx + 190, cy - 330), (cx + 190, cy - 110), (cx - 210, cy - 110)]
-d.polygon(rot(head, cx, cy, ang), fill=(176, 72, 40, 255))
-face = [(cx + 190, cy - 360), (cx + 280, cy - 360), (cx + 280, cy - 80), (cx + 190, cy - 80)]
-d.polygon(rot(face, cx, cy, ang), fill=(196, 92, 52, 255))
-peen = [(cx - 210, cy - 310), (cx - 210, cy - 130), (cx - 330, cy - 180), (cx - 330, cy - 260)]
-d.polygon(rot(peen, cx, cy, ang), fill=(150, 60, 34, 255))
-# worn bright edge where it strikes (the editor's accent colour)
-edge = [(cx + 258, cy - 360), (cx + 280, cy - 360), (cx + 280, cy - 80), (cx + 258, cy - 80)]
-d.polygon(rot(edge, cx, cy, ang), fill=(226, 176, 92, 255))
-top = [(cx - 210, cy - 330), (cx + 190, cy - 330), (cx + 190, cy - 296), (cx - 210, cy - 296)]
-d.polygon(rot(top, cx, cy, ang), fill=(214, 112, 64, 255))
-# rust spots
-for (x, y, r) in [(-120, -250, 36), (60, -170, 26), (120, -270, 18), (-160, -150, 20)]:
-    p = rot([(cx + x, cy + y)], cx, cy, ang)[0]
-    d.ellipse([p[0] - r, p[1] - r, p[0] + r, p[1] + r], fill=(122, 46, 26, 255))
 
-sizes = [256, 128, 64, 48, 32, 24, 16]
-big = img.resize((256, 256), Image.LANCZOS)
-big.save(f"{out_dir}/rusty_hammer.png")
-img.resize((256, 256), Image.LANCZOS).save(f"{out_dir}/rusty_hammer.ico", sizes=[(s, s) for s in sizes])
+small = simplified()
+# at 16-20 px the teeth tips eat a quarter of the width; crop them so the hammer is bigger
+w = small.size[0]
+tiny = small.crop((int(w * 0.07), int(w * 0.07), int(w * 0.93), int(w * 0.93)))
+sizes = [256, 128, 64, 48, 40, 32, 24, 20, 16]
+frames = {s: shrink(tiny if s <= 20 else small if s <= 32 else full, s) for s in sizes}
+
+out = root / "assets/app"
+frames[256].save(out / "rusty_hammer.png", optimize=True)
+shrink(small, 64).save(out / "rusty_hammer_small.png", optimize=True)
+frames[256].save(out / "rusty_hammer.ico", sizes=[(s, s) for s in sizes], append_images=[frames[s] for s in sizes if s != 256])
+
+if preview:
+    preview.mkdir(parents=True, exist_ok=True)
+    for s, im in frames.items():
+        im.save(preview / f"icon_{s}.png")
+        bg = Image.new("RGBA", (s * 8, s * 8), (40, 40, 44, 255))
+        big = im.resize((s * 8, s * 8), Image.NEAREST)
+        bg.alpha_composite(big)
+        bg.save(preview / f"icon_{s}_x8.png")
 print("ok")
-

@@ -167,6 +167,18 @@ fn help_flag() -> std::path::PathBuf {
     catalog::cache_dir().join("help_seen")
 }
 
+/// «Как пользоваться» opens by itself on the very first start only, however it is then closed
+/// (button, Esc, or replaced by the tour).
+fn help_first_time() -> bool {
+    let f = help_flag();
+    if f.exists() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(catalog::cache_dir());
+    let _ = std::fs::write(f, "1");
+    true
+}
+
 impl UiState {
     fn new() -> Self {
         Self {
@@ -185,7 +197,7 @@ impl UiState {
             more_open: false,
             was_placing: false,
             strip_closed: HashSet::new(),
-            help: !help_flag().exists(),
+            help: help_first_time(),
             confirm_exit: false,
             light_color: [255, 200, 140],
             light_brightness: 200.0,
@@ -1293,6 +1305,8 @@ fn ui_system(
     let top_r = egui::Panel::top("top").exact_size(38.0).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 0))).show(&mut root, |ui| {
         ui.horizontal_centered(|ui| {
             let name = ed.as_ref().map(|e| e.doc.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
+            let logo = ui.add(egui::Image::new((start::emblem(ui.ctx(), true, 22.0), egui::vec2(22.0, 22.0)))).on_hover_text(crate::app::NAME);
+            theme::mark(ui.ctx(), "top:emblem", logo.rect);
             let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
             ui.label(egui::RichText::new(name).strong());
@@ -1963,11 +1977,6 @@ fn ui_system(
         if windows::help(&ctx, u, ed.as_deref(), &ents, &settings) {
             u.help = false;
         }
-        if !u.help {
-            // shown by itself only until the first time it is closed
-            let _ = std::fs::create_dir_all(catalog::cache_dir());
-            let _ = std::fs::write(help_flag(), "1");
-        }
     }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
         let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
@@ -2012,22 +2021,37 @@ fn ui_system(
     extra::keys_window(&ctx, u, &mut settings);
     extra::tour(&ctx, u, &mut settings);
     if u.confirm_exit {
-        egui::Window::new("Выйти?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
+        egui::Modal::new(egui::Id::new("confirm_exit")).show(&ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(egui::RichText::new("Выйти?").strong().size(16.0));
             ui.label("Есть несохранённые изменения.");
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Сохранить и выйти").clicked() {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Сохранить и выйти").color(theme::ACCENT)));
+                theme::mark(ui.ctx(), "exit:save", b.rect);
+                if b.clicked() {
+                    crate::wlog!("выход: сохранить и выйти");
                     actions.push(Action::Save { path: None });
                     actions.quit_after_save = true;
                     u.confirm_exit = false;
                 }
-                if ui.button("Выйти без сохранения").clicked() {
+                let b = ui.button("Выйти без сохранения");
+                theme::mark(ui.ctx(), "exit:discard", b.rect);
+                if b.clicked() {
+                    crate::wlog!("выход без сохранения");
                     exit.write(AppExit::Success);
                 }
-                if ui.button("Отмена").clicked() {
+                let b = ui.button("Отмена");
+                theme::mark(ui.ctx(), "exit:cancel", b.rect);
+                if b.clicked() {
                     u.confirm_exit = false;
                 }
             });
         });
+        // a click beside the question does not answer it; Esc is «Отмена»
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            u.confirm_exit = false;
+        }
     }
 
     // what is on screen, for the `ui` command
@@ -2091,7 +2115,8 @@ fn ui_system(
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
     }
-    u.typing = ctx.text_edit_focused();
+    // a question on screen takes the keys: no hotkey reaches the map behind it
+    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some();
     Ok(())
 }
 

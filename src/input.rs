@@ -12,7 +12,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
-use bevy::window::{CursorLeft, CursorMoved, FileDragAndDrop, PrimaryWindow, WindowEvent};
+use bevy::window::{CursorLeft, CursorMoved, FileDragAndDrop, PrimaryWindow, WindowCloseRequested, WindowEvent};
 use serde::Deserialize;
 
 /// The cursor in the main window, logical pixels; none while it is outside.
@@ -44,6 +44,8 @@ pub enum Step {
     DragFile(String),
     Drop(String),
     DropCancel,
+    /// The window's close button, as the system sends it.
+    CloseWindow,
 }
 
 #[derive(Resource, Default)]
@@ -133,6 +135,7 @@ fn feed(
     mut wheel: MessageWriter<MouseWheel>,
     mut keys: MessageWriter<KeyboardInput>,
     mut files: MessageWriter<FileDragAndDrop>,
+    mut close: MessageWriter<WindowCloseRequested>,
 ) {
     if s.wait > 0 {
         s.wait -= 1;
@@ -224,6 +227,10 @@ fn feed(
             let m = FileDragAndDrop::HoveredFileCanceled { window };
             ev.write(WindowEvent::FileDragAndDrop(m.clone()));
             files.write(m);
+        }
+        Step::CloseWindow => {
+            ev.write(WindowEvent::WindowCloseRequested(WindowCloseRequested { window }));
+            close.write(WindowCloseRequested { window });
         }
     }
 }

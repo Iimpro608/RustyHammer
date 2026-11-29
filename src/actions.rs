@@ -2347,7 +2347,7 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
                 Some(path) => format!("Снимок сохранён: {path}"),
                 None => "Готово".into(),
             },
-            Err(e) => format!("Не вышло: {}", crate::log::ru(e)),
+            Err(e) => format!("Не вышло: {}", crate::log::ru_ui(e)),
         });
         if let Err(e) = &r {
             crate::wlog!("{e}");
@@ -2420,6 +2420,11 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
                     let (summary, warnings) = owner::save_summary(&lines);
                     let ok = code == 0;
                     let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
+                    if ok {
+                        crate::wlog!("сохранено: {}, правки записаны{}", written["file"], if quit { ", выход" } else { "" });
+                    } else {
+                        crate::wlog!("сохранено: {}, запись правок не прошла: {}", written["file"], lines.join(" | "));
+                    }
                     if ok {
                         world.resource_mut::<Editor>().unrecorded = None;
                         if quit {

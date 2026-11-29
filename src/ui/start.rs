@@ -17,22 +17,83 @@ use crate::settings::Settings;
 use crate::{AppPaths, Loaded, Loader};
 
 const LOGO: &[u8] = include_bytes!("../../assets/app/rusty_hammer.png");
+const LOGO_SMALL: &[u8] = include_bytes!("../../assets/app/rusty_hammer_small.png");
 const FONT_LICENSE: &str = include_str!("../../assets/FiraSans-License.txt");
 const THIRD_PARTY: &str = include_str!("../../assets/app/THIRD_PARTY.txt");
 
 #[derive(Default)]
 pub struct StartUi {
-    logo: Option<egui::TextureHandle>,
     thumbs: HashMap<PathBuf, (std::time::SystemTime, Option<egui::TextureHandle>)>,
 }
 
-fn logo(ctx: &egui::Context, st: &mut StartUi) -> egui::TextureId {
-    st.logo
-        .get_or_insert_with(|| {
-            let img = icons::load_png(LOGO).unwrap_or_else(|_| egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]));
-            ctx.load_texture("app_logo", img, egui::TextureOptions::LINEAR)
+/// The emblem as a texture of exactly the drawn pixel size: egui has no mipmaps, and a 256 px
+/// picture sampled down to 56 px by plain linear filtering comes out grainy.
+/// `small` is the simplified drawing without the plate, for sizes under ~40 px.
+pub fn emblem(ctx: &egui::Context, small: bool, points: f32) -> egui::TextureId {
+    let px = ((points * ctx.pixels_per_point()).round() as usize).clamp(8, 512);
+    let id = egui::Id::new(("app_emblem", small, px));
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t.id();
+    }
+    let img = icons::load_png(if small { LOGO_SMALL } else { LOGO })
+        .map(|i| shrink(&i, px))
+        .unwrap_or_else(|_| egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]));
+    let t = ctx.load_texture(format!("app_emblem_{small}_{px}"), img, egui::TextureOptions::LINEAR);
+    let tid = t.id();
+    ctx.data_mut(|d| d.insert_temp(id, t));
+    tid
+}
+
+/// Area-average downscale to a square of `n` pixels; Color32 is premultiplied, so edges stay clean.
+fn shrink(src: &egui::ColorImage, n: usize) -> egui::ColorImage {
+    let [w, h] = src.size;
+    if n >= w || n >= h {
+        return src.clone();
+    }
+    let (sx, sy) = (w as f32 / n as f32, h as f32 / n as f32);
+    let mut out = Vec::with_capacity(n * n);
+    for y in 0..n {
+        let (y0, y1) = (y as f32 * sy, (y + 1) as f32 * sy);
+        for x in 0..n {
+            let (x0, x1) = (x as f32 * sx, (x + 1) as f32 * sx);
+            let mut acc = [0f32; 4];
+            let mut wsum = 0f32;
+            for yy in y0.floor() as usize..(y1.ceil() as usize).min(h) {
+                let wy = (y1.min(yy as f32 + 1.0) - y0.max(yy as f32)).max(0.0);
+                for xx in x0.floor() as usize..(x1.ceil() as usize).min(w) {
+                    let wgt = wy * (x1.min(xx as f32 + 1.0) - x0.max(xx as f32)).max(0.0);
+                    let c = src.pixels[yy * w + xx];
+                    acc[0] += c.r() as f32 * wgt;
+                    acc[1] += c.g() as f32 * wgt;
+                    acc[2] += c.b() as f32 * wgt;
+                    acc[3] += c.a() as f32 * wgt;
+                    wsum += wgt;
+                }
+            }
+            out.push(acc.map(|c| c / wsum.max(1e-6)));
+        }
+    }
+    // a box average leaves thin details (the gear's rim) dull at icon sizes: a light unsharp mask
+    let k = if n <= 48 { 0.7 } else { 0.0 };
+    let at = |x: usize, y: usize| out[y.min(n - 1) * n + x.min(n - 1)];
+    let px = (0..n * n)
+        .map(|i| {
+            let (x, y) = (i % n, i / n);
+            let mut blur = [0f32; 4];
+            for (dx, dy) in [(1, 1), (1, 0), (0, 1), (2, 1), (1, 2)] {
+                let c = at((x + dx).saturating_sub(1), (y + dy).saturating_sub(1));
+                for j in 0..4 {
+                    blur[j] += c[j] / 5.0;
+                }
+            }
+            let c = out[i];
+            let s = |j: usize| (c[j] + k * (c[j] - blur[j])).clamp(0.0, 255.0);
+            let a = s(3);
+            let v = |j: usize| s(j).min(a).round() as u8;
+            egui::Color32::from_rgba_premultiplied(v(0), v(1), v(2), a.round() as u8)
         })
-        .id()
+        .collect();
+    egui::ColorImage::new([n, n], px)
 }
 
 fn thumb(ctx: &egui::Context, st: &mut StartUi, e: &recent::Entry) -> Option<egui::TextureId> {
@@ -199,8 +260,8 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(40, 28))).show(&mut root, |ui| {
         // header
         ui.horizontal(|ui| {
-            let id = logo(ui.ctx(), st);
-            ui.add(egui::Image::new((id, egui::vec2(56.0, 56.0))));
+            let id = emblem(ui.ctx(), false, 64.0);
+            ui.add(egui::Image::new((id, egui::vec2(64.0, 64.0))));
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add_space(6.0);
@@ -225,7 +286,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
             if wf_available(paths)
                 && big_button(ui, set, Icon::Project, "Рабочая копия Вдовьего поля", "Карта генератора: ваши правки записываются", "", false, "start:wf")
             {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false }));
+                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
             }
             if big_button(ui, set, Icon::About, "О программе", "", "", false, "start:about") {
                 s.about = true;
@@ -250,10 +311,18 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
                 if !loading && error_banner(ui, set, &e) {
                     s.error = None;
                 }
+                if !loading && wf_ok(paths) && e.contains("рабочая копия") {
+                    ui.add_space(6.0);
+                    let b = ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок");
+                    theme::mark(ui.ctx(), "start:wf_rebuild", b.rect);
+                    if b.clicked() {
+                        actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
+                    }
+                }
                 ui.add_space(12.0);
             }
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Недавние карты").size(16.0).color(TEXT));
+                ui.label(egui::RichText::new("Последние проекты").size(16.0).color(TEXT));
                 if !s.recent.is_empty() {
                     ui.label(theme::faint(format!("{}", s.recent.len())));
                 }
@@ -316,11 +385,13 @@ fn confirm(ctx: &egui::Context, s: &Session, actions: &mut Actions, map: Option<
     let then = match after {
         app::After::Open { path } => format!("открыть {}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
         app::After::WorkingCopy => "открыть рабочую копию Вдовьего поля".into(),
+        app::After::Rebuild => "пересобрать рабочую копию Вдовьего поля".into(),
         app::After::Close => "закрыть карту".into(),
         app::After::Quit => "выйти".into(),
     };
-    egui::Window::new("Сохранить изменения?").id(egui::Id::new("app_confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::new("app_confirm")).show(ctx, |ui| {
         ui.set_max_width(420.0);
+        ui.label(egui::RichText::new("Сохранить изменения?").strong().size(16.0));
         ui.label(format!("В карте {} есть несохранённые изменения. Сохранить их, прежде чем {then}?", map.unwrap_or("")));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -356,7 +427,7 @@ const MAIN_PARTS: &[(&str, &str, &str)] = &[
     ("serde, serde_json, rayon, anyhow, texture2ddecoder", "служебные", "MIT / Apache-2.0"),
 ];
 
-fn about(ctx: &egui::Context, st: &mut StartUi, s: &mut Session) {
+fn about(ctx: &egui::Context, s: &mut Session) {
     if !s.about {
         return;
     }
@@ -365,8 +436,8 @@ fn about(ctx: &egui::Context, st: &mut StartUi, s: &mut Session) {
         ui.set_width(540.0);
         ui.set_max_width(540.0);
         ui.horizontal(|ui| {
-            let id = logo(ui.ctx(), st);
-            ui.add(egui::Image::new((id, egui::vec2(72.0, 72.0))));
+            let id = emblem(ui.ctx(), false, 96.0);
+            ui.add(egui::Image::new((id, egui::vec2(96.0, 96.0))));
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 ui.add_space(4.0);
@@ -455,7 +526,7 @@ pub fn system(
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
     confirm(&ctx, &s, &mut actions, map.as_deref());
-    about(&ctx, &mut st, &mut s);
+    about(&ctx, &mut s);
     drop_overlay(&ctx, &s);
     Ok(())
 }
@@ -532,7 +603,13 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             let r = ui.button("Рабочая копия Вдовьего поля");
             theme::mark(ui.ctx(), "file:wf", r.rect);
             if r.clicked() {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false }));
+                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
+                ui.close();
+            }
+            let r = ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена");
+            theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
+            if r.clicked() {
+                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
                 ui.close();
             }
         }

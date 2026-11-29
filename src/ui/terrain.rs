@@ -135,8 +135,9 @@ pub fn hover(world: &mut World) {
 /// The label next to the cursor, when no thing is under it.
 pub fn label(
     mut contexts: EguiContexts,
-    u: Res<UiState>,
+    mut u: ResMut<UiState>,
     h: Res<SurfaceHover>,
+    mut wd: ResMut<crate::water::WaterDraw>,
     view: Res<crate::terrain::TerrainView>,
     stroke: Res<crate::sculpt::Stroke>,
     mut actions: ResMut<crate::actions::Actions>,
@@ -152,6 +153,15 @@ pub fn label(
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
         actions.ui_report["surface_label"] = serde_json::json!(false);
+        actions.ui_report["water_draw"] = serde_json::json!({"drawing": wd.armed, "start": wd.start, "cur": wd.cur, "depth": wd.depth, "level": wd.level, "rim": wd.rim, "last": wd.last});
+    }
+    if std::mem::take(&mut u.terrain.create_water) {
+        actions.push(crate::actions::Action::Water(crate::water::WaterReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+    }
+    let vr = u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / u.zoom).to_pos2(), (v.max.to_vec2() / u.zoom).to_pos2()));
+    crate::water::overlay(&ctx, &mut wd, &mut actions, vr);
+    if wd.armed {
+        return Ok(());
     }
     if !u.overlay.hover.is_empty() || u.overlay.pick.is_some() || u.over_ui {
         return Ok(());
@@ -231,6 +241,12 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     let r = ui.checkbox(&mut u.terrain.follow, "вещи идут за землёй").on_hover_text("То, что стояло на изменённой земле, поднимается и опускается вместе с ней");
     theme::mark(ui.ctx(), "terrain:follow", r.rect);
     ui.label(super::kb("Мазок — один шаг отмены"));
+    ui.add_space(6.0);
+    let b = ui.button("Создать воду…").on_hover_text("Нарисовать озеро или пруд прямоугольником на земле");
+    theme::mark(ui.ctx(), "terrain:water", b.rect);
+    if b.clicked() {
+        u.terrain.create_water = true;
+    }
 }
 
 pub fn kind_tint(k: Kind) -> egui::Color32 {

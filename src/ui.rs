@@ -741,6 +741,9 @@ fn viewport_input(world: &mut World) {
         _ => None,
     };
     world.resource_mut::<UiState>().hit = hit;
+    if crate::water::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
+        return;
+    }
     // what is under the cursor, for the hover label
     let hover = match (&tool, ray, over_ui) {
         (Tool::Select | Tool::Move | Tool::Rotate, Some((p, r)), false) if !gizmo_busy && !buttons.pressed(MouseButton::Right) => overlay::candidates(world, p, Some(r)),

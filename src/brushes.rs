@@ -163,6 +163,7 @@ pub struct BrushView {
     pub lo: [f64; 3],
     pub hi: [f64; 3],
     pub mats: Vec<(String, usize)>,
+    pub water: Option<crate::water::WaterView>,
     pub owners: String,
     pub height: Option<Height>,
     pub names: Vec<(String, usize, usize)>,
@@ -922,6 +923,7 @@ fn refresh_view(world: &mut World) {
         v.lo = lo;
         v.hi = hi;
         v.height = b.height(&s.ids);
+        v.water = crate::water::view(b, &s.ids);
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
@@ -1627,6 +1629,13 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
         return false;
     }
     let split = world.resource::<BrushSel>().split_next;
+    // water is taken as the whole body it belongs to
+    if !split && !shift && !ctrl {
+        if let Some(ids) = crate::water::body(world.resource::<Brushes>(), id) {
+            let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
+            return true;
+        }
+    }
     if split {
         let _ = op(world, BrushReq { op: "split".into(), brush: Some(id), ..Default::default() });
         return true;
@@ -1730,6 +1739,9 @@ use bevy_egui::egui;
 
 /// The card of a brush selection.
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
+    if crate::water::card(ui, set, actions, v.water.as_ref()) {
+        return;
+    }
     let req = |op: &str| Action::Brush(BrushReq { op: op.into(), ..Default::default() });
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());

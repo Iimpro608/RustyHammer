@@ -22,6 +22,7 @@ mod doc;
 mod editor;
 mod faces;
 mod ground;
+mod hidden;
 mod env;
 mod eyes;
 mod listen;
@@ -507,11 +508,13 @@ fn main() {
         .init_resource::<Selection>()
         .init_resource::<History>()
         .init_resource::<ViewState>()
+        .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
         .init_resource::<work::Problems>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Last, settings::limit)
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
@@ -725,6 +728,7 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(work::Finder::default());
     world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
+    world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);
     brushes::install(world, brush_set);

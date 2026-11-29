@@ -42,6 +42,9 @@ pub struct Overlay {
     pub cycle: Option<PickList>,
     /// When the last plain click in the view was.
     pub clicked_at: Option<std::time::Instant>,
+    /// Where the pick list was drawn last frame, and since when the pointer has rested on it.
+    pub pick_rect: Option<Rect>,
+    pub pick_hover_since: Option<std::time::Instant>,
 }
 
 pub fn title(ed: &editor::Editor, cat: Option<&Catalog>, id: u64) -> String {
@@ -319,10 +322,22 @@ pub fn hover_label(ctx: &egui::Context, u: &UiState, ed: &editor::Editor, cat: O
 
 /// The list of things under the last click; returns the one chosen in it.
 pub fn pick_list(ctx: &egui::Context, u: &mut UiState, ed: &editor::Editor, cat: Option<&Catalog>) -> Option<u64> {
+    // The list opens beside the thing just clicked, where the next press often lands to drag it: it takes
+    // presses only once the pointer has rested on it, until then they go through to the view.
+    let inside = ctx.input(|i| i.pointer.hover_pos()).zip(u.overlay.pick_rect).is_some_and(|(p, r)| r.contains(p));
+    if !inside {
+        u.overlay.pick_hover_since = None;
+    } else if u.overlay.pick_hover_since.is_none() {
+        u.overlay.pick_hover_since = Some(std::time::Instant::now());
+    }
+    let armed = u.overlay.pick_hover_since.is_some_and(|t| t.elapsed().as_secs_f32() > 0.25);
+    if inside && !armed {
+        ctx.request_repaint();
+    }
     let pick = u.overlay.pick.as_ref()?;
     let mut chosen = None;
     let set = &u.icons;
-    egui::Area::new(egui::Id::new("pick_list")).order(egui::Order::Foreground).fixed_pos(pick.at + vec2(14.0, 10.0)).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::new("pick_list")).order(egui::Order::Foreground).interactable(armed).fixed_pos(pick.at + vec2(14.0, 10.0)).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
             ui.set_max_width(360.0);
             ui.label(theme::faint(format!("Здесь {} — выберите строку · ↑ ↓ или Tab · Enter — готово · Esc — закрыть", pick.ids.len())));
@@ -350,6 +365,7 @@ pub fn pick_list(ctx: &egui::Context, u: &mut UiState, ed: &editor::Editor, cat:
             }
         });
     });
+    u.overlay.pick_rect = Some(area.response.rect);
     let k = chosen?;
     let p = u.overlay.pick.as_mut()?;
     p.cur = k;

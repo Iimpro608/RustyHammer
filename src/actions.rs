@@ -827,6 +827,10 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    pub fn saving(&self) -> bool {
+        matches!(self.job, Some(Job::Script { kind: ScriptKind::Save { .. }, .. })) || self.queue.iter().any(|q| matches!(q.action, Action::Save { .. }))
+    }
+
     pub fn job_label(&self) -> Option<&'static str> {
         match &self.job {
             Some(Job::Shot(_)) | Some(Job::WindowShot { .. }) => Some("Снимок…"),
@@ -916,6 +920,22 @@ pub(crate) fn set_camera(world: &mut World, pos: [f32; 3], ang: [f32; 2]) -> Act
 
 pub(crate) fn main_cam_pub(world: &mut World) -> Option<(Entity, Transform)> {
     main_cam(world)
+}
+
+/// Where a copy goes when no offset is given: beside the original, to the right on screen, along the map
+/// axis nearest to the camera's right, one own size plus a gap away, rounded up to the grid. Source units;
+/// `lo`/`hi` is the original's box in view space.
+pub(crate) fn beside_offset(world: &mut World, lo: Vec3, hi: Vec3) -> [f32; 3] {
+    let g = world.resource::<ViewState>().grid.max(1.0);
+    let right = main_cam(world).map(|(_, t)| *t.right()).unwrap_or(Vec3::X);
+    let r = to_source(right);
+    let size = to_source(hi - lo).map(f32::abs);
+    let (axis, sign) = if r[0].abs() >= r[1].abs() { (0, r[0].signum()) } else { (1, r[1].signum()) };
+    let gap = (size[axis] * 0.25).clamp(8.0, 64.0);
+    let step = ((size[axis] + gap) / g).ceil() * g;
+    let mut off = [0.0; 3];
+    off[axis] = sign * step.max(g);
+    off
 }
 
 fn main_cam(world: &mut World) -> Option<(Entity, Transform)> {
@@ -1216,6 +1236,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    let hiding = crate::hidden::before(world, &action);
+    if let Some(r) = crate::hidden::undo_redo(world, &action) {
+        finish(world, p, r);
+        return None;
     }
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
@@ -1655,7 +1680,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     (it.id, Some(e))
                 })
                 .collect();
-            edited(world, "Перемещение", states)
+            let turned = items.iter().any(|i| i.angles.is_some());
+            let moved = items.iter().any(|i| i.origin.is_some());
+            let label = match (moved, turned) {
+                (false, true) => "Поворот",
+                (true, true) => "Перемещение и поворот",
+                _ => "Перемещение",
+            };
+            edited(world, label, states)
         })(),
         Action::Ground { ids } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -1682,8 +1714,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         })(),
         Action::Duplicate { ids, offset } => (|| {
             let ids = target_ids(world, &ids)?;
-            let g = world.resource::<ViewState>().grid.max(1.0);
-            let off = offset.unwrap_or([g, g, 0.0]);
+            let off = match offset {
+                Some(o) => o,
+                None => {
+                    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                    for id in &ids {
+                        if let Some(p) = world.resource::<Ents>().pick.get(id) {
+                            lo = lo.min(p.lo);
+                            hi = hi.max(p.hi);
+                        }
+                    }
+                    if lo.x > hi.x {
+                        let g = world.resource::<ViewState>().grid.max(1.0);
+                        [g, g, 0.0]
+                    } else {
+                        beside_offset(world, lo, hi)
+                    }
+                }
+            };
             let mut states = Vec::new();
             let mut new_ids = Vec::new();
             for id in &ids {
@@ -2179,6 +2227,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(json!({"quitting": true}))
         }
     };
+    crate::hidden::after(world, hiding, &r);
     finish(world, p, r);
     None
 }

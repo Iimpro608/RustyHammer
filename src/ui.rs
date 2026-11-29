@@ -53,6 +53,7 @@ pub enum Tool {
     Erase,
     Measure,
     Figure,
+    Faces,
 }
 
 impl Tool {
@@ -68,6 +69,7 @@ impl Tool {
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
             Tool::Measure => ("Линейка", "две точки"),
             Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
+            Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
         }
     }
 
@@ -260,6 +262,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Erase => Tool::Erase,
             ToolReq::Measure => Tool::Measure,
             ToolReq::Figure => Tool::Figure,
+            ToolReq::Faces => Tool::Faces,
         };
     }
 }
@@ -490,7 +493,9 @@ fn hotkeys(
     set: Res<Settings>,
     finder: Res<Finder>,
     bsel: Option<Res<crate::brushes::BrushSel>>,
+    faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>),
 ) {
+    let (mut face_ui, face_sel) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
         return;
     }
@@ -506,13 +511,18 @@ fn hotkeys(
             ui.extra.palette = None;
         } else if ui.more_open {
             ui.more_open = false;
+        } else if face_ui.browser {
+            face_ui.browser = false;
+        } else if ui.tool == Tool::Faces && (face_sel.eyedrop || !face_sel.faces.is_empty()) {
+            let op = if face_sel.eyedrop { "eyedrop" } else { "clear" };
+            actions.push(Action::Face(crate::faces::FaceReq { op: op.into(), on: Some(false), ..Default::default() }));
         } else if ui.extra.tour.is_some() || ui.extra.confirm_delete.is_some() {
             // their windows answer Esc themselves
         } else if ui.overlay.pick.is_some() {
             ui.overlay.pick = None;
         } else if ui.settings_open {
             ui.settings_open = false;
-        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure) {
+        } else if matches!(ui.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Erase | Tool::Measure | Tool::Figure | Tool::Faces) {
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -777,6 +787,9 @@ fn viewport_input(world: &mut World) {
                 }
             };
             world.resource_mut::<Actions>().push(a);
+        }
+        Tool::Faces => {
+            crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
         Tool::Measure | Tool::Figure => {
             if buttons.just_pressed(MouseButton::Left) && !over_ui {
@@ -1097,7 +1110,7 @@ type ExtraRes<'w, 's> = (
     Res<'w, Figures>,
     Res<'w, CamCtl>,
 );
-type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>);
+type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>);
 type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>);
 
 fn sound_tidy(world: &mut World) {
@@ -1121,7 +1134,7 @@ fn ui_system(
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
-    let (mut sounds, mut settings) = more;
+    let (mut sounds, mut settings, mut face_ui, face_view) = more;
     let (finder, problems, brush_boxes, brush_view) = stage;
     let brush_view = brush_view.as_deref();
     // textures need ids before the context is borrowed
@@ -1452,10 +1465,11 @@ fn ui_system(
             let mut to_catalog = false;
             let st = &*settings;
             let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
-            let tools: [(Icon, &str, String, Tool, bool); 9] = [
+            let tools: [(Icon, &str, String, Tool, bool); 10] = [
                 (Icon::Select, "Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"), Tool::Select, true),
                 (Icon::Move, "Двигать", tip(Cmd::ToolMove, "Только стрелки, без рамки"), Tool::Move, true),
                 (Icon::Rotate, "Вращать", tip(Cmd::ToolRotate, "Тяните кольцо; Ctrl — по 15°"), Tool::Rotate, true),
+                (Icon::ToolFaces, "Грани", tip(Cmd::ToolFaces, "Материал и текстура граней; Alt — пипетка"), Tool::Faces, ready),
                 (Icon::Place, "Поставить", tip(Cmd::ToolPlace, "Выберите вещь в каталоге справа"), Tool::Place(String::new()), true),
                 (Icon::Light, "Свет", tip(Cmd::ToolLight, ""), Tool::Light, ready),
                 (Icon::Scatter, "Рассыпать", tip(Cmd::ToolScatter, "Кисть кладёт модели по земле; Ctrl+колесо — размер"), Tool::Scatter, ready),
@@ -1496,7 +1510,7 @@ fn ui_system(
                     }
                 }
             } else {
-                for (key, title, range) in [("edit", "Правка", 0..4), ("world", "Мир", 4..7), ("measure", "Мерить", 7..9)] {
+                for (key, title, range) in [("edit", "Правка", 0..5), ("world", "Мир", 5..8), ("measure", "Мерить", 8..10)] {
                     let closed = u.strip_closed.contains(key);
                     let (hr, hresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::click());
                     theme::mark(ui.ctx(), format!("strip:{key}"), hr);
@@ -1587,6 +1601,12 @@ fn ui_system(
         }
         ui.add_space(6.0);
         tool_options(ui, u, &figs);
+        if u.tool == Tool::Faces {
+            if let Some(lib) = lib.as_deref() {
+                egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
+            }
+            return;
+        }
         match u.tab {
             Tab::Browser => browser::panel(ui, u, &mut actions, catalog.as_deref_mut(), &tex, ed.as_deref(), &ents, &sel),
             Tab::Props => card::panel(
@@ -1897,6 +1917,9 @@ fn ui_system(
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind)).count();
         more::window(&ctx, u, cx.settings, np);
+        if let Some(lib) = lib.as_deref() {
+            crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+        }
         extra::history_window(&ctx, u, &mut cx);
         extra::problems_window(&ctx, u, &mut cx);
         extra::stats_window(&ctx, u, &mut cx);

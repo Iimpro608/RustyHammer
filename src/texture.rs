@@ -242,3 +242,32 @@ pub fn load_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = to_rgba(vtf.header.image_format, w, h, img.data)?;
     Some((w as u32, h as u32, rgba))
 }
+
+/// The first mip no larger than `max` across, as RGBA8, and the full size of the texture.
+pub fn load_small_rgba(bytes: &[u8], max: u32) -> Option<(u32, u32, Vec<u8>, (u32, u32))> {
+    let vtf = Vtf::from_bytes(bytes).ok()?;
+    let h = &vtf.header;
+    let mip_count = h.mip_count.max(1);
+    let mut m = 0u8;
+    while m + 1 < mip_count {
+        let (w, hh, _) = h.mip_dimensions(m);
+        if (w as u32) <= max && (hh as u32) <= max {
+            break;
+        }
+        m += 1;
+    }
+    let img = vtf.subresource(m, 0, 0, 0).ok()?;
+    let (w, hh) = (img.width as usize, img.height as usize);
+    let rgba = to_rgba(h.image_format, w, hh, img.data)?;
+    Some((w as u32, hh as u32, rgba, (h.width as u32, h.height as u32)))
+}
+
+/// Width and height from a VTF header, without decoding anything.
+pub fn vtf_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 20 || &bytes[..4] != b"VTF\0" {
+        return None;
+    }
+    let w = u16::from_le_bytes([bytes[16], bytes[17]]) as u32;
+    let h = u16::from_le_bytes([bytes[18], bytes[19]]) as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}

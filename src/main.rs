@@ -9,6 +9,7 @@ mod cmds;
 mod control;
 mod doc;
 mod editor;
+mod faces;
 mod env;
 mod icons;
 mod input;
@@ -414,6 +415,7 @@ fn main() {
     embedded_asset!(app, "wf.wgsl");
     outline::add(&mut app);
     brushes::add(&mut app);
+    faces::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));

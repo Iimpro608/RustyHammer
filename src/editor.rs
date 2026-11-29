@@ -398,6 +398,17 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
+    apply_mixed_stroke(world, label, ents, solids, None)
+}
+
+/// Like apply_mixed; changes with the same `stroke` as the last step join it (a dragged number is one undo).
+pub fn apply_mixed_stroke(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+    stroke: Option<u64>,
+) -> Result<(), String> {
     let mut changes = Vec::new();
     let mut sch = Vec::new();
     {
@@ -450,7 +461,18 @@ pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>
     if !changes.is_empty() || !sch.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
-        h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke: None });
+        match h.undo.last_mut() {
+            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
+                g.changes.extend(changes);
+                for c in sch {
+                    match g.solids.iter_mut().find(|o| o.id == c.id) {
+                        Some(o) => o.after = c.after,
+                        None => g.solids.push(c),
+                    }
+                }
+            }
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke }),
+        }
     }
     Ok(())
 }

@@ -123,7 +123,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
-    tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
+    tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф». Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
 ];

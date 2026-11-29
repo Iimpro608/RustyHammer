@@ -94,7 +94,7 @@ for simple in (False, True):
     # «Земля»: «Рельеф» in its row, one click takes it
     e.inp({'key': '3'}, frames=4)
     e.settle(4)
-    t = e.mark('tool:Рельеф')
+    t = e.mark('tool:Лепить')
     e.check(row('ground') is not None and t is not None, f'{mode}: key 3 opens «Земля» with «Рельеф»')
     if t:
         e.click(centre(t))
@@ -108,7 +108,7 @@ for simple in (False, True):
         e.settle(4)
         u = e.ui()
         e.check(u.get('tool_mode') == 'paint' and u.get('tool_row') == 'terrain.paint', f'{mode}: «Красить» takes the paint brush ({u.get("tool_mode")}, {u.get("tool_row")})')
-        e.click(centre(e.mark('tool:Рельеф')))
+        e.click(centre(e.mark('tool:Лепить')))
         e.settle(4)
         u = e.ui()
         e.check(u.get('tool_mode') == 'sculpt' and u.get('tool_row') == 'tool.terrain', f'{mode}: «Рельеф» puts the paint brush away ({u.get("tool_mode")})')

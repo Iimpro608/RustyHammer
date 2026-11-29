@@ -186,7 +186,7 @@ if stage(5):
     e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=3)
     e.inp({'key': '3'}, frames=4)
     shot('ground_row')
-    if click('tool:Рельеф', frames=6):
+    if click('tool:Лепить', frames=6):
         e.check('terrain' in tool(), f'5 «Рельеф» taken ({tool()})')
         shot('terrain_card')
         if click('terrain:brush:raise'):

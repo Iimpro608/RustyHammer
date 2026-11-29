@@ -56,10 +56,10 @@ pub fn tool_path(l: &Located, stage: &str, gmod: Option<&Path>) -> Option<PathBu
     if let Some(d) = tools_pp() {
         let p = d.join(format!("{stage}++.exe"));
         if p.is_file() {
-            return Some(p);
+            return Some(tidy(p));
         }
     }
-    gmod.map(|g| g.join("bin").join(format!("{stage}.exe"))).filter(|p| p.is_file())
+    gmod.map(|g| g.join("bin").join(format!("{stage}.exe"))).filter(|p| p.is_file()).map(tidy)
 }
 
 fn stage_word(s: &str) -> &'static str {
@@ -68,6 +68,20 @@ fn stage_word(s: &str) -> &'static str {
         "vvis" => "видимости (vvis)",
         _ => "света (vrad)",
     }
+}
+
+/// Where the compiled map goes: WF_OUT_DIR/<map> in test runs, else the project's output, else `out` beside the map.
+pub fn out_dir(l: &Located, map: &Path) -> PathBuf {
+    let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
+    match std::env::var_os("WF_OUT_DIR") {
+        Some(o) => PathBuf::from(o).join(&name),
+        None if !l.proj.output.trim().is_empty() => l.abs(&l.proj.output),
+        None => map.parent().map(|d| d.join("out")).unwrap_or_else(|| PathBuf::from("out")),
+    }
+}
+
+fn tidy(p: PathBuf) -> PathBuf {
+    p.canonicalize().map(|c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\").to_string())).unwrap_or(p)
 }
 
 /// What a build of this map would use, or what is missing.
@@ -79,7 +93,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
         miss.push(Missing {
             key: "game",
             ru: match &gmod {
-                Some(g) => format!("В папке {} нет Garry's Mod (garrysmod/gameinfo.txt). Укажите папку игры.", g.display()),
+                Some(_) => "В указанной папке нет Garry's Mod (нет garrysmod/gameinfo.txt). Укажите папку игры.".into(),
                 None => "Не найдена папка Garry's Mod: ни в настройках проекта, ни в библиотеках Steam. Укажите её.".into(),
             },
         });
@@ -99,7 +113,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
                     ru: if set.is_empty() {
                         format!("Не найдена программа сборки {}: её нет ни рядом с редактором, ни в папке игры. Укажите файл {stage}.exe.", stage_word(stage))
                     } else {
-                        format!("Программа сборки {} не найдена по пути {}. Укажите файл заново.", stage_word(stage), l.abs(&set).display())
+                        format!("Программа сборки {} не найдена там, где указано в проекте. Укажите файл заново.", stage_word(stage))
                     },
                 });
             }
@@ -113,7 +127,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
             MountKind::Folder => search.push(p),
             MountKind::MountCfg => {
                 if !p.is_file() {
-                    miss.push(Missing { key: "mount", ru: format!("Не найден mount.cfg проекта: {}. Без него сборка не увидит модели и текстуры.", p.display()) });
+                    miss.push(Missing { key: "mount", ru: "Не найден mount.cfg проекта: без него сборка не увидит модели и текстуры.".into() });
                 }
                 search.extend(crate::vfs::read_mount_cfg(&p));
             }
@@ -129,11 +143,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
         return Err(miss);
     }
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
-    let out = match std::env::var_os("WF_OUT_DIR") {
-        Some(o) => PathBuf::from(o).join(&name),
-        None if !l.proj.output.trim().is_empty() => l.abs(&l.proj.output),
-        None => map.parent().map(|d| d.join("out")).unwrap_or_else(|| PathBuf::from("out")),
-    };
+    let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
     Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name })
 }

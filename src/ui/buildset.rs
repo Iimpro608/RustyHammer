@@ -89,6 +89,9 @@ pub fn system(mut contexts: EguiContexts, st: Res<ProjectState>, ed: Option<Res<
         .collapsible(false)
         .resizable(false)
         .default_width(560.0)
+        .max_width(600.0)
+        .vscroll(true)
+        .max_height((theme::work_rect().height() - 40.0).max(240.0))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(&ctx, |ui| {
             ui.set_width(560.0);
@@ -126,8 +129,8 @@ pub fn system(mut contexts: EguiContexts, st: Res<ProjectState>, ed: Option<Res<
                 ui.horizontal(|ui| {
                     status(ui, ok);
                     ui.label(egui::RichText::new(m.kind.label()).size(14.0).color(TEXT));
-                    ui.label(egui::RichText::new(a.display().to_string()).size(12.5).color(if m.on { TEXT_DIM } else { TEXT_FAINT }));
                 });
+                ui.add(egui::Label::new(egui::RichText::new(a.display().to_string()).size(12.5).color(if m.on { TEXT_DIM } else { TEXT_FAINT })).wrap());
                 if matches!(m.kind, MountKind::Vpk | MountKind::Gma) {
                     ui.label(theme::faint("  редактор это видит, а сборка — нет: она читает только папки"));
                 }
@@ -146,17 +149,14 @@ pub fn system(mut contexts: EguiContexts, st: Res<ProjectState>, ed: Option<Res<
             });
             ui.add_space(8.0);
             theme::section(ui, "Куда кладётся собранная карта");
-            let out = setup.as_ref().ok().map(|s| s.out.display().to_string());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(out.unwrap_or_else(|| "—".into())).size(13.0).color(TEXT_DIM));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = ui.button("Другая папка…");
-                    theme::mark(ui.ctx(), "buildset:output", b.rect);
-                    if b.clicked() {
-                        actions.push(Action::Project(ProjectReq::Pick { what: "output".into() }));
-                    }
-                });
-            });
+            let out = crate::plainbuild::out_dir(&l, &map).display().to_string();
+            // a long path inside a horizontal row would not wrap and would stretch the window
+            ui.add(egui::Label::new(egui::RichText::new(out).size(13.0).color(TEXT_DIM)).wrap());
+            let b = ui.add(egui::Button::new(egui::RichText::new("Другая папка…").size(14.0)).min_size(egui::vec2(0.0, 30.0)));
+            theme::mark(ui.ctx(), "buildset:output", b.rect);
+            if b.clicked() {
+                actions.push(Action::Project(ProjectReq::Pick { what: "output".into() }));
+            }
             ui.label(theme::faint("В папку игры карта сама не кладётся."));
             if let Some(e) = &st.error {
                 ui.colored_label(theme::ERROR, e);

@@ -227,3 +227,45 @@ Each was reproduced first; each check fails on the code before the fix.
   - `rt_paint.py <py> sbter/autopainted_sel.vmf`: ALL OK with the patched Python; fails with `py_pre_whole`.
   - vbsp++ cuts at the river, the mountain side and the selection: CUT OK.
   - t1, t3, t4w and t5p (1.0/1.5) pass again; cargo test 66.
+
+## «Площадка», «Размыть», «Склон», «Штамп» (done in the editor, 2026-11-30)
+
+- New brushes in «Рельеф»; the row now holds 11 brushes, in three rows on the card.
+- «Площадка» (sculpt.rs): ground under the stroke goes to the height where the stroke began. It is full over the
+  inner 65% of the radius and slopes off to the rim. It works from the ground as the stroke found it, so going
+  back over the stroke's own path changes nothing. A new stroke over the same place widens the slope.
+- «Размыть» (sculpt.rs): one whole Taubin pass (λ 0.6, μ −0.63), mixed in by the brush weight each frame.
+  - The first version scaled both steps down. That amplifies bumps (unit test `blur_keeps_broad_forms`: the old
+    way took the roughness from 4477 to 5338). The test now runs the brush's own way.
+- `src/shapes.rs`: «Склон» and «Штамп» are laid with clicks.
+  - «Склон»: the first click sets the start and the second the end. The ground between them gets an even slope,
+    full across the width and fading over a shoulder. Width has its own slider; the wheel sets it. Esc drops the
+    start and keeps the tool. A preview strip runs from the start to the cursor.
+  - «Штамп»: Холм, Курган, Яма, Воронка, Канава. A ghost of rings and spokes shows the shape pressed into the
+    ground. R turns it 45° (Shift+R back) instead of opening the ruler. The wheel sets the size; «Высота» (the
+    strength) sets the height, a third of the radius at 35.
+  - Both only move existing vertices, close seams, take things standing on the ground along, and are one undo
+    step.
+- Hooks:
+  - main.rs: `mod shapes` and `shapes::add`.
+  - disp_make.rs: op `shapes` (report).
+  - ui.rs, three spots: wheel sets the ramp width; Esc drops the ramp start; R turns the stamp.
+  - sculpt.rs: SculptUi fields; `follow_ground` is pub(crate).
+  - ui/terrain.rs: «Склон» shows width instead of radius and strength; «Штамп» shows its shapes, «Размер» and
+    «Высота».
+- Checks:
+  - `t7s.py`: ALL OK at 1.0 (×3) and 1.5 (×2).
+    - Hill: top raised by h; ground past the stamps untouched. Ditch turned 90° runs north–south. Crater: bowl
+      and rim.
+    - Plateau: 12 vertices level, spread 0.00.
+    - Blur on a roughened hill: roughness 14.0 → 5.4. The hill lost 22 units against 69 with «Сгладить» on a
+      twin hill.
+    - Ramp: 24 vertices on the slope, worst 0.78; past the shoulders untouched.
+    - No displacement added; undo all gives the file back byte for byte.
+  - `rt_paint.py <py> sbter/shaped.vmf`: ALL OK (6 disp_edit, 1 change for a thing that followed the ground).
+  - vbsp++ cut of the six changed brushes: CUT OK.
+  - t1, t2, t3, t4w, t5p, t5a pass; cargo test 69.
+- `terlib.Ed` now removes the sandbox's autosaves before starting. Periodic autosaves of earlier runs opened the
+  recovery window and t2 failed under it.
+- Seen twice, not reproduced since: PermissionError on the map file when a check started right after a crashed
+  run.

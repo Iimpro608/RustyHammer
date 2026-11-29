@@ -208,6 +208,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             b.slide = None;
             b.sel = None;
             b.egrab = None;
+            b.plain = None;
         }
         if let Some((line, short)) = card_seams(b) {
             let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(
@@ -259,6 +260,23 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             if r.clicked() {
                 if let Some(x) = b.sel.as_mut() {
                     x.delete = true;
+                }
+            }
+            if b.expert {
+                if let Some(e) = b.ends.as_mut() {
+                    ui.add_space(4.0);
+                    theme::section(ui, "Точно");
+                    egui::Grid::new("build_ends").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+                        for (k, name) in [(0, "a"), (1, "b")] {
+                            ui.label(name.to_uppercase());
+                            for (c, axis) in [(0, "x"), (1, "y")] {
+                                let r = ui.add(egui::DragValue::new(&mut e[k][c]).speed(1.0).max_decimals(3).prefix(format!("{axis} ")));
+                                theme::mark(ui.ctx(), format!("build:end:{name}:{axis}"), r.rect);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.label(theme::faint("Концы в единицах карты; стыки с соседями пересоберутся."));
                 }
             }
             ui.add_space(4.0);

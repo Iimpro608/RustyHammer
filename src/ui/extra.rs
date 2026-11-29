@@ -136,6 +136,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                     b.slide = None;
                     b.sel = None;
                     b.egrab = None;
+                    b.plain = None;
                 }
             }
         }

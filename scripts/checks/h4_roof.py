@@ -116,6 +116,24 @@ try:
     hip = next(r for r in roofs() if r['shape'] == 'hip')
     check(max(q[0] for q in hip['poly']) == 128, 'one undo puts wall and roof back')
 
+    # two rooms one behind the other, seen low from the south: pointing at the near room's front wall
+    # roofs the near room, not the one behind it
+    ed.house(op='room', a=[400, -256], b=[656, -64])
+    ed.house(op='room', a=[400, 0], b=[656, 256])
+    ed.click('seg:Крыша')
+    ed.click('build:roof:0')
+    cam([528, -900, 140], [6, 90])
+    wall = px((528, -262, 60))[0]
+    ed.inp({'move': wall}, {'wait': 5}, frames=5)
+    check(info()['fill'] is not None, f'the front wall offers a roof: {info()["hint"]} / {info()["error"]}')
+    n0 = len(roofs())
+    click(wall)
+    new = roofs()[n0:] if len(roofs()) > n0 else []
+    ys = [q[1] for q in new[0]['poly']] if new else []
+    check(new and max(ys) <= -64 + 40 and min(ys) >= -256 - 40, f'the roof went on the near room: y {min(ys, default=None)}..{max(ys, default=None)}')
+    ed.inp({'move': wall}, {'wait': 5}, frames=5)
+    check('уже есть крыша' in (info()['error'] or ''), f'the near room is now taken, not the one behind: {info()["error"]}')
+
     before = sorted((r['shape'], str(r['poly'])) for r in roofs())
     ctrl('s')
     time.sleep(1)

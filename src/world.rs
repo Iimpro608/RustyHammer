@@ -26,14 +26,15 @@ pub struct Part {
 
 pub const AFTER_LIGHT: &str = "видно в игре после сборки света";
 pub const AT_ONCE: &str = "видно в игре сразу, без сборки света";
+pub const GAME_ONLY: &str = "в окне не видно, в игре — сразу";
 
 pub static PARTS: &[Part] = &[
     Part { code: "moon", class: "light_environment", title: "Луна", about: "Светит на всю карту с одной стороны и кладёт тени; рассеянный свет подсвечивает тень", in_game: AFTER_LIGHT },
     Part { code: "fog", class: "env_fog_controller", title: "Туман", about: "Скрывает даль, делает ночь гуще", in_game: AT_ONCE },
-    Part { code: "disc", class: "env_sun", title: "Диск луны", about: "Рисует саму луну и её ореол на небе", in_game: AT_ONCE },
+    Part { code: "disc", class: "env_sun", title: "Диск луны", about: "Рисует саму луну и её ореол на небе", in_game: GAME_ONLY },
     Part { code: "shadow", class: "shadow_control", title: "Тени от людей и вещей", about: "Куда падают и какого цвета мягкие тени под героями и подвижными вещами", in_game: AT_ONCE },
     Part { code: "eye", class: "env_tonemap_controller", title: "Глаз и свечение", about: "Как глаз привыкает к темноте и как светятся яркие места", in_game: AT_ONCE },
-    Part { code: "tint", class: "color_correction", title: "Цветокоррекция", about: "Подкрашивает всю картинку, например в холод или в желтизну", in_game: AT_ONCE },
+    Part { code: "tint", class: "color_correction", title: "Цветокоррекция", about: "Подкрашивает всю картинку, например в холод или в желтизну", in_game: GAME_ONLY },
     Part { code: "sky3d", class: "sky_camera", title: "Дальний вид", about: "Комнатка с облаками под картой; игра рисует её за краем мира, увеличив во много раз", in_game: "видно в игре после сборки карты" },
     Part { code: "sound", class: "env_soundscape", title: "Звуки местности", about: "Фон по местам: ветер, река, кладбище, подземелье", in_game: AT_ONCE },
 ];
@@ -92,6 +93,23 @@ pub struct WorldReq {
     /// sky: the new skyname.
     #[serde(default)]
     pub sky: Option<String>,
+    /// add tint: the colour table.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Zones: the soundscape entity.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// Zones: a Source point; with `flat`, only x and y count (the view from above).
+    #[serde(default)]
+    pub at: Option<[f32; 3]>,
+    #[serde(default)]
+    pub flat: bool,
+    /// Zones: a soundscape name (kind, new zone, what to listen to; none stops listening).
+    #[serde(default)]
+    pub scape: Option<String>,
+    /// Zones: −1 for as far as it is seen.
+    #[serde(default)]
+    pub radius: Option<f32>,
     /// Changes with the same stroke join one undo step (a dragged slider).
     #[serde(default)]
     pub stroke: Option<u64>,
@@ -181,6 +199,8 @@ fn fresh(ed: &Editor, code: &str) -> Result<Ent, String> {
         "disc" => new_ent("env_sun", at(2), &[("use_angles", "1"), ("angles", &format!("0 {yaw} 0")), ("pitch", &fmt_num(-h)), ("rendercolor", "235 240 250"), ("size", "15"), ("overlaymaterial", "sprites/light_glow02_add_noz"), ("overlaysize", "6"), ("overlaycolor", "70 82 104"), ("HDRColorScale", "1")]),
         "shadow" => new_ent("shadow_control", at(3), &[("angles", &format!("{} {yaw} 0", fmt_num(h))), ("color", "40 45 60"), ("distance", "75")]),
         "eye" => new_ent("env_tonemap_controller", at(4), &[("targetname", "global_tonemap")]),
+        // no falloff: the table tints the whole map
+        "tint" => new_ent("color_correction", at(5), &[("minfalloff", "-1"), ("maxfalloff", "-1"), ("maxweight", "1"), ("filename", "materials/correction/x.raw"), ("fadeInDuration", "0"), ("fadeOutDuration", "0"), ("spawnflags", "0"), ("StartDisabled", "0"), ("exclusive", "0")]),
         _ => return Err(format!("«{code}» так не добавить")),
     })
 }
@@ -197,6 +217,9 @@ fn apply(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, stroke
 pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
     if !world.contains_resource::<Editor>() {
         return Err("карта не открыта".into());
+    }
+    if let Some(res) = crate::zones::op(world, &r) {
+        return res;
     }
     match r.op.as_str() {
         "info" => info(world),
@@ -224,7 +247,11 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
             if find(world.resource::<Editor>(), p.class).is_some() {
                 return Err(format!("«{}» на карте уже есть", p.title));
             }
-            let e = fresh(world.resource::<Editor>(), code)?;
+            let mut e = fresh(world.resource::<Editor>(), code)?;
+            if code == "tint" {
+                let f = r.file.as_deref().ok_or("file: таблица цвета .raw")?;
+                e.set("filename", f);
+            }
             let id = world.resource_mut::<Editor>().doc.alloc_id();
             apply(world, &format!("Мир: добавить {}", p.title.to_lowercase()), vec![(id, Some(e))], None)
         }
@@ -236,6 +263,17 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
             apply(world, &format!("Мир: {}", title.to_lowercase()), states, None)
         }
         "overview" => overview(world, r.on),
+        "sky_fog" => {
+            let on = r.on.unwrap_or(true);
+            let ed = world.resource::<Editor>();
+            let (id, mut e) = find(ed, "sky_camera").ok_or("на карте нет дальнего вида")?;
+            match (on, find(ed, "env_fog_controller")) {
+                (true, Some((_, f))) => sky_fog_from(&mut e, &f),
+                (true, None) => return Err("сначала нужен туман на самой карте".into()),
+                (false, _) => e.set("fogenable", "0"),
+            }
+            apply(world, "Мир: туман за горизонтом", vec![(id, Some(e))], None)
+        }
         "skies" => Ok(json!(skies(world))),
         "sky" => {
             let name = r.sky.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or("sky")?.to_string();
@@ -248,6 +286,45 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
         }
         o => Err(format!("unknown op {o}")),
     }
+}
+
+/// The 3D sky's fog as the main fog. The sky room is drawn `scale` times larger, so its distances are
+/// the main ones divided by the scale.
+fn sky_fog_from(sky: &mut Ent, fog: &Ent) {
+    let scale = sky.get("scale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s > 0.0).unwrap_or(16.0);
+    let n = |k: &str, d: f32| fog.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d);
+    let c = fog.get("fogcolor").unwrap_or("33 38 48").to_string();
+    sky.set("fogenable", "1");
+    sky.set("fogblend", "0");
+    sky.set("fogcolor", c.clone());
+    sky.set("fogcolor2", c);
+    sky.set("fogdir", "1 0 0");
+    sky.set("fogstart", fmt_num((n("fogstart", 650.0) / scale).round()));
+    sky.set("fogend", fmt_num((n("fogend", 5200.0) / scale).round()));
+    sky.set("fogmaxdensity", fmt_num(n("fogmaxdensity", 1.0)));
+}
+
+/// The moon, fog, disc and shadows of a weather preset for a new map, set around `origin` as the
+/// generator places them; for the new-map card.
+#[allow(dead_code)]
+pub fn preset_entities(code: &str, origin: [f32; 3]) -> Option<Vec<Ent>> {
+    let p = PRESETS.iter().find(|p| p.code == code)?;
+    let yaw = "35";
+    let h = fmt_num(p.height);
+    let at = |dx: f32| crate::doc::fmt_vec3([origin[0] + dx, origin[1], origin[2]]);
+    let fog = format!("{} {} {}", p.fog[0], p.fog[1], p.fog[2]);
+    let mk = |class: &str, dx: f32, kv: &[(&str, String)]| {
+        let mut v: Vec<(String, String)> = vec![("classname".into(), class.into())];
+        v.extend(kv.iter().map(|(a, b)| (a.to_string(), b.clone())));
+        v.push(("origin".into(), at(dx)));
+        Ent { kv: v, subs: String::new() }
+    };
+    Some(vec![
+        mk("light_environment", 0.0, &[("angles", format!("0 {yaw} 0")), ("pitch", format!("-{h}")), ("_light", p.moon.into()), ("_lightHDR", "-1 -1 -1 1".into()), ("_lightscaleHDR", "1".into()), ("_ambient", p.ambient.into()), ("_ambientHDR", "-1 -1 -1 1".into()), ("_AmbientScaleHDR", "1".into()), ("SunSpreadAngle", "0.5".into())]),
+        mk("env_fog_controller", 64.0, &[("angles", "0 0 0".into()), ("fogenable", "1".into()), ("fogblend", "0".into()), ("fogcolor", fog.clone()), ("fogcolor2", fog), ("fogstart", fmt_num(p.fog_start)), ("fogend", fmt_num(p.fog_end)), ("fogmaxdensity", fmt_num(p.fog_density)), ("farz", fmt_num(((p.fog_end * 1.23) / 100.0).round() * 100.0)), ("fogdir", "1 0 0".into()), ("spawnflags", "1".into())]),
+        mk("env_sun", 128.0, &[("use_angles", "1".into()), ("angles", format!("0 {yaw} 0")), ("pitch", format!("-{h}")), ("rendercolor", p.disc.into()), ("size", "15".into()), ("overlaymaterial", "sprites/light_glow02_add_noz".into()), ("overlaysize", "6".into()), ("overlaycolor", p.glow.into()), ("HDRColorScale", "1".into())]),
+        mk("shadow_control", 192.0, &[("angles", format!("{h} {yaw} 0")), ("color", p.shadow.into()), ("distance", "75".into())]),
+    ])
 }
 
 /// Ids for entities a preset adds (id 0 stands for «new»).
@@ -316,6 +393,11 @@ fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, Str
 /// What the panel and the checks read: each part, present or not, with its keys.
 pub fn info(world: &mut World) -> ActionResult {
     let ed = world.resource::<Editor>();
+    let (ov, open) = world.get_resource::<WorldUi>().map(|w| (w.overview.is_some(), w.open)).unwrap_or((false, false));
+    Ok(info_of(ed, ov, open))
+}
+
+pub fn info_of(ed: &Editor, ov: bool, open: bool) -> Value {
     let mut parts = Vec::new();
     for p in PARTS {
         let found = find(ed, p.class);
@@ -338,22 +420,25 @@ pub fn info(world: &mut World) -> ActionResult {
         let (h, b) = moon_place(&e);
         json!({"height": h, "bearing": b})
     });
-    let ov = world.get_resource::<WorldUi>().is_some_and(|w| w.overview.is_some());
-    Ok(json!({
+    json!({
         "sky": ed.doc.world_key("skyname"),
         "moon": moon,
         "parts": parts,
         "overview": ov,
-        "open": world.get_resource::<WorldUi>().is_some_and(|w| w.open),
-    }))
+        "open": open,
+    })
 }
 
 /// Skies the game content has: every name with all six faces under materials/skybox.
 pub fn skies(world: &mut World) -> Vec<String> {
-    if let Some(s) = world.get_resource::<WorldUi>().and_then(|w| w.skies.clone()) {
-        return s;
+    world.resource_scope(|world, mut w: Mut<WorldUi>| skies_of(&mut w, world.get_resource::<crate::assets::Lib>()))
+}
+
+pub fn skies_of(w: &mut WorldUi, lib: Option<&crate::assets::Lib>) -> Vec<String> {
+    if let Some(s) = &w.skies {
+        return s.clone();
     }
-    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Vec::new() };
+    let Some(lib) = lib else { return Vec::new() };
     let files = lib.vfs.list("materials/skybox/");
     let set: std::collections::HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
     let mut out: Vec<String> = files
@@ -366,9 +451,18 @@ pub fn skies(world: &mut World) -> Vec<String> {
     let own = |n: &String| !(n.starts_with("widowsfield") || n.starts_with("df"));
     out.sort_by(|a, b| (own(a), a).cmp(&(own(b), b)));
     out.dedup();
-    if let Some(mut w) = world.get_resource_mut::<WorldUi>() {
-        w.skies = Some(out.clone());
+    w.skies = Some(out.clone());
+    out
+}
+
+/// Colour tables (.raw) the game content has for color_correction, as `materials/correction/x.raw` paths.
+pub fn luts_of(w: &mut WorldUi, lib: Option<&crate::assets::Lib>) -> Vec<String> {
+    if let Some(s) = &w.luts {
+        return s.clone();
     }
+    let Some(lib) = lib else { return Vec::new() };
+    let out: Vec<String> = lib.vfs.list("materials/correction/").into_iter().filter(|f| f.ends_with(".raw")).collect();
+    w.luts = Some(out.clone());
     out
 }
 
@@ -422,15 +516,24 @@ fn overview(world: &mut World, on: Option<bool>) -> ActionResult {
 
 #[derive(Resource, Default)]
 pub struct WorldUi {
+    /// The «Мир» tab is up.
     pub open: bool,
-    /// The window was on screen last frame.
-    pub shown: bool,
     /// Camera before «Весь мир»: transform, yaw, pitch.
     pub overview: Option<(Transform, f32, f32)>,
     /// The control being changed and its stroke; a new control or a pause starts a new undo step.
     pub stroke: Option<(String, u64, std::time::Instant)>,
     pub next_stroke: u64,
     pub sky_pick: bool,
+    pub lut_pick: bool,
+    /// «Звуки места»: zones drawn and picked by click.
+    pub zones_on: bool,
+    /// The next click on the ground puts a new zone there.
+    pub zone_add: bool,
+    /// Kind of the next new zone.
+    pub zone_kind: Option<String>,
+    pub listening: Option<String>,
+    pub scape_names: Option<Vec<String>>,
+    pub luts: Option<Vec<String>>,
     pub skies: Option<Vec<String>>,
     pub thumbs: std::collections::HashMap<String, Option<bevy_egui::egui::TextureHandle>>,
 }
@@ -455,6 +558,21 @@ impl WorldUi {
     }
 }
 
+/// Leaving the «Мир» tab brings the camera and the fog back from «Весь мир».
+fn leave_overview(world: &mut World) {
+    let w = world.resource::<WorldUi>();
+    if !w.open && w.overview.is_some() {
+        let _ = overview(world, Some(false));
+    }
+    let w = world.resource::<WorldUi>();
+    if !w.open && (w.listening.is_some() || w.zone_add) {
+        crate::listen::preview(world, None);
+        let mut w = world.resource_mut::<WorldUi>();
+        w.listening = None;
+        w.zone_add = false;
+    }
+}
+
 pub fn add(app: &mut App) {
-    app.init_resource::<WorldUi>().add_systems(bevy_egui::EguiPrimaryContextPass, crate::world_ui::window);
+    app.init_resource::<WorldUi>().add_systems(Update, leave_overview);
 }

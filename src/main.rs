@@ -70,6 +70,7 @@ mod vfs;
 mod work;
 mod world;
 mod world_ui;
+mod zones;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -507,6 +508,7 @@ fn main() {
     foliage::add(&mut app);
     listen::add(&mut app);
     world::add(&mut app);
+    zones::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);

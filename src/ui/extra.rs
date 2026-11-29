@@ -100,6 +100,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolErase => u.tool = Tool::Erase,
         Cmd::ToolMeasure => u.tool = Tool::Measure,
         Cmd::ToolFigure => u.tool = Tool::Figure,
+        Cmd::ToolFaces => u.tool = Tool::Faces,
         Cmd::ToolScatter | Cmd::ToolPlace => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;

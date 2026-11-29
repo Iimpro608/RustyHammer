@@ -11,7 +11,7 @@ GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
 # python-only fixtures, then scripts that need a running editor
 PURE = ['codex1', 'brush_rt', 'carry']
 LIVE = ['uxovl', 'hd', 'simple', 'fc', 'qa4', 'qa3', 'cx34', 'cx7', 'cx8', 'cx2']
-OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14']
+OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12']
 
 
 def fresh():

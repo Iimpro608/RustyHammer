@@ -600,6 +600,8 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     if first {
         app::retarget_autosave(world, &vmf);
     }
+    // an offer was worked out against the map being replaced
+    world.remove_resource::<Restore>();
     let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
@@ -799,6 +801,7 @@ fn check_autosave(world: &mut World) {
     let ed = world.resource::<editor::Editor>();
     let mut states = Vec::new();
     let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
+    let cur_total = cur.len();
     for (id, e) in auto.points() {
         if ed.doc.get(id) != Some(e) {
             if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
@@ -833,6 +836,13 @@ fn check_autosave(world: &mut World) {
         }
     }
     if states.is_empty() && solids.is_empty() {
+        return;
+    }
+    // ids are only comparable within one generation of the file: an autosave of a rebuilt or another
+    // map would turn into mass deletions and additions by id
+    let (removed, total) = (states.iter().filter(|(_, e)| e.is_none()).count(), cur_total.max(1));
+    if removed * 10 > total || states.len() * 4 > total {
+        wlog!("автокопия {} не от этой карты ({} вещей удалила бы, {} изменила бы из {}): не предлагаю, файл оставлен", file.display(), removed, states.len(), total);
         return;
     }
     let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);

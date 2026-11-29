@@ -15,6 +15,8 @@ for sc in 1.0 1.5; do
   for t in $CHECKS; do
     tag="${t%.py}_$sc"
     rm -rf "$SB/autosave" "$SB/edit" "$SB/owner_edits_history"
+    # the project file keeps layers and grid per map: a check that switches a layer off must not leak into the next
+    rm -f "$SB/widows_field.rhproj"
     mkdir -p "$SB/autosave" "$SB/out" "$SB/shots"
     cp -r "$SB/edit.orig" "$SB/edit"
     cp "$SB/owner_edits.orig.json" "$SB/owner_edits.json"

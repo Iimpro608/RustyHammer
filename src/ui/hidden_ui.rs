@@ -62,7 +62,7 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
             Some(st) if age < PLATE_SECS => {
                 ctx.request_repaint();
                 let alpha = ((PLATE_SECS - age) / 0.5).clamp(0.0, 1.0);
-                egui::Area::new(egui::Id::new("hide_plate")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(pos2(view_rect.center().x, view_rect.bottom() - 64.0)).show(ctx, |ui| {
+                let area = egui::Area::new(egui::Id::new("hide_plate")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(pos2(view_rect.center().x, view_rect.bottom() - 64.0)).show(ctx, |ui| {
                     ui.set_opacity(alpha);
                     egui::Frame::new().fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::ACCENT)).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -78,6 +78,10 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
                         });
                     });
                 });
+                // the plate waits while the pointer is on its way to «Вернуть»
+                if area.response.contains_pointer() && u.extra.hide_plate.is_some() {
+                    u.extra.hide_plate = Some((seq, Instant::now()));
+                }
             }
             _ => u.extra.hide_plate = None,
         }

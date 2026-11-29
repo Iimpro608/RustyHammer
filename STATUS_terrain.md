@@ -152,8 +152,31 @@
   terrain just outside has. One undo step; the new squares are selected for «Грани».
 - While dragging the panel shows the squares, the added vertices and the dispinfo count against 16 384; over the
   limit the release is refused.
-- Check `t3n.py`: a 512 piece of generator ground taken out, the hole drawn over through Ctrl+K and a real drag;
-  the rectangle lands on the grid exactly over the hole, power 3, 42 meetings with the neighbours all with no gap,
-  one undo step, Ctrl+Z byte-exact; 1.0 and 1.5. A cut of the result compiles, no leak.
-- Not handled: drawing over existing terrain lays the new one on top (the inside does not follow the ground
-  under it); the owner sees it at once.
+- Over existing ground: the part over the uppermost floor terrain is hatched red while dragging, with the line
+  «здесь уже есть земля — лепите её кистью (красное)»; the release is refused (replacing that ground waits).
+- Check `t3n.py`: first a drag that runs 256 onto the neighbour (red part exactly that strip, refused, no undo
+  step); then the hole drawn over through Ctrl+K and a real drag: on the grid exactly over the hole, power 3, all
+  32 border vertices on the neighbour surface with no gap (no size filter; a vertex lifted 20 on a copy is
+  caught), one undo step, Ctrl+Z gives the file back in raw bytes with one entity in CRLF; 1.0 and 1.5.
+
+## Review 2 (CODEX_REVIEW_2.md), terrain items (2026-11-29)
+Each was reproduced first; each check fails on the code before the fix.
+- N20: see t3n above. `src/doc.rs`: new blocks take the line ends most of the file has (one CRLF block made them
+  all CRLF before). rt_disp/rt_water compare raw bytes. Replay always writes LF; the generator's output is LF with
+  no blank lines between blocks (counted), so that is not a loss in practice.
+- N21: every terrain check exits 1 on a failure (rt_disp and rt_water exited 0 with FAIL lines).
+- N04 + N05: `scripts/py/disp_whole.py` (edits.py + owner_edits.py, after disp_solids, water_level,
+  replace_back). Generator terrain taken off, re-sided or deleted is a whole-brush record with `disp_base`, replayed
+  only onto the same generator terrain, else stale 'changed'; nothing is skipped and then saved past. A face cut
+  into several squares is one replace_solid with `parts`, added only when the source resolves. Checks
+  `rt_whole.py` (fixtures incl. source moved/gone, part reshaped/deleted), `t3r.py` (through input).
+- N06: `scripts/py/water_check.py` (after water_level.py). Key brush, then water over the point, then near it;
+  water at the new level wins; two old-level bodies are ambiguous; another material, members rewritten to another
+  level by other records, tops below bottoms: stale, nothing moves. Check `rt_water2.py`.
+- N09 (sculpt part): a visible non-water brush nearer than the terrain hides it from the «Рельеф» brush. `t2b.py`.
+  The carry/hidden-chair and openings parts are not terrain code.
+- N10: `src/ground.rs` buried only in an up-facing displacement whose brush reaches the probe; the normal is the
+  terrain's. `g1.py` (floor under a displaced ceiling; sunk into the hill). `brushes.rs ground_z` has the same
+  upward rule and was left (wf-rust's).
+- N14: one `disp_new::budget` for «Сделать рельефом» and «Новый рельеф», before any id is taken. `t3b.py` fills a
+  sandbox map to 2 under 16 384: 3 squares refused, 2 fill it exactly, then a new rectangle is refused.

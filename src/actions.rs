@@ -601,6 +601,9 @@ pub enum Action {
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
     Water(crate::water::WaterReq),
+    /// The «Мир» panel: op info, set (part, keys), moon (height, bearing), preset (preset), add (part),
+    /// overview (on); stroke joins changes into one undo step.
+    World(crate::world::WorldReq),
     Disp(crate::disp_make::DispReq),
     /// Build modes: op plan (time per mode), start (mode draft/area/full; box, around camera/selection,
     /// radius, spawn; install; launch), status, cancel, dialog.
@@ -1299,6 +1302,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Water(req) => crate::water::op(world, req),
+        Action::World(req) => crate::world::op(world, req),
         Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
         Action::House(req) => crate::build::op(world, req),

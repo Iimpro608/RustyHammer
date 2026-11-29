@@ -1,0 +1,219 @@
+"""Sandbox runs for the «Мир» checks: a renamed copy of the editor on a free port of 27920–27939 with
+every path under scratchpad/sbworld, driven by real input over the control port, stopped by its own PID."""
+import json, os, shutil, socket, subprocess, sys, time
+
+SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
+W = SB + '/sbworld'
+SHOTS = W + '/shots'
+BUILT = SB + '/worldtarget/release/rusty-hammer.exe'
+EXE = W + '/bin/wfworld.exe'
+# WF_PY_ROOT: a copy of maps_src/widows_field with patched Python, to try a records change before it lands
+PY_ROOT = os.environ.get('WF_PY_ROOT', 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field')
+GEN = PY_ROOT + '/gen'
+TOOLS = PY_ROOT + '/build_hammer/tools'
+GEN_BUILD = 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build/rp_widowsfield_a1.vmf'
+EDIT = W + '/edit/rp_widowsfield_a1.vmf'
+FAILS = []
+
+
+def check(c, msg):
+    print(('ok   ' if c else 'FAIL ') + msg, flush=True)
+    if not c:
+        FAILS.append(msg)
+    return c
+
+
+def env(extra=None):
+    e = dict(os.environ)
+    e.update({
+        'WF_EDIT_BASE': W + '/base', 'WF_AUTOSAVE_DIR': W + '/autosave', 'WF_EDIT_DIR': W + '/edit', 'WF_OUT_DIR': W + '/out',
+        'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
+        'LOCALAPPDATA': W + '/lad', 'PYTHONIOENCODING': 'utf-8', 'WF_SOUND_VOLUME': '0',
+        'WF_EDITS_PY': TOOLS + '/edits.py',
+    })
+    if extra:
+        e.update(extra)
+    return e
+
+
+def fresh_sandbox():
+    """The generator's map as the base, the working copy made from it by edits.py, no owner edits."""
+    E = env()
+    for d in (E['WF_EDIT_DIR'], E['WF_EDIT_BASE'], E['WF_OUT_DIR'], E['WF_AUTOSAVE_DIR'], SHOTS, W + '/maps'):
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+    for f in (E['WF_OWNER_EDITS'],):
+        if os.path.exists(f):
+            os.remove(f)
+    shutil.copyfile(GEN_BUILD, E['WF_EDIT_BASE'] + '/rp_widowsfield_a1.gen.vmf')
+    r = subprocess.run([sys.executable, TOOLS + '/edits.py', 'open', '--no-launch'], capture_output=True, text=True, encoding='utf-8', env=E)
+    check(r.returncode == 0 and os.path.exists(EDIT), f'edits.py open in the sandbox: {r.returncode} {r.stderr.strip()[-200:]}')
+
+
+def settings(scale):
+    os.makedirs(W, exist_ok=True)
+    json.dump({'ui_scale': scale, 'tour_done': True, 'simple': False}, open(W + '/settings.json', 'w'))
+
+
+def install_copy():
+    os.makedirs(W + '/bin', exist_ok=True)
+    shutil.copy2(BUILT, EXE)
+
+
+def free_port():
+    for p in range(27920, 27940):
+        s = socket.socket()
+        try:
+            s.bind(('127.0.0.1', p))
+            return p
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError('no free port in 27920-27939')
+
+
+class Ed:
+    def __init__(self, tag, path, scale=1.0):
+        settings(scale)
+        self.tag = tag
+        self.port = free_port()
+        self.log = f'{W}/{tag}.log'
+        out = open(self.log, 'w'), open(f'{W}/{tag}.err', 'w')
+        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', path], env=env(), stdout=out[0], stderr=out[1],
+                                     creationflags=0x00004000)  # below normal priority
+        self.n = 0
+        t0 = time.time()
+        while True:
+            try:
+                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=900)
+                break
+            except OSError:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f'editor exited {self.proc.returncode}')
+                if time.time() - t0 > 180:
+                    raise RuntimeError('no control port')
+                time.sleep(0.3)
+        self.f = self.sock.makefile('rwb')
+        print(f'  [{tag}] pid {self.proc.pid} port {self.port}', flush=True)
+
+    def call(self, **cmd):
+        self.n += 1
+        cmd['id'] = self.n
+        self.f.write((json.dumps(cmd, ensure_ascii=False) + '\n').encode())
+        self.f.flush()
+        line = self.f.readline()
+        if not line:
+            raise RuntimeError(f'connection closed on {cmd.get("cmd")} (exit {self.proc.poll()})')
+        r = json.loads(line)
+        if not r['ok']:
+            raise RuntimeError(f"{cmd.get('cmd')}: {r['error']}")
+        return r['result']
+
+    def wait_loaded(self, timeout=900):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                s = self.call(cmd='status')
+                if s.get('loaded'):
+                    for _ in range(10):
+                        self.settle(3)
+                        if self.call(cmd='ui').get('tour') is not None:
+                            self.call(cmd='ui', tour=-1)
+                    self.call(cmd='ui', help=False)
+                    self.settle(3)
+                    return s
+            except RuntimeError:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError('not loaded')
+
+    def settle(self, frames=3):
+        while self.call(cmd='status')['input_pending']:
+            time.sleep(0.02)
+        self.call(cmd='input', steps=[{'wait': frames}])
+        while self.call(cmd='status')['input_pending']:
+            time.sleep(0.02)
+
+    def inp(self, *steps, frames=4):
+        self.call(cmd='input', steps=list(steps))
+        self.settle(frames)
+
+    def rects(self):
+        return (self.call(cmd='ui') or {}).get('rects') or {}
+
+    def rect(self, name):
+        return self.rects().get(name)
+
+    def center(self, name):
+        r = self.rect(name)
+        if r is None:
+            raise RuntimeError(f'no rect {name}')
+        return (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+
+    def reveal(self, name, tries=60):
+        """Scrolls the «Мир» window with the wheel until the widget is wholly inside it."""
+        for _ in range(tries):
+            rs = self.rects()
+            r, w = rs.get(name), rs.get('world:window')
+            if r is not None and (w is None or (r[1] >= w[1] + 40 and r[3] <= w[3] - 8)):
+                # egui eases the scroll in: wait for it to stop before aiming at the widget
+                self.settle(20)
+                return self.rect(name)
+            if w is None:
+                return r
+            below = r is None or r[3] > w[3] - 8
+            self.inp({'move': [(w[0] + w[2]) / 2, (w[1] + w[3]) / 2]}, {'wheel': -2.0 if below else 2.0}, frames=4)
+        return self.rect(name)
+
+    def click(self, name, frames=6):
+        self.reveal(name)
+        x, y = self.center(name)
+        self.inp({'move': [x, y]}, {'wait': 2}, {'click': 'left'}, frames=frames)
+
+    def drag(self, a, b, steps=8, frames=8):
+        st = [{'move': list(a)}, {'wait': 2}, {'press': 'left'}, {'wait': 2}]
+        for k in range(1, steps + 1):
+            t = k / steps
+            st += [{'move': [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]}, {'wait': 1}]
+        st += [{'release': 'left'}]
+        self.inp(*st, frames=frames)
+
+    def key(self, k, ctrl=False, frames=6):
+        if ctrl:
+            self.inp({'key_down': 'Control'}, {'key': k}, {'key_up': 'Control'}, frames=frames)
+        else:
+            self.inp({'key': k}, frames=frames)
+
+    def world(self, **kw):
+        return self.call(cmd='world', **kw)
+
+    def shot(self, name):
+        os.makedirs(SHOTS, exist_ok=True)
+        p = f'{SHOTS}/{self.tag}_{name}.png'
+        self.call(cmd='window_shot', path=p)
+        return p
+
+    def stop(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(60)
+
+
+def part(info, code):
+    return next(p for p in info['parts'] if p['code'] == code)
+
+
+def keys(info, code):
+    return part(info, code).get('keys') or {}
+
+
+def done():
+    print('FAILS', len(FAILS))
+    for f in FAILS:
+        print(' -', f)
+    sys.exit(1 if FAILS else 0)

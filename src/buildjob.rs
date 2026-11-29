@@ -140,6 +140,12 @@ pub fn busy() -> bool {
     BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Any build of the working copy still running, mode build or the older plain one.
+pub fn running(world: &World) -> bool {
+    world.get_resource::<BuildUi>().is_some_and(|b| b.job.as_ref().is_some_and(|j| j.running()))
+        || world.get_resource::<Actions>().is_some_and(|a| a.build.as_ref().is_some_and(|b| !b.proc.done()))
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<BuildUi>().add_systems(Update, (open_requests, after_finish)).add_systems(EguiPrimaryContextPass, windows);
 }
@@ -497,7 +503,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
     let mut go = false;
-    egui::Window::new("Собрать карту").open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    egui::Window::new("Собрать карту").constrain_to(crate::ui::theme::work_rect()).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         for (id, label, about) in MODES {
             let est = match &plan {
                 Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
@@ -616,7 +622,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut jumps: Vec<Value> = Vec::new();
     let mut copy = None;
     let mut open_log = None;
-    egui::Window::new(title).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
+    egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
         let total_est: f64 = st.stages.iter().map(|s| st.done.get(s).copied().or_else(|| st.estimate.get(s).copied()).unwrap_or(0.0)).sum();

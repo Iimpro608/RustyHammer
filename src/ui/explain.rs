@@ -153,13 +153,13 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
         let text = match kind {
             "brush_hidden" => format!("Браш {id} скрыт — щелчком не выбирается"),
             "tool_brush" => format!("Браш {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо): щелчком не выбирается"),
-            _ => format!("Смещение (рельеф, браш {id}): редактор его показывает, но не выбирает и не меняет — правка в Hammer"),
+            _ => format!("Рельеф (браш {id}): земля карты, а не вещь — щелчком не выбирается"),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });
     }
     if brushes.is_some_and(|b| b.info.values().any(|i| i.geo.disp)) {
-        return Some(Why { code: "displacement", text: "Рельеф (смещение): редактор его показывает, но не выбирает и не меняет — правка в Hammer".into(), id: None, fix: None });
+        return Some(Why { code: "displacement", text: "Рельеф: земля карты, а не вещь — щелчком не выбирается".into(), id: None, fix: None });
     }
     Some(Why { code: "ground", text: "Геометрия карты без браша в этом редакторе: не выбирается".into(), id: None, fix: None })
 }

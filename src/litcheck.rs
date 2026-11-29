@@ -158,6 +158,26 @@ pub struct Check {
     bad_job: Option<Mutex<mpsc::Receiver<Vec<BadLight>>>>,
     pending: Option<Stamp>,
     pending_bad: Option<Stamp>,
+    /// The probe's last reading: surface level, player level, from the build's light.
+    pub last_probe: Option<(f32, Option<f32>, bool)>,
+}
+
+impl Check {
+    /// For the control port's status.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "open": self.open,
+            "probe": self.probe,
+            "probe_reading": self.last_probe.map(|(s, p, exact)| serde_json::json!({"surface": s, "player": p, "exact": exact})),
+            "dark_busy": self.dark_job.is_some(),
+            "dark": self.dark.as_ref().map(|(_, r)| serde_json::json!({
+                "samples": r.samples, "dark": r.dark,
+                "spots": r.spots.iter().take(5).map(|s| serde_json::json!({"feet": crate::litbake::src(s.feet).to_array(), "level": s.level})).collect::<Vec<_>>(),
+            })),
+            "bad_busy": self.bad_job.is_some(),
+            "bad": self.bad.as_ref().map(|(_, l)| l.iter().map(|b| serde_json::json!({"id": b.id, "name": b.name, "why": b.why})).collect::<Vec<_>>()),
+        })
+    }
 }
 
 pub fn add(app: &mut App) {
@@ -262,14 +282,31 @@ fn under_terrain(world: &Bvh, terrain: &Bvh, p: Vec3) -> bool {
     }
 }
 
-fn dark_report(s: Sampler, spawns: Vec<Vec3>, terrain: Option<Arc<Bvh>>) -> DarkReport {
-    let (pts, w) = ground(&s.bvh);
-    let pts: Vec<(usize, Vec3)> = match &terrain {
-        Some(t) => pts.into_par_iter().filter(|(_, p)| !under_terrain(&s.bvh, t, *p)).collect(),
+/// Feet places a player can walk to from the spawns, every `STEP` units.
+pub fn walkable(bvh: &Bvh, terrain: Option<&Bvh>, spawns: &[Vec3]) -> Vec<Vec3> {
+    let (pts, w) = ground(bvh);
+    let pts: Vec<(usize, Vec3)> = match terrain {
+        Some(t) => pts.into_par_iter().filter(|(_, p)| !under_terrain(bvh, t, *p)).collect(),
         None => pts,
     };
-    let ok = reachable(&pts, w, &spawns);
-    let pts: Vec<Vec3> = pts.into_iter().zip(ok).filter(|(_, ok)| *ok).map(|((_, p), _)| p).collect();
+    let ok = reachable(&pts, w, spawns);
+    pts.into_iter().zip(ok).filter(|(_, ok)| *ok).map(|((_, p), _)| p).collect()
+}
+
+/// Player spawn points, Bevy axes.
+pub fn spawns(ed: &Editor) -> Vec<Vec3> {
+    ed.doc
+        .points()
+        .filter(|(_, e)| e.class().eq_ignore_ascii_case("info_player_start") || e.class().eq_ignore_ascii_case("info_player_deathmatch"))
+        .filter_map(|(_, e)| {
+            let v: Vec<f32> = e.get("origin")?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            (v.len() >= 3).then(|| bv(Vec3::new(v[0], v[1], v[2])))
+        })
+        .collect()
+}
+
+fn dark_report(s: Sampler, spawns: Vec<Vec3>, terrain: Option<Arc<Bvh>>) -> DarkReport {
+    let pts = walkable(&s.bvh, terrain.as_deref(), &spawns);
     let levels: Vec<(Vec3, f32)> = pts.par_iter().filter_map(|p| s.player(*p).map(|l| (*p, l))).collect();
     let dark = levels.iter().filter(|(_, l)| *l < DARK).count();
     let mut best: std::collections::HashMap<(i32, i32), (Vec3, f32)> = std::collections::HashMap::new();
@@ -381,16 +418,7 @@ fn start_dark(world: &mut World) {
     let rev = world.resource::<Editor>().revision;
     let Some(s) = Sampler::new(world.resource::<Lit>(), world.resource::<Editor>()) else { return };
     let mode = world.resource::<Lit>().mode;
-    let spawns: Vec<Vec3> = world
-        .resource::<Editor>()
-        .doc
-        .points()
-        .filter(|(_, e)| e.class().eq_ignore_ascii_case("info_player_start") || e.class().eq_ignore_ascii_case("info_player_deathmatch"))
-        .filter_map(|(_, e)| {
-            let v: Vec<f32> = e.get("origin")?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            (v.len() >= 3).then(|| bv(Vec3::new(v[0], v[1], v[2])))
-        })
-        .collect();
+    let spawns = spawns(world.resource::<Editor>());
     let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -428,7 +456,7 @@ fn window(world: &mut World) {
     {
         let mut c = world.resource_mut::<Check>();
         let c = &mut *c;
-        egui::Window::new("Проверка света")
+        egui::Window::new("Проверка света").constrain_to(crate::ui::theme::work_rect())
             .id(egui::Id::new("light_check"))
             .open(&mut open)
             .resizable(false)
@@ -504,9 +532,11 @@ fn window(world: &mut World) {
                         ui.label(theme::dim("Все источники что-то освещают."));
                     }
                     egui::ScrollArea::vertical().id_salt("bad_lights").max_height(220.0).show(ui, |ui| {
-                        for b in list {
+                        for (k, b) in list.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
-                                if ui.small_button(&b.name).on_hover_text("Выбрать и показать").clicked() {
+                                let r = ui.small_button(&b.name).on_hover_text("Выбрать и показать");
+                                theme::mark(ui.ctx(), format!("light:bad:{k}"), r.rect);
+                                if r.clicked() {
                                     acts.push(Action::Select { ids: Some(vec![b.id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
                                     acts.push(Action::Focus { ids: Some(vec![b.id]) });
                                 }
@@ -534,8 +564,9 @@ fn window(world: &mut World) {
 }
 
 /// The probe's reading beside the cursor.
-fn probe_label(mut contexts: bevy_egui::EguiContexts, c: Res<Check>, lit: Res<Lit>, ed: Option<Res<Editor>>, st: Option<Res<crate::ui::UiState>>) -> Result {
+fn probe_label(mut contexts: bevy_egui::EguiContexts, mut c: ResMut<Check>, lit: Res<Lit>, ed: Option<Res<Editor>>, st: Option<Res<crate::ui::UiState>>) -> Result {
     if !c.open || !c.probe {
+        c.last_probe = None;
         return Ok(());
     }
     let (Some(ed), Some(st)) = (ed, st) else { return Ok(()) };
@@ -546,6 +577,7 @@ fn probe_label(mut contexts: bevy_egui::EguiContexts, c: Res<Check>, lit: Res<Li
     let (v, lm) = s.surface(p, n);
     let sl = lum(v);
     let pl = s.player(p);
+    c.last_probe = Some((sl, pl, s.exact()));
     let approx = if s.exact() { "" } else { " ≈" };
     egui::Area::new(egui::Id::new("light_probe")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 18.0)).interactable(false).show(&ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {

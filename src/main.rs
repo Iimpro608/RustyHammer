@@ -22,7 +22,11 @@ mod control;
 mod doc;
 mod editor;
 mod faces;
+mod ground;
+mod hidden;
 mod env;
+mod eyes;
+mod listen;
 mod icons;
 mod input;
 mod kv;
@@ -41,6 +45,7 @@ mod scene;
 mod settings;
 mod sound;
 mod tagger;
+mod terrain;
 mod texture;
 mod tools;
 mod ui;
@@ -469,10 +474,13 @@ fn main() {
     lit::add(&mut app);
     litcheck::add(&mut app);
     litglow::add(&mut app);
+    eyes::add(&mut app);
+    listen::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
     build::add(&mut app);
+    terrain::add(&mut app);
     input::add(&mut app);
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
@@ -502,11 +510,13 @@ fn main() {
         .init_resource::<Selection>()
         .init_resource::<History>()
         .init_resource::<ViewState>()
+        .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
         .init_resource::<work::Problems>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Last, settings::limit)
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
@@ -714,15 +724,17 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new() });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(work::Finder::default());
     world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
+    world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::spawn_all(world);
     brushes::install(world, brush_set);
+    terrain::install(world);
     {
         let mut a = world.resource_mut::<Autosave>();
         a.revision = 0;
@@ -731,7 +743,6 @@ fn poll_loader(world: &mut World) {
     let ents = world.resource::<Ents>().roots.len();
     wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
     tools::load_groups(world);
-    env::on_map_loaded(world);
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();
@@ -830,7 +841,7 @@ fn check_autosave(world: &mut World) {
             continue;
         }
         let owner = match owner {
-            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default() },
+            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
             o => o.clone(),
         };
         solids.push((id, text, owner));

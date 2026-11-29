@@ -11,10 +11,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use bevy::asset::{RenderAssetUsages, uuid_handle};
-use bevy::camera::visibility::RenderLayers;
-use bevy::core_pipeline::Skybox;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
-use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, PointLightShadowMap};
+use bevy::light::{DirectionalLightShadowMap, PointLightShadowMap};
 use bevy::mesh::{Indices, MeshTag, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension};
@@ -24,7 +22,6 @@ use crate::MainCam;
 use crate::assets::Lib;
 use crate::brushes::WorldChunk;
 use crate::editor::{EntRoot, Ents, Kind, WorldPart};
-use crate::env::{self, EnvState, MOON_LAYER, Moon};
 use crate::litbake::{self, Baked, DocLight, MeshIn, PROP_REC, bv};
 use crate::pick::Bvh;
 use crate::render::WfMaterial;
@@ -113,9 +110,14 @@ pub struct Lit {
     job: Option<Mutex<mpsc::Receiver<Result<Baked, String>>>>,
     pub error: Option<String>,
     pub stats: BakeStats,
-    night_before: Option<bool>,
-    /// Meshes this module made, so a mesh brushes.rs rebuilds is noticed and cut again.
+    /// Meshes this module made, so a mesh brushes.rs or the terrain tool rebuilds is noticed and cut again.
     made: HashSet<AssetId<Mesh>>,
+    /// The uncut mesh of each world part, put back when another build's light arrives.
+    orig: HashMap<Entity, Handle<Mesh>>,
+    /// When the build on disk was last compared with the one shown.
+    bsp_checked: Option<Instant>,
+    /// A build file that failed to read, with its time stamp; tried again once it changes.
+    failed: Option<(PathBuf, Option<SystemTime>)>,
     mat_names: HashMap<AssetId<WfMaterial>, String>,
     pub lights: Vec<DocLight>,
     pub sun: Option<litbake::DocSun>,
@@ -152,8 +154,10 @@ impl Default for Lit {
             job: None,
             error: None,
             stats: BakeStats::default(),
-            night_before: None,
             made: HashSet::new(),
+            orig: HashMap::new(),
+            bsp_checked: None,
+            failed: None,
             mat_names: HashMap::new(),
             lights: Vec::new(),
             sun: None,
@@ -237,7 +241,7 @@ pub fn add(app: &mut App) {
         .insert_resource(DirectionalLightShadowMap { size: 2048 })
         .insert_resource(PointLightShadowMap { size: 512 })
         .add_systems(Startup, placeholders)
-        .add_systems(Update, drive.after(crate::actions::run_actions))
+        .add_systems(Update, (drive, crate::env::sync).chain().after(crate::actions::run_actions))
         .add_systems(bevy_egui::EguiPrimaryContextPass, bar);
 }
 
@@ -246,13 +250,20 @@ fn bar(
     mut contexts: bevy_egui::EguiContexts,
     mut lit: ResMut<Lit>,
     mut check: ResMut<crate::litcheck::Check>,
+    mut eyes: ResMut<crate::eyes::Eyes>,
+    mut listen: ResMut<crate::listen::Listen>,
     mut icons: Local<Option<crate::icons::IconSet>>,
     ed: Option<Res<crate::editor::Editor>>,
+    settings: Res<crate::settings::Settings>,
 ) -> Result {
     use crate::icons::Icon;
     use crate::ui::theme;
     use bevy_egui::egui;
     if ed.is_none() {
+        return Ok(());
+    }
+    // the simple layout turns game light on from «Ещё»; the bar shows only while it is on, to go back
+    if settings.simple && lit.mode == Mode::Flat && lit.want.is_none() && !eyes.on && !listen.open {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?.clone();
@@ -280,7 +291,18 @@ fn bar(
                     if let Some(k) = r.inner {
                         lit.want = Some([Mode::Flat, Mode::Fast, Mode::Baked][k]);
                     }
-                    if lit.mode != Mode::Flat {
+                    let tip = "Глазами игрока: камера на высоте глаз (64 ед.) над землёй, обзор как в игре (75°); клавиши полёта ходят по земле";
+                    let r = theme::icon_button(ui, set, Icon::Figure, tip, eyes.on, true);
+                    theme::mark(ui.ctx(), "light:eyes", r.rect);
+                    if r.clicked() {
+                        eyes.want = Some(!eyes.on);
+                    }
+                    let r = theme::icon_button(ui, set, Icon::EntSoundscape, "Звук окружения: слушать, что играет здесь, и зоны на земле", listen.open, true);
+                    theme::mark(ui.ctx(), "listen:open", r.rect);
+                    if r.clicked() {
+                        listen.open = !listen.open;
+                    }
+                    if lit.mode != Mode::Flat && !settings.simple {
                         let mut ov = lit.overlay;
                         let r = ui.checkbox(&mut ov, "Освещённость").on_hover_text("Ложные цвета: сколько света падает на поверхность, без её цвета");
                         theme::mark(ui.ctx(), "light:overlay", r.rect);
@@ -293,9 +315,11 @@ fn bar(
                                 let tip = match (n, moon) {
                                     (0, false) => "Без теней: быстрее всего".to_string(),
                                     (0, true) => "Тени от луны".to_string(),
-                                    (n, _) => format!("Тени от луны и от {n} ближних источников"),
+                                    (n, _) => format!("Тени от луны и от {n} {}", crate::names::plural(*n, "ближнего источника", "ближних источников", "ближних источников")),
                                 };
-                                if ui.selectable_label(k == q, *name).on_hover_text(tip).clicked() {
+                                let r = ui.selectable_label(k == q, *name).on_hover_text(tip);
+                                theme::mark(ui.ctx(), format!("light:q{k}"), r.rect);
+                                if r.clicked() {
                                     lit.quality = k;
                                     lit.buffer_dirty = true;
                                 }
@@ -377,14 +401,78 @@ fn atlas_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
     img
 }
 
-/// The compiled map to read: WF_LIGHT_BSP, else the build output of the map being edited.
+/// The compiled map to read: WF_LIGHT_BSP; for the working copy the newest of the editor's own build
+/// and the generator's; for any other VMF a BSP of the same name beside it.
 pub fn find_bsp(world: &World) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("WF_LIGHT_BSP") {
         return Some(PathBuf::from(p));
     }
+    let doc = &world.get_resource::<crate::editor::Editor>()?.doc.path;
     let paths = &world.get_resource::<crate::AppPaths>()?.0;
-    let name = &paths.map_name;
-    [paths.wf.join("build/out").join(format!("{name}.bsp")), paths.wf.join("build").join(format!("{name}.bsp"))].into_iter().find(|p| p.exists())
+    let cands = if crate::app::is_plain(world) {
+        vec![doc.with_extension("bsp")]
+    } else {
+        let name = &paths.map_name;
+        vec![
+            crate::limits::out_dir(paths).join(format!("{}.bsp", crate::limits::TEST_NAME)),
+            paths.wf.join("build/out").join(format!("{name}.bsp")),
+            paths.wf.join("build").join(format!("{name}.bsp")),
+        ]
+    };
+    cands.into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max_by_key(|x| x.0).map(|x| x.1)
+}
+
+fn bsp_stamp(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Puts the uncut meshes back, so the next build's light is laid on the editor's own geometry.
+fn restore_meshes(world: &mut World) {
+    let orig: Vec<(Entity, Handle<Mesh>)> = world.resource_mut::<Lit>().orig.drain().collect();
+    for (e, h) in orig {
+        if let Ok(mut em) = world.get_entity_mut(e) {
+            if em.contains::<WorldPart>() {
+                em.insert(Mesh3d(h));
+            }
+        }
+    }
+    let mut l = world.resource_mut::<Lit>();
+    l.made.clear();
+    l.stats = BakeStats::default();
+}
+
+/// The build on disk is another one than the light shown: a build finished, or another map is open.
+fn check_bsp(world: &mut World, now: bool) {
+    let due = now || world.resource::<Lit>().bsp_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+    if !due || world.resource::<Lit>().job.is_some() {
+        return;
+    }
+    world.resource_mut::<Lit>().bsp_checked = Some(Instant::now());
+    let found = find_bsp(world);
+    let (shown, built) = {
+        let l = world.resource::<Lit>();
+        (l.bake.as_ref().map(|b| b.path.clone()), l.bake.as_ref().and_then(|b| b.built))
+    };
+    match found {
+        None => {
+            if shown.is_some() {
+                world.resource_mut::<Lit>().bake = None;
+                restore_meshes(world);
+            }
+            world.resource_mut::<Lit>().error = Some("нет собранной карты: соберите её, тогда здесь будет свет сборки".into());
+        }
+        Some(p) => {
+            let want = (p.clone(), bsp_stamp(&p));
+            if shown.as_ref().is_some_and(|s| s != &p) {
+                // another file: its light belongs to another map or build, never lay it on this one
+                world.resource_mut::<Lit>().bake = None;
+                restore_meshes(world);
+            }
+            if (shown.as_ref() != Some(&p) || want.1 != built) && world.resource::<Lit>().failed.as_ref() != Some(&want) {
+                start_bake(world);
+            }
+        }
+    }
 }
 
 fn touch_materials(world: &mut World) {
@@ -400,6 +488,8 @@ fn touch_materials(world: &mut World) {
 
 fn drive(world: &mut World) {
     if !world.contains_resource::<crate::editor::Editor>() {
+        // the start screen: the light choice stays for the next map, its lights go
+        remove_shadow_lights(world);
         return;
     }
     // a new map replaces every mesh and entity
@@ -408,15 +498,21 @@ fn drive(world: &mut World) {
         let mut l = world.resource_mut::<Lit>();
         l.loaded_at = loaded_at;
         l.made.clear();
+        l.orig.clear();
         l.mat_names.clear();
         l.sky = None;
         l.sky_job = None;
         l.buffer_dirty = true;
+        l.buffer_rev = None;
         l.prop_tags.clear();
-        if l.mode != Mode::Flat {
-            l.want = Some(l.mode);
-            l.mode = Mode::Flat;
-            l.night_before = None;
+        l.stats = BakeStats::default();
+        l.exposure_probe = None;
+        l.exposure = l.exposure_range.1;
+        l.exposure_aim = l.exposure;
+        drop(l);
+        remove_shadow_lights(world);
+        if world.resource::<Lit>().mode == Mode::Baked {
+            check_bsp(world, true);
         }
     }
     if let Some(m) = world.resource_mut::<Lit>().want.take() {
@@ -426,6 +522,9 @@ fn drive(world: &mut World) {
     let mode = world.resource::<Lit>().mode;
     if mode == Mode::Flat {
         return;
+    }
+    if mode == Mode::Baked {
+        check_bsp(world, false);
     }
     let rev = world.resource::<crate::editor::Editor>().revision;
     {
@@ -455,34 +554,18 @@ fn drive(world: &mut World) {
     camera_flag(world);
 }
 
+/// Switches the view's light. Moon, fog and sky follow in env::sync, the same frame.
 pub fn set_mode(world: &mut World, m: Mode) {
     let old = world.resource::<Lit>().mode;
     if old == m {
         return;
     }
     world.resource_mut::<Lit>().mode = m;
-    if m != Mode::Flat && old == Mode::Flat {
-        let was = world.resource::<EnvState>().night;
-        world.resource_mut::<Lit>().night_before = Some(was);
-        // fog, the 2D sky and the moon come from the map's own entities, as in the night preview
-        env::set_night(world, true);
-        if !world.resource::<EnvState>().sky {
-            env::apply_sky(world, true);
-        }
-    }
-    if m == Mode::Flat {
-        let was = world.resource_mut::<Lit>().night_before.take().unwrap_or(false);
-        env::set_night(world, was);
+    if m != Mode::Fast {
         remove_shadow_lights(world);
     }
     if m == Mode::Baked {
-        let need = {
-            let l = world.resource::<Lit>();
-            l.bake.is_none() && l.job.is_none()
-        };
-        if need {
-            start_bake(world);
-        }
+        check_bsp(world, true);
     }
     {
         let mut l = world.resource_mut::<Lit>();
@@ -493,18 +576,6 @@ pub fn set_mode(world: &mut World, m: Mode) {
         l.exposure_aim = l.exposure;
     }
     camera_flag(world);
-    sky_level(world);
-}
-
-/// The 2D sky is drawn unlit in game: its own texture colours, not the night preview's dimmed sky.
-fn sky_level(world: &mut World) {
-    let lit = world.resource::<Lit>().mode != Mode::Flat;
-    let cams: Vec<Entity> = world.query_filtered::<Entity, With<MainCam>>().iter(world).collect();
-    for c in cams {
-        if let Some(mut s) = world.get_mut::<Skybox>(c) {
-            s.brightness = env::sky_brightness(!lit && s.brightness < env::sky_brightness(false) * 0.5);
-        }
-    }
 }
 
 pub fn start_bake(world: &mut World) {
@@ -537,10 +608,10 @@ fn poll_jobs(world: &mut World) {
                     }
                 }
                 let _ = world.resource_mut::<Assets<Image>>().insert(ATLAS.id(), atlas_image(litbake::PAGE, pages, data));
+                restore_meshes(world);
                 let mut l = world.resource_mut::<Lit>();
                 l.stats = BakeStats { luxels: b.luxels, pages: pages as usize, ..default() };
                 l.bake = Some(Arc::new(b));
-                l.made.clear();
                 l.buffer_dirty = true;
                 drop(l);
                 touch_materials(world);
@@ -548,7 +619,12 @@ fn poll_jobs(world: &mut World) {
             }
             Err(e) => {
                 crate::wlog!("свет сборки не прочитан: {e}");
-                world.resource_mut::<Lit>().error = Some(e);
+                let mut l = world.resource_mut::<Lit>();
+                l.failed = l.bsp.clone().map(|p| {
+                    let t = bsp_stamp(&p);
+                    (p, t)
+                });
+                l.error = Some(e);
             }
         }
     }
@@ -709,7 +785,7 @@ fn rebuild_buffer(world: &mut World) {
     if let Some(s) = &sky {
         buf.extend_from_slice(&s.top);
     }
-    let moon_shadow = quality(world).1 && world.resource::<Lit>().mode == Mode::Fast;
+    let moon_shadow = world.resource::<Lit>().moon_shadow();
     let h = &mut buf[..HEADER];
     h[2] = lights.len() as f32;
     h[3] = lights_off as f32;
@@ -745,7 +821,6 @@ fn rebuild_buffer(world: &mut World) {
         l.buffer_dirty = false;
         l.records = records;
     }
-    apply_moon(world);
     crate::wlog!("свет: буфер {} КБ за {:.0} мс", buf.len() * 4 / 1024, t.elapsed().as_secs_f32() * 1000.0);
 }
 
@@ -840,6 +915,7 @@ fn cut_meshes(world: &mut World, budget: Duration) {
         if t.elapsed() > budget {
             break;
         }
+        world.resource_mut::<Lit>().orig.insert(*e, h.clone());
         let name = chunk_mat.clone().or_else(|| world.resource::<Lit>().mat_names.get(mat).cloned()).unwrap_or_default();
         let Some(mesh_in) = world.resource::<Assets<Mesh>>().get(h).and_then(read_mesh) else {
             // a mesh without a CPU copy can not be cut; leave it to the fast light
@@ -899,25 +975,11 @@ fn quality(world: &World) -> (usize, bool) {
     (q.1, q.2)
 }
 
-fn apply_moon(world: &mut World) {
-    let (_, shadow) = quality(world);
-    // the bake already has the moon's shadows; a cascade pass for the few unbaked faces costs more than it shows
-    let lit = world.resource::<Lit>().mode == Mode::Fast;
-    let moons: Vec<Entity> = world.query_filtered::<Entity, With<Moon>>().iter(world).collect();
-    for m in moons {
-        let mut e = world.entity_mut(m);
-        if lit && shadow {
-            e.insert((RenderLayers::from_layers(&[0, MOON_LAYER]), CascadeShadowConfigBuilder { num_cascades: 3, first_cascade_far_bound: 900.0, maximum_distance: 7000.0, ..default() }.build()));
-            if let Some(mut d) = e.get_mut::<DirectionalLight>() {
-                d.shadow_maps_enabled = true;
-            }
-        } else {
-            e.insert(RenderLayers::layer(MOON_LAYER));
-            if let Some(mut d) = e.get_mut::<DirectionalLight>() {
-                d.shadow_maps_enabled = false;
-            }
-        }
-    }
+/// Moons and shadowed engine lights in the world, for the checks: one moon at most, lights only in the fast view.
+pub fn light_counts(world: &mut World) -> (usize, usize) {
+    let moons = world.query_filtered::<Entity, With<crate::env::Moon>>().iter(world).count();
+    let shadow = world.query_filtered::<Entity, With<ShadowLight>>().iter(world).count();
+    (moons, shadow)
 }
 
 fn remove_shadow_lights(world: &mut World) {
@@ -1001,6 +1063,11 @@ fn camera_flag(world: &mut World) {
 }
 
 impl Lit {
+    /// The moon casts shadows: the fast view at any quality but «без теней». The build already has them.
+    pub fn moon_shadow(&self) -> bool {
+        self.mode == Mode::Fast && QUALITY[self.quality.min(QUALITY.len() - 1)].2
+    }
+
     /// Still reading the build, cutting meshes or tracing the sky cover.
     pub fn busy(&self) -> bool {
         self.want.is_some()
@@ -1015,7 +1082,7 @@ impl Lit {
 pub fn status(l: &Lit) -> String {
     match l.mode {
         Mode::Flat => String::new(),
-        Mode::Fast => format!("{} источников света, без отражённого света: в домах темнее, чем после сборки", l.lights.len()),
+        Mode::Fast => format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников")),
         Mode::Baked => {
             if let Some(e) = &l.error {
                 return e.clone();
@@ -1023,7 +1090,8 @@ pub fn status(l: &Lit) -> String {
             let Some(b) = &l.bake else { return "читаю свет сборки…".into() };
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
-            let mut s = format!("не сверено с игрой · свет от сборки {age}, {changed} {} изменено", things(changed));
+            let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            let mut s = format!("не сверено с игрой · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }

@@ -36,12 +36,21 @@ pub struct WfMaterial {
     #[texture(3)]
     #[sampler(4)]
     pub tex2: Handle<Image>,
+    /// Game-light data and lightmap atlas, the same for every material (lit.rs).
+    #[storage(5, read_only)]
+    pub lit: Handle<bevy::render::storage::ShaderBuffer>,
+    #[texture(6, dimension = "2d_array")]
+    #[sampler(7)]
+    pub lightmap: Handle<Image>,
     pub mode: AlphaMode,
 }
 
 impl Material for WfMaterial {
     fn fragment_shader() -> ShaderRef {
         "embedded://wfedit/wf.wgsl".into()
+    }
+    fn prepass_fragment_shader() -> ShaderRef {
+        "embedded://wfedit/wf_prepass.wgsl".into()
     }
     fn alpha_mode(&self) -> AlphaMode {
         self.mode
@@ -93,6 +102,15 @@ pub fn make_image(t: TexData) -> Image {
 }
 
 pub fn make_mesh(m: MeshCpu) -> (Mesh, Aabb) {
+    make_mesh_with(m, RenderAssetUsages::RENDER_WORLD)
+}
+
+/// World brush meshes keep a CPU copy: the game-light view re-cuts them along the compiled faces.
+pub fn make_world_mesh(m: MeshCpu) -> (Mesh, Aabb) {
+    make_mesh_with(m, RenderAssetUsages::default())
+}
+
+fn make_mesh_with(m: MeshCpu, usage: RenderAssetUsages) -> (Mesh, Aabb) {
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
     for p in &m.pos {
@@ -104,7 +122,7 @@ pub fn make_mesh(m: MeshCpu) -> (Mesh, Aabb) {
         lo = Vec3::ZERO;
         hi = Vec3::ZERO;
     }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, usage);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, m.pos);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, m.nrm);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, m.uv);

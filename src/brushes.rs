@@ -507,6 +507,11 @@ impl Brushes {
         self.info.get(&id)?.cur.as_ref().or_else(|| self.orig.get(&id))
     }
 
+    /// Displacement triangles, once their tree is built.
+    pub fn terrain(&self) -> Option<Arc<Bvh>> {
+        self.terrain.clone()
+    }
+
     /// Height of the ground (terrain, then other brushes) under a Source point, looking down from `top`.
     fn ground_z(&self, x: f64, y: f64, top: f64, skip: &HashSet<u64>) -> Option<f64> {
         let mut best: Option<f64> = None;
@@ -580,7 +585,7 @@ fn respawn(world: &mut World, id: u64) {
     let root = world.spawn((Transform::IDENTITY, Visibility::Inherited, BrushLive)).id();
     for (mat, acc) in parts {
         let Some(m) = world.resource::<Lib>().mats.get(&mat).cloned() else { continue };
-        let (mesh, aabb) = render::make_mesh(acc.into_mesh(false));
+        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(false));
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
         world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root)));
     }
@@ -623,7 +628,7 @@ fn rebuild_chunks(world: &mut World) {
             }
             (*ent, acc)
         };
-        let (mesh, aabb) = render::make_mesh(acc.into_mesh(k.3));
+        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(k.3));
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
         if let Ok(mut e) = world.get_entity_mut(ent) {
             e.insert((Mesh3d(h), aabb));

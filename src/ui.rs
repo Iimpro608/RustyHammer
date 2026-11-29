@@ -744,10 +744,13 @@ fn select_one(id: Option<u64>, toggle: bool) -> Action {
     }
 }
 
-/// What the cursor ray last met and under which state: a still cursor over an unchanged scene casts nothing.
+/// What the cursor ray last met and under which state: a still cursor over an unchanged scene casts a few
+/// times a second instead of every frame. Models that finish loading change the scene without a revision,
+/// hence the age limit.
 #[derive(Default)]
 struct HoverMemo {
     key: Option<HoverKey>,
+    at: Option<std::time::Instant>,
     hit: Option<(Vec3, Vec3)>,
     hover: Vec<u64>,
 }
@@ -804,7 +807,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         _ => None,
     };
-    let (hit, hover) = if key.is_some() && key == memo.key {
+    let fresh = memo.at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+    let (hit, hover) = if fresh && key.is_some() && key == memo.key {
         (memo.hit, if want_hover { memo.hover.clone() } else { Vec::new() })
     } else {
         // the ground under the cursor, for brushes, the ruler, figures and paste
@@ -824,6 +828,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         memo.key = if want_hover { key } else { None };
         memo.hover = hover.clone();
         memo.hit = hit;
+        memo.at = Some(std::time::Instant::now());
         (hit, hover)
     };
     world.resource_mut::<UiState>().hit = hit;

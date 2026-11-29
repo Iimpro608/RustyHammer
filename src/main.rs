@@ -21,6 +21,7 @@ mod control;
 mod doc;
 mod editor;
 mod faces;
+mod ground;
 mod env;
 mod icons;
 mod input;

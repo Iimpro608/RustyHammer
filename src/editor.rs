@@ -611,16 +611,12 @@ pub fn cast(world: &World, o: Vec3, d: Vec3, skip: &HashSet<u64>, with_entities:
     best
 }
 
-/// New origin that puts the entity's lowest point on whatever is below it.
+/// New origin that puts the entity's lowest point on the surface under its footprint (see `ground`).
 pub fn ground_origin(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Vec3> {
     let p = world.resource::<Ents>().pick.get(&id)?.clone();
-    let x = (p.lo.x + p.hi.x) * 0.5;
-    let z = (p.lo.z + p.hi.z) * 0.5;
-    let top = p.hi.y + 1.0;
-    let h = cast(world, Vec3::new(x, top, z), Vec3::NEG_Y, skip, true)?;
-    let ground = top - h.t;
+    let g = crate::ground::under(world, id, skip)?;
     let origin = p.world_from_local.transform_point3(Vec3::ZERO);
-    Some(origin + Vec3::Y * (ground - p.lo.y))
+    Some(origin + Vec3::Y * (g.y - p.lo.y))
 }
 
 pub fn snap_value(v: f32, step: f32) -> f32 {

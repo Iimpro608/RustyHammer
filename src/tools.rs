@@ -261,13 +261,12 @@ pub fn align_to_ground(world: &mut World, ids: &[u64]) -> ActionResult {
         let Some(p) = world.resource::<Ents>().pick.get(id).cloned() else { continue };
         let e = actions::get_ent(world, *id);
         let tf = editor::ent_transform(&e);
-        let top = p.hi.y + 4.0;
-        let Some(h) = editor::cast(world, Vec3::new(tf.translation.x, top, tf.translation.z), Vec3::NEG_Y, &skip, true) else {
+        let Some(g) = crate::ground::surface_at(world, tf.translation.x, tf.translation.z, p.lo.y + crate::ground::lift_for(p.hi.y - p.lo.y), (p.hi.y - p.lo.y).max(64.0), &skip) else {
             missed.push(*id);
             continue;
         };
-        let n = if h.normal.y < 0.0 { -h.normal } else { h.normal };
-        let ground = Vec3::new(tf.translation.x, top - h.t, tf.translation.z);
+        let n = g.normal;
+        let ground = Vec3::new(tf.translation.x, g.y, tf.translation.z);
         let a = e.vec3("angles").unwrap_or([0.0; 3]);
         let rot = Quat::from_rotation_arc(Vec3::Y, n) * angles_to_quat(0.0, a[1], 0.0);
         let up = rot * Vec3::Y;

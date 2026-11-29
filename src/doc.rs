@@ -62,7 +62,8 @@ enum Seg {
 pub enum SolidOwner {
     World,
     Entity(u64),
-    New { id: u64, kv: Vec<(String, String)> },
+    /// A brush entity made in the editor; `conn` is its connections block as written (empty for none).
+    New { id: u64, kv: Vec<(String, String)>, conn: String },
 }
 
 impl SolidOwner {
@@ -120,11 +121,38 @@ fn solid_spans(block: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// The `id` of a solid block.
+/// The number of an `"id"` line, however key and value are spaced.
+fn line_id(line: &str) -> Option<u64> {
+    match crate::brushedit::kv_parts(line) {
+        Some((_, "id", v, _)) => v.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The `connections { … }` child block of an entity's child text, as written.
+fn connections_block(subs: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    let mut inside = false;
+    for line in subs.split_inclusive('\n') {
+        let t = line.trim();
+        if !inside && depth == 0 && t == "connections" {
+            inside = true;
+        }
+        if inside {
+            out.push_str(line);
+        }
+        depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+        if inside && depth == 0 && t.ends_with('}') {
+            inside = false;
+        }
+    }
+    out
+}
+
+/// The `id` of a solid block: its first id line (the sides' ids come after it).
 pub fn solid_id(text: &str) -> Option<u64> {
-    let i = text.find("\"id\" \"")? + 6;
-    let j = text[i..].find('"')? + i;
-    text[i..j].parse().ok()
+    text.lines().find_map(line_id)
 }
 
 pub struct Doc {
@@ -283,14 +311,9 @@ impl Doc {
         let mut slots = BTreeMap::new();
         let mut order = Vec::new();
         let mut pos = 0;
-        let mut max_id = 0u64;
-        for cap in text.match_indices("\"id\" \"") {
-            let s = &text[cap.0 + 6..];
-            if let Some(end) = s.find('"') {
-                if let Ok(n) = s[..end].parse::<u64>() {
-                    max_id = max_id.max(n);
-                }
-            }
+        let max_id = text.lines().filter_map(line_id).max().unwrap_or(0);
+        if max_id == u64::MAX {
+            return Err("в карте id = 18446744073709551615, новым вещам не останется номеров".into());
         }
         let mut solids = BTreeMap::new();
         let mut world_close = None;
@@ -301,7 +324,7 @@ impl Doc {
             pos = r.end;
             let block_owner = match name.as_str() {
                 "world" => Some(SolidOwner::World),
-                "entity" => text[r.clone()].find("\"id\" \"").and_then(|_| solid_id(&text[r.clone()])).map(SolidOwner::Entity),
+                "entity" => solid_id(&text[r.clone()]).map(SolidOwner::Entity),
                 _ => None,
             };
             if let Some(owner) = &block_owner {
@@ -382,6 +405,12 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        // a VMF string has no escapes: a quote or a line break would end it early and break the file
+        if let Some(e) = &ent {
+            if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
+                return Err(format!("«{k}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
+            }
+        }
         match self.slots.get_mut(&id) {
             Some(s) if !s.point => Err(format!("entity {id} is a brush entity and cannot be edited")),
             Some(s) => {
@@ -431,6 +460,21 @@ impl Doc {
             SolidOwner::Entity(id) => self.slots.get(id).and_then(|s| s.cur.as_ref()).map(|e| e.kv.clone()),
             SolidOwner::New { kv, .. } => Some(kv.clone()),
         }
+    }
+
+    /// The connections block of the brush entity a brush belongs to, so a copy keeps its outputs.
+    pub fn owner_conn(&self, owner: &SolidOwner) -> String {
+        match owner {
+            SolidOwner::World => String::new(),
+            SolidOwner::Entity(id) => self.slots.get(id).and_then(|s| s.cur.as_ref()).map(|e| connections_block(&e.subs)).unwrap_or_default(),
+            SolidOwner::New { conn, .. } => conn.clone(),
+        }
+    }
+
+    /// The owner of a copy made from brushes of `owner`: a new entity `id` with its keyvalues and outputs.
+    pub fn copy_owner(&self, owner: &SolidOwner, id: u64) -> SolidOwner {
+        let kv = self.owner_kv(owner).unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect();
+        SolidOwner::New { id, kv, conn: self.owner_conn(owner) }
     }
 
     /// Fingerprint of the file text the document was read from (FNV-1a): changes with every save.
@@ -570,19 +614,20 @@ impl Doc {
     /// Brush entities made for added brushes, as text.
     fn new_brush_entities(&self) -> String {
         let nl = self.nl;
-        let mut by: BTreeMap<u64, (&Vec<(String, String)>, String)> = BTreeMap::new();
+        let mut by: BTreeMap<u64, (&Vec<(String, String)>, &str, String)> = BTreeMap::new();
         for s in self.solids.values() {
-            if let (None, SolidOwner::New { id, kv }, Some(t)) = (&s.range, &s.owner, &s.cur) {
-                by.entry(*id).or_insert_with(|| (kv, String::new())).1.push_str(t);
+            if let (None, SolidOwner::New { id, kv, conn }, Some(t)) = (&s.range, &s.owner, &s.cur) {
+                by.entry(*id).or_insert_with(|| (kv, conn.as_str(), String::new())).2.push_str(t);
             }
         }
         let mut out = String::new();
-        for (id, (kv, solids)) in by {
+        for (id, (kv, conn, solids)) in by {
             out.push_str(&format!("entity{nl}{{{nl}\t\"id\" \"{id}\"{nl}"));
             for (k, v) in kv.iter().filter(|(k, _)| k != "id") {
                 out.push_str(&format!("\t\"{k}\" \"{v}\"{nl}"));
             }
             out.push_str(&solids);
+            out.push_str(conn);
             out.push('}');
             out.push_str(nl);
         }
@@ -734,6 +779,41 @@ mod tests {
     }
 
     #[test]
+    fn copied_brush_entity_keeps_its_outputs() {
+        let t = SAMPLE.replace("\"classname\" \"func_detail\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n", "\"classname\" \"func_door\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n\tconnections\n\t{\n\t\t\"OnOpen\" \"lamp,TurnOn,,0,-1\"\n\t}\n");
+        let mut d = Doc::from_text("x.vmf".into(), t).unwrap();
+        let own = d.solid_owner(10).unwrap().clone();
+        let nid = d.alloc_id();
+        let o = d.copy_owner(&own, nid);
+        let sid = d.alloc_id();
+        d.add_solid(sid, format!("\tsolid\n\t{{\n\t\t\"id\" \"{sid}\"\n\t}}\n"), o).unwrap();
+        let out = d.render();
+        let at = out.find(&format!("\"id\" \"{nid}\"")).unwrap();
+        let ent = &out[at..];
+        let ent = &ent[..ent.find("\n}").unwrap()];
+        assert!(ent.contains("\"classname\" \"func_door\"") && ent.contains("\"OnOpen\" \"lamp,TurnOn,,0,-1\"") && ent.contains(&format!("\"id\" \"{sid}\"")), "{ent}");
+    }
+
+    #[test]
+    fn tabbed_ids_are_counted() {
+        let t = SAMPLE.replace("\"id\" \"10\"", "\"id\"\t\t\"40\"").replace("\"id\" \"9\"", "\"id\"   \"39\"");
+        let mut d = Doc::from_text("x.vmf".into(), t).unwrap();
+        assert_eq!(d.solid_owner(40), Some(&SolidOwner::Entity(39)));
+        assert_eq!(d.alloc_id(), 41);
+    }
+
+    #[test]
+    fn quotes_and_line_breaks_are_refused() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let mut e = d.get(5).unwrap().clone();
+        e.set("targetname", "a\"b".to_string());
+        assert!(d.put(5, Some(e.clone())).is_err());
+        e.set("targetname", "a\nb".to_string());
+        assert!(d.put(5, Some(e)).is_err());
+        assert_eq!(d.render(), SAMPLE);
+    }
+
+    #[test]
     fn brushes_spliced() {
         let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
         assert_eq!(d.solids().count(), 2);
@@ -754,7 +834,7 @@ mod tests {
         assert!(!out.contains("func_detail"), "an emptied brush entity goes with its last brush");
         let nid = d.alloc_id();
         let sid = d.alloc_id();
-        d.add_solid(sid, format!("\tsolid\n\t{{\n\t\t\"id\" \"{sid}\"\n\t}}\n"), SolidOwner::New { id: nid, kv: vec![("classname".into(), "func_detail".into())] }).unwrap();
+        d.add_solid(sid, format!("\tsolid\n\t{{\n\t\t\"id\" \"{sid}\"\n\t}}\n"), SolidOwner::New { id: nid, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }).unwrap();
         let out = d.render();
         assert!(out.contains(&format!("\"id\" \"{nid}\"\n\t\"classname\" \"func_detail\"")));
         d.put_solid(2, d.solid_orig(2).map(|s| s.to_string())).unwrap();

@@ -1042,8 +1042,15 @@ fn status(world: &mut World) -> Value {
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
     v["minimap"] = world.resource::<crate::minimap::Minimap>().json();
+    let (moons, shadow_lights) = crate::lit::light_counts(world);
+    let glows = crate::litglow::count(world);
+    v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
+    v["listen"] = world.resource::<crate::listen::Listen>().json();
+    if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
+        v["light_check"] = c.json();
+    }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
@@ -1950,15 +1957,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.entity_mut(cam).insert(tf2);
             Ok(camera_json(&tf2, world.resource::<CamCtl>()))
         })(),
-        Action::Env { night, sky } => {
-            if let Some(s) = sky {
-                crate::env::apply_sky(world, s);
-            }
-            if let Some(n) = night {
-                crate::env::set_night(world, n);
-            }
-            Ok(world.resource::<crate::env::EnvState>().info.clone())
-        }
+        Action::Env { night, sky } => crate::env::set_choice(world, night, sky),
         Action::Restore { apply } => (|| {
             let r = world.remove_resource::<crate::Restore>().ok_or("no autosave is waiting to be restored")?;
             if apply {
@@ -2006,6 +2005,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let fol = !v.layers_off.contains(&Layer::Trees) || !v.layers_off.contains(&Layer::Plants);
             Ok(json!({"foliage": fol, "foliage_distance": v.foliage_distance, "snap": v.snap, "grid": v.grid, "angle_snap": v.angle_snap}))
         }
+        Action::Catalog { .. } | Action::Favorite { .. } if !world.contains_resource::<Catalog>() => Err("the catalogue is not loaded yet: it comes with the first map".into()),
         Action::Catalog { query, cat, pack, show_hidden, limit, offset } => {
             let c = world.resource::<Catalog>();
             if !c.ready() {
@@ -2312,6 +2312,11 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
             edit_vmf.display()
         ));
     }
+    // the build reads the working copy and records the owner edits itself: a save in the middle would
+    // hand it another revision and race it on the same owner_edits.json
+    if crate::buildjob::running(world) {
+        return Err("идёт сборка: сохранить можно, когда она закончится".into());
+    }
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
@@ -2598,6 +2603,10 @@ pub fn run_actions(world: &mut World) {
             return;
         }
         let p = world.resource_mut::<Actions>().queue.pop_front().unwrap();
+        if world.resource::<crate::Cli>().offscreen && matches!(p.action, Action::Input { .. } | Action::Ui(_) | Action::Explain { .. }) {
+            finish(world, p, Err("no window in this mode: input, ui and explain need the editor window".into()));
+            continue;
+        }
         if front {
             if let Some(e) = failed {
                 // the start screen has a window to look at and click on

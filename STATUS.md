@@ -23,6 +23,17 @@ Checks: `scripts/checks/run_checks.py` runs every script against a sandbox copy 
 - Plain `edits.py build` in the sandbox: 59 s, `-threads 16`, no `-low` (it was ~13 min under load).
 - Not run: a build with install, «Открыть в Garry's Mod», gentle mode timing; Область picked 0 brushes around that camera spot (149 entities) — not looked into.
 
+**Step 5, QA items (committed through 2228a78, NOT installed: the owner had the installed Rusty Hammer open at 16:3x, so the build stays aside in the integrator's target dir).** Each reproduced on the previous build first where the check could run on it, then verified through input:
+- #8 box select: skips sky_camera and anything whose origin is behind or under the world (`q8.py`; old build took sky_camera 8010).
+- #9 card numbers: typed values apply on Enter/focus loss as one undo step, nothing moves while typing (`q9.py`; old build: 3 steps for «777»). Same for the light, sprite, sound and face-mapping number fields.
+- #10 undo to the saved state clears «не сохранено» and «Моё»; redo, save, undo past the save all consistent (`q10.py`). `touched` is now «differs from how this session found it».
+- #18 autosave is removed on a clean exit and put aside as `.discarded.vmf` on «Выйти без сохранения»; next start offers nothing (`q18.py`, two real window closes, 1-min autosave).
+- #17 «Своё имя» field follows the selection; a clicked structure shows its remembered name; Ctrl+K finds named structures (`q17.py`).
+- #20 Статистика → Мои правки → first row finds my edits (it already did on this build); the finder now says «мои правки» instead of `mine=true` (`q20.py`).
+- #23 Alt+click copy over a tree crown lands on the ground straight below (`q23.py`; old build: z 611 in a crown).
+- #19 covered by the build merge (install off, cancel, stage logs); the failure path's «Открыть журнал» not driven. #22 fixed on `app` (logged once per failure).
+- All 24 check scripts pass except the known cx34 leftover; 51 unit tests pass.
+
 **Step 4 (installed, 333e152): `app` merged** (merge 0772f7e). Conflicts: Cargo.toml (both deps), actions.rs (both command lists), wfedit-mcp.rs (app's tools + build's `build` description), input.rs (main's full key table kept; app's file-drop and close-window steps merged in).
 - All 17 check scripts pass except the known cx34 leftover; `simple.py` now expects the «Файл» menu, sb8lib runs `rusty-hammer.exe`.
 - Through input (`s4.py`, `--start`): start screen → «Рабочая копия Вдовьего поля» click → map loads; limits chip, build dialog (install off), light bar and the top-down map all work in the new shell.
@@ -98,7 +109,18 @@ The merge state of `ux`, `app`, `build` and `light` is in the last section of th
 - **Texture comparison:** the new texture-axis check in `same_solid` has not been tried on a file saved by Hammer itself. If Hammer rounds the axes differently, untouched brushes would show up as changed. The shift tolerance is 0.05 texel.
 - **Open review items (`../CODEX_REVIEW.md`):**
   - #5 and #6 (minimap) belong to wf-ux;
-  - #9–#29 are open: #11 save/build race, #12 recovery identity after Open, #13 VMF grammar and escaping, #14 small edits under the 0.1 tolerance, #15 property cache keyed by selection size, #16 2D box ignores layers, #17 hash of named structures after a free turn, #18 one brush entity split on replay, #19 «only mine», #20 main-thread stalls, #21 thumbnail and catalogue staleness, #22 forget is not undoable, #23 stale BVH publication, #23a parallel ray miss, #24–#29 smaller UX and protocol gaps.
+  - closed on 11-29, each with a check in `scripts/checks/`:
+    - #10: headless, `where` and `problems` work, and `input`/`ui`/`explain` are refused (cx10);
+    - #11: no save of the working copy while a build runs (cx11);
+    - #12: a restore offer is dropped on opening another file, and an autosave from another generation of the map (over 10 % of things deleted, or over 25 % changed) is not offered (q12);
+    - #13: one parser for `"id"` lines, with any spacing; keys and values with quotes or line breaks are refused (unit tests);
+    - #14: edits.py forgives only the float32 rounding of point values, so a 0.05 move is recorded (q14). Brush coordinates keep 0.1;
+    - #15, #29: the property cache and mass delete keep the exact ids;
+    - #16 and switched-off layers: brushes and water are not picked in 3D, things are not taken by the 2D box, and 2D Top asks for its own picture (q16);
+    - #22: «забыть» is an undo step and counts as unsaved (cx22);
+    - #23a: parallel ray;
+    - #28: a reload resets search results and problem bounds; catalogue requests before the first map answer instead of crashing (cx10).
+  - Still open: #9 (probably covered by QA #4), #17, #18, #19, #20, #21, #23, #24–#27. Also open in #11: an immutable build input and a lock on the recorder, against Hammer or a second editor.
 
 ## Where to resume
 

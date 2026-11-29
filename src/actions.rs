@@ -973,6 +973,10 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
         v["layer"] = json!(l.code());
     }
     v["mine"] = json!(ents.mine.contains(&id));
+    if let Some(p) = ents.pick.get(&id) {
+        let (a, b) = (to_source(p.lo), to_source(p.hi));
+        v["box"] = json!([[a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])], [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]]);
+    }
     if let Some(g) = world.get_resource::<tools::Groups>().and_then(|g| g.of.get(&id).copied()) {
         v["group"] = json!(g);
     }
@@ -1057,8 +1061,15 @@ fn status(world: &mut World) -> Value {
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
     v["minimap"] = world.resource::<crate::minimap::Minimap>().json();
+    let (moons, shadow_lights) = crate::lit::light_counts(world);
+    let glows = crate::litglow::count(world);
+    v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
+    v["listen"] = world.resource::<crate::listen::Listen>().json();
+    if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
+        v["light_check"] = c.json();
+    }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
@@ -1993,15 +2004,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.entity_mut(cam).insert(tf2);
             Ok(camera_json(&tf2, world.resource::<CamCtl>()))
         })(),
-        Action::Env { night, sky } => {
-            if let Some(s) = sky {
-                crate::env::apply_sky(world, s);
-            }
-            if let Some(n) = night {
-                crate::env::set_night(world, n);
-            }
-            Ok(world.resource::<crate::env::EnvState>().info.clone())
-        }
+        Action::Env { night, sky } => crate::env::set_choice(world, night, sky),
         Action::Restore { apply } => (|| {
             let r = world.remove_resource::<crate::Restore>().ok_or("no autosave is waiting to be restored")?;
             if apply {

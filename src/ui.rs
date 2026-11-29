@@ -13,6 +13,7 @@ mod hidden_ui;
 pub(crate) mod explain;
 mod files_win;
 mod start;
+pub(crate) mod terrain;
 pub(crate) mod theme;
 mod windows;
 
@@ -242,6 +243,9 @@ pub fn add(app: &mut App) {
         .init_resource::<Finder>()
         .init_resource::<Problems>()
         .init_resource::<explain::Explain>()
+        .init_resource::<terrain::SurfaceHover>()
+        .add_systems(Update, terrain::hover.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, terrain::label.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
@@ -1459,12 +1463,17 @@ fn ui_system(
                     settings.foliage_distance = d;
                 }
                 theme::section(ui, "Свет и небо");
-                let mut night = env.night;
-                if ui.checkbox(&mut night, "Ночь (N)").on_hover_text("Луна и туман карты").changed() {
+                // the game-light views show the map as the game does: always night, always the sky
+                let mut night = env.night || env.game;
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
+                theme::mark(ui.ctx(), "view:night", r.rect);
+                if r.changed() {
                     actions.push(Action::Env { night: Some(night), sky: None });
                 }
-                let mut sky = env.sky;
-                if ui.checkbox(&mut sky, "Небо карты").changed() {
+                let mut sky = env.sky || env.game;
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut sky, "Небо карты")).on_disabled_hover_text(crate::env::GAME_LOCK);
+                theme::mark(ui.ctx(), "view:sky", r.rect);
+                if r.changed() {
                     actions.push(Action::Env { night: None, sky: Some(sky) });
                     if sky {
                         // the first frames with the sky are slow; without a word it looks like a hang
@@ -1562,7 +1571,10 @@ fn ui_system(
                 if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
                     c = Some(Cmd::Legend);
                 }
-                if theme::icon_button(ui, set, Icon::Night, &cmds::tip(Cmd::Night, s), env.night, ready).clicked() {
+                let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
+                let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
+                theme::mark(ui.ctx(), "tool:night", r.rect);
+                if r.clicked() {
                     c = Some(Cmd::Night);
                 }
                 if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
@@ -2241,6 +2253,8 @@ fn ui_system(
         let cat = catalog.as_deref();
         let titles = |ids: &[u64]| -> Vec<String> { ids.iter().take(12).map(|id| overlay::title(ed, cat, *id)).collect() };
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
+        // built apart: one json! of the whole report runs past the macro recursion limit
+        let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>();
         actions.ui_report = serde_json::json!({
             "tab": if u.tab == Tab::Browser { "browser" } else { "props" },
             "tool": format!("{:?}", u.tool),
@@ -2252,6 +2266,7 @@ fn ui_system(
             "legend": settings.legend,
             "more": u.card.more,
             "zoom": zoom,
+            "view_rect": u.view_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),
             "pointer": u.cursor.map(|p| [p.x, p.y]),
             "over_ui": u.over_ui,
             "handles": u.hd.json(),
@@ -2281,7 +2296,7 @@ fn ui_system(
             "problems": problems.items.len(),
             "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete.as_ref().map(|v| v.len())},
             "tour": u.extra.tour,
-            "views": ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>(),
+            "views": views,
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),

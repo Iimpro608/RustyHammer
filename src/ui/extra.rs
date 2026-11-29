@@ -157,6 +157,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::TerrainView => {
+            drop(u);
+            let mut v = world.resource_mut::<crate::terrain::TerrainView>();
+            v.on = !v.on;
+        }
         Cmd::Legend => {
             drop(u);
             let mut s = world.resource_mut::<Settings>();
@@ -185,6 +190,10 @@ pub fn run_cmds(world: &mut World) {
             world.resource_mut::<Actions>().last_ui = Some(msg.clone());
             // the same refusal twice in a row shows again
             world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
+            continue;
+        }
+        if matches!(c, cmds::Cmd::Night | cmds::Cmd::Sky) && world.resource::<crate::env::EnvState>().game {
+            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {}", cmds::def(c).label, crate::env::GAME_LOCK));
             continue;
         }
         if ui_command(world, c) {

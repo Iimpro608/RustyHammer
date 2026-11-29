@@ -1,0 +1,118 @@
+//! Where a thing stands when it is set down: the surface straight under its footprint.
+//!
+//! The probe starts a little above the thing's base, not at its top: from the top of a tree the ray meets
+//! the crowns of its neighbours, and from the top of a crate under a roof it meets the roof. Trees and
+//! plants never carry anything. A base sunk into a hump is found by looking up from the start point: when
+//! the first surface above is terrain, the thing is inside the hill and comes up onto it.
+
+use std::collections::HashSet;
+
+use bevy::prelude::*;
+
+use crate::assets::Lib;
+use crate::editor::{Editor, Ents, PickInfo, ViewState};
+use crate::layers::Layer;
+use crate::pick;
+
+/// Start of the downward probe above the base, as a share of the thing's height, in units.
+const LIFT_SHARE: f32 = 0.5;
+const LIFT_MIN: f32 = 8.0;
+const LIFT_MAX: f32 = 96.0;
+/// Footprint samples around the centre: share of the half size, capped (units).
+const FOOT_SHARE: f32 = 0.6;
+const FOOT_MAX: f32 = 48.0;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    /// Height of the surface (Bevy y).
+    pub y: f32,
+    /// Up-facing normal of the surface under the centre.
+    pub normal: Vec3,
+}
+
+pub fn lift_for(height: f32) -> f32 {
+    (height * LIFT_SHARE).clamp(LIFT_MIN, LIFT_MAX)
+}
+
+/// First thing straight down from `o`: world geometry, or a prop that can carry things.
+fn down(world: &World, o: Vec3, skip: &HashSet<u64>) -> Option<pick::Hit> {
+    let ed = world.resource::<Editor>();
+    let ents = world.resource::<Ents>();
+    let lib = world.resource::<Lib>();
+    let view = world.resource::<ViewState>();
+    let d = Vec3::NEG_Y;
+    let mut best = ed.world_bvh.ray(o, d, 1e7);
+    let inv = Vec3::new(f32::INFINITY, -1.0, f32::INFINITY);
+    for (id, p) in &ents.pick {
+        if skip.contains(id) || view.hidden.contains(id) || view.culled.contains(id) {
+            continue;
+        }
+        // markers (lights, sounds) and foliage are not floors
+        let Some(m) = &p.model else { continue };
+        if ents.layer.get(id).copied().unwrap_or(Layer::Other).is_foliage() {
+            continue;
+        }
+        if !(p.lo.x <= o.x && o.x <= p.hi.x && p.lo.z <= o.z && o.z <= p.hi.z && p.lo.y < o.y) {
+            continue;
+        }
+        let Some(t0) = pick::slab(o, inv, p.lo, p.hi) else { continue };
+        if best.is_some_and(|b| t0 > b.t) {
+            continue;
+        }
+        if let Some(h) = lib.models.get(m).and_then(|rt| pick::ray_model(&rt.bvh, &p.world_from_local, o, d, 1e7)) {
+            if best.is_none_or(|b| h.t < b.t) {
+                best = Some(h);
+            }
+        }
+    }
+    best
+}
+
+/// `o` is under the terrain surface: the first surface above it within `reach` is a displacement.
+fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<f32> {
+    let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain())?;
+    let t = terrain.ray(o, Vec3::Y, reach)?;
+    let w = world.resource::<Editor>().world_bvh.ray(o, Vec3::Y, reach).map(|h| h.t).unwrap_or(f32::MAX);
+    (t.t <= w + 0.5).then_some(t.t)
+}
+
+/// Surface under one point, probing down from `start` (Bevy y); `reach` is how far up a buried base looks.
+pub fn surface_at(world: &World, x: f32, z: f32, start: f32, reach: f32, skip: &HashSet<u64>) -> Option<Spot> {
+    let o = Vec3::new(x, start, z);
+    if let Some(up) = under_terrain(world, o, reach) {
+        return Some(Spot { y: start + up, normal: Vec3::Y });
+    }
+    let h = down(world, o, skip)?;
+    let n = if h.normal.y < 0.0 { -h.normal } else { h.normal };
+    Some(Spot { y: start - h.t, normal: n })
+}
+
+/// The surface a thing comes to rest on: the highest one under its footprint, ignoring samples that would
+/// put it on top of something beside it.
+pub fn under(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Spot> {
+    let ents = world.resource::<Ents>();
+    let p: PickInfo = ents.pick.get(&id)?.clone();
+    let foliage = ents.layer.get(&id).copied().unwrap_or(Layer::Other).is_foliage();
+    let origin = p.world_from_local.transform_point3(Vec3::ZERO);
+    let height = (p.hi.y - p.lo.y).max(1.0);
+    let lift = lift_for(height);
+    let start = p.lo.y + lift;
+    let reach = height.max(64.0);
+    // a tree stands on its trunk, which is where its origin is; other things on the middle of their box
+    let c = if foliage { Vec2::new(origin.x, origin.z) } else { Vec2::new((p.lo.x + p.hi.x) * 0.5, (p.lo.z + p.hi.z) * 0.5) };
+    let centre = surface_at(world, c.x, c.y, start, reach, skip)?;
+    if foliage {
+        return Some(centre);
+    }
+    let half = Vec2::new(p.hi.x - p.lo.x, p.hi.z - p.lo.z) * 0.5;
+    let r = (half * FOOT_SHARE).min(Vec2::splat(FOOT_MAX));
+    let mut y = centre.y;
+    for (sx, sz) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        if let Some(s) = surface_at(world, c.x + r.x * sx, c.y + r.y * sz, start, reach, skip) {
+            if s.y > y && s.y - centre.y <= lift {
+                y = s.y;
+            }
+        }
+    }
+    Some(Spot { y, normal: centre.normal })
+}

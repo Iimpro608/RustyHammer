@@ -325,6 +325,8 @@ pub struct SolidGeo {
     pub disp: bool,
     /// Every side a tool texture (clips, nodraw, skybox): not drawn, not pickable.
     pub tools: bool,
+    /// Some side is water: the brush belongs to the «Вода» layer, not «Браши мира».
+    pub water: bool,
 }
 
 pub fn solid_geo(s: &source_vmf::prelude::Solid) -> SolidGeo {
@@ -348,6 +350,7 @@ pub fn solid_geo(s: &source_vmf::prelude::Solid) -> SolidGeo {
         planes: planes.into_iter().flatten().map(|p| (p.n, p.d)).collect(),
         disp: s.sides.iter().any(|d| d.dispinfo.is_some()),
         tools: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")),
+        water: s.sides.iter().any(|d| crate::layers::of_world(&d.material) == crate::layers::Layer::Water),
     }
 }
 

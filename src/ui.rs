@@ -1806,13 +1806,13 @@ fn ui_system(
         }
     }
 
-    // the map from above
+    // the map from above, and the 2D top view, which lays the same picture under its boxes:
+    // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
+    if (mm.show || u.extra.ortho.get(ortho::Axis::Top).on) && ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
+        actions.push(Action::Minimap { show: None, refresh: true, path: None });
+        mm.queued = true;
+    }
     if mm.show {
-        // nothing to show, or the cached picture predates the map file: draw once, the old one stays on show
-        if ready && (mm.image.is_none() || mm.outdated) && !mm.busy && !mm.queued && mm.error.is_none() {
-            actions.push(Action::Minimap { show: None, refresh: true, path: None });
-            mm.queued = true;
-        }
         let mut open = true;
         egui::Window::new("Карта сверху").open(&mut open).default_size([560.0, 560.0]).resizable(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
             ui.horizontal(|ui| {

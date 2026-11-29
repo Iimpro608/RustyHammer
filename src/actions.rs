@@ -720,7 +720,7 @@ impl Action {
             Action::Status | Action::Quit | Action::Catalog { .. } | Action::Favorite { .. } | Action::View { .. } | Action::Tool { .. } | Action::Measure { a: Some(_), b: Some(_), .. }
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
-                | Action::Open { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_)
+                | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_)
         )
     }
 }
@@ -770,6 +770,8 @@ pub struct Actions {
     rx: Mutex<mpsc::Receiver<Pending>>,
     queue: VecDeque<Pending>,
     job: Option<Job>,
+    /// A window shot taken while a map loads, so the loading screen itself can be checked.
+    side: Option<Job>,
     quit_at: Option<Instant>,
     pub last_ui: Option<String>,
     pub report: Option<Report>,
@@ -810,7 +812,7 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -2640,9 +2642,19 @@ pub fn run_actions(world: &mut World) {
             world.resource_mut::<Actions>().queue.push_back(p);
         }
     }
+    if let Some(job) = world.resource_mut::<Actions>().side.take() {
+        let left = poll_job(world, job);
+        world.resource_mut::<Actions>().side = left;
+    }
     if let Some(job) = world.resource_mut::<Actions>().job.take() {
         let left = poll_job(world, job);
+        let loading = matches!(left, Some(Job::Reopen { .. }));
         world.resource_mut::<Actions>().job = left;
+        if loading && world.resource::<Actions>().side.is_none() && matches!(world.resource::<Actions>().queue.front().map(|p| &p.action), Some(Action::WindowShot { .. })) {
+            let p = world.resource_mut::<Actions>().queue.pop_front().unwrap();
+            let side = execute(world, p);
+            world.resource_mut::<Actions>().side = side;
+        }
         if world.resource::<Actions>().job.is_some() {
             return;
         }

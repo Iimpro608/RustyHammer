@@ -9,7 +9,7 @@ shift 2
 PY=${PY:-python}
 C=$(dirname "$0")
 CHECKS=${*:-"ux_menus.py ux_handles.py ux_cosmetic.py ux_windows.py ux_scale.py ux_more.py ux_simple.py ux_hidden.py"}
-PORT=27760
+PORT=${UX_PORT:-27760}
 fails=0
 for sc in 1.0 1.5; do
   for t in $CHECKS; do

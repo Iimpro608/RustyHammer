@@ -167,6 +167,31 @@ pub struct Doc {
     solids: BTreeMap<u64, SolidSlot>,
     /// Byte offset of the world block's closing brace, where added world brushes go.
     world_close: Option<usize>,
+    /// Size and time of `path` on disk when it was read or last written here; None when not known.
+    pub disk: Option<Stamp>,
+}
+
+/// Size and modification time of a file.
+pub type Stamp = (u64, std::time::SystemTime);
+
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+impl Doc {
+    /// Refuses to write over `path` when another program (Hammer, a second editor) changed it since it was
+    /// read or written here: its changes would be lost without a word.
+    pub fn check_disk(&self) -> Result<(), String> {
+        let Some(was) = self.disk else { return Ok(()) };
+        match stamp(&self.path) {
+            Some(now) if now != was => Err(format!(
+                "{} изменили снаружи (Hammer или другой редактор) после того, как он открыт здесь. Сохранение отменено, чтобы не стереть те правки: откройте файл заново или сохраните копию в новый файл",
+                self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Top-level blocks as byte ranges: (name, range including the trailing line break). Gaps are not returned.
@@ -363,7 +388,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, disk: None })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -691,7 +716,8 @@ impl Doc {
 
     /// After a successful save the written text is the new original.
     pub fn rebase(&mut self, text: String) -> Result<(), String> {
-        let fresh = Doc::from_text(self.path.clone(), text)?;
+        let mut fresh = Doc::from_text(self.path.clone(), text)?;
+        fresh.disk = self.disk;
         *self = fresh;
         Ok(())
     }

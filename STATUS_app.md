@@ -18,3 +18,11 @@ Native file dialogs, taskbar icon in a visible window, GitHub link click, launch
 
 ## Not merged into main
 Merge needs the regression scripts in `wfedit/scripts/checks/` run afterwards.
+
+## Update 06:41: batch 3 is done
+Commit 63221b0 is the final batch 3 code: it compiles, 40 tests pass (per the branch author). Explain-in-place: the status line shows a lock icon, the reason and a fix button; control/MCP `explain {at:[x,y]}`. Untested: a tool-texture brush.
+
+What cannot be selected and why:
+1. Hidden with H (editor.rs:579). 2. Layer switched off (main.rs:863). 3. «Только мои правки» on. 4. Past the foliage limit. 5. Something nearer in front; clicking again steps to the next. 6. Box selection takes only visible things whose origin is inside the frame, never brushes (ui.rs:955).
+7. Displacements: never selectable or editable (brushes.rs:405, 1162). 8. Brushes with tools/ on every side (scene.rs:348, brushes.rs:412). 9. Brushes hidden with brush «hide». 10. A brush with a displacement or the ground more than 1 unit in front (brushes.rs:1561). 11. A brush entity has no marker of its own. 12. Undo of a brush whose owning entity left the file after a save is refused (editor.rs:503).
+Inconsistency, not fixed: with «Браши мира» or «Вода» off, brushes are invisible but still selectable (`brushes::click`, `Brushes::ray` ignore `layers_off`).

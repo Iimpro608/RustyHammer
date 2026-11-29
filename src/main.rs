@@ -26,6 +26,7 @@ mod ground;
 mod hidden;
 mod env;
 mod eyes;
+mod foliage;
 mod listen;
 mod icons;
 mod input;
@@ -487,6 +488,7 @@ fn main() {
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);
+    foliage::add(&mut app);
     listen::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
@@ -753,7 +755,7 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
-    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new() });
+    world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(work::Finder::default());
@@ -761,6 +763,7 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(History::default());
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
+    editor::read_recorded(world);
     info_span!("load_spawn_all").in_scope(|| editor::spawn_all(world));
     info_span!("load_brushes").in_scope(|| brushes::install(world, brush_set));
     info_span!("load_terrain").in_scope(|| terrain::install(world, terrain));
@@ -903,9 +906,19 @@ fn check_autosave(world: &mut World) {
     world.insert_resource(Restore { file, age_min, states, solids });
 }
 
-fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
+fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>) {
     let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
     if was_ready {
+        // placing, deleting or opening another map changes which models are on it
+        let now = world.get_resource::<editor::Editor>().map(|e| (e.revision, e.doc.path.clone()));
+        if now.is_some() && *seen != now {
+            let first = seen.is_none();
+            *seen = now;
+            if !first {
+                let models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+                world.resource_mut::<Catalog>().refresh_on_map(&models);
+            }
+        }
         let idle = world.resource::<Catalog>().tag_state == catalog::TagState::Idle;
         if idle {
             if let Some(vfs) = world.get_resource::<assets::Lib>().map(|l| l.vfs.clone()) {
@@ -916,8 +929,10 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>) {
         }
         return;
     }
-    let map_models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
-    world.resource_mut::<Catalog>().poll_export(&map_models);
+    if world.resource::<Catalog>().export_done() {
+        let map_models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+        world.resource_mut::<Catalog>().poll_export(&map_models);
+    }
     if world.resource::<Catalog>().ready() {
         *logged = None;
         editor::relayer(world);

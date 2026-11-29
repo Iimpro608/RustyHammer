@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
 
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, WARN};
-use super::{NumEdit, Tab, UiState, light_reach};
+use super::{NumEdit, Tab, Tool, UiState, light_reach};
 use crate::actions::{Action, Actions, TfItem};
 use crate::assets::Lib;
 use crate::catalog::Catalog;
@@ -123,6 +123,10 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
 }
 
 fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
+    // with a brush or a ruler in hand a click does not pick, so «щелчок по вещи» would mislead
+    if !matches!(u.tool, Tool::Select | Tool::Rotate) {
+        return;
+    }
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());

@@ -18,6 +18,7 @@ pub enum Cmd {
     ToolPlace,
     ToolLight,
     ToolScatter,
+    ToolFoliage,
     ToolErase,
     ToolMeasure,
     ToolFigure,
@@ -55,6 +56,10 @@ pub enum Cmd {
     TerrainView,
     Sky,
     LitGame,
+    GroupThings,
+    GroupBuild,
+    GroupGround,
+    GroupLight,
     Legend,
     Settings,
     Help,
@@ -143,6 +148,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolPlace, id: "tool.place", label: "Поставить вещь из каталога", words: "добавить новая модель place entity", icon: Icon::Place, need: Need::Always, keys: &[k(K::KeyT)], hammer: Some(&[shift(K::KeyE)]) },
     Def { cmd: Cmd::ToolLight, id: "tool.light", label: "Поставить свет", words: "лампа источник light", icon: Icon::Light, need: Need::Map, keys: &[k(K::KeyL)], hammer: None },
     Def { cmd: Cmd::ToolScatter, id: "tool.scatter", label: "Кисть «Рассыпать»", words: "раскидать трава деревья лес scatter", icon: Icon::Scatter, need: Need::Map, keys: &[k(K::KeyB)], hammer: None },
+    Def { cmd: Cmd::ToolFoliage, id: "tool.foliage", label: "Кисть «Растения»", words: "растительность лес деревья кусты трава камни foliage", icon: Icon::Scatter, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolErase, id: "tool.erase", label: "Кисть «Стереть»", words: "ластик убрать erase", icon: Icon::Erase, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolMeasure, id: "tool.measure", label: "Линейка", words: "расстояние измерить метры measure", icon: Icon::Measure, need: Need::Map, keys: &[k(K::KeyR)], hammer: None },
     Def { cmd: Cmd::ToolFigure, id: "tool.figure", label: "Фигура игрока", words: "рост человек масштаб", icon: Icon::Figure, need: Need::Map, keys: &[k(K::KeyP)], hammer: None },
@@ -179,6 +185,10 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::TerrainView, id: "view.terrain", label: "Показать рельеф", words: "рельеф земля смещение displacement terrain участки", icon: Icon::ViewTerrain, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Night, id: "view.night", label: "Ночь", words: "темнота луна night", icon: Icon::Night, need: Need::Map, keys: &[k(K::KeyN)], hammer: None },
     Def { cmd: Cmd::Sky, id: "view.sky", label: "Небо карты", words: "skybox", icon: Icon::Sky, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GroupThings, id: "group.things", label: "Инструменты «Вещи»", words: "группа вещи поставить вращать рассыпать стереть линейка", icon: Icon::GroupThings, need: Need::Always, keys: &[k(K::Digit1)], hammer: None },
+    Def { cmd: Cmd::GroupBuild, id: "group.build", label: "Инструменты «Строить»", words: "группа строить стены комнаты грани", icon: Icon::GroupBuild, need: Need::Always, keys: &[k(K::Digit2)], hammer: None },
+    Def { cmd: Cmd::GroupGround, id: "group.ground", label: "Инструменты «Земля»", words: "группа земля рельеф вода", icon: Icon::GroupGround, need: Need::Always, keys: &[k(K::Digit3)], hammer: None },
+    Def { cmd: Cmd::GroupLight, id: "group.light", label: "Инструменты «Свет»", words: "группа свет источник игра глаза звук", icon: Icon::GroupLight, need: Need::Always, keys: &[k(K::Digit4)], hammer: None },
     Def { cmd: Cmd::LitGame, id: "view.lit_game", label: "Свет как в игре", words: "освещение тени луна лампы lighting", icon: Icon::EntLight, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Legend, id: "view.legend", label: "Легенда значков", words: "значки что это", icon: Icon::Legend, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::Settings, id: "view.settings", label: "Настройки", words: "параметры кадры мышь settings", icon: Icon::Settings, need: Need::Always, keys: &[ctrl(K::Comma)], hammer: None },
@@ -387,10 +397,15 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
     (ready, sel.ids.len(), props)
 }
 
+/// The verbs that also work on a brush selection.
+pub fn brush_verb(c: Cmd) -> bool {
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground)
+}
+
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.
 pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     let (ready, sel, props) = counts(world);
-    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground) {
+    if sel == 0 && brush_verb(c) {
         let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
         return (ready, brushes, props);
     }

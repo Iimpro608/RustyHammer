@@ -118,9 +118,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolFigure => u.tool = Tool::Figure,
         Cmd::ToolFaces => u.tool = Tool::Faces,
         Cmd::ToolTerrain => u.tool = Tool::Terrain,
-        Cmd::ToolScatter | Cmd::ToolPlace => {
+        Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
+            } else if c == Cmd::ToolFoliage {
+                u.tool = Tool::Foliage;
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;
@@ -155,6 +157,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.browser.focus_search = true;
         }
         Cmd::Tour => u.extra.tour = Some(0),
+        Cmd::GroupThings => u.tg.req = Some(super::toolgroups::Group::Things),
+        Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
+        Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
+        Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
@@ -1443,10 +1449,10 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             };
             line(ui, 0, "Начало: карта как открыта", 0, true);
             for (i, g) in h.undo.iter().enumerate() {
-                line(ui, i + 1, &g.label, g.changes.len(), true);
+                line(ui, i + 1, &g.label, g.changes.len() + g.solids.len(), true);
             }
             for (i, g) in h.redo.iter().rev().enumerate() {
-                line(ui, now + i + 1, &g.label, g.changes.len(), false);
+                line(ui, now + i + 1, &g.label, g.changes.len() + g.solids.len(), false);
             }
         });
         ui.separator();
@@ -1583,7 +1589,8 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
     let (sel_n, props) = (cx.sel.ids.len(), cx.sel.ids.iter().filter(|id| cx.ed.doc.get(**id).and_then(scene::prop_model).is_some()).count());
     let mut items: Vec<(i32, PalItem, String, String, bool)> = Vec::new();
     for d in cmds::DEFS {
-        let ok = cmds::enabled(d.cmd, ready, sel_n, props);
+        let n = if sel_n == 0 && cmds::brush_verb(d.cmd) { cx.brush.map_or(0, |b| b.count) } else { sel_n };
+        let ok = cmds::enabled(d.cmd, ready, n, props);
         let sc = if q.is_empty() { Some(0) } else { score(&q, d.label, d.words) };
         if let Some(s) = sc {
             items.push((s + if ok { 1 } else { -5 }, PalItem::Cmd(d.cmd), d.label.to_string(), cmds::keys_text(d.cmd, cx.settings), ok));

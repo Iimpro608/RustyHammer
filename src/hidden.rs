@@ -32,6 +32,18 @@ pub struct HideSteps {
     pub seq: u64,
 }
 
+impl HideSteps {
+    /// The `n` oldest undo steps are gone: hides sitting among them go too, the rest move down.
+    pub fn forget_oldest(&mut self, n: usize) {
+        for v in [&mut self.list, &mut self.redo] {
+            v.retain(|s| s.undo_len >= n);
+            for s in v.iter_mut() {
+                s.undo_len -= n;
+            }
+        }
+    }
+}
+
 /// What a hide is about to take, read before it runs: the brush selection is cleared by it.
 pub struct Pending {
     ents: Vec<u64>,

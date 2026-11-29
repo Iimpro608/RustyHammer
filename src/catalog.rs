@@ -91,6 +91,9 @@ pub struct Catalog {
     pub favorites: BTreeSet<String>,
     pub recent: Vec<String>,
     pub thumbs: HashMap<String, ThumbState>,
+    /// The driver tick each ready thumbnail was last asked for, for [`THUMB_KEEP`].
+    thumb_used: HashMap<String, u64>,
+    thumb_tick: u64,
     queue: VecDeque<String>,
     loading: HashSet<String>,
     attempts: HashMap<String, u32>,
@@ -157,6 +160,7 @@ struct Slot {
 }
 
 pub const THUMB: u32 = 96;
+pub const THUMB_KEEP: usize = 1200;
 const SLOTS: usize = 8;
 
 /// Name for per-copy cache files: the map name plus a hash of the file's full path, so a test copy
@@ -228,6 +232,8 @@ impl Catalog {
             favorites: BTreeSet::new(),
             recent: Vec::new(),
             thumbs: HashMap::new(),
+            thumb_used: HashMap::new(),
+            thumb_tick: 0,
             queue: VecDeque::new(),
             loading: HashSet::new(),
             attempts: HashMap::new(),
@@ -546,13 +552,50 @@ impl Catalog {
     /// Asks for a thumbnail; returns it when it is ready.
     pub fn thumb(&mut self, path: &str) -> Option<Handle<Image>> {
         match self.thumbs.get(path) {
-            Some(ThumbState::Ready(h)) => Some(h.clone()),
+            Some(ThumbState::Ready(h)) => {
+                match self.thumb_used.get_mut(path) {
+                    Some(t) => *t = self.thumb_tick,
+                    None => {
+                        self.thumb_used.insert(path.to_string(), self.thumb_tick);
+                    }
+                }
+                Some(h.clone())
+            }
             Some(_) => None,
             None => {
                 self.thumbs.insert(path.to_string(), ThumbState::Waiting);
                 self.queue.push_back(path.to_string());
                 None
             }
+        }
+    }
+
+    /// Over [`THUMB_KEEP`] ready thumbnails the ones not asked for longest are let go (36 KB each on the
+    /// GPU, and the browser registers every ready one with egui each frame); they come back from the disk
+    /// cache when shown again.
+    fn forget_thumbs(&mut self) {
+        self.thumb_tick += 1;
+        if self.thumb_tick % 120 != 0 {
+            return;
+        }
+        // one that just arrived counts as asked for now
+        let tick = self.thumb_tick;
+        for (p, s) in &self.thumbs {
+            if matches!(s, ThumbState::Ready(_)) && !self.thumb_used.contains_key(p) {
+                self.thumb_used.insert(p.clone(), tick);
+            }
+        }
+        let ready: Vec<(&String, u64)> = self.thumbs.iter().filter(|(_, s)| matches!(s, ThumbState::Ready(_))).map(|(p, _)| (p, self.thumb_used[p])).collect();
+        if ready.len() <= THUMB_KEEP {
+            return;
+        }
+        let recent = self.thumb_tick.saturating_sub(120);
+        let mut old: Vec<(String, u64)> = ready.iter().filter(|(_, t)| *t < recent).map(|(p, t)| ((*p).clone(), *t)).collect();
+        old.sort_by_key(|x| x.1);
+        let n = (ready.len() - THUMB_KEEP * 3 / 4).min(old.len());
+        for (p, _) in old.into_iter().take(n) {
+            self.thumbs.remove(&p);
+            self.thumb_used.remove(&p);
         }
     }
 
@@ -588,6 +631,10 @@ pub fn thumb_driver(world: &mut World) {
     if !world.contains_resource::<Catalog>() || !world.contains_resource::<Lib>() {
         return;
     }
+    world.resource_mut::<Catalog>().forget_thumbs();
+    if world.resource::<Catalog>().thumb_tick % 120 == 60 {
+        world.resource_mut::<Lib>().drop_loose();
+    }
     // finished background loads
     let batches: Vec<(Vec<String>, AssetBatch)> = {
         let cat = world.resource::<Catalog>();
@@ -598,7 +645,7 @@ pub fn thumb_driver(world: &mut World) {
             world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
                 world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                     let mut mats = world.resource_mut::<Assets<WfMaterial>>();
-                    lib.upload(batch, &mut images, &mut meshes, &mut mats);
+                    lib.upload_loose(batch, &mut images, &mut meshes, &mut mats);
                 })
             })
         });

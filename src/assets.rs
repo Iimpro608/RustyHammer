@@ -28,6 +28,10 @@ pub struct Lib {
     pub white: Handle<Image>,
     /// Plain colour materials for entity markers, by RGB.
     pub stats: scene::Stats,
+    /// Textures and materials first loaded for catalogue thumbnails; [`Lib::drop_loose`] lets them go
+    /// once nothing else holds them.
+    loose_tex: HashSet<String>,
+    loose_mats: HashSet<String>,
 }
 
 fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
@@ -73,6 +77,8 @@ impl Lib {
             checker,
             white,
             stats: scene::Stats::default(),
+            loose_tex: HashSet::new(),
+            loose_mats: HashSet::new(),
         };
         let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false };
         let h = lib.make_mat(&missing, mats);
@@ -97,6 +103,37 @@ impl Lib {
 
     pub fn have_tex(&self) -> HashSet<String> {
         self.tex.keys().cloned().collect()
+    }
+
+    /// [`Lib::upload`] for thumbnails: what it adds is let go again by [`Lib::drop_loose`].
+    pub fn upload_loose(&mut self, batch: AssetBatch, images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) {
+        for p in batch.textures.iter().map(|t| &t.0).filter(|p| !self.tex.contains_key(*p)) {
+            self.loose_tex.insert(p.clone());
+        }
+        for n in batch.materials.iter().map(|m| &m.0).filter(|n| !self.mats.contains_key(*n)) {
+            self.loose_mats.insert(n.clone());
+        }
+        self.upload(batch, images, meshes, mats);
+    }
+
+    /// Thumbnail-only materials, then textures, that no model, mesh or material holds any more. Paging
+    /// through the whole catalogue otherwise keeps every texture it ever drew (over 1 GB of video memory).
+    /// A material lets its textures go a frame after it is dropped, so they leave on a later call.
+    pub fn drop_loose(&mut self) -> (usize, usize) {
+        fn alone<A: Asset>(h: &Handle<A>) -> bool {
+            matches!(h, Handle::Strong(a) if Arc::strong_count(a) == 1)
+        }
+        let mats: Vec<String> = self.loose_mats.iter().filter(|n| self.mats.get(*n).is_none_or(alone)).cloned().collect();
+        for n in &mats {
+            self.mats.remove(n);
+            self.loose_mats.remove(n);
+        }
+        let tex: Vec<String> = self.loose_tex.iter().filter(|p| self.tex.get(*p).is_none_or(alone)).cloned().collect();
+        for p in &tex {
+            self.tex.remove(p);
+            self.loose_tex.remove(p);
+        }
+        (mats.len(), tex.len())
     }
 
     pub fn upload(&mut self, batch: AssetBatch, images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) {

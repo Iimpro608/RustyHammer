@@ -161,6 +161,8 @@ fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
         if b.job.as_ref().is_some_and(|j| j.running()) {
             b.show_job = true;
         } else {
+            // the last result would stay behind the dialog with its title showing over it
+            b.show_job = false;
             b.dialog = true;
             b.plan = None;
             if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "compile", "op": "plan"})) {
@@ -509,7 +511,7 @@ fn status_json(b: &BuildUi) -> Value {
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
         })
     });
-    json!({"dialog": b.dialog, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
+    json!({"dialog": b.dialog, "job_window": b.show_job, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
 }
 
 /// `{"cmd":"compile","op":…}`: plan (estimates per mode), start (mode, box/around/radius, spawn, install, launch),

@@ -123,6 +123,7 @@ try:
     st = e.call(cmd='compile', op='status')
     check(st['install'] is False and st['launch'] is False, 'into the game is off again for the next build')
     check(plan.get('install_exists') is True, 'the dialog knows a map lies there already')
+    check(st.get('job_window') is False, 'the window of the last build closed when the dialog opened again')
     e.click('build:mode:full')
     e.click('build:install', frames=4)
     e.click('build:gentle', frames=4)

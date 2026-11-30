@@ -4,16 +4,20 @@
 A set takes the map's models, else this install's catalogue by kind tag (project folder, then the pack with
 most fitting models, topped up from the next), else `stock.rs` (wf-assets). The card says where the models
 came from; an empty set says why and opens the catalogue on its kind. `scripts/checks/foliage_newmap.py`
-passes at 1.0 and 1.5 (no grey tile, stroke on the ground by box bottom, Ctrl+Z byte-exact, «Лес с опушкой»
-175 laid on the ground, reopen) except the draft build: vbsp exits 1 on every new map, «Skybox vtf files for
-skybox/sky_borealis01 (sky_day02_09) weren't compiled with the same size texture» — newmap/build side.
-The grey-tile path (reason + «Выбрать в каталоге») was never reached in a run: catalogue or stock filled all.
+passes at 1.0 and 1.5: no grey tile, stroke on the ground by box bottom, Ctrl+Z byte-exact, «Лес с опушкой»
+175 laid on the ground, reopen, draft build exit 0 (with vbsp++ found at RustyHammer/toolsplusplus).
+Empty sets: scripts/checks/foliage_empty.py (--gmod on an empty folder): one warning line above the tiles
+names the empty sets and why, «Выбрать в каталоге» opens the catalogue on the kind; seen at 1.0 and 1.5.
 
 ## Baked view against the game (327c074, aa4e56d)
 Models: plain per-vertex float light (no lightmap toe), lit at origin + illumposition, black when that is in
 solid. The black table in hamlet_house_in (oc_table_v1, angles 0 180 90) stays faintly lit in the editor: its
 lighting origin is in an open leaf (7292, cluster 3270), its material is plain VertexLitGeneric. Cause open.
-mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued further.
+In the game (sv_cheats 1): `setpos -770 -10776 34.2; setang 1.6 -148.7 0` (hamlet_house_in), the table is at
+-880 -10890 -6. `mat_fullbright 1` — still black means the material/texture, lit means the light; then
+`r_drawlightinfo 1` and `r_drawlightcache 1` show what light the prop gets at its lighting origin.
+mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued further. In the game:
+`setpos 9537 9190 -21; setang -3.2 98.1 0`, `mat_fullbright 1` against `0` and `r_drawlightinfo 1` on the brightest prop.
 
 ## Light tool for new maps (b4ac5c7): `scripts/checks/lamp_newmap.py`, 1.0 and 1.5.
 ## Perf, fast light «высокое» (measured, window visible, focused, not occluded; scripts/checks/perf_light.py)

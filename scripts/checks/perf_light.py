@@ -72,14 +72,20 @@ def main():
         shots = {s['name']: s for s in json.load(open(SHOTS, encoding='utf-8'))}
         r.mode(1)
         r.settle()
-        for q in (3, 0):
+        for q in [int(x) for x in (os.environ.get('WF_QUALITIES') or '3,0').split(',')]:
             r.quality(q)
             r.settle()
             for name in PLACES:
                 s = shots[name]
                 out.append(measure(e, f'{name} q{q}', dict(pos=s['position'], ang=s['angles'][:2])))
     finally:
-        e.stop() if hasattr(e, 'stop') else None
+        # a clean exit, so a --features trace build writes its trace file
+        e.try_call(cmd='quit')
+        try:
+            e.proc.wait(60)
+        except subprocess.TimeoutExpired:
+            pass
+        e.stop()
         json.dump(out, open(sb8lib.W + '/perf_light.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
 
 

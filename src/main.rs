@@ -66,6 +66,7 @@ mod disp_new;
 mod paint;
 mod autopaint;
 mod shapes;
+mod sky3d;
 mod trail;
 mod texture;
 mod idle;
@@ -513,6 +514,7 @@ fn main() {
     foliage::add(&mut app);
     listen::add(&mut app);
     world::add(&mut app);
+    sky3d::add(&mut app);
     zones::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);

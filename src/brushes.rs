@@ -621,7 +621,8 @@ impl Brushes {
         self.ctx.sizes.keys().filter(|n| !n.starts_with("tools/")).cloned().collect()
     }
 
-    fn faces(&self, id: u64) -> Option<&Vec<(ChunkKey, Acc)>> {
+    /// A brush's faces as they are drawn now, by chunk.
+    pub fn faces(&self, id: u64) -> Option<&Vec<(ChunkKey, Acc)>> {
         self.info.get(&id)?.cur.as_ref().or_else(|| self.orig.get(&id))
     }
 

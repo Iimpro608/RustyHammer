@@ -241,12 +241,19 @@ try:
     # «Тропа»: paints too, so only the shape and the shading are this check's business
     tool('path')
     n0 = undo_n(e)
-    for p in (off(-500, -120), off(0, 40), off(500, 140)):
+    route = (off(-500, -120), off(0, 40), off(500, 140))
+    # only power-3 squares go finer; Widows Field is already power 4 here
+    coarse = [p for p in T.Terrain(VMF).patches if p.power == 3 and p.x0 <= route[-1][0] + 200 and p.x1 >= route[0][0] - 200
+              and p.y0 <= route[-1][1] + 200 and p.y1 >= route[0][1] - 200]
+    for p in route:
         click_at(scr(p))
     click(e, 'path:apply', frames=8)
     one_step('Тропа', n0)
     rep = e.call(cmd='disp', op='path') or {}
-    check((rep.get('refined') or 0) > 0 and 'точнее' in (rep.get('note') or ''), f'Тропа: the squares under it went finer, and the card says so ({rep.get("refined")}, {rep.get("note")!r})')
+    if coarse:
+        check((rep.get('refined') or 0) > 0 and 'точнее' in (rep.get('note') or ''), f'Тропа: the squares under it went finer, and the card says so ({rep.get("refined")}, {rep.get("note")!r})')
+    else:
+        check(not rep.get('refined') and 'точнее' not in (rep.get('note') or ''), f'Тропа: the squares under it are fine already and stay so, the card says nothing of it ({rep.get("refined")}, {rep.get("note")!r})')
     measure('Тропа', paints=True)
     before = faces(VMF)
     scr = map_screen()

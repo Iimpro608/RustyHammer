@@ -271,9 +271,30 @@ pub struct Populate {
     /// Set after «Применить»: how many were laid, or why not.
     pub applied: Option<usize>,
     pub refused: Option<String>,
+    laying: Option<Laying>,
 }
 
+/// An applied plan being laid a portion a frame, all of it one undo step.
+struct Laying {
+    queue: std::collections::VecDeque<(u64, crate::doc::Ent)>,
+    total: usize,
+    done: usize,
+    stroke: u64,
+    /// The map revision the last portion left; anything else changing the map stops the laying.
+    rev: u64,
+}
+
+/// Main-thread time a frame may spend laying, and at most this many things a frame: each new thing also
+/// costs its spawn in the scene later in the frame (about 0.2 ms), which the timer here does not see.
+const LAY_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+const LAY_CHUNK: usize = 48;
+const LAY_PER_FRAME: usize = 96;
+
 impl Populate {
+    pub fn laying(&self) -> Option<(usize, usize)> {
+        self.laying.as_ref().map(|l| (l.done, l.total))
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -283,7 +304,7 @@ impl Populate {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<Populate>().add_systems(Update, (poll, preview).after(crate::actions::run_actions));
+    app.init_resource::<Populate>().add_systems(Update, (poll, lay, preview).after(crate::actions::run_actions));
 }
 
 // ------------------------------------------------------------------------------------------ ground
@@ -775,6 +796,9 @@ fn outline(ed: &Editor, lo: Vec2, hi: Vec2, top: f32, bottom: f32) -> Vec<Vec3> 
 
 /// Starts a plan on its own thread; a running one is dropped.
 pub fn start(world: &mut World, spec: Spec) -> ActionResult {
+    if world.resource::<Populate>().laying.is_some() {
+        return Err("ещё кладу прошлый план".into());
+    }
     if !(spec.density > 0.0 && spec.density <= 5.0) {
         return Err("density must be above 0 and at most 5".into());
     }
@@ -917,6 +941,9 @@ fn room(world: &World) -> (usize, usize, usize) {
 }
 
 pub fn apply(world: &mut World) -> ActionResult {
+    if world.resource::<Populate>().laying.is_some() {
+        return Err("ещё кладу прошлый план".into());
+    }
     let rev = world.resource::<Editor>().revision;
     let taken = world.resource_mut::<Populate>().ready.take();
     let Some(r) = taken else {
@@ -950,12 +977,54 @@ pub fn apply(world: &mut World) -> ActionResult {
         let id = world.resource_mut::<Editor>().doc.alloc_id();
         states.push((id, Some(e)));
     }
-    let placed = editor::apply_stroke(world, "Заселить", states, None)?;
-    let n = placed.len();
+    let n = states.len();
+    let rev = world.resource::<Editor>().revision;
+    let queue = states.into_iter().filter_map(|(id, e)| e.map(|e| (id, e))).collect();
     let mut st = world.resource_mut::<Populate>();
-    st.applied = Some(n);
+    st.laying = Some(Laying { queue, total: n, done: 0, stroke: crate::tools::seed_now() | 1, rev });
+    st.applied = None;
     st.refused = None;
-    Ok(json!({"placed": n, "static_props": have + statics, "static_limit": limit}))
+    Ok(json!({"laying": n, "static_props": have + statics, "static_limit": limit}))
+}
+
+/// Lays the queue in portions so a big plan never stops the window; the portions join one undo step.
+fn lay(world: &mut World) {
+    let Some(mut l) = world.resource_mut::<Populate>().laying.take() else { return };
+    if world.resource::<Editor>().revision != l.rev {
+        let why = format!(
+            "прервано: карта изменилась, пока клал. Положено {} из {}; Ctrl+Z уберёт положенное одним шагом",
+            l.done, l.total
+        );
+        crate::wlog!("заселить: {why}");
+        let mut st = world.resource_mut::<Populate>();
+        st.refused = Some(why);
+        st.applied = Some(l.done);
+        return;
+    }
+    let t0 = Instant::now();
+    let mut this_frame = 0;
+    while !l.queue.is_empty() && t0.elapsed() < LAY_BUDGET && this_frame < LAY_PER_FRAME {
+        let k = l.queue.len().min(LAY_CHUNK).min(LAY_PER_FRAME - this_frame);
+        this_frame += k;
+        let part: Vec<(u64, Option<crate::doc::Ent>)> = l.queue.drain(..k).map(|(id, e)| (id, Some(e))).collect();
+        match editor::apply_stroke(world, "Заселить", part, Some(l.stroke)) {
+            Ok(ids) => l.done += ids.len(),
+            Err(e) => {
+                let mut st = world.resource_mut::<Populate>();
+                st.refused = Some(format!("не положено: {e}. Положено {} из {}", l.done, l.total));
+                st.applied = Some(l.done);
+                return;
+            }
+        }
+    }
+    l.rev = world.resource::<Editor>().revision;
+    let mut st = world.resource_mut::<Populate>();
+    if l.queue.is_empty() {
+        crate::wlog!("заселить: положено {}", l.done);
+        st.applied = Some(l.done);
+    } else {
+        st.laying = Some(l);
+    }
 }
 
 pub fn status(world: &World) -> Value {
@@ -967,7 +1036,8 @@ pub fn summary(world: &World, items: bool) -> Value {
     let st = world.resource::<Populate>();
     let (have, limit, room) = room(world);
     let mut v = json!({
-        "state": if st.busy() { "planning" } else if st.ready.is_some() { "ready" } else { "idle" },
+        "state": if st.laying.is_some() { "laying" } else if st.busy() { "planning" } else if st.ready.is_some() { "ready" } else { "idle" },
+        "laid": st.laying().map(|l| json!([l.0, l.1])),
         "progress": st.progress(),
         "applied": st.applied,
         "refused": st.refused,

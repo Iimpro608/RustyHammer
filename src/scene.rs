@@ -142,6 +142,8 @@ pub struct ModelInfo {
     pub min: Vec3,
     pub max: Vec3,
     pub tris: usize,
+    /// Levels of detail in the VTX (1: the model has none).
+    pub lods: usize,
     pub error: Option<String>,
 }
 
@@ -792,7 +794,7 @@ pub fn build_assets(
                     lo = Vec3::ZERO;
                     hi = Vec3::ZERO;
                 }
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, error: None };
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, error: None };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -810,6 +812,7 @@ pub fn build_assets(
                     min: Vec3::new(-24.0, 0.0, -24.0),
                     max: Vec3::new(24.0, 48.0, 24.0),
                     tris: 12,
+                    lods: 1,
                     error: Some(msg.clone()),
                 };
                 (path, ModelEntry { parts: vec![(cube, vec![MISSING_MODEL_MAT.to_string()])], info, bvh }, Some(msg))

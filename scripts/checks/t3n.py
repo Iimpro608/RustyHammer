@@ -50,7 +50,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
     u0 = e.call(cmd='status')['undo']
     e.call(cmd='camera', pos=[(X0 + X1) / 2, (Y0 + Y1) / 2, 1900], ang=[89, 90])
     e.settle(16)
@@ -102,7 +102,14 @@ try:
     check(tn.get('overlap') == [[X1, Y0, X1 + 256, Y1]], f'the part over the ground is shown: {tn.get("overlap")}')
     check(e.rect('terrain_new:overlap') is not None, 'the line about it shows')
     tn = release()
-    check(tn['drawing'] and tn['last'] == 'здесь уже есть земля — лепите её кистью', f'refused: {tn["last"]}')
+    ask = tn.get('ask') or {}
+    check(tn['drawing'] and ask.get('rect') == [X0, Y0, X1 + 256, Y1] and ask.get('partly_empty'), f'asked whether to replace, part of it over the hole: {ask}')
+    check(e.rect('terrain_new:ask') and e.rect('terrain_new:replace') and e.rect('terrain_new:partly_empty'), 'the question, its button and the line about the empty part show')
+    check(tn.get('overlap') == [[X1, Y0, X1 + 256, Y1]], f'the red part stays drawn while asking: {tn.get("overlap")}')
+    print(e.shot('ask'))
+    e.key('Escape', frames=6)
+    tn = e.ui()['terrain_new']
+    check(tn['drawing'] and tn.get('ask') is None and e.rect('terrain_new:ask') is None, f'Esc answers «no» and keeps the drawing on: {tn}')
     check(e.call(cmd='status')['undo'] == u0, 'nothing was made')
     b_ = aim(X1 + 4, Y1 + 4, 1, -1)
     print('aimed', at(*a_), at(*b_))

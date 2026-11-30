@@ -26,8 +26,17 @@ pub struct Pointer {
 pub enum Step {
     /// Cursor to this window position (logical pixels).
     Move([f32; 2]),
-    /// Cursor along a straight line in this many frames.
-    Drag { to: [f32; 2], frames: u32 },
+    /// Cursor along a straight line in this many frames, or over `ms` of wall time: a hand moves at
+    /// the same speed whatever the frame rate.
+    Drag {
+        to: [f32; 2],
+        #[serde(default)]
+        frames: u32,
+        #[serde(default)]
+        ms: u32,
+    },
+    #[serde(skip)]
+    Glide { from: Vec2, to: Vec2, start: std::time::Instant, ms: u32 },
     Press(String),
     Release(String),
     /// Press and release.
@@ -46,6 +55,8 @@ pub enum Step {
     Raw([f32; 2]),
     Leave,
     Wait(u32),
+    /// Nothing for this many milliseconds of wall time, however many frames pass.
+    Sleep(u32),
     /// A file dragged over the window from Explorer, then let go (`drop`) or taken away (`drop_cancel`).
     DragFile(String),
     Drop(String),
@@ -58,6 +69,7 @@ pub enum Step {
 pub struct Script {
     steps: VecDeque<Step>,
     wait: u32,
+    until: Option<std::time::Instant>,
     pub sent: u64,
 }
 
@@ -69,7 +81,7 @@ impl Script {
     }
 
     pub fn pending(&self) -> usize {
-        self.steps.len() + (self.wait > 0) as usize
+        self.steps.len() + (self.wait > 0 || self.until.is_some()) as usize
     }
 }
 
@@ -178,6 +190,12 @@ fn feed(
         s.wait -= 1;
         return;
     }
+    if let Some(t) = s.until {
+        if std::time::Instant::now() < t {
+            return;
+        }
+        s.until = None;
+    }
     let Ok(window) = win.single() else { return };
     let Some(step) = s.steps.pop_front() else { return };
     s.sent += 1;
@@ -205,13 +223,25 @@ fn feed(
     };
     match step {
         Step::Move(to) => mv(Vec2::from_array(to), &mut p, &mut ev),
-        Step::Drag { to, frames } => {
+        Step::Drag { to, ms, .. } if ms > 0 => {
+            let to = Vec2::from_array(to);
+            let from = p.unwrap_or(to);
+            s.steps.push_front(Step::Glide { from, to, start: std::time::Instant::now(), ms });
+        }
+        Step::Drag { to, frames, .. } => {
             let to = Vec2::from_array(to);
             let from = p.unwrap_or(to);
             let n = frames.max(1);
             mv(from + (to - from) / n as f32, &mut p, &mut ev);
             if n > 1 {
-                s.steps.push_front(Step::Drag { to: to.to_array(), frames: n - 1 });
+                s.steps.push_front(Step::Drag { to: to.to_array(), frames: n - 1, ms: 0 });
+            }
+        }
+        Step::Glide { from, to, start, ms } => {
+            let f = (start.elapsed().as_secs_f32() * 1000.0 / ms as f32).min(1.0);
+            mv(from.lerp(to, f), &mut p, &mut ev);
+            if f < 1.0 {
+                s.steps.push_front(Step::Glide { from, to, start, ms });
             }
         }
         Step::Press(b) => {
@@ -265,6 +295,7 @@ fn feed(
             left.write(m);
         }
         Step::Wait(n) => s.wait = n,
+        Step::Sleep(ms) => s.until = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)),
         Step::DragFile(path) | Step::Drop(path) if path.is_empty() => {}
         Step::DragFile(path) => {
             let m = FileDragAndDrop::HoveredFile { window, path_buf: path.into() };

@@ -113,6 +113,23 @@ class Ed:
     def key(self, k, frames=4):
         self.inp({'key': k}, frames=frames)
 
+    def window(self):
+        """Window size in logical pixels. Not from the ui rects: a clipped scroll area reports rects below the window."""
+        if not hasattr(self, '_win'):
+            import struct
+            p = f'{SHOTS}/{self.tag}__size.png'
+            self.call(cmd='window_shot', path=p)
+            with open(p, 'rb') as f:
+                w, h = struct.unpack('>II', f.read(24)[16:24])
+            os.remove(p)
+            k = float(os.environ.get('TER_SCALE') or 1)
+            self._win = (w / k, h / k)
+        return self._win
+
+    def centre(self):
+        w, h = self.window()
+        return w / 2, h / 2
+
     def shot(self, name):
         p = f'{SHOTS}/{self.tag}_{name}.png'
         self.call(cmd='window_shot', path=p)

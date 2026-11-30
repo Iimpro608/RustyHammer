@@ -4,7 +4,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 import sb8lib
 from sb8lib import W, SB
 
-CHECKS = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/wfedit/scripts/checks'
+# the scripts of the checkout this runner lives in, so each worktree runs its own versions
+CHECKS = os.path.dirname(os.path.abspath(__file__)).replace('\\', '/')
 UXOVL = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/qa_1129/scripts/uxovl.py'
 PY = sys.executable
 GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
@@ -25,7 +26,7 @@ def fresh():
     shutil.copy2(GEN, W + '/edit/rp_widowsfield_a1.vmf')
     shutil.copy2(GEN, W + '/edit/.snapshot.vmf')
     open(W + '/edit/.snapshot.json', 'w').write('{\n "_solids": {},\n "_stale": []\n}')
-    shutil.copy2(SB + '/sb7/settings.json', W + '/settings.json')
+    shutil.copy2(CHECKS + '/fixtures/settings.json', W + '/settings.json')
     if os.path.exists(W + '/prefs.json'):
         os.remove(W + '/prefs.json')
     # a check that switched layers off must not leave them off for the next one
@@ -80,7 +81,7 @@ def main(names):
             code, out = run_py(prepared(name))
         elif name in OWN:
             fresh()
-            code, out = run_py(f'{SB}/{name}.py')
+            code, out = run_py(f'{CHECKS}/{name}.py')
         elif name == 'cx2':
             fresh()
             ed = sb8lib.Ed('chk_cx2a')

@@ -281,7 +281,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let hatch = eb < 0.0;
         let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
         var rgb = c.rgb * light * expo;
-        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5) {
+        // models are lit per vertex in float, with no lightmap byte and so no sRGB toe: plain product
+        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5 && tag == 0u) {
             rgb = c.rgb * ldr_lightmap(light * expo);
         }
         if (lights.ambient_color.g > 0.5) {

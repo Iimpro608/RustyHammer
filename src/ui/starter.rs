@@ -16,7 +16,7 @@ use crate::editor::{Editor, Selection};
 use crate::icons::{self, Icon};
 
 /// What «Новая карта» puts in besides ground and sky.
-const MADE: [&str; 4] = ["info_player_start", "light_environment", "env_fog_controller", "shadow_control"];
+pub(crate) const MADE: [&str; 5] = ["info_player_start", "light_environment", "env_sun", "env_fog_controller", "shadow_control"];
 
 #[derive(Default)]
 pub struct Starter {

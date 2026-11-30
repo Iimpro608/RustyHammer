@@ -6,6 +6,7 @@ usage: h5_site.py [scale]; leaves maps/h5_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h5_' + scale.replace('.', '')
@@ -123,7 +124,10 @@ try:
     ed.click('build:fence_h:48')
     drag((448, -320, 0), (704, -320, 0))
     fe = of('fence')
-    check(len(fe) == 1 and fe[0]['fence'] == 'rail' and fe[0]['brushes'] == 7, f'rail fence: 5 posts and 2 rails: {fe}')
+    # the ground starts rising at x 512, so the rails bend with it at every 32-unit station past there
+    check(len(fe) == 1 and fe[0]['fence'] == 'rail' and len(fe[0]['posts']) == 5 and fe[0]['brushes'] > 7
+          and all(lo < hi - 48 + 1 for _, _, lo, hi in fe[0]['posts']) and fe[0]['posts'][-1][3] > fe[0]['posts'][0][3] + 4,
+          f'rail fence: 5 posts, rails following the rise: {fe}')
     pa, pb = px((448, -200, 0), (704, -200, 0))
     ed.inp({'move': pa}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': pb, 'frames': 10}}, {'click': 'right'}, {'wait': 2}, {'release': 'left'}, frames=6)
     check(len(of('fence')) == 1 and info()['drawing'] is None, 'right click during the drag: no fence')
@@ -148,6 +152,7 @@ try:
 
     before = sorted((p['kind'], str(p.get('a', p.get('poly')))) for p in info()['parts'])
     ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
+    stands(ed, check, 'before saving')
     ctrl('s')
     time.sleep(1)
     ed.stop()

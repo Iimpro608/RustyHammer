@@ -161,6 +161,8 @@ fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
         if b.job.as_ref().is_some_and(|j| j.running()) {
             b.show_job = true;
         } else {
+            // the last result would stay behind the dialog with its title showing over it
+            b.show_job = false;
             b.dialog = true;
             b.plan = None;
             if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "compile", "op": "plan"})) {
@@ -349,12 +351,45 @@ fn area_box(world: &mut World, req: &CompileReq) -> Result<([f32; 6], [f32; 3]),
             return Err("ничего не выбрано — область строится вокруг выбранного".into());
         }
         let pad = 512.0;
-        let b = [lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad * 2.0];
-        let spawn = req.spawn.or(cam).unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2] + 64.0]);
+        let mut b = [lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad * 2.0];
+        let spawn = match req.spawn {
+            Some(s) => s,
+            None => {
+                let s = spawn_on_ground(world, cam.unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2] + 64.0]), &b);
+                b[2] = b[2].min(s[2] - 256.0);
+                s
+            }
+        };
         return Ok((b, spawn));
     }
     let c = cam.ok_or("нет камеры")?;
-    Ok(([c[0] - r, c[1] - r, c[2] - r * 0.6, c[0] + r, c[1] + r, c[2] + r * 0.6], req.spawn.unwrap_or(c)))
+    let mut b = [c[0] - r, c[1] - r, c[2] - r * 0.6, c[0] + r, c[1] + r, c[2] + r * 0.6];
+    let spawn = match req.spawn {
+        Some(s) => s,
+        None => {
+            let s = spawn_on_ground(world, c, &b);
+            // a camera high over the ground: the box reaches down to the floor the player stands on
+            b[2] = b[2].min(s[2] - 256.0);
+            s
+        }
+    };
+    Ok((b, spawn))
+}
+
+/// Above this, the spawn's feet are on the surface; Hammer's own info_player_start sits the same way.
+const SPAWN_LIFT: f32 = 8.0;
+
+/// The surface straight under `p` (Source units), else under the middle of the box from its top; `p` when the
+/// box has nothing to stand on.
+fn spawn_on_ground(world: &World, p: [f32; 3], b: &[f32; 6]) -> [f32; 3] {
+    let skip = std::collections::HashSet::new();
+    let inside = p[0] > b[0] && p[0] < b[3] && p[1] > b[1] && p[1] < b[4] && p[2] < b[5];
+    let from = if inside { p } else { [(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, b[5]] };
+    let o = crate::scene::to_bevy32(from);
+    match crate::ground::surface_at(world, o[0], o[2], o[1], 64.0, &skip) {
+        Some(g) => [from[0], from[1], g.y + SPAWN_LIFT],
+        None => p,
+    }
 }
 
 fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
@@ -513,7 +548,7 @@ fn status_json(b: &BuildUi) -> Value {
             },
         })
     });
-    json!({"dialog": b.dialog, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
+    json!({"dialog": b.dialog, "job_window": b.show_job, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
 }
 
 /// `{"cmd":"compile","op":…}`: plan (estimates per mode), start (mode, box/around/radius, spawn, install, launch),
@@ -579,7 +614,13 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
     let mut go = false;
     let mut close_for_settings = false;
-    egui::Window::new("Собрать карту").constrain_to(crate::ui::theme::work_rect()).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    let work = crate::ui::theme::work_rect();
+    // the title bar and the «Собрать» row stay on screen; what is between them scrolls when it does not fit
+    let body_max = (work.height() - 120.0).max(160.0);
+    let mut missing: Vec<String> = Vec::new();
+    let mut over: Vec<String> = Vec::new();
+    egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
         for (id, label, about) in MODES {
             let est = match &plan {
                 Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
@@ -635,7 +676,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             crate::opt::cost::summary(ui, plan.as_ref().and_then(|p| p.as_ref().ok()), b.plain, actions);
         }
         theme::rule(ui);
-        let missing: Vec<String> = match (&plan, b.plain) {
+        missing = match (&plan, b.plain) {
             (Some(Ok(p)), true) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -689,10 +730,11 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             let r = ui.label(theme::dim(l)).on_hover_text("Модели, материалы и звуки из папки проекта, которые стоят на карте: они упакуются в файл карты");
             theme::mark(ui.ctx(), "build:own", r.rect);
         }
+        crate::ui::resources::workshop_block(ui, actions, "build");
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
-        let over = crate::limits::over_now();
+        over = crate::limits::over_now();
         if !over.is_empty() {
             ui.colored_label(theme::ERROR, format!("Уже переполнено: {}. Сборка, скорее всего, не пройдёт.", over.join(", ")));
             if ui.small_button("Открыть «Лимиты движка»").clicked() {
@@ -702,6 +744,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         if ed.is_some_and(|e| e.doc.is_dirty()) {
             ui.label(theme::faint("Несохранённые правки сначала запишутся в рабочую копию."));
         }
+        });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };
@@ -865,6 +908,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let r = ui.label(theme::dim(format!("Свои ресурсы в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
                 theme::mark(ui.ctx(), "job:own", r.rect);
             }
+            if let Some(n) = st.pak.as_ref().and_then(|p| p.get("workshop_files")).and_then(|n| n.as_u64()) {
+                let bytes = st.pak.as_ref().and_then(|p| p.get("workshop_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
+                let r = ui.label(theme::dim(format!("Модели мастерской в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
+                theme::mark(ui.ctx(), "job:workshop", r.rect);
+            }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
                     ui.label(theme::faint("Файлы карты не менялись — упаковка взята из прошлой сборки."));
@@ -916,7 +964,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                     cancel = true;
                 }
             } else {
-                if ui.button("Закрыть").clicked() {
+                let r = ui.button("Закрыть");
+                theme::mark(ui.ctx(), "job:close", r.rect);
+                if r.clicked() {
                     close = true;
                 }
                 if ui.button("Собрать ещё раз").clicked() {

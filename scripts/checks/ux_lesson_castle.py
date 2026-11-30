@@ -20,7 +20,7 @@ L.click('group:ground')
 L.click('tool:Лепить')
 L.done(0, '«Лепить» in hand')
 L.click('terrain:brush:raise', frames=4)
-for _ in range(4):
+for _ in range(2):
     L.stroke([[-450, -450, 0], [450, -450, 0], [450, 450, 0], [-450, 450, 0], [-450, -450, 0], [0, 0, 0]])
 L.done(1, 'a hill')
 z = ground_z(0, 0)
@@ -35,9 +35,8 @@ L.tap(L.px([0, -850, 0]))
 L.tap(L.px([850, 0, 0]))
 L.done(3, 'two ditches')
 L.click('tool:Вода', frames=6)
+# the «Вода» tool arms the drawing itself: a drag on the ground makes the water
 L.drag(L.px([-300, -950, 0]), L.px([300, -750, 0]))
-if L.wait_mark('water:create', tries=4):
-    L.click('water:create', frames=10)
 L.done(4, 'the moat filled')
 e.shot('lesson_moat')
 L.click('tool:Лепить', frames=6)

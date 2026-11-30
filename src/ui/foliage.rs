@@ -27,6 +27,7 @@ fn set_tile(label: &str, on: bool) -> egui::Button<'static> {
 }
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
+    let top = ui.cursor().top();
     let kits_all: Vec<(String, Vec<String>)> = cat.as_ref().map(|c| c.kits.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     if populate(ui, u, actions, &kits_all) {
         return;
@@ -119,6 +120,18 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     if let Some(p) = presets.iter().find(|p| u.foliage.preset == Some(p.key) && !p.models.is_empty()) {
         ui.label(theme::faint(&format!("«{}»: модели {}", p.label, p.from)));
     }
+    let shop = crate::foliage::workshop_count(cat.as_deref(), &u.foliage.models);
+    if shop > 0 {
+        let r = ui.label(egui::RichText::new(format!("в наборе есть модели из мастерской ({shop})")).color(theme::WARN)).on_hover_text("У игроков без той же подписки на их месте будут ошибки");
+        theme::mark(ui.ctx(), "foliage:workshop", r.rect);
+    }
+    if u.foliage.models.is_empty() {
+        let r = ui.add(egui::Label::new(egui::RichText::new("Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте").color(theme::WARN)).wrap());
+        theme::mark(ui.ctx(), "foliage:pick_hint", r.rect);
+    }
+    // the card scrolls in a short box: it grows to show at least the tiles and the lines under them
+    let need = ui.cursor().top() - top + 16.0;
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("foliage_card_need"), need));
     if let Some(mut name) = u.foliage_kit_name.take() {
         let mut keep = true;
         ui.horizontal(|ui| {
@@ -192,9 +205,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     theme::mark(ui.ctx(), "foliage:lean", r.rect);
     let r = ui.checkbox(&mut u.foliage.erase_any, "Shift стирает любые вещи").on_hover_text("Иначе Shift убирает только модели этой кисти");
     theme::mark(ui.ctx(), "foliage:erase_any", r.rect);
-    if u.foliage.models.is_empty() {
-        ui.colored_label(theme::WARN, "Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте");
-    } else {
+    if !u.foliage.models.is_empty() {
         let mut drop = None;
         let mut want = Vec::new();
         ui.horizontal_wrapped(|ui| {

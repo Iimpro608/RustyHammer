@@ -1113,6 +1113,21 @@ fn status(world: &mut World) -> Value {
             "textures": s.textures_unique,
         });
     }
+    #[cfg(feature = "memtrace")]
+    {
+        if let Some(lib) = world.get_resource::<crate::assets::Lib>() {
+        let images = world.resource::<Assets<Image>>();
+        let img_bytes: usize = images.iter().map(|(_, i)| i.data.as_ref().map_or(0, |d| d.len())).sum();
+        let meshes = world.resource::<Assets<Mesh>>();
+        v["mem"] = json!({
+            "lib_tex": lib.tex.len(), "lib_mats": lib.mats.len(), "lib_models": lib.models.len(),
+            "images": images.len(), "image_cpu_mb": (img_bytes as f64 / 1048576.0).round(),
+            "meshes": meshes.len(), "materials": world.resource::<Assets<crate::render::WfMaterial>>().len(),
+            "thumbs": world.get_resource::<Catalog>().map(|c| c.thumbs.len()),
+            "entities": world.entities().len(),
+        });
+        }
+    }
     if let Some(c) = world.get_resource::<Catalog>() {
         v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }

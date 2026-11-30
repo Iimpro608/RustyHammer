@@ -184,6 +184,8 @@ pub struct Groups {
     pub light_pin: bool,
     /// Where the light bar goes: after the tools of the open «Свет» row.
     pub light_at: Option<egui::Pos2>,
+    /// The open «Свет» row itself: a bar too wide to sit after it goes under it.
+    pub light_row: Option<egui::Rect>,
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
@@ -249,6 +251,7 @@ impl Groups {
 #[allow(clippy::too_many_arguments)]
 pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
     g.light_at = None;
+    g.light_row = None;
     let Some(open) = g.shown() else { return };
     let Some(tile) = g.tiles.get(&open).copied() else { return };
     let all: Vec<&ToolDef> = of(open).collect();
@@ -309,6 +312,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     theme::mark(ctx, format!("group:row:{}", open.code()), r.response.rect);
     if open == Group::Light {
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
+        g.light_row = Some(r.response.rect);
     }
 }
 

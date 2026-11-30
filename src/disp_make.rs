@@ -405,6 +405,7 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
         "auto" => Ok(crate::autopaint::report(world)),
         "shapes" => Ok(crate::shapes::report(world)),
         "path" => Ok(crate::trail::report(world)),
+        "seams" => Ok(crate::brushes::seams(world, r.rect.ok_or("rect")?)),
         "make" => make(world, &r),
         "remove" => remove(world, &r),
         "sew" => sew(world, &r),

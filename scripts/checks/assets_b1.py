@@ -43,6 +43,20 @@ try:
     ed.settle(6)
     to_screen = mapping(ed)
     ed.key('Escape', frames=3)
+    # the strip closed: the same piece is an ordinary thing and carries freely
+    b0 = ent(ed, 301)['origin']
+    ed.click_at(*to_screen(b0[0], b0[1]), frames=6)
+    _, _, abox, bbox = boxes(ed)
+    half = (bbox[1][1] - bbox[0][1]) / 2
+    near = (abox[0][0] + (b0[0] - bbox[0][0]) + 5, abox[1][1] + half + 10 + (b0[1] - (bbox[0][1] + half)))
+    snap = carry(ed, to_screen, b0[:2], near)
+    check(not snap, f'strip closed: no kit snap while carried: {snap}')
+    _, _, abox, bbox = boxes(ed)
+    check(bbox[0][1] - abox[1][1] > 4, f'strip closed: it stays where it is put, with a gap ({bbox[0][1] - abox[1][1]:.1f})')
+    ed.ctrl('z')
+    ed.key('Escape', frames=3)
+    build_strip(ed)
+    ed.key('Escape', frames=3)
     ed.ctrl('s', frames=10)
     t0 = time.time()
     while ed.unsaved() is not False and time.time() - t0 < 20:

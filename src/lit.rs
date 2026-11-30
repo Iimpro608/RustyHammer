@@ -382,8 +382,13 @@ fn bar(
     // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
     // instead of pushed back over it
     let bar_id = egui::Id::new("light_bar");
+    // first the mode names get short (the tooltips keep the long ones), and only a bar that still does not
+    // fit goes under the row, where it covers part of the view
+    let full_id = egui::Id::new("light_bar_full");
+    let full = ctx.data(|d| d.get_temp::<f32>(full_id));
+    let short = full.is_some_and(|w| at.x + w > room.max.x);
     let at = match (ctx.memory(|m| m.area_rect(bar_id)), row) {
-        (Some(prev), Some(row)) if at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
+        (Some(prev), Some(row)) if short && at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
         _ => at,
     };
     egui::Area::new(bar_id)
@@ -392,11 +397,12 @@ fn bar(
         .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let line = ui.horizontal(|ui| {
+                    let name = |m: Mode, s: &'static str| if short { s } else { m.label() };
                     let items = [
-                        (Icon::Sky, Mode::Flat.label(), "Свет редактора: всё видно одинаково"),
-                        (Icon::EntLight, Mode::Fast.label(), "Луна, небо и источники света карты сейчас, с тенями от ближних; без отражённого света"),
-                        (Icon::Build, Mode::Baked.label(), "Свет последней сборки карты; изменённое после сборки — штриховкой. Яркость с игрой ещё не сверена: в игре может быть светлее или темнее"),
+                        (Icon::Sky, name(Mode::Flat, "Ровный"), "«Ровный свет» — свет редактора: всё видно одинаково"),
+                        (Icon::EntLight, name(Mode::Fast, "Быстрый"), "«Как в игре (быстро)»: луна, небо и источники света карты сейчас, с тенями от ближних; без отражённого света"),
+                        (Icon::Build, name(Mode::Baked, "Запечённый"), "«Как в игре (запечённый)»: свет последней сборки карты; изменённое после сборки — штриховкой. Яркость с игрой ещё не сверена: в игре может быть светлее или темнее"),
                     ];
                     let cur = match lit.mode {
                         Mode::Flat => 0,
@@ -453,9 +459,14 @@ fn bar(
                         }
                     }
                 });
+                if !short {
+                    ui.ctx().data_mut(|d| d.insert_temp(full_id, line.response.rect.width() + 14.0));
+                }
                 let st = status(&lit);
                 if !st.is_empty() {
-                    ui.label(theme::faint(st));
+                    // one line at most: on a narrow view the bar already covers part of the map
+                    ui.set_max_width(line.response.rect.width());
+                    ui.add(egui::Label::new(theme::faint(st.as_str())).truncate()).on_hover_text(&st);
                 }
                 if lit.overlay && lit.mode != Mode::Flat {
                     legend(ui, lit.mode == Mode::Fast);
@@ -525,7 +536,7 @@ fn atlas_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
 }
 
 /// The compiled map to read: WF_LIGHT_BSP; for the working copy the newest of the editor's own build
-/// and the generator's; for any other VMF a BSP of the same name beside it.
+/// and the generator's; for any other VMF the newest of its project's build and a BSP of the same name beside it.
 pub fn find_bsp(world: &World) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("WF_LIGHT_BSP") {
         return Some(PathBuf::from(p));
@@ -533,7 +544,8 @@ pub fn find_bsp(world: &World) -> Option<PathBuf> {
     let doc = &world.get_resource::<crate::editor::Editor>()?.doc.path;
     let paths = &world.get_resource::<crate::AppPaths>()?.0;
     let cands = if crate::app::is_plain(world) {
-        vec![doc.with_extension("bsp")]
+        let (out, name) = crate::limits::target_of(world);
+        vec![out.join(format!("{name}.bsp")), doc.with_extension("bsp")]
     } else {
         let name = &paths.map_name;
         vec![
@@ -1402,11 +1414,12 @@ pub fn status(l: &Lit) -> String {
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
             let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            let mut s = format!("сверено с игрой 30.11: улица до +13 %, подземелья ±2 %, тёмные комнаты ±5 % · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
+            // the line is cut to the bar's width: what the person needs goes first, the accuracy note last
+            let mut s = format!("свет сборки {file} {age}, с тех пор изменено {changed} {}", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }
-            s
+            s + " · сверено с игрой 30.11: улица до +13 %, подземелья ±2 %, тёмные комнаты ±5 %"
         }
     }
 }

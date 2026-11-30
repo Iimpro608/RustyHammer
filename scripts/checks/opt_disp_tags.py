@@ -9,7 +9,7 @@ copies of it with hand-made data written into the file, each opened and handled 
   carried to the coarse cell, the ground under every barrel within 1 unit of where it was, low side shots.
 
 usage: python opt_disp_tags.py [scale]"""
-import os, re, shutil, sys, time
+import os, re, shutil, struct, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import assetslib as A
@@ -242,4 +242,53 @@ tg = after[sid_cell]['tags']
 check(len(tg) == 4 and tg[0][:2] == [mark, mark] and all(v == default_tag for v in tg[0][2:] + sum(tg[1:], [])), f'the mark carried to its coarse cell: {tg[:2]}')
 others = [s for s in after if s != sid_cell]
 check(all(v == default_tag for s in others for v in sum(after[s]['tags'], [])), 'no other square got a mark')
+
+
+def bsp_disp_tags(path):
+    """(start position, power, triangle tags) of every displacement: lump 26 DISPINFO (176 bytes each: start
+    position, first vertex, first triangle, power), lump 48 DISP_TRIS (one ushort per triangle)."""
+    b = open(path, 'rb').read()
+    lump = lambda i: struct.unpack_from('<ii', b, 8 + 16 * i)
+    o, n = lump(26)
+    to, tn = lump(48)
+    tags = struct.unpack_from(f'<{tn // 2}H', b, to)
+    out = []
+    for k in range(n // 176):
+        x, y, z, _vs, ts, p = struct.unpack_from('<fffiii', b, o + 176 * k)
+        cnt = 2 * (1 << p) ** 2
+        out.append(((x, y, z), p, list(tags[ts:ts + cnt])))
+    return out
+
+
+# the marks reach the map: a draft build of the lowered map, then the triangle tags vbsp wrote
+lines = open(mixed, encoding='utf-8').read().split(nl)
+cell = next((a, b) for s, a, b in blocks(lines) if s == sid_cell)
+cell_at = [float(v) for v in lines[key_line(lines, cell[0], cell[1], 'startposition')].split('"')[3].strip('[]').split()]
+e = A.Ed(tag + 'b', args=[mixed], scale=scale, size=SIZE)
+try:
+    e.wait_loaded()
+    e.call(cmd='compile', op='start', mode='draft')
+    t = time.time()
+    j = {}
+    while time.time() - t < 600:
+        j = e.call(cmd='compile', op='status')['job'] or {}
+        if not j.get('running', True):
+            break
+        time.sleep(1)
+    check(j.get('exit') == 0, f'draft build of the lowered map: exit {j.get("exit")} {j.get("error")}')
+    bsp = (j.get('finished') or {}).get('out')
+finally:
+    e.stop()
+if bsp and os.path.isfile(bsp):
+    log = os.path.join(os.path.dirname(bsp), os.path.splitext(os.path.basename(bsp))[0] + '.log')
+    if os.path.isfile(log):
+        bad = [l for l in open(log, encoding='utf-8', errors='replace').read().splitlines() if 'disp' in l.lower() and ('error' in l.lower() or 'warning' in l.lower())]
+        check(not bad, f'the compiler log has no displacement errors: {bad[:3]}')
+    disps = bsp_disp_tags(bsp)
+    check(len(disps) == 64 and all(p == 2 for _, p, _ in disps), f'64 displacements of power 2 in the map: {len(disps)}')
+    common = max(set(sum((t for _, _, t in disps), [])), key=lambda v: sum(t.count(v) for _, _, t in disps))
+    odd = [(at, [i for i, v in enumerate(t) if v != common]) for at, _, t in disps if any(v != common for v in t)]
+    near = lambda at: max(abs(at[i] - cell_at[i]) for i in range(3)) < 1
+    check(len(odd) == 1 and near(odd[0][0]) and odd[0][1] == [0, 1],
+          f'in the map only the marked square differs, in its two marked triangles: {[(tuple(round(c) for c in at), ix) for at, ix in odd]}, others {common}')
 A.finish()

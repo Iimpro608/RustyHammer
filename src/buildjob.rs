@@ -204,12 +204,15 @@ fn no_window(c: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
 
+/// The project's own content folder: the compilers search it first and the packer takes from it. The plan gets
+/// it too — what a build may reuse depends on the folders it reads.
+const OWN_CONTENT: &str = "WF_PROJECT_CONTENT";
+
 fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], own: Option<&std::path::Path>) -> Result<(u32, Arc<Mutex<JobState>>), String> {
     let mut c = Command::new(python);
     c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    // the project's own content folder: the compilers search it first and the packer takes from it
     if let Some(d) = own {
-        c.env("WF_PROJECT_CONTENT", d);
+        c.env(OWN_CONTENT, d);
     }
     if let Some(dir) = script.parent() {
         c.current_dir(dir);
@@ -481,10 +484,12 @@ fn plan(world: &mut World) -> Result<Value, String> {
     let tmp = out.join(".plan.vmf");
     let _ = std::fs::create_dir_all(&out);
     std::fs::write(&tmp, ed.doc.render()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
     let slot = Arc::new(Mutex::new(PlanState::default()));
     let s2 = slot.clone();
     crate::bg::spawn(move || {
-        let r = crate::owner::run(&python, &script, &["plan", &tmp.display().to_string()]).and_then(|(code, lines)| {
+        let env: Vec<(&str, &std::path::Path)> = own.iter().map(|d| (OWN_CONTENT, d.as_path())).collect();
+        let r = crate::owner::run_env(&python, &script, &["plan", &tmp.display().to_string()], &env).and_then(|(code, lines)| {
             let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
             if code != 0 {
                 return Err(lines.join(" | "));
@@ -510,7 +515,9 @@ fn header_tail(st: &JobState, el: f64, running: bool) -> String {
         let took = st.done.get(s).copied().or_else(|| (st.current.as_deref() == Some(s.as_str())).then(|| st.stage_started.map_or(0.0, |t| t.elapsed().as_secs_f64())));
         matches!((took, st.estimate.get(s)), (Some(t), Some(e)) if stage_late(t, *e))
     });
-    if !running || total_est <= 0.0 {
+    // a total is promised only when every stage still to come has a measured time
+    let known = st.stages.iter().all(|s| st.done.contains_key(s) || st.estimate.contains_key(s));
+    if !running || !known || total_est <= 0.0 {
         String::new()
     } else if late_stage || el > total_est * 1.2 + 2.0 {
         " · дольше обычного".to_string()

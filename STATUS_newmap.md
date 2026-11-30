@@ -95,6 +95,17 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 
 - nmlib port guard: a port answers only when the editor's log shows its own pid with that port; otherwise the run stops and kills its editor.
 
+### Build safety, review 4 P1 (2026-11-30)
+
+- Plain builds run in a new folder `<out>/.rh_build/<ms>-<pid>-<k>` (marked `.rh_job`, removed when the build ends). The cut map of «Область», the compilers' files and addon models (`.rh_addon_models`) live only there. The BSP is renamed over the last good one only when whole, and the logs are moved out. Install copies beside the game's map and renames over it.
+- An output folder that is the map's folder, above it, or its content is refused in plain Russian, in the build window (`Missing` key `output`) and in «Настройки сборки». `.plaintimes.json` stays in `<out>`.
+- newmap_buildsafe: 7 of 7 failed on the old exe (source vmf overwritten; a cancelled full build deleted the last BSP). It passes at 1.0 and 1.5; buildmodes and ownblend pass at 1.0.
+
+### «Проблемы» on an empty map
+
+- A new map listed its sun, sun disc, fog and shadows as «далеко за краем карты» (4 on every size): they stand at sky/2, and the bounds came from the drawn world without the sky walls. «Outside» now means outside the box of all brushes, sky included, and also past the drawn world's bounds. Whole-map classes are never counted.
+- newmap_noproblems: every size shows 0 at 1.0 and 1.5, and a crate written above the sky is still the one problem. It failed (4 per size) on the old exe.
+
 ### Foreign maps (newmap_foreign.py, 17 files)
 
 | file | from | MB | opens | s | untouched save = file | edit touches only its blocks | visgroups | note lists |

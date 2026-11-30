@@ -11,7 +11,7 @@
 
 **In progress:** s6c7 (built wall → «В сущность» from the card) passes every step except the notice: the part is released, one undo step «Браши в func_detail», owners func_detail, Ctrl+Z brings the wall back; but the message «Постройка стала обычными брашами…» does not show — toast/status say only «Готово».
 
-**Exact next step:** `src/actions.rs` `finish()` turns `v["notice"]` into the toast, and the card button does reach it (it printed «Готово»), so the `tie` reply came without the notice. Check that the `tie` op in `brushes.rs` returns the value wrapped by `with_release(v, parts)`, not a reply built after it; fix, rebuild (CARGO_BUILD_JOBS=6), copy the script to `scratchpad/s6c7.py`, run `run_checks.py s6c7`, then send main's hash to wf-merge. Not yet told wf-house that hand edits release a part.
+**Exact next step:** `src/actions.rs` `finish()` turns `v["notice"]` into the toast, and the card button does reach it (it printed «Готово»), so the `tie` reply came without the notice. Check that the `tie` op in `brushes.rs` returns the value wrapped by `with_release(v, parts)`, not a reply built after it; fix, rebuild (CARGO_BUILD_JOBS=6), copy the script to `scratchpad/s6c7.py`, run `run_checks.py s6c7`, then send main's hash to wf-merge. After that, per wf-house: `release_parts` must also drop `rh_leaf` from the leaves of a released wall in the same undo step, or a later wall on the same line takes the prop as its own. For each released `Part::Wall(w)` and each `o` in `w.openings` with `o.leaf`, remove `build::leaf::KEY` from the point entity whose value equals `build::leaf::tag(w, o)` or `build::leaf::legacy_tag(w, o)` (as follow.rs:103 does on replace); the prop itself stays. Add that to s6c7 with a wall that has a door.
 
 ## Installed build
 

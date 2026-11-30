@@ -138,6 +138,8 @@ pub struct Catalog {
     pub loads: u64,
     /// Why the export failed when only the game's own models are shown.
     pub export_error: Option<String>,
+    /// Search words of every model, for (rev, loads, item count).
+    words: Mutex<Option<((u64, u64, usize), HashMap<String, Words>)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -291,6 +293,70 @@ fn thumb_name(path: &str) -> String {
     format!("{stem}_{h:016x}.png")
 }
 
+/// The words a model is searched by, kept per catalogue revision: building them for every model on each keystroke
+/// cost about 150 ms with the addons listed.
+#[derive(Default)]
+struct Words {
+    /// What the thing is called: the owner's name, the game model's Russian name, its noun.
+    name: String,
+    names: Vec<String>,
+    cat: Vec<String>,
+    tags: Vec<String>,
+}
+
+impl Words {
+    /// How well a model answers a query, lower is better, `None` when it does not match. The name beats the
+    /// category and tags, and a tag counts only as a whole word: «стол» is not «столкновения».
+    fn rank(&self, path: &str, q: &str) -> Option<u8> {
+        if self.names.iter().any(|w| word_form(w, q)) {
+            Some(0)
+        } else if self.names.iter().any(|w| w.starts_with(q)) {
+            Some(1)
+        } else if self.cat.iter().chain(&self.tags).any(|w| word_form(w, q)) {
+            Some(2)
+        } else if self.cat.iter().any(|w| w.starts_with(q)) {
+            Some(3)
+        } else if self.name.contains(q) {
+            // «тумбочка» for «бочка»
+            Some(4)
+        } else {
+            path.contains(q).then_some(5)
+        }
+    }
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// The same Russian word with another ending: «бочка» is «бочки», «стол» is «столы», «столб» is another word.
+fn word_form(w: &str, q: &str) -> bool {
+    const VOWELS: &str = "аеёиоуыэюяйь";
+    if w == q {
+        return true;
+    }
+    let n = q.chars().count();
+    let stem: String = if n >= 4 && q.chars().last().is_some_and(|c| VOWELS.contains(c)) { q.chars().take(n - 1).collect() } else { q.to_string() };
+    let sn = stem.chars().count();
+    w.starts_with(stem.as_str()) && w.chars().count() <= sn + 2 && w.chars().skip(sn).all(|c| VOWELS.contains(c))
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::word_form;
+
+    #[test]
+    fn endings_but_not_other_words() {
+        assert!(word_form("столы", "стол"));
+        assert!(word_form("бочки", "бочка"));
+        assert!(word_form("дерево", "дерево"));
+        assert!(!word_form("столб", "стол"));
+        assert!(!word_form("столешница", "стол"));
+        assert!(!word_form("тумбочка", "бочка"));
+        assert!(!word_form("заборчик", "забор"));
+    }
+}
+
 impl Catalog {
     pub fn new(python: &std::path::Path, tools: &std::path::Path, map_models: &HashSet<String>) -> Catalog {
         let dir = cache_dir();
@@ -352,6 +418,7 @@ impl Catalog {
             installed_from: 0,
             loads: 0,
             export_error: None,
+            words: Mutex::new(None),
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -780,14 +847,38 @@ impl Catalog {
                 c => i.cat == c,
             })
             .filter(|i| pack.is_empty() || i.pack == pack)
-            .filter(|i| q.is_empty() || i.path.contains(&q) || self.haystack(&i.path).contains(&q))
             .filter(|i| tf.on.is_empty() || tf.passes(&self.tags_of(&i.path)))
             .collect();
-        // a word that starts with the query first: «бочка» puts barrels before «тумбочка»
-        if !q.is_empty() {
-            found.sort_by_key(|i| !self.haystack(&i.path).split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)));
+        if q.is_empty() {
+            return found;
         }
-        found
+        let mut idx = self.words.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.rev, self.loads, self.items.len());
+        if idx.as_ref().is_none_or(|(k, _)| *k != key) {
+            *idx = Some((key, self.items.iter().map(|i| (i.path.clone(), self.words_of(&i.path))).collect()));
+        }
+        let words = &idx.as_ref().unwrap().1;
+        let mut ranked: Vec<(u8, &Item)> = found.drain(..).filter_map(|i| words.get(&i.path).and_then(|w| w.rank(&i.path, &q)).map(|r| (r, i))).collect();
+        ranked.sort_by_key(|(r, _)| *r);
+        ranked.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn words_of(&self, path: &str) -> Words {
+        let mut w = Words::default();
+        let mut name = String::new();
+        for n in [self.own_name(path), crate::stock::name(path).map(String::from), self.tags.get(path).map(|a| a.noun.clone())].into_iter().flatten() {
+            name.push(' ');
+            name.push_str(&n.to_lowercase());
+        }
+        w.names = split_words(&name);
+        w.name = name;
+        if let Some(i) = self.item(path) {
+            w.cat = split_words(&i.cat_label.to_lowercase());
+        }
+        for t in self.tags_of(path) {
+            w.tags.extend(split_words(&tagger::label(&t).to_lowercase()));
+        }
+        w
     }
 
     /// Asks for a thumbnail; returns it when it is ready.

@@ -6,6 +6,7 @@ usage: h8_house.py [scale]; leaves maps/h8h_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
 sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h8h_' + scale.replace('.', '')
@@ -146,6 +147,7 @@ try:
 
     before = sorted((p['kind'], str(p.get('a', p.get('poly')))) for p in info()['parts'])
     ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
+    stands(ed, check, 'before saving')
     ctrl('s')
     time.sleep(1)
     ed.stop()

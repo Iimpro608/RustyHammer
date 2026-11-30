@@ -16,9 +16,13 @@
 
 - 2376317 (after the move to RustyHammer): «Блок» bottom goes to the lowest ground under the whole footprint (before: the lower of the two picked points, so a corner over a slope hung in the air). s6c8 and new s6c12 assert the card's ground probe max ≤ 1 and take low side shots; pass at 1.0 and 1.5.
 
+- a61c616: flat views pick brushes by click (smallest under the pointer, Shift adds; things still win; a drag from an unpicked brush still box-selects). «Грани» with no face picked names the shared material of the selected brushes or «разные материалы». Check s6c13.
+- b1580a9: a hut from blocks only on a new map (check s6c14, 1.0 and 1.5, draft build with vbsp quiet). Fixed on the way: a block started on a brush's top stands on it and bridges lower parts; its far corner stays on the start's level when the pointer meets something far above/below (no jump past a wall edge); a click near a face grip no longer moves the face a grid step; Shift+click over another brush passes the selected brush's handles.
+- b13c0fd: integration bf16929 merged. On it: s6c4, s6c7–s6c14 pass.
+- Not mine, failing on the published build 20261130-104252-8e9cbcb too: q16 (Ctrl+click on a wall with the brush layer on selects 0), hd («alt lifts»).
 Proof on 999588e's build (sandbox `scratchpad/sbq`, port 27737): s6c1–s6c11, fc, qa4, brush_rt, carry, cx9, cx23, review1 pass; s6c7–s6c11 also at WF_SCALE=1.5; cargo test 136 pass.
 
-**Not done:** a texture-lock switch in the UI (lock is always on for move/turn); the faces swatch stays empty when whole brushes are picked; wf-ux's findings from «Блоки с нуля» not received yet. 2D views: brushes cannot be picked there yet (pick in 3D, then edit in 2D).
+**Not done:** a texture-lock switch in the UI (lock is always on for move/turn); wf-ux's findings from «Блоки с нуля» not received yet. 
 
 **Next step:** wf-ux's findings first. Then picking brushes by click in the 2D views (`src/ui/ortho.rs`: `brushes` comes without ids; pass ids along `brush_boxes` in `ui.rs`).
 

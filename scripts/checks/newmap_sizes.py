@@ -9,7 +9,7 @@ import newmap_bsp as B
 shutil.rmtree(MAPS, ignore_errors=True)
 shutil.rmtree(W + '/out', ignore_errors=True)
 install_copy()
-e = Ed('nms')
+e = Ed('nms' + ('15' if os.environ.get('NM_SCALE') == '1.5' else ''), scale=float(os.environ.get('NM_SCALE', '1.0')))
 try:
     e.settle(5)
     for size, ground, tod, n in (('medium', 'mud', 'dusk', 256), ('large', 'snow', 'night', 1024)):

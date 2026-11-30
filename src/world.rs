@@ -234,6 +234,10 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
     if let Some(res) = crate::zones::op(world, &r) {
         return res;
     }
+    // an edit of the weather is seen at once, even where the flat view had it switched off
+    if matches!(r.op.as_str(), "set" | "moon" | "add" | "preset" | "sky_fog" | "sky") {
+        crate::env::show_weather(world);
+    }
     match r.op.as_str() {
         "info" => info_shown(world),
         "set" => {

@@ -871,6 +871,10 @@ pub struct Actions {
     job: Option<Job>,
     /// A window shot taken while a map loads, so the loading screen itself can be checked.
     side: Option<Job>,
+    /// The start screen's picture of the map, taken beside the queue: it waits for the scene to warm up,
+    /// and commands must not wait with it.
+    pic_req: Option<Action>,
+    pic: Option<Job>,
     quit_at: Option<Instant>,
     pub last_ui: Option<String>,
     pub report: Option<Report>,
@@ -911,7 +915,7 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -928,13 +932,18 @@ impl Actions {
         self.queue.push_back(Pending { action, reply: Some(tx) });
     }
 
+    /// A picture for the start screen, taken when the scene is ready; a newer request replaces an older one.
+    pub fn picture(&mut self, action: Action) {
+        self.pic_req = Some(action);
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some() || !self.queue.is_empty()
     }
 
     /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
     pub fn working(&self) -> bool {
-        self.busy() || self.side.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
+        self.busy() || self.side.is_some() || self.pic.is_some() || self.pic_req.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
     }
 
     pub fn saving(&self) -> bool {
@@ -1104,6 +1113,13 @@ fn perf_report(world: &mut World) -> Value {
     if !gpu.is_empty() {
         r["gpu_ms"] = json!(gpu);
     }
+    let win = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().map(|w| (w.focused, w.visible, w.resolution.physical_width(), w.resolution.physical_height()));
+    r["window"] = json!({
+        "occluded": world.resource::<crate::perf::WinState>().occluded,
+        "focused": win.map(|w| w.0),
+        "visible": win.map(|w| w.1),
+        "size": win.map(|w| [w.2, w.3]),
+    });
     r
 }
 
@@ -1196,7 +1212,7 @@ fn status(world: &mut World) -> Value {
         }
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "addons": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK).count(), "addons_shown": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK && !i.banned).count(), "sources": c.sources().into_iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
@@ -2888,6 +2904,18 @@ fn poll_job(world: &mut World, job: Job) -> Option<Job> {
     }
 }
 
+/// Another map is coming in: a picture not taken yet would show it under the old map's name.
+pub fn drop_picture(world: &mut World) {
+    let mut a = world.resource_mut::<Actions>();
+    a.pic_req = None;
+    if let Some(Job::Shot(job)) = a.pic.take() {
+        if let Ok(e) = world.get_entity_mut(job.cam) {
+            e.despawn();
+        }
+        world.resource_mut::<Assets<Image>>().remove(&job.image);
+    }
+}
+
 pub fn run_actions(world: &mut World) {
     if world.resource::<Actions>().crash_test {
         panic!("проверочный сбой по команде crash_test");
@@ -2917,6 +2945,18 @@ pub fn run_actions(world: &mut World) {
     if let Some(job) = world.resource_mut::<Actions>().side.take() {
         let left = poll_job(world, job);
         world.resource_mut::<Actions>().side = left;
+    }
+    let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
+    if ready && world.resource::<Actions>().pic.is_none() {
+        if let Some(action) = world.resource_mut::<Actions>().pic_req.take() {
+            let (tx, _) = mpsc::channel();
+            let job = execute(world, Pending { action, reply: Some(tx) });
+            world.resource_mut::<Actions>().pic = job;
+        }
+    }
+    if let Some(job) = world.resource_mut::<Actions>().pic.take() {
+        let left = poll_job(world, job);
+        world.resource_mut::<Actions>().pic = left;
     }
     if let Some(job) = world.resource_mut::<Actions>().job.take() {
         let left = poll_job(world, job);

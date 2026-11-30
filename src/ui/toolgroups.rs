@@ -130,8 +130,8 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
     tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
-    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, "roof"),
-    tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", true, "stairs"),
+    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу", true, "roof"),
+    tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
     tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Башня", "Нажмите в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
@@ -187,6 +187,8 @@ pub struct Groups {
     pub light_pin: bool,
     /// Where the light bar goes: after the tools of the open «Свет» row.
     pub light_at: Option<egui::Pos2>,
+    /// The open «Свет» row itself: a bar too wide to sit after it goes under it.
+    pub light_row: Option<egui::Rect>,
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
@@ -252,6 +254,7 @@ impl Groups {
 #[allow(clippy::too_many_arguments)]
 pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
     g.light_at = None;
+    g.light_row = None;
     let Some(open) = g.shown() else { return };
     let Some(tile) = g.tiles.get(&open).copied() else { return };
     let all: Vec<&ToolDef> = of(open).collect();
@@ -329,6 +332,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     theme::mark(ctx, format!("group:row:{}", open.code()), r.response.rect);
     if open == Group::Light {
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
+        g.light_row = Some(r.response.rect);
     }
 }
 

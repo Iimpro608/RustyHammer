@@ -221,7 +221,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::LitGame, id: "view.lit_game", label: "Свет как в игре", words: "освещение тени луна лампы lighting", icon: Icon::EntLight, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Legend, id: "view.legend", label: "Легенда значков", words: "значки что это", icon: Icon::Legend, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::Settings, id: "view.settings", label: "Настройки", words: "параметры кадры мышь settings", icon: Icon::Settings, need: Need::Always, keys: &[ctrl(K::Comma)], hammer: None },
-    Def { cmd: Cmd::Help, id: "view.help", label: "Справка", words: "помощь как help", icon: Icon::Help, need: Need::Always, keys: &[k(K::F1)], hammer: None },
+    Def { cmd: Cmd::Help, id: "view.help", label: "Справочник: что делает каждый инструмент", words: "справка помощь как пользоваться инструменты гайд инструкция подсказка help guide", icon: Icon::Help, need: Need::Always, keys: &[k(K::F1)], hammer: None },
     Def { cmd: Cmd::Keys, id: "view.keys", label: "Шпаргалка клавиш", words: "горячие клавиши сочетания keys", icon: Icon::SetKeys, need: Need::Always, keys: &[shift(K::F1)], hammer: None },
     Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
     Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },

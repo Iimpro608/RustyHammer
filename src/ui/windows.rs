@@ -302,26 +302,19 @@ pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, e
     !open
 }
 
-pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, ents: &Ents, s: &Settings) -> bool {
-    let mut open = true;
-    let mut lessons = false;
-    egui::Window::new("Как пользоваться").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("help")).collapsible(false).resizable(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
-        let b = ui.button("Обучение — построить дом, замок или поляну по шагам");
-        crate::ui::theme::mark(ui.ctx(), "help:lessons", b.rect);
-        if b.clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
-            lessons = true;
+/// The keys and the map's icons, one under the other: the «Клавиши и значки» part of «Справочник».
+/// One column on purpose: grid labels don't wrap, and half the window is too narrow for them.
+pub fn keys_and_icons(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>, ents: Option<&Ents>, s: &Settings, height: f32) {
+    egui::ScrollArea::vertical().id_salt("help_keys").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        ui.label(egui::RichText::new("Клавиши").strong());
+        keys_grid(ui, s);
+        ui.add_space(12.0);
+        if let Some(ents) = ents {
+            ui.label(egui::RichText::new("Значки").strong());
+            legend_body(ui, set, ed, ents);
+            ui.add_space(10.0);
         }
-        ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            cols[0].label(egui::RichText::new("Клавиши").strong());
-            egui::ScrollArea::vertical().id_salt("help_keys").max_height(460.0).show(&mut cols[0], |ui| keys_grid(ui, s));
-            cols[1].label(egui::RichText::new("Значки").strong());
-            legend_body(&mut cols[1], &u.icons, ed, ents);
-            cols[1].add_space(10.0);
-            cols[1].label(egui::RichText::new("Сохранность").strong());
-            cols[1].label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
-        });
+        ui.label(egui::RichText::new("Сохранность").strong());
+        ui.label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
     });
-    !open || lessons
 }

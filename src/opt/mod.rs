@@ -997,7 +997,14 @@ fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
         let r = ui.label(egui::RichText::new(verdict_text(rep)).size(13.5).color(theme::TEXT));
         theme::mark(ui.ctx(), "opt:verdict", r.rect);
     }
-    let Some(p) = disp::cached().filter(|p| p.lowered > 0) else { return };
+    let Some(p) = disp::cached() else { return };
+    if p.lowered == 0 {
+        if !p.held_text().is_empty() {
+            let r = ui.label(theme::faint(format!("{}. {}", disp::LABEL, p.held_text())));
+            theme::mark(ui.ctx(), "opt:disp:held", r.rect);
+        }
+        return;
+    }
     ui.add_space(4.0);
     let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1013,6 +1020,11 @@ fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
         });
         ui.label(egui::RichText::new(disp_gain(&p)).size(13.0).color(theme::ACCENT));
         ui.label(egui::RichText::new(DISP_WHAT).size(12.0).color(theme::TEXT_DIM));
+        let held = p.held_text();
+        if !held.is_empty() {
+            let r = ui.label(egui::RichText::new(held).size(12.0).color(theme::TEXT_DIM));
+            theme::mark(ui.ctx(), "opt:disp:held", r.rect);
+        }
     });
     theme::mark(ui.ctx(), "opt:disp", fr.response.rect);
 }

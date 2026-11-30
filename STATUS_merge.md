@@ -1,6 +1,29 @@
 # Integration state, 2026-11-30 night
 
-## Batch 12 — published 20261130-133614-e47f885 (2026-11-30 13:36), current
+## STOPPED 2026-11-30 ~14:50 (token limit) — exact state
+- integration = 9e67dde (batch 12 exe e47f885 + scripts-only GPU slots). Published current: 20261130-133614-e47f885 (batch 12),
+  prev 20261130-131313-e2a624b (batch 11).
+- 9e67dde: ownport.py GPU slots — max 3 editors machine-wide (scratchpad/gpu_slots/slot1..3.lock, pid + creation time,
+  dead/reused pid reclaimed, «waiting for a GPU slot»); ownport.start/launch/gpu(), CLI `ownport.py start … -- exe`;
+  sb8lib/terlib/perf/ux_run.sh use it. Proof: scratchpad/sbmerge/slots_test.py (11 ok), ownport_test.py, port_taken.py.
+- Batch 12 full set at 1.0 DONE (res/b12_full10.log): green everywhere except h8_face (check, fix comes with wf-house's
+  next handover: 24 px drag), tnm (no ground under 862,456 → wf-terrain), assets_newmap 18/5 (→ wf-assets + wf-light),
+  opt_plain/opt_heavy 0 rows (wf-opt: checks fixed in its branch, recheck on 13), assets_addon_out 12/1 (assert to
+  reword, wf-assets), ux_handles case 7 (old, wf-ux; ran in the disk-full window 14:20–14:35, rerun).
+  opt_build_words 19 ok; repeats t5p/world_newmap 3x: 0 editor faults.
+- 1.5 pass stopped after t2 (s6c1–15 ok, h8_face 15/1, h8_house 20, h8_castle 27, t1 8, t2 23); rest of 1.5 NOT RUN.
+- Batch 13 queue (merge in this order onto batch, then setup_checks.py, build, gate ≤15 min, publish):
+  main 84295f1 (s6c16), newmap 5bd30e0 (nogame line; supersedes ef92037/86bd23f; gate: newmap_nogame, newmap_install,
+  newmap_reopenbuild), world 0d8a2e4 (incl. 6eba61e, 8b1665e; tidy() deletes passed sandboxes — check a second run),
+  assets c44da18 (+ any newer: addon_out reword), terrain d64ea6c (gate: tpa, tpn), opt branch head (60974dc: optnav,
+  opt_lod_tree needs uv numpy+pillow; recheck opt_plain/opt_heavy). Expected later: house (h8_face 24 px, steep site),
+  wf-crash (crash-copy P1 for app — may interrupt a full set).
+- Before batch 13 gate: switch my rig ux_run.ps1 to `python checks\ownport.py start --err … --out … -- exe …` (GPU slot;
+  pre-slot backup ux_run.ps1.b10). setup_checks.py: newmap() now patches WF_CHECK_PORTS default; private() re-points
+  sandbox subfolders.
+- Then: full set on batch 13 to the END at 1.0 and 1.5 (lead's order), prune sbmerge per the disk rule (passed checks'
+  out/ and exe copies go, shots/logs/keep_crash stay).
+- Python patches outside git: still pending, unchanged (save_speed hcommon/regen, opt pack/buildmodes, pipeline content).## Batch 12 — published 20261130-133614-e47f885 (2026-11-30 13:36), current
 On batch 11: main e60b04b (s6c15), house 019e88a (fence on slopes), world 57a8c3f (daylight switch, world_walk),
 newmap d6afb1d (P1: build in a private work folder, BSP published by rename), assets d8870a1 (P1 addon_models, workshop packing).
 - Hand merge plainbuild.rs newmap × assets: newmap's build() in <out>/.rh_build/<id> kept; addon models unpack into

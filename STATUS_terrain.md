@@ -564,3 +564,17 @@ Each was reproduced first; each check fails on the code before the fix.
   the hand moving away; moving away still resets (along the view after about r/4 / sin(pitch)).
 - `t2h.py` adds the slow rub; t2 and t2h now ask for ≤ 48.05. t2h 1.0: still +45.80, rub +45.44; 1.5: +45.8,
   +45.44. t2 +44.97 / +44.99. t2, t7s, tsn new ALL OK at 1.0 and 1.5.
+
+### Hold cap: travel measured on the ground plane at the press (2026-12-01)
+
+- Point-to-ray distance understated travel along the ground for a stroke straight away from or toward the camera,
+  so such strokes stayed inside one allowance. The cursor's travel and its distance from the anchor are now
+  read where each cursor ray crosses the level plane through the anchor (its height at the press); a ray near
+  parallel to that plane falls back to the ground hit. Raised or sunk ground under the brush does not move
+  those points, so a rub in place still counts as one place.
+- `t2h.py`: second session, low camera (pitch 15), «Опустить» strength 70, 400-unit strokes across, away and
+  toward. Cross-section drop at a quarter, half, three quarters: across [104, 120, 118], away [73, 101, 106],
+  toward [133, 113, 48]; ground taken away 14.3 / 16.7 / 20.1 M cubic units. Checks: across > 80 everywhere,
+  away and toward take ≥ 0.8 of across, every quarter > 0.35 of across. The far end of a toward stroke is
+  shallower because the brush slides along the view as the ground sinks under it (same without the cap).
+- Still press with W/S +45.9, slow rub +45.4 (≤ 48). t2h 24/24, t2 23/23, t7s 27/27, tsn new 67/67 at 1.0 and 1.5.

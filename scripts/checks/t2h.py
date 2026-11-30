@@ -119,5 +119,109 @@ try:
     check(10 < rise2 <= CAP, f'a slow rub in place stops at the cap: +{rise2:.2f} (cap 48)')
 finally:
     e.stop()
+
+# strokes from a low camera: away from it, toward it and across, all worked as much as across. «Опустить» at
+# strength 70 (one pass takes about 144 off): a pass worth more than the cap shows a stroke that keeps one
+# allowance, and lowered ground does not rise in front of a low camera and catch the cursor as a raised one does
+for f in ('rp_widowsfield_a1.vmf', '.snapshot.vmf', '.snapshot.json'):
+    shutil.copy2(f'{PRI}/{f}', f'{W}/edit/{f}')
+M = (-1250.0, 5420.0)
+STROKES = {'across': [(-1250.0, 5220.0), (-1250.0, 5620.0)], 'away': [(-1450.0, 5420.0), (-1050.0, 5420.0)], 'toward': [(-1050.0, 5420.0), (-1450.0, 5420.0)]}
+e = Ed(tag + 's', fresh_exe=False)
+try:
+    e.wait_loaded()
+    e.settle(30)
+    if e.ui().get('tour'):
+        e.key('Escape')
+    ww, wh = e.window()
+    cx, cy = ww / 2, wh / 2
+    zm = T.Terrain(VMF).height(*M)
+    pitch = 15
+    e.call(cmd='camera', pos=[M[0] - 1000, M[1], zm + 1000 * math.tan(math.radians(pitch))], ang=[pitch, 0])
+    e.settle(10)
+    e.inp({'move': [cx, cy]}, {'key_down': 'Control'}, {'key': 'k'}, {'key_up': 'Control'}, frames=4)
+    e.inp({'text': 'Рельеф: лепить'}, frames=4)
+    e.inp({'key': 'Enter'}, frames=8)
+    e.click('terrain:brush:lower')
+    e.inp({'move': [cx, cy]}, {'key_down': 'Shift'}, {'wheel': 7}, {'key_up': 'Shift'}, frames=6)
+    check(e.ui()['terrain_tool']['strength'] == 70, f'strength 70 by Shift+wheel ({e.ui()["terrain_tool"]["strength"]})')
+
+    def at(sx, sy):
+        e.inp({'move': [sx + 1, sy]}, {'move': [sx, sy]}, frames=6)
+        return e.ui()['terrain_tool']['at']
+
+    def find(p, s0):
+        """The screen point whose ground hit is at `p`: Newton steps with the slope measured by hovers."""
+        s_ = list(s0)
+        for _ in range(8):
+            g = at(*s_)
+            if g is None:
+                s_ = [s_[0], s_[1] + 20]
+                continue
+            dx, dy = p[0] - g[0], p[1] - g[1]
+            if math.hypot(dx, dy) < 6:
+                return s_, g
+            gx, gy = at(s_[0] + 6, s_[1]), at(s_[0], s_[1] + 6)
+            j = [[(gx[0] - g[0]) / 6, (gy[0] - g[0]) / 6], [(gx[1] - g[1]) / 6, (gy[1] - g[1]) / 6]]
+            det = j[0][0] * j[1][1] - j[0][1] * j[1][0]
+            s_ = [s_[0] + (j[1][1] * dx - j[0][1] * dy) / det, s_[1] + (-j[1][0] * dx + j[0][0] * dy) / det]
+        return s_, at(*s_)
+    paths = {}
+    for name, (a_, b_) in STROKES.items():
+        sp, last = [], (cx, cy)
+        for f in (0.0, 0.25, 0.5, 0.75, 1.0):
+            p = (a_[0] + (b_[0] - a_[0]) * f, a_[1] + (b_[1] - a_[1]) * f)
+            last, got = find(p, last)
+            check(got is not None and math.hypot(got[0] - p[0], got[1] - p[1]) < 25, f'{name}: the cursor finds {p} ({got})')
+            sp.append(last)
+        paths[name] = sp
+    rises, vols = {}, {}
+    for name, (a_, b_) in STROKES.items():
+        v0 = verts(VMF)
+        t0 = T.Terrain(VMF)
+        sp = paths[name]
+        steps = [{'move': sp[0]}, {'wait': 2}, {'press': 'left'}, {'sleep': 30}]
+        for q0, q1 in zip(sp, sp[1:]):
+            for k in range(1, 11):
+                steps += [{'move': [q0[0] + (q1[0] - q0[0]) * k / 10, q0[1] + (q1[1] - q0[1]) * k / 10]}, {'sleep': 40}]
+        steps += [{'release': 'left'}]
+        e.call(cmd='input', steps=steps)
+        while e.call(cmd='status')['input_pending']:
+            time.sleep(0.05)
+        e.settle(8)
+        save(e)
+        v1 = verts(VMF)
+        L = math.hypot(b_[0] - a_[0], b_[1] - a_[1])
+        ux, uy = (b_[0] - a_[0]) / L, (b_[1] - a_[1]) / L
+        # the deepest point of each cross-section of the stroke: from a low camera the cursor's ground point slides
+        # away as the ground under it sinks, so the dug line is not exactly the drawn one
+        rises[name] = []
+        for f in (0.25, 0.5, 0.75):
+            p = (a_[0] + (b_[0] - a_[0]) * f, a_[1] + (b_[1] - a_[1]) * f)
+            sec = [q[2] - w[2] for q, w in zip(v0, v1) if abs((q[0] - p[0]) * ux + (q[1] - p[1]) * uy) < 40 and abs(-(q[0] - p[0]) * uy + (q[1] - p[1]) * ux) < 320]
+            rises[name].append(max(sec) if sec else 0.0)
+        t1 = T.Terrain(VMF)
+        # ground taken away over the stroke's band, on a 16-unit grid; the band runs past both ends because the
+        # brush is where the cursor's ray meets the sunk ground, which slides it along the view
+        vol = 0.0
+        for i in range(-25, int(L / 16) + 26):
+            for k in range(-20, 21):
+                x, y = a_[0] + ux * i * 16 - uy * k * 16, a_[1] + uy * i * 16 + ux * k * 16
+                h0, h1 = t0.height(x, y), t1.height(x, y)
+                if h0 is not None and h1 is not None:
+                    vol += (h0 - h1) * 256
+        vols[name] = vol
+        print(f'   {name}: lowered at a quarter, half, three quarters of the stroke {[round(x, 1) for x in rises[name]]}')
+        e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
+        save(e)
+    ref = rises['across']
+    check(min(ref) > 80, f'across: the stroke lowered the ground all along, past what one allowance gives ({[round(x, 1) for x in ref]})')
+    print(f'   ground taken away: {", ".join(f"{k} {v / 1e6:.2f}" for k, v in vols.items())} (million cubic units)')
+    for name in ('away', 'toward'):
+        got = rises[name]
+        check(vols[name] > 0.8 * vols['across'], f'{name} from a low camera: as much ground taken as across ({vols[name] / 1e6:.2f} vs {vols["across"] / 1e6:.2f})')
+        check(all(g > 0.35 * min(ref) for g in got), f'{name}: every quarter of the stroke lowered ({[round(x, 1) for x in got]} vs across {[round(x, 1) for x in ref]})')
+finally:
+    e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
 sys.exit(1 if FAILS else 0)

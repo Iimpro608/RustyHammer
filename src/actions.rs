@@ -1193,7 +1193,7 @@ fn status(world: &mut World) -> Value {
         }
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);

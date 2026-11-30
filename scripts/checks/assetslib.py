@@ -121,6 +121,19 @@ def only_kit(ed, name, models):
     ed.call(cmd='kit', name=name, add=models)
 
 
+def build_strip(ed, name='Стены', models=None):
+    """Pieces snap only while the «Набор» strip is open: open it the way a hand does, from the catalogue."""
+    only_kit(ed, name, models or [WALLM])
+    ed.click('seg:Вещи', frames=4)
+    ed.click('seg:Каталог', frames=6)
+    ed.click('quick:bar', frames=6)
+    ed.wait_rect('kit:bar')
+
+
+def close_strip(ed):
+    ed.click('kit:bar:close', frames=6)
+
+
 def make_map(name='rhtest', extra='', roof=True):
     """A closed room 512×512×256 with a spawn and a light, and its own project file beside it. `extra` is more VMF
     entity text."""

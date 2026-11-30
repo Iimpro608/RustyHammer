@@ -74,6 +74,12 @@ pub fn moved(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             (x.bottom, x.base) = (z(x.bottom), z(x.base));
             Part::Fence(x)
         }
+        Part::Ramp(r) => {
+            let mut r = r.clone();
+            (r.a, r.b) = (f(r.a), f(r.b));
+            (r.bottom, r.z0, r.z1) = (z(r.bottom), z(r.z0), z(r.z1));
+            Part::Ramp(r)
+        }
     }
 }
 
@@ -142,6 +148,9 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
         let ed = world.resource::<Editor>();
         ed.doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| (id, t.to_string(), e.clone()))).collect()
     };
+    // copied rooms get groups of their own, or a copy and its original would be edited as one room
+    let mut next_group = super::room::next_group(&cache.parts)[1..].parse::<u64>().unwrap_or(1);
+    let mut copied_groups: HashMap<String, String> = HashMap::new();
     let mut out: Vec<SolidCh> = Vec::new();
     let mut done: HashSet<usize> = HashSet::new();
     let mut plans: Vec<(u64, Vec<usize>)> = groups.into_iter().collect();
@@ -209,8 +218,18 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
             let src = kv.iter().find(|(k, _)| k == parts::KEY).map(|(_, v)| v.clone()).unwrap_or_default();
             let Some(built) = parts::parse(&src) else { continue };
             let whole = by_recipe.get(&src) == Some(&idx.len()) && idx.iter().all(|i| solids[*i].1.is_some());
+            let group = built.group.as_ref().map(|g| {
+                copied_groups
+                    .entry(g.clone())
+                    .or_insert_with(|| {
+                        let x = format!("r{next_group}");
+                        next_group += 1;
+                        x
+                    })
+                    .clone()
+            });
             let new_built = match (&motion, whole) {
-                (Some((f, dz)), true) => Some(Built { part: moved(&built.part, f, *dz), group: built.group.clone() }),
+                (Some((f, dz)), true) => Some(Built { part: moved(&built.part, f, *dz), group }),
                 _ => None,
             };
             let kv = new_built.as_ref().map(recipe_kv).unwrap_or_else(plain_kv);

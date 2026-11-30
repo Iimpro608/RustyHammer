@@ -67,6 +67,13 @@ impl Default for EnvState {
     }
 }
 
+impl EnvState {
+    /// The map's own sky is in the view now.
+    pub fn sky_shown(&self) -> bool {
+        self.applied.is_some_and(|v| v.sky)
+    }
+}
+
 /// Why «Ночь» and «Небо карты» do nothing in the game-light views.
 pub const GAME_LOCK: &str = "В виде «Как в игре» свет, небо и туман берутся из самой карты (свет окружения, небо, туман). «Ночь» и «Небо карты» переключаются в «Ровном свете»";
 
@@ -201,7 +208,8 @@ pub fn sync(world: &mut World) {
             let amb = Vec3::new(lin(p.ambient[0]), lin(p.ambient[1]), lin(p.ambient[2])) * 0.9 * (p.ambient[3].max(0.0) / 50.0);
             let light = DirectionalLight { color: Color::linear_rgb(moon.x, moon.y, moon.z), illuminance: 1.0, shadow_maps_enabled: v.moon_shadow, ..default() };
             let tf = Transform::IDENTITY.looking_to(p.ray, if p.ray.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y });
-            let layers = if v.moon_shadow { RenderLayers::from_layers(&[0, MOON_LAYER]) } else { RenderLayers::layer(MOON_LAYER) };
+            // the 3D sky's camera takes the moon too, but not its shadow maps
+            let layers = if v.moon_shadow { RenderLayers::from_layers(&[0, MOON_LAYER]) } else { RenderLayers::from_layers(&[MOON_LAYER, crate::sky3d::SKY_LAYER]) };
             let (nc, first, maxd) = if v.moon_short { (2, 900.0, 3500.0) } else { (3, 900.0, 7000.0) };
             let cascades = CascadeShadowConfigBuilder { num_cascades: nc, first_cascade_far_bound: first, maximum_distance: maxd, ..default() }.build();
             match keep {
@@ -247,7 +255,8 @@ pub fn sync(world: &mut World) {
     st.applied = Some(v);
 }
 
-/// Source sky faces as a cubemap. Source names them rt=+X, bk=-X, lf=+Y, ft=-Y, up=+Z, dn=-Z; the side
+/// Source sky faces as a cubemap. Source names them rt=+X, lf=-X, bk=+Y, ft=-Y, up=+Z, dn=-Z (unlike Quake,
+/// lf and bk trade places: in the stock skies rt runs on into ft, ft into lf, lf into bk); the side
 /// faces line up with the cube faces as they are, up and down need a quarter turn.
 fn build_sky(world: &mut World) -> Result<Handle<Image>, String> {
     let name = world.resource::<Editor>().doc.world_key("skyname").ok_or("the map has no skyname")?;
@@ -261,15 +270,40 @@ fn build_sky(world: &mut World) -> Result<Handle<Image>, String> {
     };
     // wgpu face order +X -X +Y -Y +Z -Z in the cube's frame; Bevy samples with z negated, which makes
     // that frame Source x, z, y
-    let order: [(&str, u8); 6] = [("rt", 0), ("bk", 0), ("up", 1), ("dn", 2), ("lf", 0), ("ft", 0)];
+    let order: [(&str, u8); 6] = [("rt", 0), ("lf", 0), ("up", 1), ("dn", 2), ("bk", 0), ("ft", 0)];
     let faces: Vec<(u32, u32, Vec<u8>)> = order.iter().map(|(s, _)| face(s)).collect::<Result<_, _>>()?;
     let n = faces.iter().map(|f| f.0.max(f.1)).max().unwrap_or(256).clamp(16, 1024);
     let mut data = Vec::with_capacity((n * n * 4 * 6) as usize);
-    for ((w, h, px), (_, turn)) in faces.iter().zip(order.iter()) {
+    // a side face half as tall as wide (most Half-Life 2 skies) is the upper half; below the horizon one
+    // even haze, the average of the horizon rows, so the faces meet without seams
+    let half_face = |(w, h, _): &(u32, u32, Vec<u8>), turn: u8| turn == 0 && h * 2 <= *w;
+    let mut sum = [0u64; 3];
+    let mut cnt = 0u64;
+    for (f, (_, turn)) in faces.iter().zip(order.iter()) {
+        if half_face(f, *turn) {
+            let (w, h, px) = f;
+            for x in 0..*w {
+                let k = (((h - 1) * w + x) * 4) as usize;
+                for c in 0..3 {
+                    sum[c] += px[k + c] as u64;
+                }
+                cnt += 1;
+            }
+        }
+    }
+    let haze = sum.map(|s| (s / cnt.max(1)) as u8);
+    for (f, (_, turn)) in faces.iter().zip(order.iter()) {
+        let half = half_face(f, *turn);
+        let (w, h, px) = f;
         for j in 0..n {
             for i in 0..n {
                 let up = (i as f32 + 0.5) / n as f32 * 2.0 - 1.0;
                 let vp = (j as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                if half && vp > 0.0 {
+                    data.extend_from_slice(&[haze[0], haze[1], haze[2], 255]);
+                    continue;
+                }
+                let vp = if half { vp * 2.0 + 1.0 } else { vp };
                 let (u, v) = match turn {
                     1 => (-vp, up),
                     2 => (vp, -up),
@@ -294,7 +328,12 @@ fn build_sky(world: &mut World) -> Result<Handle<Image>, String> {
 }
 
 fn sky(world: &mut World, v: View) -> Value {
-    let Some(cam) = v.cam else { return json!(false) };
+    let Some(main) = v.cam else { return json!(false) };
+    // behind the 3D sky the 2D sky is drawn by the sky camera
+    let cam = crate::sky3d::sky_target(world, main);
+    if cam != main {
+        world.entity_mut(main).remove::<Skybox>();
+    }
     if !v.sky {
         world.entity_mut(cam).remove::<Skybox>();
         return json!(false);
@@ -337,7 +376,7 @@ fn sky(world: &mut World, v: View) -> Value {
 
 /// A shot camera sees what the main view sees.
 pub fn copy_view_env(world: &World, from: Entity) -> (Option<DistanceFog>, Option<Skybox>) {
-    (world.get::<DistanceFog>(from).cloned(), world.get::<Skybox>(from).cloned())
+    (world.get::<DistanceFog>(from).cloned(), world.get::<Skybox>(from).cloned().or_else(|| crate::sky3d::skybox(world)))
 }
 
 /// The skybox pass multiplies by the camera exposure (default EV100 9.7); the rest of the scene is

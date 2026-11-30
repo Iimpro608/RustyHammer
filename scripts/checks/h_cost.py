@@ -9,7 +9,7 @@ usage: h_cost.py [--only-compile] [--nofound] [--noplinth] [--sink N]   (writes 
 import json, os, re, shutil, struct, subprocess, sys, time
 from pathlib import Path
 
-sys.path.insert(0, 'C:/Users/user/Desktop/gmod-server/tools/map-editor/wfedit-house/scripts/checks')
+sys.path.insert(0, 'C:/Users/user/Desktop/RustyHammer/wfedit-house/scripts/checks')
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 sys.path[:0] = [r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/gen', r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools']
 from hlib import *

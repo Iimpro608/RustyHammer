@@ -13,9 +13,12 @@ use crate::brushes::{BrushReq, BrushSel};
 use crate::editor::{Editor, ViewState};
 use crate::scene::{to_bevy32, to_source};
 
-/// Half the side of a grip square and how near a press must land, screen pixels.
-const GRIP_HALF: f32 = 5.0;
-const GRIP_REACH: f32 = 9.0;
+/// Half the side of a grip square and how near a press must land, in UI points: they grow with the UI scale.
+const GRIP_HALF: f32 = 6.0;
+const GRIP_REACH: f32 = 12.0;
+/// A face seen this nearly head-on is dragged by the pointer's height instead of along its normal, which
+/// the pointer can hardly follow from there.
+const HEAD_ON: f32 = 0.9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -48,6 +51,11 @@ pub struct GripDrag {
     base: Vec3,
     anchor: Option<Vec3>,
     up: bool,
+    /// Head-on face drags: the press point and the units one pointer pixel stands for at the face.
+    head_on: Option<(Vec2, f32)>,
+    /// Why the brush would refuse the change as it stands now; drawn red while dragging.
+    pub refused: Option<String>,
+    checked: Option<(f32, Vec3)>,
 }
 
 #[derive(Default)]
@@ -60,6 +68,8 @@ pub struct Grips {
     corners: Vec<Vec3>,
     edges: Vec<(usize, usize)>,
     pub drag: Option<GripDrag>,
+    /// The UI scale, as the screen positions are in pixels.
+    zoom: f32,
 }
 
 impl Grips {
@@ -69,7 +79,8 @@ impl Grips {
 
     /// A grip under the pointer: the move handles give way to it.
     pub fn near(&self, p: Vec2) -> bool {
-        self.brush.is_some() && self.list.iter().any(|g| g.screen.is_some_and(|s| s.distance(p) <= GRIP_REACH))
+        let reach = GRIP_REACH * self.zoom.max(0.5);
+        self.brush.is_some() && self.list.iter().any(|g| g.screen.is_some_and(|s| s.distance(p) <= reach))
     }
 }
 
@@ -169,6 +180,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
     };
     {
         let mut u = world.resource_mut::<UiState>();
+        u.grips.zoom = u.zoom.max(0.5);
         for g in u.grips.list.iter_mut() {
             // a face grip only on faces turned to the camera; the hidden ones would sit on top of the visible ones
             let shown = match g.kind {
@@ -190,11 +202,17 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         let grid = world.resource::<ViewState>().grid.max(1.0);
         if let Some((_, r)) = ray {
             match d.grip.kind {
-                Kind::Face(_) => {
-                    if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
-                        d.dist = (t / grid).round() * grid;
+                Kind::Face(_) => match d.head_on {
+                    Some((p0, upp)) => {
+                        let p = ray.map(|r| r.0).unwrap_or(p0);
+                        d.dist = (((p0.y - p.y) * upp) / grid).round() * grid;
                     }
-                }
+                    None => {
+                        if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
+                            d.dist = (t / grid).round() * grid;
+                        }
+                    }
+                },
                 _ => {
                     // Alt pressed or let go mid-drag: carry on from where the corner stands, on the other plane
                     if alt != d.up {
@@ -214,6 +232,10 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
                     }
                 }
             }
+        }
+        if d.checked != Some((d.dist, d.off)) {
+            d.checked = Some((d.dist, d.off));
+            d.refused = refusal(world, &d);
         }
         if just_released || !pressed {
             world.resource_mut::<UiState>().grips.drag = None;
@@ -238,22 +260,61 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
     if !just_pressed || over_ui {
         return false;
     }
-    let Some((p, _)) = ray else { return false };
+    let Some((p, r)) = ray else { return false };
     let hit = {
         let u = world.resource::<UiState>();
+        let reach = GRIP_REACH * u.grips.zoom.max(0.5);
         let brush = u.grips.brush;
         // a corner wins over an edge dot at about the same spot
         u.grips
             .list
             .iter()
             .filter_map(|g| g.screen.map(|s| (g, s.distance(p) + if matches!(g.kind, Kind::Edge(..)) { 2.0 } else { 0.0 })))
-            .filter(|(_, d)| *d <= GRIP_REACH)
+            .filter(|(_, d)| *d <= reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(g, _)| (brush, g.clone()))
     };
     let Some((Some(brush), grip)) = hit else { return false };
-    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, up: alt });
+    let head_on = match (grip.kind, &cam) {
+        (Kind::Face(_), Some((c, gt))) if grip.normal.dot(*r.direction).abs() > HEAD_ON => {
+            // units per pixel at the face: a known span beside it, measured on screen
+            let side = gt.right() * 64.0;
+            match (c.world_to_viewport(gt, grip.center), c.world_to_viewport(gt, grip.center + side)) {
+                (Ok(a), Ok(b)) if a.distance(b) > 1.0 => Some((p, 64.0 / a.distance(b))),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, up: alt, head_on, refused: None, checked: None });
     true
+}
+
+/// What the brush would answer to the drag as it stands: the same test the change itself runs.
+fn refusal(world: &World, d: &GripDrag) -> Option<String> {
+    let text = world.resource::<Editor>().doc.solid(d.brush)?.to_string();
+    match d.grip.kind {
+        Kind::Face(side) => {
+            if d.dist.abs() < 0.5 {
+                return None;
+            }
+            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: браш вывернется или потеряет другую грань".to_string())
+        }
+        _ => {
+            if d.off.length() < 0.5 {
+                return None;
+            }
+            let s = to_source(d.off);
+            let to: Vec<[f64; 3]> = d.grip.src.iter().map(|p| [p[0] + s[0].round() as f64, p[1] + s[1].round() as f64, p[2] + s[2].round() as f64]).collect();
+            let mut n = 0u64;
+            crate::reshape::move_corners(&text, &d.grip.src, &to, || {
+                n += 1;
+                n
+            })
+            .err()
+            .map(|e| format!("так нельзя: {}", e.text()))
+        }
+    }
 }
 
 fn mark_name(k: Kind) -> String {
@@ -280,10 +341,10 @@ pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
             continue;
         }
         let active = g.drag.as_ref().is_some_and(|d| d.grip.kind == gr.kind);
-        let near = hover.is_some_and(|h| h.distance(c) * zoom <= GRIP_REACH);
+        let near = hover.is_some_and(|h| h.distance(c) <= GRIP_REACH);
         let grow = if active || near { 1.3 } else { 1.0 };
         let fill = if active { theme::ACCENT } else if near { egui::Color32::from_rgb(255, 236, 190) } else { egui::Color32::from_rgb(240, 240, 240) };
-        let half = GRIP_HALF / zoom.max(0.5) * grow;
+        let half = GRIP_HALF * grow;
         if let Kind::Edge(..) = gr.kind {
             let rad = half * 0.75;
             painter.circle(c, rad, fill, dark);
@@ -307,7 +368,14 @@ pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
                     format!("{:+} {:+} {:+}", v[0], v[1], v[2])
                 }
             };
-            painter.text(at, egui::Align2::RIGHT_BOTTOM, text, egui::FontId::proportional(12.0), theme::ACCENT);
+            match &d.refused {
+                Some(why) => {
+                    painter.text(at, egui::Align2::RIGHT_BOTTOM, format!("{text}\n{why}"), egui::FontId::proportional(13.0), theme::WARN);
+                }
+                None => {
+                    painter.text(at, egui::Align2::RIGHT_BOTTOM, text, egui::FontId::proportional(13.0), theme::ACCENT);
+                }
+            }
         }
     }
 }
@@ -315,7 +383,7 @@ pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
 /// Where the dragged face or corners would land.
 pub fn draw(gizmos: &mut Gizmos, g: &Grips) {
     let Some(d) = &g.drag else { return };
-    let c = Color::srgb(1.0, 0.75, 0.3);
+    let c = if d.refused.is_some() { Color::srgb(1.0, 0.3, 0.25) } else { Color::srgb(1.0, 0.75, 0.3) };
     match d.grip.kind {
         Kind::Face(_) => {
             let off = d.grip.normal * d.dist;

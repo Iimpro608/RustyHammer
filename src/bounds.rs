@@ -616,7 +616,7 @@ mod tests {
         let mut d = small();
         let f = find(&d, &mut InfoCache::new());
         let a = crate::heightmap::area(&d, &f).unwrap();
-        let h = crate::heightmap::Heights { w: 2, h: 2, bits: 16, v: vec![0.0, 1.0, 0.0, 1.0] };
+        let h = crate::heightmap::Heights { w: 2, h: 2, bits: 16, v: vec![0.0, 1.0, 0.0, 1.0], range: None };
         let p = crate::heightmap::plan(&a, &h);
         let g = crate::heightmap::grid(&a, &p, &h, 800.0, 0);
         for (id, text, _) in crate::heightmap::solids(&mut d, &a, &p, &g).unwrap() {

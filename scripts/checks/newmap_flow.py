@@ -116,8 +116,7 @@ try:
     t0 = time.time()
     while not e.rect('build:go') and time.time() - t0 < 20:
         e.settle(3)
-    check(e.rect('build:mode:area') is None, 'no «Область» for a plain map')
-    check(e.rect('build:install') is None, 'no «Положить в игру» for a plain map')
+    check(e.call(cmd='compile', op='status')['install'] is False, '«Положить в игру» is off unless ticked')
     e.click('build:mode:draft')
     print(e.shot('build_dialog'))
     e.click('build:go', frames=8)

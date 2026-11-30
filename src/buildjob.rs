@@ -170,7 +170,7 @@ fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
 
 /// After a good build: open the map in the game if asked.
 fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
-    let gmod = paths.0.gmod.clone();
+    let mut gmod = paths.0.gmod.clone();
     let Some(job) = b.job.as_mut() else { return };
     if !job.launch || job.launched.is_some() {
         return;
@@ -179,6 +179,9 @@ fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
     let Some(fin) = st.finished.clone() else { return };
     drop(st);
     let map = fin.get("map").and_then(|m| m.as_str()).unwrap_or(crate::limits::TEST_NAME).to_string();
+    if let Some(g) = fin.get("gmod").and_then(|g| g.as_str()) {
+        gmod = g.into();
+    }
     job.launched = Some(match launch_game(&gmod, &map) {
         Ok(how) => how,
         Err(e) => format!("не вышло открыть игру: {e}"),
@@ -284,6 +287,10 @@ fn kill_tree(pid: u32) {
 /// Opens the map in the local client: a running game gets `-hijack +map`, otherwise Steam starts it.
 fn launch_game(gmod: &std::path::Path, map: &str) -> Result<String, String> {
     let exe = gmod.join("bin/win64/gmod.exe");
+    // the checks stop here: what would start, nothing started
+    if std::env::var_os("WF_LAUNCH_DRY").is_some() {
+        return Ok(format!("не запускалось (проверка): {} +map {map}", exe.display()));
+    }
     let running = Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq gmod.exe", "/NH"])
         .stdin(Stdio::null())
@@ -355,7 +362,8 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
         return Err(format!("mode: draft, area, full (not {mode})"));
     }
     if crate::app::is_plain(world) {
-        return crate::plainbuild::start(world, &req);
+        let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
+        return crate::plainbuild::start(world, &req, area);
     }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
@@ -412,10 +420,9 @@ fn plan(world: &mut World) -> Result<Value, String> {
     if plain {
         let v = crate::plainbuild::plan(world);
         let mut b = world.resource_mut::<BuildUi>();
-        if b.mode == "area" {
-            b.mode = "draft".into();
-        }
+        // a map of its own goes into the game only when ticked for this build
         b.install = false;
+        b.launch = false;
         b.plan = Some(Arc::new(Mutex::new(PlanState { result: Some(Ok(v.clone())) })));
         return Ok(v);
     }
@@ -527,9 +534,6 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut close_for_settings = false;
     egui::Window::new("Собрать карту").constrain_to(crate::ui::theme::work_rect()).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         for (id, label, about) in MODES {
-            if b.plain && id == "area" {
-                continue;
-            }
             let est = match &plan {
                 Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
                 Some(Err(_)) => None,
@@ -552,7 +556,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                         });
                     });
                     ui.label(egui::RichText::new(about).size(12.5).color(theme::TEXT_DIM));
-                    if !why.is_empty() && id != "area" {
+                    if !why.is_empty() && id != "area" && !b.plain {
                         ui.label(theme::faint(why));
                     }
                 })
@@ -598,7 +602,33 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                     close_for_settings = true;
                 }
             }
-            ui.label(theme::faint("Готовая карта ляжет в папку сборки проекта, в игру она не кладётся."));
+            let (to, exists) = match &plan {
+                Some(Ok(p)) => (p.get("install_to").and_then(|x| x.as_str()).map(String::from), p.get("install_exists").and_then(|x| x.as_bool()).unwrap_or(false)),
+                _ => (None, false),
+            };
+            ui.add_enabled_ui(to.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.checkbox(&mut b.install, "Положить в игру");
+                    theme::mark(ui.ctx(), "build:install", r.rect);
+                    if let Some(t) = &to {
+                        // the folder and the file; the whole path on hover
+                        let p = std::path::Path::new(t);
+                        let short = format!("{}/{}", p.parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy()).unwrap_or_default(), p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+                        ui.label(theme::faint(if exists { format!("заменит {short}") } else { format!("в {short}") })).on_hover_text(t.as_str());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(b.install, |ui| {
+                        let r = ui.checkbox(&mut b.launch, "Открыть в игре");
+                        theme::mark(ui.ctx(), "build:launch", r.rect);
+                    });
+                    ui.label(egui::RichText::new("не проверено в игре").size(12.0).color(theme::WARN))
+                        .on_hover_text("Перенос в игру и запуск карты, сделанной в редакторе, пока не опробованы. Без галочек карта остаётся только в папке сборки.");
+                });
+            });
+            if !b.install {
+                b.launch = false;
+            }
         } else {
             let r = ui.checkbox(&mut b.install, "Положить в игру как rp_wf_edit");
             theme::mark(ui.ctx(), "build:install", r.rect);
@@ -631,7 +661,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         });
     });
     if go {
-        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install && !b.plain, "launch": b.launch && !b.plain, "gentle": b.gentle});
+        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch && b.install, "gentle": b.gentle});
         if b.mode == "area" {
             v["around"] = json!(if b.around_selection { "selection" } else { "camera" });
             v["radius"] = json!(b.radius);
@@ -666,6 +696,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut jumps: Vec<Value> = Vec::new();
     let mut copy = None;
     let mut open_log = None;
+    let mut launch_now = false;
     egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
@@ -783,6 +814,13 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         copy = Some(format!("map {map}"));
                     }
                 });
+                if job.launched.is_none() && !job.launch {
+                    let r = ui.button("Открыть в игре");
+                    theme::mark(ui.ctx(), "build:open_game", r.rect);
+                    if r.clicked() {
+                        launch_now = true;
+                    }
+                }
             } else if job.pid == 0 {
                 ui.label(theme::dim(format!("Готовый файл: {}", f.get("out").and_then(|x| x.as_str()).unwrap_or(""))));
             } else {
@@ -829,6 +867,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     if let Some(c) = copy {
         ctx.copy_text(c);
         b.copied = Some(Instant::now());
+    }
+    if launch_now {
+        if let Some(j) = b.job.as_mut() {
+            j.launch = true;
+        }
     }
     for j in jumps {
         push(actions, j);

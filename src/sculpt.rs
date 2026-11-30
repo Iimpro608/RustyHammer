@@ -382,6 +382,10 @@ pub struct Stroke {
     pub dabs: u32,
     /// Where the cursor rests and how far the centre has risen or sunk since it came to rest there.
     hold: Option<(V3, f64)>,
+    /// The brush centre at the last dab, and seconds since it last moved: «Поднять», «Опустить» and «Шум» work by
+    /// the distance the brush travels, and by time only once it has come to rest.
+    prev: Option<V3>,
+    still: f64,
     /// Shift held: the stroke smooths whatever brush is chosen.
     pub smoothing: bool,
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
@@ -389,7 +393,11 @@ pub struct Stroke {
     paint_to: HashMap<usize, Option<f64>>,
 }
 
-/// Raise and lower: units per second at the centre per point of strength (35 gives 56 units/s).
+/// Raise and lower while the brush moves: one pass over a spot lifts it by this much per point of strength, at any
+/// speed (with the smooth falloff the weights along a pass through the centre add up to one radius). 35, the
+/// default, gives a person's height.
+const PASS: f64 = 72.0 / 35.0;
+/// Raise and lower while the brush rests in one place: units per second at the centre per point of strength.
 const RATE: f64 = 1.6;
 /// Holding the button without moving changes the centre by at most this much.
 const HOLD_CAP: f64 = 48.0;
@@ -482,6 +490,8 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.last = None;
         s.dabs = 0;
         s.hold = None;
+        s.prev = None;
+        s.still = 0.0;
         world.resource_mut::<Terrain>().busy = true;
         let _s = info_span!("sculpt_start").entered();
     }
@@ -533,20 +543,26 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let paint = brush == Brush::Paint;
     // a press held in one place stops changing the height after HOLD_CAP: one long click cannot make a spike
     let shaping = matches!(brush, Brush::Raise | Brush::Lower | Brush::Noise);
-    let capped = {
+    let (capped, amount) = {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
+        let ds = st.prev.map_or(0.0, |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt());
+        st.prev = Some(c);
+        // the cursor reports a move every few frames: frames between moves are not rest
+        st.still = if ds > 0.5 { 0.0 } else { st.still + dt };
+        let resting = st.still > 0.2;
+        let amount = s * if resting { RATE * dt } else { PASS * ds / r };
         let moved = st.hold.is_none_or(|(at, _)| ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
         if moved {
             st.hold = Some((c, 0.0));
         }
         let (at, done) = st.hold.unwrap();
-        let step = if shaping { s * RATE * dt } else { 0.0 };
-        if done >= HOLD_CAP {
-            true
+        let step = if shaping && resting { amount } else { 0.0 };
+        if done >= HOLD_CAP && resting {
+            (true, amount)
         } else {
             st.hold = Some((at, done + step));
-            false
+            (false, amount)
         }
     };
     if capped && shaping {
@@ -672,14 +688,14 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 }
                 let z = v[2];
                 let nz = match brush {
-                    Brush::Raise => z + s * RATE * dt * w,
-                    Brush::Lower => z - s * RATE * dt * w,
+                    Brush::Raise => z + amount * w,
+                    Brush::Lower => z - amount * w,
                     Brush::Smooth => z + (neighbour_mean(&old, p.n, k) - z) * ease(s / 100.0 * 8.0, w),
                     Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
                     Brush::Noise => {
                         let scale = (r / 2.5).max(24.0);
                         let (x, y) = ui.mirror.fold(v[0], v[1], mid);
-                        z + s * RATE * dt * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
+                        z + amount * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
                     }
                     Brush::Blur => blurred[k],
                     Brush::Plateau => {

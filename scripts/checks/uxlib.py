@@ -5,6 +5,8 @@ other port commands only set the scene up.
 """
 import json, math, os, socket, sys, time
 
+import ownport
+
 PORT = int(os.environ.get('WF_PORT', '27760'))
 SHOTS = os.environ.get('WF_SHOTS', '.')
 TAG = os.environ.get('WF_TAG', 's100')
@@ -12,6 +14,18 @@ TAG = os.environ.get('WF_TAG', 's100')
 
 class Ed:
     def __init__(self, port=PORT):
+        # the launcher names the stderr of the editor it started; only that editor is driven
+        err = os.environ.get('WF_EDITOR_ERR')
+        if not err:
+            raise SystemExit('FAIL WF_EDITOR_ERR is not set: the launcher must name the stderr file of the editor it started')
+        t0 = time.time()
+        try:
+            while not ownport.held(port, err):
+                if time.time() - t0 > 180:
+                    raise SystemExit(f'FAIL the editor writing {err} never said it holds port {port}')
+                time.sleep(0.2)
+        except ownport.Taken as e:
+            raise SystemExit(f'FAIL {e}; not driving whatever holds it')
         for _ in range(120):
             try:
                 self.sock = socket.create_connection(('127.0.0.1', port))

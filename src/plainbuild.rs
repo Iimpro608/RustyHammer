@@ -438,70 +438,217 @@ fn shell_piece(t: &str) -> bool {
     !crate::brushedit::has_disp(t) && materials(t).all(|m| m.eq_ignore_ascii_case("TOOLS/TOOLSNODRAW") || m.eq_ignore_ascii_case("TOOLS/TOOLSSKYBOX"))
 }
 
+/// What the build did about ground and water below the map's floor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Under {
+    /// Nothing is below the floor.
+    Fine,
+    /// The floor's top went from the first height to the second.
+    Lowered(f64, f64),
+    /// Ground or water went through a floor-like slab that is not part of a whole shell (floor, four walls, ceiling).
+    NoShell,
+    /// The floor cannot go low enough: the engine's lower edge, or another sealed room under the map.
+    NoRoom,
+}
+
+impl Under {
+    /// The line for the build window, in plain words.
+    pub fn say(&self) -> Option<&'static str> {
+        match self {
+            Under::Fine => None,
+            Under::Lowered(..) => Some("Земля или вода опущены ниже дна карты — для сборки дно опущено под них, файл карты не изменён."),
+            Under::NoShell => Some(
+                "Не нашёл дно карты — вода и земля ниже него в игру не попадут. Поднимите дно канавы и воду выше самого низа карты или закройте карту снизу целиком.",
+            ),
+            Under::NoRoom => Some(
+                "Канава или вода слишком глубоко: ниже дно карты не опустить (там край мира или другая закрытая комната). То, что ниже, в игру не попадёт — сделайте канаву мельче.",
+            ),
+        }
+    }
+
+    /// The same for a map the generator builds: its shell comes from the generator and is not lowered.
+    pub fn say_generated(&self) -> Option<&'static str> {
+        match self {
+            Under::Lowered(..) => Some(
+                "Земля или вода опущены ниже дна карты. Эту карту собирает генератор, дно здесь не опускается — то, что ниже, в игру не попадёт. Поднимите дно канавы и воду.",
+            ),
+            other => other.say(),
+        }
+    }
+}
+
+struct Piece {
+    id: u64,
+    text: String,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// A sealed box around the map: a floor slab, walls standing on it along all four edges up to one height,
+/// and a ceiling over them.
+struct Shell {
+    floor: usize,
+    walls: Vec<usize>,
+    top: f64,
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0
+}
+
+fn thin(p: &Piece) -> bool {
+    p.hi[2] - p.lo[2] < (p.hi[0] - p.lo[0]).min(p.hi[1] - p.lo[1])
+}
+
+/// Every floor among the shell pieces that has a whole shell on it.
+fn shells(ps: &[Piece]) -> Vec<Shell> {
+    let mut out = Vec::new();
+    for (fi, f) in ps.iter().enumerate().filter(|(_, p)| thin(p)) {
+        let on_floor: Vec<usize> = (0..ps.len())
+            .filter(|&i| {
+                let p = &ps[i];
+                i != fi
+                    && p.hi[2] > f.hi[2] + 1.0
+                    && (near(p.lo[2], f.hi[2]) || near(p.lo[2], f.lo[2]))
+                    && {
+                        // a wall stands on the floor or beside it, as thick as it is
+                        let w = (p.hi[0] - p.lo[0]).min(p.hi[1] - p.lo[1]) + 1.0;
+                        (0..2).all(|k| p.lo[k] >= f.lo[k] - w && p.hi[k] <= f.hi[k] + w)
+                    }
+            })
+            .collect();
+        let mut walls = Vec::new();
+        let mut tops = Vec::new();
+        let mut whole = true;
+        // the four edges: x low, x high, y low, y high
+        for (axis, high) in [(0, false), (0, true), (1, false), (1, true)] {
+            let along = 1 - axis;
+            let mut spans: Vec<(f64, f64, usize)> = on_floor
+                .iter()
+                .map(|&i| (i, &ps[i]))
+                .filter(|(_, p)| {
+                    let edge = if high { f.hi[axis] } else { f.lo[axis] };
+                    near(if high { p.hi[axis] } else { p.lo[axis] }, edge) || near(if high { p.lo[axis] } else { p.hi[axis] }, edge)
+                })
+                .filter(|(_, p)| p.hi[axis] - p.lo[axis] < (f.hi[axis] - f.lo[axis]) / 4.0)
+                .map(|(i, p)| (p.lo[along], p.hi[along], i))
+                .collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // a wall may stop where the walls across the corner stand
+            let inset = spans.iter().map(|s| ps[s.2].hi[axis] - ps[s.2].lo[axis]).fold(0.0, f64::max) + 1.0;
+            let (from, to) = (f.lo[along] + inset, f.hi[along] - inset);
+            let mut reach = from;
+            for s in &spans {
+                if s.0 <= reach + 1.0 {
+                    reach = reach.max(s.1);
+                }
+            }
+            if spans.is_empty() || reach < to {
+                whole = false;
+                break;
+            }
+            for s in &spans {
+                walls.push(s.2);
+                tops.push(ps[s.2].hi[2]);
+            }
+        }
+        if !whole {
+            continue;
+        }
+        let top = tops.iter().copied().fold(f64::MIN, f64::max);
+        if tops.iter().any(|t| !near(*t, top)) {
+            continue;
+        }
+        let ceiling = ps.iter().any(|c| near(c.lo[2], top) && (0..2).all(|k| c.lo[k] <= f.lo[k] + 1.0 && c.hi[k] >= f.hi[k] - 1.0));
+        if ceiling {
+            walls.sort_unstable();
+            walls.dedup();
+            out.push(Shell { floor: fi, walls, top });
+        }
+    }
+    out
+}
+
 /// The ground stands on the floor slab of its shell, and displacements neither seal nor fill: ground dug
 /// below that floor (a ditch, a pond) and water put there are outside the map. vbsp then drops the water
 /// and vrad leaves that ground black, and a player walks on the floor over it. The copy that is built gets
 /// the floor and the shell walls that stand on it lowered under the lowest such ground and water.
-/// Returns the text and (old, new) height of the floor's top when it moved.
-pub fn seal_under(path: &Path, text: String) -> Result<(String, Option<(f64, f64)>), String> {
+pub fn seal_under(path: &Path, text: String) -> Result<(String, Under), String> {
     let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text.clone())?;
-    let world: Vec<(u64, String, [f64; 3], [f64; 3])> = d
+    let ps: Vec<Piece> = d
         .solids()
         .filter(|(_, o)| matches!(o, crate::doc::SolidOwner::World))
         .filter_map(|(id, _)| {
             let t = d.solid(id)?;
+            if !shell_piece(t) {
+                return None;
+            }
             let (lo, hi) = solid_box(t)?;
-            Some((id, t.to_string(), lo, hi))
+            Some(Piece { id, text: t.to_string(), lo, hi })
         })
         .collect();
-    let floor = world
-        .iter()
-        .filter(|(_, t, lo, hi)| shell_piece(t) && hi[2] - lo[2] < (hi[0] - lo[0]).min(hi[1] - lo[1]))
-        .max_by(|a, b| {
-            let area = |x: &(u64, String, [f64; 3], [f64; 3])| ((x.3[0] - x.2[0]) * (x.3[1] - x.2[1])).round();
-            area(a).total_cmp(&area(b)).then(b.3[2].total_cmp(&a.3[2]))
-        })
-        .map(|(id, _, lo, hi)| (*id, *lo, *hi));
-    let Some((fid, flo, fhi)) = floor else { return Ok((text, None)) };
-    let over = |lo: &[f64; 3], hi: &[f64; 3]| lo[0] < fhi[0] && hi[0] > flo[0] && lo[1] < fhi[1] && hi[1] > flo[1];
-    let mut low = f64::MAX;
+    // the displaced surfaces themselves, whatever block they were made from, and the water
+    let mut ground: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    let mut water: Vec<([f64; 3], [f64; 3])> = Vec::new();
     for (id, _) in d.solids() {
         let Some(t) = d.solid(id) else { continue };
-        let Some((lo, hi)) = solid_box(t) else { continue };
-        if !over(&lo, &hi) {
-            continue;
-        }
-        // ground that stands on this floor, not displacements of some other sealed room under it
-        if crate::brushedit::has_disp(t) && (lo[2] - fhi[2]).abs() < 1.0 {
-            for p in crate::terrain::patches_of(id, t) {
-                low = low.min(p.lo[2]);
-            }
-        } else if materials(t).any(|m| crate::layers::of_world(m) == crate::layers::Layer::Water) && hi[2] > flo[2] && lo[2] < fhi[2] {
-            low = low.min(lo[2]);
+        if crate::brushedit::has_disp(t) {
+            ground.extend(crate::terrain::patches_of(id, t).iter().map(|p| (p.lo, p.hi)));
+        } else if materials(t).any(|m| crate::layers::of_world(m) == crate::layers::Layer::Water) {
+            water.extend(solid_box(t));
         }
     }
-    if low >= fhi[2] + 1.0 {
-        return Ok((text, None));
+    // a surface or water over this floor that reaches above its underside and starts under `top`
+    let inside = |f: &Piece, b: &([f64; 3], [f64; 3]), top: f64| {
+        let c = [(b.0[0] + b.1[0]) / 2.0, (b.0[1] + b.1[1]) / 2.0];
+        c[0] > f.lo[0] && c[0] < f.hi[0] && c[1] > f.lo[1] && c[1] < f.hi[1] && b.1[2] > f.lo[2] && b.0[2] < top
+    };
+    let lowest = |f: &Piece, top: f64| ground.iter().chain(&water).filter(|b| inside(f, b, top)).map(|b| b.0[2]).fold(f64::MAX, f64::min);
+    // the shell holding most of the ground; of equals the lowest
+    let all = shells(&ps);
+    let shell = all
+        .iter()
+        .map(|s| (s, ground.iter().filter(|b| inside(&ps[s.floor], b, s.top)).count()))
+        .filter(|(_, n)| *n > 0)
+        .max_by(|a, b| a.1.cmp(&b.1).then(ps[b.0.floor].hi[2].total_cmp(&ps[a.0.floor].hi[2])))
+        .map(|(s, _)| s);
+    let Some(shell) = shell else {
+        // a floor-like slab the ground stands on and is dug through, with no whole shell to lower
+        let area = |p: &Piece| (p.hi[0] - p.lo[0]) * (p.hi[1] - p.lo[1]);
+        let slab = ps
+            .iter()
+            .filter(|p| thin(p) && ground.iter().any(|b| inside(p, b, f64::MAX) && b.1[2] > p.hi[2] - 1.0))
+            .max_by(|a, b| area(a).total_cmp(&area(b)).then(b.hi[2].total_cmp(&a.hi[2])));
+        let lost = slab.is_some_and(|f| lowest(f, f64::MAX) < f.hi[2] - 1.0);
+        return Ok((text, if lost { Under::NoShell } else { Under::Fine }));
+    };
+    let f = &ps[shell.floor];
+    let low = lowest(f, shell.top);
+    if low >= f.hi[2] - 1.0 {
+        return Ok((text, Under::Fine));
     }
-    let thick = fhi[2] - flo[2];
-    let top = (((low - UNDER) / 16.0).floor() * 16.0).max(-crate::app::newmap::ENGINE_LIMIT + thick);
-    if top >= fhi[2] {
-        return Ok((text, None));
-    }
+    let thick = f.hi[2] - f.lo[2];
+    let top = ((low - UNDER) / 16.0).floor() * 16.0;
     let bottom = top - thick;
-    for (id, t, lo, hi) in &world {
-        let moved = if *id == fid {
-            crate::water::move_coord(t, 2, &[(fhi[2], top), (flo[2], bottom)])
-        } else if shell_piece(t) && hi[2] > fhi[2] && ((lo[2] - fhi[2]).abs() < 1.0 || (lo[2] - flo[2]).abs() < 1.0) && (0..2).any(|k| (lo[k] - flo[k]).abs() < 1.0 || (hi[k] - fhi[k]).abs() < 1.0) {
-            // a wall standing on the floor (or on its underside) at its edge
-            let to = if (lo[2] - fhi[2]).abs() < 1.0 { top } else { bottom };
-            crate::water::move_coord(t, 2, &[(lo[2], to)])
+    // the engine's world ends at -16384; another sealed room under the map (a 3D sky) must stay apart
+    let ours = |i: usize| i == shell.floor || shell.walls.contains(&i);
+    let blocked = bottom < -crate::app::newmap::ENGINE_LIMIT
+        || ps.iter().enumerate().any(|(i, p)| !ours(i) && p.hi[2] > bottom && p.lo[2] < f.lo[2] && (0..2).all(|k| p.lo[k] < f.hi[k] && p.hi[k] > f.lo[k]));
+    if blocked {
+        return Ok((text, Under::NoRoom));
+    }
+    for (i, p) in ps.iter().enumerate() {
+        let moved = if i == shell.floor {
+            crate::water::move_coord(&p.text, 2, &[(f.hi[2], top), (f.lo[2], bottom)])
+        } else if shell.walls.contains(&i) {
+            let to = if near(p.lo[2], f.hi[2]) { top } else { bottom };
+            crate::water::move_coord(&p.text, 2, &[(p.lo[2], to)])
         } else {
             continue;
         };
-        d.put_solid(*id, Some(moved.ok_or("brush text not understood")?))?;
+        d.put_solid(p.id, Some(moved.ok_or("brush text not understood")?))?;
     }
-    Ok((d.render(), Some((fhi[2], top))))
+    Ok((d.render(), Under::Lowered(f.hi[2], top)))
 }
 
 /// Each build runs in a folder of its own under `<out>/.rh_build`, made new for it and removed after it; only the
@@ -680,9 +827,11 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         if !setup.skipped.is_empty() {
             s.lines.push(format!("сборка не читает VPK и GMA из проекта: {}", setup.skipped.join(", ")));
         }
-        if let Some((from, to)) = lowered {
-            crate::wlog!("дно карты для сборки: {from:.0} -> {to:.0}");
-            s.lines.push("Земля или вода опущены ниже дна карты — для сборки дно опущено под них, файл карты не изменён.".to_string());
+        if lowered != Under::Fine {
+            crate::wlog!("дно карты для сборки: {lowered:?}");
+        }
+        if let Some(line) = lowered.say() {
+            s.lines.push(line.to_string());
         }
     }
     let st = state.clone();
@@ -980,7 +1129,7 @@ mod tests {
         let path = Path::new("m.vmf");
         let t = new_map();
         let (same, moved) = seal_under(path, t.clone()).unwrap();
-        assert!(moved.is_none());
+        assert_eq!(moved, Under::Fine);
         assert_eq!(same, t);
         let before = shell(&t);
         let (_, old_top) = before.iter().map(|(lo, hi)| (lo[2], hi[2])).fold((0.0, f64::MAX), |a, b| if b.1 < a.1 { b } else { a });
@@ -988,8 +1137,8 @@ mod tests {
         // a ditch: one ground vertex 200 under the ground
         let dug = t.replacen("\"row4\" \"0 0 0 0 0 0 0 0 0\"", "\"row4\" \"0 0 0 0 -200 0 0 0 0\"", 1);
         assert_ne!(dug, t);
-        let (out, moved) = seal_under(path, dug).unwrap();
-        let (from, to) = moved.unwrap();
+        let (out, moved) = seal_under(path, dug.clone()).unwrap();
+        let Under::Lowered(from, to) = moved else { panic!("{moved:?}") };
         assert_eq!(from, old_top);
         assert!(to <= -200.0 - UNDER, "{to}");
         let after = shell(&out);
@@ -1007,7 +1156,92 @@ mod tests {
         let nl = d.line_break();
         d.add_solid(sid, crate::water::box_text(sid, &sides, [0.0, 0.0, -196.0], [256.0, 256.0, -68.0], "nature/water_coast01", nl), crate::doc::SolidOwner::World).unwrap();
         let (_, moved) = seal_under(path, d.render()).unwrap();
-        assert!(moved.unwrap().1 <= -196.0 - UNDER);
+        assert!(matches!(moved, Under::Lowered(_, to) if to <= -196.0 - UNDER), "{moved:?}");
+    }
+
+    fn with_box(t: &str, lo: [f64; 3], hi: [f64; 3], mat: &str) -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        let sid = d.alloc_id();
+        let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
+        let nl = d.line_break();
+        let b = crate::water::box_text(sid, &sides, lo, hi, mat, nl).replace("TOOLS/TOOLSNODRAW", mat);
+        d.add_solid(sid, b, crate::doc::SolidOwner::World).unwrap();
+        d.render()
+    }
+
+    fn dug() -> String {
+        new_map().replacen("\"row4\" \"0 0 0 0 0 0 0 0 0\"", "\"row4\" \"0 0 0 0 -200 0 0 0 0\"", 1)
+    }
+
+    /// WF_SEAL_VMF=<map>: how that map is sealed underneath and whether anything is below its floor.
+    #[test]
+    #[ignore]
+    fn seal_of_a_map_on_disk() {
+        let Some(p) = std::env::var_os("WF_SEAL_VMF").map(PathBuf::from) else { return };
+        let t = std::fs::read_to_string(&p).unwrap();
+        let d = crate::doc::Doc::from_text(p.clone(), t.clone()).unwrap();
+        let ps: Vec<Piece> = d
+            .solids()
+            .filter(|(_, o)| matches!(o, crate::doc::SolidOwner::World))
+            .filter_map(|(id, _)| d.solid(id).filter(|t| shell_piece(t)).and_then(|t| solid_box(t).map(|(lo, hi)| Piece { id, text: String::new(), lo, hi })))
+            .collect();
+        for s in shells(&ps) {
+            let f = &ps[s.floor];
+            println!("shell: floor {} {:?}..{:?}, {} walls, top {}", f.id, f.lo, f.hi, s.walls.len(), s.top);
+        }
+        println!("as it is: {:?}", seal_under(&p, t.clone()).unwrap().1);
+        // the same map with one ground vertex dug far down
+        // ground of the map itself, not of its 3D sky room far below
+        let start = t
+            .match_indices("\"startposition\" \"[")
+            .map(|(i, m)| i + m.len())
+            .find(|&i| t[i..].split(']').next().and_then(|v| v.split_whitespace().nth(2)?.parse::<f64>().ok()).is_some_and(|z| z > -1000.0))
+            .unwrap();
+        let at = start + t[start..].find("distances").unwrap();
+        let row = t[at..].find("\"row4\" \"").unwrap() + at + 8;
+        let end = row + t[row..].find('"').unwrap();
+        for down in [4000.0, 6000.0] {
+            let mut v: Vec<String> = t[row..end].split_whitespace().map(String::from).collect();
+            v[4] = format!("{}", v[4].parse::<f64>().unwrap() - down);
+            let dug = format!("{}{}{}", &t[..row], v.join(" "), &t[end..]);
+            let dd = crate::doc::Doc::from_text(p.clone(), dug.clone()).unwrap();
+            let low = dd.solids().filter_map(|(id, _)| dd.solid(id).map(|t| (id, t))).filter(|(_, t)| crate::brushedit::has_disp(t)).flat_map(|(id, t)| crate::terrain::patches_of(id, t)).map(|p| p.lo[2]).fold(f64::MAX, f64::min);
+            let (_, u) = seal_under(&p, dug).unwrap();
+            println!("ground down to {low:.0}: {u:?} -> {:?}", u.say_generated());
+        }
+    }
+
+    #[test]
+    fn ground_on_a_thicker_block_counts_by_its_surface() {
+        // a block made elsewhere: its underside is not on the floor's top
+        let t = dug();
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t).unwrap();
+        let ids: Vec<u64> = d.solids().map(|(id, _)| id).filter(|id| d.solid(*id).is_some_and(crate::brushedit::has_disp)).collect();
+        for id in ids {
+            let moved = crate::water::move_coord(d.solid(id).unwrap(), 2, &[(-64.0, -32.0)]).unwrap();
+            d.put_solid(id, Some(moved)).unwrap();
+        }
+        let (_, moved) = seal_under(Path::new("m.vmf"), d.render()).unwrap();
+        assert!(matches!(moved, Under::Lowered(_, to) if to <= -264.0), "{moved:?}");
+    }
+
+    #[test]
+    fn only_a_whole_shell_is_lowered() {
+        let path = Path::new("m.vmf");
+        // a wider nodraw slab far under the map is not its floor and stays where it is
+        let decoy = with_box(&dug(), [-9000.0, -9000.0, -6016.0], [9000.0, 9000.0, -6000.0], "TOOLS/TOOLSNODRAW");
+        let (out, moved) = seal_under(path, decoy).unwrap();
+        assert!(matches!(moved, Under::Lowered(-64.0, _)), "{moved:?}");
+        assert!(shell(&out).iter().any(|(lo, hi)| lo[2] == -6016.0 && hi[2] == -6000.0));
+        // a sealed room right under the map (a 3D sky) keeps the floor where it is
+        let sky = with_box(&dug(), [-512.0, -512.0, -200.0], [512.0, 512.0, -184.0], "TOOLS/TOOLSSKYBOX");
+        assert_eq!(seal_under(path, sky.clone()).unwrap(), (sky, Under::NoRoom));
+        // a shell without one of its walls is no shell: nothing moves, the build says so
+        let mut d = crate::doc::Doc::from_text(path.to_path_buf(), dug()).unwrap();
+        let wall = d.solids().map(|(id, _)| id).find(|id| d.solid(*id).is_some_and(|t| shell_piece(t) && solid_box(t).is_some_and(|(lo, hi)| hi[0] - lo[0] < 32.0))).unwrap();
+        d.put_solid(wall, None).unwrap();
+        let open = d.render();
+        assert_eq!(seal_under(path, open.clone()).unwrap(), (open, Under::NoShell));
     }
 
     #[test]

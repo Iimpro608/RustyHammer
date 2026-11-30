@@ -142,8 +142,8 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
         miss.push(Missing {
             key: "game",
             ru: match &gmod {
-                Some(_) => "В указанной папке нет Garry's Mod (нет garrysmod/gameinfo.txt). Укажите папку игры.".into(),
-                None => "Не найдена папка Garry's Mod: ни в настройках проекта, ни в библиотеках Steam. Укажите её.".into(),
+                Some(_) => "В выбранной папке нет Garry's Mod. Нажмите «Найти…» в строке Garry's Mod в «Настройки сборки» и выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into(),
+                None => "Garry's Mod не нашёлся сам. Нажмите «Найти…» в строке Garry's Mod в «Настройки сборки» и выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into(),
             },
         });
     }
@@ -657,7 +657,19 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         let r = replace_with_copy(&published, t);
         let mut s = st.lock().unwrap();
         if let Err(e) = r {
-            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана, но в игру не легла: {}: {e}", t.display()), "line": e.to_string()}));
+            let maps = t.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let why = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => format!(
+                    "Windows не дала записать карту в {maps}. Если в игре открыта эта карта, выйдите из неё и нажмите «Собрать ещё раз»; если нет, проверьте папку игры в «Настройки сборки»."
+                ),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::NotFound => format!(
+                    "На месте папки карт игры ({maps}) не папка. Проверьте папку игры в «Настройки сборки»: в ней должна быть папка garrysmod с папкой maps."
+                ),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "На диске с игрой нет места. Освободите место и нажмите «Собрать ещё раз».".to_string(),
+                _ => format!("Карту не удалось записать в {maps}. Проверьте папку игры в «Настройки сборки» и нажмите «Собрать ещё раз»."),
+            };
+            s.lines.push(format!("в игру не легла: {}: {e}", t.display()));
+            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана и лежит в папке сборки, но в игру не легла. {why}"), "line": ""}));
             return 1;
         }
         s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);

@@ -102,6 +102,10 @@ pub struct BrowserUi {
     /// The model a new kit is being named for.
     pub kit_for: Option<String>,
     kit_focus: bool,
+    /// The catalogue's tiles are shown large over the 3D view; the panel keeps the search and filters.
+    pub big: bool,
+    /// The rows changed: the large catalogue starts again from its top.
+    big_top: bool,
 }
 
 impl Default for BrowserUi {
@@ -132,6 +136,8 @@ impl Default for BrowserUi {
             kit_new: String::new(),
             kit_for: None,
             kit_focus: false,
+            big: false,
+            big_top: false,
         }
     }
 }
@@ -335,35 +341,8 @@ pub fn panel(
         u.browser.show_hidden = false;
         // material and size picked in the full layout stay: they show as removable chips
     }
+    header(ui, u);
     let set = &u.icons;
-    if u.simple {
-        let cur = u.browser.source.index();
-        if let Some(k) = theme::segmented(ui, set, &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте"), OWN_TAB], cur) {
-            u.browser.source = Source::from_index(k);
-        }
-    }
-    // source and view
-    if !u.simple {
-    ui.horizontal(|ui| {
-        let cur = u.browser.source.index();
-        if let Some(k) = theme::segmented(
-            ui,
-            set,
-            &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте, по моделям"), OWN_TAB],
-            cur,
-        ) {
-            u.browser.source = Source::from_index(k);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (v, icon, tip) in [(View::Rows, Icon::Rows, "Список с миниатюрой"), (View::Small, Icon::TilesSmall, "Плитка мелкая"), (View::Large, Icon::TilesLarge, "Плитка крупная")] {
-                if theme::icon_button_sized(ui, set, icon, tip, u.browser.view == v, true, 26.0).clicked() {
-                    u.browser.view = v;
-                }
-            }
-        });
-    });
-    }
     ui.add_space(2.0);
     if u.browser.source == Source::Project {
         super::resources::panel(ui, u, actions, cat, tex, sel);
@@ -468,7 +447,9 @@ pub fn panel(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             for (code, icon, text) in [("", None, "Все"), ("fav", Some(Icon::Favorite), "Избранное"), ("recent", Some(Icon::Recent), "Недавние")] {
-                if theme::chip(ui, set, icon, text, None, u.browser.quick == code).clicked() {
+                let r = theme::chip(ui, set, icon, text, None, u.browser.quick == code);
+                theme::mark(ui.ctx(), format!("quick:{}", if code.is_empty() { "all" } else { code }), r.rect);
+                if r.clicked() {
                     u.browser.quick = code.to_string();
                 }
             }
@@ -552,6 +533,78 @@ pub fn panel(
         Source::Catalog => catalog_list(ui, u, actions, cat, tex, sel),
         Source::Map => map_list(ui, u, actions, cat, tex, ed, ents, sel),
         Source::Project => {}
+    }
+}
+
+const HEAD_BTN: f32 = 26.0;
+
+/// The view buttons from the right: list, small tiles, large tiles, and the large catalogue over the view.
+fn view_buttons(ui: &mut egui::Ui, set: &icons::IconSet, cur: View, views: bool, catalog: bool, big: bool) -> (Option<View>, bool) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    let mut pick = None;
+    let mut toggle = false;
+    if catalog {
+        let tip = if big { "Закрыть крупный каталог (Esc)" } else { "Каталог крупно: плитки на месте 3D-вида, поиск и фильтры остаются здесь" };
+        let r = theme::icon_button_sized(ui, set, Icon::CatalogBig, tip, big, true, HEAD_BTN);
+        theme::mark(ui.ctx(), "browser:big", r.rect);
+        toggle = r.clicked();
+        if views {
+            ui.add_space(6.0);
+        }
+    }
+    if views {
+        for (v, icon, tip) in [(View::Rows, Icon::Rows, "Список с миниатюрой"), (View::Small, Icon::TilesSmall, "Плитка мелкая"), (View::Large, Icon::TilesLarge, "Плитка крупная")] {
+            let r = theme::icon_button_sized(ui, set, icon, tip, cur == v, true, HEAD_BTN);
+            theme::mark(ui.ctx(), format!("browser:view:{}", v.code()), r.rect);
+            if r.clicked() {
+                pick = Some(v);
+            }
+        }
+    }
+    (pick, toggle)
+}
+
+/// Where the things come from, and how they are shown. One row when the panel is wide enough; otherwise
+/// the buttons take a row of their own under the switch, and on a very narrow panel the switch keeps only
+/// its icons, the names going into the tooltips.
+fn header(ui: &mut egui::Ui, u: &mut UiState) {
+    let tip_map = if u.simple { "То, что уже стоит на карте" } else { "То, что уже стоит на карте, по моделям" };
+    let items = [(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", tip_map), OWN_TAB];
+    let set = &u.icons;
+    let catalog = u.browser.source == Source::Catalog;
+    let views = !u.simple;
+    let n_btn = 3 * views as usize + catalog as usize;
+    let btn_w = n_btn as f32 * (HEAD_BTN + 2.0) + if views && catalog { 6.0 } else { 0.0 };
+    let avail = ui.available_width();
+    let seg_w = theme::segmented_width(ui, &items);
+    let cur = u.browser.source.index();
+    let (mut src, mut view, mut big) = (None, None, false);
+    let row = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.allocate_ui_with_layout(vec2(w, 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| add(ui));
+    };
+    if seg_w + 10.0 + btn_w <= avail {
+        ui.horizontal(|ui| {
+            src = theme::segmented(ui, set, &items, cur);
+            let w = ui.available_width();
+            row(ui, w, &mut |ui| (view, big) = view_buttons(ui, set, u.browser.view, views, catalog, u.browser.big));
+        });
+    } else {
+        src = if seg_w <= avail { theme::segmented(ui, set, &items, cur) } else { theme::segmented_icons(ui, set, &items, cur) };
+        if n_btn > 0 {
+            row(ui, avail, &mut |ui| (view, big) = view_buttons(ui, set, u.browser.view, views, catalog, u.browser.big));
+        }
+    }
+    if let Some(k) = src {
+        u.browser.source = Source::from_index(k);
+    }
+    if let Some(v) = view {
+        u.browser.view = v;
+    }
+    if big {
+        u.browser.big = !u.browser.big;
+    }
+    if u.browser.source != Source::Catalog {
+        u.browser.big = false;
     }
 }
 
@@ -702,23 +755,92 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
         u.browser.cat_rows = rows;
         u.browser.counts = counts;
         u.browser.cat_key = Some(key);
+        u.browser.big_top = true;
     }
+    if u.browser.big {
+        ui.add_space(4.0);
+        egui::Frame::new().fill(SURFACE).corner_radius(theme::RADIUS).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
+            ui.add(egui::Label::new("Плитки открыты крупно на месте вида. Поиск, вид и фильтры здесь меняют их сразу; щелчок по плитке — поставить.").wrap());
+            let r = ui.button("Закрыть крупный каталог").on_hover_text("Esc");
+            theme::mark(ui.ctx(), "browser:big_close", r.rect);
+            if r.clicked() {
+                u.browser.big = false;
+            }
+        });
+        return;
+    }
+    catalog_grid(ui, u, actions, cat, tex, sel, false);
+}
+
+/// The catalogue's large view over the 3D view: the same tiles and clicks as the panel's grid, bigger.
+/// A click that takes a model closes it.
+#[allow(clippy::too_many_arguments)]
+pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, TextureId>, sel: &Selection, view: Rect) {
+    let Some(cat) = cat.filter(|c| c.ready()) else { return };
+    // nothing has filled the rows yet: the panel works them out from its search and filters
+    if u.browser.cat_key.is_none() {
+        return;
+    }
+    let mut close = false;
+    egui::Area::new(egui::Id::new("big_catalog")).order(egui::Order::Foreground).fixed_pos(view.min).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+            let inner = view.shrink(12.0);
+            ui.set_min_size(inner.size());
+            ui.set_max_size(inner.size());
+            theme::mark(ui.ctx(), "big:area", view);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Каталог").size(16.0).strong());
+                ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
+                if !u.browser.search.trim().is_empty() {
+                    ui.label(theme::faint(format!("· «{}»", u.browser.search.trim())));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r = ui.button("Закрыть").on_hover_text("Вернуться к 3D-виду (Esc)");
+                    theme::mark(ui.ctx(), "big:close", r.rect);
+                    close |= r.clicked();
+                    ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                });
+            });
+            ui.add_space(6.0);
+            if catalog_grid(ui, u, actions, cat, tex, sel, true) {
+                close = true;
+            }
+        });
+    });
+    if close {
+        u.browser.big = false;
+    }
+}
+
+/// The scrolled tiles of the catalogue; true when a click took a model.
+#[allow(clippy::too_many_arguments)]
+fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut Catalog, tex: &HashMap<String, TextureId>, sel: &Selection, big: bool) -> bool {
     let scatter = u.tool == Tool::Scatter;
     // with «Растения» in hand a click fills that brush; switching to «Поставить» would drop the brush unasked
     let foliage = u.tool == Tool::Foliage;
-    ui.horizontal(|ui| {
-        ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
-        if scatter {
-            ui.label(theme::faint("щелчок — в кисть или из неё"));
-        } else if foliage {
-            ui.label(theme::faint("щелчок — в кисть «Растения» или из неё"));
-        }
-    });
+    if !big || scatter || foliage {
+        ui.horizontal(|ui| {
+            if !big {
+                ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
+            }
+            if scatter {
+                ui.label(theme::faint("щелчок — в кисть или из неё"));
+            } else if foliage {
+                ui.label(theme::faint("щелчок — в кисть «Растения» или из неё"));
+            }
+        });
+    }
     let set = &u.icons;
-    let (cell, cols) = grid_dims(ui, u.browser.view);
+    // the large view always shows large tiles, as many across as the view holds
+    let shown = if big { View::Large } else { u.browser.view };
+    let (cell, cols) = if big { big_dims(ui) } else { grid_dims(ui, shown) };
     let n = u.browser.cat_rows.len();
-    let rows = if u.browser.view == View::Rows { n } else { n.div_ceil(cols) };
-    let row_h = if u.browser.view == View::Rows { 44.0 } else { cell.y + 4.0 };
+    let rows = if shown == View::Rows { n } else { n.div_ceil(cols) };
+    let row_h = if shown == View::Rows { 44.0 } else { cell.y + 4.0 };
+    let gap = if big { 8.0 } else { 4.0 };
+    let row_h = if big { cell.y + gap } else { row_h };
     let mut want = Vec::new();
     let mut pick = None;
     let mut fav_toggle = None;
@@ -730,10 +852,14 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     let mut kit_edit: Option<(String, String, bool)> = None;
     let mut kit_new_for: Option<String> = None;
     let replace_for = u.browser.replace_for;
-    egui::ScrollArea::vertical().id_salt("cat_scroll").auto_shrink([false, false]).show_rows(ui, row_h, rows, |ui, range| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+    let mut area = egui::ScrollArea::vertical().id_salt(if big { "cat_scroll_big" } else { "cat_scroll" }).auto_shrink([false, false]);
+    if big && std::mem::take(&mut u.browser.big_top) {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show_rows(ui, row_h, rows, |ui, range| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
         for r in range {
-            let idx: Vec<usize> = if u.browser.view == View::Rows { vec![r] } else { (r * cols..((r + 1) * cols).min(n)).collect() };
+            let idx: Vec<usize> = if shown == View::Rows { vec![r] } else { (r * cols..((r + 1) * cols).min(n)).collect() };
             ui.horizontal(|ui| {
                 for k in idx {
                     let path = &u.browser.cat_rows[k];
@@ -744,22 +870,24 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                     let selected = matches!(&u.tool, Tool::Place(m) if m == path) || (scatter && u.scatter.models.contains(path)) || (foliage && u.foliage.models.contains(path));
                     let fav = cat.favorites.contains(path);
                     let name = u.browser.cat_labels.get(k).cloned().unwrap_or_else(|| cat.display(path));
-                    let resp = if u.browser.view == View::Rows {
+                    let resp = if shown == View::Rows {
                         row(ui, thumb, None, &name, path, None, selected, fav, set, &cat.tags_of(path))
                     } else {
-                        let label = (u.browser.view == View::Large).then_some(name.as_str());
+                        let label = (shown == View::Large).then_some(name.as_str());
                         tile(ui, cell, thumb, None, label, None, selected, fav, set)
                     };
                     if cat.is_own(path) {
                         super::resources::own_badge(ui.painter(), resp.rect);
                     }
-                    theme::mark(ui.ctx(), format!("model:{k}"), resp.rect);
+                    theme::mark(ui.ctx(), if big { format!("big:{k}") } else { format!("model:{k}") }, resp.rect);
                     let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter || foliage { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
                     let resp = resp.on_hover_ui(|ui| {
                         model_tip(ui, cat, path, set, what);
                         theme::mark(ui.ctx(), "tip:model", ui.min_rect());
                     });
-                    theme::mark(ui.ctx(), format!("cat:{k}"), resp.rect);
+                    if !big {
+                        theme::mark(ui.ctx(), format!("cat:{k}"), resp.rect);
+                    }
                     if resp.clicked() {
                         if replace_for {
                             replace = Some(path.clone());
@@ -821,6 +949,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     for p in want.into_iter().take(64) {
         cat.thumb(&p);
     }
+    let took = pick.is_some() || replace.is_some() || to_brush.is_some() || to_foliage.is_some();
     if let Some(p) = pick {
         u.tool = Tool::Place(p);
     }
@@ -866,6 +995,15 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
         let (a, r) = if add { (Some(vec![m]), None) } else { (None, Some(vec![m])) };
         actions.push(Action::Kit { name: Some(k), add: a, remove: r, delete: false });
     }
+    took
+}
+
+/// Tiles of the large catalogue: about 170 points across, sharing the width of the view.
+fn big_dims(ui: &egui::Ui) -> (egui::Vec2, usize) {
+    let w = ui.available_width() - ui.spacing().scroll.allocated_width();
+    let cols = ((w + 8.0) / (170.0 + 8.0)).floor().max(1.0) as usize;
+    let side = ((w + 8.0) / cols as f32 - 8.0).floor();
+    (vec2(side, side + 34.0), cols)
 }
 
 /// Measured before the scroll area: its rows get the width less the scrollbar's gutter. A row wider than

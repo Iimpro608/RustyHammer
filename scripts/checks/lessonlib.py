@@ -17,12 +17,13 @@ class Lesson:
         return (self.e.ui() or {}).get('rects') or {}
 
     def wait_mark(self, name, tries=60, frames=6):
-        for _ in range(tries):
+        # by the clock: at a high frame rate a frame count is gone before the panel has drawn
+        end = time.time() + max(2.0, tries * 0.1)
+        while True:
             r = self.rects().get(name)
-            if r:
+            if r or time.time() > end:
                 return r
-            self.e.settle(frames)
-        return None
+            time.sleep(0.1)
 
     def click(self, name, frames=8):
         r = self.wait_mark(name, tries=20, frames=4)
@@ -55,8 +56,8 @@ class Lesson:
 
     def view(self):
         u = self.e.ui()
-        z = u.get('zoom') or 1
-        return [x * z for x in u['view_rect']]
+        # already in window pixels
+        return list(u['view_rect'])
 
     def px(self, p):
         """Window point of a world point for the camera set at the start."""
@@ -76,13 +77,14 @@ class Lesson:
     def drag(self, a, b, frames=20):
         self.e.inp({'move': a}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': b, 'frames': frames}}, {'wait': 3}, {'release': 'left'}, frames=10)
 
-    def stroke(self, pts, per=6):
-        """A held-button brush stroke through world points, moved in small steps."""
+    def stroke(self, pts, per=6, hold=0):
+        """A held-button brush stroke through world points, moved in small steps; hold ms of wall time with the
+        button down at each point (raise and lower work by time)."""
         q = [self.px(p) for p in pts]
-        ev = [{'move': q[0]}, {'wait': 3}, {'press': 'left'}]
+        ev = [{'move': q[0]}, {'wait': 3}, {'press': 'left'}] + ([{'sleep': hold}] if hold else [])
         for a, b in zip(q, q[1:]):
             ev += [{'move': [a[0] + (b[0] - a[0]) * k / per, a[1] + (b[1] - a[1]) * k / per]} for k in range(1, per + 1)]
-            ev.append({'wait': 2})
+            ev.append({'sleep': hold} if hold else {'wait': 2})
         ev += [{'wait': 3}, {'release': 'left'}]
         self.e.inp(*ev, frames=10)
 

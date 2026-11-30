@@ -67,7 +67,7 @@ try:
     hist = e.call(cmd='history').get('undo') or []
     print('pieces', pieces, hist[-1:], say(e))
     check(len(pieces) == 3 and wall in pieces and not exists(e, door), f'three pieces of the wall, the block gone: {pieces}')
-    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Вычесть браш', f'one undo step: {hist[-1:]}')
+    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Вычесть блок', f'one undo step: {hist[-1:]}')
     lo, hi = i.get('bounds')
     check(lo == WALL[0] and hi == WALL[1], f'the pieces fill the wall\'s box: {lo} {hi}')
     print(e.shot('subtracted'))

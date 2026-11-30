@@ -8,6 +8,8 @@ mod bg;
 mod brush;
 mod bsp;
 mod litbsp;
+mod openings;
+mod cutout;
 mod lightcheck;
 mod lamp;
 mod lit;
@@ -25,6 +27,7 @@ mod content;
 mod kit;
 mod cmds;
 mod control;
+mod crashcopy;
 mod doc;
 mod editor;
 mod faces;
@@ -192,58 +195,40 @@ pub struct Autosave {
     pub last_written: Option<Instant>,
 }
 
-/// An autosave newer than the working copy, found at start: what it would change.
+/// A copy of unsaved work left by an editor that did not close cleanly, found when the map was opened.
 #[derive(Resource)]
 pub struct Restore {
     pub file: PathBuf,
     pub age_min: u64,
+    /// The copy was made against the map exactly as it is on disk: its changes can be put back over it.
+    /// Otherwise the map has changed since and the copy can only be opened as a map of its own.
+    pub same: bool,
     pub states: Vec<(u64, Option<doc::Ent>)>,
     pub solids: Vec<doc::SolidState>,
+    pub world: Vec<(String, String)>,
+    /// How many changes the copy itself says it holds, for a copy of another state of the map.
+    pub said: usize,
 }
 
 impl Restore {
     pub fn count(&self) -> usize {
-        self.states.len() + self.solids.len()
+        if self.same { self.states.len() + self.solids.len() + self.world.len() } else { self.said }
     }
 }
 
-/// What the crash path needs to write the autosave without the world: the file the document was read
-/// from and the entity states that differ from it.
-struct CrashState {
-    doc_path: PathBuf,
-    autosave: PathBuf,
-    changes: Vec<(u64, Option<doc::Ent>)>,
-    solids: Vec<doc::SolidState>,
-}
-
-static CRASH: Mutex<Option<CrashState>> = Mutex::new(None);
-
-/// The map was closed: a crash from now on has nothing of it to save.
-pub fn forget_crash_state() {
-    *CRASH.lock().unwrap() = None;
-}
-
-/// Called from the panic hook: rebuild the document from its file plus the changes and write the autosave.
+/// Called from the panic hook and after an error exit: unsaved work goes to the crash copy.
 pub fn crash_autosave() {
-    let Some(st) = CRASH.lock().ok().and_then(|mut g| g.take()) else { return };
-    if st.changes.is_empty() && st.solids.is_empty() {
-        return;
-    }
-    let r = (|| -> Result<(), String> {
-        let text = std::fs::read_to_string(&st.doc_path).map_err(|e| format!("{}: {e}", st.doc_path.display()))?;
-        let mut d = doc::Doc::from_text(st.doc_path.clone(), text)?;
-        for (id, e) in &st.changes {
-            d.put(*id, e.clone())?;
-        }
-        d.restore_solids(&st.solids)?;
-        let _ = std::fs::create_dir_all(st.autosave.parent().unwrap());
-        doc::write_atomic(&st.autosave, &d.render(), None)?;
-        Ok(())
-    })();
-    match r {
-        Ok(()) => wlog!("после сбоя записана автокопия: {} ({} изменённых вещей)", st.autosave.display(), st.changes.len()),
-        Err(e) => wlog!("после сбоя автокопия НЕ записана: {e}"),
-    }
+    crashcopy::write_now("после сбоя");
+}
+
+/// The graphics driver took the device away (seen as nvlddmkm «Graphics Exception» with several editors and
+/// compilers on one card). Bevy's default quits without a word and without the panic hook, so the crash copy
+/// is written here first.
+fn on_render_error(error: &bevy::render::error_handler::RenderError, main: &mut World, _render: &mut World) -> bevy::render::error_handler::RenderErrorPolicy {
+    wlog!("СБОЙ видеокарты: {:?} {}", error.ty, error.description);
+    crashcopy::write_now("после сбоя видеокарты");
+    main.write_message(AppExit::error());
+    bevy::render::error_handler::RenderErrorPolicy::StopRendering
 }
 
 fn usage() -> ! {
@@ -442,7 +427,7 @@ fn main() {
     };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
-        actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1) });
+        actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1), even: false });
     }
     if offscreen && control.is_none() && bench.is_none() {
         actions.push(Action::Quit);
@@ -465,8 +450,8 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.join("shots")))
         .unwrap_or_else(|| PathBuf::from("shots"));
     let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
-    let stem = paths.vmf.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| paths.map_name.clone());
-    let autosave_file = autosave_dir.join(format!("{}.autosave.vmf", catalog::copy_key(&stem, &paths.vmf)));
+    crashcopy::init(autosave_dir);
+    let autosave_file = crashcopy::file_for(&paths.vmf);
 
     let mut app = App::new();
     let default_sampler = render::sampler();
@@ -510,6 +495,7 @@ fn main() {
             ..default()
         }));
     }
+    app.insert_resource(bevy::render::error_handler::RenderErrorHandler(on_render_error));
     embedded_asset!(app, "wf.wgsl");
     embedded_asset!(app, "wf_prepass.wgsl");
     lit::add(&mut app);
@@ -581,6 +567,7 @@ fn main() {
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
@@ -595,7 +582,12 @@ fn main() {
     content::add(&mut app);
     kit::add(&mut app);
     }
-    app.run();
+    // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
+    if app.run().is_error() {
+        crash_autosave();
+    } else {
+        crashcopy::end_session();
+    }
 }
 
 fn read_places(path: &Path) -> Places {
@@ -841,20 +833,32 @@ fn poll_loader(world: &mut World) {
         m.rendered_rev = None;
     }
     minimap::try_disk(world);
-    *CRASH.lock().unwrap() = None;
+    crashcopy::clear(crashcopy::Clear::Replaced);
 
     if first {
-        let place = world.resource::<Places>().0.first().cloned();
+        // the shot list belongs to the generator's map; any other map is looked at as a whole
+        let wf = app::mode_of(world, &world.resource::<editor::Editor>().doc.path) == app::MapMode::WorkingCopy;
+        let place = if wf { world.resource::<Places>().0.first().cloned() } else { None };
+        let whole = overview(world).and_then(|(lo, hi)| Some((lo, hi, frame_overview(world, lo, hi)?)));
+        let refit = if spawn.is_none() && place.is_none() { whole.map(|(lo, hi, _)| (lo, hi)) } else { None };
         let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
         let mut ctl = *world.resource::<CamCtl>();
         if let Ok(mut tf) = q.single_mut(world) {
-            match (spawn, place) {
-                (Some((p, pitch, yaw)), _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
-                (None, Some((_, p, a))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+            match (spawn, place, whole) {
+                (Some((p, pitch, yaw)), _, _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
+                (None, Some((_, p, a)), _) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+                (None, None, Some((_, _, (p, a)))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
                 _ => place_camera(&mut tf, &mut ctl, Vec3::new(0.0, 2000.0, 0.0), 30.0, 0.0),
             }
         }
         *world.resource_mut::<CamCtl>() = ctl;
+        if let Some((lo, hi)) = refit {
+            let placed = world.query_filtered::<&Transform, With<MainCam>>().single(world).ok().copied();
+            let view = world.resource::<ui::UiState>().view_rect;
+            if let Some(placed) = placed {
+                world.insert_resource(Refit { lo, hi, view, placed, until: Instant::now() + Duration::from_secs(3) });
+            }
+        }
     }
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     if !world.contains_resource::<Catalog>() {
@@ -872,90 +876,188 @@ fn poll_loader(world: &mut World) {
     *world.resource_mut::<Loaded>() = loaded;
 }
 
-/// The autosave holds nothing to offer back: the map was saved or undone to its file, or the owner
-/// chose to throw the changes away (then it is kept aside as .discarded.vmf).
-pub fn drop_autosave(world: &mut World, discarded: bool) {
-    let Some(a) = world.get_resource::<Autosave>() else { return };
-    let file = a.file.clone();
-    if !file.exists() {
-        return;
-    }
-    let r = if discarded { std::fs::rename(&file, file.with_extension("discarded.vmf")) } else { std::fs::remove_file(&file) };
-    match r {
-        Ok(()) => wlog!("автокопия {}: {}", if discarded { "отложена как .discarded.vmf" } else { "убрана, предлагать нечего" }, file.display()),
-        Err(e) => wlog!("автокопия {}: {e}", file.display()),
-    }
-}
-
-/// An autosave newer than the working copy that differs from it is offered back on start.
-fn check_autosave(world: &mut World) {
-    let mut file = world.resource::<Autosave>().file.clone();
-    let doc_path = world.resource::<editor::Editor>().doc.path.clone();
-    // builds before per-copy names wrote <map>.autosave.vmf; still offer it once
-    let legacy = file.with_file_name(format!("{}.autosave.vmf", world.resource::<AppPaths>().0.map_name));
-    if !file.exists() && legacy.exists() {
-        file = legacy;
-    }
-    let mt = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let (Some(a), Some(d)) = (mt(&file), mt(&doc_path)) else { return };
-    if a <= d {
-        return;
-    }
-    let Ok(text) = std::fs::read_to_string(&file) else { return };
-    let Ok(auto) = doc::Doc::from_text(file.clone(), text) else {
-        wlog!("автокопия {} не читается — пропускаю", file.display());
-        return;
-    };
-    let ed = world.resource::<editor::Editor>();
-    let mut states = Vec::new();
-    let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
-    let cur_total = cur.len();
-    for (id, e) in auto.points() {
-        if ed.doc.get(id) != Some(e) {
-            if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
-                continue;
-            }
-            states.push((id, Some(e.clone())));
-        }
-    }
-    let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
-    for id in cur {
-        if !auto_ids.contains(&id) {
-            states.push((id, None));
-        }
-    }
-    // brushes, with the entity each one belongs to; a brush entity the working copy lacks comes as a new one
-    let mut solids: Vec<doc::SolidState> = Vec::new();
-    for (id, owner) in auto.solids() {
-        let text = auto.solid(id).map(str::to_string);
-        if ed.doc.solid(id).map(str::to_string) == text {
+/// The box of the whole map for the first view: brushes and terrain, without tool brushes (sky shell, clips)
+/// and the 3D sky room, which lies far from the playable part. None for a map with nothing of the kind.
+fn overview(world: &World) -> Option<([f32; 3], [f32; 3])> {
+    let sky = sky3d::room_box(world);
+    let in_sky = |lo: [f64; 3], hi: [f64; 3]| sky.is_some_and(|(a, b)| (0..3).all(|k| lo[k] >= a[k] - 1.0 && hi[k] <= b[k] + 1.0));
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for i in world.get_resource::<brushes::Brushes>()?.info.values() {
+        let g = &i.geo;
+        if g.tools || g.lo == g.hi || in_sky(g.lo, g.hi) {
             continue;
         }
-        let owner = match owner {
-            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
-            o => o.clone(),
-        };
-        solids.push((id, text, owner));
-    }
-    let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
-    for (id, owner) in ed.doc.solids() {
-        if !auto_solids.contains(&id) {
-            solids.push((id, None, owner.clone()));
+        for k in 0..3 {
+            lo[k] = lo[k].min(g.lo[k]);
+            hi[k] = hi[k].max(g.hi[k]);
         }
     }
-    if states.is_empty() && solids.is_empty() {
+    (lo[0] <= hi[0]).then(|| (lo.map(|v| v as f32), hi.map(|v| v as f32)))
+}
+
+/// Eye and pitch/yaw that show the box whole in the 3D view as it is laid out now.
+fn frame_overview(world: &mut World, lo: [f32; 3], hi: [f32; 3]) -> Option<([f32; 3], [f32; 2])> {
+    let mut q = world.query_filtered::<(&Camera, &Projection), With<MainCam>>();
+    let (size, fov) = q.single(world).ok().map(|(c, p)| (c.logical_viewport_size(), if let Projection::Perspective(p) = p { p.fov } else { 62f32.to_radians() }))?;
+    let size = size.unwrap_or(Vec2::new(1600.0, 900.0));
+    // the 3D view is what the panels leave of the window; the camera itself spans the whole window
+    let view = world.resource::<ui::UiState>().view_rect.map(|r| (Vec2::new(r.min.x, r.min.y), Vec2::new(r.max.x, r.max.y))).unwrap_or((Vec2::ZERO, size));
+    Some(frame_box(lo, hi, fov, size, view))
+}
+
+/// A first overview placed while the 3D view still had the layout of the screen before (the start screen has
+/// no side panels): framed again once the map's own panels are up, unless the camera was moved meanwhile.
+#[derive(Resource)]
+struct Refit {
+    lo: [f32; 3],
+    hi: [f32; 3],
+    view: Option<bevy_egui::egui::Rect>,
+    placed: Transform,
+    until: Instant,
+}
+
+fn refit_overview(world: &mut World) {
+    let Some(r) = world.get_resource::<Refit>() else { return };
+    let (lo, hi, was, placed, until) = (r.lo, r.hi, r.view, r.placed, r.until);
+    let now_tf = world.query_filtered::<&Transform, With<MainCam>>().single(world).ok().copied();
+    if Instant::now() > until || now_tf != Some(placed) {
+        world.remove_resource::<Refit>();
         return;
     }
-    // ids are only comparable within one generation of the file: an autosave of a rebuilt or another
-    // map would turn into mass deletions and additions by id
-    let (removed, total) = (states.iter().filter(|(_, e)| e.is_none()).count(), cur_total.max(1));
-    if removed * 10 > total || states.len() * 4 > total {
-        wlog!("автокопия {} не от этой карты ({} вещей удалила бы, {} изменила бы из {}): не предлагаю, файл оставлен", file.display(), removed, states.len(), total);
+    let view = world.resource::<ui::UiState>().view_rect;
+    if view == was {
         return;
     }
-    let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
-    wlog!("найдена автокопия новее рабочей копии: {} ({} вещей, {} брашей)", file.display(), states.len(), solids.len());
-    world.insert_resource(Restore { file, age_min, states, solids });
+    let Some((p, a)) = frame_overview(world, lo, hi) else { return };
+    let mut ctl = *world.resource::<CamCtl>();
+    let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
+    let Ok(mut tf) = q.single_mut(world) else { return };
+    place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]);
+    let placed = *tf;
+    *world.resource_mut::<CamCtl>() = ctl;
+    let mut r = world.resource_mut::<Refit>();
+    r.view = view;
+    r.placed = placed;
+}
+
+/// Eye and Source pitch/yaw for a view from the south-west, 40° down, at which the box's centre lands in the
+/// middle of `view` (window pixels, y down) and every corner inside it, for a camera with vertical `fov`
+/// spanning a window of `size`. The view is off the window's centre (panels on one side), so the eye is
+/// moved sideways rather than turned: the angles stay the same for every map.
+fn frame_box(lo: [f32; 3], hi: [f32; 3], fov: f32, size: Vec2, view: (Vec2, Vec2)) -> ([f32; 3], [f32; 2]) {
+    let (pitch, yaw) = (40.0f32, 45.0f32);
+    let (p, y) = (pitch.to_radians(), yaw.to_radians());
+    let c = Vec3::from_array([0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0));
+    let f = Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), -p.sin());
+    let r = Vec3::new(y.sin(), -y.cos(), 0.0);
+    let u = r.cross(f);
+    let ty = (fov / 2.0).tan();
+    let tx = ty * size.x / size.y.max(1.0);
+    // the view's middle and half size in normalised device units (y up); a little margin so the map does not touch the edges
+    let ndc = |px: f32, len: f32| px / len.max(1.0) * 2.0 - 1.0;
+    let (ax, bx) = (ndc(view.0.x, size.x), ndc(view.1.x, size.x));
+    let (ay, by) = (-ndc(view.1.y, size.y), -ndc(view.0.y, size.y));
+    let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+    let (hx, hy) = (((bx - ax) / 2.0 * 0.9).max(0.1), ((by - ay) / 2.0 * 0.9).max(0.1));
+    let mut d = 256.0f32;
+    for i in 0..8 {
+        let q = Vec3::from_array([0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] })) - c;
+        let (x, yv, z) = (q.dot(r), q.dot(u), q.dot(f));
+        // with the eye moved by -m·t·d sideways, a corner at depth d + z lands at x / (t (d + z)) + m d / (d + z)
+        d = d.max((x - mx * tx * z).abs() / (hx * tx) - z).max((yv - my * ty * z).abs() / (hy * ty) - z).max(64.0 - z);
+    }
+    let eye = c - f * d - r * (mx * tx * d) - u * (my * ty * d);
+    (eye.to_array(), [pitch, yaw])
+}
+
+/// Nothing of this document is left to offer back: it was saved or undone to its file (`discarded` false),
+/// or the owner chose to throw the changes away (then the copy is set aside as .discarded.vmf).
+pub fn drop_autosave(_world: &mut World, discarded: bool) {
+    crashcopy::clear(if discarded { crashcopy::Clear::Discarded } else { crashcopy::Clear::Saved });
+}
+
+/// Copies of unsaved work left by editors that are gone are offered back when their map is opened: the
+/// newest one made against the map as it is on disk first, then one made against another state of it.
+pub fn check_autosave(world: &mut World) {
+    let Some(ed) = world.get_resource::<editor::Editor>() else { return };
+    let doc_path = ed.doc.path.clone();
+    let stem = doc_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    // builds before per-editor copies wrote one <map>.autosave.vmf
+    let legacy = [format!("{}.autosave.vmf", catalog::copy_key(&stem, &doc_path)), format!("{}.autosave.vmf", world.resource::<AppPaths>().0.map_name)];
+    let found = crashcopy::find(&doc_path, &legacy);
+    if found.is_empty() {
+        return;
+    }
+    let map_time = std::fs::metadata(&doc_path).and_then(|m| m.modified()).ok();
+    let mut other: Option<Restore> = None;
+    for f in found {
+        let age_min = f.modified.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
+        let ed = world.resource::<editor::Editor>();
+        let (auto, id) = match crashcopy::load(&f.file, &ed.doc) {
+            crashcopy::Kept::Same(auto, id) => (auto, id),
+            crashcopy::Kept::Other { said, marked } => {
+                // an unmarked copy older than the map is what the map was before it was saved
+                if !marked && f.legacy && map_time.is_none_or(|m| f.modified <= m) {
+                    continue;
+                }
+                if other.is_none() {
+                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), said });
+                }
+                continue;
+            }
+            crashcopy::Kept::Unreadable => {
+                wlog!("копия несохранённой работы {} не читается — пропускаю", f.file.display());
+                continue;
+            }
+        };
+        let mut states = Vec::new();
+        let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
+        for (id, e) in auto.points() {
+            if ed.doc.get(id) != Some(e) {
+                if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
+                    continue;
+                }
+                states.push((id, Some(e.clone())));
+            }
+        }
+        let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
+        for id in cur {
+            if !auto_ids.contains(&id) {
+                states.push((id, None));
+            }
+        }
+        // brushes, with the entity each one belongs to; a brush entity the map lacks comes as a new one
+        let mut solids: Vec<doc::SolidState> = Vec::new();
+        for (id, owner) in auto.solids() {
+            let text = auto.solid(id).map(str::to_string);
+            if ed.doc.solid(id).map(str::to_string) == text {
+                continue;
+            }
+            let owner = match owner {
+                &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
+                o => o.clone(),
+            };
+            solids.push((id, text, owner));
+        }
+        let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
+        for (id, owner) in ed.doc.solids() {
+            if !auto_solids.contains(&id) {
+                solids.push((id, None, owner.clone()));
+            }
+        }
+        let world_keys: Vec<(String, String)> = id.world.into_iter().filter(|(k, v)| ed.doc.world_key(k).as_deref() != Some(v.as_str())).collect();
+        if states.is_empty() && solids.is_empty() && world_keys.is_empty() {
+            crashcopy::remove(&f.file);
+            continue;
+        }
+        wlog!("найдена копия несохранённой работы над этой картой: {} ({} вещей, {} блоков, {} настроек мира)", f.file.display(), states.len(), solids.len(), world_keys.len());
+        world.insert_resource(Restore { file: f.file, age_min, same: true, states, solids, world: world_keys, said: id.changes });
+        return;
+    }
+    if let Some(r) = other {
+        wlog!("найдена копия несохранённой работы над другим состоянием этой карты: {}", r.file.display());
+        world.insert_resource(r);
+    }
 }
 
 fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>, mut files_for: Local<Option<(usize, u64, std::path::PathBuf)>>) {
@@ -1014,35 +1116,37 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
     }
 }
 
-fn autosave(world: &mut World, mut seen: Local<Option<u64>>, mut snapped: Local<Option<Instant>>) {
+/// Keeps the crash copy in step with the document: a snapshot of the unsaved changes for the background
+/// writer, and no copy at all once nothing is unsaved.
+fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped: Local<Option<Instant>>, mut gave: Local<Option<Instant>>) {
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
-    let rev = ed.revision;
-    // the crash copy clones every changed brush: twice a second at most while a stroke changes them each frame
-    if *seen != Some(rev) && snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
-        *seen = Some(rev);
-        *snapped = Some(Instant::now());
-        let changes: Vec<(u64, Option<doc::Ent>)> = ed.doc.changed_ids().into_iter().map(|id| (id, ed.doc.get(id).cloned())).collect();
-        let file = world.resource::<Autosave>().file.clone();
-        let solids = ed.doc.solid_states();
-        *CRASH.lock().unwrap() = Some(CrashState { doc_path: ed.doc.path.clone(), autosave: file, changes, solids });
-    }
-    let ed = world.resource::<editor::Editor>();
-    let a = world.resource::<Autosave>();
-    if rev == a.revision || a.last.elapsed() < a.every {
-        return;
-    }
-    let file = a.file.clone();
-    let text = ed.doc.render();
-    let _ = std::fs::create_dir_all(file.parent().unwrap());
-    let r = doc::write_atomic(&file, &text, None);
-    let mut a = world.resource_mut::<Autosave>();
-    a.last = Instant::now();
-    match r {
-        Ok(_) => {
-            a.revision = rev;
-            a.last_written = Some(Instant::now());
+    let now = (ed.revision, ed.doc.epoch);
+    let mut file = None;
+    if *seen != Some(now) {
+        if !ed.doc.is_dirty() {
+            *seen = Some(now);
+            crashcopy::clear(crashcopy::Clear::Saved);
+        } else if snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            // the snapshot clones every changed brush: twice a second at most while a stroke changes them each frame
+            *seen = Some(now);
+            *snapped = Some(Instant::now());
+            file = Some(crashcopy::snapshot(&ed.doc));
         }
-        Err(e) => wlog!("автосохранение: {e}"),
+    }
+    // the map's file changed under the editor, so the copy cannot be rebuilt from it: the whole map is
+    // rendered here instead, which holds a frame on a big map
+    let every = world.resource::<Autosave>().every;
+    if crashcopy::wants_full() && gave.is_none_or(|t| t.elapsed() >= every) {
+        *gave = Some(Instant::now());
+        crashcopy::give_full(&world.resource::<editor::Editor>().doc);
+    }
+    let written = crashcopy::written_at();
+    let mut a = world.resource_mut::<Autosave>();
+    if let Some(f) = file {
+        a.file = f;
+    }
+    if a.last_written != written {
+        a.last_written = written;
     }
 }
 

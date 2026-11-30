@@ -339,7 +339,7 @@ fn prune(sides: Vec<SideSpec>) -> Result<Vec<SideSpec>, String> {
             n
         }
     });
-    let solid = crate::brushedit::parse(&text).ok_or("крыша: брашь не читается")?;
+    let solid = crate::brushedit::parse(&text).ok_or("крыша: блок не читается")?;
     let (faces, _) = crate::brush::solid_faces(&solid);
     let keep: Vec<SideSpec> = sides
         .into_iter()
@@ -348,7 +348,7 @@ fn prune(sides: Vec<SideSpec>) -> Result<Vec<SideSpec>, String> {
         .map(|x| x.1)
         .collect();
     if keep.len() < 4 {
-        return Err("крыша: вырожденный брашь".into());
+        return Err("крыша: вырожденный блок".into());
     }
     Ok(keep)
 }

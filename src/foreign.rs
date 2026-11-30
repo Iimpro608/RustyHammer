@@ -111,7 +111,7 @@ pub fn scan(text: &str) -> Vec<Item> {
     push("no_id", "Сущности без номера или с повторным: только как текст".into(), no_id);
     push("cordon", "Рамки обрезки (кордоны): не показываются".into(), cordons);
     for (name, n) in &top {
-        push(&format!("block:{name}"), format!("Блок «{name}»"), *n);
+        push(&format!("block:{name}"), format!("Раздел файла «{name}»"), *n);
     }
     out
 }

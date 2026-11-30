@@ -20,12 +20,13 @@ def rects():
 
 
 def wait_mark(name, tries=60, frames=6):
-    for _ in range(tries):
+    # by the clock: at a high frame rate a frame count is gone before the panel has drawn
+    end = time.time() + max(2.0, tries * 0.1)
+    while True:
         r = rects().get(name)
-        if r:
+        if r or time.time() > end:
             return r
-        e.settle(frames)
-    return None
+        time.sleep(0.1)
 
 
 def click(name, frames=8):
@@ -43,8 +44,8 @@ def lesson():
 
 def view():
     u = e.ui()
-    z = u.get('zoom') or 1
-    return [x * z for x in u['view_rect']]
+    # already in window pixels
+    return list(u['view_rect'])
 
 
 def px(p):
@@ -141,16 +142,17 @@ step_done(8, 'second roof')
 e.shot('lesson_roofs')
 click('tool:Лестница')
 drag(px([-176, -300, Z]), px([-176, -175, Z]))
-# the card's rises (48, 96, a floor) do not match a ground-floor sill: a hand-drawn stair runs past the door,
-# the step must not count it and must say why, and «Показать» must give one that leads in
-e.settle(30)
+# a stair dragged to the door rises to its sill by itself; the step counts after a short pause, so wait by the clock
+end = time.time() + 6
+while (lesson() or {}).get('step') == 9 and time.time() < end:
+    time.sleep(0.2)
 ls = lesson() or {}
 if ls.get('step') == 9:
     e.check(wait_mark('lesson:why', tries=10) is not None, 'a stair past the door: the card says why')
     e.shot('lesson_stair_why')
     e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=10)
     click('lesson:show', frames=20)
-    NOTES.append('the stair by hand cannot reach a ground-floor sill (rise chips 48/96/floor): «Показать» used')
+    NOTES.append('the stair by hand did not reach the door sill: «Показать» used')
 step_done(9, 'a stair to the door')
 if not rects().get('tool:Ограда'):
     click('group:more:build', frames=6)
@@ -187,8 +189,11 @@ else:
     click('lesson:show', frames=20)
     e.check(len((e.call(cmd='history') or {}).get('undo', [])) > u0, '«Показать» places the barrels')
 step_done(13, 'two barrels')
-e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'furnituretable'}, frames=20)
+# as the card says: the «Мебель» kind, then the word «стол»
+e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'стол'}, frames=20)
+e.check(click('kind:kind_furniture'), 'the card points at «Мебель» and it is on screen')
 e.settle(20)
+e.shot('lesson_table_search')
 if wait_mark('model:0', tries=4):
     click('model:0')
     tap(px([260, -230, Z]))
@@ -248,7 +253,7 @@ for p in parts:
                       w['base'] + o['z0']) for w in parts if w.get('kind') == 'wall' for o in w.get('ops', []) if o.get('kind') == 'door']
             top = p['z'][2]
             e.check(any(((b[0] - s[0]) ** 2 + (b[1] - s[1]) ** 2) ** 0.5 < 72 and abs(top - s[2]) <= 16 for s in sills),
-                    f'stair {p.get("ent")} leads to a door sill (top {top:.0f}, sills {[round(s[2]) for s in sills]})')
+                    f'stair {p.get("ent")} leads to a door sill (top end {[round(x) for x in b]} at {top:.0f}, doors {[[round(x) for x in s] for s in sills]})')
     elif k == 'roof':
         e.check(any(abs(w['top'] - p['z']) < 2 for w in walls), f'roof {p.get("ent")} sits on wall tops (z {p["z"]:.0f}, tops {sorted({round(w["top"]) for w in walls})})')
 for kind, n in (('door', 1), ('window', 2)):

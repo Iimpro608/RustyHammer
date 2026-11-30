@@ -120,39 +120,39 @@ const BRUSH_ADVICE: &str = "Мелкую кладку и украшения — 
 pub const DEFS: &[Def] = &[
     Def { id: "primindices", title: "Индексы швов (t-junction)", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
         what: "Треугольники, которыми vbsp латает Т-образные стыки граней (лумп 39). У нас уже переполнялся на 65 536: vbsp тогда бросает латать швы, и в игре видны щели. Ест мелкая кладка func_detail вплотную к крупным граням.",
-        advice: "Преврати мелкую кладку в модель (prop_static); не прижимай мелкие браши к большим плоскостям; объедини соседние мелкие браши в один.",
+        advice: "Преврати мелкую кладку в модель (prop_static); не прижимай мелкие блоки к большим плоскостям; объедини соседние мелкие блоки в один.",
         est: Est::Delta(DocKey::Seams), attr: Attr::BrushCells },
     Def { id: "primitives", title: "Заплатки швов", limit: Some(32_768), unit: Unit::Count, proof: Proof::Sdk,
         what: "Сами заплатки Т-образных стыков (лумп 37), к ним относятся индексы швов.",
         advice: BRUSH_ADVICE, est: Est::Never, attr: Attr::BrushCells },
     Def { id: "vertexes", title: "Вершины", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
-        what: "Вершины всех граней мира и браш-сущностей. Растут от числа видимых граней и их резки.",
+        what: "Вершины всех граней мира и подвижных частей из блоков. Растут от числа видимых граней и их резки.",
         advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "planes", title: "Плоскости", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
-        what: "Разные плоскости всех сторон брашей. Каждый косой или повёрнутый браш даёт новые; при переполнении vbsp++ урезает их, и формы плывут.",
-        advice: "Ставь браши по сетке и под прямыми углами; одинаковые постройки — одинаково повёрнутыми; сложные формы — моделью.",
+        what: "Разные плоскости всех сторон блоков. Каждый косой или повёрнутый блок даёт новые; при переполнении vbsp++ урезает их, и формы плывут.",
+        advice: "Ставь блоки по сетке и под прямыми углами; одинаковые постройки — одинаково повёрнутыми; сложные формы — моделью.",
         est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "faces", title: "Грани", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
         what: "Видимые грани после резки по дереву BSP (берётся большее из LDR и HDR).",
         advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "origfaces", title: "Исходные грани", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
-        what: "Грани до резки: по одной на видимую сторону браша.",
+        what: "Грани до резки: по одной на видимую сторону блока.",
         advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "leaffaces", title: "Грани в листьях", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
         what: "Сколько раз грани числятся в листьях дерева. Растёт от больших граней, что проходят через много листьев.",
         advice: "Мелочь — в func_detail; большие плоскости разбей по сетке блоков или сделай моделью.",
         est: Est::Never, attr: Attr::BrushCells },
-    Def { id: "leafbrushes", title: "Браши в листьях", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
-        what: "Сколько раз браши числятся в листьях (для столкновений). Длинные браши через много листьев едят больше всего.",
-        advice: "Не тяни длинные браши через всю карту; мелочь — в func_detail.",
+    Def { id: "leafbrushes", title: "Блоки в листьях", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
+        what: "Сколько раз блоки числятся в листьях (для столкновений). Длинные блоки через много листьев едят больше всего.",
+        advice: "Не тяни длинные блоки через всю карту; мелочь — в func_detail.",
         est: Est::Never, attr: Attr::BrushCells },
-    Def { id: "brushes", title: "Браши", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
-        what: "Все браши мира, func_detail и браш-сущностей (displacement-браши сюда не идут).",
-        advice: "Склей мелкую кладку в модель; убери браши, которых не видно и о которые никто не споткнётся.",
+    Def { id: "brushes", title: "Блоки", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
+        what: "Все блоки мира, деталей и подвижных частей (земля сюда не идёт).",
+        advice: "Склей мелкую кладку в модель; убери блоки, которых не видно и о которые никто не споткнётся.",
         est: Est::Delta(DocKey::Brushes), attr: Attr::BrushCells },
-    Def { id: "brushsides", title: "Стороны брашей", limit: Some(655_350), unit: Unit::Count, proof: Proof::Engine,
-        what: "Стороны брашей плюс скосы, которые vbsp добавляет для столкновений.",
-        advice: "Меньше многогранных брашей; сложные формы — моделью.",
+    Def { id: "brushsides", title: "Стороны блоков", limit: Some(655_350), unit: Unit::Count, proof: Proof::Engine,
+        what: "Стороны блоков плюс скосы, которые vbsp добавляет для столкновений.",
+        advice: "Меньше многогранных блоков; сложные формы — моделью.",
         est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "edges", title: "Рёбра", limit: Some(256_000), unit: Unit::Count, proof: Proof::Sdk,
         what: "Рёбра граней мира.", advice: BRUSH_ADVICE, est: Est::Scaled, attr: Attr::BrushCells },
@@ -161,13 +161,13 @@ pub const DEFS: &[Def] = &[
     Def { id: "vertnormalindices", title: "Нормали вершин", limit: Some(256_000), unit: Unit::Count, proof: Proof::Sdk,
         what: "Сглаживание освещения по вершинам граней.", advice: BRUSH_ADVICE, est: Est::Never, attr: Attr::BrushCells },
     Def { id: "nodes", title: "Узлы дерева BSP", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
-        what: "Узлы дерева, которое режут мировые (не detail) браши.",
-        advice: "Мелкие и неровные браши — в func_detail: они не режут дерево.",
+        what: "Узлы дерева, которое режут мировые (не detail) блоки.",
+        advice: "Мелкие и неровные блоки — в func_detail: они не режут дерево.",
         est: Est::Never, attr: Attr::BrushCells },
     Def { id: "leaves", title: "Листья дерева BSP", limit: Some(65_536), unit: Unit::Count, proof: Proof::Sdk,
-        what: "Листья дерева BSP.", advice: "Мелкие и неровные браши — в func_detail.", est: Est::Never, attr: Attr::BrushCells },
-    Def { id: "models", title: "Браш-модели", limit: Some(4_096), unit: Unit::Count, proof: Proof::Engine,
-        what: "Мир плюс каждая браш-сущность (двери, триггеры, func_brush) — своя модель. В Source SDK было 1024, у GMod 4096.",
+        what: "Листья дерева BSP.", advice: "Мелкие и неровные блоки — в func_detail.", est: Est::Never, attr: Attr::BrushCells },
+    Def { id: "models", title: "Части из блоков", limit: Some(4_096), unit: Unit::Count, proof: Proof::Engine,
+        what: "Мир плюс каждая подвижная часть из блоков (двери, зоны) — своя модель. В Source SDK было 1024, у GMod 4096.",
         advice: "Объединяй триггеры; лишние func_* — в мир или func_detail.",
         est: Est::Delta(DocKey::Models), attr: Attr::Classes },
     Def { id: "entities", title: "Сущности", limit: Some(8_192), unit: Unit::Count, proof: Proof::Sdk,
@@ -188,9 +188,9 @@ pub const DEFS: &[Def] = &[
         est: Est::Never, attr: Attr::Details },
     Def { id: "dispinfo", title: "Displacement-поверхности", limit: Some(16_384), unit: Unit::Count, proof: Proof::Engine,
         what: "Полотна рельефа (displacement). В Source SDK было 2048, у GMod 16 384.",
-        advice: "Крупнее полотна рельефа, меньше мелких; ровные места — обычным брашем.",
+        advice: "Крупнее полотна рельефа, меньше мелких; ровные места — обычным блоком.",
         est: Est::Delta(DocKey::Disp), attr: Attr::DispCells },
-    Def { id: "dispverts", title: "Вершины рельефа", limit: Some(16_384 * 289), unit: Unit::Count, proof: Proof::Derived,
+    Def { id: "dispverts", title: "Вершины рельефа", limit: Some(DISP_VERTS as u64), unit: Unit::Count, proof: Proof::Derived,
         what: "Вершины всех полотен рельефа: предел полотен × 289 (полотно степени 4).",
         advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Delta(DocKey::DispVerts), attr: Attr::DispCells },
     Def { id: "disptris", title: "Треугольники рельефа", limit: Some(16_384 * 512), unit: Unit::Count, proof: Proof::Derived,
@@ -204,13 +204,13 @@ pub const DEFS: &[Def] = &[
         advice: "Крупнее lightmapscale (32–64) на дальних, тёмных и скрытых гранях.",
         est: Est::Never, attr: Attr::BrushCells },
     Def { id: "visdata", title: "Данные видимости", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
-        what: "Что видно из каждого места (vvis).", advice: "Меньше мелких мировых брашей; мелочь — в func_detail.",
+        what: "Что видно из каждого места (vvis).", advice: "Меньше мелких мировых блоков; мелочь — в func_detail.",
         est: Est::Never, attr: Attr::None },
     Def { id: "texinfo", title: "Раскладки текстур", limit: Some(32_768), unit: Unit::Count, proof: Proof::Engine,
         what: "Сочетания материала, масштаба и сдвига текстуры. В Source SDK было 12 288.",
         advice: "Одинаковый масштаб и сдвиг текстур на похожих гранях.", est: Est::Never, attr: Attr::None },
-    Def { id: "texdata", title: "Материалы брашей", limit: Some(8_192), unit: Unit::Count, proof: Proof::Engine,
-        what: "Разные материалы на брашах.", advice: "Меньше разных материалов.", est: Est::Never, attr: Attr::None },
+    Def { id: "texdata", title: "Материалы блоков", limit: Some(8_192), unit: Unit::Count, proof: Proof::Engine,
+        what: "Разные материалы на блоках.", advice: "Меньше разных материалов.", est: Est::Never, attr: Attr::None },
     Def { id: "worldlights", title: "Источники света", limit: Some(8_192), unit: Unit::Count, proof: Proof::Sdk,
         what: "light, light_spot, свет от материалов.", advice: "Убери слабые и лишние источники.", est: Est::Never, attr: Attr::Classes },
     Def { id: "areas", title: "Зоны (areaportal)", limit: Some(1_024), unit: Unit::Count, proof: Proof::Engine,
@@ -429,6 +429,9 @@ impl DocCounts {
 fn not_counted() -> usize {
     usize::MAX
 }
+
+/// The engine's cap on displacement vertices in a map: 16 384 displacements of power 4.
+pub const DISP_VERTS: usize = 16_384 * 289;
 
 /// Vertices and triangles of the displacements of a brush text, from their powers.
 pub fn disp_size(text: &str) -> (usize, usize) {
@@ -965,7 +968,7 @@ fn select_group(actions: &mut crate::actions::Actions, g: &Group) {
 
 fn groups_for<'a>(d: &Def, scan: Option<&'a DocScan>, last: Option<&'a LastBuild>) -> (Vec<Group>, &'static str) {
     match d.attr {
-        Attr::BrushCells => (scan.map(|s| s.cells.clone()).unwrap_or_default(), "где больше всего сторон брашей (по документу)"),
+        Attr::BrushCells => (scan.map(|s| s.cells.clone()).unwrap_or_default(), "где больше всего сторон блоков (по документу)"),
         Attr::DispCells => (scan.map(|s| s.disp_cells.clone()).unwrap_or_default(), "где больше всего полотен рельефа"),
         Attr::Props => (scan.map(|s| s.props.clone()).unwrap_or_default(), "какие модели стоят чаще всего"),
         Attr::Classes => match scan {
@@ -1000,15 +1003,16 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 }
             }
         });
-        ui.label(theme::faint(
-            "«оценка сейчас» — по документу: сущности, модели, браши и рельеф считаются почти точно; плоскости, вершины и грани — грубо, пропорционально сторонам брашей; швы, листья и свет — только после сборки.",
+        let intro = ui.label(theme::faint(
+            "«оценка сейчас» — по документу: сущности, модели, блоки и рельеф считаются почти точно; плоскости, вершины и грани — грубо, пропорционально сторонам блоков; швы, листья и свет — только после сборки.",
         ));
+        theme::mark(ui.ctx(), "limits:intro", intro.rect);
         if let (Some(n), Some(s)) = (st.scan.as_ref(), st.base()) {
             let d = |a: usize, b: usize| a as i64 - b as i64;
             let parts: Vec<String> = [
                 (d(n.counts.static_props, s.static_props), "моделей"),
                 (d(n.counts.entities, s.entities), "сущностей"),
-                (d(n.counts.brushes, s.brushes), "брашей"),
+                (d(n.counts.brushes, s.brushes), "блоков"),
                 (d(n.counts.disp, s.disp), "полотен рельефа"),
             ]
             .iter()
@@ -1021,8 +1025,8 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
         }
         if let Some(b) = st.scan.as_ref().map(|s| s.built.clone()).filter(|b| b.parts > 0) {
             let r = ui
-                .add(egui::Label::new(theme::dim(format!("Из них постройки «Строить»: {} частей · {} брашей · {} сторон", b.parts, b.brushes, b.sides))).sense(egui::Sense::click()))
-                .on_hover_text("Щелчок — выделить их браши");
+                .add(egui::Label::new(theme::dim(format!("Из них постройки «Строить»: {} частей · {} блоков · {} сторон", b.parts, b.brushes, b.sides))).sense(egui::Sense::click()))
+                .on_hover_text("Щелчок — выделить их блоки");
             theme::mark(ui.ctx(), "limits:built", r.rect);
             if r.clicked() {
                 select_group(&mut actions, &Group { label: String::new(), amount: b.brushes, ids: b.solids.clone(), brushes: true });
@@ -1044,11 +1048,12 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
         theme::rule(ui);
         let mut sorted: Vec<&Row> = rows.iter().filter(|r| !st.only_bad || r.level != Level::Ok).collect();
         sorted.sort_by(|a, b| b.level.cmp(&a.level).then(b.pct().unwrap_or(-1.0).total_cmp(&a.pct().unwrap_or(-1.0))));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let sa = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for r in sorted {
                 row_ui(ui, &mut st, &mut actions, r);
             }
         });
+        theme::mark(ui.ctx(), "limits:scroll", sa.inner_rect);
     });
     st.open = open;
     Ok(())
@@ -1076,7 +1081,8 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
             st.expanded = if open { None } else { Some(d.id) };
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0));
+            let s = ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0));
+            theme::mark(ui.ctx(), format!("limits:status:{}", d.id), s.rect);
         });
     });
     let frac = match (r.last.or(r.est), d.limit) {

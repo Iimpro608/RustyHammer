@@ -183,7 +183,43 @@ pub struct ViewState {
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 16.0, angle_snap: 15.0 }
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0 }
+    }
+}
+
+pub const GRID_STEPS: [f32; 9] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
+pub const ANGLE_STEPS: [f32; 5] = [1.0, 5.0, 15.0, 45.0, 90.0];
+
+fn next_step(steps: &[f32], v: f32, bigger: bool) -> f32 {
+    let i = steps.iter().position(|s| *s >= v).unwrap_or(steps.len() - 1);
+    // a value between two steps goes to the nearer one in the asked direction
+    let j = if bigger { if steps[i] > v { i } else { (i + 1).min(steps.len() - 1) } } else { i.saturating_sub(1) };
+    steps[j]
+}
+
+/// The next grid step down or up, as `[` and `]` change it.
+pub fn grid_step(g: f32, bigger: bool) -> f32 {
+    next_step(&GRID_STEPS, g, bigger)
+}
+
+pub fn angle_step(a: f32, bigger: bool) -> f32 {
+    next_step(&ANGLE_STEPS, a, bigger)
+}
+
+/// Moving and turning things default to fine steps; blocks and walls do not follow them down.
+pub const BLOCK_GRID: f32 = 16.0;
+
+impl ViewState {
+    /// The step for drawing, resizing and moving blocks, walls and new ground. A grid under 8 is for
+    /// nudging things: blocks on it would get odd sizes and leave cracks between them, so they keep 16.
+    pub fn block_grid(&self) -> f32 {
+        if self.grid >= 8.0 { self.grid } else { BLOCK_GRID }
+    }
+
+    /// Degrees per wheel notch or Z/X press when turning a thing being placed: a 1° step would take
+    /// ninety notches for a quarter turn.
+    pub fn place_turn_step(&self) -> f32 {
+        if self.angle_snap > 0.0 { self.angle_snap.max(5.0) } else { 15.0 }
     }
 }
 
@@ -671,7 +707,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         g.solids.iter().find_map(|c| {
             let state = if redo { &c.after } else { &c.before };
             match (&c.owner, state.is_some() && ed.doc.solid_owner(c.id).is_none()) {
-                (crate::doc::SolidOwner::Entity(e), true) if !ed.doc.has_slot(*e) => Some(format!("браш {}: его объект-владелец {e} уже убран из файла", c.id)),
+                (crate::doc::SolidOwner::Entity(e), true) if !ed.doc.has_slot(*e) => Some(format!("блок {}: его объект-владелец {e} уже убран из файла", c.id)),
                 _ => None,
             }
         })
@@ -679,7 +715,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
     // a save already dropped these records from the owner edits: nothing left to take back
     let blocked = blocked.or_else(|| {
         let ed = world.resource::<Editor>();
-        (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки брашей уже удалены из файла правок при сохранении".to_string())
+        (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки блоков уже удалены из файла правок при сохранении".to_string())
     });
     if let Some(why) = blocked {
         let mut h = world.resource_mut::<History>();
@@ -741,6 +777,18 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             if !exists {
                 sel.ids.remove(&c.id);
             }
+        }
+    }
+    // redo of an addition picks what came back, as the addition itself did
+    if redo {
+        let ents: BTreeSet<u64> = g.changes.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
+        let solids: BTreeSet<u64> = g.solids.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
+        if !ents.is_empty() || !solids.is_empty() {
+            world.resource_mut::<Selection>().ids = ents;
+            let mut bs = world.resource_mut::<crate::brushes::BrushSel>();
+            bs.ids = solids;
+            bs.seed = None;
+            bs.reach = None;
         }
     }
     let label = g.label.clone();

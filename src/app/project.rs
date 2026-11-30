@@ -267,7 +267,7 @@ pub fn set_cli(mount_cfg: Option<PathBuf>, gmod: Option<PathBuf>) {
     let _ = CLI.set((mount_cfg, gmod));
 }
 
-fn cli() -> &'static (Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn cli() -> &'static (Option<PathBuf>, Option<PathBuf>) {
     CLI.get_or_init(|| (None, None))
 }
 
@@ -374,6 +374,9 @@ pub struct Content {
     pub key: String,
     /// The project's own resources, in front of everything else.
     pub own: PathBuf,
+    /// Folders the project does not name (the launch mount.cfg, garrysmod/ and its addon folders); see
+    /// `Vfs::set_borrowed`.
+    pub borrowed: Vec<PathBuf>,
 }
 
 pub fn content(l: &Located) -> Content {
@@ -394,8 +397,10 @@ pub fn content(l: &Located) -> Content {
             }
         }
     }
+    let mut borrowed = Vec::new();
     if let (Some(m), true) = (cli_mount, required.is_empty()) {
-        let mut first: Vec<Source> = vfs::read_mount_cfg(m).into_iter().map(Source::Folder).collect();
+        borrowed = vfs::read_mount_cfg(m);
+        let mut first: Vec<Source> = borrowed.iter().cloned().map(Source::Folder).collect();
         first.append(&mut sources);
         sources = first;
         required.push(m.clone());
@@ -403,12 +408,19 @@ pub fn content(l: &Located) -> Content {
     let game = l.game_dir();
     if l.proj.game_content {
         if let Some(g) = &game {
-            sources.extend(vfs::game_sources(g));
+            let game_sources = vfs::game_sources(g);
+            // loose files in garrysmod/ and its addon folders are someone's extracted content, not the game's: the
+            // game itself ships in VPKs
+            borrowed.extend(game_sources.iter().filter_map(|s| match s {
+                Source::Folder(p) => Some(p.clone()),
+                _ => None,
+            }));
+            sources.extend(game_sources);
         }
     }
     let own = l.content_dir();
     let key = format!("{sources:?} {own:?}");
-    Content { sources, required, key, own }
+    Content { sources, required, key, own, borrowed }
 }
 
 /// The content in memory, or a reason in Russian why it cannot be read.
@@ -421,6 +433,7 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
     let t = std::time::Instant::now();
     let v = vfs::Vfs::build(&c.sources);
     v.set_project(Some(c.own.clone()));
+    v.set_borrowed(c.borrowed.clone());
     crate::wlog!("содержимое: {} файлов, пакетов GMA {}, {:.2} с", v.file_count(), v.gma_paths.len(), t.elapsed().as_secs_f32());
     Ok(v)
 }
@@ -469,17 +482,85 @@ pub fn steam_libraries() -> Vec<PathBuf> {
     out
 }
 
-/// Garry's Mod in any Steam library; looked up once.
+pub fn is_gmod(p: &Path) -> bool {
+    p.join("garrysmod").is_dir()
+}
+
+/// The inner garrysmod folder chosen instead of GarrysMod: the game is the one above it.
+pub fn game_root(p: &Path) -> &Path {
+    if p.join("gameinfo.txt").is_file() && !is_gmod(p) { p.parent().unwrap_or(p) } else { p }
+}
+
+/// Garry's Mod chosen by hand where Steam did not show it; holds for every map without its own game folder.
+fn chosen_gmod_file() -> PathBuf {
+    crate::work::state_dir().join("gmod.txt")
+}
+
+static GMOD: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+static GMOD_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// The folder chosen by hand, else Garry's Mod in any Steam library; looked up once.
 pub fn detect_gmod() -> Option<PathBuf> {
-    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            if let Some(p) = std::env::var_os("WF_GMOD") {
-                return Some(PathBuf::from(p));
+    GMOD.lock()
+        .unwrap()
+        .get_or_insert_with(|| {
+            if let Some(p) = std::fs::read_to_string(chosen_gmod_file()).ok().map(|t| PathBuf::from(t.trim())).filter(|p| is_gmod(p)) {
+                return Some(p);
             }
-            steam_libraries().into_iter().map(|l| l.join("steamapps/common/GarrysMod")).find(|g| g.join("garrysmod").is_dir())
+            // empty: as on a machine without Steam
+            if let Some(p) = std::env::var_os("WF_GMOD") {
+                return (!p.is_empty()).then(|| PathBuf::from(p));
+            }
+            steam_libraries().into_iter().map(|l| l.join("steamapps/common/GarrysMod")).find(|g| is_gmod(g))
         })
         .clone()
+}
+
+/// Whether the game the editor would use without a project is there.
+pub fn gmod_found() -> bool {
+    cli().1.clone().or_else(detect_gmod).is_some_and(|g| is_gmod(&g))
+}
+
+/// Why the last folder chosen for Garry's Mod did not do.
+pub fn gmod_error() -> Option<String> {
+    GMOD_ERROR.lock().unwrap().clone()
+}
+
+fn choose_gmod(p: &Path) -> Result<PathBuf, String> {
+    let g = game_root(p).to_path_buf();
+    if !is_gmod(&g) {
+        return Err("В выбранной папке нет Garry's Mod. Выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into());
+    }
+    let f = chosen_gmod_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    std::fs::write(&f, g.display().to_string()).map_err(|e| format!("Не вышло запомнить папку игры в {}: {e}", f.display()))?;
+    *GMOD.lock().unwrap() = Some(Some(g.clone()));
+    Ok(g)
+}
+
+/// Garry's Mod chosen by hand: remembered for every map; the open map's project takes it when its own game
+/// folder is wrong, and a saved map is read again so its materials and models show.
+fn pick_gmod(world: &mut World, path: &Path) -> Result<Value, String> {
+    let g = choose_gmod(path).inspect_err(|e| *GMOD_ERROR.lock().unwrap() = Some(e.clone()))?;
+    *GMOD_ERROR.lock().unwrap() = None;
+    crate::wlog!("Garry's Mod: {}", g.display());
+    let cur = world.resource::<ProjectState>().cur.clone();
+    if let Some(l) = &cur {
+        if !l.proj.game.trim().is_empty() && !l.game_dir().is_some_and(|d| is_gmod(&d)) {
+            edit(world, |l| {
+                l.proj.game = l.rel(&g);
+                Ok(())
+            })?;
+        }
+    }
+    let saved = world.get_resource::<crate::editor::Editor>().is_some_and(|e| !e.doc.is_dirty());
+    let reload = cur.as_ref().is_some_and(|l| l.proj.game_content) && map_path(world).is_some() && saved;
+    if reload {
+        execute(world, ProjectReq::Apply)?;
+    }
+    Ok(json!({"gmod": g.display().to_string(), "reloading": reload}))
 }
 
 // ------------------------------------------------------------------------------------------ in the editor
@@ -651,12 +732,18 @@ pub fn track(world: &mut World, mut last: Local<Option<(f32, bool, f32, Vec<Stri
         if since.is_some_and(|t| t.elapsed().as_secs_f32() > 1.5) {
             *since = None;
             let (grid, snap, angle, off) = now.clone();
-            let changed = ms.grid != Some(grid) || ms.snap != Some(snap) || ms.angle_snap != Some(angle) || ms.layers_off != off;
+            // a value never stored and still at the default stays unstored: switching a layer must not pin
+            // today's grid into the project, or a later default would never reach this map
+            let d = crate::editor::ViewState::default();
+            let keep = |stored: Option<f32>, now: f32, default: f32| if stored.is_none() && now == default { None } else { Some(now) };
+            let (grid, angle) = (keep(ms.grid, grid, d.grid), keep(ms.angle_snap, angle, d.angle_snap));
+            let snap = if ms.snap.is_none() && snap == d.snap { None } else { Some(snap) };
+            let changed = ms.grid != grid || ms.snap != snap || ms.angle_snap != angle || ms.layers_off != off;
             if changed {
                 let _ = edit_map(world, |m| {
-                    m.grid = Some(grid);
-                    m.snap = Some(snap);
-                    m.angle_snap = Some(angle);
+                    m.grid = grid;
+                    m.snap = snap;
+                    m.angle_snap = angle;
                     m.layers_off = off;
                 });
             }
@@ -754,6 +841,8 @@ pub enum ProjectReq {
         what: String,
         path: Option<PathBuf>,
     },
+    /// The dialogs asked for while WF_PICK_DRY is set.
+    Asked,
 }
 
 pub fn json_of(l: &Located, map: Option<&Path>, loaded_key: &str) -> Value {
@@ -815,7 +904,8 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
                     l.proj.name = n;
                 }
                 if let Some(g) = game {
-                    l.proj.game = if g.trim().is_empty() { String::new() } else { l.rel(Path::new(g.trim())) };
+                    let p = game_root(Path::new(g.trim()));
+                    l.proj.game = if g.trim().is_empty() { String::new() } else { l.rel(p) };
                 }
                 if let Some(g) = game_content {
                     l.proj.game_content = g;
@@ -946,9 +1036,11 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
             Ok(json!({"reloading": map.display().to_string()}))
         }
         ProjectReq::Pick { what } => pick(world, what),
+        ProjectReq::Asked => Ok(json!({"asked": ASKED.lock().unwrap().clone()})),
         ProjectReq::PickResult { what, path } => {
             let Some(path) = path else { return Ok(json!({"cancelled": true})) };
             let r = match what.as_str() {
+                "gmod" => pick_gmod(world, &path),
                 "game" => execute(world, ProjectReq::Set { name: None, game: Some(path.display().to_string()), game_content: None, output: None, tools: None, map: None }),
                 "output" => execute(world, ProjectReq::Set { name: None, game: None, game_content: None, output: Some(path.display().to_string()), tools: None, map: None }),
                 "save_to" => execute(world, ProjectReq::SaveTo { path }),
@@ -1003,7 +1095,14 @@ impl MapPatch {
 
 static PICKED: Mutex<Option<(String, Option<PathBuf>)>> = Mutex::new(None);
 
+static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 fn pick(world: &mut World, what: String) -> Result<Value, String> {
+    // checks run hidden: a system dialog would wait on the desktop for a person
+    if std::env::var_os("WF_PICK_DRY").is_some() {
+        ASKED.lock().unwrap().push(what.clone());
+        return Ok(json!({"dialog": what, "dry": true}));
+    }
     let start = world.resource::<ProjectState>().cur.as_ref().map(|l| l.base());
     let w = what.clone();
     crate::bg::spawn(move || {
@@ -1012,6 +1111,7 @@ fn pick(world: &mut World, what: String) -> Result<Value, String> {
             d = d.set_directory(s);
         }
         let r = match w.as_str() {
+            "gmod" => d.set_title("Выберите папку GarrysMod").pick_folder(),
             "game" | "output" | "folder" | "addons" => d.set_title("Выберите папку").pick_folder(),
             "vpk" => d.add_filter("Архив VPK (*_dir.vpk)", &["vpk"]).pick_file(),
             "gma" => d.add_filter("Аддон GMod (*.gma)", &["gma"]).pick_file(),

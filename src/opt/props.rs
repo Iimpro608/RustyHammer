@@ -18,6 +18,8 @@ pub struct Facts {
     /// Largest side of the rest pose bounds, units.
     pub size: f32,
     pub static_prop: bool,
+    /// Share of the triangles in loose leaf-card pieces (model::card_share).
+    pub cards: f32,
 }
 
 /// One model and its copies on the map.
@@ -60,7 +62,7 @@ impl Kind {
         match self {
             Kind::Fade => "Мелкие и средние модели без дальности исчезания рисуются через всю карту. Им ставится дальность по размеру: мелочь пропадает за 15–20 м, средние вещи — за 30–60 м. Крупное не трогается.",
             Kind::Shadows => "Мелочь размером с ладонь отбрасывает в свет карты почти невидимые тени, а расчёт света на них тратит время. Тень у них выключается.",
-            Kind::Static => "prop_dynamic без имени, родителя и выходов ничем не управляется, но занимает сетевую сущность. Такие станут prop_static: на вид то же, сущностей меньше.",
+            Kind::Static => "Эти модели поставлены как подвижные, но ничем не управляются и ни с чем не связаны. Каждая всё равно занимает место в общем счёте вещей, которые сервер шлёт игрокам. Станут неподвижными: на вид то же, а счёт меньше.",
         }
     }
 }
@@ -214,7 +216,7 @@ pub fn facts(world: &mut World) -> HashMap<String, Facts> {
             continue;
         }
         let f = match editor::model_info(world, &m) {
-            Some(i) => Facts { ok: i.ok, tris: i.tris, lods: i.lods.max(1), size: (i.max - i.min).max_element(), static_prop: i.static_prop },
+            Some(i) => Facts { ok: i.ok, tris: i.tris, lods: i.lods.max(1), size: (i.max - i.min).max_element(), static_prop: i.static_prop, cards: i.card_share },
             None => Facts::default(),
         };
         out.insert(key, f);
@@ -241,10 +243,10 @@ mod tests {
 
     fn facts() -> HashMap<String, Facts> {
         HashMap::from([
-            ("models/cup.mdl".to_string(), Facts { ok: true, tris: 120, lods: 1, size: 8.0, static_prop: true }),
-            ("models/barrel.mdl".to_string(), Facts { ok: true, tris: 900, lods: 3, size: 48.0, static_prop: true }),
-            ("models/house.mdl".to_string(), Facts { ok: true, tris: 9000, lods: 1, size: 600.0, static_prop: true }),
-            ("models/door.mdl".to_string(), Facts { ok: true, tris: 300, lods: 1, size: 100.0, static_prop: false }),
+            ("models/cup.mdl".to_string(), Facts { ok: true, tris: 120, lods: 1, size: 8.0, static_prop: true, cards: 0.0 }),
+            ("models/barrel.mdl".to_string(), Facts { ok: true, tris: 900, lods: 3, size: 48.0, static_prop: true, cards: 0.0 }),
+            ("models/house.mdl".to_string(), Facts { ok: true, tris: 9000, lods: 1, size: 600.0, static_prop: true, cards: 0.0 }),
+            ("models/door.mdl".to_string(), Facts { ok: true, tris: 300, lods: 1, size: 100.0, static_prop: false, cards: 0.0 }),
         ])
     }
 

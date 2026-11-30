@@ -55,9 +55,9 @@ try:
         check(e.rect(f'block:shape:{code}') is not None, f'the options offer {code}')
 
     for shape, a, b, label, n_corners, height in [
-        ('cylinder', (0.30, 0.62), (0.44, 0.80), 'Новый браш: цилиндр', 24, 96),
-        ('wedge', (0.52, 0.62), (0.64, 0.78), 'Новый браш: клин', 6, 96),
-        ('spike', (0.70, 0.62), (0.80, 0.78), 'Новый браш: пирамида', 5, 96),
+        ('cylinder', (0.30, 0.62), (0.44, 0.80), 'Новый блок: цилиндр', 24, 96),
+        ('wedge', (0.52, 0.62), (0.64, 0.78), 'Новый блок: клин', 6, 96),
+        ('spike', (0.70, 0.62), (0.80, 0.78), 'Новый блок: пирамида', 5, 96),
     ]:
         e.click(f'block:shape:{shape}', frames=4)
         if shape == 'cylinder':

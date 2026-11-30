@@ -143,6 +143,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolBlock => u.tool = Tool::Block,
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
+        Cmd::ToolCutout => u.tool = Tool::Cutout,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -497,8 +498,8 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     let title = match (&v.name, v.structure, v.count) {
                         (Some(n), _, _) => n.clone(),
                         (None, true, _) => "Постройка".into(),
-                        (None, false, 1) => "Браш".into(),
-                        _ => format!("Браши: {}", v.count),
+                        (None, false, 1) => "Блок".into(),
+                        _ => format!("Блоки: {}", v.count),
                     };
                     ui.label(egui::RichText::new(title).strong().size(13.0));
                     ui.add_space(4.0);
@@ -769,7 +770,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
     let mut push: Vec<Action> = Vec::new();
     let set_ref = &*cx.settings;
     egui::Area::new(egui::Id::new("float_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
-        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 230)).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
+        egui::Frame::new().fill(theme::OVER_VIEW).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let icons = &u.icons;
@@ -818,6 +819,57 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
     for a in push {
         cx.actions.push(a);
     }
+    u.extra.cmds.extend(out);
+}
+
+/// Over selected blocks: the things done to a wall, by name.
+pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera, gt: &GlobalTransform, view_rect: Rect) {
+    let Some(v) = cx.brush.filter(|v| v.count > 0) else { return };
+    if !cx.settings.float_bar || !cx.sel.ids.is_empty() || u.drag.is_some() || u.extra.ctx.is_some() || !matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) {
+        return;
+    }
+    let top = Vec3::from_array(scene::to_bevy([(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, v.hi[2]]));
+    if (gt.translation() - top).dot(gt.forward().as_vec3()) > 0.0 {
+        return;
+    }
+    let Ok(sp) = cam.world_to_viewport(gt, top) else { return };
+    let z = u.zoom;
+    let mut anchor = egui::pos2(sp.x / z, sp.y / z - 14.0);
+    if !view_rect.shrink(20.0).contains(anchor) {
+        return;
+    }
+    // clear of the handles: above them, or under them when there is no room above
+    let mut pivot = egui::Align2::CENTER_BOTTOM;
+    if let Some(b) = u.hd.screen_box(z) {
+        if anchor.y > b.min.y - 6.0 {
+            anchor = egui::pos2(b.center().x, b.min.y - 6.0);
+        }
+        if anchor.y < view_rect.min.y + 44.0 {
+            anchor = egui::pos2(b.center().x, b.max.y + 6.0);
+            pivot = egui::Align2::CENTER_TOP;
+        }
+    } else if anchor.y < view_rect.min.y + 44.0 {
+        anchor.y += 28.0;
+        pivot = egui::Align2::CENTER_TOP;
+    }
+    let mut out = Vec::new();
+    egui::Area::new(egui::Id::new("brush_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
+        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 230)).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let r = theme::chip(ui, &u.icons, Some(Icon::BuildOpening), "Проём…", None, false).on_hover_text("Дыра насквозь через стену: окно, дверь, арка, круг");
+                theme::mark(ui.ctx(), "bar:cut", r.rect);
+                if r.clicked() {
+                    out.push(Cmd::ToolCutout);
+                }
+                let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false).on_hover_text("Материал и текстура выбранных блоков");
+                theme::mark(ui.ctx(), "bar:faces", r.rect);
+                if r.clicked() {
+                    out.push(Cmd::ToolFaces);
+                }
+            });
+        });
+    });
     u.extra.cmds.extend(out);
 }
 
@@ -1298,7 +1350,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             });
         }
         ui.collapsing("Как проверяется", |ui| {
-            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи: генератор закапывает камни и руины нарочно. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от брашей карты."));
+            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи: генератор закапывает камни и руины нарочно. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от блоков карты."));
         });
     });
     if hover.is_some() {
@@ -1449,9 +1501,9 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
                 if !st.built.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(theme::dim("Постройки «Строить» (браши, в «вещи» не входят)"));
+                    ui.label(theme::dim("Постройки «Строить» (блоки, в «вещи» не входят)"));
                     for (k, n, b) in &st.built {
-                        row(ui, k, *n, Some(format!("{b} бр.")));
+                        row(ui, k, *n, Some(format!("{b} бл.")));
                     }
                 }
             }
@@ -1680,7 +1732,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         }
         if let Some(cat) = cx.cat {
             for n in cat.structures.keys() {
-                if let Some(s) = score(&q, n, "постройка браши здание имя") {
+                if let Some(s) = score(&q, n, "постройка блоки здание имя") {
                     items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
                 }
             }
@@ -1887,7 +1939,7 @@ const TOUR_SIMPLE: &[(&str, &str, &str)] = &[
     ("view", "Осмотреться", "Зажмите правую кнопку мыши и двигайте мышью. С зажатой кнопкой W A S D — лететь, колесо — скорость."),
     ("side", "Поставить вещь", "Найдите вещь поиском или по виду и щёлкайте по земле — она встанет туда."),
     ("tools", "Двигать", "Щёлкните вещь и тяните её: она поедет по земле. Стрелки — точно по оси. Shift — по прямой, Alt — поднять."),
-    ("tools", "Повернуть и удалить", "«Повернуть» — тяните кольцо, с Ctrl шагами по 15°. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
+    ("tools", "Повернуть и удалить", "«Вращать» — тяните одно из трёх колец: повернуть, наклонить или завалить на бок; Ctrl — без шага. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
     ("more", "Остальное", "Свет, кисти, линейка и проверки — в «Ещё». Звёздочка закрепляет инструмент на панели. Ctrl+K — найти любую команду."),
 ];
 

@@ -390,7 +390,7 @@ pub fn blocked(world: &World, center: Vec3, radius: f32) -> Option<&'static str>
 pub fn reason_words(w: &str) -> &'static str {
     match w {
         "water" => "здесь вода",
-        "tool_texture" => "здесь служебный браш, не земля",
+        "tool_texture" => "здесь служебный блок, не земля",
         "too_steep" => "слишком круто",
         "under_roof" => "под крышей",
         "in_building" => "внутри постройки",

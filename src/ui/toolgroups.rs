@@ -118,7 +118,7 @@ pub fn apply_mode(u: &mut super::UiState, mode: &str) {
 /// Every tool of the groups, in the order of their rows.
 pub static TOOLS: &[ToolDef] = &[
     t("tool.move", Group::Things, Cmd::ToolMove, Icon::Move, "Стрелки", "Только стрелки, без рамки", false, true),
-    t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольцо вокруг вещи; Ctrl — по 15°", true, true),
+    t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольца вокруг вещи: повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
     t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
@@ -134,11 +134,14 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
+    tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Башня", "Нажмите в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
+    tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Арка", "Тяните поперёк прохода — арка на двух опорах", false, "arch"),
+    tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Клин", "Тяните от низа к верху — наклонный клин: пандус, откос", false, "ramp"),
     tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", false, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
-    t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по земле — браш по сетке: блок, клин, цилиндр или пирамида", false, false),
-    t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного браша; Alt — вверх и вниз", false, false),
-    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного браша — он распадётся на два", false, false),
+    t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по сетке, чтобы создать выбранную форму", false, false),
+    t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного блока; Alt — вверх и вниз", false, false),
+    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного блока — он распадётся на два", false, false),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф». Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
@@ -249,11 +252,12 @@ impl Groups {
 
 /// The open group's row of tools, to the right of the strip next to its tile.
 #[allow(clippy::too_many_arguments)]
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
+/// The open group's row beside the strip; returns where it was drawn.
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
-    let Some(open) = g.shown() else { return };
-    let Some(tile) = g.tiles.get(&open).copied() else { return };
+    let open = g.shown()?;
+    let tile = g.tiles.get(&open).copied()?;
     let all: Vec<&ToolDef> = of(open).collect();
     let (front, back): (Vec<&ToolDef>, Vec<&ToolDef>) = if simple {
         let mut front = Vec::new();
@@ -331,6 +335,60 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
         g.light_row = Some(r.response.rect);
     }
+    Some(r.response.rect)
+}
+
+/// The step strip shown while moving or turning things: how far one step goes, smaller and larger, and
+/// whether steps are on at all. Changes go out as view actions, the same the `[` `]` keys make.
+pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate::editor::ViewState, blocks: bool, st: &Settings, out: &mut Vec<crate::actions::Action>) {
+    use crate::actions::Action;
+    use crate::editor::{angle_step, grid_step};
+    let set = |grid: Option<f32>, angle: Option<f32>, snap: Option<bool>| Action::View { foliage: None, foliage_distance: None, snap, grid, angle_snap: angle };
+    let r = egui::Area::new(egui::Id::new("step_strip")).order(egui::Order::Middle).fixed_pos(at).constrain_to(theme::work_rect()).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let value = if turn {
+                    format!("шаг {}°", crate::names::num(view.angle_snap as f64, 0))
+                } else if blocks && view.block_grid() != view.grid {
+                    // blocks keep a coarser step than things; say which one they are moved by
+                    format!("шаг {} (блоки)", crate::names::num(view.block_grid() as f64, 0))
+                } else {
+                    format!("шаг {}", crate::names::num(view.grid as f64, 0))
+                };
+                let col = if view.snap { theme::TEXT } else { theme::TEXT_FAINT };
+                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается вещь за один шаг; для сравнения, игрок ростом 72" };
+                let r = ui.label(egui::RichText::new(value).color(col).size(13.0)).on_hover_text(what);
+                theme::mark(ui.ctx(), "step:value", r.rect);
+                let keys = |c: Cmd| cmds::keys_text(c, st);
+                let (lo_tip, hi_tip) = if turn {
+                    ("Меньше угол шага".to_string(), "Больше угол шага".to_string())
+                } else {
+                    (format!("Шаг мельче ({})", keys(Cmd::GridSmaller)), format!("Шаг крупнее ({})", keys(Cmd::GridBigger)))
+                };
+                let b = ui.add(egui::Button::new(egui::RichText::new("−").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(lo_tip);
+                theme::mark(ui.ctx(), "step:smaller", b.rect);
+                if b.clicked() {
+                    out.push(if turn { set(None, Some(angle_step(view.angle_snap, false)), None) } else { set(Some(grid_step(view.grid, false)), None, None) });
+                }
+                let b = ui.add(egui::Button::new(egui::RichText::new("+").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(hi_tip);
+                theme::mark(ui.ctx(), "step:bigger", b.rect);
+                if b.clicked() {
+                    out.push(if turn { set(None, Some(angle_step(view.angle_snap, true)), None) } else { set(Some(grid_step(view.grid, true)), None, None) });
+                }
+                ui.add_space(4.0);
+                let mut on = view.snap;
+                let label = if turn { "Шагами" } else { "К сетке" };
+                let tip = "Выключено — вещь двигается и поворачивается плавно, без шага. Ctrl во время перетаскивания делает то же";
+                let c = ui.checkbox(&mut on, label).on_hover_text(tip);
+                theme::mark(ui.ctx(), "step:snap", c.rect);
+                if c.changed() {
+                    out.push(set(None, None, Some(on)));
+                }
+            });
+        });
+    });
+    theme::mark(ctx, "step:strip", r.response.rect);
 }
 
 /// A group's tile on the strip; true when pressed.

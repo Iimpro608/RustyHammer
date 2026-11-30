@@ -423,3 +423,144 @@ Each was reproduced first; each check fails on the code before the fix.
   shared points, both the generator's known ~15-unit gaps at (-768, 4224) and (-1408, 4352).
 - Rerun after the change: tnm, t2, t2t, t3n, t5p, t7s, t8p, t9r ALL OK. t7s once ran past the 10 s shutdown
   wait of terlib (checks all passed); the same timeout was seen before this change.
+## «Тропа» on a new map, port requests for lessons (2026-11-30)
+
+- Path edge: the paint fades over at least one vertex step centred on the path's border (`trail::weights` takes
+  the face's vertex spacing). Before, the fade was 32 units on a 64-unit grid, so vertices went fully on or off.
+  The look stays as coarse as the ground's grid: a 160-wide path covers 2–3 vertices of a power-3 512 square,
+  and the game blends vertex alpha the same way. Finer paths need finer squares under them (not done).
+- When the ground has no texture to paint the path with, the card now says so; before, «Проложить» did nothing
+  silently. New-map grounds «Камень» (BLENDROCKDIRT008A, not in the game content; drawn as stripes) and «Снег»
+  (SNOWFLOOR001A, not a blend) cannot be painted: materials passed to wf-newmap.
+- Port, same functions as the clicks, one undo step with the clicks' label; values given are set on the card:
+  `disp op:path_apply points:[[x,y],...] width?` («Тропа», 2+ points),
+  `disp op:ramp_apply points:[[x0,y0],[x1,y1]] width?` («Склон»),
+  `disp op:stamp_apply kind:hill|mound|pit|crater|ditch pos:[x,y] size? turn? strength?` («Штамп»).
+  Heights are the topmost ground under each point. Returns `moved` (and `painted`, `note`), `steps`.
+- Checks: `tpn.py [ground...]` lays a path by input on each new-map ground: inside painted, outside looks as it
+  did, the path differs in colour from the ground beside it on a top shot, or the card says why. Grass, dirt,
+  mud, sand pass at 1.0; grass, sand, rock at 1.5; rock and snow give the note. `tpa.py`: each request against
+  the same clicks — 0 vertices differ, same label, one step, undo gives the file back; 1.0 and 1.5 ALL OK.
+  Rerun: t7s, t8p, tsn new ALL OK; cargo test 155.
+
+## Tester pass 2: water, grass patches; power 4 under the path (2026-11-30)
+
+- New water was invisible until reopen (B8-08 = B6-07): a map without water had never loaded the water material,
+  and a brush whose material is not loaded is not drawn. `water.rs` loads it on creation. Check `twl.py`: a pond on
+  flat ground and water across a dug trench, bank shots live and after save+reopen (failed first: 34.7 and 18.3,
+  now 0.0 and 2.2; 1.0, 1.5, rock).
+- Grass beside the path in square patches (B8-05): BLENDDIRTGRASS001A draws its grass with
+  `$basetexturetransform2 scale 4`, BLENDSANDGRASS008A with scale 1, so a square swapped to the other blend showed
+  the same grass four times coarser. On a swap (`write_as`, so every tool) the face's uaxis/vaxis are rescaled to
+  keep the shared texture's tiling (`paint::keep_factor`); the other texture of the new blend tiles accordingly.
+  `tpn.py` compares the ground beside the path on the squares it crossed with a shot before the path (failed
+  first on grass: grain 8.3, now 0.9).
+- «Проложить тропу» takes the floor squares its paint reaches from power 3 to 4 in the same undo step, so the edge
+  falls on vertices 32 apart; the card says «Земля под тропой стала точнее: N квадратов», the port `refined`.
+  The new vertices are taken exactly off the old triangles (both diagonals of each old cell are edges at twice the
+  density), so heights, blend and things on the ground do not move. Over the engine's cap of displacement
+  vertices (16 384 × 289) nothing is refined and the card says so. A power change rewrites the whole dispinfo
+  (`disp_make::rewrite_disp`); links are rebuilt before the path moves anything.
+- Finer against coarser borders: a finer square's point inside a coarser edge takes the edge's height (as before),
+  its blend (`weld_alpha`) and the normal the coarser square shades that edge with (`scene::disp_tjoins`);
+  `disp op:seams` measures those points too (`tjoins`). vbsp++ already compiles mixed powers (t2t, cut).
+- Checks: `tp4.py` (rough ground, 8 barrels beside the path on the squares it crosses: barrels and ground move
+  0.0000; file and drawn seams 0.000, 0.04°; Ctrl+Z byte for byte; reopen; draft build exit 0; top shots) 1.0
+  and 1.5; `tsn.py new` checks T-junctions in the file and the card after «Тропа» (1.0, 1.5); tpn, tpa ALL OK.
+- «Поднять», «Опустить», «Шум» work by the distance the brush travels, not by time: one pass over a spot lifts it
+  by strength × 72/35 at the centre (a person's height at the default 35), at any speed. Only after 0.2 s at rest
+  does the old time rate apply, still capped at 48. Before: a pass at 1000 units/s lifted 16, at 200 units/s 80,
+  and slower without limit. The reported 1544 did not reproduce on the code before this change (the castle
+  lesson's stroke gave 117, four 3 s strokes over 900 × 900 gave 63); it predates the 48 cap. Check `tup.py`:
+  slow 75.9, fast 75.7, the 900 × 900 walk 94, the castle stroke 219; 1.0 and 1.5.
+- B6-05 ramp notch: «Склон», «Штамп», the brushes and «Тропа» decided which vertices are hidden under another
+  floor square by square, while moving them. A square already moved stood over its neighbour's shared border,
+  that border counted as hidden and stayed put, and the seam closing left a straight trench along the border.
+  The masks are now decided for all squares before anything moves. `trp.py wide|moderate` drives both tester
+  recipes through input (stamp card by wheel and slider, ramp width on its slider): without the fix the wide one
+  is 195 units off its line at (696, -520) next to the border y = -512; with it 0.0 at 1.0 and 1.5 for both,
+  Ctrl+Z/Ctrl+Y, reopen, draft build exit 0. `tsn.py new` lays the wide recipe through the port at the end.
+- B6-08 auto-paint rectangles. Two causes. (1) A square that took another blend got the other material's texture
+  scale, so its whole square looked different: fixed by 03e07b1 (texel size kept on a swap). (2) A vertex outside
+  the circle showing both textures of its blend snapped to one of them when the square took another blend, so the
+  change ran on to the square's border: now such a vertex keeps the square on its own blend (`remap` takes only
+  vertices within 8/255 of one texture). The tester's map ground is now pure grass, so (2) is shown by the unit
+  test `a_mixed_vertex_outside_the_circle_keeps_the_face_on_its_blend`; `tap.py` drives the tester's recipe
+  (green patch, raised, one click at its edge): 2 squares take the rock blend, outside the circle 0.2/255 in the
+  file and 0 changed screen cells at 1.0 and 1.5. A square on the rock blend shows its own grass, about 4/255
+  apart along its border on screen. B6-14 was already marked fixed in batch 8.
+- «Красить» for a newcomer (wf-ux): paint moved only by time (8 × strength alpha/s), so a quick stroke moved the
+  blend ~26–85 of 255 and did not show. Now each frame takes the larger of the time rate and a by-distance rate
+  (one pass moves the centre 170 at strength 35). With no swatch on a fresh Grass map (already all second
+  texture) a stroke that changes nothing says «Выберите цвет в палитре справа» next to the cursor. `tpv.py`:
+  without the change 85 of 255, silent; now 239, screen colour difference 106 at 1.0 and 107 at 1.5, the words
+  shown. t5p, tap OK. Note for checks: input and the circle are in window points, shots in pixels (×scale).
+- Barrels in tp4_10_side_after.png lean because the port `place` stood them on «Шум» ground; follow_ground
+  only moves things up or down.
+- Next: wf-merge asks to rerun tnm on integration (look_down «no ground under 862,456») and hand the fix for batch
+  13 — not started. wf-light: «Рельеф (браш N)» in src/ui/explain.rs is not my line; to forward to its owner.
+- Batch 15 fails, both in the checks. tsn wf: the Widows Field squares at the test corner are power 4 already
+  (the map: 944 at power 4, 111 at 3, 184 at 2), so the path refines none and says nothing — expected; the check
+  now asks for refining only where power-3 squares lie under the path. tnm stage 5: the view's centre is not the
+  camera's axis (the panel covers the right), so look_down's second hover 200 px right of the centre landed in
+  the hole the camera looks down at; it now tries the other side too. tnm and tsn wf ALL OK at 1.0 and 1.5.
+## «Канава» led by the mouse; brush ring readable on any ground; hold cap from a low camera (2026-12-01)
+
+- «Канава» (`src/shapes.rs`): press and drag, the ditch follows the cursor; release digs it. The drag's points
+  (kept every quarter of the ditch's width) are rounded twice (Chaikin, ends kept); each vertex is lowered once by
+  the stamp's own cross-section at its distance to the nearest part of the line, so bends are round, the ends
+  round, and a crossing or a leg that comes back is never deeper than one depth. Width 0.6 r, depth 0.6 × height,
+  as the one-piece ditch (`ditch_dz` is shared with `stamp_dz`). Distance lookups go through `Near` (runs of 32
+  segments with boxes), so a long thin ditch does not ask every segment for every vertex.
+  - A press without a drag (less than a quarter of the width) still sets one turned piece (R) as before.
+  - While held: an outline on the ground where it will be dug (edges inside the ditch are not drawn) and the
+    middle line, two-tone; the brush ring hides. Nothing is written until release.
+  - One undo step labelled «Штамп», like the clicked ditch: the castle lesson counts its steps by that label.
+  - Only the ditch is elongated among the stamps (hill is only slightly oval), so the others stay click-only.
+  - Card: «Зажмите кнопку и ведите мышь — канава пройдёт по следу…» when «Канава» is chosen; brush tip updated.
+  - Report `disp op:shapes`: `ditches`, `ditch_len`, `leading` (points while held).
+- Brush ring (`src/sculpt.rs`): a 2.5 px bright line over a 6 px dark band (two gizmo groups, the bright one
+  biased nearer), widths × window scale factor (gizmo widths are physical pixels). Inner ring dashed at full
+  colour instead of faint; the centre tick two-tone. `two_tone` is shared with the ditch preview.
+- Hold cap: rest and the hold anchor are judged by the cursor's ray, not by the ground point under it; from a low
+  camera the rising ground slid that point along the ray, which read as movement (pass rate, uncounted) and could
+  reset the anchor. t2's 10 s stationary press: +62.6 before, +45.1 (1.0) / +45.4 (1.5) after.
+- Checks:
+  - `t10d.py` (new): L drag that comes back over its second leg on Вдовье поле. Preview while held, nothing
+    written; one undo step; 31 vertices on the legs within 2.44 of the cross-section (depth 94); deepest 93.92;
+    corner dug; ground away unchanged (1624 vertices, 0.000); one Ctrl+Z byte for byte; redo; reopen stands on the
+    ditch. ALL OK at 1.0 and 1.5.
+  - `tring.py` (new): fresh grass, rock, snow (and mud) maps; top and low views; ring vs no-ring shots, luminance
+    change along 72 rays, worst tenth. Old build (be981c0) at 1.0: rock 13/9, snow 45/17, grass 69/42 (outer/
+    inner). Now: rock 84–91/58–71, snow 111/87, grass 74–80/61–70, mud 110–118/95–106 at 1.0, 1.25, 1.5. ALL OK.
+  - Regression at 1.0 and 1.5: t2, t7s, tpa, tnm, trp, t8p, tsn new all OK; none assumed click-only behaviour
+    (t7s and the castle lesson click the ditch, which still sets one piece). cargo test 196.
+  - Not run: ux_lesson_castle (taps the ditch; same click path as t7s), rt_paint/vbsp cut of a led ditch
+    (it writes through the same `write_as` as the stamp).
+
+### Follow-up: interrupted ditch drags; hold cap with the view moving (2026-12-01)
+
+- `shapes::guard_lead` (PreUpdate, after input): right button or Esc during a drag drops it (nothing written,
+  preview gone, «Канава отменена — ничего не выкопано» by the cursor) and is consumed, so Esc does not close the
+  tool and the right press does not open the menu. Leaving the tool or the ditch, the window losing focus,
+  another map (Terrain re-added) or a release the tool did not see drop it too: a path is never dug later than the
+  release that ended it. While drawing, a label by the cursor: «Отпустите — выкопать · ПКМ или Esc — отмена»;
+  the card says it too. Report `ditch_dropped`.
+- Release over the panel: what was drawn over the map is dug at that release. The user drew it and let go on
+  purpose; the panel only happened to be under the hand.
+- Hold cap: what a shaping brush adds near its anchor (within r/4) now counts whether the brush rests or moves,
+  so a cursor or a view jiggled in place cannot pass the cap; strokes re-anchor every r/4 (≤ 18 units at 35),
+  so ordinary strokes are not capped. Moving the view far moves the brush to new ground: a new allowance there.
+- Checks: `t10d` adds Esc, right button, tool switch (Q) mid-drag + click elsewhere, release over the panel:
+  26/26 at 1.0 and 1.5. `t2h.py` (new): left held, cursor still, right held with W/S tapped for 4 s: +46.4
+  (1.0) / +46.5 (1.5), cap 48; base build be981c0 +69.4. t2 (+45.2), t7s, tsn new, tpa, t8p ALL OK at 1.0 and 1.5.
+
+### Hold cap: the total stops at the cap; a slow rub (2026-12-01)
+
+- The dab that reaches the cap applies only the allowance left, so the total is never more than 48.
+- A slow rub in place (cursor ±30 units, 12 s) rose 84.6 even with that clamp: raised ground under an oblique
+  camera slid the hit point toward the camera, past r/4 from the anchor, and each reset gave a new allowance. The
+  distance to the anchor is now taken off the cursor's ray (point-to-ray), so the raised ground does not count as
+  the hand moving away; moving away still resets (along the view after about r/4 / sin(pitch)).
+- `t2h.py` adds the slow rub; t2 and t2h now ask for ≤ 48.05. t2h 1.0: still +45.80, rub +45.44; 1.5: +45.8,
+  +45.44. t2 +44.97 / +44.99. t2, t7s, tsn new ALL OK at 1.0 and 1.5.

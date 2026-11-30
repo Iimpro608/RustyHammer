@@ -38,8 +38,16 @@ fn no_window(_: &mut Command) {}
 
 /// Starts `python <script> <args>` with UTF-8 output; WF_* variables of this process pass through.
 pub fn spawn(python: &Path, script: &Path, args: &[&str]) -> Result<Proc, String> {
+    spawn_env(python, script, args, &[])
+}
+
+/// `spawn` with variables of its own on top.
+pub fn spawn_env(python: &Path, script: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<Proc, String> {
     let mut c = Command::new(python);
     c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    for (k, v) in env {
+        c.env(k, v);
+    }
     if let Some(dir) = script.parent() {
         c.current_dir(dir);
     }
@@ -73,7 +81,11 @@ pub fn spawn(python: &Path, script: &Path, args: &[&str]) -> Result<Proc, String
 
 /// Runs to completion on the calling thread.
 pub fn run(python: &Path, script: &Path, args: &[&str]) -> Result<(i32, Vec<String>), String> {
-    let p = spawn(python, script, args)?;
+    run_env(python, script, args, &[])
+}
+
+pub fn run_env(python: &Path, script: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<(i32, Vec<String>), String> {
+    let p = spawn_env(python, script, args, env)?;
     while !p.done() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

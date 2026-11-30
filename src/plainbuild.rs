@@ -142,8 +142,8 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
         miss.push(Missing {
             key: "game",
             ru: match &gmod {
-                Some(_) => "В указанной папке нет Garry's Mod (нет garrysmod/gameinfo.txt). Укажите папку игры.".into(),
-                None => "Не найдена папка Garry's Mod: ни в настройках проекта, ни в библиотеках Steam. Укажите её.".into(),
+                Some(_) => "В выбранной папке нет Garry's Mod. Нажмите «Найти…» в строке Garry's Mod в «Настройки сборки» и выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into(),
+                None => "Garry's Mod не нашёлся сам. Нажмите «Найти…» в строке Garry's Mod в «Настройки сборки» и выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into(),
             },
         });
     }
@@ -178,11 +178,18 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     if own.is_dir() {
         search.push(own);
     }
+    // the compilers see what the editor shows: the launch mount.cfg stands in for the project's, or adds its folders
+    let content = crate::app::project::content(l);
+    let cli_mount = crate::app::project::cli().0.clone();
+    // garrysmod/ and its addon folders the compilers find through gameinfo.txt
+    let game_dir = l.game_dir();
+    search.extend(content.borrowed.iter().filter(|p| game_dir.as_ref().is_none_or(|g| !p.starts_with(g))).cloned());
     for m in l.proj.mounts.iter().filter(|m| m.on) {
         let p = l.abs(&m.path);
         match m.kind {
             MountKind::Folder => search.push(p),
             MountKind::MountCfg => {
+                let p = cli_mount.clone().unwrap_or(p);
                 if !p.is_file() {
                     miss.push(Missing { key: "mount", ru: "Не найден mount.cfg проекта: без него сборка не увидит модели и текстуры.".into() });
                 }
@@ -306,7 +313,7 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
-        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её брашем или небом.");
+        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.");
         if let Ok(t) = std::fs::read_to_string(base.with_extension("lin")) {
             let pts: Vec<Vec<f64>> = t.lines().map(|l| l.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|p| p.len() == 3).collect();
             if let Some(h) = pts.get(1).or(pts.first()) {
@@ -355,7 +362,7 @@ fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
 }
 
 /// Entities that act on the whole map and stay in an area build wherever they stand.
-const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
+pub const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
 
 /// The map cut to a box and sealed with sky: brushes and things that reach into the box, the whole-map
 /// entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the box.
@@ -419,6 +426,244 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
     Ok((d.render(), kept_solids, kept_points))
 }
 
+/// Room left between the lowest ground or water and the floor of the map's shell.
+const UNDER: f64 = 64.0;
+
+fn materials(t: &str) -> impl Iterator<Item = &str> {
+    t.lines().filter_map(|l| l.trim().strip_prefix("\"material\" \"").and_then(|r| r.strip_suffix('"')))
+}
+
+/// Every side a nodraw or sky tool texture, no displacement: a piece of the shell the map is sealed with.
+fn shell_piece(t: &str) -> bool {
+    !crate::brushedit::has_disp(t) && materials(t).all(|m| m.eq_ignore_ascii_case("TOOLS/TOOLSNODRAW") || m.eq_ignore_ascii_case("TOOLS/TOOLSSKYBOX"))
+}
+
+/// What the build did about ground and water below the map's floor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Under {
+    /// Nothing is below the floor.
+    Fine,
+    /// The floor's top went from the first height to the second.
+    Lowered(f64, f64),
+    /// Ground or water went through a floor-like slab that is not part of a whole shell (floor, four walls, ceiling).
+    NoShell,
+    /// The floor cannot go low enough: the engine's lower edge, or another sealed room under the map.
+    NoRoom,
+}
+
+impl Under {
+    /// The line for the build window, in plain words.
+    pub fn say(&self) -> Option<&'static str> {
+        match self {
+            Under::Fine => None,
+            Under::Lowered(..) => Some("Земля или вода опущены ниже дна карты — для сборки дно опущено под них, файл карты не изменён."),
+            Under::NoShell => Some(
+                "Не нашёл дно карты — вода и земля ниже него в игру не попадут. Поднимите дно канавы и воду выше самого низа карты или закройте карту снизу целиком.",
+            ),
+            Under::NoRoom => Some(
+                "Канава или вода слишком глубоко: ниже дно карты не опустить (там край мира или другая закрытая комната). То, что ниже, в игру не попадёт — сделайте канаву мельче.",
+            ),
+        }
+    }
+
+    /// The same for a map the generator builds: its shell comes from the generator and is not lowered.
+    pub fn say_generated(&self) -> Option<&'static str> {
+        match self {
+            Under::Lowered(..) => Some(
+                "Земля или вода опущены ниже дна карты. Эту карту собирает генератор, дно здесь не опускается — то, что ниже, в игру не попадёт. Поднимите дно канавы и воду.",
+            ),
+            other => other.say(),
+        }
+    }
+}
+
+struct Piece {
+    id: u64,
+    text: String,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// A sealed box around the map: a floor slab, walls standing on it along all four edges up to one height,
+/// and a ceiling over them.
+struct Shell {
+    floor: usize,
+    walls: Vec<usize>,
+    top: f64,
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1.0
+}
+
+fn thin(p: &Piece) -> bool {
+    p.hi[2] - p.lo[2] < (p.hi[0] - p.lo[0]).min(p.hi[1] - p.lo[1])
+}
+
+/// Every floor among the shell pieces that has a whole shell on it.
+fn shells(ps: &[Piece]) -> Vec<Shell> {
+    // pieces by the height of their underside, so a floor looks only at what starts at its own heights
+    let mut by_bottom: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
+    for (i, p) in ps.iter().enumerate() {
+        by_bottom.entry(p.lo[2].round() as i64).or_default().push(i);
+    }
+    let starting_at = |z: f64| {
+        let k = z.round() as i64;
+        (k - 1..=k + 1).filter_map(|k| by_bottom.get(&k)).flatten().copied().filter(move |&i| near(ps[i].lo[2], z))
+    };
+    let mut out = Vec::new();
+    for (fi, f) in ps.iter().enumerate().filter(|(_, p)| thin(p)) {
+        let mut at: Vec<usize> = starting_at(f.hi[2]).chain(starting_at(f.lo[2])).collect();
+        at.sort_unstable();
+        at.dedup();
+        let on_floor: Vec<usize> = at
+            .into_iter()
+            .filter(|&i| {
+                let p = &ps[i];
+                i != fi
+                    && p.hi[2] > f.hi[2] + 1.0
+                    && (near(p.lo[2], f.hi[2]) || near(p.lo[2], f.lo[2]))
+                    && {
+                        // a wall stands on the floor or beside it, as thick as it is
+                        let w = (p.hi[0] - p.lo[0]).min(p.hi[1] - p.lo[1]) + 1.0;
+                        (0..2).all(|k| p.lo[k] >= f.lo[k] - w && p.hi[k] <= f.hi[k] + w)
+                    }
+            })
+            .collect();
+        let mut walls = Vec::new();
+        let mut tops = Vec::new();
+        let mut whole = true;
+        // the four edges: x low, x high, y low, y high
+        for (axis, high) in [(0, false), (0, true), (1, false), (1, true)] {
+            let along = 1 - axis;
+            let mut spans: Vec<(f64, f64, usize)> = on_floor
+                .iter()
+                .map(|&i| (i, &ps[i]))
+                .filter(|(_, p)| {
+                    let edge = if high { f.hi[axis] } else { f.lo[axis] };
+                    near(if high { p.hi[axis] } else { p.lo[axis] }, edge) || near(if high { p.lo[axis] } else { p.hi[axis] }, edge)
+                })
+                .filter(|(_, p)| p.hi[axis] - p.lo[axis] < (f.hi[axis] - f.lo[axis]) / 4.0)
+                .map(|(i, p)| (p.lo[along], p.hi[along], i))
+                .collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // a wall may stop where the walls across the corner stand
+            let inset = spans.iter().map(|s| ps[s.2].hi[axis] - ps[s.2].lo[axis]).fold(0.0, f64::max) + 1.0;
+            let (from, to) = (f.lo[along] + inset, f.hi[along] - inset);
+            let mut reach = from;
+            for s in &spans {
+                if s.0 <= reach + 1.0 {
+                    reach = reach.max(s.1);
+                }
+            }
+            if spans.is_empty() || reach < to {
+                whole = false;
+                break;
+            }
+            for s in &spans {
+                walls.push(s.2);
+                tops.push(ps[s.2].hi[2]);
+            }
+        }
+        if !whole {
+            continue;
+        }
+        let top = tops.iter().copied().fold(f64::MIN, f64::max);
+        if tops.iter().any(|t| !near(*t, top)) {
+            continue;
+        }
+        let ceiling = starting_at(top).any(|i| (0..2).all(|k| ps[i].lo[k] <= f.lo[k] + 1.0 && ps[i].hi[k] >= f.hi[k] - 1.0));
+        if ceiling {
+            walls.sort_unstable();
+            walls.dedup();
+            out.push(Shell { floor: fi, walls, top });
+        }
+    }
+    out
+}
+
+/// The ground stands on the floor slab of its shell, and displacements neither seal nor fill: ground dug
+/// below that floor (a ditch, a pond) and water put there are outside the map. vbsp then drops the water
+/// and vrad leaves that ground black, and a player walks on the floor over it. The copy that is built gets
+/// the floor and the shell walls that stand on it lowered under the lowest such ground and water.
+pub fn seal_under(path: &Path, text: String) -> Result<(String, Under), String> {
+    let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text.clone())?;
+    let ps: Vec<Piece> = d
+        .solids()
+        .filter(|(_, o)| matches!(o, crate::doc::SolidOwner::World))
+        .filter_map(|(id, _)| {
+            let t = d.solid(id)?;
+            if !shell_piece(t) {
+                return None;
+            }
+            let (lo, hi) = solid_box(t)?;
+            Some(Piece { id, text: t.to_string(), lo, hi })
+        })
+        .collect();
+    // the displaced surfaces themselves, whatever block they were made from, and the water
+    let mut ground: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    let mut water: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for (id, _) in d.solids() {
+        let Some(t) = d.solid(id) else { continue };
+        if crate::brushedit::has_disp(t) {
+            ground.extend(crate::terrain::patches_of(id, t).iter().map(|p| (p.lo, p.hi)));
+        } else if materials(t).any(|m| crate::layers::of_world(m) == crate::layers::Layer::Water) {
+            water.extend(solid_box(t));
+        }
+    }
+    // a surface or water over this floor that reaches above its underside and starts under `top`
+    let inside = |f: &Piece, b: &([f64; 3], [f64; 3]), top: f64| {
+        let c = [(b.0[0] + b.1[0]) / 2.0, (b.0[1] + b.1[1]) / 2.0];
+        c[0] > f.lo[0] && c[0] < f.hi[0] && c[1] > f.lo[1] && c[1] < f.hi[1] && b.1[2] > f.lo[2] && b.0[2] < top
+    };
+    let lowest = |f: &Piece, top: f64| ground.iter().chain(&water).filter(|b| inside(f, b, top)).map(|b| b.0[2]).fold(f64::MAX, f64::min);
+    // the shell holding most of the ground and water; of equals the lowest
+    let all = shells(&ps);
+    let shell = all
+        .iter()
+        .map(|s| (s, ground.iter().chain(&water).filter(|b| inside(&ps[s.floor], b, s.top)).count()))
+        .filter(|(_, n)| *n > 0)
+        .max_by(|a, b| a.1.cmp(&b.1).then(ps[b.0.floor].hi[2].total_cmp(&ps[a.0.floor].hi[2])))
+        .map(|(s, _)| s);
+    let Some(shell) = shell else {
+        // a floor-like slab the ground or water stands on and is dug through, with no whole shell to lower
+        let area = |p: &Piece| (p.hi[0] - p.lo[0]) * (p.hi[1] - p.lo[1]);
+        let slab = ps
+            .iter()
+            .filter(|p| thin(p) && ground.iter().chain(&water).any(|b| inside(p, b, f64::MAX) && b.1[2] > p.hi[2] - 1.0))
+            .max_by(|a, b| area(a).total_cmp(&area(b)).then(b.hi[2].total_cmp(&a.hi[2])));
+        let lost = slab.is_some_and(|f| lowest(f, f64::MAX) < f.hi[2] - 1.0);
+        return Ok((text, if lost { Under::NoShell } else { Under::Fine }));
+    };
+    let f = &ps[shell.floor];
+    let low = lowest(f, shell.top);
+    if low >= f.hi[2] - 1.0 {
+        return Ok((text, Under::Fine));
+    }
+    let thick = f.hi[2] - f.lo[2];
+    let top = ((low - UNDER) / 16.0).floor() * 16.0;
+    let bottom = top - thick;
+    // the engine's world ends at -16384; another sealed room under the map (a 3D sky) must stay apart
+    let ours = |i: usize| i == shell.floor || shell.walls.contains(&i);
+    let blocked = bottom < -crate::app::newmap::ENGINE_LIMIT
+        || ps.iter().enumerate().any(|(i, p)| !ours(i) && p.hi[2] > bottom && p.lo[2] < f.lo[2] && (0..2).all(|k| p.lo[k] < f.hi[k] && p.hi[k] > f.lo[k]));
+    if blocked {
+        return Ok((text, Under::NoRoom));
+    }
+    for (i, p) in ps.iter().enumerate() {
+        let moved = if i == shell.floor {
+            crate::water::move_coord(&p.text, 2, &[(f.hi[2], top), (f.lo[2], bottom)])
+        } else if shell.walls.contains(&i) {
+            let to = if near(p.lo[2], f.hi[2]) { top } else { bottom };
+            crate::water::move_coord(&p.text, 2, &[(p.lo[2], to)])
+        } else {
+            continue;
+        };
+        d.put_solid(p.id, Some(moved.ok_or("brush text not understood")?))?;
+    }
+    Ok((d.render(), Under::Lowered(f.hi[2], top)))
+}
+
 /// Each build runs in a folder of its own under `<out>/.rh_build`, made new for it and removed after it; only the
 /// finished map and the compilers' logs come out of it, by rename. Nothing else in the output folder, and nothing
 /// beside the map, is written or deleted by a build.
@@ -428,7 +673,7 @@ const MARK: &str = ".rh_job";
 
 fn new_work(out: &Path) -> Result<PathBuf, String> {
     let root = out.join(WORK);
-    std::fs::create_dir_all(&root).map_err(|e| format!("не создать папку сборки {}: {e}", root.display()))?;
+    std::fs::create_dir_all(&root).map_err(|e| no_room(out, &e))?;
     // leftovers of builds cut short by a crash or a power loss, a day old and marked as ours
     if let Ok(rd) = std::fs::read_dir(&root) {
         for d in rd.flatten().map(|e| e.path()).filter(|d| d.join(MARK).is_file()) {
@@ -448,10 +693,28 @@ fn new_work(out: &Path) -> Result<PathBuf, String> {
                 return Ok(d);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("не создать папку сборки {}: {e}", d.display())),
+            Err(e) => return Err(no_room(out, &e)),
         }
     }
-    Err(format!("не создать папку сборки в {}", root.display()))
+    Err(no_room(out, &std::io::Error::from(std::io::ErrorKind::AlreadyExists)))
+}
+
+fn no_room(out: &Path, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    crate::wlog!("папка сборки {}: {e}", out.display());
+    let why = match e.kind() {
+        K::PermissionDenied => "нет прав на запись".to_string(),
+        K::AlreadyExists | K::NotADirectory => "на пути к ней лежит файл, а не папка".to_string(),
+        K::StorageFull | K::QuotaExceeded => "на диске нет места".to_string(),
+        K::NotFound => "нет такого диска или папки".to_string(),
+        _ => format!("ошибка системы: {e}"),
+    };
+    format!("В папку сборки {} не записать ({why}). Выберите другую: «Настройки сборки» → «Другая папка…».", out.display())
+}
+
+/// vbsp's log of the published `<name>.bsp`, beside it.
+pub fn vbsp_log_name(name: &str) -> String {
+    format!("{name}.vbsp.log")
 }
 
 /// The compilers' logs into the output folder, then the work folder away.
@@ -486,6 +749,16 @@ fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Starts the build; the build window follows the returned job. `area` cuts the map to a box first.
 pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    let r = begin(world, req, area);
+    match &r {
+        Ok(_) => crate::wlog!("сборка «{mode}» начата"),
+        Err(e) => crate::wlog!("сборка «{mode}» не начата: {e}"),
+    }
+    r
+}
+
+fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
+    let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if mode == "area" && area.is_none() {
         return Err("для «Области» нужен кусок карты".into());
     }
@@ -508,21 +781,11 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         close_work(&work, &setup.out, &setup.name);
         return Err("сборка писала бы в файл карты".into());
     }
-    let mut text = world.resource::<Editor>().doc.render();
-    let mut cut = None;
-    if let Some((b, spawn)) = area {
-        let (t, ns, np) = match cut_area(&source, text, b, spawn) {
-            Ok(x) => x,
-            Err(e) => {
-                close_work(&work, &setup.out, &setup.name);
-                return Err(e);
-            }
-        };
-        text = t;
-        cut = Some(json!({"box": b, "spawn": spawn, "brushes": ns, "entities": np}));
-    }
+    // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
+    let text = world.resource::<Editor>().doc.render();
+    let cut = area.map(|(b, spawn)| json!({"box": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
-    let prepared = std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display())).and_then(|_| unpack_addon_models(world, &work.join(".rh_addon_models")));
+    let prepared = unpack_addon_models(world, &work.join(".rh_addon_models"));
     match prepared {
         Ok(n) if n > 0 => setup.search.push(work.join(".rh_addon_models")),
         Ok(_) => {}
@@ -539,27 +802,22 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
             return Err(e);
         }
     };
-    // this map's last times of the mode, or the guess by size before its first build
-    let estimate: std::collections::HashMap<String, f64> =
-        plan(world).get(&mode).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
+    let mut stages: Vec<String> = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
+    if !own.is_empty() || !workshop.is_empty() {
+        stages.push("pack".into());
+    }
+    if install {
+        stages.push("install".into());
+    }
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
-        s.estimate = estimate;
-        s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-        if !own.is_empty() || !workshop.is_empty() {
-            s.stages.push("pack".into());
-        }
-        if install {
-            s.stages.push("install".into());
-        }
+        s.estimate = saved_times(&setup.out, &mode, &stages);
+        s.stages = stages;
         s.why = match &target {
             Some(t) => format!("в папку {}, затем в игру: {}", setup.out.display(), t.display()),
             None => format!("в папку {}", setup.out.display()),
         };
-        if let Some(c) = &cut {
-            s.area = Some(json!({"ev": "area", "box": c["box"], "spawn": c["spawn"], "brushes": c["brushes"], "entities": c["entities"]}));
-        }
         if !setup.skipped.is_empty() {
             s.lines.push(format!("сборка не читает VPK и GMA из проекта: {}", setup.skipped.join(", ")));
         }
@@ -569,9 +827,19 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     let spawned = std::thread::Builder::new()
         .name("plain-build".into())
         .spawn(move || {
-            let code = build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
+            let code = match prepare(&st, &source, text, area, &base) {
+                Ok(false) => -1,
+                Ok(true) => build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
+                Err(e) => {
+                    st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
+                    1
+                }
+            };
             close_work(&work, &setup.out, &setup.name);
-            st.lock().unwrap().exit = Some(code);
+            let mut s = st.lock().unwrap();
+            let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
+            crate::wlog!("сборка «{m}» {how}{}", s.error.as_ref().and_then(|e| e.get("ru")).and_then(|x| x.as_str()).map(|e| format!(": {e}")).unwrap_or_default());
+            s.exit = Some(code);
         })
         .map_err(|e| e.to_string());
     spawned?;
@@ -580,6 +848,38 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     b.dialog = false;
     b.show_job = true;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
+}
+
+/// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. False when the
+/// build was cancelled meanwhile: nothing is written then.
+fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<([f32; 6], [f32; 3])>, base: &Path) -> Result<bool, String> {
+    // no compiler runs yet, so a cancel is only this flag
+    let cancelled = || st.lock().unwrap().cancelled;
+    if cancelled() {
+        return Ok(false);
+    }
+    let (mut text, lowered) = seal_under(source, text)?;
+    if lowered != Under::Fine {
+        crate::wlog!("дно карты для сборки: {lowered:?}");
+    }
+    if let Some(line) = lowered.say() {
+        let mut s = st.lock().unwrap();
+        s.lines.push(line.to_string());
+        s.note = Some((line.to_string(), !matches!(lowered, Under::Lowered(..))));
+    }
+    if cancelled() {
+        return Ok(false);
+    }
+    if let Some((b, spawn)) = area {
+        let (t, ns, np) = cut_area(source, text, b, spawn)?;
+        text = t;
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": b, "spawn": spawn, "solids": ns, "entities": np}));
+    }
+    if cancelled() {
+        return Ok(false);
+    }
+    std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
+    Ok(true)
 }
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
@@ -668,6 +968,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": format!("Карта собрана, но не легла в папку сборки: {}: {e}", published.display()), "line": e.to_string()}));
         return 1;
     }
+    // vbsp.log of the output folder is the last run of any map built there; this one stays with the map
+    let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
     if let Some(t) = target {
@@ -680,7 +982,19 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         let r = replace_with_copy(&published, t);
         let mut s = st.lock().unwrap();
         if let Err(e) = r {
-            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана, но в игру не легла: {}: {e}", t.display()), "line": e.to_string()}));
+            let maps = t.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let why = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => format!(
+                    "Windows не дала записать карту в {maps}. Если в игре открыта эта карта, выйдите из неё и нажмите «Собрать ещё раз»; если нет, проверьте папку игры в «Настройки сборки»."
+                ),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::NotFound => format!(
+                    "На месте папки карт игры ({maps}) не папка. Проверьте папку игры в «Настройки сборки»: в ней должна быть папка garrysmod с папкой maps."
+                ),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "На диске с игрой нет места. Освободите место и нажмите «Собрать ещё раз».".to_string(),
+                _ => format!("Карту не удалось записать в {maps}. Проверьте папку игры в «Настройки сборки» и нажмите «Собрать ещё раз»."),
+            };
+            s.lines.push(format!("в игру не легла: {}: {e}", t.display()));
+            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана и лежит в папке сборки, но в игру не легла. {why}"), "line": ""}));
             return 1;
         }
         s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
@@ -697,7 +1011,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
 /// goes on the compilers' search path.
 fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
     let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
-    let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+    // the models of the file the compilers get, not of what is spawned in the view: a brush's plants may not be
+    let models: Vec<String> = world.get_resource::<Editor>().map(|ed| crate::content::refs(&ed.doc).models.into_keys().collect()).unwrap_or_default();
     let mut n = 0;
     for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
         let stem = m.trim_end_matches(".mdl");
@@ -723,6 +1038,17 @@ fn save_times(out: &Path, mode: &str, done: &std::collections::HashMap<String, f
     let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     all.insert(mode.to_string(), json!(done));
     let _ = std::fs::write(&p, Value::Object(all).to_string());
+}
+
+/// This map's last times of the mode for each of `stages` that has one; none before the compilers have been timed
+/// (a guess by size is too rough to show).
+fn saved_times(out: &Path, mode: &str, stages: &[String]) -> std::collections::HashMap<String, f64> {
+    let seen: serde_json::Map<String, Value> = std::fs::read_to_string(out.join(TIMES)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(m) = seen.get(mode).and_then(|v| v.as_object()) else { return Default::default() };
+    if !["vbsp", "vvis", "vrad"].iter().all(|k| m.get(*k).is_some_and(|x| x.is_f64())) {
+        return Default::default();
+    }
+    stages.iter().filter_map(|s| Some((s.clone(), m.get(s)?.as_f64()?))).collect()
 }
 
 /// Seconds the modes would take: this map's last builds when there were any, else a guess by its size.
@@ -815,6 +1141,210 @@ mod tests {
         }
     }
 
+    fn new_map() -> String {
+        use crate::app::newmap::{NewMapReq, Spec, vmf_text};
+        vmf_text(&Spec::of(&NewMapReq::default()).unwrap()).unwrap()
+    }
+
+    fn shell(t: &str) -> Vec<([f64; 3], [f64; 3])> {
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        d.solids().filter_map(|(id, _)| d.solid(id)).filter(|t| shell_piece(t)).filter_map(solid_box).collect()
+    }
+
+    #[test]
+    fn ground_dug_through_the_floor_gets_the_floor_under_it() {
+        let path = Path::new("m.vmf");
+        let t = new_map();
+        let (same, moved) = seal_under(path, t.clone()).unwrap();
+        assert_eq!(moved, Under::Fine);
+        assert_eq!(same, t);
+        let before = shell(&t);
+        let (_, old_top) = before.iter().map(|(lo, hi)| (lo[2], hi[2])).fold((0.0, f64::MAX), |a, b| if b.1 < a.1 { b } else { a });
+
+        // a ditch: one ground vertex 200 under the ground
+        let dug = t.replacen("\"row4\" \"0 0 0 0 0 0 0 0 0\"", "\"row4\" \"0 0 0 0 -200 0 0 0 0\"", 1);
+        assert_ne!(dug, t);
+        let (out, moved) = seal_under(path, dug.clone()).unwrap();
+        let Under::Lowered(from, to) = moved else { panic!("{moved:?}") };
+        assert_eq!(from, old_top);
+        assert!(to <= -200.0 - UNDER, "{to}");
+        let after = shell(&out);
+        assert_eq!(after.len(), before.len());
+        let floor_top = after.iter().map(|(_, hi)| hi[2]).fold(f64::MAX, f64::min);
+        assert_eq!(floor_top, to);
+        // the four sky walls stand on the new floor, the roof stays
+        assert_eq!(after.iter().filter(|(lo, _)| lo[2] == to).count(), 4);
+        assert_eq!(after.iter().map(|(_, hi)| hi[2]).fold(f64::MIN, f64::max), before.iter().map(|(_, hi)| hi[2]).fold(f64::MIN, f64::max));
+
+        // water under the floor
+        let mut d = crate::doc::Doc::from_text(path.to_path_buf(), t).unwrap();
+        let sid = d.alloc_id();
+        let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
+        let nl = d.line_break();
+        d.add_solid(sid, crate::water::box_text(sid, &sides, [0.0, 0.0, -196.0], [256.0, 256.0, -68.0], "nature/water_coast01", nl), crate::doc::SolidOwner::World).unwrap();
+        let (_, moved) = seal_under(path, d.render()).unwrap();
+        assert!(matches!(moved, Under::Lowered(_, to) if to <= -196.0 - UNDER), "{moved:?}");
+    }
+
+    fn with_box(t: &str, lo: [f64; 3], hi: [f64; 3], mat: &str) -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        let sid = d.alloc_id();
+        let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
+        let nl = d.line_break();
+        let b = crate::water::box_text(sid, &sides, lo, hi, mat, nl).replace("TOOLS/TOOLSNODRAW", mat);
+        d.add_solid(sid, b, crate::doc::SolidOwner::World).unwrap();
+        d.render()
+    }
+
+    fn dug() -> String {
+        new_map().replacen("\"row4\" \"0 0 0 0 0 0 0 0 0\"", "\"row4\" \"0 0 0 0 -200 0 0 0 0\"", 1)
+    }
+
+    /// WF_SEAL_TIME=<map;map…>: how long the build spends on `seal_under` for each.
+    #[test]
+    #[ignore]
+    fn seal_time_of_maps_on_disk() {
+        let Some(list) = std::env::var_os("WF_SEAL_TIME") else { return };
+        for p in list.to_string_lossy().split(';').filter(|s| !s.is_empty()).map(PathBuf::from) {
+            let t = std::fs::read_to_string(&p).unwrap();
+            let t0 = Instant::now();
+            let d = crate::doc::Doc::from_text(p.clone(), t.clone()).unwrap();
+            let parse = t0.elapsed().as_secs_f64();
+            let n = d.solids().filter(|(id, _)| d.solid(*id).is_some_and(shell_piece)).count();
+            let t1 = Instant::now();
+            let (_, u) = seal_under(&p, t).unwrap();
+            let seal = t1.elapsed().as_secs_f64();
+            let t2 = Instant::now();
+            let size = d.render().len() as f64 / 1e6;
+            println!("{}: {size:.1} MB, {n} tool blocks, parse {parse:.2} s, render {:.2} s, seal_under {seal:.2} s, {u:?}", p.display(), t2.elapsed().as_secs_f64());
+        }
+    }
+
+    /// WF_SEAL_VMF=<map>: how that map is sealed underneath and whether anything is below its floor.
+    #[test]
+    #[ignore]
+    fn seal_of_a_map_on_disk() {
+        let Some(p) = std::env::var_os("WF_SEAL_VMF").map(PathBuf::from) else { return };
+        let t = std::fs::read_to_string(&p).unwrap();
+        let d = crate::doc::Doc::from_text(p.clone(), t.clone()).unwrap();
+        let ps: Vec<Piece> = d
+            .solids()
+            .filter(|(_, o)| matches!(o, crate::doc::SolidOwner::World))
+            .filter_map(|(id, _)| d.solid(id).filter(|t| shell_piece(t)).and_then(|t| solid_box(t).map(|(lo, hi)| Piece { id, text: String::new(), lo, hi })))
+            .collect();
+        for s in shells(&ps) {
+            let f = &ps[s.floor];
+            println!("shell: floor {} {:?}..{:?}, {} walls, top {}", f.id, f.lo, f.hi, s.walls.len(), s.top);
+        }
+        println!("as it is: {:?}", seal_under(&p, t.clone()).unwrap().1);
+        // the same map with one ground vertex dug far down
+        // ground of the map itself, not of its 3D sky room far below
+        let start = t
+            .match_indices("\"startposition\" \"[")
+            .map(|(i, m)| i + m.len())
+            .find(|&i| t[i..].split(']').next().and_then(|v| v.split_whitespace().nth(2)?.parse::<f64>().ok()).is_some_and(|z| z > -1000.0))
+            .unwrap();
+        let at = start + t[start..].find("distances").unwrap();
+        let row = t[at..].find("\"row4\" \"").unwrap() + at + 8;
+        let end = row + t[row..].find('"').unwrap();
+        for down in [4000.0, 6000.0] {
+            let mut v: Vec<String> = t[row..end].split_whitespace().map(String::from).collect();
+            v[4] = format!("{}", v[4].parse::<f64>().unwrap() - down);
+            let dug = format!("{}{}{}", &t[..row], v.join(" "), &t[end..]);
+            let dd = crate::doc::Doc::from_text(p.clone(), dug.clone()).unwrap();
+            let low = dd.solids().filter_map(|(id, _)| dd.solid(id).map(|t| (id, t))).filter(|(_, t)| crate::brushedit::has_disp(t)).flat_map(|(id, t)| crate::terrain::patches_of(id, t)).map(|p| p.lo[2]).fold(f64::MAX, f64::min);
+            let (_, u) = seal_under(&p, dug).unwrap();
+            println!("ground down to {low:.0}: {u:?} -> {:?}", u.say_generated());
+        }
+    }
+
+    #[test]
+    fn ground_on_a_thicker_block_counts_by_its_surface() {
+        // a block made elsewhere: its underside is not on the floor's top
+        let t = dug();
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t).unwrap();
+        let ids: Vec<u64> = d.solids().map(|(id, _)| id).filter(|id| d.solid(*id).is_some_and(crate::brushedit::has_disp)).collect();
+        for id in ids {
+            let moved = crate::water::move_coord(d.solid(id).unwrap(), 2, &[(-64.0, -32.0)]).unwrap();
+            d.put_solid(id, Some(moved)).unwrap();
+        }
+        let (_, moved) = seal_under(Path::new("m.vmf"), d.render()).unwrap();
+        assert!(matches!(moved, Under::Lowered(_, to) if to <= -264.0), "{moved:?}");
+    }
+
+    #[test]
+    fn only_a_whole_shell_is_lowered() {
+        let path = Path::new("m.vmf");
+        // a wider nodraw slab far under the map is not its floor and stays where it is
+        let decoy = with_box(&dug(), [-9000.0, -9000.0, -6016.0], [9000.0, 9000.0, -6000.0], "TOOLS/TOOLSNODRAW");
+        let (out, moved) = seal_under(path, decoy).unwrap();
+        assert!(matches!(moved, Under::Lowered(-64.0, _)), "{moved:?}");
+        assert!(shell(&out).iter().any(|(lo, hi)| lo[2] == -6016.0 && hi[2] == -6000.0));
+        // a sealed room right under the map (a 3D sky) keeps the floor where it is
+        let sky = with_box(&dug(), [-512.0, -512.0, -200.0], [512.0, 512.0, -184.0], "TOOLS/TOOLSSKYBOX");
+        assert_eq!(seal_under(path, sky.clone()).unwrap(), (sky, Under::NoRoom));
+        // a shell without one of its walls is no shell: nothing moves, the build says so
+        let mut d = crate::doc::Doc::from_text(path.to_path_buf(), dug()).unwrap();
+        let wall = d.solids().map(|(id, _)| id).find(|id| d.solid(*id).is_some_and(|t| shell_piece(t) && solid_box(t).is_some_and(|(lo, hi)| hi[0] - lo[0] < 32.0))).unwrap();
+        d.put_solid(wall, None).unwrap();
+        let open = d.render();
+        assert_eq!(seal_under(path, open.clone()).unwrap(), (open, Under::NoShell));
+    }
+
+    #[test]
+    fn a_cancel_while_preparing_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("pb_prep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("m");
+        let st = Arc::new(Mutex::new(JobState::default()));
+        st.lock().unwrap().cancelled = true;
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), None, &base), Ok(false));
+        assert!(!base.with_extension("vmf").exists());
+        // cancelled while the floor is searched: the line about it may come, the copy does not
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let (s2, t) = (st.clone(), dug());
+        let h = std::thread::spawn(move || prepare(&s2, Path::new("m.vmf"), t, Some(([-512.0, -512.0, -512.0, 512.0, 512.0, 512.0], [0.0, 0.0, 64.0])), &dir.join("m")));
+        st.lock().unwrap().cancelled = true;
+        let r = h.join().unwrap();
+        assert!(r == Ok(false) || r == Ok(true), "{r:?}");
+        if r == Ok(false) {
+            assert!(!base.with_extension("vmf").exists());
+        }
+        // not cancelled: the copy is written, the floor line is on the window, the area counts are under their names
+        let st = Arc::new(Mutex::new(JobState::default()));
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), Some(([-512.0, -512.0, -512.0, 512.0, 512.0, 512.0], [0.0, 0.0, 64.0])), &base), Ok(true));
+        assert!(base.with_extension("vmf").exists());
+        let s = st.lock().unwrap();
+        assert!(s.note.as_ref().is_some_and(|(n, warn)| n.contains("опущено") && !warn), "{:?}", s.note);
+        assert!(s.area.as_ref().and_then(|a| a.get("solids")).and_then(|x| x.as_u64()).is_some_and(|n| n > 0), "{:?}", s.area);
+        drop(s);
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
+    }
+
+    #[test]
+    fn water_below_the_floor_of_a_map_of_blocks_only() {
+        let path = Path::new("m.vmf");
+        let mut d = crate::doc::Doc::from_text(path.to_path_buf(), new_map()).unwrap();
+        let disps: Vec<u64> = d.solids().map(|(id, _)| id).filter(|id| d.solid(*id).is_some_and(crate::brushedit::has_disp)).collect();
+        for id in disps {
+            d.put_solid(id, None).unwrap();
+        }
+        let blocks = with_box(&d.render(), [-1024.0, -1024.0, -64.0], [1024.0, 1024.0, 0.0], "DEV/DEV_MEASUREGENERIC01B");
+        assert_eq!(seal_under(path, blocks.clone()).unwrap().1, Under::Fine);
+        // a pool from the ground down through the floor
+        let pool = with_box(&blocks, [0.0, 0.0, -196.0], [256.0, 256.0, -16.0], "nature/water_coast01");
+        let (out, moved) = seal_under(path, pool).unwrap();
+        assert!(matches!(moved, Under::Lowered(-64.0, to) if to <= -196.0 - UNDER), "{moved:?}");
+        assert!(shell(&out).iter().any(|(_, hi)| hi[2] <= -196.0 - UNDER));
+        // the same with one sky wall gone: nothing to lower, the build says so
+        let mut d = crate::doc::Doc::from_text(path.to_path_buf(), with_box(&blocks, [0.0, 0.0, -196.0], [256.0, 256.0, -16.0], "nature/water_coast01")).unwrap();
+        let wall = d.solids().map(|(id, _)| id).find(|id| d.solid(*id).is_some_and(|t| shell_piece(t) && solid_box(t).is_some_and(|(lo, hi)| hi[0] - lo[0] < 32.0))).unwrap();
+        d.put_solid(wall, None).unwrap();
+        let open = d.render();
+        assert_eq!(seal_under(path, open.clone()).unwrap(), (open, Under::NoShell));
+    }
+
     #[test]
     fn a_work_folder_is_new_and_leaves_only_logs() {
         let out = std::env::temp_dir().join(format!("pb_work_{}", std::process::id()));
@@ -841,6 +1371,25 @@ mod tests {
         replace_with_copy(&out.join("n.bsp"), &out.join("m.bsp")).unwrap();
         assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"new map");
         assert!(!out.join("m.bsp.rh_part").exists());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_repeated_build_has_a_time_for_every_stage_it_measured() {
+        let out = std::env::temp_dir().join(format!("pb_times_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let stages: Vec<String> = ["vbsp", "vvis", "vrad", "pack", "install"].map(String::from).to_vec();
+        assert!(saved_times(&out, "draft", &stages).is_empty());
+        let done: std::collections::HashMap<String, f64> = [("vbsp", 1.2), ("vvis", 0.4), ("vrad", 3.0), ("pack", 0.6), ("install", 0.0)].map(|(k, v)| (k.to_string(), v)).into();
+        save_times(&out, "draft", &done);
+        let t = saved_times(&out, "draft", &stages);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t["pack"], 0.6);
+        assert_eq!(t["install"], 0.0);
+        // only the stages of this job
+        assert_eq!(saved_times(&out, "draft", &stages[..3]).len(), 3);
+        assert!(saved_times(&out, "full", &stages).is_empty());
         let _ = std::fs::remove_dir_all(&out);
     }
 }

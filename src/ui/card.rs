@@ -101,7 +101,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         return;
     }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
-        egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| crate::brushes::card(ui, &u.icons, actions, b));
+        egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple)));
         return;
     }
     if sel.ids.is_empty() {

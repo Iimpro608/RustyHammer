@@ -417,7 +417,7 @@ fn bad_report(lights: Vec<(DocLight, String)>, buried: Vec<u64>, bvh: Arc<Bvh>, 
         .par_iter()
         .filter_map(|(l, name)| {
             let why = if buried.contains(&l.id) {
-                "внутри браша: свет не выходит наружу".to_string()
+                "внутри блока: свет не выходит наружу".to_string()
             } else {
                 let o = bv(l.origin);
                 if let Some(t) = &terrain {
@@ -709,7 +709,7 @@ fn probe_label(mut contexts: bevy_egui::EguiContexts, mut c: ResMut<Check>, lit:
             ui.label(format!("поверхность{approx} {sl:.4} · {}", words(sl)));
             match pl {
                 Some(l) => ui.label(format!("игрок здесь{approx} {l:.4} · {}", words(l))),
-                None => ui.label(theme::dim("игрок здесь: в толще браша")),
+                None => ui.label(theme::dim("игрок здесь: в толще блока")),
             };
             if s.exact() && !lm {
                 ui.label(theme::faint("не грань сборки: по кубу освещения"));

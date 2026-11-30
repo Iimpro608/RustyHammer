@@ -771,7 +771,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
     if v.count == 0 {
         ui.label(theme::dim("Щёлкните по грани постройки или стены. Shift — добавить ещё, Alt — взять вид щёлкнутой грани."));
         if v.brushes > 0 {
-            ui.label(theme::dim(format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных брашей ({}).", v.brushes)));
+            ui.label(theme::dim(format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных блоков ({}).", v.brushes)));
         }
         ui.add_space(6.0);
     } else {

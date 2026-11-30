@@ -144,7 +144,7 @@ pub struct Brushes {
     /// Brushes by 512-unit column, for vertical rays (ground probes); rebuilt after brush changes.
     cols: std::sync::OnceLock<HashMap<(i64, i64), Vec<u64>>>,
     pub hidden: HashSet<u64>,
-    /// Layer switches of the view: «Браши мира» off, «Вода» off. What is not drawn is not picked.
+    /// Layer switches of the view: «Блоки мира» off, «Вода» off. What is not drawn is not picked.
     off: (bool, bool),
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
@@ -171,7 +171,73 @@ pub struct BrushSel {
     last_click: Option<(Instant, u64)>,
     /// The brush «Вычесть» cuts out of the others: the one picked last, or the one «Поменять» chose.
     pub cutter: Option<u64>,
+    /// Walls «Сделать полым» just made and their thickness: the card says so while they stay selected.
+    pub hollowed: Option<(BTreeSet<u64>, f64)>,
     drag: Option<(Transform, Vec<(Entity, Transform)>)>,
+}
+
+/// How near the pulled side of the selection's box a corner must be to go with it, Source units: the end
+/// wall of a room goes along whole, the side walls and the floor stretch, a window in the middle stays.
+pub const STRETCH_REACH: f64 = 48.0;
+
+/// The brushes `ids` with that end of them moved by `dist` outward through side `side` (−x, +x, −y, +y,
+/// −z, +z) of the box round them: every corner within [`STRETCH_REACH`] of that side goes. Brushes with no
+/// such corner are left out. New side ids start at the document's next free one; the last one used comes
+/// back with the changes.
+pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Result<(Vec<SolidChange>, u64), String> {
+    let (k, up) = (side / 2, side % 2 == 1);
+    if k > 2 {
+        return Err("stretch: side is 0..5".into());
+    }
+    let b = world.resource::<Brushes>();
+    let set: BTreeSet<u64> = ids.iter().copied().collect();
+    let Some((lo, hi)) = b.bounds(&set) else { return Err("Растянуть: выберите блоки".into()) };
+    let plane = if up { hi[k] } else { lo[k] };
+    let step = if up { dist } else { -dist };
+    let through = "Так не растянуть: сторона прошла бы через противоположную";
+    if hi[k] - lo[k] + dist < 1.0 {
+        return Err(through.into());
+    }
+    let ed = world.resource::<Editor>();
+    let mut fresh = ed.doc.peek_id().saturating_sub(1);
+    let mut out = Vec::new();
+    for id in ids {
+        let (Some(text), Some(owner)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { continue };
+        let from: Vec<[f64; 3]> = crate::reshape::corners(text).into_iter().filter(|c| (c[k] - plane).abs() <= STRETCH_REACH).collect();
+        if from.is_empty() {
+            continue;
+        }
+        let to: Vec<[f64; 3]> = from.iter().map(|c| {
+            let mut c = *c;
+            c[k] = (c[k] + step).round();
+            c
+        }).collect();
+        // the hull of the moved and the staying corners is a box again even when the moved side went past the
+        // staying one, turned round: that must not pass for a stretch
+        let stay = crate::reshape::corners(text).into_iter().filter(|c| (c[k] - plane).abs() > STRETCH_REACH).map(|c| c[k]);
+        let crossed = if up {
+            stay.fold(f64::MIN, f64::max) + 1.0 > to.iter().map(|c| c[k]).fold(f64::MAX, f64::min)
+        } else {
+            stay.fold(f64::MAX, f64::min) - 1.0 < to.iter().map(|c| c[k]).fold(f64::MIN, f64::max)
+        };
+        if crossed {
+            return Err(through.into());
+        }
+        let s = crate::reshape::move_corners(text, &from, &to, || {
+            fresh += 1;
+            fresh
+        })
+        .map_err(|e| format!("Так не растянуть: {}", e.text()))?;
+        out.push((*id, Some(s), owner.clone()));
+    }
+    Ok((out, fresh))
+}
+
+impl BrushView {
+    /// What the card calls an opening whose low corner is `lo`.
+    pub fn hole_kind(&self, lo: &[f64; 3]) -> &'static str {
+        if lo[2] <= self.wall_floor + 0.5 { "дверь" } else { "окно" }
+    }
 }
 
 impl BrushSel {
@@ -217,8 +283,33 @@ pub struct BrushView {
     pub released: usize,
     /// What «Вычесть» would cut out, with two or more selected.
     pub cutter: Option<u64>,
-    /// One brush with a level top: its height can be typed.
+    /// One brush with a level top: a typed height moves that top.
     pub flat_top: bool,
+    /// The selection is the walls «Сделать полым» made, this thick.
+    pub hollowed: Option<f64>,
+    /// Classnames of the selected brushes' owners («мир» for the world), with counts.
+    pub kinds: Vec<(String, usize)>,
+    /// The openings of the wall the selected brush belongs to, and the wall's long axis.
+    pub holes: Vec<crate::openings::Aabb>,
+    pub wall_axis: usize,
+    /// The bottom of the wall the openings are in: an opening down to it is a door.
+    pub wall_floor: f64,
+    /// The openings as the card lists them: those of `holes`, or those of a wall with round ones.
+    pub cuts: Vec<crate::cutout::HoleRow>,
+}
+
+/// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
+#[derive(Resource)]
+pub struct HollowFlash {
+    pub at: Instant,
+    pub boxes: Vec<([f64; 3], [f64; 3])>,
+}
+
+impl HollowFlash {
+    pub const SECS: f32 = 3.0;
+    pub fn live(&self) -> bool {
+        self.at.elapsed().as_secs_f32() < Self::SECS
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -332,13 +423,16 @@ pub struct BrushReq {
     /// «tie»: the class of the new brush entity.
     #[serde(default)]
     pub class: Option<String>,
+    /// «cut_size», «hole_size»: an opening's width, height and height above the wall's bottom.
+    #[serde(default)]
+    pub size: Option<[f64; 3]>,
 }
 
 /// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
 pub const BOX_MATERIAL: &str = "STONE/STONEWALL006A";
 /// Smallest side of a new block, Source units: thinner blocks make vbsp drop faces.
 pub const BOX_MIN: f64 = 1.0;
-type SolidChange = (u64, Option<String>, SolidOwner);
+pub type SolidChange = (u64, Option<String>, SolidOwner);
 
 /// A hand edit (grips, «Вершины», «Резать», «Сделать полым», a move between entities) on a part made by
 /// «Строить»: the build tool would redo the part's brushes from its recipe and lose the edit, so the part
@@ -432,7 +526,7 @@ fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids
 /// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
 fn with_release(mut v: Value, parts: usize) -> Value {
     if parts > 0 {
-        v["notice"] = json!(format!("Постройка стала обычными брашами ({parts}): «Строить» её больше не правит"));
+        v["notice"] = json!(format!("Постройка стала обычными блоками ({parts}): «Строить» её больше не правит"));
     }
     v
 }
@@ -478,7 +572,7 @@ pub fn install(world: &mut World, set: BrushSet) {
     });
     let stale = read_stale(world);
     if !stale.is_empty() {
-        crate::wlog!("правки брашей без своего браша: {}", stale.len());
+        crate::wlog!("правки блоков без своего блока: {}", stale.len());
     }
     world.insert_resource(Brushes {
         info,
@@ -733,7 +827,7 @@ impl Brushes {
         seen.into_iter().collect()
     }
 
-    fn bounds(&self, ids: &BTreeSet<u64>) -> Option<([f64; 3], [f64; 3])> {
+    pub fn bounds(&self, ids: &BTreeSet<u64>) -> Option<([f64; 3], [f64; 3])> {
         let mut lo = [f64::MAX; 3];
         let mut hi = [f64::MIN; 3];
         for id in ids {
@@ -800,7 +894,7 @@ impl Brushes {
         let (from, reach) = Self::probe_from(lo, hi);
         let mut diffs = Vec::new();
         for id in ids {
-            let i = &self.info[id];
+            let Some(i) = self.info.get(id) else { continue };
             if i.geo.lo[2] > bottom + 8.0 || i.geo.tools {
                 continue;
             }
@@ -1101,7 +1195,32 @@ pub fn seams(world: &World, rect: [f64; 4]) -> serde_json::Value {
             }
         }
     }
-    serde_json::json!({"shared": shared, "max_dz": dz, "max_deg": ang, "worst": worst})
+    // a finer square's point inside a coarser square's edge: on that edge in height, and shaded alike
+    let meshes: Vec<&Acc> = b
+        .info
+        .iter()
+        .filter(|(_, i)| i.geo.disp && !(i.geo.hi[0] < rect[0] || i.geo.lo[0] > rect[2] || i.geo.hi[1] < rect[1] || i.geo.lo[1] > rect[3]))
+        .flat_map(|(id, _)| b.faces(*id).into_iter().flatten().filter(|(k, _)| k.3).map(|(_, a)| a))
+        .collect();
+    let mut tjoins = 0usize;
+    for (mi, v, mj, a, e, t) in scene::disp_tjoins(&meshes) {
+        let (p, n) = (meshes[mi].pos[v], meshes[mi].nrm[v]);
+        let s = scene::to_source(Vec3::from_array(p)).map(f64::from);
+        if s[0] < rect[0] || s[0] > rect[2] || s[1] < rect[1] || s[1] > rect[3] || n[1] < 0.5 {
+            continue;
+        }
+        tjoins += 1;
+        let (pa, pb) = (meshes[mj].pos[a], meshes[mj].pos[e]);
+        let d = (p[1] - (pa[1] + (pb[1] - pa[1]) * t)).abs();
+        let m = scene::edge_normal(meshes[mj], a, e, t);
+        let g = (n[0] * m[0] + n[1] * m[1] + n[2] * m[2]).clamp(-1.0, 1.0).acos().to_degrees();
+        if d > dz || g > ang {
+            worst = Some(serde_json::json!({"at": [s[0], s[1]], "tjoin": true, "dz": d, "deg": g}));
+        }
+        dz = dz.max(d);
+        ang = ang.max(g);
+    }
+    serde_json::json!({"shared": shared, "tjoins": tjoins, "max_dz": dz, "max_deg": ang, "worst": worst})
 }
 
 /// After the document's brushes changed: their index, their drawing, the picking mesh and names.
@@ -1330,6 +1449,44 @@ fn refresh_view(world: &mut World) {
     let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
     v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
     v.cutter = s.cutter(b);
+    v.hollowed = s.hollowed.as_ref().filter(|(ids, _)| *ids == s.ids).map(|x| x.1);
+    // one brush, or pieces of one wall: that wall's openings
+    if let Some(first) = s.ids.iter().next().copied().filter(|_| s.ids.len() <= 64) {
+        if let Some(w) = crate::openings::wall_of(b, world.resource::<Editor>(), first) {
+            if s.ids.iter().all(|id| w.ids.contains(id)) {
+                v.holes = w.holes.clone();
+                v.wall_axis = w.axis;
+                v.wall_floor = w.lo[2];
+            }
+        } else if let Some(w) = crate::cutout::wall_of(b, world.resource::<Editor>(), first) {
+            if s.ids.iter().all(|id| w.ids.contains(id)) {
+                v.cuts = crate::cutout::rows(&w);
+            }
+        }
+    }
+    if v.cuts.is_empty() {
+        let mut along = [0.0; 3];
+        along[v.wall_axis] = 1.0;
+        v.cuts = v
+            .holes
+            .iter()
+            .map(|(lo, hi)| crate::cutout::HoleRow {
+                shape: "rect",
+                name: v.hole_kind(lo),
+                w: hi[v.wall_axis] - lo[v.wall_axis],
+                h: hi[2] - lo[2],
+                z0: lo[2] - v.wall_floor,
+                sides: 0,
+                at: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0],
+                along,
+                boxed: true,
+            })
+            .collect();
+    }
+    // pieces of one wall with openings are not a block and its cutter
+    if !v.cuts.is_empty() {
+        v.cutter = None;
+    }
     if s.ids.len() == 1 {
         let id = *s.ids.iter().next().unwrap();
         v.flat_top = world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
@@ -1365,6 +1522,7 @@ fn refresh_view(world: &mut World) {
     mats.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v.mats = mats;
     v.owners = owners.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ");
+    v.kinds = owners.into_iter().collect();
     let hashes: HashSet<&str> = b.info.values().map(|i| i.key.hash.as_str()).collect();
     v.names = names.iter().map(|(n, l)| (n.clone(), l.iter().filter(|h| hashes.contains(h.as_str())).count(), l.len())).collect();
     for st in &b.stale {
@@ -1380,9 +1538,9 @@ fn refresh_view(world: &mut World) {
         } else if st.op == "water_level" {
             "уровень воды не применён: этой воды больше нет на её месте (правка хранится)".to_string()
         } else if keyed(&st.op) {
-            format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "браш", "браша", "брашей"), st.missing.len())
+            format!("{} ({}): не найдено {}", if st.label.is_empty() { "постройка" } else { &st.label }, crate::names::count(st.total, "блок", "блока", "блоков"), st.missing.len())
         } else {
-            format!("браш не найден ({})", match st.op.as_str() {
+            format!("блок не найден ({})", match st.op.as_str() {
                 "remove_solid" => "удаление",
                 "replace_solid" => "замена",
                 _ => "правка",
@@ -1430,7 +1588,22 @@ fn refresh_view(world: &mut World) {
     world.insert_resource(v);
 }
 
-fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>) {
+fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>, flash: Option<Res<HollowFlash>>) {
+    if let Some(f) = flash.filter(|f| f.live()) {
+        // the hollow, through the walls, fading out
+        let a = 1.0 - f.at.elapsed().as_secs_f32() / HollowFlash::SECS;
+        let c = Color::srgba(0.45, 0.85, 1.0, a);
+        for (lo, hi) in &f.boxes {
+            let p = Vec3::from_array(to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
+            let q = Vec3::from_array(to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
+            let tf = Transform::from_translation((p + q) * 0.5).with_scale((q - p).abs().max(Vec3::splat(1.0)));
+            over.cube(tf, c);
+            // its floor crossed, so it reads as a room and not as one more outline
+            let y = p.y.min(q.y);
+            over.line(Vec3::new(p.x, y, p.z), Vec3::new(q.x, y, q.z), c);
+            over.line(Vec3::new(p.x, y, q.z), Vec3::new(q.x, y, p.z), c);
+        }
+    }
     let Some(v) = v else { return };
     // bright where it is in the open, dimmer where geometry covers it
     let ghost = Color::srgba(0.9, 0.55, 0.35, 0.95);
@@ -1458,6 +1631,11 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
                 g.cube(tf, c);
             }
         }
+    } else if v.count > 400 {
+        // too many boxes to draw each: one round the whole selection
+        let a = Vec3::from_array(to_bevy32(v.lo.map(|x| x as f32)));
+        let b = Vec3::from_array(to_bevy32(v.hi.map(|x| x as f32)));
+        g.cube(Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0))), Color::srgba(0.886, 0.69, 0.36, 0.6));
     }
 }
 
@@ -1567,7 +1745,7 @@ fn pivot_of(world: &World, grid: bool) -> [f64; 3] {
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
     let Some((lo, hi)) = b.bounds(&s.ids) else { return [0.0; 3] };
-    let step = if grid { world.resource::<ViewState>().grid.max(1.0) as f64 } else { 1.0 };
+    let step = if grid { world.resource::<ViewState>().block_grid() as f64 } else { 1.0 };
     let r = |v: f64| (v / step).round() * step;
     [r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()]
 }
@@ -1719,7 +1897,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let ids: Vec<u64> = s.ids.iter().copied().collect();
                 r.brush.filter(|b| s.ids.contains(b)).or_else(|| cur.and_then(|c| ids.iter().position(|i| *i == c)).map(|k| ids[(k + 1) % ids.len()]))
             };
-            let Some(next) = next else { return Err("Вычесть: выберите два браша".into()) };
+            let Some(next) = next else { return Err("Вычесть: выберите два блока".into()) };
             world.resource_mut::<BrushSel>().cutter = Some(next);
             world.resource_mut::<Brushes>().rev += 1;
             info(world)
@@ -1826,18 +2004,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let d = r.delta.ok_or("delta")?;
             let mut m = Rigid::translate(d);
             m.lock = r.lock.unwrap_or(true);
-            commit(world, "Сдвинуть браши", &m)
+            commit(world, "Сдвинуть блоки", &m)
         }
         "rotate" => {
             let deg = r.deg.ok_or("deg")?;
             let pivot = r.pivot.unwrap_or_else(|| pivot_of(world, snap));
             let mut m = Rigid::rot_z(deg, pivot);
             m.lock = r.lock.unwrap_or(true);
-            commit(world, "Повернуть браши", &m)
+            commit(world, "Повернуть блоки", &m)
         }
         "transform" => {
             let m = Rigid { r: r.r.ok_or("r")?, t: r.t.unwrap_or([0.0; 3]), lock: r.lock.unwrap_or(true) };
-            commit(world, "Переместить браши", &m)
+            commit(world, "Переместить блоки", &m)
         }
         "box" => {
             let (Some(a), Some(b)) = (r.lo, r.hi) else { return Err("box: give lo and hi".into()) };
@@ -1869,7 +2047,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 (sid, text, owner)
             };
             let label = match r.shape.as_deref() {
-                Some(s) if s != "block" => format!("Новый браш: {}", crate::reshape::SHAPES.iter().find(|x| x.0 == s).map_or(s, |x| x.1).to_lowercase()),
+                Some(s) if s != "block" => format!("Новый блок: {}", crate::reshape::SHAPES.iter().find(|x| s.starts_with(x.0)).map_or(s, |x| x.1).to_lowercase()),
                 _ => "Новый блок".to_string(),
             };
             editor::apply_mixed(world, &label, Vec::new(), vec![(sid, Some(text), owner)])?;
@@ -1892,7 +2070,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 None => world.resource::<BrushSel>().ids.iter().copied().collect(),
             };
             if ids.is_empty() {
-                return Err("Резать: сначала выберите браш".into());
+                return Err("Резать: сначала выберите блок".into());
             }
             let mut solids = Vec::new();
             let mut pieces = Vec::new();
@@ -1913,10 +2091,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             if solids.is_empty() {
-                return Err(format!("Не разрезано: {}", why.map_or("нет браша", |e| e.text())));
+                return Err(format!("Не разрезано: {}", why.map_or("нет блока", |e| e.text())));
             }
             let cut = pieces.len() / 2;
-            let (pieces, parts) = apply_hand_edit(world, "Разрезать браш", solids, &pieces)?;
+            let (pieces, parts) = apply_hand_edit(world, "Разрезать блок", solids, &pieces)?;
             select(world, pieces.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(pieces);
@@ -1927,7 +2105,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let t = r.dist.unwrap_or(HOLLOW_DEFAULT);
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.is_empty() {
-                return Err("Сделать полым: сначала выберите браш".into());
+                return Err("Сделать полым: сначала выберите блок".into());
             }
             let mut solids = Vec::new();
             let mut all = Vec::new();
@@ -1949,10 +2127,17 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             if solids.is_empty() {
-                return Err(format!("Не сделано полым: {}", why.map_or("нет браша", |e| e.text())));
+                return Err(format!("Не сделано полым: {}", why.map_or("нет блока", |e| e.text())));
             }
+            let cavities: Vec<([f64; 3], [f64; 3])> = {
+                let b = world.resource::<Brushes>();
+                ids.iter().filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo.map(|c| c + t), i.geo.hi.map(|c| c - t))).filter(|(lo, hi)| (0..3).all(|k| hi[k] > lo[k])).collect()
+            };
             let (all, parts) = apply_hand_edit(world, "Сделать полым", solids, &all)?;
             select(world, all.clone(), false, None, None);
+            world.resource_mut::<BrushSel>().hollowed = Some((all.iter().copied().collect(), t));
+            world.insert_resource(HollowFlash { at: Instant::now(), boxes: cavities });
+            world.resource_mut::<Brushes>().rev += 1;
             let mut v = info(world)?;
             v["walls"] = json!(all);
             Ok(with_release(v, parts))
@@ -1960,7 +2145,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "merge" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.len() < 2 {
-                return Err("Слить: выберите два браша или больше (Shift+щелчок)".into());
+                return Err("Слить: выберите два блока или больше (Shift+щелчок)".into());
             }
             let (texts, owners) = {
                 let ed = world.resource::<Editor>();
@@ -1971,7 +2156,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 for id in &ids {
                     let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { return Err(format!("{id}: no such brush")) };
                     if owners.first().is_some_and(|x| x != o && keys(x) != keys(o)) {
-                        return Err("браши разного вида (мир, func_detail…) — сначала «В мир» или «В сущность» для всех".into());
+                        return Err("блоки разного вида (мир, func_detail…) — сначала «В мир» или «В сущность» для всех".into());
                     }
                     owners.push(o.clone());
                     texts.push(t.to_string());
@@ -1985,7 +2170,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let out = out.map_err(|e| e.text().to_string())?;
             let mut solids = vec![(ids[0], Some(out), owners[0].clone())];
             solids.extend(ids[1..].iter().zip(&owners[1..]).map(|(id, o)| (*id, None, o.clone())));
-            let (kept, parts) = apply_hand_edit(world, "Слить браши", solids, &ids[..1])?;
+            let (kept, parts) = apply_hand_edit(world, "Слить блоки", solids, &ids[..1])?;
             select(world, kept.clone(), false, Some(kept[0]), None);
             let mut v = info(world)?;
             v["merged"] = json!(ids.len());
@@ -1995,11 +2180,25 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let sel: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             let chosen = world.resource::<BrushSel>().cutter(world.resource::<Brushes>());
             let Some(cutter) = r.brush.or(chosen).filter(|c| sel.contains(c)) else {
-                return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
+                return Err("Вычесть: выберите блок, из которого вырезать, потом с Shift тот, что вычесть".into());
             };
-            let targets: Vec<u64> = sel.iter().copied().filter(|id| *id != cutter).collect();
+            let mut targets: Vec<u64> = sel.iter().copied().filter(|id| *id != cutter).collect();
             if targets.is_empty() {
-                return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
+                return Err("Вычесть: выберите блок, из которого вырезать, потом с Shift тот, что вычесть".into());
+            }
+            // a wall cut once is several pieces, and a click takes one of them: the cut goes through the
+            // pieces of the same wall the cutter reaches, not only the clicked one. Only that wall's pieces:
+            // a floor or another wall in the same entity stays as it is
+            {
+                let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+                for id in targets.clone() {
+                    let Some(w) = crate::openings::wall_of(b, ed, id) else { continue };
+                    for p in w.ids {
+                        if p != cutter && !targets.contains(&p) {
+                            targets.push(p);
+                        }
+                    }
+                }
             }
             let mut solids: Vec<SolidChange> = Vec::new();
             let mut kept: Vec<u64> = Vec::new();
@@ -2026,11 +2225,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     }
                 }
                 if solids.is_empty() {
-                    return Err("вычитаемый браш не заходит в остальные выбранные".into());
+                    return Err("вычитаемый блок не заходит в остальные выбранные".into());
                 }
                 solids.push((cutter, None, co));
             }
-            let (kept, parts) = apply_hand_edit(world, "Вычесть браш", solids, &kept)?;
+            let (kept, parts) = apply_hand_edit(world, "Вычесть блок", solids, &kept)?;
             select(world, kept.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(kept);
@@ -2039,7 +2238,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "to_world" | "tie" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.is_empty() {
-                return Err("сначала выберите браш".into());
+                return Err("сначала выберите блок".into());
             }
             let class = r.class.clone().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "func_detail".into());
             if r.op == "tie" && !TIE_CLASSES.contains(&class.as_str()) {
@@ -2070,12 +2269,133 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if moved.is_empty() {
                 return Err(if r.op == "tie" { "нечего привязывать".into() } else { "выбранное уже в мире".into() });
             }
-            let label = if r.op == "tie" { format!("Браши в {class}") } else { "Браши в мир".to_string() };
+            let label = if r.op == "tie" { format!("Блоки в {class}") } else { "Блоки в мир".to_string() };
             let (moved, parts) = apply_hand_edit(world, &label, solids, &moved)?;
             select(world, moved.clone(), false, None, None);
             let mut v = info(world)?;
             v["moved"] = json!(moved);
             Ok(with_release(v, parts))
+        }
+        "hole_move" | "hole_fill" => {
+            // side: which opening, as the card lists them; t: the move
+            let (Some(id), Some(k)) = (r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()), r.side) else { return Err(format!("{}: give brush and side (the opening's number)", r.op)) };
+            let w = crate::openings::wall_of(world.resource::<Brushes>(), world.resource::<Editor>(), id).ok_or("У этой стены нет проёмов")?;
+            let mut holes = w.holes.clone();
+            if k >= holes.len() {
+                return Err(format!("{}: no opening {k}", r.op));
+            }
+            if r.op == "hole_fill" {
+                holes.remove(k);
+            } else {
+                let t = r.t.unwrap_or([0.0; 3]);
+                for a in 0..3 {
+                    holes[k].0[a] += t[a];
+                    holes[k].1[a] += t[a];
+                }
+            }
+            let (changes, made) = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::openings::rebuild(&mut ed, &w, &holes)?
+            };
+            let label = if r.op == "hole_fill" { "Заделать проём" } else { "Сдвинуть проём" };
+            let (made, parts) = apply_hand_edit(world, label, changes, &made)?;
+            select(world, made.clone(), false, None, None);
+            Ok(with_release(info(world)?, parts))
+        }
+        "hole_size" => {
+            let (Some(id), Some(k), Some(sz)) = (r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()), r.side, r.size) else { return Err("hole_size: give brush, side (the opening's number) and size [width, height, above the bottom]".into()) };
+            let w = crate::openings::wall_of(world.resource::<Brushes>(), world.resource::<Editor>(), id).ok_or("У этой стены нет проёмов")?;
+            let mut holes = w.holes.clone();
+            let h = holes.get_mut(k).ok_or(format!("hole_size: no opening {k}"))?;
+            let a = w.axis;
+            let mid = ((h.0[a] + h.1[a]) / 2.0).round();
+            let width = sz[0].round().max(crate::cutout::MIN_SIZE);
+            h.0[a] = mid - (width / 2.0).floor();
+            h.1[a] = h.0[a] + width;
+            h.0[2] = (w.lo[2] + sz[2]).round();
+            h.1[2] = h.0[2] + sz[1].round().max(crate::cutout::MIN_SIZE);
+            let (changes, made) = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::openings::rebuild(&mut ed, &w, &holes)?
+            };
+            let (made, parts) = apply_hand_edit(world, "Размер проёма", changes, &made)?;
+            select(world, made.clone(), false, None, None);
+            Ok(with_release(info(world)?, parts))
+        }
+        "cut_add" | "cut_move" | "cut_fill" | "cut_size" => {
+            let plan = {
+                let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+                let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or(format!("{}: give brush", r.op))?;
+                if r.op == "cut_add" {
+                    let (Some(n), Some(lo), Some(hi)) = (r.normal, r.lo, r.hi) else { return Err("cut_add: give brush, normal (the face's outward normal), lo and hi (two corners of the opening's box on that face)".into()) };
+                    let shape = crate::cutout::Shape::from_code(r.shape.as_deref().unwrap_or("rect")).ok_or("cut_add: shape is rect, arch, circle or oval")?;
+                    crate::cutout::plan_add(b, ed, id, n, lo, hi, shape, r.sides.unwrap_or(0))?
+                } else {
+                    let k = r.side.ok_or(format!("{}: give side (the opening's number)", r.op))?;
+                    let edit = match r.op.as_str() {
+                        "cut_move" => {
+                            let d = r.delta.ok_or("cut_move: give delta [along, up, 0]")?;
+                            crate::cutout::Edit::Move([d[0], d[1]])
+                        }
+                        "cut_fill" => crate::cutout::Edit::Fill,
+                        _ => crate::cutout::Edit::Size(r.size.ok_or("cut_size: give size [width, height, above the bottom]")?, r.sides.unwrap_or(0)),
+                    };
+                    crate::cutout::plan_edit(b, ed, id, k, edit)?
+                }
+            };
+            let (changes, mut keep) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let mut changes: Vec<SolidChange> = plan.remove.iter().map(|(id, o)| (*id, None, o.clone())).collect();
+                let mut made = plan.keep.clone();
+                for (t, o) in &plan.add {
+                    let nid = ed.doc.alloc_id();
+                    changes.push((nid, Some(crate::reshape::with_new_ids(t, nid, || ed.doc.alloc_id())), o.clone()));
+                    made.push(nid);
+                }
+                (changes, made)
+            };
+            keep.sort_unstable();
+            let (made, parts) = apply_hand_edit(world, plan.label, changes, &keep)?;
+            select(world, made.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(made);
+            Ok(with_release(v, parts))
+        }
+        "stretch" => {
+            let (Some(side), Some(dist)) = (r.side, r.dist) else { return Err("stretch: give side (0..5: −x +x −y +y −z +z) and dist".into()) };
+            let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            let (solids, last) = stretch_plan(world, &ids, side, dist)?;
+            if solids.is_empty() {
+                return info(world);
+            }
+            world.resource_mut::<Editor>().doc.reserve_to(last);
+            let (kept, parts) = apply_hand_edit(world, "Растянуть", solids, &ids)?;
+            select(world, kept, false, None, None);
+            Ok(with_release(info(world)?, parts))
+        }
+        "height" => {
+            // the whole shape stretched up or down from its bottom: a roof, a wedge or a sloped top keeps its form
+            let (Some(id), Some(h)) = (r.brush, r.dist) else { return Err("height: give brush and dist (the new height)".into()) };
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { return Err(format!("{id}: no such brush")) };
+                (t.to_string(), o.clone())
+            };
+            let from = crate::reshape::corners(&text);
+            let (z0, z1) = from.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p[2]), b.max(p[2])));
+            if from.is_empty() || z1 - z0 < 1.0 || h < 1.0 {
+                return Err("Высота: у этого блока нет высоты, которую можно поменять".into());
+            }
+            let k = h / (z1 - z0);
+            let to: Vec<[f64; 3]> = from.iter().map(|p| [p[0], p[1], (z0 + (p[2] - z0) * k).round()]).collect();
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
+            };
+            let out = out.map_err(|e| format!("Высоту так не поменять: {}", e.text()))?;
+            let (ids, parts) = apply_hand_edit(world, "Высота блока", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
         }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
@@ -2092,7 +2412,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
             };
             let out = out.map_err(|e| format!("Вершину так не сдвинуть: {}", e.text()))?;
-            let (ids, parts) = apply_hand_edit(world, "Вершины браша", vec![(id, Some(out), owner)], &[id])?;
+            let (ids, parts) = apply_hand_edit(world, "Вершины блока", vec![(id, Some(out), owner)], &[id])?;
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
@@ -2109,7 +2429,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         .iter()
                         .find(|f| (f.normal[0] * n[0] + f.normal[1] * n[1] + f.normal[2] * n[2]) / l > 0.999)
                         .map(|f| f.side_index)
-                        .ok_or("С этой стороны у браша нет прямой грани: косую грань двигают в 3D, ручкой на ней")?
+                        .ok_or("С этой стороны у блока нет прямой грани: косую грань двигают в 3D, ручкой на ней")?
                 }
                 _ => return Err("face_move: give side or normal".into()),
             };
@@ -2137,9 +2457,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Ok(v);
             }
             let Some(out) = brushedit::move_face(&text, side, dist) else {
-                return Err("Грань так не встанет: браш вывернется или потеряет другую грань".into());
+                return Err("Грань так не встанет: блок вывернется или потеряет другую грань".into());
             };
-            let (ids, parts) = apply_hand_edit(world, "Грань браша", vec![(id, Some(out), owner)], &[id])?;
+            let (ids, parts) = apply_hand_edit(world, "Грань блока", vec![(id, Some(out), owner)], &[id])?;
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
@@ -2182,7 +2502,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
             let (solids, ents, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
-            editor::apply_mixed(world, "Копия брашей", ents.clone(), solids)?;
+            editor::apply_mixed(world, "Копия блоков", ents.clone(), solids)?;
             select(world, new_ids.clone(), false, new_ids.first().copied(), None);
             {
                 // the copy carries the copies of the things, not the originals it now stands on
@@ -2210,7 +2530,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ents: Vec<(u64, Option<Ent>)> = carried.iter().map(|id| (*id, None)).collect();
             let n = solids.len();
             let (solids, ents, _) = crate::build::follow::follow(world, None, solids, ents);
-            editor::apply_mixed(world, "Удалить браши", ents.clone(), solids)?;
+            editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len()}))
         }
@@ -2301,7 +2621,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let rec = r.rec.ok_or("rec")?;
             let st = world.resource::<Brushes>().stale.iter().find(|s| s.id == rec).cloned().ok_or_else(|| format!("{rec}: not a stale record"))?;
             let keys = if keyed(&st.op) { st.missing.iter().map(|m| format!("{rec}:{}", m.hash)).collect() } else { vec![rec.clone()] };
-            editor::queue_forget(world, "Забыть правку браша", keys, false);
+            editor::queue_forget(world, "Забыть правку блока", keys, false);
             world.resource_mut::<Brushes>().rev += 1;
             info(world)
         }
@@ -2353,7 +2673,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err("nothing like the missing brushes is near their last place".into());
             }
             let n = solids.len();
-            let label = if st.op == "disp_edit" { "Наложить рельеф из правки" } else { "Применить правку браша" };
+            let label = if st.op == "disp_edit" { "Наложить рельеф из правки" } else { "Применить правку блока" };
             editor::apply_mixed(world, label, vec![], solids)?;
             // one step: undoing the move also takes back dropping the old record
             editor::queue_forget(world, label, forget, true);
@@ -2397,6 +2717,11 @@ pub fn info(world: &mut World) -> ActionResult {
         "built": v.built,
         "released": v.released,
         "cutter": v.cutter,
+        "holes": v.holes,
+        "hole_kinds": v.holes.iter().map(|h| v.hole_kind(&h.0)).collect::<Vec<_>>(),
+        "cuts": v.cuts,
+        "hollowed": v.hollowed,
+        "hollow_flash": world.get_resource::<HollowFlash>().filter(|f| f.live()).map(|f| f.boxes.len()),
     }))
 }
 
@@ -2518,7 +2843,7 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
         return;
     }
     let view = world.resource::<ViewState>();
-    let (snap, grid) = (view.snap, view.grid.max(1.0) as f64);
+    let (snap, grid) = (view.snap, view.block_grid() as f64);
     // the ring only turns about the vertical: an f64 turn by the shown angle instead of the f32 quaternion,
     // whose noise would tilt the brushes by a hair
     let (axis, angle) = rot.to_axis_angle();
@@ -2554,11 +2879,28 @@ use crate::icons::{self, Icon, IconSet};
 use crate::ui::theme;
 use bevy_egui::egui;
 
-/// The card of a brush selection.
-pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
-    if crate::water::card(ui, set, actions, v.water.as_ref()) {
-        return;
+/// What a brush entity class is, in plain words for the simple mode, and what it means for the map.
+fn plain_kind(class: &str) -> (&str, &'static str) {
+    match class {
+        "мир" => ("основа", "основа карты: делит её на комнаты и держит закрытой"),
+        "func_detail" => ("деталь", "деталь: не делит карту на комнаты, на скорость игры не влияет"),
+        "func_door" | "func_door_rotating" => ("дверь", "открывается в игре"),
+        "func_brush" | "func_wall" => ("отдельный кусок", "можно включать и выключать в игре"),
+        "func_illusionary" => ("сквозной", "виден, но сквозь него проходят"),
+        "func_breakable" => ("ломается", "разбивается в игре"),
+        "func_physbox" => ("падает", "подчиняется физике в игре"),
+        "func_ladder" => ("лестница", "по нему лезут вверх"),
+        _ => (class, ""),
     }
+}
+
+/// The card of a brush selection. In the simple mode it speaks of blocks and of what they are, not of
+/// brushes and entity classes.
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
+    if crate::water::card(ui, set, actions, v.water.as_ref()) {
+        return serde_json::Value::Null;
+    }
+    let mut report = serde_json::Value::Null;
     let req = |op: &str| Action::Brush(BrushReq { op: op.into(), ..Default::default() });
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
@@ -2566,36 +2908,147 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             icons::paint(ui.painter(), r, Icon::Select, theme::ACCENT, set);
         }
         ui.vertical(|ui| {
+            let (one, many, w) = if simple { ("Блок", "Блоки", ["блок", "блока", "блоков"]) } else { ("Блок", "Блоки", ["блок", "блока", "блоков"]) };
             let title = match (&v.name, v.structure, v.count) {
                 (Some(n), _, _) => n.clone(),
                 (None, true, _) => "Постройка".into(),
-                (None, false, 1) => "Браш".into(),
-                _ => "Браши".into(),
+                (None, false, 1) => one.into(),
+                _ => many.into(),
             };
-            ui.label(egui::RichText::new(title).size(17.0).strong());
+            let r = ui.label(egui::RichText::new(&title).size(17.0).strong());
+            theme::mark(ui.ctx(), "brush:title", r.rect);
+            report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed});
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
-            ui.label(theme::dim(format!("{} · {:.0}×{:.0}×{:.0} ед. · {}", crate::names::count(v.count, "браш", "браша", "брашей"), size[0], size[1], size[2], v.owners)));
+            let count = crate::names::count(v.count, w[0], w[1], w[2]);
+            if simple {
+                let kinds: Vec<String> = v.kinds.iter().map(|(k, n)| if *n > 1 && v.kinds.len() > 1 { format!("{} ×{n}", plain_kind(k).0) } else { plain_kind(k).0.to_string() }).collect();
+                let tip: Vec<&str> = v.kinds.iter().map(|(k, _)| plain_kind(k).1).filter(|t| !t.is_empty()).collect();
+                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], kinds.join(", "))));
+                theme::mark(ui.ctx(), "brush:kind", r.rect);
+                if !tip.is_empty() {
+                    r.on_hover_text(tip.join("\n"));
+                }
+            } else {
+                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], v.owners)));
+                theme::mark(ui.ctx(), "brush:kind", r.rect);
+            }
         });
     });
     if !v.mats.is_empty() {
-        ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", m.rsplit('/').next().unwrap_or(m))).collect::<Vec<_>>().join(" · ")));
+        let short = |m: &str| if simple { crate::paint::name_of(m) } else { m.rsplit('/').next().unwrap_or(m).to_string() };
+        let r = ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", short(m))).collect::<Vec<_>>().join(" · ")));
+        if simple {
+            r.on_hover_text(v.mats.iter().take(3).map(|(m, _)| m.as_str()).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    if let Some(t) = v.hollowed {
+        let r = ui.label(egui::RichText::new(format!("Внутри пусто: стены по {t:.0} ед. Снаружи блок выглядит как прежде; голубой контур сквозь стены показал пустоту внутри.")).color(egui::Color32::from_rgb(115, 215, 255)));
+        theme::mark(ui.ctx(), "brush:hollowed", r.rect);
     }
     if v.released > 0 {
-        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми брашами ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
+        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми блоками ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
         theme::mark(ui.ctx(), "brush:released", r.rect);
     } else if v.built > 0 {
-        let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми брашами."));
+        let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми блоками."));
         theme::mark(ui.ctx(), "brush:built", r.rect);
     }
-    let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным брашам или по одной грани");
-    theme::mark(ui.ctx(), "brush:faces", b.rect);
-    if b.clicked() {
-        actions.tool_req = Some(crate::actions::ToolReq::Faces);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным блокам или по одной грани");
+        theme::mark(ui.ctx(), "brush:faces", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(crate::actions::ToolReq::Faces);
+        }
+        let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
+            .on_hover_text("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму и протяните по стене — где и какого размера.
+Своей формой: поставьте блок там, где нужна дыра, выберите его вместе со стеной и нажмите «Вычесть».");
+        theme::mark(ui.ctx(), "brush:cut", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(crate::actions::ToolReq::Cutout);
+        }
+    });
+    if !v.cuts.is_empty() {
+        ui.add_space(6.0);
+        theme::section(ui, "Проёмы");
+        // along the wall and up or down, a grid cell at a press
+        const STEP: f64 = 16.0;
+        let m = |u: f64| format!("{:.2}", u / crate::tools::UNITS_PER_M as f64).replace('.', ",");
+        for (k, c) in v.cuts.iter().enumerate() {
+            let (mv, fill, size) = if c.boxed { ("hole_move", "hole_fill", "hole_size") } else { ("cut_move", "cut_fill", "cut_size") };
+            let r = ui.label(egui::RichText::new(format!("{} · {} × {} м", c.name, m(c.w), m(c.h))).color(theme::TEXT)).on_hover_text(format!("{:.0} × {:.0} ед., низ на {:.0} ед. выше низа стены", c.w, c.h, c.z0));
+            theme::mark(ui.ctx(), format!("hole:{k}"), r.rect);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                let along = |s: f64| [c.along[0] * s, c.along[1] * s, 0.0];
+                for (code, text, tip, t, d) in [
+                    ("left", "◀", "Сдвинуть вдоль стены", along(-STEP), [-STEP, 0.0, 0.0]),
+                    ("right", "▶", "Сдвинуть вдоль стены", along(STEP), [STEP, 0.0, 0.0]),
+                    ("down", "ниже", "Опустить", [0.0, 0.0, -STEP], [0.0, -STEP, 0.0]),
+                    ("up", "выше", "Поднять", [0.0, 0.0, STEP], [0.0, STEP, 0.0]),
+                ] {
+                    let b = ui.small_button(text).on_hover_text(tip);
+                    theme::mark(ui.ctx(), format!("hole:{k}:{code}"), b.rect);
+                    if b.clicked() {
+                        let req = if c.boxed { BrushReq { op: mv.into(), side: Some(k), t: Some(t), ..Default::default() } } else { BrushReq { op: mv.into(), side: Some(k), delta: Some(d), ..Default::default() } };
+                        actions.push(Action::Brush(req));
+                    }
+                }
+                let b = ui.small_button("Заделать").on_hover_text("Проём закроется, стена станет целой");
+                theme::mark(ui.ctx(), format!("hole:{k}:fill"), b.rect);
+                if b.clicked() {
+                    actions.push(Action::Brush(BrushReq { op: fill.into(), side: Some(k), ..Default::default() }));
+                }
+            });
+            // a typed or dragged number is held until it is let go, then the opening changes once
+            let mut sz = [c.w, c.h, c.z0];
+            let mut sides = c.sides;
+            let mut changed = false;
+            egui::Grid::new(("hole_size", k)).num_columns(4).spacing([6.0, 4.0]).show(ui, |ui| {
+                for (j, (name, tip)) in [("ширина", "Ширина проёма; середина остаётся на месте"), ("высота", "Высота проёма; низ остаётся на месте"), ("от пола", "Низ проёма над низом стены; 0 — проём до самого низа, как дверь")].into_iter().enumerate() {
+                    ui.label(theme::dim(name));
+                    let hid = egui::Id::new(("hole_size", k, j, c.w.to_bits(), c.h.to_bits(), c.z0.to_bits()));
+                    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(sz[j]);
+                    let lo = if j == 2 { 0.0 } else { crate::cutout::MIN_SIZE };
+                    let r = ui.add(egui::DragValue::new(&mut x).range(lo..=4096.0).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text(tip);
+                    theme::mark(ui.ctx(), format!("hole:{k}:size{j}"), r.rect);
+                    if r.drag_stopped() || r.lost_focus() {
+                        ui.data_mut(|d| d.remove::<f64>(hid));
+                        if (x - sz[j]).abs() >= 0.5 {
+                            sz[j] = x.round();
+                            changed = true;
+                        }
+                    } else if r.changed() || r.dragged() || r.has_focus() {
+                        ui.data_mut(|d| d.insert_temp(hid, x));
+                    }
+                    if j == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            if c.sides > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    ui.label(theme::dim("сторон")).on_hover_text("На сколько ровных граней разбита кривая. Больше — круглее, но больше блоков");
+                    for n in [8u32, 12, 16, 24] {
+                        let r = ui.selectable_label(c.sides == n, n.to_string());
+                        theme::mark(ui.ctx(), format!("hole:{k}:sides:{n}"), r.rect);
+                        if r.clicked() && c.sides != n {
+                            sides = n;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            if changed {
+                actions.push(Action::Brush(BrushReq { op: size.into(), side: Some(k), size: Some(sz), sides: (sides != c.sides).then_some(sides), ..Default::default() }));
+            }
+            ui.add_space(4.0);
+        }
     }
     ui.add_space(6.0);
     theme::section(ui, "Охват");
     ui.horizontal(|ui| {
-        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от щелчка", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| "отдельные браши".into());
+        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от щелчка", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| if simple { "отдельные блоки" } else { "отдельные блоки" }.into());
         if ui.button("−").on_hover_text("Меньше ( [ )").clicked() {
             actions.push(req("shrink"));
         }
@@ -2605,8 +3058,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         ui.label(theme::dim(reach));
     });
     ui.horizontal(|ui| {
-        let txt = if v.split_next { "Щёлкните браш, где отделить…" } else { "Отделить отсюда" };
-        if ui.selectable_label(v.split_next, txt).on_hover_text("Следующий щелчок по брашу постройки отрезает его и всё, что держится только через него").clicked() {
+        let txt = if v.split_next { "Щёлкните блок, где отделить…" } else { "Отделить отсюда" };
+        if ui.selectable_label(v.split_next, txt).on_hover_text("Следующий щелчок по блоку постройки отрезает его и всё, что держится только через него").clicked() {
             actions.push(Action::Brush(BrushReq { op: "split_mode".into(), on: Some(!v.split_next), ..Default::default() }));
         }
     });
@@ -2647,18 +3100,20 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     theme::section(ui, "Форма");
     if let ([id], true) = (v.ids.as_slice(), v.count == 1) {
         ui.horizontal(|ui| {
-            if v.flat_top {
+            {
                 ui.label(theme::dim("Высота"));
                 // the typed or dragged number is held until it is let go, then the top moves once
                 let hid = egui::Id::new(("brush_height", *id));
                 let cur = v.hi[2] - v.lo[2];
                 let mut h: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(cur);
-                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх браша встанет на эту высоту от низа; то же делает квадратик на верхней грани");
+                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани");
                 theme::mark(ui.ctx(), "brush:height", r.rect);
                 if r.drag_stopped() || r.lost_focus() {
                     ui.data_mut(|d| d.remove::<f64>(hid));
                     if (h - cur).abs() >= 0.5 {
-                        actions.push(Action::Brush(BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() }));
+                        // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
+                        let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(*id), dist: Some(h.round()), ..Default::default() } };
+                        actions.push(Action::Brush(req));
                     }
                 } else if r.changed() || r.dragged() || r.has_focus() {
                     ui.data_mut(|d| d.insert_temp(hid, h));
@@ -2685,14 +3140,32 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.data_mut(|d| d.insert_temp(tid, t));
     let cid = egui::Id::new("brush_tie_class");
     let mut class: String = ui.data_mut(|d| d.get_temp(cid)).unwrap_or_else(|| TIE_CLASSES[0].to_string());
+    let in_world = v.owners == "мир" || v.owners.starts_with("мир ×");
+    if simple {
+        ui.horizontal(|ui| {
+            let w = ui.add_enabled(!in_world, egui::Button::new("Сделать основой")).on_hover_text(plain_kind("мир").1);
+            theme::mark(ui.ctx(), "brush:to_world", w.rect);
+            if w.clicked() {
+                actions.push(req("to_world"));
+            }
+            let detail = v.kinds.len() == 1 && v.kinds[0].0 == "func_detail";
+            let b = ui.add_enabled(!detail, egui::Button::new("Сделать деталью")).on_hover_text(plain_kind("func_detail").1);
+            theme::mark(ui.ctx(), "brush:tie", b.rect);
+            if b.clicked() {
+                actions.push(Action::Brush(BrushReq { op: "tie".into(), class: Some("func_detail".into()), ..Default::default() }));
+            }
+        });
+    }
     ui.horizontal(|ui| {
-        let in_world = v.owners == "мир" || v.owners.starts_with("мир ×");
-        let w = ui.add_enabled(!in_world, egui::Button::new("В мир")).on_hover_text("Браши станут частью мира: режут видимость и держат карту закрытой");
+        if simple {
+            return;
+        }
+        let w = ui.add_enabled(!in_world, egui::Button::new("В мир")).on_hover_text("Блоки станут частью мира: режут видимость и держат карту закрытой");
         theme::mark(ui.ctx(), "brush:to_world", w.rect);
         if w.clicked() {
             actions.push(req("to_world"));
         }
-        let b = ui.button("В сущность").on_hover_text("Браши станут одной новой сущностью этого класса; func_detail не режет видимость");
+        let b = ui.button("В сущность").on_hover_text("Блоки станут одной новой сущностью этого класса; func_detail не режет видимость");
         theme::mark(ui.ctx(), "brush:tie", b.rect);
         if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "tie".into(), class: Some(class.clone()), ..Default::default() }));
@@ -2705,18 +3178,20 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     });
     ui.data_mut(|d| d.insert_temp(cid, class));
     if v.count >= 2 {
-        let b = ui.button("Слить в один").on_hover_text("Браши, которые вместе дают ровный выпуклый объём, станут одним брашем");
+        let b = ui.button("Слить в один").on_hover_text("Блоки, которые вместе дают ровный выпуклый объём, станут одним блоком");
         theme::mark(ui.ctx(), "brush:merge", b.rect);
         if b.clicked() {
             actions.push(req("merge"));
         }
+    }
+    if v.count >= 2 && v.cutter.is_some() {
         ui.horizontal(|ui| {
-            let b = ui.button("Вычесть").on_hover_text("Красный браш вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
+            let b = ui.button("Вычесть").on_hover_text("Красный блок вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
             theme::mark(ui.ctx(), "brush:subtract", b.rect);
             if b.clicked() {
                 actions.push(req("subtract"));
             }
-            let b = ui.button("Поменять").on_hover_text("Вырезать другой из выбранных брашей");
+            let b = ui.button("Поменять").on_hover_text("Вырезать другой из выбранных блоков");
             theme::mark(ui.ctx(), "brush:cutter_swap", b.rect);
             if b.clicked() {
                 actions.push(req("cutter_swap"));
@@ -2733,14 +3208,15 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Хижина у дороги").desired_width(170.0));
         theme::mark(ui.ctx(), "brush:name", r.rect);
-        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить")).on_hover_text("Имя ищет те же браши и после пересборки карты").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty()) {
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить")).on_hover_text("Имя ищет те же блоки и после пересборки карты").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty()) {
             actions.push(Action::Brush(BrushReq { op: "name".into(), name: Some(name.clone()), ..Default::default() }));
         }
     });
     ui.data_mut(|d| d.insert_temp(id, name));
     names_list(ui, actions, v);
     ui.add_space(8.0);
-    ui.label(theme::faint("Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения."));
+    ui.label(theme::faint(if simple { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Землю здесь не выбрать: она правится в «Земля»." } else { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения." }));
+    report
 }
 
 fn names_list(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &BrushView) {
@@ -2763,7 +3239,7 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
         return;
     }
     ui.separator();
-    ui.label(egui::RichText::new("Браши").strong());
+    ui.label(egui::RichText::new("Блоки").strong());
     for p in &v.problems {
         ui.horizontal(|ui| {
             let icon = match p.kind {
@@ -2784,7 +3260,7 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
             }
             match p.kind {
                 BKind::Stale => {
-                    let r = ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий браш у старого места (или браш из правки встанет туда)");
+                    let r = ui.add_enabled(p.can_apply, egui::Button::new("применить всё равно сюда")).on_hover_text("Правка ляжет на похожий блок у старого места (или блок из правки встанет туда)");
                     theme::mark(ui.ctx(), format!("stale:apply:{}", p.key), r.rect);
                     if r.clicked() {
                         if p.confirm {
@@ -2811,6 +3287,6 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
         ui.label(theme::faint(format!("забыть при сохранении: {}", v.forget)));
     }
     if !v.ghosts.is_empty() {
-        ui.label(theme::faint("Призрачная рамка в 3D-виде — последнее место браша, которого нет в этой сборке карты."));
+        ui.label(theme::faint("Призрачная рамка в 3D-виде — последнее место блока, которого нет в этой сборке карты."));
     }
 }

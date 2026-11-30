@@ -148,6 +148,8 @@ pub struct ModelInfo {
     pub tris: usize,
     /// Levels of detail in the VTX (1: the model has none).
     pub lods: usize,
+    /// Share of the triangles in leaf-card sized loose pieces (model::card_share).
+    pub card_share: f32,
     pub error: Option<String>,
 }
 
@@ -372,6 +374,93 @@ pub fn weld_disp_normals(meshes: &mut [&mut Acc], only: Option<&[usize]>) {
             }
         }
     }
+    // a finer square's point inside a coarser square's edge: the coarser one shades that edge by blending its two
+    // end normals, so the point takes that blend
+    let set: Vec<(usize, usize, [f32; 3])> = {
+        let view: Vec<&Acc> = meshes.iter().map(|m| &**m).collect();
+        disp_tjoins(&view)
+            .into_iter()
+            .filter(|j| rewrite[j.0] || rewrite[j.2])
+            .map(|(mi, v, mj, a, b, t)| (mi, v, edge_normal(view[mj], a, b, t)))
+            .collect()
+    };
+    for (mi, v, n) in set {
+        meshes[mi].nrm[v] = n;
+    }
+}
+
+/// The normal a mesh's edge a-b is shaded with at fraction `t`.
+pub fn edge_normal(m: &Acc, a: usize, b: usize, t: f32) -> [f32; 3] {
+    let (x, y) = (m.nrm[a], m.nrm[b]);
+    let s = [x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t];
+    let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
+    [s[0] / l, s[1] / l, s[2] / l]
+}
+
+/// Border points of one displacement mesh that lie inside a border edge of another (a finer square against a
+/// coarser one), in Bevy space: (mesh, point, other mesh, edge start, edge end, fraction along the edge).
+pub fn disp_tjoins(meshes: &[&Acc]) -> Vec<(usize, usize, usize, usize, usize, f32)> {
+    const CELL: f32 = 64.0;
+    let cell = |x: f32, z: f32| ((x / CELL).floor() as i64, (z / CELL).floor() as i64);
+    let mut edges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut border: Vec<(usize, usize)> = Vec::new();
+    for (mi, m) in meshes.iter().enumerate() {
+        if m.fan.is_empty() {
+            continue;
+        }
+        // a border edge belongs to one triangle only
+        let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in m.idx.chunks_exact(3) {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *count.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let mut on = std::collections::BTreeSet::new();
+        for ((a, b), c) in count {
+            if c != 1 {
+                continue;
+            }
+            on.insert(a as usize);
+            on.insert(b as usize);
+            let (pa, pb) = (m.pos[a as usize], m.pos[b as usize]);
+            let (lo, hi) = (cell(pa[0].min(pb[0]), pa[2].min(pb[2])), cell(pa[0].max(pb[0]), pa[2].max(pb[2])));
+            for x in lo.0..=hi.0 {
+                for z in lo.1..=hi.1 {
+                    grid.entry((x, z)).or_default().push(edges.len());
+                }
+            }
+            edges.push((mi, a as usize, b as usize));
+        }
+        border.extend(on.into_iter().map(|v| (mi, v)));
+    }
+    let mut out = Vec::new();
+    for (mi, v) in border {
+        let p = meshes[mi].pos[v];
+        let Some(list) = grid.get(&cell(p[0], p[2])) else { continue };
+        for &k in list {
+            let (mj, a, b) = edges[k];
+            if mj == mi {
+                continue;
+            }
+            let (pa, pb) = (meshes[mj].pos[a], meshes[mj].pos[b]);
+            let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let l2 = d[0] * d[0] + d[2] * d[2];
+            if l2 < 1e-6 {
+                continue;
+            }
+            let t = ((p[0] - pa[0]) * d[0] + (p[2] - pa[2]) * d[2]) / l2;
+            if t <= 1e-3 || t >= 1.0 - 1e-3 {
+                continue;
+            }
+            // same spot across, and the same floor: a cliff foot under its top is far below
+            let f = [pa[0] + d[0] * t, pa[1] + d[1] * t, pa[2] + d[2] * t];
+            if (p[0] - f[0]).abs() <= 0.125 && (p[2] - f[2]).abs() <= 0.125 && (p[1] - f[1]).abs() <= 16.0 {
+                out.push((mi, v, mj, a, b, t));
+            }
+        }
+    }
+    out
 }
 
 /// Shape of a brush for picking and the structure search: vertex box (Source units) and planes.
@@ -385,7 +474,7 @@ pub struct SolidGeo {
     pub disp: bool,
     /// Every side a tool texture (clips, nodraw, skybox): not drawn, not pickable.
     pub tools: bool,
-    /// Some side is water: the brush belongs to the «Вода» layer, not «Браши мира».
+    /// Some side is water: the brush belongs to the «Вода» layer, not «Блоки мира».
     pub water: bool,
 }
 
@@ -450,6 +539,10 @@ pub struct LoadArgs {
 const SKIP_BRUSH_CLASSES: &[&str] =
     &["func_areaportal", "func_areaportalwindow", "func_viscluster", "func_occluder", "func_ladder", "func_clip_vphysics"];
 
+/// Where the first view stands, best first: maps of other games and modes (DM, TTT, CS:S, TF2) often
+/// have no info_player_start at all.
+const SPAWN_CLASSES: &[&str] = &["info_player_start", "info_player_deathmatch", "info_player_terrorist", "info_player_counterterrorist", "info_player_teamspawn"];
+
 pub const IDENT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 pub fn is_prop_class(class: &str) -> bool {
@@ -484,7 +577,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let vmf = VmfFile::parse(&text).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
     st.vmf_parse_s = t.elapsed().as_secs_f32();
     st.entities = vmf.entities.len();
-    log(p, format!("VMF: {} сущностей, {} брашей мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
+    log(p, format!("VMF: {} сущностей, {} блоков мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
 
     let vfs = match vfs {
         Some(v) => v,
@@ -520,15 +613,17 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         .map(|g| ([g.lo[0] as f32, g.lo[1] as f32, g.lo[2] as f32], [g.hi[0] as f32, g.hi[1] as f32, g.hi[2] as f32]))
         .collect();
 
-    let mut spawn = None;
+    // rank in SPAWN_CLASSES, origin, angles
+    let mut spawn: Option<(usize, [f32; 3], [f32; 3])> = None;
     let mut model_set: HashSet<String> = HashSet::new();
     let mut static_users: HashSet<String> = HashSet::new();
     for (_, e) in doc.points() {
         let class = e.class().to_ascii_lowercase();
-        if class == "info_player_start" && spawn.is_none() {
-            if let Some(o) = e.vec3("origin") {
-                let a = e.vec3("angles").unwrap_or([0.0; 3]);
-                spawn = Some((o, a));
+        if let Some(rank) = SPAWN_CLASSES.iter().position(|c| *c == class) {
+            if spawn.is_none_or(|s| rank < s.0) {
+                if let Some(o) = e.vec3("origin") {
+                    spawn = Some((rank, o, e.vec3("angles").unwrap_or([0.0; 3])));
+                }
             }
         }
         if let Some(m) = prop_model(e) {
@@ -560,7 +655,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     }
 
     // brushes and displacements, merged per material and 4096-unit cell
-    set_stage(p, "Браши и дисплейсменты", solids.len());
+    set_stage(p, "Блоки и дисплейсменты", solids.len());
     let t = Instant::now();
     let mat_size = |name: &str| -> (u32, u32) {
         batch
@@ -654,9 +749,9 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let world_bvh = Arc::new(Bvh::new(world_tris));
     let water_bvh = Arc::new(Bvh::new(water_tris));
     st.brushes_s = t.elapsed().as_secs_f32();
-    log(p, format!("Браши: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
+    log(p, format!("Блоки: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
 
-    let spawn = spawn.map(|(o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
+    let spawn = spawn.map(|(_, o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
     st.total_s = t0.elapsed().as_secs_f32();
     st.models_missing.sort();
     st.models_failed.sort();
@@ -849,7 +944,7 @@ pub fn build_assets(
                     lo = Vec3::ZERO;
                     hi = Vec3::ZERO;
                 }
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, error: None };
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -868,6 +963,7 @@ pub fn build_assets(
                     max: Vec3::new(24.0, 48.0, 24.0),
                     tris: 12,
                     lods: 1,
+                    card_share: 0.0,
                     error: Some(msg.clone()),
                 };
                 (path, ModelEntry { parts: vec![(cube, vec![MISSING_MODEL_MAT.to_string()])], info, bvh }, Some(msg))

@@ -185,7 +185,7 @@ icon_table! {
     WarnNotStatic "warn_not_static" 16 "Статичная без $staticprop";
     WarnOutside "warn_outside" 16 "Далеко за краем карты";
     // brushes (stage 6)
-    Brush "ent_brush" 40 "Браш: кусок постройки или стены (заголовок карточки)";
+    Brush "ent_brush" 40 "Блок: кусок постройки или стены (заголовок карточки)";
     Structure "act_structure" 18 "Вся постройка (двойной щелчок)";
     ReachMore "act_reach_more" 14 "Охват постройки больше ( ] )";
     ReachLess "act_reach_less" 14 "Охват постройки меньше ( [ )";
@@ -196,12 +196,12 @@ icon_table! {
     NameStructure "act_name_structure" 14 "Запомнить постройку под именем";
     ApplyHere "act_apply_here" 14 "Применить правку всё равно сюда";
     Forget "act_forget" 14 "Забыть правку";
-    WarnStale "warn_stale" 16 "Правка браша не нашла свой браш";
+    WarnStale "warn_stale" 16 "Правка блока не нашла свой блок";
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
     // faces and materials (stage 6b)
     ToolFaces "tool_faces" 22 "Грани и материал";
-    ToolVertex "tool_vertex" 22 "Вершины и рёбра браша";
-    ToolClip "tool_clip" 22 "Разрезать браш";
+    ToolVertex "tool_vertex" 22 "Вершины и рёбра блока";
+    ToolClip "tool_clip" 22 "Разрезать блок";
     Eyedrop "act_eyedrop" 14 "Пипетка: взять вид грани";
     Fit "act_fit" 14 "Текстура по размеру грани";
     AlignWorld "act_align_world" 14 "Текстура по осям мира";
@@ -237,7 +237,7 @@ icon_table! {
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";
     KindWater "kind_water" 14 "Вода";
-    KindBlock "kind_block" 14 "Блок: браш постройки или стены";
+    KindBlock "kind_block" 14 "Часть постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
     ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
 }

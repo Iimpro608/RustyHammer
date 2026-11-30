@@ -540,6 +540,15 @@ pub fn scan(world: &mut World) -> ActionResult {
             b.unwrap_or((Vec3::splat(-1e6), Vec3::splat(1e6)))
         }
     };
+    // the drawn world leaves out the sky walls; a thing anywhere in the sealed box is inside the map
+    let hull = world.get_resource::<crate::brushes::Brushes>().and_then(|b| {
+        b.info.values().fold(None, |acc: Option<([f64; 3], [f64; 3])>, i| {
+            Some(match acc {
+                None => (i.geo.lo, i.geo.hi),
+                Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(i.geo.lo[k])), [0, 1, 2].map(|k| hi[k].max(i.geo.hi[k]))),
+            })
+        })
+    });
     let mut items = Vec::new();
     {
         let ed = world.resource::<Editor>();
@@ -553,7 +562,10 @@ pub fn scan(world: &mut World) -> ActionResult {
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
             let b = scene::to_bevy32(o);
             let b = Vec3::from_array(b);
-            if (0..3).any(|k| b[k] < bounds.0[k] - OUTSIDE_MARGIN || b[k] > bounds.1[k] + OUTSIDE_MARGIN) {
+            // sun, fog, shadow and the like act on the whole map from wherever they stand
+            let whole_map = crate::plainbuild::GLOBAL.iter().any(|c| e.class().eq_ignore_ascii_case(c));
+            let in_hull = hull.is_some_and(|(lo, hi)| (0..3).all(|k| (o[k] as f64) >= lo[k] && (o[k] as f64) <= hi[k]));
+            if !whole_map && !in_hull && (0..3).any(|k| b[k] < bounds.0[k] - OUTSIDE_MARGIN || b[k] > bounds.1[k] + OUTSIDE_MARGIN) {
                 items.push(Problem { id, kind: Trouble::Outside, detail: format!("{:.0} {:.0} {:.0}", o[0], o[1], o[2]), lift: None });
                 continue;
             }
@@ -946,11 +958,11 @@ pub fn variant_restore(world: &mut World, name: &str, force: bool) -> ActionResu
         if same_file {
             (out, None)
         } else if s.base == 0 {
-            (vec![], Some("старая точка: браши в ней не сохранены и не тронуты".to_string()))
+            (vec![], Some("старая точка: блоки в ней не сохранены и не тронуты".to_string()))
         } else if !s.solids.is_empty() && !force {
             return Err(format!("variant «{}»: the map file was saved since, its brushes cannot be put back; force restores only the things", s.name));
         } else {
-            (vec![], Some("файл сохранён после этой точки: браши не тронуты".to_string()))
+            (vec![], Some("файл сохранён после этой точки: блоки не тронуты".to_string()))
         }
     };
     if let Some(n) = &brushes_note {

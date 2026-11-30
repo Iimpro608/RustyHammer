@@ -11,6 +11,7 @@ import collections, math, os, re, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from terlib import *  # noqa: F401,F403
 import terrain_h as T
+import seams as S
 
 WHERE = sys.argv[1] if len(sys.argv) > 1 else 'new'
 scale = float(os.environ.get('TER_SCALE') or 1)
@@ -192,8 +193,10 @@ try:
         gap, n = file_gap(VMF, BOX)
         drawn = e.call(cmd='disp', op='seams', rect=list(BOX))
         check(n > 0 and gap < 0.01, f'{name}: file, one height at each shared point ({n} points, worst {gap:.3f})')
+        tj = [g for k, g in S.pairs(VMF, BOX).items() if k[0] == 'tjoint' and g < S.NEAR]
+        check(max(tj, default=0.0) < 0.01, f'{name}: file, a finer square\'s points lie on the coarser edge ({len(tj)} points, worst {max(tj, default=0.0):.3f})')
         check(drawn['shared'] > 0 and drawn['max_dz'] < 0.05, f'{name}: drawn, one height at each shared point ({drawn["shared"]}, worst {drawn["max_dz"]:.3f})')
-        check(drawn['max_deg'] < MAX_DEG, f'{name}: drawn, one normal across the borders (worst {drawn["max_deg"]:.2f}°, {drawn.get("worst")})')
+        check(drawn['max_deg'] < MAX_DEG, f'{name}: drawn, one normal across the borders (worst {drawn["max_deg"]:.2f}°, {drawn.get("worst")}; finer against coarser {drawn.get("tjoins")})')
         if not paints:
             now = faces(VMF)
             moved = [k for k in before if k in now and now[k] != before[k]]
@@ -238,10 +241,19 @@ try:
     # «Тропа»: paints too, so only the shape and the shading are this check's business
     tool('path')
     n0 = undo_n(e)
-    for p in (off(-500, -120), off(0, 40), off(500, 140)):
+    route = (off(-500, -120), off(0, 40), off(500, 140))
+    # only power-3 squares go finer; Widows Field is already power 4 here
+    coarse = [p for p in T.Terrain(VMF).patches if p.power == 3 and p.x0 <= route[-1][0] + 200 and p.x1 >= route[0][0] - 200
+              and p.y0 <= route[-1][1] + 200 and p.y1 >= route[0][1] - 200]
+    for p in route:
         click_at(scr(p))
     click(e, 'path:apply', frames=8)
     one_step('Тропа', n0)
+    rep = e.call(cmd='disp', op='path') or {}
+    if coarse:
+        check((rep.get('refined') or 0) > 0 and 'точнее' in (rep.get('note') or ''), f'Тропа: the squares under it went finer, and the card says so ({rep.get("refined")}, {rep.get("note")!r})')
+    else:
+        check(not rep.get('refined') and 'точнее' not in (rep.get('note') or ''), f'Тропа: the squares under it are fine already and stay so, the card says nothing of it ({rep.get("refined")}, {rep.get("note")!r})')
     measure('Тропа', paints=True)
     before = faces(VMF)
     scr = map_screen()
@@ -270,6 +282,36 @@ try:
         one_step('Заменить землю', n0)
         measure('Заменить землю')
     e.key('Escape', frames=4)
+
+    # B6-05: a wide «Склон» up a hill stamped three times; a square moved earlier used to hide its neighbour's
+    # border from the ramp, leaving a straight trench along it (trp.py drives the same recipe through input)
+    if WHERE == 'new':
+        hill, foot = off(-1100, 1100), off(-1700, 500)
+        for _ in range(3):
+            e.call(cmd='disp', op='stamp_apply', pos=list(hill), kind='hill', size=389, strength=100)
+        save(e)
+        # the ramp runs between the ground under its two clicks
+        tr1 = T.Terrain(VMF)
+        za, zb = tr1.height(*foot) or 0.0, tr1.height(*hill) or 0.0
+        rp = e.call(cmd='disp', op='ramp_apply', points=[list(foot), list(hill)], width=832)
+        save(e)
+        tr2 = T.Terrain(VMF)
+        worst, n = 0.0, 0
+        ln = math.dist(foot, hill)
+        ux, uy = (hill[0] - foot[0]) / ln, (hill[1] - foot[1]) / ln
+        for x in range(int(min(foot[0], hill[0])) - 500, int(max(foot[0], hill[0])) + 500, 16):
+            for y in range(int(min(foot[1], hill[1])) - 500, int(max(foot[1], hill[1])) + 500, 16):
+                px, py = x - foot[0], y - foot[1]
+                along, side = px * ux + py * uy, abs(px * uy - py * ux)
+                if side > 416 - 96 or along < 96 or along > ln - 96:
+                    continue
+                h = tr2.height(float(x), float(y))
+                if h is None:
+                    continue
+
+                n += 1
+                worst = max(worst, abs(h - (za + (zb - za) * along / ln)))
+        check(rp.get('steps') == 1 and n > 200 and worst < 3.0, f'B6-05: a wide ramp up a tall hill lies on its line ({n} points, worst {worst:.1f})')
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')

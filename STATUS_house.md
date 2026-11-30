@@ -258,6 +258,22 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Gable: the wider wing's roof runs its full length, the narrower one runs into it and ends on the two valleys where its slopes go under the wider wing's slope (`roof::l_slopes`). Equal pitches make every seam a vertical plane over a straight line, as on a hip; the gable fill follows the slopes over the outer walls. With equal wings R picks which runs through (`side % 2`). Flat: two slabs. Hip and single pitch on an L are refused with the reason.
 - Unit test `l_roof_covers_once_and_meets_at_seams`: four L outlines, both R choices; every point under the eaves is under exactly one slope and the surface has no step. Check `scripts/checks/h10_lroof.py [1.0|1.5]` (16 checks) passes at both scales; vbsp++ exit 0, 0 problems; shots `sbhouse/shots/h10_10_*`, `h10_15_*` (low from outside, the inner corner, the valley from above, the underside from inside). h4_roof at 1.0 and 1.5, h8_house, h2_room, h9_ground pass on the same build.
 
+## Exact state and next step (2026-11-30, afternoon)
+
+- Branch at 579ff33 = 3c4d34c (B6-06, level chip, woodfloor005a, h8_face 24-px drag) merged with integration e2a624b; compiles. Not yet handed to wf-merge.
+- Proven before the merge: h12_steep 0 fails at 1.0 and 1.5 (8 before the fix), h13_level_chip 0 at 1.0 and 1.5 (fails before), shots looked at. On the merged build a run of h12 1.5, h8_face 1.0/1.5, h13 1.5, h12 1.0, h5 1.0, h11 1.0, h9 1.5 was started in the background; its result is not read — treat as not verified.
+- Next: (1) merge integration 9e67dde (GPU slots) and wrap the Popen in sbhouse/hlib.py with `ownport.start(lambda: subprocess.Popen(...), tag)` (import ownport from scripts/checks); (2) rerun only h12, h13, h8_face at 1.0 and 1.5 plus h5, h9 1.5, h11 one at a time; (3) hand the branch to wf-merge with the h8_face verdict (check, not product: b1580a9 counts a grip drag from the press point, 6 px is under half a grid step); (4) draft build of a lesson-1 house with sky_day01_01 to confirm no shine on the floor; (5) then «Калитка» as a fence kind and «Зубцы» on the ghost/hint.
+- sbhouse pruned to about 1.5 GB (cost sandbox and old exes removed).
+
+## Tester findings, batch 6 (2026-11-30)
+
+- **B6-02, stairs to a door.** A stair dragged up to a wall ends at its outer face, its top step level with a door's threshold (`door_sill`: openings with sill ≤ 48 and height ≥ 64, the top end within 72 of the face and 24 of the door along the wall). Check `h11_door_stair.py`; fails on the build before.
+- **B6-11, fence on a slope.** The recipe keeps the ground every 32 along the fence (`gz=`); each post goes 12 into the ground under it and stands the fence's height over it; rails and the palisade's binding run sloped, broken where the slope changes. Flat ground and storeys keep the old flat fence. `h9_ground` checks every post (bottom in the ground, top at least ¾ of the height above it), with a long fence dragged up a 128/512 slope; 2 failures before, 0 after at 1.0 and 1.5.
+- **B6-06, steep site.** A room, tower or «Дом целиком» on the ground whose ground falls more than 96 (1,8 м) under it is refused: «здесь крутой склон: земля под домом падает на N м …». From a fall of 32 on, the card shows «Склон» with «Выровнять площадку под дом» (`build:level_site`, op `level_site`): the ground under the footprint and 32 around it goes to the middle height, easing back into the slope over max(128, 2 × fall); one undo step. Walls and fences are not refused (fences follow the ground). Check `h12_steep.py`.
+- **Working level in sight.** While a level is on, the bottom-left corner of the 3D view says «этаж на высоте N м» with «На землю» (`build:level_chip_ground`), in both modes; the card's button is «На землю» too. Check `h13_level_chip.py`.
+- **Default materials without `$envmap`.** Of the generic set only the floor carried one (woodfloor008a: `$envmap env_cubemap` with `$normalmapalphaenvmapmask`, which in a draft build without cubemaps shows as a shine); it is now woodfloor005a, plain LightmappedGeneric. The Widows Field set still has woodfloor007a (also `$envmap`); left as it is until the lead says otherwise.
+- Found on the way, not mine to fix: a pick ray running exactly along a terrain mesh edge (camera straight down a vertex column) can miss both triangles (`pick.rs` `tri_hit`), so the build tool says «наведите на землю» on that one pixel line.
+
 ## Built in the air on a new map (2026-11-30, evening)
 
 - **Cause.** The working level (`BuildUi.level`, set by «Этаж выше» or by a foundation) outlived the map: it was never cleared when another map opened, nor when undo took away what it stood on. With a level set, `raw_point` intersected the cursor ray with the plane at that height and nothing else, so over the sky (camera below the plane) it still gave a point, the ring was drawn in the air, a drag over the sky built there, and every part got `upper` (no plinth, bottom = base). In simple mode the card showing «этаж на высоте N» is not on screen. The owner's map has both rooms at base 183 (`z=183,183,327`), the ground under them is 0. Reproduced in h9_ground part A on the build before the fix: level 160 from the first map, a drag over the sky builds a room at 160.
@@ -272,6 +288,75 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - **Check** `scripts/checks/h9_ground.py [scale] [exe]` (160 checks), using `relief.py` to rewrite displacement cells of a «Новая карта» map into raised (+96), lowered (−80) and two sloped squares. Every part's underside is probed along its footprint against the known ground and the other parts' tops, and against the editor's own `gap` probe; roofs on wall tops; room floors not under the slope; save and reopen with the same heights. On the build before the fix: 18 failures, among them «Новая карта» level 160 and a room built over the sky. After: 0 failures at 1.0 and 1.5. vbsp++ on both maps: exit 0, 0 problems. Shots: `sbhouse/shots/h9_10_*`, `h9_15_*`, before the fix `shots/prefix/`.
 - **All house checks now assert where parts stand**: `scripts/checks/onground.py` (`stands(ed, check, label)`) is called before saving in h1–h8. The earlier checks only asserted that parts appeared with the right count, kind and recipe fields; they started on a test map with no level set and never opened a second map, so neither fault could show.
 - New control ops for checks: `house op=ground_z` (the ground under points, built parts left out), `op=gap` (air under a part at points), `op=ray_at` (what the tool takes as the ground under window positions).
+
+## «Проём» in any block (2026-12-01)
+
+- **Where:**
+  - «Проём…» on the block card next to «Материал и текстура…» (`brush:cut`);
+  - in the bar over selected blocks (`bar:cut`, new `ui/extra.rs::brush_bar`, shown with the float-bar setting);
+  - in the command search: «Проём в стене: прямоугольник, арка, круг, овал» (`tool.cutout`).
+  - All three open the tool `Tool::Cutout` (`src/ui/cutout.rs`). The control port takes `tool name=cutout`.
+- **Tool card:**
+  - shape: Прямоугольник / Арка / Круг / Овал (`cut:shape:<code>`);
+  - for round shapes, sides: «само», 8, 12, 16 or 24 (`cut:sides:<n>`);
+  - «Готово» (`cut:done`);
+  - a «Своей формой» section that explains «Вычесть» and has its button (`cut:subtract`).
+- **Drag on an upright face of a block:**
+  - Green outline on both faces while dragging. The cursor label shows the shape, size in m and units, and height above the wall's bottom.
+  - On the grid; Ctrl turns snapping off. A circle stays square.
+  - The hole is kept 4 units inside the wall. A bottom within 4 units of the wall's bottom goes right down to it, as a door.
+  - A right press drops the drag, Esc leaves the tool; the context menu is off in the tool.
+  - On release: brush op `cut_add` (normal, two corners on the face, shape, sides) cuts it through.
+- **Geometry** (`src/cutout.rs`):
+  - The hole outline is a convex polygon with whole-unit corners.
+  - Circle and oval: corners at half steps, so top, bottom and sides are flat. They are pushed out by 1/cos(π/n) so the flat sides lie on the box dragged.
+  - Arch: a rectangle under a half ellipse (rise = min(half width, height)).
+  - «Само» sides: the fewest multiple of 4 between 8 and 24 that keeps the curve within 1.5 units of the true one. That gives 64 → 12, 96–128 → 16, 256 → 24.
+  - Each piece the hole touches is split by upright planes square to the wall: left of the hole, right of it, and one column per sloped or flat edge on the far side of that edge. That makes sides + 2 convex pieces at most, then neighbours that merge into one convex brush are merged.
+  - Pieces under 0.5 cubic units are dropped, a piece under 1 unit thick refuses the cut.
+- **Finish:**
+  - Faces on the old faces' planes take the material and axes of the old face they cover (`dress`). A wall face with mixed finish where a new face would straddle it is refused.
+  - Faces in the hole take the wall's edge material: existing reveals first, then the top, then the ends, never a tool texture.
+- **Reading holes back:** no extra keys in the VMF.
+  - The pieces of one slab (same owner, same thickness, touching) are cut at mid-thickness. The 2D hull minus the pieces gives the holes; a gap open to the top or the sides is a notch, not a hole.
+  - The hull is checked by volume.
+  - The hole's shape and sides come from the outline (`classify`).
+- **Card «Проёмы»** (one list for box walls and for walls with round holes): «круг · 1,83 × 1,83 м», then:
+  - ◀ ▶ ниже выше, «Заделать»;
+  - ширина / высота / от пола fields, applied on release or Enter;
+  - sides 8/12/16/24 for round ones.
+  - Box-only walls keep `openings.rs` (`hole_move`, `hole_fill`, new `hole_size`). Any other wall goes through `cut_move`, `cut_fill`, `cut_size`, which rebuild the wall from its hull and its other holes.
+  - Each is one undo step.
+  - A cut on a part made with «Строить» makes it plain blocks, as «Вычесть» does, with the card notice.
+  - With the pieces of a wall with holes selected, «Вычесть»/«Поменять» and the red cutter are hidden.
+- **Check** `scripts/checks/cut_shapes.py [scale] [look]` on a new map, through real input, one 256×16×192 block per shape with brick outside and plaster inside:
+  - each of the three ways in;
+  - a drag on the face;
+  - one undo step;
+  - pieces valid, convex, whole units, ≥1 thick;
+  - 3072 sample points: none in the hole, one elsewhere;
+  - outer finish unchanged; hole faces in the edge material;
+  - Ctrl+Z gives the block back byte for byte; Ctrl+Y;
+  - right press cancels; a drag off the block stays 4 inside;
+  - ▶ moves the circle 16, the width field makes it 128 wide, «Заделать» fills the oval;
+  - save → reopen lists the same openings;
+  - vbsp++ quiet.
+  - Results: 78 passed, 0 failed at 1.0 and at 1.5; at 1.25 the tool card, the drag label and the card fit (shots looked at). s6c18 passes at 1.0 and 1.5 (49), s6c17 at 1.0 (29), 199 unit tests pass.
+- **Walls at an angle** (2026-12-01, later):
+  - A hole goes through along `d`, the whole-unit level direction nearest the wall's normal (components up to 64; on a wall along an axis, the normal itself). `t`, along the wall, is square to `d`.
+  - Every plane the cut adds goes through whole-unit points: a hole corner's (x, y) on the line along `d` at its u, its z, and that point plus `d`. Corners are moved along the wall to the nearest u such a point has (`Frame::snap_u`, `fit`). At 45° that is within 0.36 unit, at 30° and 17° within a few hundredths.
+  - The block's own sides are kept exactly as they were. A rotated block keeps its rotated, fractional planes; the corners of the pieces are fractional there, because they are where those planes meet.
+  - Where a shape cannot keep its corners on such points without denting, the cut is refused: «На косой стене проём такой формы ровно не вырезать — сделайте его побольше или выберите меньше сторон». The same guard sits in `cut_piece` before any plane is made.
+  - The volume check uses the length through the wall along `d` (`Frame::through`).
+  - Fixed on the way: `hull2` now drops repeated corners before sorting. On a 45° wall, the same corner from two faces could differ in the last digits and collapse a section.
+  - Card size fields show whole units.
+  - Unit test `holes_in_turned_walls_stand_on_whole_unit_planes`: 45°, 30° (26:15), 17° (245:75) and both axes, four shapes each. It asserts whole-unit planes, valid pieces, volume, sampled union, and read-back.
+  - Check `cut_shapes.py` adds twelve blocks turned 45°, 30° and 17° with brush `rotate`, one per shape, then drags on each through real input. It asserts: one undo step; the card lists the shape at the dragged size; every added plane on whole-unit points; valid convex pieces; sampled union; outside finish unchanged; Ctrl+Z exact (17° oval); ▶ moves the 30° circle 16 along its wall; save → reopen lists all; vbsp++ quiet.
+  - Results: cut_shapes.py 172 passed, 0 failed at 1.0 and at 1.5 (frames looked at: 17° drag, 45° arch, 30° circle moved, 17° reopened at 1.5); vbsp++ 0 problems; 205 unit tests pass. The refusal for a shape that would dent is not reached by these sizes and was not driven through the editor.
+- **Not yet:**
+  - a block without a parallel back face, or thicker than 256 units, is refused («Этот блок толще 256 ед. или это не простой блок»);
+  - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;
+  - a round hole on a «Строить» wall turns it into plain blocks, so its card no longer edits it as a wall.
 
 ## Where it stands (2026-11-30, later)
 
@@ -299,7 +384,7 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   2. Then only the missing primitives as recipes: cylinder (n sides), wedge, arch (n pieces), drawn like «Фундамент», stored as an `rh_part` kind of their own so «Править» can change them.
   3. The func_detail switch for built parts needs the storage decided first: the recipe lives on the func_detail entity.
 - Default materials:
-  - Any map gets a set from the game's own archives (hl2_misc, garrysmod): stonewall006a, plasterwall003a, woodbeam001a, woodfloor008a, milbeams001, woodwall003a (roof), concretewall001a, concretefloor001a.
+  - Any map gets a set from the game's own archives (hl2_misc, garrysmod): stonewall006a, plasterwall003a, woodbeam001a, woodfloor005a, milbeams001, woodwall003a (roof), concretewall001a, concretefloor001a.
   - Only a map whose file name contains `widowsfield` gets the Widows Field set (cs_italy walls, shingles004, milbeams003, stonefloor002), because it ships that content.
   - Applied when the open map changes (`BuildUi.preset_for`, `default_materials` in build/mod.rs). content_cstrike_dir / content_hl2_dir are not relied on.
 

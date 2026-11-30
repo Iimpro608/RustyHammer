@@ -112,7 +112,18 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 - Game-folder reasons name the button and the folder («Нажмите «Найти…» в строке Garry's Mod… выберите папку GarrysMod»). Picking the inner `garrysmod` folder is taken as its GarrysMod.
 - A failed install gives the reason in Russian by error kind; the system text goes to the log. A failed game start says to type `map <name>` in the console. `WF_GMOD=""` simulates a machine without Steam.
 - newmap_install (none / wrong / inner garrysmod / right game; blocked maps folder) passes at 1.0 and 1.5, shots looked at.
-- Seen, not changed: without a game every texture is the purple-black checker; only the build window explains why.
+
+### No Garry's Mod: the line and «Найти…» (2026-11-30)
+
+- Start screen: a line across the top «Игра Garry's Mod не найдена — материалы и модели не видны» with «Найти…»; the emblem shrinks by its height so the buttons stay put. 3D view of a map whose project has no game (and takes game content): the same line over the view. Once found but the map was read without it: «Перечитать» (only when saved).
+- «Найти…» asks for the GarrysMod folder (`project pick what=gmod`). A folder without the game is refused under the line; the inner `garrysmod` folder counts as its GarrysMod. The choice is kept in `gmod.txt` beside settings.json for every map without its own game folder, a project with a wrong game folder takes it, and a saved open map is read again.
+- `WF_PICK_DRY=1` makes «Найти…» only note what was asked (`project asked`), so a hidden check never puts a system dialog on the desktop.
+- newmap_nogame: passes at 1.0 and 1.5, shots looked at (checker → ground after the pick, no line after a restart). The start screen's left column ends above the version line with the line shown.
+- Seen, not mine: at 1.5 without any line, «или перетащите файл .vmf» runs into the version line on the start screen.
+
+### Batch-12 world_walk «Черновик» stall
+
+- Not reproduced on the same exe: world_walk (own sandbox) and newmap_reopenbuild (default new map → save → restart → «Последние проекты» → draft) pass at 1.0 and 1.5. In the stalled run no work folder was made and no error was logged, so start() was never reached; the GPU had reset several times minutes before.
 
 ### Foreign maps (newmap_foreign.py, 17 files)
 

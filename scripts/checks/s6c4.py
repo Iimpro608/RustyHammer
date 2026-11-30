@@ -66,7 +66,7 @@ try:
     hist = e.call(cmd='history').get('undo') or []
     print('after the cut:', ids, hist[-1:], info.get('owners'), info.get('bounds'))
     check(len(ids) == 2 and sid in ids, f'two pieces, the old id among them: {ids}')
-    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Разрезать браш' and hist[-1].get('brushes') == 2, f'one undo step «Разрезать браш»: {hist[-1:]}')
+    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Разрезать блок' and hist[-1].get('brushes') == 2, f'one undo step «Разрезать блок»: {hist[-1:]}')
     other = next((i for i in ids if i != sid), None)
     if other is None:
         raise RuntimeError("the cut made no second piece")
@@ -93,7 +93,7 @@ try:
     msg = str(e.ui().get('toast') or '') + ' ' + str(e.ui().get('status_msg') or '')
     print('beside:', msg)
     check(len(e.call(cmd='history').get('undo') or []) == h, 'a line beside the block changes nothing')
-    check('линия не проходит через браш' in msg, f'and says why: {msg}')
+    check('линия не проходит через блок' in msg, f'and says why: {msg}')
 
     # undo joins the halves, redo splits them again
     mid = [(v[0] + v[2]) / 2, v[1] + 20]

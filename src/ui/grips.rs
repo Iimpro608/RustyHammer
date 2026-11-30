@@ -358,7 +358,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
 fn refusal(world: &World, d: &GripDrag) -> Option<String> {
     if let Kind::Stretch(side) = d.grip.kind {
         let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
-        return (d.dist.abs() >= 0.5 && crate::brushes::stretch_plan(world, &ids, side, d.dist as f64).is_err()).then(|| "так не растянуть: какой-то браш вывернется".to_string());
+        return (d.dist.abs() >= 0.5 && crate::brushes::stretch_plan(world, &ids, side, d.dist as f64).is_err()).then(|| "так не растянуть: какой-то блок вывернется".to_string());
     }
     let text = world.resource::<Editor>().doc.solid(d.brush)?.to_string();
     match d.grip.kind {
@@ -366,7 +366,7 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
             if d.dist.abs() < 0.5 {
                 return None;
             }
-            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: браш вывернется или потеряет другую грань".to_string())
+            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: блок вывернется или потеряет другую грань".to_string())
         }
         _ => {
             if d.off.length() < 0.5 {

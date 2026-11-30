@@ -33,7 +33,7 @@ impl Layer {
             Layer::Furniture => "Мебель и утварь",
             Layer::Lights => "Свет",
             Layer::Other => "Прочие сущности",
-            Layer::Brushes => "Браши мира",
+            Layer::Brushes => "Блоки мира",
             Layer::Water => "Вода",
         }
     }

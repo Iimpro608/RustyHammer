@@ -1,7 +1,8 @@
 """The build window talks plainly and its time estimate belongs to this map. By real input:
 
   new map, first draft (F9 → «Черновик» → «Собрать»): every running-stage line the window shows is plain Russian with
-  a percentage («считаю… 90 % · 3 с»), no compiler step names; the estimate is set for all three stages;
+  a percentage («считаю… 90 % · 3 с»), no compiler step names; nothing has been measured on this map yet, so the
+  window promises no time: no estimate per stage, no «из ≈ …» in the header;
   second draft: the estimate is exactly this map's times saved by the first one;
   a Duskfall copy whose saved times are far below its real build: the header and the stage line say
   «дольше обычного» instead of a smaller expected total.
@@ -69,12 +70,16 @@ try:
     j, lines, tails, shot = build(e, '1_first')
     check(j.get('exit') == 0, f'first draft built: {j.get("exit")} {j.get("error")}')
     est = j.get('estimate') or {}
-    check(all((est.get(k) or 0) > 0 for k in ('vbsp', 'vvis', 'vrad')), f'the first build already has an estimate per stage: {est}')
+    check(not any(est.get(k) for k in ('vbsp', 'vvis', 'vrad')), f'the first build of a map promises no time per stage: {est}')
+    check(not any('≈' in t for t in tails), f'and none in the header: {tails}')
     raw = [s['step'] for s in (j.get('step') or {}).values()]
     check(any(LATIN.search(s) for s in raw), f'the compiler did report its own step names: {raw}')
     bad = [l for l in lines if LATIN.search(l[1])]
     check(lines and not bad, f'running lines in plain words, none with compiler names: {sorted(lines)[:6]} bad {bad[:3]}')
-    check(any(re.match(r'считаю… \d+ % · \d+ с$', l) for _, l in lines), 'a stage reads «считаю… N % · N с»')
+    # the whole build lasts under a second, so a percent line may fall between two looks; the long build below
+    # asserts it
+    pct = [l for _, l in lines if '%' in l]
+    check(all(re.match(r'считаю… \d+ % · \d+ с$', l) for l in pct), f'stage lines with a percent read «считаю… N % · N с»: {pct or "none caught"}')
     check(True, f'shot during the light stage {shot} (the stage lasts under a second here, may be missed)')
     out = os.path.dirname((j.get('finished') or {}).get('out') or '')
     times = os.path.join(out, '.plaintimes.json')
@@ -85,7 +90,7 @@ try:
     j2, lines2, tails2, _ = build(e, '2_second')
     check(j2.get('exit') == 0, f'second draft built: {j2.get("exit")}')
     est2 = j2.get('estimate') or {}
-    check(all(abs((est2.get(k) or -1) - saved[k]) < 0.05 for k in ('vbsp', 'vvis', 'vrad')), f'second estimate = this map\'s last times: {est2} vs {saved}')
+    check(all(k in est2 and abs(est2[k] - saved[k]) < 0.05 for k in ('vbsp', 'vvis', 'vrad')), f'second estimate = this map\'s last times: {est2} vs {saved}')
     e.settle(4)
     check(True, 'shot ' + e.shot('2_done'))
 finally:

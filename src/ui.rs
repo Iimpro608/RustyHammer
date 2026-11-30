@@ -16,6 +16,7 @@ mod grips;
 mod handles;
 mod more;
 mod newmap;
+mod nogame;
 mod ortho;
 pub(crate) mod overlay;
 pub(crate) mod resources;
@@ -102,8 +103,8 @@ impl Tool {
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
             Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
-            Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
-            Tool::Clip => ("Резать", "выберите браш и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
+            Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
         }
     }
 
@@ -239,22 +240,6 @@ pub struct UiState {
     pub(crate) extra: extra::ExtraUi,
 }
 
-fn help_flag() -> std::path::PathBuf {
-    catalog::cache_dir().join("help_seen")
-}
-
-/// «Как пользоваться» opens by itself on the very first start only, however it is then closed
-/// (button, Esc, or replaced by the tour).
-fn help_first_time() -> bool {
-    let f = help_flag();
-    if f.exists() {
-        return false;
-    }
-    let _ = std::fs::create_dir_all(catalog::cache_dir());
-    let _ = std::fs::write(f, "1");
-    true
-}
-
 impl UiState {
     /// Something is being carried by its handles.
     pub fn carrying(&self) -> bool {
@@ -291,7 +276,7 @@ impl UiState {
             more_open: false,
             was_placing: false,
             tg: Default::default(),
-            help: help_first_time(),
+            help: false,
             confirm_exit: false,
             lamp: Default::default(),
             num: NumEdit::default(),
@@ -361,7 +346,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -789,7 +774,7 @@ fn hotkeys(
     if jp(KeyCode::F12) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if std::fs::create_dir_all(&cli.shots_dir).is_ok() {
-            actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None });
+            actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None, even: false });
         }
     }
     if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
@@ -1324,8 +1309,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
                 }
-            } else if let (Some(p), Some((_, n))) = (origin, hit) {
-                ghost_origin = Some(world.resource::<UiState>().lamp.origin(p, n));
+            } else if let (Some(p), Some((hp, n))) = (origin, hit) {
+                // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
+                let at = if n.y.abs() < 0.7 { hp } else { p };
+                let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
+                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1372,9 +1360,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             kv: scale_kv,
                         },
                         None => {
-                            let (p, n) = hit.unwrap_or((o, Vec3::Y));
+                            let n = hit.map_or(Vec3::Y, |h| h.1);
                             crate::lamp::show_light(world);
-                            world.resource::<UiState>().lamp.place(origin.unwrap_or(p), n)
+                            world.resource::<UiState>().lamp.place_at(o, n)
                         }
                     };
                     world.resource_mut::<Actions>().push(a);
@@ -1452,9 +1440,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
             if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
-                if press {
-                    world.resource_mut::<Actions>().last_ui = Some("Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз".into());
-                }
+                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
+                world.resource_mut::<Actions>().last_ui = Some(why.into());
                 return;
             }
             if press {
@@ -2368,7 +2355,9 @@ fn ui_system(
                 let set = &u.icons;
                 let s = &*settings;
                 let mut c = None;
-                if theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true).clicked() {
+                let r = theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true);
+                theme::mark(ui.ctx(), "top:help", r.rect);
+                if r.clicked() {
                     c = Some(Cmd::Help);
                 }
                 if theme::icon_button(ui, set, Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true).clicked() {
@@ -2731,7 +2720,7 @@ fn ui_system(
                 let (w, d, h) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
                 let mut txt = format!("{} × {} × {} ед.\n{} × {} × {} м", n(w), n(d), n(h), m(w), m(d), m(h));
                 if u.block_stuck.iter().any(|s| *s) {
-                    txt.push_str("\nприжат к соседнему брашу");
+                    txt.push_str("\nприжат к соседнему блоку");
                 }
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "block_size".into()));
                 let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(190, 230, 255));
@@ -2917,21 +2906,43 @@ fn ui_system(
 
     // windows
     if let Some(r) = &restore {
-        egui::Window::new("Найдена автокопия").constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
-            ui.label(format!(
-                "Автокопия {} новее рабочей копии карты: в ней {}, которых нет в файле.",
-                if r.age_min == 0 { "минуту назад".to_string() } else { format!("от {} назад", crate::names::count(r.age_min as usize, "минуты", "минут", "минут")) },
-                crate::names::count(r.count(), "изменённая вещь", "изменённые вещи", "изменённых вещей")
-            ));
-            ui.label(kb("Так бывает, если редактор закрылся без сохранения или упал."));
-            ui.horizontal(|ui| {
-                if ui.button("Восстановить").clicked() {
-                    actions.push(Action::Restore { apply: true });
-                }
-                if ui.button("Не нужно").on_hover_text("Автокопия будет переименована в .discarded.vmf").clicked() {
-                    actions.push(Action::Restore { apply: false });
-                }
-            });
+        let when = if r.age_min == 0 { "меньше минуты назад".to_string() } else { format!("{} назад", crate::names::count(r.age_min as usize, "минуту", "минуты", "минут")) };
+        let changes = crate::names::count(r.count(), "изменение", "изменения", "изменений");
+        // above the floating bars and the first-steps card: the answer decides what the map is
+        egui::Window::new("Несохранённая работа").order(egui::Order::Foreground).constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
+            ui.set_max_width(460.0);
+            if r.same {
+                ui.label(format!("В прошлый раз редактор закрылся, не сохранив карту. Работа уцелела: {changes}, записано {when}."));
+                ui.label(kb("После восстановления карту нужно сохранить как обычно."));
+                ui.horizontal_wrapped(|ui| {
+                    let yes = ui.button(format!("Восстановить несохранённое ({changes})"));
+                    crate::ui::theme::mark(ui.ctx(), "restore:yes", yes.rect);
+                    if yes.clicked() {
+                        actions.push(Action::Restore { apply: true });
+                    }
+                    let no = ui.button("Не нужно").on_hover_text("Копия не удаляется: она останется в папке данных редактора");
+                    crate::ui::theme::mark(ui.ctx(), "restore:no", no.rect);
+                    if no.clicked() {
+                        actions.push(Action::Restore { apply: false });
+                    }
+                });
+            } else {
+                let what = if r.said > 0 { format!(" ({changes})") } else { String::new() };
+                ui.label(format!("Осталась копия несохранённой работы над этой картой{what}, записана {when}. Но сама карта с тех пор изменилась: её сохранили заново или правили в другой программе."));
+                ui.label(kb("Поэтому копия не накладывается на карту — так можно было бы потерять новое. Её можно открыть рядом как отдельную карту и перенести нужное."));
+                ui.horizontal_wrapped(|ui| {
+                    let open = ui.button("Открыть как отдельную карту").on_hover_text("Копия сохранится рядом с картой под новым именем и откроется. Сама карта не изменится");
+                    crate::ui::theme::mark(ui.ctx(), "restore:open", open.rect);
+                    if open.clicked() {
+                        actions.push(Action::Restore { apply: true });
+                    }
+                    let del = ui.button("Удалить копию");
+                    crate::ui::theme::mark(ui.ctx(), "restore:delete", del.rect);
+                    if del.clicked() {
+                        actions.push(Action::Restore { apply: false });
+                    }
+                });
+            }
         });
     }
     // a clean save is not news worth a window that waits for «Понятно» and outlives the map
@@ -3123,9 +3134,9 @@ fn ui_system(
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
-        let brush_card = u.brush_card.take();
         let cat_rows: Vec<serde_json::Value> =
-            u.browser.cat_rows.iter().take(24).map(|p| serde_json::json!({"model": p, "title": cat.map(|c| c.display(p)), "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone())})).collect();
+            u.browser.cat_rows.iter().zip(&u.browser.cat_labels).take(24).map(|(p, l)| serde_json::json!({"model": p, "title": l, "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone()), "kind": cat.map(|c| c.tags_of(p).into_iter().find(|t| t.starts_with("kind_"))), "noun": cat.and_then(|c| c.tags.get(p)).map(|a| a.noun.clone()), "pack": cat.and_then(|c| c.item(p)).map(|i| i.pack.clone())})).collect();
+        let brush_card = u.brush_card.take();
         actions.ui_report = serde_json::json!({
             "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
@@ -3209,7 +3220,7 @@ fn ui_system(
 fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
     let all = lines.join("\n").to_lowercase();
     let why = if all.contains("leak") {
-        "карта «протекает» — где-то дыра наружу (вода, окно, щель между брашами)"
+        "карта «протекает» — где-то дыра наружу (вода, окно, щель между блоками)"
     } else if all.contains("max_map") || all.contains("exceeded") || all.contains("limit") {
         "превышен один из пределов движка (число вещей, граней или света)"
     } else if all.contains("no such file") || all.contains("not found") || all.contains("не найден") {
@@ -3309,7 +3320,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Foliage => {
             // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
             let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
-            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need.min(ui.available_height() * 0.6)) };
+            // below it the catalogue needs about 330 points for its search, filters and one row of tiles
+            let room = (ui.available_height() - 330.0).max(150.0);
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need).min(room) };
             let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
             theme::mark(ui.ctx(), "foliage:card", out.inner_rect);
         }

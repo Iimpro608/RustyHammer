@@ -93,7 +93,10 @@ pub fn starter_plan(world: &mut World, s: &Spec) -> Result<Plan, String> {
     };
     let base = match super::level_at_point(world, s.c) {
         Some(z) => z,
-        None => ground(world, s.c, 1e5).ok_or("под домом нет земли")?.round(),
+        None => {
+            super::too_steep(world, &super::site_poly(a, b), "домом")?;
+            ground(world, s.c, 1e5).ok_or("под домом нет земли")?.round()
+        }
     };
     let corners = room::rect(a, b);
     let side_mid = |k: usize, lo: V2, hi: V2| -> V2 {

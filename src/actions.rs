@@ -56,6 +56,10 @@ pub enum Action {
         width: Option<u32>,
         #[serde(default)]
         height: Option<u32>,
+        /// In the even editor light, without the map's night, fog and sky, whatever the view shows: the
+        /// start screen's pictures stay readable for dark maps.
+        #[serde(default)]
+        even: bool,
     },
     /// PNG of the editor's own window with its panels (not the screen); needs a window, hidden or not.
     WindowShot { path: PathBuf },
@@ -430,9 +434,11 @@ pub enum Action {
         #[serde(default)]
         sky: Option<bool>,
     },
-    /// Answer the restore offer for an autosave newer than the working copy: `apply` or discard it.
+    /// Answer the offer of a copy of unsaved work. Made against the map as it is on disk: `apply` puts its changes
+    /// back, else it is set aside. Made against another state of the map: `apply` opens it as a map of its own,
+    /// else it is deleted.
     Restore { apply: bool },
-    /// Test of the crash path: panics on the next frame. Needs confirm = "crash".
+    /// Test of the crash path: confirm = "crash" panics on the next frame, "hang" stops the main thread.
     CrashTest { confirm: String },
     /// View helpers and grid settings.
     View {
@@ -890,6 +896,8 @@ pub struct Actions {
     /// A model replacement went through: the catalogue leaves replacement mode.
     pub replace_done: bool,
     pub crash_test: bool,
+    /// Test of the watchdog: the main thread stops for good on the next frame.
+    pub hang_test: bool,
     pub ui_req: Vec<UiReq>,
     /// What the interface showed last frame, for the `ui` command.
     pub ui_report: Value,
@@ -917,7 +925,7 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -1237,7 +1245,7 @@ fn status(world: &mut World) -> Value {
         v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
-        v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
+        v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "same_map": r.same, "changes": r.count(), "brushes": r.solids.len(), "world": r.world.len()});
     }
     v["log"] = json!(crate::log::path().display().to_string());
     v
@@ -1447,7 +1455,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.entity_mut(cam).insert(tf2);
             Ok(camera_json(&tf2, world.resource::<CamCtl>()))
         }
-        Action::Shot { path, pos, ang, width, height } => {
+        Action::Shot { path, pos, ang, width, height, even } => {
             if let Err(e) = check_png_path(&path) {
                 p.answer(Err(e));
                 return None;
@@ -1471,19 +1479,26 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let mut img = Image::new_target_texture(size.0, size.1, TextureFormat::Bgra8UnormSrgb, None);
             img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let image = world.resource_mut::<Assets<Image>>().add(img);
-            let (fog, sky) = crate::env::copy_view_env(world, cam);
+            // the game-light views shade by their own lights: even light only replaces the flat view's night
+            let even = even && world.get_resource::<crate::lit::Lit>().is_none_or(|l| l.mode == crate::lit::Mode::Flat);
+            let (fog, sky) = if even { (None, None) } else { crate::env::copy_view_env(world, cam) };
+            let clear = if even { ClearColorConfig::Custom(world.resource::<crate::env::EnvState>().day_clear) } else { ClearColorConfig::default() };
             let cam = world
                 .spawn((
                     Camera3d::default(),
-                    Camera { order: -1, ..default() },
+                    Camera { order: -1, clear_color: clear, ..default() },
                     proj,
                     Tonemapping::None,
                     shot_tf,
                     RenderTarget::Image(image.clone().into()),
-                    crate::env::main_layers(),
+                    // without the moon's layer the flat night's moon does not reach this view
+                    if even { bevy::camera::visibility::RenderLayers::layer(0) } else { crate::env::main_layers() },
                     ShotCam,
                 ))
                 .id();
+            if even {
+                world.entity_mut(cam).insert(AmbientLight::default());
+            }
             if let Some(f) = fog {
                 world.entity_mut(cam).insert(f);
             }
@@ -2267,24 +2282,81 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         })(),
         Action::Env { night, sky } => crate::env::set_choice(world, night, sky),
         Action::Restore { apply } => (|| {
-            let r = world.remove_resource::<crate::Restore>().ok_or("no autosave is waiting to be restored")?;
-            if apply {
-                let n = r.count();
-                editor::apply_mixed(world, "Восстановление автокопии", r.states, r.solids)?;
-                crate::wlog!("автокопия восстановлена: {} изменений", n);
-                Ok(json!({"restored": n}))
-            } else {
-                let to = r.file.with_extension("discarded.vmf");
-                let _ = std::fs::rename(&r.file, &to);
-                Ok(json!({"discarded": to.display().to_string()}))
-            }
+            let r = world.remove_resource::<crate::Restore>().ok_or("no copy of unsaved work is waiting for an answer")?;
+            let doc_path = world.resource::<Editor>().doc.path.clone();
+            let out = match (r.same, apply) {
+                (true, true) => {
+                    let n = r.count();
+                    let label = "Восстановление несохранённого";
+                    // a material no brush of the saved map has is not loaded: without this the brushes that
+                    // come back have no faces
+                    let mats: std::collections::BTreeSet<String> = r
+                        .solids
+                        .iter()
+                        .filter_map(|(_, t, _)| t.as_deref())
+                        .flat_map(|t| t.lines())
+                        .filter_map(|l| {
+                            let p: Vec<&str> = l.split('"').collect();
+                            (p.len() >= 5 && p[1] == "material").then(|| p[3].to_string())
+                        })
+                        .collect();
+                    for m in &mats {
+                        crate::brushes::ensure_material(world, m);
+                    }
+                    if !r.states.is_empty() || !r.solids.is_empty() {
+                        editor::apply_mixed(world, label, r.states, r.solids)?;
+                    }
+                    for (k, v) in r.world {
+                        editor::apply_world_key(world, label, &k, v)?;
+                    }
+                    crate::crashcopy::adopt(&r.file, &doc_path);
+                    crate::wlog!("несохранённая работа восстановлена: {} изменений", n);
+                    json!({"restored": n})
+                }
+                (true, false) => {
+                    let to = crate::crashcopy::set_aside(&r.file);
+                    crate::wlog!("копия несохранённой работы отложена: {}", to.display());
+                    json!({"discarded": to.display().to_string()})
+                }
+                // made against another state of the map: never laid over it, only opened as a map of its own
+                (false, true) => {
+                    let text = crate::crashcopy::separate_text(&r.file, world.resource::<Editor>().doc.source())?;
+                    let to = crate::crashcopy::separate_name(&doc_path);
+                    std::fs::write(&to, text).map_err(|e| format!("{}: {e}", to.display()))?;
+                    crate::crashcopy::remove(&r.file);
+                    crate::wlog!("копия несохранённой работы открыта как отдельная карта: {}", to.display());
+                    world.resource_mut::<Actions>().push(Action::Open { path: Some(to.clone()), fresh: false, force: true });
+                    return Ok(json!({"opened": to.display().to_string()}));
+                }
+                (false, false) => {
+                    crate::crashcopy::remove(&r.file);
+                    crate::wlog!("копия несохранённой работы удалена: {}", r.file.display());
+                    json!({"deleted": r.file.display().to_string()})
+                }
+            };
+            // another editor may have left a copy too
+            crate::check_autosave(world);
+            Ok(out)
         })(),
         Action::CrashTest { confirm } => {
-            if confirm == "crash" {
-                world.resource_mut::<Actions>().crash_test = true;
-                Ok(json!({"crashing": true}))
-            } else {
-                Err("confirm must be \"crash\"".into())
+            match confirm.as_str() {
+                "crash" => {
+                    world.resource_mut::<Actions>().crash_test = true;
+                    Ok(json!({"crashing": true}))
+                }
+                "hang" => {
+                    world.resource_mut::<Actions>().hang_test = true;
+                    Ok(json!({"hanging": true}))
+                }
+                // what bevy does when the driver takes the device away: the render error handler, no panic
+                "gpu" => {
+                    use bevy::render::error_handler::{ErrorType, RenderError, RenderErrorHandler};
+                    let f = world.resource::<RenderErrorHandler>().0;
+                    let err = RenderError { ty: ErrorType::DeviceLost, description: "crash_test".into(), source: None };
+                    f(&err, world, &mut World::new());
+                    Ok(json!({"device": "lost"}))
+                }
+                _ => Err("confirm must be \"crash\", \"hang\" or \"gpu\"".into()),
             }
         }
         Action::View { foliage, foliage_distance, snap, grid, angle_snap } => {
@@ -2924,6 +2996,12 @@ pub fn drop_picture(world: &mut World) {
 pub fn run_actions(world: &mut World) {
     if world.resource::<Actions>().crash_test {
         panic!("проверочный сбой по команде crash_test");
+    }
+    if world.resource::<Actions>().hang_test {
+        crate::wlog!("проверочное зависание по команде crash_test");
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
     if let Some(t) = world.resource::<Actions>().quit_at {
         if t.elapsed() > Duration::from_millis(250) {

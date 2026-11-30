@@ -298,7 +298,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                     theme::mark(ui.ctx(), format!("res:{}", e.rel), rect);
                     let what = match e.kind {
                         Kind::Model => "Щелчок — поставить на карту",
-                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или браши",
+                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или блоки",
                         Kind::Sound => "Звук",
                     };
                     let size = content::mb(e.bytes);
@@ -359,7 +359,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
     if let Some(m) = paint {
         if sel.ids.is_empty() && u.tool != Tool::Faces {
             u.tool = Tool::Faces;
-            actions.last_ui = Some("Выберите грань (или браш) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
+            actions.last_ui = Some("Выберите грань (или блок) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
         } else {
             push(actions, json!({"cmd": "face", "op": "material", "material": m}));
         }
@@ -407,51 +407,63 @@ pub fn workshop_block(ui: &mut egui::Ui, actions: &mut Actions, at: &str) {
     let w = content::workshop_report();
     let Some(line) = w.line() else { return };
     let ask = egui::Id::new(("workshop_ask", at));
+    // one row: a few words, the buttons at its right; the full sentence and the packs are in the hover. In a tall
+    // build window a longer block would push the buttons below the fold
     egui::Frame::new().fill(Color32::from_rgb(52, 42, 26)).corner_radius(theme::RADIUS).inner_margin(6).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let r = ui.label(egui::RichText::new(line).color(theme::WARN));
-        theme::mark(ui.ctx(), format!("{at}:ws_line"), r.rect);
-        const SHOWN: usize = 6;
-        for a in w.addons.iter().take(SHOWN) {
-            ui.add(egui::Label::new(theme::dim(format!("«{}» — {}", a.title, crate::names::count(a.things, "модель", "модели", "моделей")))).truncate());
-        }
-        if w.addons.len() > SHOWN {
-            ui.label(theme::faint(format!("и ещё {}", crate::names::count(w.addons.len() - SHOWN, "аддон", "аддона", "аддонов"))));
-        }
         let size = format!("{}, {}", crate::names::count(w.files.len(), "файл", "файла", "файлов"), content::mb(w.bytes));
         let asking = ui.ctx().data(|d| d.get_temp::<bool>(ask)).unwrap_or(false) && !w.packed;
-        if w.packed {
-            ui.label(egui::RichText::new(format!("Эти модели вложатся в карту при сборке: {size}.")).color(theme::AXIS[1]));
-        } else if asking {
-            ui.label(format!("Карта станет больше на {size}: модели и их материалы лягут внутрь неё, игрокам аддоны не понадобятся."));
-        }
-        ui.horizontal_wrapped(|ui| {
+        let models = crate::names::count(w.things, "модель", "модели", "моделей");
+        // a right-to-left layout on its own would take all the height left in the window
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y + 4.0);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if mark_btn(ui, "Показать", &format!("{at}:ws_show")).on_hover_text("Выбрать эти вещи на карте и навести на них камеру").clicked() {
+                if let Some(a) = select_json(&w.ids) {
+                    actions.push(a);
+                }
+                push(actions, json!({"cmd": "focus"}));
+            }
             if w.packed {
                 let b = mark_btn(ui, "Не вкладывать", &format!("{at}:ws_unpack")).on_hover_text("Модели останутся в аддонах; игрокам без них они будут ошибкой. Отменить — Ctrl+Z");
                 if b.clicked() {
                     push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": false}));
                 }
             } else if asking {
-                if mark_btn(ui, "Да, вложить", &format!("{at}:ws_yes")).on_hover_text("Отменить — Ctrl+Z").clicked() {
-                    push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": true}));
+                if mark_btn(ui, "Отмена", &format!("{at}:ws_no")).clicked() {
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
-                if mark_btn(ui, "Отмена", &format!("{at}:ws_no")).clicked() {
+                if mark_btn(ui, "Да, вложить", &format!("{at}:ws_yes")).on_hover_text("Отменить — Ctrl+Z").clicked() {
+                    push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": true}));
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
             } else if mark_btn(ui, "Вложить в карту", &format!("{at}:ws_pack")).on_hover_text(format!("Положить эти модели с материалами внутрь файла карты: {size}")).clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(ask, true));
             }
-            if mark_btn(ui, "Показать на карте", &format!("{at}:ws_show")).on_hover_text("Выбрать эти вещи и навести на них камеру").clicked() {
-                if let Some(a) = select_json(&w.ids) {
-                    actions.push(a);
+            let text = if w.packed {
+                egui::RichText::new(format!("{models} вложатся, {}", content::mb(w.bytes))).color(theme::AXIS[1])
+            } else if asking {
+                egui::RichText::new(format!("Карта станет больше на {}", content::mb(w.bytes))).color(theme::TEXT)
+            } else {
+                egui::RichText::new(format!("{models} из аддонов")).color(theme::WARN)
+            };
+            let r = ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate())).inner;
+            let r = r.on_hover_ui(|ui| {
+                ui.label(&line);
+                if asking {
+                    ui.label(format!("Внутрь карты лягут {size}; аддоны игрокам не понадобятся."));
                 }
-                push(actions, json!({"cmd": "focus"}));
-            }
+                const SHOWN: usize = 12;
+                for a in w.addons.iter().take(SHOWN) {
+                    ui.label(theme::dim(format!("«{}» — {}", a.title, crate::names::count(a.things, "модель", "модели", "моделей"))));
+                }
+                if w.addons.len() > SHOWN {
+                    ui.label(theme::faint(format!("и ещё {}", crate::names::count(w.addons.len() - SHOWN, "пакет", "пакета", "пакетов"))));
+                }
+            });
+            theme::mark(ui.ctx(), format!("{at}:ws_line"), r.rect);
         });
     });
 }
-
 fn push(actions: &mut Actions, v: serde_json::Value) {
     match serde_json::from_value::<Action>(v.clone()) {
         Ok(a) => actions.push(a),

@@ -120,7 +120,7 @@ pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &C
             continue;
         }
         placed.push(r);
-        painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(20, 21, 24, 200));
+        theme::over_view_box(&painter, r, 4.0);
         painter.galley(r.min + egui::vec2(5.0, 2.0), g, col);
     }
     *crate::foreign::DRAWN.lock().unwrap() = (lines, placed.len());

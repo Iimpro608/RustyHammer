@@ -342,7 +342,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     let mut drawn = 0;
     let mut dots = 0;
     let drag_off = match (&v.drag, resp.interact_pointer_pos()) {
-        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s)),
+        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, false)),
         _ => None,
     };
     let moving: std::collections::HashSet<u64> = match &v.drag {
@@ -443,7 +443,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     {
         let v = &u.extra.ortho.v[ai];
         let live = match (&v.drag, resp.interact_pointer_pos()) {
-            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s))),
+            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, true))),
             (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
                 let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
                 Some(Live::Side(*id, *k, *out, snap_to(cx, at + d) - at))
@@ -525,13 +525,13 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         let v = &u.extra.ortho.v[ai];
         match (v.drag.as_ref(), end) {
             (Some(Drag::Move { start, ids }), Some(p)) => {
-                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s);
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, false);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     cx.actions.push(Action::Move { ids: Some(ids.clone()), delta: Some(a.lift(off.0, off.1)), to: None });
                 }
             }
             (Some(Drag::Brushes { start }), Some(p)) => {
-                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s);
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, true);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     let d = a.lift(off.0, off.1);
                     cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "move".into(), delta: Some(d.map(|x| x as f64)), ..Default::default() }));
@@ -639,13 +639,14 @@ enum Live {
 
 /// A coordinate on the grid, or on whole units with snapping off.
 fn snap_to(cx: &Cx, x: f32) -> f32 {
-    let g = if cx.view.snap { cx.view.grid.max(1.0) } else { 1.0 };
+    let g = if cx.view.snap { cx.view.block_grid() } else { 1.0 };
     (x / g).round() * g
 }
 
-fn snap_off(cx: &Cx, h: f32, v: f32) -> (f32, f32) {
+/// An offset on the grid; blocks keep their own coarser step.
+fn snap_off(cx: &Cx, h: f32, v: f32, blocks: bool) -> (f32, f32) {
     if cx.view.snap {
-        let g = cx.view.grid.max(1.0);
+        let g = if blocks { cx.view.block_grid() } else { cx.view.grid.max(1.0) };
         ((h / g).round() * g, (v / g).round() * g)
     } else {
         (h.round(), v.round())

@@ -1745,7 +1745,7 @@ fn pivot_of(world: &World, grid: bool) -> [f64; 3] {
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
     let Some((lo, hi)) = b.bounds(&s.ids) else { return [0.0; 3] };
-    let step = if grid { world.resource::<ViewState>().grid.max(1.0) as f64 } else { 1.0 };
+    let step = if grid { world.resource::<ViewState>().block_grid() as f64 } else { 1.0 };
     let r = |v: f64| (v / step).round() * step;
     [r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()]
 }
@@ -2843,7 +2843,7 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
         return;
     }
     let view = world.resource::<ViewState>();
-    let (snap, grid) = (view.snap, view.grid.max(1.0) as f64);
+    let (snap, grid) = (view.snap, view.block_grid() as f64);
     // the ring only turns about the vertical: an f64 turn by the shown angle instead of the f32 quaternion,
     // whose noise would tilt the brushes by a hair
     let (axis, angle) = rot.to_axis_angle();

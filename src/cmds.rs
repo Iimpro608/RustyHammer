@@ -397,10 +397,7 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         }
         Cmd::GridSmaller | Cmd::GridBigger => {
             let g = world.resource::<editor::ViewState>().grid;
-            let steps = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
-            let i = steps.iter().position(|s| *s >= g).unwrap_or(4);
-            let j = if c == Cmd::GridSmaller { i.saturating_sub(1) } else { (i + 1).min(steps.len() - 1) };
-            Action::View { foliage: None, foliage_distance: None, snap: None, grid: Some(steps[j]), angle_snap: None }
+            Action::View { foliage: None, foliage_distance: None, snap: None, grid: Some(editor::grid_step(g, c == Cmd::GridBigger)), angle_snap: None }
         }
         Cmd::Snap => Action::View { foliage: None, foliage_distance: None, snap: Some(!world.resource::<editor::ViewState>().snap), grid: None, angle_snap: None },
         Cmd::FileOpen => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }),

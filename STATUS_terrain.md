@@ -504,3 +504,53 @@ Each was reproduced first; each check fails on the code before the fix.
   now asks for refining only where power-3 squares lie under the path. tnm stage 5: the view's centre is not the
   camera's axis (the panel covers the right), so look_down's second hover 200 px right of the centre landed in
   the hole the camera looks down at; it now tries the other side too. tnm and tsn wf ALL OK at 1.0 and 1.5.
+## «Канава» led by the mouse; brush ring readable on any ground; hold cap from a low camera (2026-12-01)
+
+- «Канава» (`src/shapes.rs`): press and drag, the ditch follows the cursor; release digs it. The drag's points
+  (kept every quarter of the ditch's width) are rounded twice (Chaikin, ends kept); each vertex is lowered once by
+  the stamp's own cross-section at its distance to the nearest part of the line, so bends are round, the ends
+  round, and a crossing or a leg that comes back is never deeper than one depth. Width 0.6 r, depth 0.6 × height,
+  as the one-piece ditch (`ditch_dz` is shared with `stamp_dz`). Distance lookups go through `Near` (runs of 32
+  segments with boxes), so a long thin ditch does not ask every segment for every vertex.
+  - A press without a drag (less than a quarter of the width) still sets one turned piece (R) as before.
+  - While held: an outline on the ground where it will be dug (edges inside the ditch are not drawn) and the
+    middle line, two-tone; the brush ring hides. Nothing is written until release.
+  - One undo step labelled «Штамп», like the clicked ditch: the castle lesson counts its steps by that label.
+  - Only the ditch is elongated among the stamps (hill is only slightly oval), so the others stay click-only.
+  - Card: «Зажмите кнопку и ведите мышь — канава пройдёт по следу…» when «Канава» is chosen; brush tip updated.
+  - Report `disp op:shapes`: `ditches`, `ditch_len`, `leading` (points while held).
+- Brush ring (`src/sculpt.rs`): a 2.5 px bright line over a 6 px dark band (two gizmo groups, the bright one
+  biased nearer), widths × window scale factor (gizmo widths are physical pixels). Inner ring dashed at full
+  colour instead of faint; the centre tick two-tone. `two_tone` is shared with the ditch preview.
+- Hold cap: rest and the hold anchor are judged by the cursor's ray, not by the ground point under it; from a low
+  camera the rising ground slid that point along the ray, which read as movement (pass rate, uncounted) and could
+  reset the anchor. t2's 10 s stationary press: +62.6 before, +45.1 (1.0) / +45.4 (1.5) after.
+- Checks:
+  - `t10d.py` (new): L drag that comes back over its second leg on Вдовье поле. Preview while held, nothing
+    written; one undo step; 31 vertices on the legs within 2.44 of the cross-section (depth 94); deepest 93.92;
+    corner dug; ground away unchanged (1624 vertices, 0.000); one Ctrl+Z byte for byte; redo; reopen stands on the
+    ditch. ALL OK at 1.0 and 1.5.
+  - `tring.py` (new): fresh grass, rock, snow (and mud) maps; top and low views; ring vs no-ring shots, luminance
+    change along 72 rays, worst tenth. Old build (be981c0) at 1.0: rock 13/9, snow 45/17, grass 69/42 (outer/
+    inner). Now: rock 84–91/58–71, snow 111/87, grass 74–80/61–70, mud 110–118/95–106 at 1.0, 1.25, 1.5. ALL OK.
+  - Regression at 1.0 and 1.5: t2, t7s, tpa, tnm, trp, t8p, tsn new all OK; none assumed click-only behaviour
+    (t7s and the castle lesson click the ditch, which still sets one piece). cargo test 196.
+  - Not run: ux_lesson_castle (taps the ditch; same click path as t7s), rt_paint/vbsp cut of a led ditch
+    (it writes through the same `write_as` as the stamp).
+
+### Follow-up: interrupted ditch drags; hold cap with the view moving (2026-12-01)
+
+- `shapes::guard_lead` (PreUpdate, after input): right button or Esc during a drag drops it (nothing written,
+  preview gone, «Канава отменена — ничего не выкопано» by the cursor) and is consumed, so Esc does not close the
+  tool and the right press does not open the menu. Leaving the tool or the ditch, the window losing focus,
+  another map (Terrain re-added) or a release the tool did not see drop it too: a path is never dug later than the
+  release that ended it. While drawing, a label by the cursor: «Отпустите — выкопать · ПКМ или Esc — отмена»;
+  the card says it too. Report `ditch_dropped`.
+- Release over the panel: what was drawn over the map is dug at that release. The user drew it and let go on
+  purpose; the panel only happened to be under the hand.
+- Hold cap: what a shaping brush adds near its anchor (within r/4) now counts whether the brush rests or moves,
+  so a cursor or a view jiggled in place cannot pass the cap; strokes re-anchor every r/4 (≤ 18 units at 35),
+  so ordinary strokes are not capped. Moving the view far moves the brush to new ground: a new allowance there.
+- Checks: `t10d` adds Esc, right button, tool switch (Q) mid-drag + click elsewhere, release over the panel:
+  26/26 at 1.0 and 1.5. `t2h.py` (new): left held, cursor still, right held with W/S tapped for 4 s: +46.4
+  (1.0) / +46.5 (1.5), cap 48; base build be981c0 +69.4. t2 (+45.2), t7s, tsn new, tpa, t8p ALL OK at 1.0 and 1.5.

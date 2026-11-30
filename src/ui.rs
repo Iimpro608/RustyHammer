@@ -93,7 +93,7 @@ impl Tool {
         match self {
             Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
             Tool::Move => ("Переместить", "тяните стрелки; Shift — копия"),
-            Tool::Rotate => ("Повернуть", "тяните кольца"),
+            Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Esc — хватит"),
             Tool::Light => ("Свет", "щелчок ставит источник, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
@@ -611,7 +611,7 @@ pub(crate) fn cam_control(
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
         if matches!(ui.tool, Tool::Place(_)) && !looking {
-            let step = if view.angle_snap > 0.0 { view.angle_snap } else { 15.0 };
+            let step = view.place_turn_step();
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
         } else if ui.tool == Tool::Foliage && !looking {
             ui.foliage.radius = (ui.foliage.radius * 1.15f32.powf(notches)).clamp(16.0, 4096.0);
@@ -787,7 +787,7 @@ fn hotkeys(
         }
     }
     if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
-        let step = if view.angle_snap > 0.0 { view.angle_snap } else { 15.0 };
+        let step = view.place_turn_step();
         if jp(KeyCode::KeyZ) {
             ui.place_yaw = (ui.place_yaw - step).rem_euclid(360.0);
             return;
@@ -1202,7 +1202,7 @@ pub fn clip_point(p: Vec3, grid: f32) -> [f64; 3] {
 /// top seen from above, their middle seen from below it. With nothing selected, or a ray along that plane,
 /// the ground under the cursor.
 fn clip_line(world: &World, r0: Ray3d, r1: Ray3d, ground: Option<Vec3>) -> Option<([f64; 3], [f64; 3])> {
-    let grid = world.resource::<ViewState>().grid;
+    let grid = world.resource::<ViewState>().block_grid();
     let sel = !world.resource::<crate::brushes::BrushSel>().ids.is_empty();
     let level = sel.then(|| {
         let v = world.resource::<crate::brushes::BrushView>();
@@ -1476,7 +1476,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 u.block = at;
                 u.block_level = level;
             }
-            let grid = world.resource::<ViewState>().grid;
+            let grid = world.resource::<ViewState>().block_grid();
             let (start, height, on_brush) = {
                 let u = world.resource::<UiState>();
                 (u.block, u.block_height, u.block_level)
@@ -1546,7 +1546,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     return;
                 }
                 let Some((a, b)) = line else { return };
-                let grid = world.resource::<ViewState>().grid;
+                let grid = world.resource::<ViewState>().block_grid();
                 if (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0 {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Резать: линия короче клетки сетки ({grid} ед.)"));
                     return;
@@ -2378,7 +2378,7 @@ fn ui_system(
                 });
                 ui.horizontal(|ui| {
                     ui.label(kb("угол"));
-                    for a in [5.0, 15.0, 45.0, 90.0] {
+                    for a in [1.0, 5.0, 15.0, 45.0, 90.0] {
                         if ui.selectable_label(view.angle_snap == a, format!("{a}°")).clicked() {
                             actions.push(Action::View { foliage: None, foliage_distance: None, snap: None, grid: None, angle_snap: Some(a) });
                         }
@@ -2416,7 +2416,9 @@ fn ui_system(
                 if r.clicked() {
                     c = Some(Cmd::Help);
                 }
-                if theme::icon_button(ui, set, Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true).clicked() {
+                let g = theme::icon_button(ui, set, Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true);
+                theme::mark(ui.ctx(), "top:settings", g.rect);
+                if g.clicked() {
                     c = Some(Cmd::Settings);
                 }
                 if simple {
@@ -2511,7 +2513,7 @@ fn ui_system(
             } else if explain.note.is_none() {
                 let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
                 ui.label(egui::RichText::new(name).size(12.5));
-                let smart = extra::hint(u, sel.ids.len(), finder.active(), &settings);
+                let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings));
                 ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2578,10 +2580,12 @@ fn ui_system(
             egui::ScrollArea::vertical().id_salt("strip_tools").max_height(tools_h).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let (label, tip) = if simple {
-                    ("Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — по сетке"))
+                    ("Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — без привязки"))
                 } else {
                     ("Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"))
                 };
+                let before = ui.cursor().min;
+                u.extra.marks.insert("tile:select", egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
                 if theme::tool_tile_sized(ui, set, if simple { Icon::Move } else { Icon::Select }, label, &tip, t == Tool::Select, true, h) {
                     pick = Some(Tool::Select);
                 }
@@ -2659,8 +2663,22 @@ fn ui_system(
     {
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
-        toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
+        let row = toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
         u.extra.cmds.extend(run);
+        // the step of moving and turning, under the tool row; with «Двигать» only once something is picked
+        let steps = match u.tool {
+            Tool::Move | Tool::Rotate => true,
+            Tool::Select => has_sel || brush_count > 0,
+            _ => false,
+        };
+        if steps && ready {
+            let top = row.map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
+            let mut out = Vec::new();
+            toolgroups::step_strip(&ctx, egui::pos2(tools_r.response.rect.right() + 4.0, top), u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
+            for a in out {
+                actions.push(a);
+            }
+        }
     }
 
     // right panel
@@ -2732,7 +2750,7 @@ fn ui_system(
             ctx.request_repaint();
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
             egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, view_rect.bottom() - 18.0)).show(&ctx, |ui| {
-                egui::Frame::new().fill(theme::SURFACE.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     let r = ui.label(egui::RichText::new(m).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
                     theme::mark(ui.ctx(), "toast", r.rect);
                 });
@@ -2762,7 +2780,7 @@ fn ui_system(
                         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "measure".into()));
                         let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(255, 240, 150));
                         let rr = egui::Rect::from_center_size(egui::pos2(sp.x / zoom, sp.y / zoom - 18.0), g.size() + egui::vec2(12.0, 8.0));
-                        painter.rect_filled(rr, 4.0, egui::Color32::from_black_alpha(170));
+                        theme::over_view_box(&painter, rr, 4.0);
                         painter.galley(rr.min + egui::vec2(6.0, 4.0), g, egui::Color32::WHITE);
                     }
                 }
@@ -2781,7 +2799,7 @@ fn ui_system(
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "block_size".into()));
                 let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(190, 230, 255));
                 let rr = egui::Rect::from_center_size(egui::pos2(sp.x / zoom, sp.y / zoom - 30.0), g.size() + egui::vec2(12.0, 8.0));
-                painter.rect_filled(rr, 4.0, egui::Color32::from_black_alpha(170));
+                theme::over_view_box(&painter, rr, 4.0);
                 painter.galley(rr.min + egui::vec2(6.0, 4.0), g, egui::Color32::WHITE);
                 theme::mark(&ctx, "block:size", rr);
             }

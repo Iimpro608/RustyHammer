@@ -1003,9 +1003,10 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 }
             }
         });
-        ui.label(theme::faint(
+        let intro = ui.label(theme::faint(
             "«оценка сейчас» — по документу: сущности, модели, блоки и рельеф считаются почти точно; плоскости, вершины и грани — грубо, пропорционально сторонам блоков; швы, листья и свет — только после сборки.",
         ));
+        theme::mark(ui.ctx(), "limits:intro", intro.rect);
         if let (Some(n), Some(s)) = (st.scan.as_ref(), st.base()) {
             let d = |a: usize, b: usize| a as i64 - b as i64;
             let parts: Vec<String> = [
@@ -1047,11 +1048,12 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
         theme::rule(ui);
         let mut sorted: Vec<&Row> = rows.iter().filter(|r| !st.only_bad || r.level != Level::Ok).collect();
         sorted.sort_by(|a, b| b.level.cmp(&a.level).then(b.pct().unwrap_or(-1.0).total_cmp(&a.pct().unwrap_or(-1.0))));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let sa = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for r in sorted {
                 row_ui(ui, &mut st, &mut actions, r);
             }
         });
+        theme::mark(ui.ctx(), "limits:scroll", sa.inner_rect);
     });
     st.open = open;
     Ok(())
@@ -1079,7 +1081,8 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
             st.expanded = if open { None } else { Some(d.id) };
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0));
+            let s = ui.label(egui::RichText::new(r.level.ru()).color(r.level.color()).size(12.0));
+            theme::mark(ui.ctx(), format!("limits:status:{}", d.id), s.rect);
         });
     });
     let frac = match (r.last.or(r.est), d.limit) {

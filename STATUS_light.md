@@ -1,3 +1,25 @@
+# Branch light: status on 2026-11-30 (paused for the folder move)
+
+## Done and committed (327c074, b4ac5c7)
+- Baked view: static props without VHV lit as plain per-vertex float light (no LDR lightmap toe). Against
+  the 11-29 game frames: hamlet_house_in worst cell 5.9 -> 3.0, mill 1.23 -> 1.18, other points within 0.98–1.10.
+  The house box is still faintly lit in the editor and near black in the game: cause not found.
+- Lamp-shadow auto-cut (lit.rs): note hidden while a cut is on trial; a timed-out trial waits 30 s like a failed one.
+- Light tool for new maps: 4 kinds with pictures (lamp.rs), brightness/warmth/reach sliders, one click puts the
+  lamp and switches to «Как в игре (быстро)»; window light is a spot into the room. «Проверка света» says why each
+  dark place is dark, «Осветить» puts a lamp there. Check `scripts/checks/lamp_newmap.py` passes at 1.0 and 1.5.
+
+## Not committed: foliage fallback (stash «foliage fallback», copy in scratchpad lit2/foliage_fallback.patch)
+`foliage::refresh_presets`: a set with nothing on the map takes models from the catalogue (kind tag, static, not
+banned, natural, size by largest box side, one pack per set). NOT COMPILED. Team-lead's newer order: map ->
+catalogue -> stock HL2/GMod foliage, never a grey preset without a reason line and a fix button; check
+`scripts/checks/foliage_newmap.py` (not run yet), plus undo byte-exact and draft build exit 0.
+
+## Perf, fast light «высокое» (measured, window visible, focused, not occluded; scripts/checks/perf_light.py)
+- Places with 3 shadowed lamps (auto-cut 12 -> 3): 45–56 fps, p50 18–21 ms; same places «без теней» 195–223 fps.
+- GPU main opaque pass 0.2–2.75 ms; shadow passes are not in Bevy's GPU timings. CPU summed over cores
+  goes 9–10 -> 28–35 ms per frame: the cost looks CPU-side, per shadow view (6 per lamp). Not proven: a
+  `--features trace` profile build was stopped by the pause. Next: profile, then cache static lamp shadow maps.
 # Branch light: status on 2026-11-29 (evening)
 
 `light` is merged into `main` (d314892); this branch continues from `main`.

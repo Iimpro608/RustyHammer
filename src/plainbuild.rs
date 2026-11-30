@@ -255,7 +255,50 @@ pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String
 
 fn fatal(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    (l.contains("leaked") || l.contains("error") || l.contains("exceeded")) && !l.contains("warning") && !l.contains("culling")
+    (l.contains("leaked") || l.contains("error") || l.contains("exceeded") || l.contains("too many")) && !l.contains("warning") && !l.contains("culling") && !l.contains("deleted.")
+}
+
+/// Compiler messages in plain words: a piece of the line (lowercase) and what it means and what to do. `{}` is
+/// the name the line carries, where there is one. The first that matches wins, so the specific ones go first.
+const SAID: &[(&str, &str)] = &[
+    (
+        "too many brushes in one leaf",
+        "В одном месте карты слишком много блоков, сложенных друг в друга: сборка не может их разобрать. Так бывает, когда сотни мелких блоков стоят в одной комнате или всё накрыто одним огромным блоком. Сделайте мелкие блоки деталями (выделить → «Блоки в сущность (func_detail)», Ctrl+T) или уберите лишнее, затем соберите снова.",
+    ),
+    (
+        "must be used on a dynamic entity",
+        "Модель {} не может стоять неподвижной вещью (prop_static): она сделана для физики. Сборка её выбросила — поставьте её как физическую (prop_physics) или динамическую (prop_dynamic).",
+    ),
+    ("error loading studio model", "Нет модели {}: её файла нет ни в игре, ни в подключённом содержимом. Сборка её выбросила — поставьте другую модель или добавьте её файлы."),
+    ("texture axis perpendicular", "У стороны блока сбита раскладка текстуры. Выделите блок и заново примените материал."),
+    ("has no sides", "В карте есть пустой блок без сторон — его не собрать. Удалите его: номер блока — в строке журнала."),
+    ("plane with no normal", "В карте есть испорченный блок (сторона без направления). Удалите его и нарисуйте заново."),
+    ("invalid plane", "В карте есть испорченный блок (неверная сторона). Удалите его и нарисуйте заново."),
+    ("max_map_", "Карта упёрлась в предел движка ({}). Откройте «Лимиты движка» — там видно, что его ест и как освободить."),
+    ("exceeded", "Карта упёрлась в предел движка ({}). Откройте «Лимиты движка» — там видно, что его ест и как освободить."),
+    ("out of memory", "Программе сборки не хватило памяти. Закройте лишние программы или соберите «Область» вместо всей карты."),
+    ("couldn't open", "Программа сборки не смогла открыть файл: {}. Проверьте, что карта сохранена и папка сборки доступна."),
+    ("error opening", "Программа сборки не смогла открыть файл: {}. Проверьте, что карта сохранена и папка сборки доступна."),
+    ("no entities in open", "В карте нет ни одной точки появления игрока внутри — сборке не от чего отсчитать, что внутри карты. Поставьте точку появления (info_player_start) внутри."),
+];
+
+/// The name a compiler line carries: the first quoted word, else what follows the last colon.
+fn named(line: &str) -> String {
+    let q: Vec<&str> = line.split('"').collect();
+    if q.len() >= 3 && !q[1].trim().is_empty() {
+        return q[1].trim().to_string();
+    }
+    if let Some(m) = line.split_whitespace().find(|w| w.to_ascii_lowercase().ends_with(".mdl")) {
+        return m.trim_matches(|c: char| c == '(' || c == ')' || c == ',').to_string();
+    }
+    line.rsplit(':').next().unwrap_or(line).trim().to_string()
+}
+
+/// The plain sentence for a compiler line, when it is one we know.
+pub fn say_line(line: &str) -> Option<String> {
+    let l = line.to_ascii_lowercase();
+    let (_, ru) = SAID.iter().find(|(k, _)| l.contains(k))?;
+    Some(if ru.contains("{}") { ru.replace("{}", &format!("«{}»", named(line))) } else { ru.to_string() })
 }
 
 /// Runs one compiler, its log beside the map, progress from its 0...1...2 dots.
@@ -326,12 +369,14 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
         e["ru"] = json!(format!(
             "Программа сборки из игры не принимает небо «{sky}». Укажите vbsp++ в «Настройки сборки» или выберите другое небо в окне «Мир»."
         ));
+    } else if let Some(ru) = lines.iter().rev().filter(|l| fatal(l)).find_map(|l| say_line(l)).or_else(|| say_line(&first)) {
+        e["ru"] = json!(ru);
     } else if first.contains("material") || first.contains("Material") {
         e["ru"] = json!(format!("Нет материала: {first}"));
     } else if !first.is_empty() {
-        e["ru"] = json!(format!("{stage} остановился с ошибкой."));
+        e["ru"] = json!(format!("Сборка {} остановилась на строке «{first}». Эту ошибку редактор пока не объясняет — откройте журнал сборки; если карта открыта из другого редактора, сначала проверьте её там.", stage_word(stage)));
     } else {
-        e["ru"] = json!(format!("{stage} завершился с ошибкой — подробности в журнале."));
+        e["ru"] = json!(format!("Сборка {} завершилась с ошибкой, не сказав почему. Откройте журнал сборки — последние строки покажут, где она остановилась.", stage_word(stage)));
     }
     e
 }
@@ -889,6 +934,21 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
                     s.error = Some(explain(stage, &lines, base));
                     return if code == 0 { 1 } else { code };
                 }
+                // what the compiler threw away and went on: said in words, a few of each
+                let mut said: Vec<String> = Vec::new();
+                for l in &lines {
+                    if let Some(ru) = say_line(l).filter(|r| !said.contains(r)) {
+                        said.push(ru);
+                    }
+                }
+                let more = said.len().saturating_sub(5);
+                for ru in said.into_iter().take(5) {
+                    s.lines.push(format!("внимание: {ru}"));
+                    s.notes.push(ru);
+                }
+                if more > 0 {
+                    s.lines.push(format!("и ещё {more} таких предупреждений — в журнале"));
+                }
                 s.done.insert(stage.to_string(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             }
         }
@@ -1098,6 +1158,19 @@ mod tests {
     fn proj(output: &str) -> Located {
         let proj = Project { output: output.into(), ..Default::default() };
         Located { file: PathBuf::from("C:/maps/castle/castle.rhproj"), kind: Kind::Found, exists: false, proj }
+    }
+
+    #[test]
+    fn compiler_lines_in_words() {
+        let r = say_line("Too many brushes in one leaf, max = 65536").unwrap();
+        assert!(r.contains("слишком много блоков"), "{r}");
+        let r = say_line("Error! prop_static using model \"models/props_c17/oildrum001_explosive.mdl\", which must be used on a dynamic entity (i.e. prop_physics). Deleted.").unwrap();
+        assert!(r.contains("«models/props_c17/oildrum001_explosive.mdl»"), "{r}");
+        assert!(!fatal("Error! prop_static using model \"m.mdl\", which must be used on a dynamic entity (i.e. prop_physics). Deleted."));
+        assert!(fatal("Too many brushes in one leaf, max = 65536"));
+        let e = explain("vbsp", &["Processing areas...".into(), "Too many brushes in one leaf, max = 65536".into()], Path::new("C:/none/x"));
+        assert!(e["ru"].as_str().unwrap().contains("слишком много блоков"));
+        assert!(say_line("Processing areas...").is_none());
     }
 
     #[test]

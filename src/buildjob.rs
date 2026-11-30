@@ -630,7 +630,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut close_for_settings = false;
     let work = crate::ui::theme::work_rect();
     // the title bar and the «Собрать» row stay on screen; what is between them scrolls when it does not fit
-    let body_max = (work.height() - 120.0).max(160.0);
+    let body_max = (work.height() - if crate::content::workshop_report().things > 0 { 170.0 } else { 120.0 }).max(160.0);
     let mut missing: Vec<String> = Vec::new();
     let mut over: Vec<String> = Vec::new();
     egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
@@ -745,7 +745,6 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             let r = ui.label(theme::dim(l)).on_hover_text("Модели, материалы и звуки из папки проекта, которые стоят на карте: они упакуются в файл карты");
             theme::mark(ui.ctx(), "build:own", r.rect);
         }
-        crate::ui::resources::workshop_block(ui, actions, "build");
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
@@ -760,6 +759,9 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             ui.label(theme::faint("Несохранённые правки сначала запишутся в рабочую копию."));
         }
         });
+        // outside the scrolled part: the choice it offers is made right before «Собрать»
+        ui.add_space(4.0);
+        crate::ui::resources::workshop_block(ui, actions, "build");
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };

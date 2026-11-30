@@ -383,7 +383,7 @@ pub fn card_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id:
         let r = ui.add(egui::Slider::new(&mut yaw, 0.0..=355.0).step_by(5.0).suffix("°").text("Смотрит"));
         theme::mark(ui.ctx(), "thing:spawn:yaw", r.rect);
         if committed(&r) {
-            actions.push(Action::Transform { items: vec![TfItem { id, origin: None, angles: Some([a[0], yaw, a[2]]), scale: None }] });
+            actions.push(Action::Transform { items: vec![TfItem { id, origin: None, angles: Some([a[0], yaw, a[2]]), scale: None }], notice: None });
         }
         return true;
     }

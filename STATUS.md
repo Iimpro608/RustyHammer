@@ -1,5 +1,18 @@
 # wfedit: status on 2026-11-30
 
+## State at 04:30 on 11-30 (wf-rust, stage 6c)
+
+**Done, on main (a607f49, merge of integration 133297e):**
+- The 6c brush tools «Блок», «Вершины», «Резать» are tiles of the «Строить» row (`src/ui/toolgroups.rs`, group:build → its «…»).
+- Hand edits of a «Строить» part: vertex, clip, hollow, «В мир» / «В сущность», corner and face moves call `brushes::apply_hand_edit` → `release_parts`: the part drops `rh_part` and stays as a plain func_detail in the same undo step; Ctrl+Z gives it back to «Строить». The rh_leaf props of a released part are left as they are.
+- review-23 fixes merged earlier (#23 patched BVH, #21 thumbnails, #11b outside writer); `edits.py` RecordLock (#11, real file, still there after wf-merge's 03:25 chain).
+- Checks on the merged build (sandbox sbq, port 27737): reclock, s6c1, s6c3, s6c4, s6c5, s6c6 pass; earlier on the same merge review1, brush_rt, carry, ent18, cx11b, cx23, cx21t, s6c2 pass. cargo test: 100 pass.
+- run_checks.py runs the OWN checks from `scratchpad/<name>.py`, not from the repo: copy a changed script there before a run.
+
+**In progress:** s6c7 (built wall → «В сущность» from the card) passes every step except the notice: the part is released, one undo step «Браши в func_detail», owners func_detail, Ctrl+Z brings the wall back; but the message «Постройка стала обычными брашами…» does not show — toast/status say only «Готово».
+
+**Exact next step:** in `src/actions.rs` `finish()` the `v["notice"]` from `with_release` is set as last_ui, but the card button path for «В сущность» goes through the UI command (cmds.rs `TieEntity`), not the port action, so the notice never reaches the toast. Show the notice in that path (or have `apply_hand_edit` push it to the toast itself), rebuild, run `run_checks.py s6c7`, then hand main to wf-merge. Not yet told wf-house that hand edits release a part.
+
 ## Installed build
 
 Rusty Hammer 0.9.0 in `tools/map-editor/RustyHammer/versions/0.9.0-20261130-012045` (`current.txt` points there; the two previous versions are kept), built from `main` at a16c90b: everything merged so far (terrain items 1 and 2, light, ux, app, 6c «Блок» and face grips) plus the review fixes listed below. `target/release/` holds the same build as `rusty-hammer.exe` and `wfedit.exe`.

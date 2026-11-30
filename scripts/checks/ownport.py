@@ -154,11 +154,75 @@ class gpu:
         self.slot.release()
 
 
-def start(popen, tag=''):
-    """popen() -> Popen of an editor, started only once a GPU slot is ours; the slot follows that process."""
+# Copies an editor leaves when it is killed (*.crash.vmf/.delta, *.autosave.vmf) make the next editor on the same
+# sandbox open with «Несохранённая работа» over everything, and the check's clicks land on that window. Copies
+# older than this check's start came from an earlier check and are removed before an editor starts; copies made
+# by this check's own editors stay, so a check that kills an editor and expects the offer still gets it.
+CHECK_T0 = time.time()
+STALE = ('.crash.vmf', '.crash.delta', '.autosave.vmf')
+
+
+def autosave_dir(env):
+    """Where an editor started with env keeps its copies (WF_AUTOSAVE_DIR, else data dir/autosave)."""
+    if env.get('WF_AUTOSAVE_DIR'):
+        return env['WF_AUTOSAVE_DIR']
+    if env.get('WF_DATA_DIR'):
+        return os.path.join(env['WF_DATA_DIR'], 'autosave')
+    if env.get('LOCALAPPDATA'):
+        return os.path.join(env['LOCALAPPDATA'], 'RustyHammer', 'autosave')
+    return None
+
+
+def _owners(d):
+    real = os.path.join(os.environ.get('USERPROFILE') or os.path.expanduser('~'), 'AppData', 'Local')
+    d = os.path.normcase(os.path.abspath(d))
+    return any(d.startswith(os.path.normcase(os.path.join(real, n))) for n in ('RustyHammer', 'wfedit'))
+
+
+def clear_stale(env, since=None):
+    """Removes copies older than since (default: this check's start) from the sandbox's autosave folder."""
+    if env.get('WF_KEEP_AUTOSAVE') == '1':
+        return []
+    d = autosave_dir(env)
+    if not d or not os.path.isdir(d) or _owners(d):
+        return []
+    since = CHECK_T0 if since is None else since
+    gone = []
+    for n in os.listdir(d):
+        p = os.path.join(d, n)
+        try:
+            if n.endswith(STALE) and os.path.getmtime(p) < since:
+                os.remove(p)
+                gone.append(n)
+        except OSError:
+            pass
+    if gone:
+        print(f'  removed {len(gone)} copies left by an earlier check in {d}: {", ".join(gone)}', flush=True)
+    return gone
+
+
+def _env_of(popen):
+    """Runs popen() and returns (proc, env it was given); stale copies are cleared just before the real start."""
+    import subprocess
+    real = subprocess.Popen
+
+    def spy(*a, **kw):
+        clear_stale(kw.get('env') or os.environ)
+        return real(*a, **kw)
+
+    subprocess.Popen = spy
+    try:
+        return popen()
+    finally:
+        subprocess.Popen = real
+
+
+def start(popen, tag='', keep_autosave=False):
+    """popen() -> Popen of an editor, started only once a GPU slot is ours; the slot follows that process.
+    Unless keep_autosave, copies left in the sandbox's autosave folder by an earlier check go first."""
     slot = take(tag)
     try:
-        proc = popen()
+        proc = popen() if keep_autosave else _env_of(popen)
     except BaseException:
         slot.release()
         raise
@@ -222,12 +286,12 @@ def wait(proc, port, err, timeout=180):
         time.sleep(0.2)
 
 
-def launch(spawn, pick, err, tries=3, timeout=180):
+def launch(spawn, pick, err, tries=3, timeout=180, keep_autosave=False):
     """spawn(port) -> Popen writing stderr to err; pick() -> a port. Retries on another port while the chosen one is taken."""
     last = None
     for _ in range(tries):
         port = pick()
-        proc = start(lambda: spawn(port), f'port {port}')
+        proc = start(lambda: spawn(port), f'port {port}', keep_autosave)
         try:
             wait(proc, port, err, timeout)
             return proc, port
@@ -239,15 +303,18 @@ def launch(spawn, pick, err, tries=3, timeout=180):
 
 
 def _cli(argv):
-    """start --err E --out O [--tag T] -- exe args...: an editor in a GPU slot for a shell launcher; prints its pid."""
+    """start --err E --out O [--tag T] [--keep-autosave] -- exe args...: an editor in a GPU slot for a shell
+    launcher; prints its pid."""
     import subprocess
     if not argv or argv[0] != 'start' or '--' not in argv:
-        sys.exit('usage: ownport.py start --err FILE --out FILE [--tag T] -- exe args...')
+        sys.exit('usage: ownport.py start --err FILE --out FILE [--tag T] [--keep-autosave] -- exe args...')
     i = argv.index('--')
     opts, cmd = argv[1:i], argv[i + 1:]
+    keep = '--keep-autosave' in opts
+    opts = [x for x in opts if x != '--keep-autosave']
     o = dict(zip(opts[::2], opts[1::2]))
     proc = start(lambda: subprocess.Popen(cmd, stdout=open(o['--out'], 'w'), stderr=open(o['--err'], 'w'),
-                                          creationflags=0x4000 | 0x200), o.get('--tag', cmd[0]))  # below normal, own group
+                                          creationflags=0x4000 | 0x200), o.get('--tag', cmd[0]), keep)  # below normal, own group
     print(proc.pid, flush=True)
 
 

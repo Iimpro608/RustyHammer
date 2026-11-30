@@ -2197,7 +2197,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         (u.level, u.draw.clone(), u.kind)
     };
     let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
-    let grid = world.resource::<ViewState>().grid as f64;
+    let grid = world.resource::<ViewState>().block_grid() as f64;
     let use_grid = world.resource::<ViewState>().snap;
     let hit = match (ray, over_ui) {
         (Some((_, r)), false) => raw_point(world, &r, level),

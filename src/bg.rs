@@ -1,5 +1,7 @@
-//! Background work stays out of the owner's way: helper threads and the rayon pool run below normal
-//! priority on all cores but two, child processes (Python, compilers) start below normal.
+//! Background work stays out of the owner's way: helper threads nobody waits on (thumbnails, bake, sky cover,
+//! crash copy) run below normal priority, child processes (Python, compilers) start below normal. The map
+//! loader and the global rayon pool (loading, terrain strokes, brush keys) run at normal priority on all
+//! cores but two: the owner is waiting for them.
 
 use std::thread::JoinHandle;
 
@@ -37,9 +39,24 @@ where
     })
 }
 
+/// `std::thread::spawn` at normal priority, for work the owner waits on.
+pub fn spawn_waited<F, T>(f: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::spawn(f)
+}
+
 /// The global rayon pool: loading, terrain, brush keys, catalogue work.
 pub fn init_pool() {
-    let _ = rayon::ThreadPoolBuilder::new().num_threads(workers()).start_handler(|_| lower()).build_global();
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(workers()).build_global();
+}
+
+/// A rayon pool below normal priority, for parallel work nobody waits on (bake, sky cover).
+pub fn low_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(workers()).thread_name(|i| format!("wfedit-low-{i}")).start_handler(|_| lower()).build().expect("low-priority pool"))
 }
 
 /// Creation flag for child processes; grandchildren (vbsp, vvis, vrad) inherit the class.

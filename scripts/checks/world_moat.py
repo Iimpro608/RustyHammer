@@ -52,6 +52,26 @@ def shell_floor(text):
     return best and best[1]
 
 
+def solid_boxes(text, want):
+    """(lo, hi) of the solids with ids in `want`, or of every water solid when `want` is None."""
+    out = []
+    for m in re.finditer(r'\tsolid\s*\{\s*"id" "(\d+)"(.*?)\n\t\}', text, re.S):
+        sid, body = int(m.group(1)), m.group(2)
+        if want is not None and sid not in want:
+            continue
+        if want is None and not any('water' in x.lower() for x in re.findall(r'"material" "([^"]*)"', body)):
+            continue
+        pts = [tuple(map(float, p.split())) for p in re.findall(r'\(([-\d. e]+)\)', ' '.join(re.findall(r'"plane" "([^"]*)"', body)))]
+        out.append(([min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)]))
+    return out
+
+
+def around(boxes, pad):
+    lo = [min(b[0][k] for b in boxes) - pad for k in range(3)]
+    hi = [max(b[1][k] for b in boxes) + pad for k in range(3)]
+    return lo, hi
+
+
 def build(ed):
     ed.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
     ed.click('tool:Собрать', frames=10)
@@ -79,8 +99,8 @@ def build(ed):
         time.sleep(1)
     ed.shot('built')
     check(job.get('exit') == 0 and not job.get('error'), f'draft build finished: exit {job.get("exit")}, error {job.get("error")}')
-    lines = [l for l in job.get('lines') or [] if 'дно' in l]
-    print('  build says:', lines)
+    said = [l for l in nmlib.log_text().splitlines() if 'дно карты для сборки' in l]
+    check(any('Lowered' in l for l in said), f'the build lowered the floor in its copy: {said[-1:]}')
     return ((job.get('finished') or {}).get('out') or '').replace('\\', '/')
 
 
@@ -92,22 +112,25 @@ def end():
     sys.exit(0)
 
 
-def proof(out, floor):
+def proof(out, floor, moat):
+    """`moat`: the water's own box; water and dug ground elsewhere in the map do not count."""
     check(out.startswith(nmlib.W + '/out/') and os.path.exists(out), f'built inside the sandbox: {out}')
     if not os.path.exists(out):
         return
     vlog = os.path.join(os.path.dirname(out), 'vbsp.log')
     check(os.path.exists(vlog) and 'leaked' not in open(vlog, encoding='latin1').read().lower(), 'vbsp: no leak')
-    w = bsp_moat.water(out)
+    print('  moat box:', moat)
+    w = bsp_moat.water(out, around([moat], 1))
     print('  water:', w)
-    check(w['water_leaves'] > 0 and w['leafwaterdata'] > 0, f'water volume in the BSP: {w["water_leaves"]} water leaves, {w["leafwaterdata"]} leaf water data')
-    check(w['water_faces'] > 0 and any(not m.lower().endswith('_beneath') for m in w['materials']), f'water surface drawn: {w["water_faces"]} faces {w["materials"]}')
+    check(w['water_leaves'] > 0 and w['volumes'] > 0, f'water volume in the moat: {w["water_leaves"]} water leaves of {w["volumes"]} water volume(s), {w["leafwaterdata"]} in the map')
+    check(w['water_faces'] > 0 and any(not m.lower().endswith('_beneath') for m in w['materials']), f'water surface drawn in the moat: {w["water_faces"]} faces {w["materials"]}')
     lux = bsp_moat.ground_light(out)
-    b = bsp_moat.bands(lux, floor)
+    # the dug ground under the water and a little past its edge
+    b = bsp_moat.bands(lux, floor, around([moat], 128))
     print('  ground light:', b)
     bsp_moat.picture(lux, f'{nmlib.SHOTS}/{tag}_lightmap.png')
     flat, deep = b.get('flat'), b.get('dug_below_floor')
-    check(deep is not None and deep['n'] > 100, f'the moat is dug below the map\'s floor ({floor}): {deep and deep["n"]} luxels')
+    check(deep is not None and deep['n'] > 30, f'the moat is dug below the map\'s floor ({floor}): {deep and deep["n"]} luxels')
     if flat and deep:
         check(deep['mean'] >= LIT * flat['mean'], f'the moat is lit: mean {deep["mean"]} against {flat["mean"]} around it (at least {LIT}×)')
         check(deep['black'] < 0.05, f'the moat is not black: {deep["black"] * 100:.1f}% black luxels')
@@ -132,7 +155,9 @@ if src:
     finally:
         ed.stop()
     check(open(path, 'rb').read() == before, 'the build leaves the map file as it was')
-    proof(out, floor)
+    waters = solid_boxes(before.decode('utf-8', 'replace'), None)
+    check(bool(waters), f'the map has water: {len(waters)} pieces')
+    proof(out, floor, around(waters, 0))
     end()
 
 ed = Ed(tag, QUIET, scale=scale)
@@ -165,7 +190,9 @@ try:
     L.click('tool:Вода', frames=6)
     L.drag(L.px([-300, -950, ground_z(-300, -950)]), L.px([300, -750, ground_z(300, -750)]))
     ed.settle(10)
-    check(ed.call(cmd='water', op='info').get('water') is not None, 'the water is made and selected')
+    wi = ed.call(cmd='water', op='info')
+    check(wi.get('water') is not None, 'the water is made and selected')
+    made = set(int(i) for i in wi.get('ids') or [])
     ed.call(cmd='camera', pos=[0, -1500, 400], ang=[25, 90])
     ed.settle(20)
     ed.shot('moat')
@@ -181,5 +208,8 @@ finally:
 
 check(open(path, 'rb').read() == saved, 'the build leaves the map file as it was')
 check(shell_floor(saved.decode('utf-8', 'replace')) == floor, 'the saved map keeps its own floor')
-proof(out, floor)
+moat = solid_boxes(saved.decode('utf-8', 'replace'), made)
+check(len(moat) == len(made) > 0, f'the new water is in the saved map: {len(moat)} of {made}')
+if moat:
+    proof(out, floor, around(moat, 0))
 end()

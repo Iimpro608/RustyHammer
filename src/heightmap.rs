@@ -34,6 +34,60 @@ pub struct Heights {
     pub h: usize,
     pub bits: u8,
     pub v: Vec<f32>,
+    /// White in map units, when the picture was saved by «Сохранить высоты в картинку…».
+    pub range: Option<f64>,
+}
+
+/// PNG text key that carries the height of white.
+const RANGE_KEY: &str = "RustyHammer height";
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A tEXt chunk put right after IHDR.
+fn with_text(png: &[u8], key: &str, value: &str) -> Option<Vec<u8>> {
+    if png.len() < 33 || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let mut body = b"tEXt".to_vec();
+    body.extend_from_slice(key.as_bytes());
+    body.push(0);
+    body.extend_from_slice(value.as_bytes());
+    let mut out = png[..33].to_vec();
+    out.extend_from_slice(&((body.len() - 4) as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+    out.extend_from_slice(&png[33..]);
+    Some(out)
+}
+
+fn text_of(png: &[u8], key: &str) -> Option<String> {
+    let mut pos = 8;
+    while pos + 12 <= png.len() {
+        let n = u32::from_be_bytes(png[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let body = png.get(pos + 8..pos + 8 + n)?;
+        if kind == b"tEXt" {
+            if let Some(z) = body.iter().position(|b| *b == 0) {
+                if &body[..z] == key.as_bytes() {
+                    return Some(String::from_utf8_lossy(&body[z + 1..]).into_owned());
+                }
+            }
+        }
+        if kind == b"IDAT" {
+            return None;
+        }
+        pos += 12 + n;
+    }
+    None
 }
 
 impl Heights {
@@ -65,7 +119,7 @@ pub fn load(path: &Path) -> Result<Heights, String> {
             return Err("картинка RAW должна быть квадратной (сторона × сторона по 2 байта)".into());
         }
         let v = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as f32 / 65535.0).collect();
-        return Ok(Heights { w: side, h: side, bits: 16, v });
+        return Ok(Heights { w: side, h: side, bits: 16, v, range: None });
     }
     let img = image::load_from_memory(&bytes).map_err(|_| "это не картинка PNG".to_string())?;
     let bits = if img.color().bytes_per_pixel() / img.color().channel_count().max(1) >= 2 { 16 } else { 8 };
@@ -74,7 +128,8 @@ pub fn load(path: &Path) -> Result<Heights, String> {
     if w < 2 || h < 2 {
         return Err("картинка слишком маленькая".into());
     }
-    Ok(Heights { w, h, bits, v: g.into_raw().into_iter().map(|x| x as f32 / 65535.0).collect() })
+    let range = text_of(&bytes, RANGE_KEY).and_then(|t| t.trim().parse::<f64>().ok()).filter(|r| *r > 0.0);
+    Ok(Heights { w, h, bits, v: g.into_raw().into_iter().map(|x| x as f32 / 65535.0).collect(), range })
 }
 
 /// The ground the picture goes onto: the map's ground squares, which must fill a rectangle.
@@ -238,8 +293,13 @@ pub fn export(t: &crate::terrain::Terrain, a: &Area, path: &Path) -> Result<(usi
         }
     }
     let img = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(nx as u32, ny as u32, px).ok_or("картинка не собралась")?;
-    img.save_with_format(path, image::ImageFormat::Png).map_err(|e| format!("картинка не записалась: {e}"))?;
-    Ok((nx, ny, (range * 10.0).round() / 10.0))
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).map_err(|e| format!("картинка не собралась: {e}"))?;
+    let range = (range * 10.0).round() / 10.0;
+    let png = png.into_inner();
+    let bytes = with_text(&png, RANGE_KEY, &range.to_string()).unwrap_or(png);
+    std::fs::write(path, bytes).map_err(|e| format!("картинка не записалась: {e}"))?;
+    Ok((nx, ny, range))
 }
 
 // ------------------------------------------------------------------------------------------------ state
@@ -383,9 +443,14 @@ pub fn state_json(st: &HeightmapState) -> Value {
 
 fn take_image(st: &mut HeightmapState, path: PathBuf) -> Result<(), String> {
     let h = load(&path)?;
+    st.note = None;
+    // a picture this editor saved knows how high white is
+    if let Some(r) = h.range {
+        st.height = r.max(16.0);
+        st.note = Some((format!("Высота гор взята из картинки: {} единиц.", r.round()), false));
+    }
     st.img = Some((path, h));
     st.made = false;
-    st.note = None;
     Ok(())
 }
 
@@ -497,14 +562,29 @@ mod tests {
     use crate::app::newmap::{NewMapReq, Spec, vmf_text};
 
     fn ramp(w: usize, h: usize) -> Heights {
-        Heights { w, h, bits: 16, v: (0..w * h).map(|k| (k % w) as f32 / (w - 1) as f32).collect() }
+        Heights { w, h, bits: 16, v: (0..w * h).map(|k| (k % w) as f32 / (w - 1) as f32).collect(), range: None }
+    }
+
+    #[test]
+    fn saved_picture_knows_its_height() {
+        let img = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(2, 2, vec![0, 65535, 0, 65535]).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let tagged = with_text(&png.into_inner(), RANGE_KEY, "731.5").unwrap();
+        let p = std::env::temp_dir().join(format!("rh_hm_{}.png", std::process::id()));
+        std::fs::write(&p, &tagged).unwrap();
+        let h = load(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(h.range, Some(731.5));
+        assert_eq!((h.w, h.bits), (2, 16));
+        assert!((h.at(1.0, 0.0) - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn bilinear_and_rows() {
-        let h = Heights { w: 2, h: 2, bits: 8, v: vec![0.0, 1.0, 0.0, 1.0] };
+        let h = Heights { w: 2, h: 2, bits: 8, v: vec![0.0, 1.0, 0.0, 1.0], range: None };
         assert!((h.at(0.25, 0.5) - 0.25).abs() < 1e-9);
-        let h = Heights { w: 2, h: 2, bits: 8, v: vec![1.0, 1.0, 0.0, 0.0] };
+        let h = Heights { w: 2, h: 2, bits: 8, v: vec![1.0, 1.0, 0.0, 0.0], range: None };
         // the top row is north: v = 0
         assert!((h.at(0.5, 0.0) - 1.0).abs() < 1e-9);
     }

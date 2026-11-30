@@ -148,6 +148,152 @@ pub enum Refusal {
     Concave,
     Miss,
     Thin,
+    Apart,
+    Sliver,
+}
+
+/// Volume of a solid, cubic units.
+fn volume(text: &str) -> Option<f64> {
+    let solid = brushedit::parse(text)?;
+    let (faces, _) = brush::solid_faces(&solid);
+    let mut v = 0.0;
+    for f in &faces {
+        let p = &f.verts;
+        for i in 1..p.len().saturating_sub(1) {
+            v += dot(p[0], cross(p[i], p[i + 1]));
+        }
+    }
+    Some((v / 6.0).abs())
+}
+
+/// The pieces of `text` outside `cutter`, without touching any other brush: the solid is cut by each of
+/// the cutter's planes in turn, the part outside a plane is a piece, the part inside goes on to the next
+/// plane, and what is left in the end lies inside the cutter and is dropped. Every piece is convex, and its
+/// planes are the solid's and the cutter's, so nothing goes off the grid that was not off it already. The
+/// first piece keeps the solid's id. Ok(None) when the two do not overlap; Err(Thin) when a piece would be
+/// thinner than a unit, which vbsp would drop or split badly.
+pub fn subtract(text: &str, cutter: &str, mut new_id: impl FnMut() -> u64) -> Result<Option<Vec<String>>, Refusal> {
+    if brushedit::has_disp(text) || brushedit::has_disp(cutter) {
+        return Err(Refusal::NoBrush);
+    }
+    let solid = brushedit::parse(text).ok_or(Refusal::NoBrush)?;
+    let (_, own) = brush::solid_faces(&solid);
+    let cut = brushedit::parse(cutter).ok_or(Refusal::NoBrush)?;
+    let (_, planes) = brush::solid_faces(&cut);
+    let cut_sides = brushedit::side_kvs(cutter);
+    let sides = brushedit::side_kvs(text);
+    // a side lying on the cutter's plane, looking `n` way, in the solid's own material
+    let mut side_on = |p: &[String; 3], n: V3, flip: bool| -> Vec<(String, String)> {
+        let like = own.iter().enumerate().filter_map(|(i, o)| o.as_ref().map(|o| (i, dot(o.n, n)))).max_by(|x, y| x.1.total_cmp(&y.1)).map(|(i, _)| i).unwrap_or(0);
+        let mut kv = sides[like].clone();
+        let get = |k: &str| kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (u, v) = world_axes(n, &get("uaxis"), &get("vaxis"));
+        // swapping two points turns the plane round
+        let plane = if flip { format!("{} {} {}", p[0], p[2], p[1]) } else { format!("{} {} {}", p[0], p[1], p[2]) };
+        let id = new_id();
+        for (k, val) in kv.iter_mut() {
+            match k.as_str() {
+                "id" => *val = id.to_string(),
+                "plane" => *val = plane.clone(),
+                "uaxis" => *val = u.clone(),
+                "vaxis" => *val = v.clone(),
+                "rotation" => *val = "0".into(),
+                _ => {}
+            }
+        }
+        kv
+    };
+    let mut rest = text.to_string();
+    let mut pieces: Vec<String> = Vec::new();
+    for (pl, kv) in planes.iter().zip(&cut_sides) {
+        let Some(pl) = pl else { continue };
+        let Some(ptext) = kv.iter().find(|(k, _)| k == "plane").map(|(_, v)| v.clone()) else { continue };
+        let pts: Vec<String> = ptext.split(')').map(|s| s.trim().trim_start_matches('(').trim()).filter(|s| !s.is_empty()).map(|s| format!("({s})")).collect();
+        let Ok(p) = <[String; 3]>::try_from(pts) else { return Err(Refusal::NoBrush) };
+        let c = corners(&rest);
+        let s: Vec<f64> = c.iter().map(|q| dot(pl.n, *q) - pl.d).collect();
+        if s.iter().all(|x| *x >= -EPS) {
+            // what is left lies outside this plane, and the pieces cut so far outside the cutter: the two do
+            // not overlap, and cutting the solid up would be for nothing
+            return Ok(None);
+        }
+        if s.iter().all(|x| *x <= EPS) {
+            continue;
+        }
+        let outside = side_on(&p, [-pl.n[0], -pl.n[1], -pl.n[2]], true);
+        let inside = side_on(&p, pl.n, false);
+        let piece = with_extra_side(&rest, outside).ok_or(Refusal::Flat)?;
+        rest = with_extra_side(&rest, inside).ok_or(Refusal::Flat)?;
+        pieces.push(piece);
+    }
+    if pieces.iter().any(|p| thickness(p) < 1.0) {
+        return Err(Refusal::Sliver);
+    }
+    Ok(Some(pieces))
+}
+
+/// The smallest distance between a face of the solid and its farthest corner.
+fn thickness(text: &str) -> f64 {
+    let Some(solid) = brushedit::parse(text) else { return 0.0 };
+    let (_, planes) = brush::solid_faces(&solid);
+    let c = corners(text);
+    planes.iter().flatten().map(|p| c.iter().map(|q| p.d - dot(p.n, *q)).fold(0.0, f64::max)).fold(f64::INFINITY, f64::min)
+}
+
+/// One solid in place of several that together fill exactly their convex hull: the hull's volume must be
+/// the sum of theirs, so a gap, a step or an overlap is refused. A side keeps the material and texture of
+/// a side of the parts on the same plane, else of the part's side facing most the same way. The first
+/// text gives the solid its id.
+pub fn merge(texts: &[String], mut fresh: impl FnMut() -> u64) -> Result<String, Refusal> {
+    if texts.len() < 2 || texts.iter().any(|t| brushedit::has_disp(t)) {
+        return Err(Refusal::NoBrush);
+    }
+    let mut pts: Vec<V3> = Vec::new();
+    let mut sides: Vec<(Vec<(String, String)>, Pl)> = Vec::new();
+    let mut sum = 0.0;
+    for t in texts {
+        let solid = brushedit::parse(t).ok_or(Refusal::NoBrush)?;
+        let (_, planes) = brush::solid_faces(&solid);
+        for (kv, pl) in brushedit::side_kvs(t).into_iter().zip(planes) {
+            if let Some(pl) = pl {
+                sides.push((kv, Pl { n: pl.n, d: pl.d }));
+            }
+        }
+        for c in corners(t) {
+            if !pts.iter().any(|p| near(*p, c)) {
+                pts.push(c);
+            }
+        }
+        sum += volume(t).ok_or(Refusal::NoBrush)?;
+    }
+    let planes = hull(&pts);
+    if planes.len() < 4 {
+        return Err(Refusal::Flat);
+    }
+    // corners where the parts meet are inside the hull or on its faces: only the hull's own corners stay
+    let pts: Vec<V3> = pts.into_iter().filter(|p| planes.iter().filter(|pl| (dot(pl.n, *p) - pl.d).abs() < EPS).count() >= 3).collect();
+    let mut out_sides: Vec<Vec<(String, String)>> = Vec::new();
+    for pl in &planes {
+        let [a, b, c] = plane_points(pl, &pts).ok_or(Refusal::Flat)?;
+        let plane = format!("({} {} {}) ({} {} {}) ({} {} {})", num(a[0]), num(a[1]), num(a[2]), num(b[0]), num(b[1]), num(b[2]), num(c[0]), num(c[1]), num(c[2]));
+        let same = sides.iter().find(|(_, o)| dot(o.n, pl.n) > 1.0 - 1e-9 && (o.d - pl.d).abs() < EPS);
+        let like = same.or_else(|| sides.iter().max_by(|x, y| dot(x.1.n, pl.n).total_cmp(&dot(y.1.n, pl.n))));
+        let mut kv = like.map(|s| s.0.clone()).ok_or(Refusal::NoBrush)?;
+        if let Some(id) = kv.iter_mut().find(|(k, _)| k == "id") {
+            id.1 = fresh().to_string();
+        }
+        match kv.iter_mut().find(|(k, _)| k == "plane") {
+            Some(p) => p.1 = plane,
+            None => kv.push(("plane".into(), plane)),
+        }
+        out_sides.push(kv);
+    }
+    let out = with_sides(&texts[0], &out_sides);
+    let whole = volume(&out).ok_or(Refusal::Flat)?;
+    if (whole - sum).abs() > 1.0_f64.max(sum * 1e-6) {
+        return Err(Refusal::Apart);
+    }
+    Ok(out)
 }
 
 impl Refusal {
@@ -159,6 +305,8 @@ impl Refusal {
             Refusal::Concave => "браш стал бы вогнутым: вершина ушла бы внутрь",
             Refusal::Miss => "линия не проходит через браш",
             Refusal::Thin => "стены такой толщины заполнят браш целиком",
+            Refusal::Sliver => "остался бы кусок тоньше единицы — сдвиньте вычитаемый браш по сетке",
+            Refusal::Apart => "вместе они не складываются в один выпуклый браш: между ними щель или уступ, или они заходят друг в друга",
         }
     }
 }
@@ -573,6 +721,77 @@ mod tests {
             n += 1;
             n
         })
+    }
+
+    fn boxed(lo: V3, hi: V3, mat: &str, n: &mut u64) -> String {
+        brushedit::box_solid(lo, hi, mat, || {
+            *n += 1;
+            *n
+        })
+    }
+
+    #[test]
+    fn two_boxes_side_by_side_merge_into_one() {
+        let mut n = 100;
+        let a = boxed([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "A/A", &mut n);
+        let b = boxed([64.0, 0.0, 0.0], [192.0, 64.0, 64.0], "B/B", &mut n);
+        let out = merge(&[a.clone(), b], || {
+            n += 1;
+            n
+        })
+        .expect("one box");
+        assert_eq!(brushedit::side_kvs(&out).len(), 6);
+        assert_eq!(corners(&out).len(), 8);
+        assert!((volume(&out).unwrap() - 192.0 * 64.0 * 64.0).abs() < 1e-3);
+        assert_eq!(brushedit::key_id(&out), brushedit::key_id(&a));
+        // the far end keeps the second box's material
+        let mats: Vec<String> = brushedit::side_kvs(&out).iter().filter_map(|kv| kv.iter().find(|(k, _)| k == "material").map(|x| x.1.clone())).collect();
+        assert!(mats.contains(&"B/B".to_string()) && mats.contains(&"A/A".to_string()));
+    }
+
+    #[test]
+    fn a_door_cut_out_of_a_wall_leaves_three_pieces() {
+        let mut n = 100;
+        let wall = boxed([0.0, 0.0, 0.0], [192.0, 16.0, 128.0], "A/A", &mut n);
+        let door = boxed([64.0, -8.0, 0.0], [128.0, 24.0, 96.0], "B/B", &mut n);
+        let pieces = subtract(&wall, &door, || {
+            n += 1;
+            n
+        })
+        .expect("cut")
+        .expect("they overlap");
+        assert_eq!(pieces.len(), 3);
+        let v: f64 = pieces.iter().map(|p| volume(p).unwrap()).sum();
+        assert!((v - (192.0 * 128.0 - 64.0 * 96.0) * 16.0).abs() < 1e-3, "{v}");
+        for p in &pieces {
+            assert_eq!(corners(p).len(), 8);
+            assert!(!p.contains("B/B"), "the pieces keep the wall's material");
+        }
+    }
+
+    #[test]
+    fn subtract_apart_or_into_a_sliver() {
+        let mut n = 100;
+        let wall = boxed([0.0, 0.0, 0.0], [192.0, 16.0, 128.0], "A/A", &mut n);
+        let far = boxed([300.0, 0.0, 0.0], [364.0, 16.0, 128.0], "B/B", &mut n);
+        assert_eq!(subtract(&wall, &far, || 0), Ok(None));
+        let thin = boxed([0.5, -8.0, 0.0], [64.0, 24.0, 128.0], "B/B", &mut n);
+        assert_eq!(subtract(&wall, &thin, || 0), Err(Refusal::Sliver));
+        let all = boxed([-8.0, -8.0, -8.0], [200.0, 24.0, 136.0], "B/B", &mut n);
+        assert_eq!(subtract(&wall, &all, || 0), Ok(Some(vec![])));
+    }
+
+    #[test]
+    fn a_gap_a_step_or_an_overlap_is_refused() {
+        let mut n = 100;
+        let a = boxed([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "A/A", &mut n);
+        let mut f = || 0;
+        let gap = boxed([80.0, 0.0, 0.0], [144.0, 64.0, 64.0], "A/A", &mut n);
+        assert_eq!(merge(&[a.clone(), gap], &mut f), Err(Refusal::Apart));
+        let step = boxed([64.0, 0.0, 0.0], [128.0, 64.0, 32.0], "A/A", &mut n);
+        assert_eq!(merge(&[a.clone(), step], &mut f), Err(Refusal::Apart));
+        let over = boxed([32.0, 0.0, 0.0], [96.0, 64.0, 64.0], "A/A", &mut n);
+        assert_eq!(merge(&[a, over], &mut f), Err(Refusal::Apart));
     }
 
     #[test]

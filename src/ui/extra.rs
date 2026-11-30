@@ -1916,7 +1916,7 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings) -> Option<Strin
         }),
         Tool::Place(m) if m.is_empty() => Some("Выберите модель в каталоге справа, потом щёлкайте по земле".into()),
         Tool::Place(_) => Some(format!(
-            "щелчок — поставить · колесо, Z/X — поворот · {} · Esc — хватит",
+            "щелчок — поставить · колесо, Z/X — поворот · Alt + мышь вверх-вниз — высота · {} · Esc — хватит",
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
         )),
         _ => None,

@@ -41,7 +41,7 @@ pub struct EnvState {
     pub game: bool,
     /// «Весь мир» of the «Мир» panel: the whole map in view, without the fog that would hide it.
     pub no_fog: bool,
-    day_clear: Color,
+    pub day_clear: Color,
     sky_image: Option<Handle<Image>>,
     sky_error: Option<String>,
     /// The skyname the sky image was built for: another one rebuilds it.

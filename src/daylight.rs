@@ -35,8 +35,9 @@ fn dark(ed: &Editor) -> bool {
     })
 }
 
-/// Areas over the bottom of the view the switch steps above: the «С чего начать» tiles of an empty map.
-const BELOW: [&str; 1] = ["starter_tiles"];
+/// Areas over the bottom of the view the switch steps above when they reach under it: the «С чего начать»
+/// tiles of an empty map and the lesson card.
+const BELOW: [(&str, bevy_egui::egui::Order); 2] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Foreground)];
 
 fn switch(
     mut contexts: bevy_egui::EguiContexts,
@@ -68,9 +69,9 @@ fn switch(
     let id = egui::Id::new("daylight");
     let mut bottom = view.bottom() - 10.0;
     let mine = ctx.memory(|m| m.area_rect(id));
-    for other in BELOW {
+    for (other, order) in BELOW {
         let oid = egui::Id::new(other);
-        let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, oid)), m.area_rect(oid)));
+        let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(order, oid)), m.area_rect(oid)));
         if let (true, Some(r), Some(me)) = (shown, r, mine) {
             if r.max.x > view.right() - 10.0 - me.width() {
                 bottom = bottom.min(r.top() - 8.0);

@@ -50,6 +50,8 @@ mod pick;
 mod plainbuild;
 mod bounds;
 mod heightmap;
+mod visgroups;
+mod foreign;
 mod render;
 mod names;
 mod opt;
@@ -524,6 +526,8 @@ fn main() {
     water::add(&mut app);
     bounds::add(&mut app);
     heightmap::add(&mut app);
+    visgroups::add(&mut app);
+    foreign::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
     paint::add(&mut app);

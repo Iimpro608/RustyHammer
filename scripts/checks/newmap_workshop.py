@@ -140,7 +140,9 @@ def small_blocks(e, ids, want=10):
     """Boxes of world brushes as the editor sees them (BSPSource's plane points are not corners). Only to find where
     to look; the pick itself is a click."""
     out = []
-    for sid in (lambda s: s[len(s) // 2:] + s[:len(s) // 2])(ids)[:400]:
+    # spread over the whole list: neighbours in the file are often one roof's pieces, all hidden in the same detail
+    step = max(1, len(ids) // 400)
+    for sid in (lambda s: s[len(s) // 2:] + s[:len(s) // 2])(ids[::step])[:400]:
         ok, bi = e.try_call(cmd='brush', op='select', brush=int(sid))
         if not ok or not bi.get('bounds') or not bi['bounds'][0]:
             continue
@@ -148,7 +150,10 @@ def small_blocks(e, ids, want=10):
         size = [hi[k] - lo[k] for k in range(3)]
         # a small piece: moving a whole wall would open the map to the void and fail the build for our own doing
         if all(16 <= s <= 256 for s in size):
-            out.append((sid, [(lo[k] + hi[k]) / 2 for k in range(3)], size))
+            mid = [(lo[k] + hi[k]) / 2 for k in range(3)]
+            if any(math.dist(mid, o[1]) < 512 for o in out):
+                continue
+            out.append((sid, mid, size))
             if len(out) >= want:
                 break
     e.call(cmd='brush', op='clear')
@@ -299,8 +304,9 @@ def walk(src):
             return bool(bi.get('selected')) and b and b[0] and all(b[1][k] - b[0][k] <= 256 for k in range(3))
 
         for sid, mid, size in cand:
-            for yaw in (45, 225):
-                aim(e, mid, max(size) * 1.6 + 64, 30, yaw)
+            # from above first; a block under a roof is reached level from one of its sides
+            for pitch, yaw in ((30, 45), (30, 225), (0, 0), (0, 90), (0, 180), (0, 270)):
+                aim(e, mid, max(size) * 1.6 + 64, pitch, yaw)
                 e.click_at(*c, frames=8)
                 bi = e.call(cmd='brush', op='info')
                 # what the click takes is what is in front: a decompiled block is often under a roof or a detail
@@ -368,7 +374,9 @@ def walk(src):
                 off = None
                 for dx in (-30, -60, -120, -200, -320, 30, 60, 120, 200, 320):
                     e.inp({'move': [c[0] + dx, c[1]]}, frames=4)
-                    if (e.ui().get('terrain_tool') or {}).get('at') is None:
+                    u = e.ui()
+                    # off the ground but still over the view: a press on a panel is not a sculpt press
+                    if (u.get('terrain_tool') or {}).get('at') is None and not u.get('over_ui'):
                         off = dx
                         break
                 start = [c[0] + off, c[1]] if off is not None else [c[0] - 30, c[1]]

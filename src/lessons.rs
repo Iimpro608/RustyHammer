@@ -102,6 +102,10 @@ pub struct Done {
     /// At least `n` openings of this kind (door, window, arch, gate) in built walls.
     #[serde(default)]
     pub opening: Option<String>,
+    /// The map's weather is this «Мир» tile (day, dusk, moon_night, misty_morning, storm), however it
+    /// was set: by the tile, by «Показать», or back to it after another one.
+    #[serde(default)]
+    pub weather: Option<String>,
     /// Only what stands where it belongs counts for `house`, `model` and `class`: a part's foot on the
     /// ground under it, a roof on the tops of walls, a thing with its origin at the ground.
     #[serde(default)]
@@ -335,6 +339,12 @@ fn holds(world: &mut World, d: &Done) -> bool {
         // a model's origin is at or a little under its foot: well above the ground it is hanging
         let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).count();
         if c < n {
+            return false;
+        }
+    }
+    if let Some(w) = &d.weather {
+        let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return false };
+        if crate::world::weather_now(ed) != Some(w.as_str()) {
             return false;
         }
     }

@@ -391,5 +391,10 @@ Each was reproduced first; each check fails on the code before the fix.
 - Checks: `scripts/checks/tnm.py` (new map in a sandbox, stages 1–7: palette, auto «уже так», water flat and
   in a dip, edge stamp/ramp, new ground over a hole beside raised ground, falloff/wheel/mirror/pipette/erosion/
   whole-map auto paint, save and reopen): all pass at 1.0 and 1.5. cargo test 135.
+- On the tip after merging integration 15b16bb: tnm ALL OK at 1.0 and 1.5; t2, t2b, t2s, t2t, t3, t3b, t3n,
+  t3r, t4, t4w, t5a, t5p, t6, t7s, t8p, t9r ALL OK; cargo test 135; rt_paint on painted.vmf and
+  autopainted.vmf ALL OK; vbsp++ cut of the walked new map (64 squares, 2 ponds) CUT OK, no leak.
+- t1 fails on «rock model»: the cursor lands between the stones of a rock cluster and reads «Рельеф».
+  It fails the same way on integration without this branch's changes; not from this batch.
 - Not verified through input: Esc during an erosion pass (the pass ends in milliseconds on these sizes; the
-  unit test `cancel_leaves_nothing` covers the cancel path). Round trip and vbsp cut not rerun for this batch.
+  unit test `cancel_leaves_nothing` covers the cancel path).

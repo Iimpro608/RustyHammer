@@ -100,14 +100,14 @@ fn has(m: &str, keys: &[&str]) -> bool {
     keys.iter().any(|k| name_of(m).contains(k))
 }
 
-const STUMP: &[&str] = &["stump", "log", "dead", "fallen"];
+const STUMP: &[&str] = &["stump", "log", "dead", "fallen", "root"];
 /// Trees made to hang off a cliff edge stand oddly on flat ground.
 const CLIFF_TREE: &[&str] = &["cliff"];
 const BUSHY: &[&str] = &["bush", "shrub", "hedge", "fern"];
 const WET: &[&str] = &["grass", "reed", "bulrush", "fern", "weed", "cattail", "lily"];
 const HUGE: &[&str] = &["cliff", "mountain", "wall"];
 /// Lower-detail copies and grave or building stones a kind tag can still call a tree or a rock.
-const NOT_PLANT: &[&str] = &["_lod", "-lod", "lod1", "lod2", "grave", "tomb", "brick", "statue"];
+const NOT_PLANT: &[&str] = &["_lod", "-lod", "lod1", "lod2", "grave", "tomb", "brick", "statue", "touchplate", "hang"];
 
 /// Models of this install's catalogue for a set the map has nothing for: the project's own folder first, then
 /// the installed pack with most fitting models (all from one pack, so a set keeps one look); the game's
@@ -116,7 +116,8 @@ fn from_catalogue(c: &crate::catalog::Catalog, w: &Want) -> (Vec<String>, String
     let fits: Vec<&crate::catalog::Item> = c
         .items
         .iter()
-        .filter(|i| i.static_prop && !i.banned && i.pack != crate::stock::PACK && natural(&i.path) && !has(&i.path, NOT_PLANT) && (w.fits)(&i.path) && !(w.skip)(&i.path))
+        // workshop models stay out: a map would need every player to have the same subscriptions
+        .filter(|i| i.static_prop && !i.banned && i.pack != crate::stock::PACK && i.pack != crate::catalog::ADDON_PACK && natural(&i.path) && !has(&i.path, NOT_PLANT) && (w.fits)(&i.path) && !(w.skip)(&i.path))
         .filter(|i| {
             let d = (0..3).map(|k| i.hi[k] - i.lo[k]).fold(0.0f32, f32::max);
             d <= 0.0 || (w.size[0]..=w.size[1]).contains(&d)
@@ -570,6 +571,12 @@ pub fn erase(world: &mut World, center: [f32; 3], radius: f32, models: &[String]
     Ok(json!({"removed": removed.len(), "ids": removed}))
 }
 
+/// How many of these models come from installed addons or workshop packages.
+pub fn workshop_count(c: Option<&crate::catalog::Catalog>, models: &[String]) -> usize {
+    let Some(c) = c else { return 0 };
+    models.iter().filter(|m| c.item(m).is_some_and(|i| i.pack == crate::catalog::ADDON_PACK)).count()
+}
+
 pub fn status(world: &World) -> Value {
     let t = world.resource::<StrokeTally>();
     let have = world.get_resource::<Editor>().map(static_count).unwrap_or(0);
@@ -577,7 +584,7 @@ pub fn status(world: &World) -> Value {
     let brush = world.get_resource::<crate::ui::UiState>().map(|u| {
         let b = &u.foliage;
         json!({"on": u.tool == crate::ui::Tool::Foliage, "models": b.models, "radius": b.radius, "density": b.density, "spacing": b.spacing,
-            "scale": b.scale, "lean": b.lean, "erase_any": b.erase_any, "preset": b.preset, "own": b.own, "level": b.level.map(|d| d.label())})
+            "workshop": workshop_count(world.get_resource::<crate::catalog::Catalog>(), &b.models), "scale": b.scale, "lean": b.lean, "erase_any": b.erase_any, "preset": b.preset, "own": b.own, "level": b.level.map(|d| d.label())})
     });
     json!({
         "brush": brush,

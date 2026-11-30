@@ -2,6 +2,8 @@
 every path under scratchpad/sbworld, driven by real input over the control port, stopped by its own PID."""
 import json, os, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB = 'C:/rh_sandbox'
 W = SB + '/sbworld'
 SHOTS = W + '/shots'
@@ -79,23 +81,17 @@ class Ed:
         settings(scale)
         self.scale = scale
         self.tag = tag
-        self.port = free_port()
         self.log = f'{W}/{tag}.log'
-        out = open(self.log, 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', path], env=env(), stdout=out[0], stderr=out[1],
-                                     creationflags=0x00004000)  # below normal priority
+        err = f'{W}/{tag}.err'
+
+        def spawn(port):
+            out = open(self.log, 'w'), open(err, 'w')
+            return subprocess.Popen([EXE, '--control', str(port), '--hidden'] + ([path] if path else []), env=env(), stdout=out[0], stderr=out[1],
+                                    creationflags=0x00004000)  # below normal priority
+
+        self.proc, self.port = ownport.launch(spawn, free_port, err)
         self.n = 0
-        t0 = time.time()
-        while True:
-            try:
-                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=900)
-                break
-            except OSError:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f'editor exited {self.proc.returncode}')
-                if time.time() - t0 > 180:
-                    raise RuntimeError('no control port')
-                time.sleep(0.3)
+        self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=900)
         self.f = self.sock.makefile('rwb')
         print(f'  [{tag}] pid {self.proc.pid} port {self.port}', flush=True)
 

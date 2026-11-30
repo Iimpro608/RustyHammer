@@ -164,7 +164,7 @@ pub struct CamInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], view_rect: Rect, mut zones: Option<&mut crate::zones::Top>) {
+pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: (&[([f32; 3], [f32; 3])], &[u64]), view_rect: Rect, mut zones: Option<&mut crate::zones::Top>) {
     let open_n = u.extra.ortho.v.iter().filter(|v| v.on).count();
     let mut slot = 0;
     for a in Axis::ALL {
@@ -190,7 +190,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
 }
 
 #[allow(clippy::too_many_arguments)]
-fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], mut zones: Option<&mut crate::zones::Top>) {
+fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: (&[([f32; 3], [f32; 3])], &[u64]), mut zones: Option<&mut crate::zones::Top>) {
     let ai = a.index();
     let mut fit_sel = false;
     let picked: Vec<(u64, [f32; 3], [f32; 3])> = cx
@@ -313,7 +313,9 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
 
     // brushes: grey boxes, filled faintly so walls read as walls
     let mut nb = 0;
-    for (lo, hi) in brushes {
+    // the smallest brush under the pointer, when the boxes carry their brushes
+    let mut brush_hover: Option<(f32, u64)> = None;
+    for (n, (lo, hi)) in brushes.0.iter().enumerate() {
         let (l0, l1) = a.flat(*lo);
         let (h0, h1) = a.flat(*hi);
         if h0 < wl || l0 > wr || h1 < wb || l1 > wt {
@@ -328,6 +330,12 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         }
         painter.rect(r, 0.0, Color32::from_rgba_unmultiplied(150, 150, 160, 14), egui::Stroke::new(1.0, Color32::from_rgb(92, 94, 102)), egui::StrokeKind::Middle);
         nb += 1;
+        if let (Some(hp), Some(id)) = (hover, brushes.1.get(n)) {
+            let area = r.width() * r.height();
+            if r.contains(hp) && brush_hover.is_none_or(|b| area < b.0) {
+                brush_hover = Some((area, *id));
+            }
+        }
     }
 
     // things
@@ -564,11 +572,18 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         let w = to_world(&u.extra.ortho.v[ai], rect, hp);
         zones.as_deref_mut().is_some_and(|z| z.click(w.0, w.1, cx.actions))
     });
+    // a brush is picked by a click only: a drag that starts on one still draws a selection box, or the
+    // top view, mostly covered by brushes, could no longer box-select things
+    let brush_under = brush_hover.map(|b| b.1);
     if resp.clicked() && !zone_click && !(over_brush && hovered_id.is_none()) {
-        match hovered_id {
-            Some(id) => cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: shift, clear: false, min: None, max: None, exact: false }),
-            None if !shift => cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true }),
-            None => {}
+        match (hovered_id, brush_under) {
+            (Some(id), _) => cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: shift, clear: false, min: None, max: None, exact: false }),
+            (None, Some(b)) => cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), brush: Some(b), add: shift, ..Default::default() })),
+            (None, None) if !shift => {
+                cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
+                cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
+            }
+            (None, None) => {}
         }
     }
     if resp.double_clicked() {
@@ -595,6 +610,8 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         resp.on_hover_text("Тяните — сдвинуть эту грань браша по сетке");
     } else if over_brush && hovered_id.is_none() && u.extra.ortho.v[ai].drag.is_none() {
         resp.on_hover_text("Выбранный браш: тяните — сдвинуть его; квадратики по краям — двигать грани");
+    } else if let (None, Some(_), true) = (hovered_id, brush_hover, u.extra.ortho.v[ai].drag.is_none()) {
+        resp.on_hover_text("Браш: щелчок — выбрать, Shift+щелчок — добавить; выбранный двигают мышью, грани — за квадратики");
     } else if let Some(id) = hovered_id {
         if u.extra.ortho.v[ai].drag.is_none() {
             resp.on_hover_text(format!("{}\nщелчок — выбрать, тянуть — сдвинуть; колесо — масштаб; средняя или правая кнопка — двигать вид; двойной щелчок — камеру сюда", super::overlay::title(cx.ed, cx.cat, id)));

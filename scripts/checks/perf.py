@@ -10,6 +10,8 @@ working copy) away from the owner's files; the editor is stopped by its own PID.
 """
 import argparse, json, os, re, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB0 = 'C:/rh_sandbox'
 ap = argparse.ArgumentParser()
 ap.add_argument('--exe', default=SB0 + '/apptarget/release/rusty-hammer.exe')
@@ -43,9 +45,11 @@ def env(lad, extra=None):
 class Ed:
     def __init__(self, tag, lad, args=(), extra=None):
         self.t_spawn = time.time()
-        self.log = open(f'{SB}/{tag}.log', 'w')
-        self.proc = subprocess.Popen([SB + '/bin/rhperf.exe', '--control', str(A.port), '--hidden', *args], env=env(lad, extra), stdout=self.log, stderr=subprocess.STDOUT)
+        self.logf = f'{SB}/{tag}.log'
+        self.log = open(self.logf, 'w')
+        self.proc = ownport.start(lambda: subprocess.Popen([SB + '/bin/rhperf.exe', '--control', str(A.port), '--hidden', *args], env=env(lad, extra), stdout=self.log, stderr=subprocess.STDOUT), tag)
         self.n = 0
+        ownport.wait(self.proc, A.port, self.logf, 120)
         while True:
             try:
                 self.sock = socket.create_connection(('127.0.0.1', A.port), timeout=900)

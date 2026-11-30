@@ -521,6 +521,45 @@ pub fn refresh(world: &mut World) {
     c.rev = rev;
 }
 
+/// A stair whose top end comes within reach of a door: the door's threshold height and the top end
+/// moved onto the wall's face, so the last step is the doorstep and nothing pokes into the opening.
+fn door_sill(walls: &[Wall], a: V2, b: V2) -> Option<(f64, V2)> {
+    const REACH: f64 = 72.0;
+    walls
+        .iter()
+        .flat_map(|w| w.openings.iter().map(move |o| (w, o)))
+        // doors, gates and arches; not windows
+        .filter(|(_, o)| o.z0 <= 48.0 && o.h >= 64.0)
+        .filter_map(|(w, o)| {
+            let d = w.dir();
+            let off = |p: V2| geom::cross2(d, sub2(p, w.a));
+            let u = dot2(sub2(b, w.a), d);
+            let (oa, ob) = (off(a), off(b));
+            let face = oa.signum() * w.t / 2.0;
+            if oa.abs() <= w.t / 2.0 || u < o.u0() - 24.0 || u > o.u1() + 24.0 || (ob - face) * oa.signum() > REACH {
+                return None;
+            }
+            // where a → b meets the face on the stair's side
+            let t = (face - oa) / (ob - oa);
+            let top = if (ob - oa).abs() > 1e-9 && t > 0.0 { add2(a, mul2(sub2(b, a), t)) } else { b };
+            Some(((ob - face).abs(), (w.base + o.z0, top)))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|x| x.1)
+}
+
+/// The ground along a fence at its stations; empty where it is level, or not ground all the way.
+pub(crate) fn fence_ground(world: &World, a: V2, b: V2) -> Vec<f64> {
+    let l = len2(sub2(b, a));
+    let n = (l / site::FENCE_STATION).ceil().max(1.0) as usize;
+    let d = unit2(sub2(b, a));
+    let g: Option<Vec<f64>> = (0..=n).map(|i| ground(world, add2(a, mul2(d, l * i as f64 / n as f64)), 1e5)).collect();
+    match g {
+        Some(g) if g.iter().any(|z| (z - g[0]).abs() > 0.5) => g,
+        _ => Vec::new(),
+    }
+}
+
 fn walls_of(parts: &[Found]) -> Vec<(u64, Wall)> {
     parts
         .iter()
@@ -955,7 +994,7 @@ fn part_json_of(f: &Found) -> Value {
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
             "brushes": f.solids.len(), "group": f.built.group}),
@@ -1442,7 +1481,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             plan(parts, &[], vec![Built { part: Part::Slab(s), group: Some(room::next_group(parts)) }])
         }
         "stair" => {
-            let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
+            let (a, mut b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
             let base = level_at(a)?;
             // a stair started on a floor or foundation starts on its top
             let on = parts.iter().filter_map(|f| match &f.built.part {
@@ -1451,7 +1490,11 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             }).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
             let z0 = on.unwrap_or(base);
             let w = r.w.unwrap_or(u.stair_w);
-            let z1 = z0 + r.h.unwrap_or(u.rise);
+            let sill = if r.h.is_none() { door_sill(&walls, a, b).filter(|s| s.0 > z0 + 4.0) } else { None };
+            if let Some((_, top)) = sill {
+                b = top;
+            }
+            let z1 = sill.map_or(z0 + r.h.unwrap_or(u.rise), |s| s.0);
             let bottom = if on.is_some() || level_at_point(world, a).is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
             let s = site::Stair { a, b, w, bottom, z0, z1, tread: u.fm.clone(), side: u.mats.edge.clone() };
             // the ceilings and floors it rises through get a stairwell
@@ -1475,7 +1518,8 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let h = r.h.unwrap_or(u.fence_h);
             let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
             let bottom = if level_at_point(world, a).is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
-            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![] };
+            let ground = if level_at_point(world, a).is_some() { Vec::new() } else { fence_ground(world, a, b) };
+            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![], ground };
             plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
         "slab" => {
@@ -2708,14 +2752,26 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         }
         world.resource_mut::<BuildUi>().error = error;
     }
+    // a stair ending at a door rises to its threshold
+    let sill = match (&pending, kind) {
+        (Some(p), Kind::Stairs) => {
+            let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
+            p.a.zip(p.b).and_then(|(a, b)| door_sill(&walls, a, b)).map(|(z, top)| (z - p.base.unwrap_or(0.0), top, p.a.unwrap_or(top))).filter(|s| s.0 > 4.0)
+        }
+        _ => None,
+    };
     {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = pending.as_ref().and_then(|p| {
             let l = len2(sub2(p.b?, p.a?));
             Some(match kind {
                 Kind::Stairs => {
-                    let n = ((u.rise / site::RISER).ceil() as usize).max(1);
-                    format!("{n} ступ. по {} · проступь {} · длина {}", fmt_len(u.rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
+                    let (rise, l, to) = match sill {
+                        Some((r, top, a)) => (r, len2(sub2(top, a)), " · до порога двери"),
+                        None => (u.rise, l, ""),
+                    };
+                    let n = ((rise / site::RISER).ceil() as usize).max(1);
+                    format!("{n} ступ. по {} · проступь {} · длина {}{to}", fmt_len(rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
                 }
                 Kind::Ramp => {
                     let deg = u.ramp_rise.atan2(l).to_degrees();
@@ -2732,7 +2788,7 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             Some(_) => "щелчок — второй конец · Esc — отмена".into(),
             None => match kind {
                 Kind::Stairs => format!(
-                    "тяните от низа к верху — лестница на {} · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
+                    "тяните от низа к верху — лестница на {}, к двери — до порога · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
                     fmt_len(u.rise),
                     site::RISER,
                     site::ENGINE_STEP

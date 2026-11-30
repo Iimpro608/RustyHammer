@@ -191,13 +191,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
         Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
         Cmd::WorldPanel => {
-            let open = u.tab != super::Tab::World;
-            u.tab = if open { super::Tab::World } else { super::Tab::Props };
-            drop(u);
-            // the tab is about the night: in the flat view it brings the moon, the fog and the sky in
-            if open && !world.resource::<crate::env::EnvState>().game {
-                world.resource_mut::<Actions>().push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
-            }
+            u.tab = if u.tab != super::Tab::World { super::Tab::World } else { super::Tab::Props };
         }
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
@@ -1197,6 +1191,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         });
         ui.label(theme::faint("То, что в игре будет выглядеть или работать неправильно. Наведите на кнопку — в 3D-виде видно, что она сделает. Любое исправление отменяется Ctrl+Z."));
         ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
+        crate::ui::resources::workshop_block(ui, cx.actions, "problems");
         let mut by_kind: HashMap<Trouble, Vec<&work::Problem>> = HashMap::new();
         for p in &pr.items {
             by_kind.entry(p.kind).or_default().push(p);

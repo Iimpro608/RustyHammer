@@ -1,6 +1,8 @@
 //! Lines on the ground of the 3D view every few metres, the edge of the map's usable area, and their
 //! distances in metres. The lines lie on the terrain; they are worked out again only when the camera
-//! moves to another cell, the spacing changes or the map is edited, and drawn from the cache otherwise.
+//! moves to another cell, the spacing changes or the map is edited. Between those they stay on the GPU as
+//! two retained gizmo meshes (the dark band and the line): tens of thousands of segments resent every frame
+//! cost more than the whole rest of the overlay.
 
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -12,12 +14,13 @@ use crate::settings::Settings;
 use crate::terrain::Terrain;
 use crate::tools::UNITS_PER_M;
 
-#[derive(Default, Reflect, GizmoConfigGroup)]
-struct GridLine;
-
-/// The dark band under each line: light lines alone vanish on snow, dark ones on grass in shadow.
-#[derive(Default, Reflect, GizmoConfigGroup)]
-struct GridShade;
+/// The two meshes: the dark band under each line (light lines alone vanish on snow, dark ones on grass in
+/// shadow) and the line itself.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum GridMesh {
+    Shade,
+    Line,
+}
 
 /// Logical pixels; gizmo widths are physical, so they follow the window's scale.
 const LINE_W: f32 = 1.5;
@@ -45,6 +48,8 @@ pub struct GroundGrid {
     pub spacing_m: f64,
     pub area: Option<[f64; 4]>,
     pub drawn: usize,
+    /// The lines changed since they went into the meshes.
+    stale: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -56,23 +61,9 @@ struct Key {
 }
 
 pub fn add(app: &mut App) {
-    app.insert_gizmo_config(GridLine, GizmoConfig { depth_bias: -0.002, line: GizmoLineConfig { width: LINE_W, ..default() }, ..default() });
-    app.insert_gizmo_config(GridShade, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: SHADE_W, ..default() }, ..default() });
     app.init_resource::<GroundGrid>();
-    app.add_systems(Update, (widths, build, draw).chain());
+    app.add_systems(Update, (build, meshes).chain());
     app.add_systems(bevy_egui::EguiPrimaryContextPass, labels);
-}
-
-fn widths(win: Query<&Window, With<bevy::window::PrimaryWindow>>, mut store: ResMut<GizmoConfigStore>) {
-    let s = win.iter().next().map_or(1.0, |w| w.scale_factor());
-    let (c, _) = store.config_mut::<GridLine>();
-    if (c.line.width - LINE_W * s).abs() > 1e-3 {
-        c.line.width = LINE_W * s;
-    }
-    let (c, _) = store.config_mut::<GridShade>();
-    if (c.line.width - SHADE_W * s).abs() > 1e-3 {
-        c.line.width = SHADE_W * s;
-    }
 }
 
 /// The area the map is made in: inside the sky box, else the ground squares, else everything on the map.
@@ -219,21 +210,60 @@ fn build(
     gg.spacing_m = step_m;
     gg.area = area;
     gg.key = Some(key);
+    gg.stale = true;
 }
 
-fn draw(set: Res<Settings>, gg: Res<GroundGrid>, mut g: Gizmos<GridLine>, mut shade: Gizmos<GridShade>) {
-    if !set.ground_grid {
+/// Puts fresh lines into the two meshes, keeps their widths with the window's scale and removes them
+/// when the grid is off.
+fn meshes(
+    mut commands: Commands,
+    set: Res<Settings>,
+    mut gg: ResMut<GroundGrid>,
+    mut assets: ResMut<Assets<GizmoAsset>>,
+    mut have: Query<(Entity, &GridMesh, &mut Gizmo)>,
+    win: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) {
+    if !set.ground_grid || gg.key.is_none() {
+        for (e, _, _) in &have {
+            commands.entity(e).despawn();
+        }
+        gg.stale = true;
         return;
     }
+    let scale = win.iter().next().map_or(1.0, |w| w.scale_factor());
+    for (_, m, mut g) in &mut have {
+        let w = if *m == GridMesh::Shade { SHADE_W } else { LINE_W } * scale;
+        if (g.line_config.width - w).abs() > 1e-3 {
+            g.line_config.width = w;
+        }
+    }
+    if !gg.stale && !have.is_empty() {
+        return;
+    }
+    gg.stale = false;
+    let mut shade = GizmoAsset::default();
+    let mut line = GizmoAsset::default();
     for (pts, major) in &gg.lines {
         shade.linestrip(pts.iter().copied(), SHADE);
-        g.linestrip(pts.iter().copied(), if *major { MAJOR } else { MINOR });
+        line.linestrip(pts.iter().copied(), if *major { MAJOR } else { MINOR });
     }
     for pts in &gg.edge {
         // the edge twice as heavy: shade, then the line drawn twice a hair apart
         shade.linestrip(pts.iter().copied(), SHADE.with_alpha(0.8));
-        g.linestrip(pts.iter().copied(), EDGE);
-        g.linestrip(pts.iter().map(|p| *p + Vec3::Y * EDGE_W), EDGE);
+        line.linestrip(pts.iter().copied(), EDGE);
+        line.linestrip(pts.iter().map(|p| *p + Vec3::Y * EDGE_W), EDGE);
+    }
+    let mut shade = Some(assets.add(shade));
+    let mut line = Some(assets.add(line));
+    for (_, m, mut g) in &mut have {
+        if let Some(h) = if *m == GridMesh::Shade { shade.take() } else { line.take() } {
+            g.handle = h;
+        }
+    }
+    for (m, h, w, bias) in [(GridMesh::Shade, shade, SHADE_W, -0.001), (GridMesh::Line, line, LINE_W, -0.002)] {
+        if let Some(handle) = h {
+            commands.spawn((m, Gizmo { handle, line_config: GizmoLineConfig { width: w * scale, ..default() }, depth_bias: bias }));
+        }
     }
 }
 

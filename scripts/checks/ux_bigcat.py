@@ -84,6 +84,25 @@ tap('browser:big', frames=8)
 e.check(not big(), 'the button closes it')
 tap('browser:big', frames=8)
 
+# the keys of the map and of the tools do not reach behind it
+u0 = e.ui()
+mm0 = (e.call(cmd='status').get('minimap') or {}).get('show')
+for k in ['k', 'w', 'g', '1', 'm', 'Delete']:
+    e.key(k, frames=4)
+u1 = e.ui()
+mm1 = (e.call(cmd='status').get('minimap') or {}).get('show')
+e.check(big(), 'tool and map keys leave it open')
+e.check(u1.get('tool') == u0.get('tool') and u1.get('tool_row') == u0.get('tool_row'), f'K, W, G, 1 take no tool behind it ({u0.get("tool")} -> {u1.get("tool")}, row {u1.get("tool_row")})')
+e.check(mm0 == mm1, f'M does not open the map from above behind it ({mm0} -> {mm1})')
+# the command search over it: Esc closes the search only
+e.inp({'key_down': 'Control'}, {'key': 'k'}, {'key_up': 'Control'}, frames=8)
+e.check(until(lambda: e.ui().get('palette') is not None, 3), 'Ctrl+K opens the command search over it')
+e.shot('palette_over')
+e.inp({'key': 'Escape'}, frames=8)
+u = e.ui()
+e.check(u.get('palette') is None, 'Esc closes the command search')
+e.check(big(), 'and the large catalogue stays open under it')
+
 # a tile starts placing its model; the ground takes it
 until(tiles, 4)
 e.inp({'move': mid}, {'wait': 2}, {'wheel': 40}, frames=8)

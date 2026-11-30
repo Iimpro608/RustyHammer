@@ -703,14 +703,15 @@ fn hotkeys(
     let jp = |k| keys.just_pressed(k);
     let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty());
     if jp(KeyCode::Escape) {
+        // the topmost thing goes first: a menu or the command search over the large catalogue closes alone
         if ui.extra.ctx.is_some() {
             ui.extra.ctx = None;
-        } else if ui.browser.big {
-            ui.browser.big = false;
         } else if ui.popup_open {
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
             ui.extra.palette = None;
+        } else if ui.browser.big {
+            ui.browser.big = false;
         } else if ui.more_open {
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
@@ -765,7 +766,17 @@ fn hotkeys(
         }
         return;
     }
+    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it
     if ui.extra.ctx.is_some() || ui.popup_open {
+        return;
+    }
+    if ui.browser.big {
+        // the keys that do not touch the map behind it still work
+        for code in keys.get_just_pressed() {
+            if let Some(c @ (Cmd::Palette | Cmd::Search | Cmd::Help | Cmd::Keys | Cmd::Save | Cmd::Settings)) = cmds::bound(&set, *code, ctrl, shift, alt) {
+                ui.extra.cmds.push(c);
+            }
+        }
         return;
     }
     if jp(KeyCode::Tab) && !ctrl {
@@ -2259,8 +2270,10 @@ fn ui_system(
             ui.add_space(2.0);
             // switches inside these menus are flipped several at a time: only a click outside or Esc closes them
             let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            // a menu bar takes all the width it is given: it gets what its menus took last frame
-            let menus_id = egui::Id::new("top_menus_w");
+            // a menu bar takes all the width it is given: it gets what its menus took when last shown in this
+            // layout («Простой» has other menus than «Полный», so each keeps its own)
+            let menus_id = egui::Id::new(("top_menus_w", simple));
+            let other_w = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(("top_menus_w", !simple))));
             let menus_w = ui.ctx().data(|d| d.get_temp::<f32>(menus_id)).unwrap_or(260.0);
             let menus_x = ui.cursor().min.x;
             let menus = ui.allocate_ui_with_layout(egui::vec2(menus_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
@@ -2431,7 +2444,10 @@ fn ui_system(
             let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
             let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
             let fold_w = B + gap + 12.0;
-            let base = ui.available_width() - mode_w - 10.0 - 14.0 - help_w - 8.0;
+            // the right side is laid out for the wider of the two menu rows, so switching the layout does not
+            // fold or unfold it
+            let reserve = other_w.map_or(0.0, |w| (w - menus_w).max(0.0));
+            let base = ui.available_width() - reserve - mode_w - 10.0 - 14.0 - help_w - 8.0;
             let icons_row = !simple && base >= toggles_w + row_w;
             let windows_w = if simple { 0.0 } else if icons_row { row_w } else { more_w };
             let fold = base < toggles_w + windows_w;

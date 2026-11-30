@@ -1,0 +1,1185 @@
+//! «Проём»: a hole of a chosen shape (rectangle, arch, circle, oval) cut right through a wall: a plain
+//! block, several blocks standing in one line, or a wall made by «Строить».
+//!
+//! Every piece stays convex. The hole's outline is a convex polygon with whole-unit corners; a piece of
+//! wall it crosses keeps what lies left and right of the hole, and between those, one column per edge of
+//! the outline with what lies above (or below) that edge. Nothing is stored for a hole: the card finds it
+//! again as the part of the wall's outline no piece covers, so a map saved and opened again keeps its
+//! openings movable.
+
+use std::collections::HashSet;
+
+use crate::brush::{self, V3};
+use crate::brushedit;
+use crate::brushes::Brushes;
+use crate::build::geom::{self, V2};
+use crate::doc::SolidOwner;
+use crate::editor::Editor;
+
+const EPS: f64 = 0.01;
+/// Narrowest strip of wall left beside or above a hole, Source units.
+pub const MARGIN: f64 = 4.0;
+/// Smallest hole either way.
+pub const MIN_SIZE: f64 = 8.0;
+/// More pieces than this is not one wall.
+const MAX_PIECES: usize = 96;
+/// The thickest block a hole goes through.
+pub const MAX_THICK: f64 = 256.0;
+
+type Kv = Vec<(String, String)>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Shape {
+    #[default]
+    Rect,
+    Arch,
+    Circle,
+    Oval,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 4] = [Shape::Rect, Shape::Arch, Shape::Circle, Shape::Oval];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Shape::Rect => "rect",
+            Shape::Arch => "arch",
+            Shape::Circle => "circle",
+            Shape::Oval => "oval",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Shape> {
+        Shape::ALL.into_iter().find(|x| x.code() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Shape::Rect => "Прямоугольник",
+            Shape::Arch => "Арка",
+            Shape::Circle => "Круг",
+            Shape::Oval => "Овал",
+        }
+    }
+
+    /// Whether the outline has a curve, and so a number of sides.
+    pub fn round(self) -> bool {
+        !matches!(self, Shape::Rect)
+    }
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn cross2(a: V2, b: V2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+fn sub2(a: V2, b: V2) -> V2 {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+/// Sides of a full circle when none are asked for: the fewest (a multiple of 4, so the outline has a flat
+/// top, bottom and sides) that keep every chord within 1.5 units of the true curve. A window 64 across
+/// gets 12, one 128 across 16, a gate 256 across 24; a small one never fewer than 8.
+pub fn auto_sides(rx: f64, ry: f64) -> u32 {
+    let r = rx.max(ry).max(1.0);
+    (8..=24).step_by(4).find(|n| r * (1.0 - (std::f64::consts::PI / *n as f64).cos()) <= 1.5).unwrap_or(24)
+}
+
+/// The hole's outline in the wall's own coordinates (u along the wall, v up), counter-clockwise, every
+/// corner on whole units, filling the box `lo`..`hi`. An arch is a rectangle under a half ellipse as wide
+/// as it; `sides` is that of the full circle (0: `auto_sides`). None when the box is under `MIN_SIZE`.
+pub fn outline(shape: Shape, lo: V2, hi: V2, sides: u32) -> Option<Vec<V2>> {
+    let (u0, v0, u1, v1) = (lo[0].min(hi[0]), lo[1].min(hi[1]), lo[0].max(hi[0]), lo[1].max(hi[1]));
+    let (w, h) = (u1 - u0, v1 - v0);
+    if w < MIN_SIZE - EPS || h < MIN_SIZE - EPS {
+        return None;
+    }
+    let (cu, cv) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
+    let r = |x: f64| x.round();
+    let mut n = if sides == 0 {
+        match shape {
+            Shape::Arch => auto_sides(w / 2.0, (w / 2.0).min(h)),
+            _ => auto_sides(w / 2.0, h / 2.0),
+        }
+    } else {
+        sides.clamp(8, 48) / 4 * 4
+    };
+    loop {
+        let pts: Vec<V2> = match shape {
+            Shape::Rect => vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+            Shape::Circle | Shape::Oval => {
+                // half a step round gives flat top, bottom and sides; pushed out so they lie on the box dragged
+                let out = 1.0 / (std::f64::consts::PI / n as f64).cos();
+                (0..n)
+                    .map(|k| {
+                        let a = std::f64::consts::TAU * (k as f64 + 0.5) / n as f64;
+                        [r(cu + w / 2.0 * out * a.cos()), r(cv + h / 2.0 * out * a.sin())]
+                    })
+                    .collect()
+            }
+            Shape::Arch => {
+                let (rx, ry) = (w / 2.0, (w / 2.0).min(h));
+                let spring = v1 - ry;
+                let m = n / 2;
+                let mut p = vec![[u0, v0], [u1, v0]];
+                p.extend((0..=m).map(|k| {
+                    let a = std::f64::consts::PI * k as f64 / m as f64;
+                    [r(cu + rx * a.cos()), r(spring + ry * a.sin())]
+                }));
+                p
+            }
+        };
+        let p = tidy(&pts);
+        if p.len() >= 3 && geom::is_convex_ccw(&p) && strictly_convex(&p) {
+            return Some(p);
+        }
+        // rounding a small curve to whole units can dent it: fewer sides
+        if !shape.round() || n <= 8 {
+            return None;
+        }
+        n -= 4;
+    }
+}
+
+/// Without repeated corners and without corners in the middle of a straight edge.
+fn tidy(pts: &[V2]) -> Vec<V2> {
+    let mut p: Vec<V2> = Vec::with_capacity(pts.len());
+    for q in pts {
+        if p.last().is_none_or(|l| (l[0] - q[0]).abs() > EPS || (l[1] - q[1]).abs() > EPS) {
+            p.push(*q);
+        }
+    }
+    while p.len() > 1 && (p[0][0] - p[p.len() - 1][0]).abs() <= EPS && (p[0][1] - p[p.len() - 1][1]).abs() <= EPS {
+        p.pop();
+    }
+    loop {
+        let n = p.len();
+        if n < 3 {
+            return p;
+        }
+        let Some(i) = (0..n).find(|i| {
+            let (a, b, c) = (p[(i + n - 1) % n], p[*i], p[(i + 1) % n]);
+            cross2(sub2(b, a), sub2(c, b)).abs() < 1e-6
+        }) else {
+            return p;
+        };
+        p.remove(i);
+    }
+}
+
+fn strictly_convex(p: &[V2]) -> bool {
+    let n = p.len();
+    (0..n).all(|i| cross2(sub2(p[(i + 1) % n], p[i]), sub2(p[(i + 2) % n], p[(i + 1) % n])) > 1e-6)
+}
+
+fn bbox2(p: &[V2]) -> (V2, V2) {
+    let lo = [p.iter().map(|q| q[0]).fold(f64::MAX, f64::min), p.iter().map(|q| q[1]).fold(f64::MAX, f64::min)];
+    let hi = [p.iter().map(|q| q[0]).fold(f64::MIN, f64::max), p.iter().map(|q| q[1]).fold(f64::MIN, f64::max)];
+    (lo, hi)
+}
+
+fn area2(p: &[V2]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| cross2(p[i], p[(i + 1) % n])).sum::<f64>() / 2.0
+}
+
+/// What an outline is, and its sides as `outline` takes them (0 for a rectangle).
+pub fn classify(p: &[V2]) -> (Shape, u32) {
+    let (lo, hi) = bbox2(p);
+    let on = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let n = p.len();
+    if n == 4 && p.iter().all(|q| (on(q[0], lo[0]) || on(q[0], hi[0])) && (on(q[1], lo[1]) || on(q[1], hi[1]))) {
+        return (Shape::Rect, 0);
+    }
+    // a flat bottom as wide as the whole outline is an arch; an ellipse's bottom is one short edge
+    let bottom: Vec<&V2> = p.iter().filter(|q| on(q[1], lo[1])).collect();
+    if bottom.len() == 2 && bottom.iter().any(|q| on(q[0], lo[0])) && bottom.iter().any(|q| on(q[0], hi[0])) {
+        let sides_up = p.iter().filter(|q| !on(q[1], lo[1]) && (on(q[0], lo[0]) || on(q[0], hi[0]))).count() == 2;
+        let m = if sides_up { n - 3 } else { n - 1 };
+        return (Shape::Arch, 2 * m as u32);
+    }
+    let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+    (if (w - h).abs() <= 1.0 { Shape::Circle } else { Shape::Oval }, n as u32)
+}
+
+/// The wall's own coordinates. `n` is the outward normal of the face the hole is drawn on (level), `t`
+/// runs along the wall (+x or +y on a wall along an axis, so u is a world coordinate), v is the height.
+/// Between `back` and `front` (along `n`) lies the wall's thickness.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub n: V3,
+    pub t: V3,
+    pub front: f64,
+    pub back: f64,
+}
+
+impl Frame {
+    pub fn new(n: V3, front: f64, back: f64) -> Frame {
+        let l = (n[0] * n[0] + n[1] * n[1]).sqrt().max(1e-12);
+        let n = [n[0] / l, n[1] / l, 0.0];
+        let mut t = [-n[1], n[0], 0.0];
+        if t[0] < -1e-9 || (t[0].abs() <= 1e-9 && t[1] < 0.0) {
+            t = [-t[0], -t[1], 0.0];
+        }
+        Frame { n, t, front, back }
+    }
+
+    pub fn uv(&self, p: V3) -> V2 {
+        [dot(self.t, p), p[2]]
+    }
+
+    /// The point at `q` in the wall, `w` along the normal.
+    pub fn at(&self, q: V2, w: f64) -> V3 {
+        [q[0] * self.t[0] + w * self.n[0], q[0] * self.t[1] + w * self.n[1], q[1]]
+    }
+
+    pub fn thick(&self) -> f64 {
+        self.front - self.back
+    }
+}
+
+fn faces(text: &str) -> Option<(Vec<brush::Face>, Vec<Option<brush::Plane>>)> {
+    let s = brushedit::parse(text)?;
+    Some(brush::solid_faces(&s))
+}
+
+/// The wall frame of a brush with `n` as the outward normal of one of its faces: it needs the face
+/// opposite too. None for a face that is not upright, or a block thicker than `MAX_THICK`.
+pub fn frame_of(text: &str, n: V3) -> Option<Frame> {
+    if n[2].abs() > 1e-4 || brushedit::has_disp(text) {
+        return None;
+    }
+    let (fs, _) = faces(text)?;
+    let front = fs.iter().find(|f| dot(f.normal, n) > 0.9999)?;
+    let back = fs.iter().find(|f| dot(f.normal, n) < -0.9999)?;
+    let f = Frame::new(front.normal, dot(front.normal, front.verts[0]), 0.0);
+    let back = dot(f.n, back.verts[0]);
+    let front = dot(f.n, front.verts[0]);
+    (front - back >= 1.0 && front - back <= MAX_THICK).then_some(Frame { front, back, ..f })
+}
+
+/// Whether the brush lies in the frame's slab with a face on each of its planes.
+fn in_slab(text: &str, f: &Frame) -> bool {
+    let Some((fs, _)) = faces(text) else { return false };
+    let on = |s: f64, d: f64| fs.iter().any(|x| dot(x.normal, f.n) * s > 0.9999 && (dot(f.n, x.verts[0]) - d).abs() < EPS);
+    on(1.0, f.front) && on(-1.0, f.back) && fs.iter().all(|x| x.verts.iter().all(|v| dot(f.n, *v) > f.back - EPS && dot(f.n, *v) < f.front + EPS))
+}
+
+/// The brush cut through the middle of the slab, in (u, v), counter-clockwise.
+pub fn section(text: &str, f: &Frame) -> Vec<V2> {
+    let Some((fs, _)) = faces(text) else { return Vec::new() };
+    let mid = (f.front + f.back) / 2.0;
+    let mut pts: Vec<V2> = Vec::new();
+    for x in &fs {
+        let k = x.verts.len();
+        for i in 0..k {
+            let (a, b) = (x.verts[i], x.verts[(i + 1) % k]);
+            let (sa, sb) = (dot(f.n, a) - mid, dot(f.n, b) - mid);
+            if (sa < 0.0) != (sb < 0.0) && (sa - sb).abs() > 1e-12 {
+                let s = sa / (sa - sb);
+                pts.push(f.uv([a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s]));
+            }
+        }
+    }
+    hull2(pts)
+}
+
+/// Counter-clockwise convex hull, corners snapped to whole units when they are within a thousandth.
+fn hull2(mut pts: Vec<V2>) -> Vec<V2> {
+    let snap = |x: f64| if (x - x.round()).abs() < 1e-3 { x.round() } else { x };
+    for p in pts.iter_mut() {
+        *p = [snap(p[0]), snap(p[1])];
+    }
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+    if pts.len() < 3 {
+        return pts;
+    }
+    let mut lower: Vec<V2> = Vec::new();
+    for p in &pts {
+        while lower.len() >= 2 && cross2(sub2(lower[lower.len() - 1], lower[lower.len() - 2]), sub2(*p, lower[lower.len() - 1])) <= 1e-9 {
+            lower.pop();
+        }
+        lower.push(*p);
+    }
+    let mut upper: Vec<V2> = Vec::new();
+    for p in pts.iter().rev() {
+        while upper.len() >= 2 && cross2(sub2(upper[upper.len() - 1], upper[upper.len() - 2]), sub2(*p, upper[upper.len() - 1])) <= 1e-9 {
+            upper.pop();
+        }
+        upper.push(*p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// The pieces of the wall `seed` belongs to in this frame: brushes of the same owner lying in the same
+/// slab and joined to it, one by one. None past `MAX_PIECES`.
+pub fn group(b: &Brushes, ed: &Editor, seed: u64, f: &Frame) -> Option<Vec<u64>> {
+    let owner = b.info.get(&seed)?.owner.clone();
+    // the box's extent along the normal, which must reach both planes
+    let span = |lo: V3, hi: V3| {
+        let (mut a, mut z) = (0.0, 0.0);
+        for k in 0..3 {
+            let (p, q) = (f.n[k] * lo[k], f.n[k] * hi[k]);
+            a += p.min(q);
+            z += p.max(q);
+        }
+        (a, z)
+    };
+    let cands: Vec<(u64, V3, V3)> = b
+        .info
+        .iter()
+        .filter(|(_, i)| i.owner == owner && !i.geo.disp)
+        .filter(|(_, i)| {
+            let (a, z) = span(i.geo.lo, i.geo.hi);
+            a < f.back + EPS && z > f.front - EPS
+        })
+        .filter(|(id, _)| ed.doc.solid(**id).is_some_and(|t| in_slab(t, f)))
+        .map(|(id, i)| (*id, i.geo.lo, i.geo.hi))
+        .collect();
+    let touch = |p: &(u64, V3, V3), q: &(u64, V3, V3)| (0..3).all(|k| p.2[k] > q.1[k] - EPS && q.2[k] > p.1[k] - EPS);
+    let start = cands.iter().position(|c| c.0 == seed)?;
+    let mut inside = vec![false; cands.len()];
+    inside[start] = true;
+    let mut stack = vec![start];
+    let mut out = Vec::new();
+    while let Some(i) = stack.pop() {
+        out.push(cands[i].0);
+        if out.len() > MAX_PIECES {
+            return None;
+        }
+        for j in 0..cands.len() {
+            if !inside[j] && touch(&cands[i], &cands[j]) {
+                // boxes touching at a corner of a diagonal wall may not share anything: the sections decide
+                let (si, sj) = (section(ed.doc.solid(cands[i].0)?, f), section(ed.doc.solid(cands[j].0)?, f));
+                if share(&si, &sj) {
+                    inside[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Two convex outlines overlap or touch along an edge.
+fn share(a: &[V2], b: &[V2]) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    // grown by a hair, two pieces meeting edge to edge overlap
+    let grow = |p: &[V2]| -> Vec<V2> {
+        let c = [p.iter().map(|q| q[0]).sum::<f64>() / p.len() as f64, p.iter().map(|q| q[1]).sum::<f64>() / p.len() as f64];
+        p.iter()
+            .map(|q| {
+                let d = sub2(*q, c);
+                let l = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-9);
+                [q[0] + d[0] / l * 0.05, q[1] + d[1] / l * 0.05]
+            })
+            .collect()
+    };
+    geom::overlap_area(&grow(a), &grow(b)) > 1e-4
+}
+
+/// Parts of `hull` (counter-clockwise) no piece covers, each counter-clockwise. The boundary of the hull
+/// minus the pieces: hull edges counted once, piece edges once the other way; a joint between two pieces
+/// cancels, and so does a piece edge on the hull's outline. None when pieces overlap or what is left does
+/// not close into loops.
+fn uncovered(hull: &[V2], pieces: &[Vec<V2>]) -> Option<Vec<Vec<V2>>> {
+    struct Line {
+        dir: V2,
+        off: f64,
+        spans: Vec<(f64, f64, i32)>,
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let mut add = |p: V2, q: V2, w: i32| {
+        let d = sub2(q, p);
+        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        if l < 1e-6 {
+            return;
+        }
+        let mut dir = [d[0] / l, d[1] / l];
+        let mut s = 1;
+        if dir[0] < -1e-9 || (dir[0].abs() <= 1e-9 && dir[1] < 0.0) {
+            dir = [-dir[0], -dir[1]];
+            s = -1;
+        }
+        let off = cross2(dir, p);
+        let (a, b) = (dir[0] * p[0] + dir[1] * p[1], dir[0] * q[0] + dir[1] * q[1]);
+        let span = (a.min(b), a.max(b), w * s);
+        match lines.iter_mut().find(|x| (x.dir[0] - dir[0]).abs() < 1e-6 && (x.dir[1] - dir[1]).abs() < 1e-6 && (x.off - off).abs() < 1e-3) {
+            Some(x) => x.spans.push(span),
+            None => lines.push(Line { dir, off, spans: vec![span] }),
+        }
+    };
+    for (poly, w) in std::iter::once((hull, 1)).chain(pieces.iter().map(|p| (p.as_slice(), -1))) {
+        let n = poly.len();
+        for i in 0..n {
+            add(poly[i], poly[(i + 1) % n], w);
+        }
+    }
+    let mut segs: Vec<(V2, V2)> = Vec::new();
+    for l in &lines {
+        let mut xs: Vec<f64> = l.spans.iter().flat_map(|s| [s.0, s.1]).collect();
+        xs.sort_by(f64::total_cmp);
+        xs.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        let at = |t: f64| [t * l.dir[0] - l.off * l.dir[1], t * l.dir[1] + l.off * l.dir[0]];
+        for k in 0..xs.len().saturating_sub(1) {
+            let m = (xs[k] + xs[k + 1]) / 2.0;
+            let sum: i32 = l.spans.iter().filter(|s| s.0 < m && m < s.1).map(|s| s.2).sum();
+            match sum {
+                0 => {}
+                1 => segs.push((at(xs[k]), at(xs[k + 1]))),
+                -1 => segs.push((at(xs[k + 1]), at(xs[k]))),
+                _ => return None,
+            }
+        }
+    }
+    let near = |a: V2, b: V2| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3;
+    let mut used = vec![false; segs.len()];
+    let mut loops = Vec::new();
+    for s in 0..segs.len() {
+        if used[s] {
+            continue;
+        }
+        used[s] = true;
+        let mut lp = vec![segs[s].0];
+        let mut end = segs[s].1;
+        let start = segs[s].0;
+        let mut guard = 0;
+        while !near(end, start) {
+            let next = (0..segs.len()).find(|j| !used[*j] && near(segs[*j].0, end))?;
+            used[next] = true;
+            lp.push(segs[next].0);
+            end = segs[next].1;
+            guard += 1;
+            if guard > segs.len() {
+                return None;
+            }
+        }
+        let snap = |x: f64| if (x - x.round()).abs() < 1e-3 { x.round() } else { x };
+        let lp: Vec<V2> = tidy(&lp.iter().map(|p| [snap(p[0]), snap(p[1])]).collect::<Vec<_>>());
+        if lp.len() >= 3 {
+            loops.push(lp);
+        }
+    }
+    Some(loops)
+}
+
+/// A wall with holes cut by «Проём» (or by «Вычесть» with any block).
+#[derive(Clone, Debug)]
+pub struct CutWall {
+    pub ids: Vec<u64>,
+    pub owner: SolidOwner,
+    pub frame: Frame,
+    /// Each hole's outline in (u, v), counter-clockwise, left to right.
+    pub holes: Vec<Vec<V2>>,
+    /// The wall's middle section, counter-clockwise.
+    pub outline: Vec<V2>,
+    pub bottom: f64,
+    texts: Vec<String>,
+    /// The whole wall as one brush, holes filled.
+    hull: String,
+}
+
+/// The wall brush `id` belongs to and its holes, when it has any and every one of them is a convex hole
+/// inside the wall (or a doorway down to its bottom).
+pub fn wall_of(b: &Brushes, ed: &Editor, id: u64) -> Option<CutWall> {
+    let text = ed.doc.solid(id)?;
+    if brushedit::has_disp(text) {
+        return None;
+    }
+    let (fs, _) = faces(text)?;
+    let mut seen: Vec<V3> = Vec::new();
+    for x in &fs {
+        let n = x.normal;
+        if n[2].abs() > 1e-6 || seen.iter().any(|s| dot(*s, n).abs() > 0.9999) {
+            continue;
+        }
+        seen.push(n);
+        let Some(f) = frame_of(text, n) else { continue };
+        let Some(ids) = group(b, ed, id, &f) else { continue };
+        if let Some(w) = read_wall(b, ed, ids, f) {
+            if !w.holes.is_empty() {
+                return Some(w);
+            }
+        }
+    }
+    None
+}
+
+fn read_wall(b: &Brushes, ed: &Editor, ids: Vec<u64>, f: Frame) -> Option<CutWall> {
+    let owner = b.info.get(ids.first()?)?.owner.clone();
+    let texts: Vec<String> = ids.iter().map(|i| ed.doc.solid(*i).map(str::to_string)).collect::<Option<_>>()?;
+    let secs: Vec<Vec<V2>> = texts.iter().map(|t| section(t, &f)).collect();
+    if secs.iter().any(|s| s.len() < 3) {
+        return None;
+    }
+    let outline = hull2(secs.iter().flatten().copied().collect());
+    let mut holes = uncovered(&outline, &secs)?;
+    let (olo, _) = bbox2(&outline);
+    let bottom_edge = |p: V2, q: V2| (p[1] - olo[1]).abs() < EPS && (q[1] - olo[1]).abs() < EPS;
+    let n = outline.len();
+    for h in &holes {
+        if area2(h) < 1.0 || !geom::is_convex_ccw(h) {
+            return None;
+        }
+        // an edge on the outline other than its bottom is a notch in the wall, not a hole
+        let k = h.len();
+        for i in 0..k {
+            let (p, q) = (h[i], h[(i + 1) % k]);
+            let on_outline = (0..n).any(|j| {
+                let (a, c) = (outline[j], outline[(j + 1) % n]);
+                let e = sub2(c, a);
+                let l = (e[0] * e[0] + e[1] * e[1]).sqrt();
+                l > 0.0 && (cross2(e, sub2(p, a)) / l).abs() < EPS && (cross2(e, sub2(q, a)) / l).abs() < EPS
+            });
+            if on_outline && !bottom_edge(p, q) {
+                return None;
+            }
+        }
+    }
+    holes.sort_by(|p, q| bbox2(p).0[0].total_cmp(&bbox2(q).0[0]).then(bbox2(p).0[1].total_cmp(&bbox2(q).0[1])));
+    let hull = hull_of(&texts)?;
+    let vol: f64 = texts.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
+    let gap: f64 = holes.iter().map(|h| area2(h)).sum::<f64>() * f.thick();
+    let whole = crate::reshape::volume(&hull)?;
+    if (whole - vol - gap).abs() > 2.0_f64.max(whole * 1e-5) {
+        return None;
+    }
+    Some(CutWall { ids, owner, frame: f, holes, outline, bottom: olo[1], texts, hull })
+}
+
+/// One brush wrapped round all of `texts`, its sides those of theirs that have every corner behind them.
+/// None when that is not a closed solid.
+fn hull_of(texts: &[String]) -> Option<String> {
+    let mut pts: Vec<V3> = Vec::new();
+    let mut sides: Vec<(V3, f64, Kv)> = Vec::new();
+    for t in texts {
+        let (fs, planes) = faces(t)?;
+        let kvs = brushedit::side_kvs(t);
+        for x in &fs {
+            for v in &x.verts {
+                if !pts.iter().any(|p| (0..3).all(|k| (p[k] - v[k]).abs() < EPS)) {
+                    pts.push(*v);
+                }
+            }
+        }
+        for (i, pl) in planes.iter().enumerate() {
+            if let (Some(pl), Some(kv)) = (pl, kvs.get(i)) {
+                sides.push((pl.n, pl.d, kv.clone()));
+            }
+        }
+    }
+    let mut out: Vec<(V3, f64, Kv)> = Vec::new();
+    for (n, d, kv) in sides {
+        if out.iter().any(|o| dot(o.0, n) > 0.9999 && (o.1 - d).abs() < EPS) {
+            continue;
+        }
+        let on = pts.iter().filter(|p| (dot(n, **p) - d).abs() < EPS).count();
+        if on >= 3 && pts.iter().all(|p| dot(n, *p) - d < EPS) {
+            out.push((n, d, kv));
+        }
+    }
+    if out.len() < 4 {
+        return None;
+    }
+    let kvs: Vec<Kv> = out.into_iter().map(|o| o.2).collect();
+    let text = crate::reshape::with_sides(&texts[0], &kvs);
+    let (fs, _) = faces(&text)?;
+    (fs.len() == kvs.len()).then_some(text)
+}
+
+/// A side through the line `p1`–`p2` of the wall, facing `out` in (u, v), with the look `kv`.
+fn side_on(f: &Frame, p1: V2, p2: V2, out: V2, kv: &Kv, id: u64) -> Kv {
+    let a = f.at(p1, f.front);
+    let mut b = f.at(p2, f.front);
+    let mut c = [a[0] + f.n[0] * 16.0, a[1] + f.n[1] * 16.0, a[2]];
+    let normal = [out[0] * f.t[0], out[0] * f.t[1], out[1]];
+    // Source's outward normal is (c - a) x (b - a)
+    if dot(cross(sub(c, a), sub(b, a)), normal) < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+    }
+    let num = crate::reshape::num;
+    let plane = [a, b, c].iter().map(|p| format!("({} {} {})", num(p[0]), num(p[1]), num(p[2]))).collect::<Vec<_>>().join(" ");
+    let mut kv = kv.clone();
+    for (k, v) in kv.iter_mut() {
+        match k.as_str() {
+            "id" => *v = id.to_string(),
+            "plane" => *v = plane.clone(),
+            _ => {}
+        }
+    }
+    if !kv.iter().any(|(k, _)| k == "plane") {
+        kv.push(("plane".into(), plane));
+    }
+    kv
+}
+
+/// The look a reveal or a joint inside the wall takes: the material of the reveals the wall has already,
+/// else of its top, else of its ends, else of its face; texture axes lined up with the world.
+pub struct Edge {
+    template: Kv,
+}
+
+impl Edge {
+    fn of(texts: &[String], f: &Frame, outline: &[V2]) -> Edge {
+        let mut best: Option<(u8, Kv)> = None;
+        let (olo, ohi) = bbox2(outline);
+        for t in texts {
+            let Some((fs, _)) = faces(t) else { continue };
+            let kvs = brushedit::side_kvs(t);
+            for x in &fs {
+                let Some(kv) = kvs.get(x.side_index) else { continue };
+                let mat = kv.iter().find(|(k, _)| k == "material").map(|(_, v)| v.to_ascii_uppercase()).unwrap_or_default();
+                let slab = dot(x.normal, f.n).abs() > 0.999;
+                let c = x.verts.iter().fold([0.0; 3], |a, v| [a[0] + v[0], a[1] + v[1], a[2] + v[2]]);
+                let c = f.uv([c[0] / x.verts.len() as f64, c[1] / x.verts.len() as f64, c[2] / x.verts.len() as f64]);
+                let inner = c[0] > olo[0] + EPS && c[0] < ohi[0] - EPS && c[1] > olo[1] + EPS && c[1] < ohi[1] - EPS;
+                let tools = mat.starts_with("TOOLS/");
+                let rank = if slab {
+                    4
+                } else if tools {
+                    5
+                } else if inner {
+                    0
+                } else if x.normal[2] > 0.999 {
+                    1
+                } else if x.normal[2].abs() < 0.001 {
+                    2
+                } else {
+                    3
+                };
+                if best.as_ref().is_none_or(|b| rank < b.0) {
+                    best = Some((rank, kv.clone()));
+                }
+            }
+        }
+        Edge { template: best.map(|b| b.1).unwrap_or_default() }
+    }
+
+    fn kv(&self, normal: V3) -> Kv {
+        let mut kv = self.template.clone();
+        let get = |k: &str| kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (u, v) = crate::reshape::world_axes(normal, &get("uaxis"), &get("vaxis"));
+        for (k, val) in kv.iter_mut() {
+            match k.as_str() {
+                "uaxis" => *val = u.clone(),
+                "vaxis" => *val = v.clone(),
+                "rotation" => *val = "0".into(),
+                _ => {}
+            }
+        }
+        kv.retain(|(k, _)| k != "dispinfo");
+        kv
+    }
+}
+
+/// The parts of `text` outside the hole `hole`: what lies left and right of it, and for every edge of its
+/// outline the column over that edge on the far side of it. Ok(None) when the brush misses the hole.
+fn cut_piece(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fresh: &mut dyn FnMut() -> u64) -> Result<Option<Vec<String>>, String> {
+    let sec = section(text, f);
+    if sec.len() < 3 || geom::overlap_area(&sec, hole) < 0.25 {
+        return Ok(None);
+    }
+    let (lo, hi) = bbox2(hole);
+    let side = |t: &str, p1: V2, p2: V2, out: V2, fresh: &mut dyn FnMut() -> u64| -> Option<String> {
+        let n3 = [out[0] * f.t[0], out[0] * f.t[1], out[1]];
+        let l = dot(n3, n3).sqrt();
+        let kv = side_on(f, p1, p2, out, &edge.kv([n3[0] / l, n3[1] / l, n3[2] / l]), fresh());
+        crate::reshape::with_extra_side(t, kv)
+    };
+    let upright = |t: &str, u: f64, keep_left: bool, fresh: &mut dyn FnMut() -> u64| side(t, [u, 0.0], [u, 64.0], if keep_left { [1.0, 0.0] } else { [-1.0, 0.0] }, fresh);
+    let mut out: Vec<String> = Vec::new();
+    out.extend(upright(text, lo[0], true, fresh));
+    out.extend(upright(text, hi[0], false, fresh));
+    let n = hole.len();
+    for i in 0..n {
+        let (a, c) = (hole[i], hole[(i + 1) % n]);
+        let e = sub2(c, a);
+        if e[0].abs() < EPS {
+            continue;
+        }
+        let (u0, u1) = (a[0].min(c[0]), a[0].max(c[0]));
+        // keep the far side of the edge: its outward normal (e.y, -e.x) turned round faces the hole
+        let out_n = [e[1], -e[0]];
+        let Some(t) = upright(text, u0, false, fresh) else { continue };
+        let Some(t) = upright(&t, u1, true, fresh) else { continue };
+        let Some(t) = side(&t, a, c, [-out_n[0], -out_n[1]], fresh) else { continue };
+        out.push(t);
+    }
+    out.retain(|t| crate::reshape::volume(t).is_some_and(|v| v > 0.5));
+    if out.iter().any(|t| crate::reshape::thickness(t) < 1.0 - 1e-6) {
+        return Err("Рядом с краем остался бы кусок тоньше единицы — сдвиньте проём или измените его размер".into());
+    }
+    Ok(Some(out))
+}
+
+/// A planned change of brushes: what goes, and what comes (texts with stand-in ids, renumbered by the
+/// caller) under which owner. `keep` are pieces of the wall left as they were.
+pub struct Plan {
+    pub remove: Vec<(u64, SolidOwner)>,
+    pub add: Vec<(String, SolidOwner)>,
+    pub keep: Vec<u64>,
+    pub label: &'static str,
+}
+
+/// How a hole of the card changes.
+#[derive(Clone, Copy, Debug)]
+pub enum Edit {
+    /// By (along, up), Source units.
+    Move(V2),
+    Fill,
+    /// Width, height, height of its bottom above the wall's bottom, sides (0: as it is).
+    Size([f64; 3], u32),
+}
+
+fn temp_ids() -> impl FnMut() -> u64 {
+    let mut n = 1_000_000_000u64;
+    move || {
+        n += 1;
+        n
+    }
+}
+
+/// A hole of `shape` filling the box between `lo` and `hi` (Source points on the face of brush `id` whose
+/// outward normal is `n`), cut through every piece of that wall it reaches. The pieces it misses stay.
+pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape: Shape, sides: u32) -> Result<Plan, String> {
+    let text = ed.doc.solid(id).ok_or("Этого блока больше нет")?;
+    let f = frame_of(text, n).ok_or("Проём режется через отвесную грань блока — наведите на стену сбоку")?;
+    let ids = group(b, ed, id, &f).ok_or("Стена из слишком многих кусков")?;
+    let (a, c) = (f.uv(lo), f.uv(hi));
+    let r = |x: f64| x.round();
+    let hole = outline(shape, [r(a[0].min(c[0])), r(a[1].min(c[1]))], [r(a[0].max(c[0])), r(a[1].max(c[1]))], sides).ok_or(format!("Проём меньше {MIN_SIZE:.0} единиц — тяните дальше"))?;
+    let texts: Vec<(u64, String, SolidOwner)> = ids.iter().filter_map(|i| Some((*i, ed.doc.solid(*i)?.to_string(), ed.doc.solid_owner(*i)?.clone()))).collect();
+    let secs: Vec<Vec<V2>> = texts.iter().map(|t| section(&t.1, &f)).collect();
+    // the hole must lie on the wall, not past its edge or over another hole
+    let covered: f64 = secs.iter().filter(|s| s.len() >= 3).map(|s| geom::overlap_area(s, &hole)).sum();
+    if covered < area2(&hole) - 0.5 {
+        return Err("Проём вышел бы за край стены или задел бы другой проём".into());
+    }
+    let outline = hull2(secs.iter().flatten().copied().collect());
+    fits(&outline, bbox2(&outline).0[1], &hole)?;
+    let edge = Edge::of(&texts.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), &f, &outline);
+    let mut fresh = temp_ids();
+    let mut plan = Plan { remove: Vec::new(), add: Vec::new(), keep: Vec::new(), label: "Проём" };
+    for (pid, t, o) in &texts {
+        match cut_piece(t, &f, &hole, &edge, &mut fresh)? {
+            None => plan.keep.push(*pid),
+            Some(parts) => {
+                plan.remove.push((*pid, o.clone()));
+                plan.add.extend(parts.into_iter().map(|p| (p, o.clone())));
+            }
+        }
+    }
+    if plan.remove.is_empty() {
+        return Err("Проём не задевает стену".into());
+    }
+    Ok(plan)
+}
+
+/// Hole `k` of the wall `id` belongs to moved, resized or filled in: the wall is cut again from its whole
+/// with every hole, and each piece's faces take the look of the old faces on the same plane at the same spot.
+pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Result<Plan, String> {
+    let w = wall_of(b, ed, id).ok_or("У этой стены нет проёмов, которые можно править")?;
+    let mut holes = w.holes.clone();
+    if k >= holes.len() {
+        return Err(format!("нет проёма {}", k + 1));
+    }
+    let label = match edit {
+        Edit::Fill => {
+            holes.remove(k);
+            "Заделать проём"
+        }
+        Edit::Move(d) => {
+            for p in holes[k].iter_mut() {
+                *p = [p[0] + d[0].round(), p[1] + d[1].round()];
+            }
+            "Сдвинуть проём"
+        }
+        Edit::Size(s, sides) => {
+            let (shape, had) = classify(&holes[k]);
+            let (lo, hi) = bbox2(&holes[k]);
+            let cu = ((lo[0] + hi[0]) / 2.0).round();
+            let wdt = s[0].round().max(MIN_SIZE);
+            let u0 = cu - (wdt / 2.0).floor();
+            let v0 = (w.bottom + s[2]).round();
+            let sides = if sides > 0 { sides } else { had };
+            holes[k] = outline(shape, [u0, v0], [u0 + wdt, v0 + s[1].round().max(MIN_SIZE)], sides).ok_or(format!("Проём меньше {MIN_SIZE:.0} единиц"))?;
+            "Размер проёма"
+        }
+    };
+    if let Some(h) = holes.get(k).filter(|_| !matches!(edit, Edit::Fill)) {
+        fits(&w.outline, w.bottom, h)?;
+        for (j, g) in holes.iter().enumerate() {
+            if j != k && apart(h, g) < 2.0 {
+                return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного стены".into());
+            }
+        }
+    }
+    let edge = Edge::of(&w.texts, &w.frame, &w.outline);
+    let mut fresh = temp_ids();
+    let mut pieces = vec![w.hull.clone()];
+    for h in &holes {
+        let mut next = Vec::new();
+        for p in pieces {
+            match cut_piece(&p, &w.frame, h, &edge, &mut fresh)? {
+                Some(parts) => next.extend(parts),
+                None => next.push(p),
+            }
+        }
+        pieces = next;
+    }
+    let pieces = merged(pieces, &mut fresh);
+    let olds = old_faces(&w.texts);
+    let mut plan = Plan { remove: w.ids.iter().map(|i| (*i, w.owner.clone())).collect(), add: Vec::new(), keep: Vec::new(), label };
+    for p in pieces {
+        plan.add.push((dress(&p, &olds, &w.frame, &edge)?, w.owner.clone()));
+    }
+    Ok(plan)
+}
+
+/// The hole stays inside the wall with `MARGIN` of wall round it, or reaches right down to its bottom.
+fn fits(outline: &[V2], bottom: f64, h: &[V2]) -> Result<(), String> {
+    let (lo, hi) = bbox2(h);
+    let (_, ohi) = bbox2(outline);
+    let low = lo[1] - bottom;
+    let fail = || Err("Проём вышел бы за край стены — оставьте вокруг хоть немного стены".to_string());
+    if low < -EPS || (low > EPS && low < MARGIN - EPS) || hi[1] > ohi[1] - MARGIN + EPS {
+        return fail();
+    }
+    let mut grown = vec![[lo[0] - MARGIN, lo[1]], [hi[0] + MARGIN, lo[1]], [hi[0] + MARGIN, hi[1] + MARGIN], [lo[0] - MARGIN, hi[1] + MARGIN]];
+    if low > EPS {
+        grown[0][1] -= MARGIN;
+        grown[1][1] -= MARGIN;
+    }
+    if geom::overlap_area(outline, &grown) < area2(&grown) - 0.5 {
+        return fail();
+    }
+    Ok(())
+}
+
+/// Distance between the boxes of two outlines (0 when they overlap).
+fn apart(a: &[V2], b: &[V2]) -> f64 {
+    let (al, ah) = bbox2(a);
+    let (bl, bh) = bbox2(b);
+    let gx = (bl[0] - ah[0]).max(al[0] - bh[0]).max(0.0);
+    let gy = (bl[1] - ah[1]).max(al[1] - bh[1]).max(0.0);
+    gx.max(gy)
+}
+
+/// Neighbouring pieces that together are one convex brush, as one.
+fn merged(mut pieces: Vec<String>, fresh: &mut dyn FnMut() -> u64) -> Vec<String> {
+    let mut i = 0;
+    while i < pieces.len() {
+        let mut j = i + 1;
+        let mut joined = false;
+        while j < pieces.len() {
+            if let Ok(m) = crate::reshape::merge(&[pieces[i].clone(), pieces[j].clone()], &mut *fresh) {
+                pieces[i] = m;
+                pieces.remove(j);
+                joined = true;
+                continue;
+            }
+            j += 1;
+        }
+        if !joined {
+            i += 1;
+        }
+    }
+    pieces
+}
+
+struct OldFace {
+    n: V3,
+    d: f64,
+    poly: Vec<V3>,
+    kv: Kv,
+}
+
+fn old_faces(texts: &[String]) -> Vec<OldFace> {
+    let mut out = Vec::new();
+    for t in texts {
+        let Some((fs, _)) = faces(t) else { continue };
+        let kvs = brushedit::side_kvs(t);
+        for x in fs {
+            if let Some(kv) = kvs.get(x.side_index) {
+                out.push(OldFace { n: x.normal, d: dot(x.normal, x.verts[0]), poly: x.verts, kv: kv.clone() });
+            }
+        }
+    }
+    out
+}
+
+/// A polygon on a plane facing `n`, in two of its coordinates, counter-clockwise.
+fn flat(poly: &[V3], n: V3) -> Vec<V2> {
+    let a = (0..3).max_by(|x, y| n[*x].abs().total_cmp(&n[*y].abs())).unwrap();
+    let (i, j) = ((a + 1) % 3, (a + 2) % 3);
+    let mut p: Vec<V2> = poly.iter().map(|v| [v[i], v[j]]).collect();
+    if area2(&p) < 0.0 {
+        p.reverse();
+    }
+    p
+}
+
+const LOOK: [&str; 6] = ["material", "uaxis", "vaxis", "rotation", "lightmapscale", "smoothing_groups"];
+
+/// Every face of `text` on a plane where the old wall had faces takes the look of the old face there;
+/// any other (a reveal, a joint) takes the edge look. Err when old faces with different looks lie under
+/// one new face: one would be painted over the other.
+fn dress(text: &str, olds: &[OldFace], f: &Frame, edge: &Edge) -> Result<String, String> {
+    let (fs, _) = faces(text).ok_or("Проём не вышел: кусок стены не сложился")?;
+    let mut sides = brushedit::side_kvs(text);
+    for x in &fs {
+        let d = dot(x.normal, x.verts[0]);
+        let same: Vec<&OldFace> = olds.iter().filter(|o| dot(o.n, x.normal) > 0.9999 && (o.d - d).abs() < EPS).collect();
+        let look: Kv = if same.is_empty() {
+            edge.kv(x.normal)
+        } else {
+            let me = flat(&x.verts, x.normal);
+            let over: Vec<&&OldFace> = same.iter().filter(|o| geom::overlap_area(&flat(&o.poly, o.n), &me) > 0.25).collect();
+            let key = |o: &OldFace| LOOK.iter().take(3).map(|k| o.kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.to_ascii_uppercase()).unwrap_or_default()).collect::<Vec<_>>();
+            let looks: HashSet<Vec<String>> = over.iter().map(|o| key(o)).collect();
+            if looks.len() > 1 && dot(x.normal, f.n).abs() > 0.999 {
+                return Err("С одной стороны у стены разная отделка — проём закрасил бы одну другой. Проём не тронут".into());
+            }
+            let mid = |p: &[V3]| p.iter().fold([0.0; 3], |a, v| [a[0] + v[0] / p.len() as f64, a[1] + v[1] / p.len() as f64, a[2] + v[2] / p.len() as f64]);
+            let here = mid(&x.verts);
+            let dist = |o: &OldFace| {
+                let c = sub(mid(&o.poly), here);
+                dot(c, c)
+            };
+            // under the face, the old face it covers most; over a filled hole, the nearest one
+            let pick = match over.iter().max_by(|p, q| geom::overlap_area(&flat(&p.poly, p.n), &me).total_cmp(&geom::overlap_area(&flat(&q.poly, q.n), &me))) {
+                Some(o) => &o.kv,
+                None => &same.iter().min_by(|p, q| dist(p).total_cmp(&dist(q))).unwrap().kv,
+            };
+            pick.clone()
+        };
+        let Some(side) = sides.get_mut(x.side_index) else { continue };
+        for key in LOOK {
+            let Some(v) = look.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()) else { continue };
+            match side.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = v,
+                None => side.push((key.to_string(), v)),
+            }
+        }
+    }
+    Ok(crate::reshape::with_sides(text, &sides))
+}
+
+/// One opening as the card lists it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HoleRow {
+    pub shape: &'static str,
+    /// What the card calls it.
+    pub name: &'static str,
+    pub w: f64,
+    pub h: f64,
+    /// Its bottom above the wall's bottom.
+    pub z0: f64,
+    /// Sides of a round one as a full circle; 0 for a rectangle.
+    pub sides: u32,
+    /// Its middle, Source units.
+    pub at: [f64; 3],
+    /// Along the wall, as a unit vector (for the arrows).
+    pub along: [f64; 3],
+    /// Read by the older box reader (`openings`): moved and filled through its ops.
+    pub boxed: bool,
+}
+
+pub fn rows(w: &CutWall) -> Vec<HoleRow> {
+    w.holes
+        .iter()
+        .map(|h| {
+            let (shape, sides) = classify(h);
+            let (lo, hi) = bbox2(h);
+            let z0 = lo[1] - w.bottom;
+            let name = match shape {
+                Shape::Rect if z0 < EPS => "дверь",
+                Shape::Rect => "окно",
+                Shape::Arch => "арка",
+                Shape::Circle => "круг",
+                Shape::Oval => "овал",
+            };
+            let mid = w.frame.at([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0], (w.frame.front + w.frame.back) / 2.0);
+            HoleRow { shape: shape.code(), name, w: hi[0] - lo[0], h: hi[1] - lo[1], z0, sides, at: mid, along: w.frame.t, boxed: false }
+        })
+        .collect()
+}
+
+/// The pieces' (u, v) box, for keeping a drawn hole on the wall.
+pub fn extent(b: &Brushes, ed: &Editor, id: u64, f: &Frame) -> Option<(V2, V2, Vec<u64>)> {
+    let ids = group(b, ed, id, f)?;
+    let pts: Vec<V2> = ids.iter().filter_map(|i| ed.doc.solid(*i)).flat_map(|t| section(t, f)).collect();
+    if pts.is_empty() {
+        return None;
+    }
+    let (lo, hi) = bbox2(&pts);
+    Some((lo, hi, ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxed(lo: V3, hi: V3, mat: &str, n: &mut u64) -> String {
+        brushedit::box_solid(lo, hi, mat, || {
+            *n += 1;
+            *n
+        })
+    }
+
+    /// Whether p is inside the solid (strictly, by `m`).
+    fn inside(text: &str, p: V3, m: f64) -> bool {
+        let (_, planes) = faces(text).unwrap();
+        planes.iter().flatten().all(|pl| dot(pl.n, p) - pl.d < -m)
+    }
+
+    fn check_pieces(pieces: &[String], wall: (V3, V3), hole: &[V2], f: &Frame) {
+        for p in pieces {
+            let (fs, planes) = faces(p).unwrap();
+            assert_eq!(fs.len(), planes.iter().flatten().count(), "every side has a face: {p}");
+            assert!(crate::reshape::thickness(p) >= 1.0 - 1e-6, "thin piece {p}");
+            for c in crate::reshape::corners(p) {
+                for k in 0..3 {
+                    assert!((c[k] - c[k].round()).abs() < 1e-6, "whole units {c:?}");
+                }
+            }
+        }
+        let vol: f64 = pieces.iter().map(|p| crate::reshape::volume(p).unwrap()).sum();
+        let full: f64 = (0..3).map(|k| wall.1[k] - wall.0[k]).product();
+        assert!((vol - (full - area2(hole) * f.thick())).abs() < 1e-3, "volume {vol} vs {}", full - area2(hole) * f.thick());
+        // points inside the hole are in no piece, points of the wall elsewhere in exactly one
+        let (lo, hi) = bbox2(hole);
+        let mut k = 0;
+        for i in 0..40 {
+            for j in 0..40 {
+                let q = [wall.0[0] + (wall.1[0] - wall.0[0]) * (i as f64 + 0.37) / 40.0, wall.0[2] + (wall.1[2] - wall.0[2]) * (j as f64 + 0.53) / 40.0];
+                let p = f.at(q, (f.front + f.back) / 2.0);
+                let p = [q[0], p[1], q[1]];
+                let n = pieces.iter().filter(|s| inside(s, p, 1e-6)).count();
+                let mut hole_in = true;
+                let m = hole.len();
+                let mut edge = false;
+                for a in 0..m {
+                    let (s, e) = (hole[a], hole[(a + 1) % m]);
+                    let c = cross2(sub2(e, s), sub2(q, s));
+                    hole_in &= c > 0.0;
+                    edge |= c.abs() < 1e-6;
+                }
+                let _ = (lo, hi);
+                if edge {
+                    continue;
+                }
+                assert_eq!(n, if hole_in { 0 } else { 1 }, "point {q:?} in the hole: {hole_in}");
+                k += 1;
+            }
+        }
+        assert!(k > 1000);
+    }
+
+    #[test]
+    fn every_shape_cuts_into_convex_whole_unit_pieces() {
+        let mut n = 100;
+        let wall = ([0.0, 0.0, 0.0], [256.0, 16.0, 192.0]);
+        let text = boxed(wall.0, wall.1, "BRICK/BRICKWALL001A", &mut n);
+        let f = frame_of(&text, [0.0, -1.0, 0.0]).unwrap();
+        assert_eq!((f.t, f.front, f.back), ([1.0, 0.0, 0.0], 0.0, -16.0));
+        for (shape, lo, hi) in [
+            (Shape::Rect, [96.0, 48.0], [160.0, 112.0]),
+            (Shape::Arch, [96.0, 0.0], [160.0, 128.0]),
+            (Shape::Arch, [64.0, 40.0], [192.0, 100.0]),
+            (Shape::Circle, [80.0, 40.0], [176.0, 136.0]),
+            (Shape::Circle, [116.0, 60.0], [140.0, 84.0]),
+            (Shape::Oval, [40.0, 64.0], [216.0, 128.0]),
+        ] {
+            let hole = outline(shape, lo, hi, 0).unwrap_or_else(|| panic!("{shape:?}"));
+            let (back, sides) = classify(&hole);
+            assert_eq!(back, shape, "{hole:?}");
+            let edge = Edge::of(&[text.clone()], &f, &section(&text, &f));
+            let mut fresh = temp_ids();
+            let pieces = cut_piece(&text, &f, &hole, &edge, &mut fresh).unwrap().unwrap();
+            check_pieces(&pieces, wall, &hole, &f);
+            // the faces in the hole are the edge material, the outer faces keep the wall's
+            assert!(pieces.iter().all(|p| p.contains("BRICK/BRICKWALL001A")));
+            println!("{shape:?} {lo:?}..{hi:?}: {} corners, {sides} sides, {} pieces", hole.len(), pieces.len());
+            if shape.round() {
+                assert!(pieces.len() <= sides as usize + 3, "{shape:?}: {} pieces for {sides} sides", pieces.len());
+            }
+        }
+    }
+
+    #[test]
+    fn sides_by_size() {
+        assert_eq!(auto_sides(12.0, 12.0), 8);
+        assert_eq!(auto_sides(32.0, 32.0), 12);
+        assert_eq!(auto_sides(64.0, 64.0), 16);
+        assert_eq!(auto_sides(128.0, 128.0), 24);
+        let c = outline(Shape::Circle, [0.0, 0.0], [64.0, 64.0], 0).unwrap();
+        assert_eq!(c.len(), 12);
+        assert_eq!(classify(&c), (Shape::Circle, 12));
+        let a = outline(Shape::Arch, [0.0, 0.0], [64.0, 96.0], 16).unwrap();
+        assert_eq!(classify(&a), (Shape::Arch, 16));
+        let o = outline(Shape::Oval, [0.0, 0.0], [96.0, 48.0], 0).unwrap();
+        assert_eq!(classify(&o).0, Shape::Oval);
+    }
+
+    #[test]
+    fn holes_read_back_from_pieces_and_move() {
+        let mut n = 100;
+        let wall = ([0.0, 0.0, 0.0], [256.0, 16.0, 192.0]);
+        let text = boxed(wall.0, wall.1, "BRICK/BRICKWALL001A", &mut n);
+        let f = frame_of(&text, [0.0, -1.0, 0.0]).unwrap();
+        let hole = outline(Shape::Circle, [80.0, 40.0], [176.0, 136.0], 0).unwrap();
+        let edge = Edge::of(&[text.clone()], &f, &section(&text, &f));
+        let mut fresh = temp_ids();
+        let pieces = cut_piece(&text, &f, &hole, &edge, &mut fresh).unwrap().unwrap();
+        let secs: Vec<Vec<V2>> = pieces.iter().map(|p| section(p, &f)).collect();
+        let outline_ = hull2(secs.iter().flatten().copied().collect());
+        let holes = uncovered(&outline_, &secs).unwrap();
+        assert_eq!(holes.len(), 1);
+        assert_eq!(holes[0].len(), hole.len());
+        assert_eq!(classify(&holes[0]), classify(&hole));
+        let hull = hull_of(&pieces).unwrap();
+        assert!((crate::reshape::volume(&hull).unwrap() - 256.0 * 16.0 * 192.0).abs() < 1e-3);
+        // moved 32 along: cut again from the whole
+        let moved: Vec<V2> = hole.iter().map(|p| [p[0] + 32.0, p[1]]).collect();
+        let again = cut_piece(&hull, &f, &moved, &edge, &mut fresh).unwrap().unwrap();
+        let again = merged(again, &mut fresh);
+        check_pieces(&again, wall, &moved, &f);
+        let olds = old_faces(&pieces);
+        for p in &again {
+            dress(p, &olds, &f, &edge).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_door_down_to_the_bottom_is_a_hole_a_notch_at_the_top_is_not() {
+        let mut n = 100;
+        let wall = ([0.0, 0.0, 0.0], [256.0, 16.0, 192.0]);
+        let text = boxed(wall.0, wall.1, "A/A", &mut n);
+        let f = frame_of(&text, [0.0, 1.0, 0.0]).unwrap();
+        let edge = Edge::of(&[text.clone()], &f, &section(&text, &f));
+        let mut fresh = temp_ids();
+        let arch = outline(Shape::Arch, [96.0, 0.0], [160.0, 128.0], 0).unwrap();
+        let pieces = cut_piece(&text, &f, &arch, &edge, &mut fresh).unwrap().unwrap();
+        check_pieces(&pieces, wall, &arch, &f);
+        let secs: Vec<Vec<V2>> = pieces.iter().map(|p| section(p, &f)).collect();
+        let o = hull2(secs.iter().flatten().copied().collect());
+        let holes = uncovered(&o, &secs).unwrap();
+        assert_eq!(holes.len(), 1);
+        assert_eq!(classify(&holes[0]).0, Shape::Arch);
+    }
+}

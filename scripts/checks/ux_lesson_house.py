@@ -20,12 +20,13 @@ def rects():
 
 
 def wait_mark(name, tries=60, frames=6):
-    for _ in range(tries):
+    # by the clock: at a high frame rate a frame count is gone before the panel has drawn
+    end = time.time() + max(2.0, tries * 0.1)
+    while True:
         r = rects().get(name)
-        if r:
+        if r or time.time() > end:
             return r
-        e.settle(frames)
-    return None
+        time.sleep(0.1)
 
 
 def click(name, frames=8):
@@ -43,8 +44,8 @@ def lesson():
 
 def view():
     u = e.ui()
-    z = u.get('zoom') or 1
-    return [x * z for x in u['view_rect']]
+    # already in window pixels
+    return list(u['view_rect'])
 
 
 def px(p):
@@ -141,16 +142,17 @@ step_done(8, 'second roof')
 e.shot('lesson_roofs')
 click('tool:Лестница')
 drag(px([-176, -300, Z]), px([-176, -175, Z]))
-# the card's rises (48, 96, a floor) do not match a ground-floor sill: a hand-drawn stair runs past the door,
-# the step must not count it and must say why, and «Показать» must give one that leads in
-e.settle(30)
+# a stair dragged to the door rises to its sill by itself; the step counts after a short pause, so wait by the clock
+end = time.time() + 6
+while (lesson() or {}).get('step') == 9 and time.time() < end:
+    time.sleep(0.2)
 ls = lesson() or {}
 if ls.get('step') == 9:
     e.check(wait_mark('lesson:why', tries=10) is not None, 'a stair past the door: the card says why')
     e.shot('lesson_stair_why')
     e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=10)
     click('lesson:show', frames=20)
-    NOTES.append('the stair by hand cannot reach a ground-floor sill (rise chips 48/96/floor): «Показать» used')
+    NOTES.append('the stair by hand did not reach the door sill: «Показать» used')
 step_done(9, 'a stair to the door')
 if not rects().get('tool:Ограда'):
     click('group:more:build', frames=6)

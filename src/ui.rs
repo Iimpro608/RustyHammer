@@ -2773,6 +2773,7 @@ fn ui_system(
         });
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
+        actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 

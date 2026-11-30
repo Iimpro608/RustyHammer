@@ -531,6 +531,9 @@ pub fn panel(
     }
 
     let tags_ready = !cat.tags.is_empty();
+    if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_filters"))).unwrap_or(false) {
+        u.browser.show_filters = true;
+    }
     if !u.simple && u.browser.show_filters {
         if !tags_ready {
             ui.horizontal(|ui| {
@@ -647,6 +650,9 @@ fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
                     }
                     let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), Some(n), on);
                     let r = r.on_hover_text(Icon::from_id(t).map(|i| i.meaning()).unwrap_or(t));
+                    if t.starts_with("kind_") {
+                        theme::mark(ui.ctx(), format!("kind:{t}"), r.rect);
+                    }
                     if r.clicked() {
                         if on {
                             u.browser.filter.on.remove(t);

@@ -240,22 +240,6 @@ pub struct UiState {
     pub(crate) extra: extra::ExtraUi,
 }
 
-fn help_flag() -> std::path::PathBuf {
-    catalog::cache_dir().join("help_seen")
-}
-
-/// «Как пользоваться» opens by itself on the very first start only, however it is then closed
-/// (button, Esc, or replaced by the tour).
-fn help_first_time() -> bool {
-    let f = help_flag();
-    if f.exists() {
-        return false;
-    }
-    let _ = std::fs::create_dir_all(catalog::cache_dir());
-    let _ = std::fs::write(f, "1");
-    true
-}
-
 impl UiState {
     /// Something is being carried by its handles.
     pub fn carrying(&self) -> bool {
@@ -292,7 +276,7 @@ impl UiState {
             more_open: false,
             was_placing: false,
             tg: Default::default(),
-            help: help_first_time(),
+            help: false,
             confirm_exit: false,
             lamp: Default::default(),
             num: NumEdit::default(),
@@ -2371,7 +2355,9 @@ fn ui_system(
                 let set = &u.icons;
                 let s = &*settings;
                 let mut c = None;
-                if theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true).clicked() {
+                let r = theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true);
+                theme::mark(ui.ctx(), "top:help", r.rect);
+                if r.clicked() {
                     c = Some(Cmd::Help);
                 }
                 if theme::icon_button(ui, set, Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true).clicked() {

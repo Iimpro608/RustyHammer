@@ -661,6 +661,7 @@ fn hotkeys(
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
     drawing: Option<Res<crate::disp_new::TerrainDraw>>,
+    mut world_ui: ResMut<crate::world::WorldUi>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -695,6 +696,16 @@ fn hotkeys(
             ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if ui.tab == Tab::World {
+            // the open choice of sky or colour table first, then a zone being placed, then the tab
+            if world_ui.sky_pick || world_ui.lut_pick {
+                world_ui.sky_pick = false;
+                world_ui.lut_pick = false;
+            } else if world_ui.zone_add {
+                actions.push(Action::World(crate::world::WorldReq { op: "zone_arm".into(), on: Some(false), ..Default::default() }));
+            } else {
+                ui.tab = Tab::Props;
+            }
         } else if ui.tool == Tool::Build {
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
@@ -2729,7 +2740,7 @@ fn ui_system(
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>();
         actions.ui_report = serde_json::json!({
-            "tab": if u.tab == Tab::Browser { "browser" } else { "props" },
+            "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
             "source": if u.browser.source == browser::Source::Catalog { "catalog" } else { "map" },
             "view": u.browser.view.code(),

@@ -97,6 +97,8 @@ try:
     sid = (info.get('ids') or [None])[0]
     lo, hi, s = bounds(e)
     check(abs(lo[0] - N_HI[0]) < 0.01, f'the new block meets the neighbour flush: lo {lo} (neighbour +x {N_HI[0]})')
+    hg = info.get('height') or {}
+    check(hg.get('max') is not None and hg['max'] <= 1.0, f'it stands on the ground, not in the air: {hg}')
     fm = face_map(e, sid, 0)
     check((fm.get('material') or '').lower() == (mat or '-').lower(), f'its sides have the picked material: {fm.get("material")}')
 

@@ -237,7 +237,7 @@ icon_table! {
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";
     KindWater "kind_water" 14 "Вода";
-    KindBlock "kind_block" 14 "Блок: блок постройки или стены";
+    KindBlock "kind_block" 14 "Часть постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
     ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
 }

@@ -194,6 +194,10 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
     let Some((lo, hi)) = b.bounds(&set) else { return Err("Растянуть: выберите блоки".into()) };
     let plane = if up { hi[k] } else { lo[k] };
     let step = if up { dist } else { -dist };
+    let through = "Так не растянуть: сторона прошла бы через противоположную";
+    if hi[k] - lo[k] + dist < 1.0 {
+        return Err(through.into());
+    }
     let ed = world.resource::<Editor>();
     let mut fresh = ed.doc.peek_id().saturating_sub(1);
     let mut out = Vec::new();
@@ -208,6 +212,17 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
             c[k] = (c[k] + step).round();
             c
         }).collect();
+        // the hull of the moved and the staying corners is a box again even when the moved side went past the
+        // staying one, turned round: that must not pass for a stretch
+        let stay = crate::reshape::corners(text).into_iter().filter(|c| (c[k] - plane).abs() > STRETCH_REACH).map(|c| c[k]);
+        let crossed = if up {
+            stay.fold(f64::MIN, f64::max) + 1.0 > to.iter().map(|c| c[k]).fold(f64::MAX, f64::min)
+        } else {
+            stay.fold(f64::MAX, f64::min) - 1.0 < to.iter().map(|c| c[k]).fold(f64::MIN, f64::max)
+        };
+        if crossed {
+            return Err(through.into());
+        }
         let s = crate::reshape::move_corners(text, &from, &to, || {
             fresh += 1;
             fresh
@@ -216,6 +231,13 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
         out.push((*id, Some(s), owner.clone()));
     }
     Ok((out, fresh))
+}
+
+impl BrushView {
+    /// What the card calls an opening whose low corner is `lo`.
+    pub fn hole_kind(&self, lo: &[f64; 3]) -> &'static str {
+        if lo[2] <= self.wall_floor + 0.5 { "дверь" } else { "окно" }
+    }
 }
 
 impl BrushSel {
@@ -270,6 +292,8 @@ pub struct BrushView {
     /// The openings of the wall the selected brush belongs to, and the wall's long axis.
     pub holes: Vec<crate::openings::Aabb>,
     pub wall_axis: usize,
+    /// The bottom of the wall the openings are in: an opening down to it is a door.
+    pub wall_floor: f64,
 }
 
 /// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
@@ -865,7 +889,7 @@ impl Brushes {
         let (from, reach) = Self::probe_from(lo, hi);
         let mut diffs = Vec::new();
         for id in ids {
-            let i = &self.info[id];
+            let Some(i) = self.info.get(id) else { continue };
             if i.geo.lo[2] > bottom + 8.0 || i.geo.tools {
                 continue;
             }
@@ -1427,6 +1451,7 @@ fn refresh_view(world: &mut World) {
             if s.ids.iter().all(|id| w.ids.contains(id)) {
                 v.holes = w.holes.clone();
                 v.wall_axis = w.axis;
+                v.wall_floor = w.lo[2];
             }
         }
     }
@@ -1574,6 +1599,11 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
                 g.cube(tf, c);
             }
         }
+    } else if v.count > 400 {
+        // too many boxes to draw each: one round the whole selection
+        let a = Vec3::from_array(to_bevy32(v.lo.map(|x| x as f32)));
+        let b = Vec3::from_array(to_bevy32(v.hi.map(|x| x as f32)));
+        g.cube(Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0))), Color::srgba(0.886, 0.69, 0.36, 0.6));
     }
 }
 
@@ -2125,17 +2155,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err("Вычесть: выберите блок, из которого вырезать, потом с Shift тот, что вычесть".into());
             }
             // a wall cut once is several pieces, and a click takes one of them: the cut goes through the
-            // pieces of the same wall the cutter reaches, not only the clicked one
+            // pieces of the same wall the cutter reaches, not only the clicked one. Only that wall's pieces:
+            // a floor or another wall in the same entity stays as it is
             {
-                let b = world.resource::<Brushes>();
-                let ents: BTreeSet<u64> = targets.iter().filter_map(|id| b.info.get(id).and_then(|i| i.owner.entity())).collect();
-                for ent in ents {
-                    let same: Vec<u64> = b.info.iter().filter(|(_, i)| i.owner.entity() == Some(ent)).map(|(id, _)| *id).collect();
-                    if same.len() <= crate::openings::MAX_PIECES {
-                        for id in same {
-                            if id != cutter && !targets.contains(&id) {
-                                targets.push(id);
-                            }
+                let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+                for id in targets.clone() {
+                    let Some(w) = crate::openings::wall_of(b, ed, id) else { continue };
+                    for p in w.ids {
+                        if p != cutter && !targets.contains(&p) {
+                            targets.push(p);
                         }
                     }
                 }
@@ -2250,8 +2278,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return info(world);
             }
             world.resource_mut::<Editor>().doc.reserve_to(last);
-            let (_, parts) = apply_hand_edit(world, "Растянуть", solids, &ids)?;
-            select(world, ids.clone(), false, None, None);
+            let (kept, parts) = apply_hand_edit(world, "Растянуть", solids, &ids)?;
+            select(world, kept, false, None, None);
             Ok(with_release(info(world)?, parts))
         }
         "height" => {
@@ -2599,6 +2627,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "released": v.released,
         "cutter": v.cutter,
         "holes": v.holes,
+        "hole_kinds": v.holes.iter().map(|h| v.hole_kind(&h.0)).collect::<Vec<_>>(),
         "hollowed": v.hollowed,
         "hollow_flash": world.get_resource::<HollowFlash>().filter(|f| f.live()).map(|f| f.boxes.len()),
     }))
@@ -2849,7 +2878,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         for (k, (lo, hi)) in v.holes.iter().enumerate() {
             ui.horizontal(|ui| {
                 let (w, h) = (hi[v.wall_axis] - lo[v.wall_axis], hi[2] - lo[2]);
-                let r = ui.label(theme::dim(format!("{} · {w:.0}×{h:.0}", if lo[2] <= v.lo[2] + 0.5 { "дверь" } else { "окно" })));
+                let r = ui.label(theme::dim(format!("{} · {w:.0}×{h:.0}", v.hole_kind(lo))));
                 theme::mark(ui.ctx(), format!("hole:{k}"), r.rect);
                 for (code, text, tip, t) in [("left", "◀", "Сдвинуть вдоль стены", along(-STEP)), ("right", "▶", "Сдвинуть вдоль стены", along(STEP)), ("down", "▼", "Ниже", [0.0, 0.0, -STEP]), ("up", "▲", "Выше", [0.0, 0.0, STEP])] {
                     let b = ui.small_button(text).on_hover_text(tip);

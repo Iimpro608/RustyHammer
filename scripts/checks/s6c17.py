@@ -112,23 +112,21 @@ def subtract(e, wall_at, cut_at, cut_id, what):
     return after.get('ids') or []
 
 
-def lift_by_arrow(e, dz):
-    """The selected block up by dz with the move handles' Z arrow, as a hand does it: drag, look at where
-    it got to, drag again for the rest (seen from above the arrow moves by screen pixels, not along itself)."""
+def lift_by_arrow(e, dz, what):
+    """The selected block up by dz with one drag of the move handles' Z arrow, by as many pixels as dz
+    is long on the screen: the block must follow the pointer, within a grid step."""
     z0 = bounds(info(e))[0][2]
-    for _ in range(3):
-        left = z0 + dz - bounds(info(e))[0][2]
-        if abs(left) < 1:
-            return
-        h = e.ui().get('handles') or {}
-        tip = (h.get('tips') or [None, None, None])[2]
-        piv = h.get('pivot')
-        if not tip or not piv:
-            note('no Z arrow on the selected block')
-            return
-        a, b = px(e, piv, (piv[0], piv[1], piv[2] + left))
-        start = [tip[0] * 0.85 + h['centre'][0] * 0.15, tip[1] * 0.85 + h['centre'][1] * 0.15]
-        drag(e, start, [start[0] + b[0] - a[0], start[1] + b[1] - a[1]], frames=16)
+    h = e.ui().get('handles') or {}
+    tip = (h.get('tips') or [None, None, None])[2]
+    piv = h.get('pivot')
+    if not tip or not piv:
+        check(False, f'{what}: a Z arrow on the selected block')
+        return
+    a, b = px(e, piv, (piv[0], piv[1], piv[2] + dz))
+    start = [tip[0] * 0.85 + h['centre'][0] * 0.15, tip[1] * 0.85 + h['centre'][1] * 0.15]
+    drag(e, start, [start[0] + b[0] - a[0], start[1] + b[1] - a[1]], frames=16)
+    z1 = bounds(info(e))[0][2]
+    check(abs(z1 - z0 - dz) <= 16, f'{what}: the Z arrow lifts the block with the pointer: {z0} -> {z1}, dragged {dz}')
 
 
 e = nmlib.Ed(tag, scale=scale)
@@ -203,11 +201,14 @@ try:
         wid = (i.get('ids') or [None])[0]
         tool(e, 'select')
         type_into(e, 'brush:height', 48)
-        lift_by_arrow(e, 48)
+        lift_by_arrow(e, 48, name)
         lo, hi = bounds(info(e))
         print(name, 'block', [lo, hi])
         if lo[2] != ft + 48:
-            note(f'{name}: lifting by the Z arrow gave bottom {lo[2]}, wanted {ft + 48}')
+            # the opening is wanted at this height: set it exactly, as the card's «Выше»/«Ниже» would
+            e.call(cmd='brush', op='transform', r=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], t=[0, 0, ft + 48 - lo[2]])
+            e.settle(4)
+            lo, hi = bounds(info(e))
         mid = ((a[0] + b[0]) / 2, b[1], (lo[2] + hi[2]) / 2)
         wins[name] = (wid, [lo, hi])
         pieces = subtract(e, wall_at, mid, wid, name)
@@ -372,3 +373,4 @@ print('NOTES:')
 for n in NOTES:
     print(' -', n)
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

@@ -1,7 +1,37 @@
 # wfedit: status on 2026-11-30
 
+## State on the evening of 11-30 (wf-rust, review of integration..batch, findings 1–15)
+
+**Done, on main (not merged into integration/batch, not published):**
+- a3d5016: batch d6aee0f merged (conflicts in src/ui.rs cat_rows and src/ui/terrain.rs comment: batch's side kept); builds.
+- f715829 + the next commit: the review fixes. «Вычесть» widens only to the recognised wall (openings::pieces_of: boxes of the
+  entity on one line with the same thickness, joined face to face; a floor tied into the same func_detail is not cut).
+  Moving/filling an opening keeps the finish (reshape::dressed_like: each new side takes material and axes of the old side
+  lying the same way) and refuses a step that merges openings. Door vs window by the wall's bottom (`hole_kinds` in
+  `brush info`). Frame: blocks only when no things caught and Shift is not adding to things; empty frame clears; no 400 cap
+  (one outline box over 400); blocks the terrain hides on every side are not taken (terrain only: walls under a roof are
+  still taken). Stretch: reselects the returned ids; a side through the opposite one is refused (the grip says why);
+  Brushes::height skips missing ids (the old build panicked there after a «Строить» stretch). Chimney samples the roof's
+  edges and starts from the f64 hit (floor(z+1e-4)). Z arrow follows the pointer ray unless it is the drawn-up arrow seen
+  from above (`z_on_screen` in the handles report; `Shape.zunit` gone). Texts: tool hint and kind_block label, icons README.
+  s6c17 exits 1 on failures.
+- Check s6c18 (new, sandbox scratchpad/sbrev, WF_CHECK_PORTS=27737-27739): 37 ok at 1.0 and 1.5. On the build without the
+  fixes it failed for #1, #3, #4, #6, #8 (and crashed after the #5 stretch).
+- Rerun on the final build at 1.0: s6c8–s6c16, brush_rt, carry pass (run_checks, sandbox sbq — run
+  `sb8lib.install_copy()` first, run_checks does not refresh sbq/bin/wfqa.exe), s6c17 pass, cargo test 190 pass.
+
+**Not covered:** #14's Shift-with-things case (code only); #2/#7/#10 not reproduced on the old build (its card did not
+see a wall tied with the floor); #9 not reproduced on the old build (192 up came out right there), fixed by construction
+and checked at 288; s6c17 at 1.5, fc, qa4, cx9 not rerun.
+
+**Next:** hand main's hash to wf-merge.
+
 ## State in the afternoon of 11-30 (wf-rust, stage 6c, brush tools for beginners)
 
+**Stopped 11-30 evening (two-room house walk, lead's order):**
+- edcbcc2 + merge of integration 9e67dde (builds): nearest-grid block sides; chimney on a slope goes to the roof's lowest point; frame selects blocks; `stretch:<side>` squares on a multi-selection (op=stretch); «Вычесть» cuts all pieces of the same wall; card «Проёмы» (op=hole_move/hole_fill, src/openings.rs), moved above «Охват» for 1.5; gable shape, op=height; face drag t0 at press; hover label via paint::name_of + owner titles. s6c17 passed at 1.0 except a float compare (fixed); 1.5 not yet rerun after the card move.
+- Uncommitted, NOT built: src/ui/handles.rs `Shape.zunit` — the steep-view Z lift (by_px) now uses the arrow's on-screen length per unit instead of the horizontal unit (at 1.5 the window rose 32 for a 48 drag). s6c17 `lift_by_arrow` is strict now (one drag, within one grid step).
+- Next: build; run s6c17 at 1.5 and 1.0 (look at shots); add s6c17 to OWN in run_checks.py; rerun s6c8–s6c16, fc, qa4, cx9, brush_rt, carry; commit; hand the hash to wf-merge; stuck-point list to wf-ux; report to the lead. Not done: wf-terrain was not told about the relief note text change (src/ui/explain.rs, mine now).
 **Done, on main, handed to wf-merge:**
 - 12616cf: hand edits release parts built this session too (they are `New` owners until a save; release_parts missed them, so the word «Постройка стала обычными брашами» never came). A released wall's door/window props lose `rh_leaf` in the same undo step; Ctrl+Z puts it back. Check s6c7.
 - 335f209: `run_checks.py` runs the OWN checks from its own checkout (`scripts/checks/`), settings from `scripts/checks/fixtures/settings.json`. No scratchpad copies any more. Run in a second sandbox with `SB8_DIR`/`SB8_PORT` (mine: `scratchpad/sbq`, 27737).

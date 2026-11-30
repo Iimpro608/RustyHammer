@@ -345,6 +345,26 @@ fn alloc_new(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Vec<(u64, Op
     states.into_iter().map(|(id, e)| if id == 0 { (ed.doc.alloc_id(), e) } else { (id, e) }).collect()
 }
 
+/// The weather tile the map stands on now, by what is in it rather than by how it got there: the fog of the
+/// tile and, on a map with a moon, its light. A hand edit of either leaves no tile.
+pub fn weather_now(ed: &Editor) -> Option<&'static str> {
+    let nums = |s: Option<&str>| s.unwrap_or_default().split_whitespace().filter_map(|x| x.parse::<f32>().ok()).collect::<Vec<_>>();
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5);
+    let fog = find(ed, "env_fog_controller").map(|(_, e)| e)?;
+    let light = find(ed, "light_environment").map(|(_, e)| e);
+    PRESETS
+        .iter()
+        .find(|p| {
+            let f = [p.fog[0] as f32, p.fog[1] as f32, p.fog[2] as f32];
+            fog.get("fogenable").is_none_or(|v| v.trim() != "0")
+                && near(&nums(fog.get("fogcolor")), &f)
+                && near(&nums(fog.get("fogstart")), &[p.fog_start])
+                && near(&nums(fog.get("fogend")), &[p.fog_end])
+                && light.as_ref().is_none_or(|l| near(&nums(l.get("_light")), &nums(Some(p.moon))))
+        })
+        .map(|p| p.code)
+}
+
 fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, String> {
     let classes = ["light_environment", "env_fog_controller", "env_sun", "shadow_control"];
     if code == FROM_FILE {
@@ -445,6 +465,7 @@ pub fn info_of(ed: &Editor, ov: bool, open: bool) -> Value {
     json!({
         "sky": ed.doc.world_key("skyname"),
         "sky_title": ed.doc.world_key("skyname").and_then(|s| sky_title(&s)),
+        "weather": weather_now(ed),
         "moon": moon,
         "parts": parts,
         "overview": ov,

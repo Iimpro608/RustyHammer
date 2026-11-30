@@ -12,7 +12,7 @@ mod foreign;
 mod card;
 mod extra;
 pub(crate) mod foliage;
-mod cutout;
+pub(crate) mod cutout;
 mod grips;
 mod handles;
 mod more;

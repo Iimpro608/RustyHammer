@@ -405,15 +405,22 @@ def hole_box(tw, c):
 
 
 def open_tool(e):
-    """«Проём…» on the card; the card is laid out again a frame after a new pick, so a press can miss."""
-    for _ in range(3):
-        e.settle(4)
-        e.click('brush:cut', frames=8)
-        t0 = time.time()
-        while time.time() - t0 < 3:
-            if e.rect('cut:shape:rect') is not None:
-                return
-            e.settle(2)
+    """«Проём…» on the card, once; then wait until the editor reports the tool on."""
+    e.click('brush:cut', frames=8)
+    t0 = time.time()
+    while not tool_now(e).get('shape') and time.time() - t0 < 10:
+        e.settle(2)
+
+
+def pick_shape(e, shape, hold=0):
+    """The shape chip, pressed and let go after `hold` ms; the editor has to report that shape."""
+    r = e.wait_rect(f'cut:shape:{shape}')
+    c = [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]
+    e.inp({'move': c}, {'wait': 2}, {'press': 'left'}, {'sleep': hold}, {'release': 'left'}, frames=4)
+    t0 = time.time()
+    while tool_now(e).get('shape') != shape and time.time() - t0 < 5:
+        e.settle(2)
+    return tool_now(e).get('shape')
 
 
 def tool_now(e):
@@ -505,8 +512,11 @@ try:
             e.key('Enter', frames=10)
         else:
             e.click('brush:cut', frames=8)
-        click_when(e, f'cut:shape:{shape}', frames=6)
-        check(tool_now(e).get('shape') == shape, f'{shape}: the tool is on with the shape picked: {tool_now(e)}')
+        t0 = time.time()
+        while not tool_now(e).get('shape') and time.time() - t0 < 10:
+            e.settle(2)
+        got = pick_shape(e, shape)
+        check(got == shape, f'{shape}: the tool is on with the shape picked: {tool_now(e)}')
         if shape == 'rect':
             # a right press in the middle of a drag drops it; nothing is cut
             n0 = undo_n(e)
@@ -644,7 +654,11 @@ try:
         i = info(e)
         check(i.get('selected') == 1 and made in (i.get('ids') or []), f'{deg}° {shape}: the turned block picked by a click: {i.get("ids")}')
         open_tool(e)
-        click_when(e, f'cut:shape:{shape}', frames=6)
+        check(bool(tool_now(e).get('shape')), f'{deg}° {shape}: one press on «Проём…» turns the tool on: {tool_now(e)}')
+        # a press held past egui's 0.8 s click limit stands in for a slow frame between press and release
+        hold = 1000 if (deg, shape) == (30, 'rect') else 0
+        got = pick_shape(e, shape, hold)
+        check(got == shape, f'{deg}° {shape}: the chip takes the press (held {hold} ms): {got}')
         n0 = undo_n(e)
         pa, pb = px(e, tw.world((a[0], -0.5, max(a[1], 3))), tw.world((b[0], -0.5, b[1])))
         e.inp({'move': pa}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': pb, 'frames': 16}}, {'wait': 6}, frames=8)

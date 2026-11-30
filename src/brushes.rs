@@ -2963,7 +2963,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             .on_hover_text("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму и протяните по стене — где и какого размера.
 Своей формой: поставьте блок там, где нужна дыра, выберите его вместе со стеной и нажмите «Вычесть».");
         theme::mark(ui.ctx(), "brush:cut", b.rect);
-        if b.clicked() {
+        if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Cutout);
         }
     });

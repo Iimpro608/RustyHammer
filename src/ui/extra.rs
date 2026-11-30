@@ -859,7 +859,7 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let r = theme::chip(ui, &u.icons, Some(Icon::BuildOpening), "Проём…", None, false).on_hover_text("Дыра насквозь через стену: окно, дверь, арка, круг");
                 theme::mark(ui.ctx(), "bar:cut", r.rect);
-                if r.clicked() {
+                if super::cutout::taken(&r) {
                     out.push(Cmd::ToolCutout);
                 }
                 let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false).on_hover_text("Материал и текстура выбранных блоков");

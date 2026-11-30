@@ -369,6 +369,12 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - The safe fix: snap the turn, not the corners.
     - Turn to the nearest whole-number direction (a, b) and write each upright side through whole-unit points along it, as the cut does. Opposite sides then stay exactly parallel and every plane is whole-unit; only the corners stay fractional.
     - Change both brushedit.rs and owner_edits.py together (anchored patch with a copy before), and offer it as the default turn with Ctrl for the exact angle.
+- **A shape chip lost on a busy machine** (2026-12-01, night). In the merge gate the 30° block got a circle instead of a rectangle.
+  - Cause: egui counts a click only when the button comes up within 0.8 s of the press, by its own frame clock. One slow frame between press and release (a loaded machine) turns the click into nothing, and the old shape stays. A user's click is lost the same way. The layout is not the cause: the chips stay at the same place on every frame after «Проём…» (measured frame by frame under a cargo build).
+  - Reproduced: a press held 1000 ms on a chip left the old shape; 0 and 300 ms took it.
+  - Fix: the shape and «Сторон» chips, «Проём…» on the card and on the bar over the selection act on the press itself (`ui::cutout::taken`). Other buttons in the editor still use egui's click; the same could hit them (a ux matter: egui `max_click_duration`, or acting on press).
+  - `cut_shapes.py`: «Проём…» pressed once, no retry; it waits until the editor reports the tool on and asserts it. Every shape is picked by `pick_shape`, which waits for the editor to report that shape and asserts it before the drag. The 30° rectangle is picked with a press held 1000 ms.
+  - Results: cut_shapes.py 219 passed, 0 failed, 3 times at 1.0 and 3 times at 1.5, each while a cargo release build ran at below-normal priority on 4 jobs (frame of the 30° circle moved at 1.5 looked at).
 - **Not yet:**
   - a block without a parallel back face, or thicker than 256 units, is refused («Этот блок толще 256 ед. или это не простой блок»);
   - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;

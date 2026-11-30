@@ -828,7 +828,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         .name("plain-build".into())
         .spawn(move || {
             let code = match prepare(&st, &source, text, area, &base) {
-                Ok(()) => build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
+                Ok(false) => -1,
+                Ok(true) => build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
                     1
@@ -849,21 +850,36 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
-/// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out.
-fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<([f32; 6], [f32; 3])>, base: &Path) -> Result<(), String> {
+/// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. False when the
+/// build was cancelled meanwhile: nothing is written then.
+fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<([f32; 6], [f32; 3])>, base: &Path) -> Result<bool, String> {
+    // no compiler runs yet, so a cancel is only this flag
+    let cancelled = || st.lock().unwrap().cancelled;
+    if cancelled() {
+        return Ok(false);
+    }
     let (mut text, lowered) = seal_under(source, text)?;
     if lowered != Under::Fine {
         crate::wlog!("дно карты для сборки: {lowered:?}");
     }
     if let Some(line) = lowered.say() {
-        st.lock().unwrap().lines.push(line.to_string());
+        let mut s = st.lock().unwrap();
+        s.lines.push(line.to_string());
+        s.note = Some((line.to_string(), !matches!(lowered, Under::Lowered(..))));
+    }
+    if cancelled() {
+        return Ok(false);
     }
     if let Some((b, spawn)) = area {
         let (t, ns, np) = cut_area(source, text, b, spawn)?;
         text = t;
-        st.lock().unwrap().area = Some(json!({"ev": "area", "box": b, "spawn": spawn, "brushes": ns, "entities": np}));
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": b, "spawn": spawn, "solids": ns, "entities": np}));
     }
-    std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))
+    if cancelled() {
+        return Ok(false);
+    }
+    std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
+    Ok(true)
 }
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
@@ -1273,6 +1289,37 @@ mod tests {
         d.put_solid(wall, None).unwrap();
         let open = d.render();
         assert_eq!(seal_under(path, open.clone()).unwrap(), (open, Under::NoShell));
+    }
+
+    #[test]
+    fn a_cancel_while_preparing_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("pb_prep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("m");
+        let st = Arc::new(Mutex::new(JobState::default()));
+        st.lock().unwrap().cancelled = true;
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), None, &base), Ok(false));
+        assert!(!base.with_extension("vmf").exists());
+        // cancelled while the floor is searched: the line about it may come, the copy does not
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let (s2, t) = (st.clone(), dug());
+        let h = std::thread::spawn(move || prepare(&s2, Path::new("m.vmf"), t, Some(([-512.0, -512.0, -512.0, 512.0, 512.0, 512.0], [0.0, 0.0, 64.0])), &dir.join("m")));
+        st.lock().unwrap().cancelled = true;
+        let r = h.join().unwrap();
+        assert!(r == Ok(false) || r == Ok(true), "{r:?}");
+        if r == Ok(false) {
+            assert!(!base.with_extension("vmf").exists());
+        }
+        // not cancelled: the copy is written, the floor line is on the window, the area counts are under their names
+        let st = Arc::new(Mutex::new(JobState::default()));
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), Some(([-512.0, -512.0, -512.0, 512.0, 512.0, 512.0], [0.0, 0.0, 64.0])), &base), Ok(true));
+        assert!(base.with_extension("vmf").exists());
+        let s = st.lock().unwrap();
+        assert!(s.note.as_ref().is_some_and(|(n, warn)| n.contains("опущено") && !warn), "{:?}", s.note);
+        assert!(s.area.as_ref().and_then(|a| a.get("solids")).and_then(|x| x.as_u64()).is_some_and(|n| n > 0), "{:?}", s.area);
+        drop(s);
+        let _ = std::fs::remove_dir_all(base.parent().unwrap());
     }
 
     #[test]

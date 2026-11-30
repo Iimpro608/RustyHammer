@@ -153,7 +153,7 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
         let text = match kind {
             "brush_hidden" => format!("Браш {id} скрыт — щелчком не выбирается"),
             "tool_brush" => format!("Браш {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо): щелчком не выбирается"),
-            _ => format!("Рельеф (браш {id}): земля карты, а не вещь — щелчком не выбирается"),
+            _ => "Рельеф: земля карты, а не вещь — щелчком не выбирается; её лепят в «Земля»".to_string(),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });

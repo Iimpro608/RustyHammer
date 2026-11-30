@@ -526,6 +526,16 @@ impl Doc {
         id
     }
 
+    /// The id `alloc_id` would give next, for work planned on a shared borrow; [`Self::reserve_to`] then
+    /// takes the ids it used.
+    pub fn peek_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub fn reserve_to(&mut self, last: u64) {
+        self.next_id = self.next_id.max(last + 1);
+    }
+
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
         let r = self.put_inner(id, ent);

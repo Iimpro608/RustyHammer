@@ -123,7 +123,7 @@ pub struct StrokeTally {
 #[derive(Resource, Default)]
 pub struct Presets {
     pub list: Vec<Preset>,
-    rev: Option<(Option<std::time::Instant>, u64)>,
+    rev: Option<(Option<std::time::Instant>, u64, bool)>,
 }
 
 pub fn add(app: &mut App) {
@@ -143,7 +143,7 @@ pub fn natural(m: &str) -> bool {
 
 fn refresh_presets(world: &mut World) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
-    let key = (world.resource::<crate::Loaded>().at, ed.revision / 200);
+    let key = (world.resource::<crate::Loaded>().at, ed.revision / 200, world.contains_resource::<crate::assets::Lib>());
     if world.resource::<Presets>().rev == Some(key) {
         return;
     }
@@ -181,12 +181,28 @@ fn refresh_presets(world: &mut World) {
     edge.extend(bushes.iter().take(3).cloned());
     let rocks = top(Layer::Rocks, &any, &huge, 4);
     let grass = top(Layer::Plants, &wet, &none, 4);
+    // a map with none of its own (a new one) takes the game's standard plants, the ones the content really has
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+    let stock = |list: &[&str]| -> Vec<String> { list.iter().filter(|m| vfs.as_ref().is_some_and(|v| v.exists(m))).map(|m| m.to_string()).collect() };
+    let or_stock = |own: Vec<String>, list: &[&str]| if own.is_empty() { (stock(list), true) } else { (own, false) };
+    let (trees, t_stock) = or_stock(trees, crate::stock::FOREST);
+    let (edge, e_stock) = if edge.is_empty() {
+        let mut e = stock(&crate::stock::FOREST[..2]);
+        e.extend(stock(crate::stock::BUSHES).into_iter().take(3));
+        (e, true)
+    } else {
+        (edge, false)
+    };
+    let (bushes, b_stock) = or_stock(bushes, crate::stock::BUSHES);
+    let (rocks, r_stock) = or_stock(rocks, crate::stock::ROCKS);
+    let (grass, g_stock) = or_stock(grass, crate::stock::GRASS);
+    let hint = |own: &'static str, std: &'static str, is_stock: bool| if is_stock { std } else { own };
     let list = vec![
-        Preset { key: "forest", label: "Лес", hint: "Деревья, которые уже растут на карте, редко и вразнобой", models: trees, density: 0.05, spacing: 190.0, scale: [0.85, 1.25], lean: false },
-        Preset { key: "edge", label: "Опушка", hint: "Пара видов деревьев вперемешку с кустами", models: edge, density: 0.09, spacing: 130.0, scale: [0.8, 1.2], lean: false },
-        Preset { key: "bushes", label: "Кусты", hint: "Кусты и папоротник", models: bushes, density: 0.22, spacing: 70.0, scale: [0.7, 1.3], lean: true },
-        Preset { key: "rocks", label: "Камни", hint: "Камни и валуны, без скал", models: rocks, density: 0.1, spacing: 90.0, scale: [0.6, 1.4], lean: true },
-        Preset { key: "wet", label: "Трава у воды", hint: "Трава, камыш и папоротник густо", models: grass, density: 0.6, spacing: 36.0, scale: [0.8, 1.3], lean: true },
+        Preset { key: "forest", label: "Лес", hint: hint("Деревья, которые уже растут на карте, редко и вразнобой", "Стандартные деревья игры, редко и вразнобой: своих на карте пока нет", t_stock), models: trees, density: 0.05, spacing: 190.0, scale: [0.85, 1.25], lean: false },
+        Preset { key: "edge", label: "Опушка", hint: hint("Пара видов деревьев вперемешку с кустами", "Стандартные деревья и кусты игры вперемешку", e_stock), models: edge, density: 0.09, spacing: 130.0, scale: [0.8, 1.2], lean: false },
+        Preset { key: "bushes", label: "Кусты", hint: hint("Кусты и папоротник", "Стандартные кусты и папоротник игры", b_stock), models: bushes, density: 0.22, spacing: 70.0, scale: [0.7, 1.3], lean: true },
+        Preset { key: "rocks", label: "Камни", hint: hint("Камни и валуны, без скал", "Стандартные камни и валуны игры", r_stock), models: rocks, density: 0.1, spacing: 90.0, scale: [0.6, 1.4], lean: true },
+        Preset { key: "wet", label: "Трава у воды", hint: hint("Трава, камыш и папоротник густо", "Стандартные трава, камыш и папоротник игры", g_stock), models: grass, density: 0.6, spacing: 36.0, scale: [0.8, 1.3], lean: true },
     ];
     let mut p = world.resource_mut::<Presets>();
     p.list = list;

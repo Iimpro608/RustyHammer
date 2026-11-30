@@ -1451,7 +1451,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.add_space(6.0);
                     ui.label(theme::dim("Постройки «Строить» (блоки, в «вещи» не входят)"));
                     for (k, n, b) in &st.built {
-                        row(ui, k, *n, Some(format!("{b} бр.")));
+                        row(ui, k, *n, Some(format!("{b} бл.")));
                     }
                 }
             }

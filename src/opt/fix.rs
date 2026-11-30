@@ -122,7 +122,7 @@ pub fn verdict(c: &Checked) -> (Vec<String>, Option<String>) {
     // The GMod engine takes 4096 brush models, but tools and addons built for the SDK's 1024 still meet these maps.
     if let Some(&m) = c.after.get("models") {
         if m >= MODELS_SAFE * NEAR {
-            refuse.get_or_insert(format!("блок-моделей станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
+            refuse.get_or_insert(format!("частей из блоков станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
         }
     }
     for d in crate::limits::DEFS {

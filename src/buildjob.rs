@@ -964,7 +964,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                     cancel = true;
                 }
             } else {
-                if ui.button("Закрыть").clicked() {
+                let r = ui.button("Закрыть");
+                theme::mark(ui.ctx(), "job:close", r.rect);
+                if r.clicked() {
                     close = true;
                 }
                 if ui.button("Собрать ещё раз").clicked() {

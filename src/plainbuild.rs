@@ -400,9 +400,8 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
     let _ = std::fs::remove_file(base.with_extension("bsp"));
     let _ = std::fs::remove_file(base.with_extension("lin"));
-    let unpacked = unpack_addon_models(world, &setup.out.join("addon_models"))?;
-    if unpacked > 0 {
-        setup.search.push(setup.out.join("addon_models"));
+    if let Some(dir) = unpack_addon_models(world, &setup.out)? {
+        setup.search.push(dir);
     }
     let own = crate::content::pack_files(world);
     let workshop = crate::content::workshop_files(world)?;
@@ -547,27 +546,61 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
+/// The folder of a build's own unpacked addon models, inside the output, and the list of files it wrote there.
+const ADDON_DIR: &str = ".rh_addon_models";
+const ADDON_WRITTEN: &str = ".rh_written";
+
 /// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's
-/// such models are written out beside the build and that folder goes on the compilers' search path.
-fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
-    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
+/// such models are written into a folder of the build's own and that folder goes on the compilers' search path.
+/// Only files an earlier build listed as its own are ever removed; with no such model nothing is touched.
+fn unpack_addon_models(world: &World, out: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(None) };
     let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(dir);
-    let mut n = 0;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
         let stem = m.trim_end_matches(".mdl");
         for ext in [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"] {
             let rel = format!("{stem}{ext}");
-            let Some(b) = lib.vfs.read(&rel) else { continue };
-            let f = dir.join(&rel);
-            if let Some(p) = f.parent() {
-                std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if let Some(b) = lib.vfs.read(&rel) {
+                files.push((rel, b));
             }
-            std::fs::write(&f, b).map_err(|e| format!("{}: {e}", f.display()))?;
         }
-        n += 1;
     }
-    Ok(n)
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let dir = out.join(ADDON_DIR);
+    let list = dir.join(ADDON_WRITTEN);
+    let ours: std::collections::BTreeSet<String> = std::fs::read_to_string(&list).map(|t| t.lines().map(String::from).collect()).unwrap_or_default();
+    for rel in &ours {
+        // a line from the list is a path the build wrote under the folder; anything else is left alone
+        if !rel.is_empty() && !rel.contains("..") && !Path::new(rel).is_absolute() {
+            let _ = std::fs::remove_file(dir.join(rel));
+        }
+    }
+    let mut written = Vec::new();
+    let mut result = Ok(());
+    for (rel, b) in &files {
+        let f = dir.join(rel);
+        if f.exists() {
+            result = Err(format!("{}: в папке сборки уже лежит чужой файл с этим именем — уберите его", f.display()));
+            break;
+        }
+        if let Some(p) = f.parent() {
+            if let Err(e) = std::fs::create_dir_all(p) {
+                result = Err(format!("{}: {e}", p.display()));
+                break;
+            }
+        }
+        if let Err(e) = std::fs::write(&f, b) {
+            result = Err(format!("{}: {e}", f.display()));
+            break;
+        }
+        written.push(rel.clone());
+    }
+    // the list is written even after a failure, so the next build can clear what this one left
+    std::fs::write(&list, written.join("\n")).map_err(|e| format!("{}: {e}", list.display()))?;
+    result.map(|_| Some(dir))
 }
 
 /// Seconds of each stage of the last good build per mode, beside the map's output.

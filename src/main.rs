@@ -844,13 +844,17 @@ fn poll_loader(world: &mut World) {
     *CRASH.lock().unwrap() = None;
 
     if first {
-        let place = world.resource::<Places>().0.first().cloned();
+        // the shot list belongs to the generator's map; any other map is looked at as a whole
+        let wf = app::mode_of(world, &world.resource::<editor::Editor>().doc.path) == app::MapMode::WorkingCopy;
+        let place = if wf { world.resource::<Places>().0.first().cloned() } else { None };
+        let whole = overview(&world.resource::<work::BrushBoxes>().0);
         let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
         let mut ctl = *world.resource::<CamCtl>();
         if let Ok(mut tf) = q.single_mut(world) {
-            match (spawn, place) {
-                (Some((p, pitch, yaw)), _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
-                (None, Some((_, p, a))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+            match (spawn, place, whole) {
+                (Some((p, pitch, yaw)), _, _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
+                (None, Some((_, p, a)), _) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+                (None, None, Some((p, a))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
                 _ => place_camera(&mut tf, &mut ctl, Vec3::new(0.0, 2000.0, 0.0), 30.0, 0.0),
             }
         }
@@ -870,6 +874,28 @@ fn poll_loader(world: &mut World) {
         check_autosave(world);
     }
     *world.resource_mut::<Loaded>() = loaded;
+}
+
+/// A Source eye and pitch/yaw that see every brush from the south-west, 40° down; none for a map without brushes.
+fn overview(boxes: &[([f32; 3], [f32; 3])]) -> Option<([f32; 3], [f32; 2])> {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for (a, b) in boxes {
+        for k in 0..3 {
+            lo[k] = lo[k].min(a[k]);
+            hi[k] = hi[k].max(b[k]);
+        }
+    }
+    if lo[0] > hi[0] {
+        return None;
+    }
+    let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+    let r = ((hi[0] - lo[0]).hypot(hi[1] - lo[1]) / 2.0).max(256.0);
+    let (pitch, yaw) = (40.0f32, 45.0f32);
+    // far enough that the box's diagonal fits a 90° view
+    let d = r * 1.3;
+    let (p, y) = (pitch.to_radians(), yaw.to_radians());
+    let eye = [c[0] - p.cos() * y.cos() * d, c[1] - p.cos() * y.sin() * d, c[2] + p.sin() * d];
+    Some((eye, [pitch, yaw]))
 }
 
 /// The autosave holds nothing to offer back: the map was saved or undone to its file, or the owner

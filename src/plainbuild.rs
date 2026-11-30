@@ -195,7 +195,7 @@ pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String
     let base = vmf.with_extension("");
     let st = Arc::new(Mutex::new(JobState::default()));
     let log = vmf.parent().map(|d| d.join("vbsp.log")).unwrap_or_else(|| PathBuf::from("vbsp.log"));
-    run(&st, "vbsp", &setup.tools[0], &args(setup, 0, "draft", &base), &log)
+    run(&st, "vbsp", &setup.tools[0], &args(setup, 0, "draft", &base, false), &log, false)
 }
 
 fn fatal(line: &str) -> bool {

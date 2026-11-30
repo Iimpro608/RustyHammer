@@ -53,7 +53,8 @@ try:
     fo = e.call(cmd='foreign')
     keys = {i['key']: i['count'] for i in fo['items']}
     print('note:', keys, f'scan {fo["scan_ms"]} ms')
-    check(keys.get('overlay') == 173 and keys.get('decal') == 45 and keys.get('block:cordons') == 1, f'overlays, decals, cordons listed: {keys}')
+    # the map's `cordons` block is empty, as Hammer writes it into every map: not listed
+    check(keys == {'overlay': 173, 'decal': 45}, f'overlays and decals listed, the empty cordons block not: {keys}')
     check(not any(k.startswith('class:') for k in keys), 'entities the editor shows are not listed')
     e.click('foreign:more', frames=6)
     print(e.shot('note_more'))

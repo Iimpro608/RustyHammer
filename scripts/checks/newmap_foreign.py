@@ -58,6 +58,7 @@ def analyse(raw):
     vis_refs = 0
     groups = 0
     hidden = 0
+    cordons = 0
     stack = []
     name = None
     ent = None
@@ -76,6 +77,8 @@ def analyse(raw):
                 hidden += 1
             if stack[-1] == 'group' and len(stack) == 2:
                 groups += 1
+            if stack[-1] == 'cordon' and len(stack) <= 2:
+                cordons += 1
             name = None
             continue
         if t == '}':
@@ -113,7 +116,8 @@ def analyse(raw):
     a['instances'] = classes.get('func_instance', 0)
     a['overlays'] = classes.get('info_overlay', 0)
     a['decals'] = classes.get('infodecal', 0)
-    a['cordons'] = top.get('cordons', 0) + top.get('cordon', 0)
+    # Hammer writes an empty cordons block into every map; only the frames inside it count.
+    a['cordons'] = cordons
     a['generic'] = dict(generic.most_common())
     a['classes'] = len(classes)
     return a

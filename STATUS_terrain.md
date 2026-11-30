@@ -480,3 +480,12 @@ Each was reproduced first; each check fails on the code before the fix.
   recipes through input (stamp card by wheel and slider, ramp width on its slider): without the fix the wide one
   is 195 units off its line at (696, -520) next to the border y = -512; with it 0.0 at 1.0 and 1.5 for both,
   Ctrl+Z/Ctrl+Y, reopen, draft build exit 0. `tsn.py new` lays the wide recipe through the port at the end.
+- B6-08 auto-paint rectangles. Two causes. (1) A square that took another blend got the other material's texture
+  scale, so its whole square looked different: fixed by 03e07b1 (texel size kept on a swap). (2) A vertex outside
+  the circle showing both textures of its blend snapped to one of them when the square took another blend, so the
+  change ran on to the square's border: now such a vertex keeps the square on its own blend (`remap` takes only
+  vertices within 8/255 of one texture). The tester's map ground is now pure grass, so (2) is shown by the unit
+  test `a_mixed_vertex_outside_the_circle_keeps_the_face_on_its_blend`; `tap.py` drives the tester's recipe
+  (green patch, raised, one click at its edge): 2 squares take the rock blend, outside the circle 0.2/255 in the
+  file and 0 changed screen cells at 1.0 and 1.5. A square on the rock blend shows its own grass, about 4/255
+  apart along its border on screen. B6-14 was already marked fixed in batch 8.

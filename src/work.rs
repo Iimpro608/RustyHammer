@@ -276,6 +276,8 @@ pub struct Stats {
     pub changed: usize,
     pub removed: usize,
     pub generated: usize,
+    /// Parts of the build tool by kind: label, parts, brushes.
+    pub built: Vec<(String, usize, usize)>,
     pub rev: u64,
 }
 
@@ -327,7 +329,8 @@ pub fn stats(world: &World) -> Stats {
     by_tag.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut by_site: Vec<(String, usize)> = site.into_iter().collect();
     by_site.sort_by(|a, b| b.1.cmp(&a.1));
-    Stats { total, by_layer, by_model, by_tag, by_site, added, changed, removed, generated: total - added, rev: ed.revision }
+    let built = crate::build::built_summary(world);
+    Stats { total, by_layer, by_model, by_tag, by_site, added, changed, removed, generated: total - added, built, rev: ed.revision }
 }
 
 pub fn stats_json(world: &World, top: usize) -> Value {
@@ -336,6 +339,7 @@ pub fn stats_json(world: &World, top: usize) -> Value {
         "total": s.total,
         "generated": s.generated,
         "mine": {"added": s.added, "changed": s.changed, "removed": s.removed},
+        "built": s.built.iter().map(|(k, n, b)| json!({"kind": k, "parts": n, "brushes": b})).collect::<Vec<_>>(),
         "by_layer": s.by_layer.iter().map(|(l, n)| json!({"layer": l.code(), "label": l.label(), "count": n})).collect::<Vec<_>>(),
         "by_model": s.by_model.iter().take(top).map(|(k, n, m)| json!({"key": k, "count": n, "mine": m})).collect::<Vec<_>>(),
         "models": s.by_model.len(),
@@ -707,7 +711,7 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
         }
     }
     let changes = order.into_iter().filter_map(|id| map.remove(&id)).collect();
-    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new() });
+    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new() });
 }
 
 // ------------------------------------------------------------------------------------------ natural look

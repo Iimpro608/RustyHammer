@@ -512,7 +512,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     let set = &u.icons;
     let loading = !loaded.done && s.opening.is_some() || (!loaded.done && !loader.map.is_empty());
     let wf = wf_available(paths);
-    let busy = loading || s.about || s.confirm.is_some() || s.dialog_open();
+    let busy = loading || s.about || s.confirm.is_some() || s.dialog_open() || s.new_map;
     let ui = &mut root;
     let p = ui.painter().clone();
 
@@ -552,6 +552,12 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     let primary_open = !s.recent.is_empty() || !wf;
     if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
         actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
+    }
+    y += bh + 12.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
+    if action_button(ui, set, r, Icon::KindTerrain, "Новая карта…", "Земля, небо и свет — с нуля", "", false, "start:new").clicked() && !busy {
+        s.new_map = true;
+        s.new_map_error = None;
     }
     y += bh + 12.0;
     if wf {
@@ -898,6 +904,13 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
             r.clicked()
         };
+        let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));
+        theme::mark(ui.ctx(), "file:new", r.rect);
+        if r.clicked() {
+            s.new_map = true;
+            s.new_map_error = None;
+            ui.close();
+        }
         if item(ui, Cmd::FileOpen, "Открыть…", !s.dialog_open()) {
             actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
             ui.close();
@@ -956,6 +969,14 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             }
             if item(ui, Cmd::Project, "Проект…", ready) {
                 actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
+                ui.close();
+            }
+        }
+        if s.mode == Some(MapMode::Plain) {
+            let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
+            theme::mark(ui.ctx(), "file:buildset", r.rect);
+            if r.clicked() {
+                super::buildset::open();
                 ui.close();
             }
         }

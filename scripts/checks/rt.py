@@ -112,7 +112,7 @@ check(len(st) == 1 and st[0]['reason'] == 'changed' and r4['applied']['disp_edit
       f'a reshaped patch is reported as changed, the others apply: {st}, applied {r4["applied"]["disp_edit"]}')
 check(any('dispinfo' in e for e in r0['sides']), 'the record keeps the owner\'s dispinfo text')
 view = ED.stale_view(r4, data)
-check(len(view) == 1 and view[0]['op'] == 'disp_edit' and view[0]['reason'] == 'changed', f'the editor gets it in _stale: {view}')
+check(len(view) == 1 and view[0]['op'] == 'disp_edit' and view[0]['reason'] == 'changed', f'the editor gets it in _stale: {[(x["id"], x["reason"], len(x["sides"])) for x in view]}')
 print('   ', ED.stale_line(view[0]))
 data5 = copy.deepcopy(data)
 for e in next(r for r in data5['edits'] if r['id'] == rid)['sides']:
@@ -120,8 +120,63 @@ for e in next(r for r in data5['edits'] if r['id'] == rid)['sides']:
 new5, r5 = OE.apply_text(gen2, data5['edits'])
 check(not r5['stale'] and disps(new5) == do, 'force applies the owner\'s text anyway')
 
+# «применить всё равно» in the editor: the stored shape laid over the reshaped ground, then saved; the next replay on
+# that generator output must lay it on cleanly (a fully stale record is replaced, a partly laid one rebased)
+def reshape(text, rec, n_sides):
+    """The generator output with the first n_sides recorded sides of rec's brush nudged by 3 units."""
+    blk = OE.SolidIndex(OE.split_top(text)).find(rec['key'])['block']
+    out = text
+    for sr in rec['sides'][:n_sides]:
+        x = next(s for s in blk.sub('side') if s.sub('dispinfo') and OE.side_ref(s) == sr['side'])
+        r0w = x.sub('dispinfo')[0].sub('distances')[0].kv[0][1]
+        nums = r0w.split()
+        nums[0] = OE.fmt(float(nums[0]) + 3)
+        assert out.count(f'"row0" "{r0w}"') >= 1
+        out = out.replace(f'"row0" "{r0w}"', f'"row0" "{" ".join(nums)}"', 1)
+    return out
+
+
+def lay_anyway(text, rec_key, view_sides):
+    """What disp_stale.rs does: the record's dispinfo blocks put in place of the matching sides' ones."""
+    top = OE.split_top(text)
+    it = OE.SolidIndex(top).find(rec_key)
+    blk = it['block']
+    for vs in view_sides:
+        x = next(s for s in blk.sub('side') if s.sub('dispinfo') and OE.side_ref(s) == vs['side'])
+        d = x.sub('dispinfo')[0]
+        x.subs = [OE.block_from_record('dispinfo', vs['dispinfo']) if y is d else y for y in x.subs]
+    raw = top[it['top']][1]
+    a, b_ = it['span']
+    part = raw[a:b_]
+    raw2 = raw[:a] + blk.text(len(part) - len(part.lstrip('\t'))) + raw[b_:]
+    return ''.join(r for _, r in top[:it['top']]) + raw2 + ''.join(r for _, r in top[it['top'] + 1:])
+
+
+multi = next((r for r in recs if len(r['sides']) >= 2), None)
+cases = [('fully stale', recs[0], len(recs[0]['sides']))] + ([('partly laid', multi, 1)] if multi else [])
+for name, rec, n in cases:
+    g = reshape(base_text, rec, n)
+    snap_text, rs = OE.apply_text(g, data['edits'])
+    v = next(x for x in ED.stale_view(rs, data) if x['id'] == rec['id'])
+    check(len(v['sides']) == n and v['partial'] == (n < len(rec['sides'])),
+          f'{name}: the editor gets {len(v["sides"])} stored side(s), partial {v["partial"]}')
+    own_text7 = lay_anyway(snap_text, rec['key'], v['sides'])
+    SN, OW = S + '/rt/snap7.vmf', S + '/rt/own7.vmf'
+    open(SN, 'w', encoding='utf-8', newline='\n').write(snap_text)
+    open(OW, 'w', encoding='utf-8', newline='\n').write(own_text7)
+    solids = {sid: [rid, ''] for sid, (rid, k) in rs.get('solids', {}).items()}
+    d7 = copy.deepcopy(data)
+    if not v['partial']:
+        ED.forget(d7, [rec['id']])
+    ED.diff(SN, OW, {'_solids': solids}, d7)
+    terr = [r for r in d7['edits'] if r['op'] == 'disp_edit']
+    check(len(terr) == len(recs), f'{name}: still one terrain record per brush after the save ({len(terr)})')
+    new7, r7 = OE.apply_text(g, d7['edits'])
+    check(not r7['stale'] and disps(new7) == do, f'{name}: the next replay on that generator output lays every shape on, nothing stale')
+
 # old edits files (no disp_edit) replay as before
 old = dict(version=1, next=3, edits=[dict(id='e1', op='remove', key=dict(classname='prop_static', model='models/none.mdl', targetname='', origin=[0, 0, 0]))])
 new6, r6 = OE.apply_text(base_text, old['edits'])
 check(new6 == base_text and len(r6['stale']) == 1, 'an edits file without terrain records replays as before')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

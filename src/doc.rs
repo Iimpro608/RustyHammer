@@ -2,7 +2,7 @@
 //! removed or added are written anew, and brushes are spliced in and out of their blocks, so an unedited
 //! file saves byte for byte and an edited one differs only in the touched blocks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -81,6 +81,8 @@ struct SolidSlot {
     range: Option<Range<usize>>,
     orig: Option<String>,
     cur: Option<String>,
+    /// Bumped on every change of `cur`, for caches of per-brush figures.
+    ver: u32,
 }
 
 /// A brush's state for the crash copy: id, text, owner.
@@ -155,6 +157,8 @@ pub fn solid_id(text: &str) -> Option<u64> {
     text.lines().find_map(line_id)
 }
 
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -167,6 +171,16 @@ pub struct Doc {
     solids: BTreeMap<u64, SolidSlot>,
     /// Byte offset of the world block's closing brace, where added world brushes go.
     world_close: Option<usize>,
+    /// The world block's own keyvalues (skyname and the like), before its first child block.
+    world_head: Option<Range<usize>>,
+    /// World keyvalues changed in the editor: key as the file spells it, new value.
+    world_set: BTreeMap<String, String>,
+    /// Entities and brushes that differ from the file, kept up to date by every change: comparing
+    /// the whole map each frame cost ~10 ms on the big one.
+    ch_ents: BTreeSet<u64>,
+    ch_solids: BTreeSet<u64>,
+    /// Different for every Doc made in this run, so a per-brush cache never mixes two documents.
+    pub epoch: u64,
     /// Size and time of `path` on disk when it was read or last written here; None when not known.
     pub disk: Option<Stamp>,
 }
@@ -250,6 +264,20 @@ fn top_blocks(text: &str) -> Result<Vec<(String, Range<usize>)>, String> {
     Ok(out)
 }
 
+/// The keyvalue lines of a block: from the line after its `{` to the first line that is not a keyvalue.
+fn head_of(block: &str) -> Option<Range<usize>> {
+    let open = block.find('{')?;
+    let start = block[open..].find('\n')? + open + 1;
+    let mut end = start;
+    for line in block[start..].split_inclusive('\n') {
+        if kv_line(line).is_none() {
+            break;
+        }
+        end += line.len();
+    }
+    Some(start..end)
+}
+
 fn kv_line(line: &str) -> Option<(String, String)> {
     let t = line.trim();
     let rest = t.strip_prefix('"')?;
@@ -330,7 +358,9 @@ pub fn fmt_vec3(v: [f32; 3]) -> String {
 
 impl Doc {
     pub fn from_text(path: PathBuf, text: String) -> Result<Doc, String> {
-        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        // new blocks take the line ends most of the file has: one CRLF block in an LF map must not make them CRLF
+        let crlf = text.matches("\r\n").count();
+        let nl = if crlf * 2 > text.matches('\n').count() { "\r\n" } else { "\n" };
         let blocks = top_blocks(&text)?;
         let mut segs = Vec::new();
         let mut slots = BTreeMap::new();
@@ -342,6 +372,7 @@ impl Doc {
         }
         let mut solids = BTreeMap::new();
         let mut world_close = None;
+        let mut world_head = None;
         for (name, r) in blocks {
             if r.start > pos {
                 segs.push(Seg::Raw(pos..r.start));
@@ -360,11 +391,12 @@ impl Doc {
                             continue;
                         }
                         let t = text[abs.clone()].to_string();
-                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t) });
+                        solids.insert(sid, SolidSlot { owner: owner.clone(), range: Some(abs), orig: Some(t.clone()), cur: Some(t), ver: 0 });
                     }
                 }
                 if name == "world" {
                     world_close = text[r.clone()].trim_end().rfind('}').map(|i| r.start + i);
+                    world_head = head_of(&text[r.clone()]).map(|h| r.start + h.start..r.start + h.end);
                 }
             }
             if name != "entity" {
@@ -388,7 +420,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, disk: None })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed), disk: None })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -400,8 +432,52 @@ impl Doc {
         self.slots.get(&id).and_then(|s| s.orig.as_ref())
     }
 
-    /// A keyvalue of the `world` block (skyname and the like), read from the file text.
+    /// A keyvalue of the `world` block (skyname and the like): the editor's value, else the file's.
     pub fn world_key(&self, key: &str) -> Option<String> {
+        if let Some(v) = self.world_set.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone()) {
+            return Some(v);
+        }
+        self.world_key_file(key)
+    }
+
+    /// Value range of a world keyvalue in the file text.
+    fn world_value_range(&self, key: &str) -> Option<Range<usize>> {
+        let h = self.world_head.clone()?;
+        let mut at = h.start;
+        for line in self.text[h].split_inclusive('\n') {
+            if kv_line(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                let q: Vec<usize> = line.match_indices('"').map(|(i, _)| i).collect();
+                if q.len() >= 4 {
+                    return Some(at + q[2] + 1..at + q[q.len() - 1]);
+                }
+            }
+            at += line.len();
+        }
+        None
+    }
+
+    /// Sets a keyvalue of the world block. The file's own value, or `None`, takes the change back.
+    pub fn set_world_key(&mut self, key: &str, value: Option<String>) -> Result<(), String> {
+        if self.world_head.is_none() {
+            return Err("в карте нет блока world".into());
+        }
+        if [key, value.as_deref().unwrap_or("")].iter().any(|s| s.contains(['"', '\n', '\r'])) {
+            return Err(format!("«{key}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
+        }
+        let file = self.world_key_file(key);
+        let name = self.world_set.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned().unwrap_or_else(|| key.to_string());
+        match value {
+            Some(v) if Some(&v) != file.as_ref() => {
+                self.world_set.insert(name, v);
+            }
+            _ => {
+                self.world_set.remove(&name);
+            }
+        }
+        Ok(())
+    }
+
+    fn world_key_file(&self, key: &str) -> Option<String> {
         let start = self.text.find("\nworld")?;
         let end = self.text[start..].find("\n\tsolid").map(|e| start + e).unwrap_or(self.text.len().min(start + 8192));
         let pat = format!("\"{key}\" \"");
@@ -430,6 +506,18 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        let r = self.put_inner(id, ent);
+        if let Some(s) = self.slots.get(&id) {
+            if s.orig != s.cur {
+                self.ch_ents.insert(id);
+            } else {
+                self.ch_ents.remove(&id);
+            }
+        }
+        r
+    }
+
+    fn put_inner(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
         // a VMF string has no escapes: a quote or a line break would end it early and break the file
         if let Some(e) = &ent {
             if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
@@ -464,6 +552,11 @@ impl Doc {
     /// Live brushes with their owners.
     pub fn solids(&self) -> impl Iterator<Item = (u64, &SolidOwner)> {
         self.solids.iter().filter(|(_, s)| s.cur.is_some()).map(|(id, s)| (*id, &s.owner))
+    }
+
+    /// Version of a brush's text: changes whenever the text does (with `epoch`, a cache key).
+    pub fn solid_ver(&self, id: u64) -> u32 {
+        self.solids.get(&id).map(|s| s.ver).unwrap_or(0)
     }
 
     pub fn solid(&self, id: u64) -> Option<&str> {
@@ -515,6 +608,12 @@ impl Doc {
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
         s.cur = text;
+        s.ver += 1;
+        if s.orig != s.cur {
+            self.ch_solids.insert(id);
+        } else {
+            self.ch_solids.remove(&id);
+        }
         Ok(())
     }
 
@@ -527,17 +626,18 @@ impl Doc {
             self.next_id = self.next_id.max(e + 1);
         }
         self.next_id = self.next_id.max(id + 1);
-        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text) });
+        self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
+        self.ch_solids.insert(id);
         Ok(())
     }
 
     /// Brushes that differ from the file.
     pub fn changed_solids(&self) -> Vec<u64> {
-        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, _)| *id).collect()
+        self.ch_solids.iter().copied().collect()
     }
 
     pub fn solid_states(&self) -> Vec<SolidState> {
-        self.solids.iter().filter(|(_, s)| s.orig != s.cur).map(|(id, s)| (*id, s.cur.clone(), s.owner.clone())).collect()
+        self.ch_solids.iter().filter_map(|id| self.solids.get(id).map(|s| (*id, s.cur.clone(), s.owner.clone()))).collect()
     }
 
     pub fn restore_solids(&mut self, states: &[SolidState]) -> Result<(), String> {
@@ -556,14 +656,22 @@ impl Doc {
     }
 
     pub fn changed_ids(&self) -> Vec<u64> {
-        self.order.iter().copied().filter(|id| {
-            let s = &self.slots[id];
-            s.orig != s.cur
-        }).collect()
+        if self.ch_ents.is_empty() {
+            return Vec::new();
+        }
+        self.order.iter().copied().filter(|id| self.ch_ents.contains(id)).collect()
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.slots.values().any(|s| s.orig != s.cur) || self.solids.values().any(|s| s.orig != s.cur)
+        !self.ch_ents.is_empty() || !self.ch_solids.is_empty() || !self.world_set.is_empty()
+    }
+
+    pub fn changed_solid_count(&self) -> usize {
+        self.ch_solids.len()
+    }
+
+    pub fn changed_ent_count(&self) -> usize {
+        self.ch_ents.len()
     }
 
     fn ent_text(&self, e: &Ent) -> String {
@@ -617,6 +725,13 @@ impl Doc {
         }
         if let (false, Some(at)) = (world_add.is_empty(), self.world_close) {
             v.push((at, at, world_add));
+        }
+        for (k, val) in &self.world_set {
+            match (self.world_value_range(k), &self.world_head) {
+                (Some(r), _) => v.push((r.start, r.end, val.clone())),
+                (None, Some(h)) => v.push((h.end, h.end, format!("\t\"{k}\" \"{val}\"{}", self.nl))),
+                _ => {}
+            }
         }
         v.sort_by_key(|x| (x.0, x.1));
         v
@@ -818,6 +933,23 @@ mod tests {
         let ent = &out[at..];
         let ent = &ent[..ent.find("\n}").unwrap()];
         assert!(ent.contains("\"classname\" \"func_door\"") && ent.contains("\"OnOpen\" \"lamp,TurnOn,,0,-1\"") && ent.contains(&format!("\"id\" \"{sid}\"")), "{ent}");
+    }
+
+    #[test]
+    fn world_keys_splice_and_come_back() {
+        let t = SAMPLE.replace("\t\"classname\" \"worldspawn\"\n", "\t\"classname\" \"worldspawn\"\n\t\"skyname\" \"sky_a\"\n");
+        let mut d = Doc::from_text("x.vmf".into(), t.clone()).unwrap();
+        d.set_world_key("skyname", Some("sky_b".into())).unwrap();
+        d.set_world_key("detailmaterial", Some("det/x".into())).unwrap();
+        assert!(d.is_dirty());
+        let out = d.render();
+        assert_eq!(out, t.replace("\"skyname\" \"sky_a\"\n", "\"skyname\" \"sky_b\"\n\t\"detailmaterial\" \"det/x\"\n"));
+        assert_eq!(Doc::from_text("x.vmf".into(), out).unwrap().world_key("skyname").as_deref(), Some("sky_b"));
+        d.set_world_key("skyname", Some("sky_a".into())).unwrap();
+        d.set_world_key("detailmaterial", None).unwrap();
+        assert!(!d.is_dirty());
+        assert_eq!(d.render(), t);
+        assert!(d.set_world_key("skyname", Some("a\"b".into())).is_err());
     }
 
     #[test]

@@ -37,22 +37,60 @@ fn is_box(text: &str, lo: [f64; 3], hi: [f64; 3]) -> bool {
     cs.len() == 8 && cs.iter().all(|c| (0..3).all(|k| (c[k] - lo[k]).abs() < EPS || (c[k] - hi[k]).abs() < EPS))
 }
 
+/// The boxes of `id`'s entity that make one wall with it: same thickness across on the same line, joined
+/// face to face. A floor or another wall tied into the same entity is not part of it.
+fn pieces_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Vec<(u64, Aabb)>> {
+    let ent = b.info.get(&id)?.owner.entity()?;
+    let boxed = |i: &u64| -> Option<Aabb> {
+        let g = &b.info.get(i)?.geo;
+        (!g.disp && is_box(ed.doc.solid(*i)?, g.lo, g.hi)).then_some((g.lo, g.hi))
+    };
+    let me = boxed(&id)?;
+    let all: Vec<(u64, Aabb)> = b.info.iter().filter(|(_, i)| i.owner.entity() == Some(ent)).filter_map(|(i, _)| boxed(i).map(|x| (*i, x))).collect();
+    let touch = |p: &Aabb, q: &Aabb| {
+        let over: Vec<f64> = (0..3).map(|k| p.1[k].min(q.1[k]) - p.0[k].max(q.0[k])).collect();
+        over.iter().all(|o| *o > -EPS) && over.iter().filter(|o| **o > EPS).count() >= 2
+    };
+    let mut best: Option<Vec<(u64, Aabb)>> = None;
+    for across in [0usize, 1] {
+        if me.1[across] - me.0[across] > MAX_THICK {
+            continue;
+        }
+        let slab: Vec<&(u64, Aabb)> = all.iter().filter(|(_, x)| (x.0[across] - me.0[across]).abs() < EPS && (x.1[across] - me.1[across]).abs() < EPS).collect();
+        let mut group: Vec<(u64, Aabb)> = vec![(id, me)];
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for c in &slab {
+                if !group.iter().any(|g| g.0 == c.0) && group.iter().any(|g| touch(&g.1, &c.1)) {
+                    group.push(**c);
+                    grew = true;
+                }
+            }
+            if group.len() > MAX_PIECES {
+                return None;
+            }
+        }
+        let along = |g: &[(u64, Aabb)]| {
+            let k = 1 - across;
+            g.iter().map(|x| x.1 .1[k]).fold(f64::MIN, f64::max) - g.iter().map(|x| x.1 .0[k]).fold(f64::MAX, f64::min)
+        };
+        if best.as_ref().is_none_or(|b| (group.len(), along(&group)) > (b.len(), along(b))) {
+            best = Some(group);
+        }
+    }
+    best
+}
+
 /// The wall brush `id` belongs to, when it has openings.
 pub fn wall_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Wall> {
     let owner = b.info.get(&id)?.owner.clone();
-    let ent = owner.entity()?;
-    let ids: Vec<u64> = b.info.iter().filter(|(_, i)| i.owner.entity() == Some(ent)).map(|(id, _)| *id).collect();
-    if ids.len() < 2 || ids.len() > MAX_PIECES {
+    let pieces = pieces_of(b, ed, id)?;
+    if pieces.len() < 2 {
         return None;
     }
-    let mut boxes: Vec<Aabb> = Vec::new();
-    for id in &ids {
-        let i = b.info.get(id)?;
-        if i.geo.disp || !is_box(ed.doc.solid(*id)?, i.geo.lo, i.geo.hi) {
-            return None;
-        }
-        boxes.push((i.geo.lo, i.geo.hi));
-    }
+    let ids: Vec<u64> = pieces.iter().map(|p| p.0).collect();
+    let boxes: Vec<Aabb> = pieces.iter().map(|p| p.1).collect();
     let lo = [0, 1, 2].map(|k| boxes.iter().map(|b| b.0[k]).fold(f64::MAX, f64::min));
     let hi = [0, 1, 2].map(|k| boxes.iter().map(|b| b.1[k]).fold(f64::MIN, f64::max));
     // a wall is thin across, and its openings go right through it; a room's inside is not an opening
@@ -153,9 +191,27 @@ pub fn rebuild(ed: &mut Editor, w: &Wall, holes: &[Aabb]) -> Result<(Vec<SolidCh
         }
         cur = next;
     }
+    // the pieces must read back as this wall with as many openings, or the card would lose it: an opening
+    // pushed flush against another of a different height makes one hole that is not a box
+    let boxes: Vec<Aabb> = cur
+        .iter()
+        .map(|s| {
+            let cs = crate::reshape::corners(s);
+            ([0, 1, 2].map(|k| cs.iter().map(|c| c[k]).fold(f64::MAX, f64::min)), [0, 1, 2].map(|k| cs.iter().map(|c| c[k]).fold(f64::MIN, f64::max)))
+        })
+        .collect();
+    if self::holes(&boxes, w.lo, w.hi).is_none_or(|h| h.len() != holes.len()) {
+        return Err("Проёмы сошлись бы вплотную и стали одной дырой неровной формы — оставьте между ними хоть немного стены".into());
+    }
+    let old: Vec<String> = w.ids.iter().filter_map(|id| ed.doc.solid(*id).map(str::to_string)).collect();
+    if old.len() != w.ids.len() {
+        return Err("Стена изменилась, выберите её ещё раз".into());
+    }
     let mut changes: Vec<SolidChange> = w.ids.iter().map(|id| (*id, None, w.owner.clone())).collect();
     let mut made = Vec::new();
     for s in cur {
+        // the wall's own finish (brick outside, plaster inside, tuned texture shifts) goes onto the new pieces
+        let s = crate::reshape::dressed_like(&s, &old, w.lo, w.hi).ok_or("Отделка стены не переносится на новые части — проём не тронут")?;
         let nid = ed.doc.alloc_id();
         changes.push((nid, Some(crate::reshape::with_new_ids(&s, nid, || ed.doc.alloc_id())), w.owner.clone()));
         made.push(nid);

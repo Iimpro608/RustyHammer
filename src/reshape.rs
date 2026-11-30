@@ -465,6 +465,79 @@ fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
     Some(with_sides(text, &keep))
 }
 
+/// `text` with every side wearing the look (material, texture axes) of the side of `sources` that lies the
+/// same way: on the same plane over the same spot first, then on the same plane, then the same kind of side
+/// (on the outline `lo`..`hi` or inside it, as an opening's reveal), then any facing that way. Texture axes
+/// carry their shift in world terms, so a side on the same plane keeps its pattern where it was. None when a
+/// side has nothing facing its way to take the look from.
+pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Option<String> {
+    struct Src {
+        n: V3,
+        d: f64,
+        c: V3,
+        lo: V3,
+        hi: V3,
+        kv: Vec<(String, String)>,
+    }
+    let polys = |t: &str| -> Option<Vec<(V3, f64, V3, V3, V3, usize)>> {
+        let solid = brushedit::parse(t)?;
+        let (faces, _) = brush::solid_faces(&solid);
+        Some(
+            faces
+                .iter()
+                .filter(|f| f.verts.len() >= 3)
+                .map(|f| {
+                    let k = f.verts.len() as f64;
+                    let c = [0, 1, 2].map(|a| f.verts.iter().map(|v| v[a]).sum::<f64>() / k);
+                    let l = [0, 1, 2].map(|a| f.verts.iter().map(|v| v[a]).fold(f64::MAX, f64::min));
+                    let h = [0, 1, 2].map(|a| f.verts.iter().map(|v| v[a]).fold(f64::MIN, f64::max));
+                    (f.normal, dot(f.normal, f.verts[0]), c, l, h, f.side_index)
+                })
+                .collect(),
+        )
+    };
+    let mut src: Vec<Src> = Vec::new();
+    for t in sources {
+        let kvs = brushedit::side_kvs(t);
+        for (n, d, c, l, h, i) in polys(t)? {
+            if let Some(kv) = kvs.get(i) {
+                src.push(Src { n, d, c, lo: l, hi: h, kv: kv.clone() });
+            }
+        }
+    }
+    let inner = |n: V3, c: V3| {
+        let a = (0..3).max_by(|x, y| n[*x].abs().total_cmp(&n[*y].abs())).unwrap();
+        c[a] > lo[a] + EPS && c[a] < hi[a] - EPS
+    };
+    let mut sides = brushedit::side_kvs(text);
+    for (n, d, c, _, _, i) in polys(text)? {
+        let tier = |s: &Src| {
+            let plane = (s.d - d).abs() < EPS;
+            if plane && (0..3).all(|a| c[a] > s.lo[a] - EPS && c[a] < s.hi[a] + EPS) {
+                0
+            } else if plane {
+                1
+            } else if inner(s.n, s.c) == inner(n, c) {
+                2
+            } else {
+                3
+            }
+        };
+        let best = src.iter().filter(|s| dot(s.n, n) > 0.999).min_by(|p, q| {
+            tier(p).cmp(&tier(q)).then((p.d - d).abs().total_cmp(&(q.d - d).abs())).then(len(sub(p.c, c)).total_cmp(&len(sub(q.c, c))))
+        })?;
+        let Some(side) = sides.get_mut(i) else { continue };
+        for key in ["material", "uaxis", "vaxis", "rotation", "lightmapscale", "smoothing_groups"] {
+            let Some(v) = best.kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()) else { continue };
+            match side.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = v,
+                None => side.push((key.to_string(), v)),
+            }
+        }
+    }
+    Some(with_sides(text, &sides))
+}
+
 /// The solid under a new id, with new side ids.
 pub fn with_new_ids(text: &str, id: u64, fresh: impl FnMut() -> u64) -> String {
     renumbered(text, id, fresh)

@@ -188,6 +188,8 @@ pub struct BrushView {
     pub problems: Vec<BProblem>,
     pub ghosts: Vec<([f64; 3], [f64; 3])>,
     pub boxes: Vec<([f64; 3], [f64; 3])>,
+    /// The brush of each of oxes.
+    pub ids: Vec<u64>,
     pub hidden: usize,
     pub split_next: bool,
     pub forget: usize,
@@ -293,6 +295,9 @@ pub struct BrushReq {
     pub side: Option<usize>,
     #[serde(default)]
     pub dist: Option<f64>,
+    /// «face_toward»: instead of side, the side whose outward normal is this one.
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
     /// «corners_move»: corners as they are and where they go, pairwise.
     #[serde(default)]
     pub from: Option<Vec<[f64; 3]>>,
@@ -1198,6 +1203,7 @@ fn refresh_view(world: &mut World) {
         };
         *owners.entry(o).or_default() += 1;
         v.boxes.push((i.geo.lo, i.geo.hi));
+        v.ids.push(*id);
     }
     let mut mats: Vec<(String, usize)> = mats.into_iter().collect();
     mats.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1863,8 +1869,23 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
-        "face_move" => {
-            let (Some(id), Some(side), Some(dist)) = (r.brush, r.side, r.dist) else { return Err("face_move: give brush, side and dist".into()) };
+        "face_move" | "face_toward" => {
+            let (Some(id), Some(dist)) = (r.brush, r.dist) else { return Err(format!("{}: give brush and dist", r.op)) };
+            let side = match (r.side, r.normal) {
+                (Some(s), _) => s,
+                (None, Some(n)) => {
+                    let ed = world.resource::<Editor>();
+                    let solid = ed.doc.solid(id).and_then(brushedit::parse).ok_or_else(|| format!("{id}: no such brush"))?;
+                    let (faces, _) = crate::brush::solid_faces(&solid);
+                    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                    faces
+                        .iter()
+                        .find(|f| (f.normal[0] * n[0] + f.normal[1] * n[1] + f.normal[2] * n[2]) / l > 0.999)
+                        .map(|f| f.side_index)
+                        .ok_or("С этой стороны у браша нет прямой грани: косую грань двигают в 3D, ручкой на ней")?
+                }
+                _ => return Err("face_move: give side or normal".into()),
+            };
             if dist.abs() < 1e-6 {
                 return info(world);
             }

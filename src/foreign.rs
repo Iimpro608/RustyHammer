@@ -176,7 +176,7 @@ pub fn shapes() -> std::sync::Arc<Vec<Shape>> {
 }
 
 /// What the outlines drew in the last frame: lines, names.
-pub static DRAWN: Mutex<(usize, usize)> = Mutex::new((0, 0));
+pub static DRAWN: Mutex<(usize, usize, usize)> = Mutex::new((0, 0, 0));
 
 fn nums(s: &str) -> Vec<f32> {
     s.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == '[' || c == ']').filter_map(|t| t.parse().ok()).collect()
@@ -414,7 +414,7 @@ pub fn info(world: &mut World, close: bool) -> Value {
         "outline_lines": sh.iter().map(|s| s.lines.len()).sum::<usize>(),
         "missing_instances": sh.iter().filter(|s| s.missing).count(),
         "first": {"instance": first(Kind::Instance), "overlay": first(Kind::Overlay), "decal": first(Kind::Decal)},
-        "drawn": {"lines": drawn.0, "names": drawn.1},
+        "drawn": {"lines": drawn.0, "names": drawn.1, "dots": drawn.2},
         "map": f.path.display().to_string(),
         "items": f.items.iter().map(|i| json!({"key": i.key, "label": i.label, "count": i.count})).collect::<Vec<_>>(),
         "note": note().is_some(),

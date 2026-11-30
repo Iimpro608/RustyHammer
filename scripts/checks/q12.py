@@ -1,5 +1,6 @@
-"""Review #12: an autosave is offered back only against the map it was taken from. One left by a crash is
-offered; the same file made against another generation of the map (most things gone by id) is not. Real input."""
+"""Review #12: a copy of unsaved work is put back only over the map it was taken from. One left by a crash is
+offered; once the map itself is another generation (half its things gone by id), the same copy is offered only
+as a map of its own and nothing of it is laid over the map. Real input."""
 import glob, os, re, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *
@@ -7,7 +8,7 @@ AUTO = W + '/autosave'
 
 
 def autos():
-    return sorted(glob.glob(AUTO + '/*.autosave.vmf'))
+    return sorted(glob.glob(AUTO + '/*.crash.vmf'))
 
 
 def start(tag):
@@ -49,26 +50,28 @@ e = start('q12b')
 try:
     st = e.call(cmd='status')
     print(e.shot('offer'))
+    m = e.call(cmd='app', op='state')['map']
     check('restore_offer' in st, f'the crash autosave is offered: {st.get("restore_offer")}')
 finally:
     e.stop()
 
 f = autos()[0]
-t = open(f, encoding='utf-8', newline='').read()
+t = open(m, encoding='utf-8', newline='').read()
 blocks = list(re.finditer(r'(?ms)^entity\r?\n\{.*?^\}\r?\n', t))
-drop = [m for i, m in enumerate(blocks) if i % 2 == 0]
-for m in reversed(drop):
-    t = t[:m.start()] + t[m.end():]
-open(f, 'w', encoding='utf-8', newline='').write(t)
-os.utime(f, (time.time(), time.time()))
-print(f'autosave rewritten as another map: {len(drop)} of {len(blocks)} entities gone')
+drop = [b for i, b in enumerate(blocks) if i % 2 == 0]
+for b in reversed(drop):
+    t = t[:b.start()] + t[b.end():]
+open(m, 'w', encoding='utf-8', newline='').write(t)
+print(f'the map rewritten as another generation: {len(drop)} of {len(blocks)} entities gone')
 
 e = start('q12c')
 try:
     st = e.call(cmd='status')
-    print(e.shot('no_offer'))
-    check('restore_offer' not in st, f'an autosave of another map generation is not offered: {st.get("restore_offer")}')
-    check(os.path.exists(f), 'that file is left on disk')
+    print(e.shot('other_state'))
+    o = st.get('restore_offer')
+    check(bool(o) and o.get('same_map') is False, f'the copy of another map generation is not offered for laying over the map: {o}')
+    check(not st.get('unsaved'), 'nothing of it is in the map')
+    check(os.path.exists(f), 'that file is left on disk until the owner decides')
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')

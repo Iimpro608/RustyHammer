@@ -437,10 +437,7 @@ fn after_write(world: &mut World, path: &Path) {
 
 /// The autosave belongs to the file being edited.
 pub fn retarget_autosave(world: &mut World, path: &Path) {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
-    let mut a = world.resource_mut::<crate::Autosave>();
-    let dir = a.file.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| data::dir().join("autosave"));
-    a.file = dir.join(format!("{}.autosave.vmf", crate::catalog::copy_key(&stem, path)));
+    world.resource_mut::<crate::Autosave>().file = crate::crashcopy::file_for(path);
 }
 
 fn camera_view(world: &mut World) -> Option<([f32; 3], [f32; 2])> {
@@ -547,7 +544,7 @@ pub fn close_map(world: &mut World) {
             b.show_job = false;
         }
     }
-    crate::forget_crash_state();
+    crate::crashcopy::clear(crate::crashcopy::Clear::Replaced);
     *world.resource_mut::<Loaded>() = Loaded { done: true, ..Default::default() };
     world.insert_resource(NoMap);
     let mut s = world.resource_mut::<Session>();
@@ -666,6 +663,8 @@ fn watch_load(world: &mut World) {
             Some(old) => {
                 world.resource_mut::<Session>().error = None;
                 retarget_autosave(world, &old);
+                // the map that stays may have been left with «не сохранять»: it is edited again, so it is copied again
+                crate::crashcopy::unmute();
                 world.resource_mut::<Actions>().report = Some(crate::actions::Report { title: "Карта не открылась".into(), lines: vec![words], warnings: vec![], error: true });
             }
             None => close_map(world),

@@ -147,6 +147,32 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 - Foreign maps: func_instance contents, info_overlay and infodecal are outlines with names only (not real geometry); Hammer groups select brush by brush, cordons are not shown. A file without a `world` block is refused as before, nothing is written.
 - The limits window reads the last build of the working copy (rp_wf_edit) even on a plain map; plain maps' own BSP is not read there yet.
 
+## Workshop maps, pass 1 (2026-12-01)
+
+Report for the owner: `RustyHammer/docs/WORKSHOP_MAPS_1.md`. Published build be981c0, sandbox `scratchpad/sbws`
+(SteamCMD, `bsp/<id>`, `vmf/` with BSPSource logs), walk copies and `results.jsonl` in `sbnew/ws`, shots `sbnew/shots/ws*`.
+
+- 12 maps, all downloaded anonymously (GMod 8, TF2, L4D2, Portal 2, CS:GO), all decompiled by BSPSource 1.4.8.
+- New check `scripts/checks/newmap_workshop.py <scale> <vmf>...` (`--plain` builds the untouched map, `--drop` drags
+  a .bsp/.gma in): drag in, fly with frame rate, a prop and a small block clicked and carried by the handle, a sculpt
+  stroke on the playable ground, Ctrl+S, block-by-block byte compare (linear, fine on 35 MB), reopen, draft.
+- All 12 open in 0.7–2 s, no crash, no hang, no data change outside the touched blocks (things carried by a block or
+  riding sculpted ground are expected). Drafts: 8 built; dfd_3 and gm_k9 leak only because the walk moved an outer wall
+  piece (reverting that one block removes the leak); rp_downtown_v2 leaks on its own; rp_southside fails vbsp
+  «Too many brushes in one leaf» untouched.
+
+Findings (ranked in the report):
+1. Content inside the .bsp pakfile or the .gma is not seen: checkerboards (southside 722 materials, minecraft 84, bigcity 67, k9 44).
+2. Dropping .bsp / .gma is a dead end; the .gma text says «Это не карта».
+3. gm_fork: sculpt in the 3D sky room (z ≈ -15000) shows the ring, changes nothing, no undo step, no message (1.0 and 1.5).
+4. «Текст сущностей» limit 384 KB is false: vbsp++ wrote 931 KB for rooftops; red 115–514% on maps that build.
+5. vbsp «Too many brushes in one leaf» gets only «vbsp завершился с ошибкой — подробности в журнале».
+6. Night maps open nearly black in «Как в игре»; gm_fork fog whitens the view from 700 units.
+7. Overlay/decal labels cover the view on maps with hundreds of them.
+8. A prop dragged off a roof edge drops silently (788 → 404); «сохранено только что» right after open.
+
+Not verified: clicking props on rp_downtown_v2 (0/8) and blocks on dm1_suburbs (0/10). Not run: game, full builds, 1.5 beyond gm_fork.
+
 ## Foreign-map walk (task 3), stopped mid-way 2026-11-30
 
 - Done: a794213 (build dialog refusal/log/Esc/wording/first estimate; start screen layout), handed to wf-merge.

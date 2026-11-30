@@ -311,6 +311,8 @@ pub struct Report {
     pub solids: usize,
     pub pieces: Vec<Piece>,
     pub materials: Vec<Piece>,
+    /// Models the compiler could not load in that build: their copies are missing from the map.
+    pub lost_models: Vec<String>,
     #[serde(skip)]
     pub bsp: BspFaces,
     /// Per BSP face, the share of the hottest structure it belongs to, 0…1, for colouring.
@@ -506,6 +508,7 @@ pub fn analyse(bsp: BspFaces, solids: &[SolidIn]) -> Report {
         solids: geo.len(),
         pieces,
         materials,
+        lost_models: Vec::new(),
         heat,
         bsp,
     }

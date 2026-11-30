@@ -56,6 +56,10 @@ pub enum Action {
         width: Option<u32>,
         #[serde(default)]
         height: Option<u32>,
+        /// In the even editor light, without the map's night, fog and sky, whatever the view shows: the
+        /// start screen's pictures stay readable for dark maps.
+        #[serde(default)]
+        even: bool,
     },
     /// PNG of the editor's own window with its panels (not the screen); needs a window, hidden or not.
     WindowShot { path: PathBuf },
@@ -1447,7 +1451,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.entity_mut(cam).insert(tf2);
             Ok(camera_json(&tf2, world.resource::<CamCtl>()))
         }
-        Action::Shot { path, pos, ang, width, height } => {
+        Action::Shot { path, pos, ang, width, height, even } => {
             if let Err(e) = check_png_path(&path) {
                 p.answer(Err(e));
                 return None;
@@ -1471,19 +1475,26 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let mut img = Image::new_target_texture(size.0, size.1, TextureFormat::Bgra8UnormSrgb, None);
             img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let image = world.resource_mut::<Assets<Image>>().add(img);
-            let (fog, sky) = crate::env::copy_view_env(world, cam);
+            // the game-light views shade by their own lights: even light only replaces the flat view's night
+            let even = even && world.get_resource::<crate::lit::Lit>().is_none_or(|l| l.mode == crate::lit::Mode::Flat);
+            let (fog, sky) = if even { (None, None) } else { crate::env::copy_view_env(world, cam) };
+            let clear = if even { ClearColorConfig::Custom(world.resource::<crate::env::EnvState>().day_clear) } else { ClearColorConfig::default() };
             let cam = world
                 .spawn((
                     Camera3d::default(),
-                    Camera { order: -1, ..default() },
+                    Camera { order: -1, clear_color: clear, ..default() },
                     proj,
                     Tonemapping::None,
                     shot_tf,
                     RenderTarget::Image(image.clone().into()),
-                    crate::env::main_layers(),
+                    // without the moon's layer the flat night's moon does not reach this view
+                    if even { bevy::camera::visibility::RenderLayers::layer(0) } else { crate::env::main_layers() },
                     ShotCam,
                 ))
                 .id();
+            if even {
+                world.entity_mut(cam).insert(AmbientLight::default());
+            }
             if let Some(f) = fog {
                 world.entity_mut(cam).insert(f);
             }

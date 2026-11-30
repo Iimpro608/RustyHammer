@@ -39,6 +39,24 @@ pub struct DispReq {
     pub at: Option<f64>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// `path_apply`: the points clicked, [x, y] each; `ramp_apply`: its two ends. Heights are the ground's.
+    #[serde(default)]
+    pub points: Option<Vec<[f64; 2]>>,
+    /// Path or ramp width; the card's when left out.
+    #[serde(default)]
+    pub width: Option<f64>,
+    /// `stamp_apply`: hill, mound, pit, crater or ditch, at `pos`, radius `size`, turned `turn` degrees,
+    /// height from `strength`; the card's for whatever is left out.
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub pos: Option<[f64; 2]>,
+    #[serde(default)]
+    pub size: Option<f64>,
+    #[serde(default)]
+    pub turn: Option<f64>,
+    #[serde(default)]
+    pub strength: Option<f64>,
 }
 
 /// What the «Рельеф» block of the faces card shows.
@@ -397,6 +415,63 @@ pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize, f64)> {
 
 // ------------------------------------------------------------------------------------------ operations
 
+/// «Тропа», «Склон» and «Штамп» as the clicks lay them, for lessons' «Показать»: the same functions, label and
+/// single undo step; values given here are set on the card first, as the owner would before clicking.
+fn lay_shape(world: &mut World, r: &DispReq) -> ActionResult {
+    use crate::shapes::{ground_at, Stamp};
+    use crate::ui::UiState;
+    let on_ground = |world: &World, p: [f64; 2]| ground_at(world, p[0], p[1]).ok_or_else(|| format!("нет земли под точкой {:.0}, {:.0}", p[0], p[1]));
+    let undo0 = world.resource::<crate::editor::History>().undo.len();
+    let mut out = json!({});
+    match r.op.as_str() {
+        "path_apply" => {
+            let pts = r.points.as_ref().filter(|p| p.len() >= 2).ok_or("points: две точки или больше")?;
+            let pts: Vec<V3> = pts.iter().map(|p| on_ground(world, *p).map(|g| g.1)).collect::<Result<_, _>>()?;
+            let (moved, painted) = crate::trail::lay_points(world, pts, r.width);
+            out = json!({"moved": moved, "painted": painted, "note": world.resource::<crate::trail::Trails>().note});
+        }
+        "ramp_apply" => {
+            let p = r.points.as_ref().filter(|p| p.len() == 2).ok_or("points: два конца склона")?;
+            let a = on_ground(world, p[0])?.1;
+            let (under, c) = on_ground(world, p[1])?;
+            let w = {
+                let t = &mut world.resource_mut::<UiState>().terrain;
+                if let Some(w) = r.width {
+                    t.ramp_width = (w as f32).clamp(*crate::shapes::WIDTH.start(), *crate::shapes::WIDTH.end());
+                }
+                t.ramp_a = None;
+                t.ramp_width as f64
+            };
+            let moved = crate::shapes::lay_ramp(world, under, a, c, w);
+            out = json!({"moved": moved, "note": world.resource::<UiState>().terrain.ramp_said});
+        }
+        _ => {
+            let (under, c) = on_ground(world, r.pos.ok_or("pos")?)?;
+            let (shape, yaw, rad, strength) = {
+                let t = &mut world.resource_mut::<UiState>().terrain;
+                if let Some(k) = &r.kind {
+                    t.stamp = *Stamp::ALL.iter().find(|s| s.code() == k).ok_or_else(|| format!("kind: hill, mound, pit, crater или ditch, не {k}"))?;
+                }
+                if let Some(y) = r.turn {
+                    t.stamp_yaw = y.rem_euclid(360.0) as f32;
+                }
+                if let Some(s) = r.size {
+                    t.radius = (s as f32).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
+                }
+                if let Some(s) = r.strength {
+                    t.strength = (s as f32).clamp(*crate::sculpt::STRENGTH.start(), *crate::sculpt::STRENGTH.end());
+                }
+                (t.stamp, t.stamp_yaw as f64, t.radius as f64, t.strength as f64)
+            };
+            let moved = crate::shapes::lay_stamp(world, under, c, shape, yaw, rad, strength);
+            out = json!({"moved": moved});
+        }
+    }
+    let undo = world.resource::<crate::editor::History>().undo.len();
+    out["steps"] = json!(undo - undo0);
+    Ok(out)
+}
+
 pub fn op(world: &mut World, r: DispReq) -> ActionResult {
     match r.op.as_str() {
         "info" => Ok(info(world, &r)),
@@ -405,6 +480,7 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
         "auto" => Ok(crate::autopaint::report(world)),
         "shapes" => Ok(crate::shapes::report(world)),
         "path" => Ok(crate::trail::report(world)),
+        "path_apply" | "ramp_apply" | "stamp_apply" => lay_shape(world, &r),
         "seams" => Ok(crate::brushes::seams(world, r.rect.ok_or("rect")?)),
         "make" => make(world, &r),
         "remove" => remove(world, &r),

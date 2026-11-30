@@ -2,7 +2,7 @@
 shot at every step to look at: every weather tile, every zone action with Ctrl+Z / Ctrl+Y, save, a restart
 into the start screen and the map from «Последние проекты», a draft build. Its own sandbox (sbworldwk).
 usage: world_walk.py [scale]"""
-import os, shutil, sys, time
+import json, os, shutil, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import nmlib
 from nmlib import Ed, check, finish
@@ -103,6 +103,16 @@ try:
         if ed.reveal(name):
             shot(ed, 'panel_' + name.split(':')[1])
 
+    # the sky by its plain name; the HDR twins are not listed twice
+    info = ed.call(cmd='world', op='info')
+    check(info.get('sky_title') == 'Северное сияние', f'the night sky has a plain name: {info.get("sky_title")} ({info.get("sky")})')
+    ed.click('world:sky_pick', frames=10)
+    ed.settle(20)
+    tiles = [n[10:] for n in ed.rects() if n.startswith('world:sky:')]
+    skies = ed.call(cmd='world', op='skies')
+    check(tiles and 'sky_day01_01' in skies and 'sky_day01_01_hdr' not in skies and 'militia_hdr' in skies, f'HDR twins are listed once, an HDR-only sky stays: {len(skies)} skies')
+    shot(ed, 'sky_list')
+    ed.click('world:sky_pick', frames=8)
     # «Звуки места»
     ed.click('world:zones', frames=8)
     shot(ed, 'zones_on')
@@ -198,16 +208,42 @@ try:
     until(lambda: ed.rect('build:go'), 20)
     shot(ed, 'build_window')
     ed.click('build:mode:draft')
+    # the window must stand still before the click; a click that starts nothing is told from a refusal by
+    # what is left: the window still open with no job, or a message in the status line
+    until(lambda: (lambda a: (time.sleep(0.3), a == ed.rect('build:go'))[1])(ed.rect('build:go')), 10)
     ed.click('build:go', frames=8)
-    job = None
+    for attempt in range(2):
+        if until(lambda: ed.call(cmd='compile', op='status').get('job') is not None, 10):
+            break
+        st = ed.call(cmd='compile', op='status')
+        s = ed.call(cmd='status')
+        print(f'  no job {10 * (attempt + 1)} s after «Собрать»: window open {st.get("dialog")}, go button {ed.rect("build:go")}, '
+              f'status line {ed.call(cmd="ui").get("status_msg")!r}'
+              f', editor busy {s.get("busy")} ({s.get("job")})')
+        shot(ed, f'build_no_job_{attempt}')
+        if st.get('dialog') and ed.rect('build:go'):
+            ed.click('build:go', frames=8)
+    # a job that never starts (refused, or the click missed) shows no job at all: give up on it in 20 s,
+    # not after the whole build time
+    job, st = None, {}
     t0 = time.time()
     while time.time() - t0 < 600:
-        job = ed.call(cmd='compile', op='status')['job']
+        st = ed.call(cmd='compile', op='status')
+        job = st.get('job')
         if job and not job['running']:
+            break
+        if not job and time.time() - t0 > 20:
             break
         time.sleep(1)
     shot(ed, 'built')
+    if not job:
+        print('  compile status without a job:', json.dumps(st, ensure_ascii=False)[:1500])
+        print('  status line:', ed.call(cmd='ui').get('status_msg'))
+    check(job is not None, 'the draft build started')
     check(job and job['exit'] == 0 and not job['error'], f'draft build: exit {job and job["exit"]}, error {job and job["error"]}')
 finally:
     ed.stop()
+if not nmlib.FAILS:
+    # a pass keeps only the shots and logs
+    worldlib.tidy(nmlib.W)
 finish()

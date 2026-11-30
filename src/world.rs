@@ -345,6 +345,26 @@ fn alloc_new(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Vec<(u64, Op
     states.into_iter().map(|(id, e)| if id == 0 { (ed.doc.alloc_id(), e) } else { (id, e) }).collect()
 }
 
+/// The weather tile the map stands on now, by what is in it rather than by how it got there: the fog of the
+/// tile and, on a map with a moon, its light. A hand edit of either leaves no tile.
+pub fn weather_now(ed: &Editor) -> Option<&'static str> {
+    let nums = |s: Option<&str>| s.unwrap_or_default().split_whitespace().filter_map(|x| x.parse::<f32>().ok()).collect::<Vec<_>>();
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5);
+    let fog = find(ed, "env_fog_controller").map(|(_, e)| e)?;
+    let light = find(ed, "light_environment").map(|(_, e)| e);
+    PRESETS
+        .iter()
+        .find(|p| {
+            let f = [p.fog[0] as f32, p.fog[1] as f32, p.fog[2] as f32];
+            fog.get("fogenable").is_none_or(|v| v.trim() != "0")
+                && near(&nums(fog.get("fogcolor")), &f)
+                && near(&nums(fog.get("fogstart")), &[p.fog_start])
+                && near(&nums(fog.get("fogend")), &[p.fog_end])
+                && light.as_ref().is_none_or(|l| near(&nums(l.get("_light")), &nums(Some(p.moon))))
+        })
+        .map(|p| p.code)
+}
+
 fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, String> {
     let classes = ["light_environment", "env_fog_controller", "env_sun", "shadow_control"];
     if code == FROM_FILE {
@@ -444,6 +464,8 @@ pub fn info_of(ed: &Editor, ov: bool, open: bool) -> Value {
     });
     json!({
         "sky": ed.doc.world_key("skyname"),
+        "sky_title": ed.doc.world_key("skyname").and_then(|s| sky_title(&s)),
+        "weather": weather_now(ed),
         "moon": moon,
         "parts": parts,
         "overview": ov,
@@ -464,6 +486,83 @@ fn info_shown(world: &mut World) -> ActionResult {
     Ok(v)
 }
 
+/// Plain names of the skies HL2, its episodes, CS:S and the map's own content bring, by look.
+const SKY_TITLES: &[(&str, &str)] = &[
+    ("dfblue01", "Синие молнии"),
+    ("dfstorm01", "Красные молнии"),
+    ("widowsfield_night", "Вдовье поле: ночь"),
+    ("widowsfield_overcast", "Вдовье поле: пасмурно"),
+    ("assault", "Серая дымка"),
+    ("cx", "Светлые облака"),
+    ("de_cobble", "Тучи над полем"),
+    ("de_piranesi", "Светлые тучи"),
+    ("hav", "Синие сумерки"),
+    ("italy", "Затянутое серое"),
+    ("jungle", "Облачный день"),
+    ("militia", "Белые облака"),
+    ("mr_08", "Облака над морем"),
+    ("mr_moon", "Звёзды над горами"),
+    ("office", "Серые облака"),
+    ("painted", "Чистое голубое"),
+    ("realsky4", "Тучи и солнце"),
+    ("sky_black", "Чёрное"),
+    ("sky_black_nofog", "Чёрное без тумана"),
+    ("sky_borealis01", "Северное сияние"),
+    ("sky_c17_05", "Город"),
+    ("sky_day01_01", "Пасмурно"),
+    ("sky_day01_04", "Светлая пелена"),
+    ("sky_day01_05", "Тучи с просветом"),
+    ("sky_day01_06", "Жёлтые тучи"),
+    ("sky_day01_07", "Закат"),
+    ("sky_day01_08", "Огненный закат"),
+    ("sky_day01_09", "Ночь в тучах"),
+    ("sky_day02_01", "Высокие облака"),
+    ("sky_day02_02", "Лёгкие перистые"),
+    ("sky_day02_03", "Серое утро"),
+    ("sky_day02_04", "Белёсая дымка"),
+    ("sky_day02_05", "Хмурый день"),
+    ("sky_day02_06", "Серое над морем"),
+    ("sky_day02_07", "Тёмная полоса туч"),
+    ("sky_day02_09", "Вечер в тучах"),
+    ("sky_day02_10", "Белая мгла"),
+    ("sky_day03_01", "Гроза с лучами"),
+    ("sky_day03_02", "Тучи над пустошью"),
+    ("sky_day03_03", "Тучи над пустошью, темнее"),
+    ("sky_day03_04", "Тяжёлые тучи"),
+    ("sky_day03_05", "Просвет в тучах"),
+    ("sky_day03_06", "Поздние сумерки"),
+    ("sky_day03_06b", "Поздние сумерки, без звёзд"),
+    ("sky_day03_06c", "Поздние сумерки, светлее"),
+    ("sky_dust", "Пыльное голубое"),
+    ("sky_ep01_00", "Жёлтый закат"),
+    ("sky_ep01_01", "Серые тучи"),
+    ("sky_ep01_02", "Тёплая дымка"),
+    ("sky_ep01_04", "Пыльная буря"),
+    ("sky_ep01_04a", "Пыльная буря, ниже"),
+    ("sky_ep01_citadel_int", "Рыжее, для помещений"),
+    ("sky_ep02_01", "Тучи на рассвете"),
+    ("sky_ep02_02", "Перистые тучи"),
+    ("sky_ep02_03", "Клубы облаков"),
+    ("sky_ep02_04", "Тёмная туча"),
+    ("sky_ep02_05", "Солнце сквозь тучи"),
+    ("sky_ep02_06", "Грозовой вечер"),
+    ("sky_ep02_07", "Светлое небо"),
+    ("sky_ep02_caves", "Голубое"),
+    ("sky_fog", "Туман"),
+    ("sky_wasteland02", "Пустошь"),
+    ("sky_wasteland04", "Тёмная пустошь"),
+    ("sky_white", "Белое"),
+    ("tides", "Облака над побережьем"),
+    ("train", "Облака на светлом"),
+];
+
+/// The sky's plain name; `x_hdr` is the HDR twin of `x` and looks the same.
+pub fn sky_title(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    let base = n.strip_suffix("_hdr").unwrap_or(&n);
+    SKY_TITLES.iter().find(|(k, _)| *k == base).map(|(_, t)| *t)
+}
+
 /// Skies the game content has: every name with all six faces under materials/skybox.
 pub fn skies(world: &mut World) -> Vec<String> {
     world.resource_scope(|world, mut w: Mut<WorldUi>| skies_of(&mut w, world.get_resource::<crate::assets::Lib>()))
@@ -482,6 +581,9 @@ pub fn skies_of(w: &mut WorldUi, lib: Option<&crate::assets::Lib>) -> Vec<String
         .filter(|n| !n.contains('/') && ["bk", "lf", "rt", "up", "dn"].iter().all(|s| set.contains(format!("materials/skybox/{n}{s}.vmt").as_str())))
         .map(str::to_string)
         .collect();
+    // the engine takes `x_hdr` by itself when HDR is on: the twin would be the same picture twice
+    let all: std::collections::HashSet<String> = out.iter().cloned().collect();
+    out.retain(|n| n.strip_suffix("_hdr").is_none_or(|b| !all.contains(b)));
     // the map's own skies first, then the rest of the game's
     let own = |n: &String| !(n.starts_with("widowsfield") || n.starts_with("df"));
     out.sort_by(|a, b| (own(a), a).cmp(&(own(b), b)));

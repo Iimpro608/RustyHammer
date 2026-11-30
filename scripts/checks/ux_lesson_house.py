@@ -187,8 +187,11 @@ else:
     click('lesson:show', frames=20)
     e.check(len((e.call(cmd='history') or {}).get('undo', [])) > u0, '«Показать» places the barrels')
 step_done(13, 'two barrels')
-e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'furnituretable'}, frames=20)
+# as the card says: the «Мебель» kind, then the word «стол»
+e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'стол'}, frames=20)
+e.check(click('kind:kind_furniture'), 'the card points at «Мебель» and it is on screen')
 e.settle(20)
+e.shot('lesson_table_search')
 if wait_mark('model:0', tries=4):
     click('model:0')
     tap(px([260, -230, Z]))
@@ -248,7 +251,7 @@ for p in parts:
                       w['base'] + o['z0']) for w in parts if w.get('kind') == 'wall' for o in w.get('ops', []) if o.get('kind') == 'door']
             top = p['z'][2]
             e.check(any(((b[0] - s[0]) ** 2 + (b[1] - s[1]) ** 2) ** 0.5 < 72 and abs(top - s[2]) <= 16 for s in sills),
-                    f'stair {p.get("ent")} leads to a door sill (top {top:.0f}, sills {[round(s[2]) for s in sills]})')
+                    f'stair {p.get("ent")} leads to a door sill (top end {[round(x) for x in b]} at {top:.0f}, doors {[[round(x) for x in s] for s in sills]})')
     elif k == 'roof':
         e.check(any(abs(w['top'] - p['z']) < 2 for w in walls), f'roof {p.get("ent")} sits on wall tops (z {p["z"]:.0f}, tops {sorted({round(w["top"]) for w in walls})})')
 for kind, n in (('door', 1), ('window', 2)):

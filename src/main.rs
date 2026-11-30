@@ -25,6 +25,7 @@ mod content;
 mod kit;
 mod cmds;
 mod control;
+mod crashcopy;
 mod doc;
 mod editor;
 mod faces;
@@ -192,58 +193,40 @@ pub struct Autosave {
     pub last_written: Option<Instant>,
 }
 
-/// An autosave newer than the working copy, found at start: what it would change.
+/// A copy of unsaved work left by an editor that did not close cleanly, found when the map was opened.
 #[derive(Resource)]
 pub struct Restore {
     pub file: PathBuf,
     pub age_min: u64,
+    /// The copy was made against the map exactly as it is on disk: its changes can be put back over it.
+    /// Otherwise the map has changed since and the copy can only be opened as a map of its own.
+    pub same: bool,
     pub states: Vec<(u64, Option<doc::Ent>)>,
     pub solids: Vec<doc::SolidState>,
+    pub world: Vec<(String, String)>,
+    /// How many changes the copy itself says it holds, for a copy of another state of the map.
+    pub said: usize,
 }
 
 impl Restore {
     pub fn count(&self) -> usize {
-        self.states.len() + self.solids.len()
+        if self.same { self.states.len() + self.solids.len() + self.world.len() } else { self.said }
     }
 }
 
-/// What the crash path needs to write the autosave without the world: the file the document was read
-/// from and the entity states that differ from it.
-struct CrashState {
-    doc_path: PathBuf,
-    autosave: PathBuf,
-    changes: Vec<(u64, Option<doc::Ent>)>,
-    solids: Vec<doc::SolidState>,
-}
-
-static CRASH: Mutex<Option<CrashState>> = Mutex::new(None);
-
-/// The map was closed: a crash from now on has nothing of it to save.
-pub fn forget_crash_state() {
-    *CRASH.lock().unwrap() = None;
-}
-
-/// Called from the panic hook: rebuild the document from its file plus the changes and write the autosave.
+/// Called from the panic hook and after an error exit: unsaved work goes to the crash copy.
 pub fn crash_autosave() {
-    let Some(st) = CRASH.lock().ok().and_then(|mut g| g.take()) else { return };
-    if st.changes.is_empty() && st.solids.is_empty() {
-        return;
-    }
-    let r = (|| -> Result<(), String> {
-        let text = std::fs::read_to_string(&st.doc_path).map_err(|e| format!("{}: {e}", st.doc_path.display()))?;
-        let mut d = doc::Doc::from_text(st.doc_path.clone(), text)?;
-        for (id, e) in &st.changes {
-            d.put(*id, e.clone())?;
-        }
-        d.restore_solids(&st.solids)?;
-        let _ = std::fs::create_dir_all(st.autosave.parent().unwrap());
-        doc::write_atomic(&st.autosave, &d.render(), None)?;
-        Ok(())
-    })();
-    match r {
-        Ok(()) => wlog!("после сбоя записана автокопия: {} ({} изменённых вещей)", st.autosave.display(), st.changes.len()),
-        Err(e) => wlog!("после сбоя автокопия НЕ записана: {e}"),
-    }
+    crashcopy::write_now("после сбоя");
+}
+
+/// The graphics driver took the device away (seen as nvlddmkm «Graphics Exception» with several editors and
+/// compilers on one card). Bevy's default quits without a word and without the panic hook, so the crash copy
+/// is written here first.
+fn on_render_error(error: &bevy::render::error_handler::RenderError, main: &mut World, _render: &mut World) -> bevy::render::error_handler::RenderErrorPolicy {
+    wlog!("СБОЙ видеокарты: {:?} {}", error.ty, error.description);
+    crashcopy::write_now("после сбоя видеокарты");
+    main.write_message(AppExit::error());
+    bevy::render::error_handler::RenderErrorPolicy::StopRendering
 }
 
 fn usage() -> ! {
@@ -465,8 +448,8 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.join("shots")))
         .unwrap_or_else(|| PathBuf::from("shots"));
     let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
-    let stem = paths.vmf.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| paths.map_name.clone());
-    let autosave_file = autosave_dir.join(format!("{}.autosave.vmf", catalog::copy_key(&stem, &paths.vmf)));
+    crashcopy::init(autosave_dir);
+    let autosave_file = crashcopy::file_for(&paths.vmf);
 
     let mut app = App::new();
     let default_sampler = render::sampler();
@@ -510,6 +493,7 @@ fn main() {
             ..default()
         }));
     }
+    app.insert_resource(bevy::render::error_handler::RenderErrorHandler(on_render_error));
     embedded_asset!(app, "wf.wgsl");
     embedded_asset!(app, "wf_prepass.wgsl");
     lit::add(&mut app);
@@ -595,7 +579,12 @@ fn main() {
     content::add(&mut app);
     kit::add(&mut app);
     }
-    app.run();
+    // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
+    if app.run().is_error() {
+        crash_autosave();
+    } else {
+        crashcopy::end_session();
+    }
 }
 
 fn read_places(path: &Path) -> Places {
@@ -841,7 +830,7 @@ fn poll_loader(world: &mut World) {
         m.rendered_rev = None;
     }
     minimap::try_disk(world);
-    *CRASH.lock().unwrap() = None;
+    crashcopy::clear(crashcopy::Clear::Replaced);
 
     if first {
         let place = world.resource::<Places>().0.first().cloned();
@@ -872,90 +861,94 @@ fn poll_loader(world: &mut World) {
     *world.resource_mut::<Loaded>() = loaded;
 }
 
-/// The autosave holds nothing to offer back: the map was saved or undone to its file, or the owner
-/// chose to throw the changes away (then it is kept aside as .discarded.vmf).
-pub fn drop_autosave(world: &mut World, discarded: bool) {
-    let Some(a) = world.get_resource::<Autosave>() else { return };
-    let file = a.file.clone();
-    if !file.exists() {
-        return;
-    }
-    let r = if discarded { std::fs::rename(&file, file.with_extension("discarded.vmf")) } else { std::fs::remove_file(&file) };
-    match r {
-        Ok(()) => wlog!("автокопия {}: {}", if discarded { "отложена как .discarded.vmf" } else { "убрана, предлагать нечего" }, file.display()),
-        Err(e) => wlog!("автокопия {}: {e}", file.display()),
-    }
+/// Nothing of this document is left to offer back: it was saved or undone to its file (`discarded` false),
+/// or the owner chose to throw the changes away (then the copy is set aside as .discarded.vmf).
+pub fn drop_autosave(_world: &mut World, discarded: bool) {
+    crashcopy::clear(if discarded { crashcopy::Clear::Discarded } else { crashcopy::Clear::Saved });
 }
 
-/// An autosave newer than the working copy that differs from it is offered back on start.
-fn check_autosave(world: &mut World) {
-    let mut file = world.resource::<Autosave>().file.clone();
-    let doc_path = world.resource::<editor::Editor>().doc.path.clone();
-    // builds before per-copy names wrote <map>.autosave.vmf; still offer it once
-    let legacy = file.with_file_name(format!("{}.autosave.vmf", world.resource::<AppPaths>().0.map_name));
-    if !file.exists() && legacy.exists() {
-        file = legacy;
-    }
-    let mt = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let (Some(a), Some(d)) = (mt(&file), mt(&doc_path)) else { return };
-    if a <= d {
+/// Copies of unsaved work left by editors that are gone are offered back when their map is opened: the
+/// newest one made against the map as it is on disk first, then one made against another state of it.
+pub fn check_autosave(world: &mut World) {
+    let Some(ed) = world.get_resource::<editor::Editor>() else { return };
+    let doc_path = ed.doc.path.clone();
+    let stem = doc_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    // builds before per-editor copies wrote one <map>.autosave.vmf
+    let legacy = [format!("{}.autosave.vmf", catalog::copy_key(&stem, &doc_path)), format!("{}.autosave.vmf", world.resource::<AppPaths>().0.map_name)];
+    let found = crashcopy::find(&doc_path, &legacy);
+    if found.is_empty() {
         return;
     }
-    let Ok(text) = std::fs::read_to_string(&file) else { return };
-    let Ok(auto) = doc::Doc::from_text(file.clone(), text) else {
-        wlog!("автокопия {} не читается — пропускаю", file.display());
-        return;
-    };
-    let ed = world.resource::<editor::Editor>();
-    let mut states = Vec::new();
-    let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
-    let cur_total = cur.len();
-    for (id, e) in auto.points() {
-        if ed.doc.get(id) != Some(e) {
-            if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
+    let map_time = std::fs::metadata(&doc_path).and_then(|m| m.modified()).ok();
+    let mut other: Option<Restore> = None;
+    for f in found {
+        let age_min = f.modified.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
+        let ed = world.resource::<editor::Editor>();
+        let (auto, id) = match crashcopy::load(&f.file, &ed.doc) {
+            crashcopy::Kept::Same(auto, id) => (auto, id),
+            crashcopy::Kept::Other { said, marked } => {
+                // an unmarked copy older than the map is what the map was before it was saved
+                if !marked && f.legacy && map_time.is_none_or(|m| f.modified <= m) {
+                    continue;
+                }
+                if other.is_none() {
+                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), said });
+                }
                 continue;
             }
-            states.push((id, Some(e.clone())));
+            crashcopy::Kept::Unreadable => {
+                wlog!("копия несохранённой работы {} не читается — пропускаю", f.file.display());
+                continue;
+            }
+        };
+        let mut states = Vec::new();
+        let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
+        for (id, e) in auto.points() {
+            if ed.doc.get(id) != Some(e) {
+                if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
+                    continue;
+                }
+                states.push((id, Some(e.clone())));
+            }
         }
-    }
-    let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
-    for id in cur {
-        if !auto_ids.contains(&id) {
-            states.push((id, None));
+        let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
+        for id in cur {
+            if !auto_ids.contains(&id) {
+                states.push((id, None));
+            }
         }
-    }
-    // brushes, with the entity each one belongs to; a brush entity the working copy lacks comes as a new one
-    let mut solids: Vec<doc::SolidState> = Vec::new();
-    for (id, owner) in auto.solids() {
-        let text = auto.solid(id).map(str::to_string);
-        if ed.doc.solid(id).map(str::to_string) == text {
+        // brushes, with the entity each one belongs to; a brush entity the map lacks comes as a new one
+        let mut solids: Vec<doc::SolidState> = Vec::new();
+        for (id, owner) in auto.solids() {
+            let text = auto.solid(id).map(str::to_string);
+            if ed.doc.solid(id).map(str::to_string) == text {
+                continue;
+            }
+            let owner = match owner {
+                &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
+                o => o.clone(),
+            };
+            solids.push((id, text, owner));
+        }
+        let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
+        for (id, owner) in ed.doc.solids() {
+            if !auto_solids.contains(&id) {
+                solids.push((id, None, owner.clone()));
+            }
+        }
+        let world_keys: Vec<(String, String)> = id.world.into_iter().filter(|(k, v)| ed.doc.world_key(k).as_deref() != Some(v.as_str())).collect();
+        if states.is_empty() && solids.is_empty() && world_keys.is_empty() {
+            crashcopy::remove(&f.file);
             continue;
         }
-        let owner = match owner {
-            &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
-            o => o.clone(),
-        };
-        solids.push((id, text, owner));
-    }
-    let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
-    for (id, owner) in ed.doc.solids() {
-        if !auto_solids.contains(&id) {
-            solids.push((id, None, owner.clone()));
-        }
-    }
-    if states.is_empty() && solids.is_empty() {
+        wlog!("найдена копия несохранённой работы над этой картой: {} ({} вещей, {} брашей, {} настроек мира)", f.file.display(), states.len(), solids.len(), world_keys.len());
+        world.insert_resource(Restore { file: f.file, age_min, same: true, states, solids, world: world_keys, said: id.changes });
         return;
     }
-    // ids are only comparable within one generation of the file: an autosave of a rebuilt or another
-    // map would turn into mass deletions and additions by id
-    let (removed, total) = (states.iter().filter(|(_, e)| e.is_none()).count(), cur_total.max(1));
-    if removed * 10 > total || states.len() * 4 > total {
-        wlog!("автокопия {} не от этой карты ({} вещей удалила бы, {} изменила бы из {}): не предлагаю, файл оставлен", file.display(), removed, states.len(), total);
-        return;
+    if let Some(r) = other {
+        wlog!("найдена копия несохранённой работы над другим состоянием этой карты: {}", r.file.display());
+        world.insert_resource(r);
     }
-    let age_min = a.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
-    wlog!("найдена автокопия новее рабочей копии: {} ({} вещей, {} брашей)", file.display(), states.len(), solids.len());
-    world.insert_resource(Restore { file, age_min, states, solids });
 }
 
 fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>, mut files_for: Local<Option<(usize, u64, std::path::PathBuf)>>) {
@@ -1014,35 +1007,37 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
     }
 }
 
-fn autosave(world: &mut World, mut seen: Local<Option<u64>>, mut snapped: Local<Option<Instant>>) {
+/// Keeps the crash copy in step with the document: a snapshot of the unsaved changes for the background
+/// writer, and no copy at all once nothing is unsaved.
+fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped: Local<Option<Instant>>, mut gave: Local<Option<Instant>>) {
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
-    let rev = ed.revision;
-    // the crash copy clones every changed brush: twice a second at most while a stroke changes them each frame
-    if *seen != Some(rev) && snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
-        *seen = Some(rev);
-        *snapped = Some(Instant::now());
-        let changes: Vec<(u64, Option<doc::Ent>)> = ed.doc.changed_ids().into_iter().map(|id| (id, ed.doc.get(id).cloned())).collect();
-        let file = world.resource::<Autosave>().file.clone();
-        let solids = ed.doc.solid_states();
-        *CRASH.lock().unwrap() = Some(CrashState { doc_path: ed.doc.path.clone(), autosave: file, changes, solids });
-    }
-    let ed = world.resource::<editor::Editor>();
-    let a = world.resource::<Autosave>();
-    if rev == a.revision || a.last.elapsed() < a.every {
-        return;
-    }
-    let file = a.file.clone();
-    let text = ed.doc.render();
-    let _ = std::fs::create_dir_all(file.parent().unwrap());
-    let r = doc::write_atomic(&file, &text, None);
-    let mut a = world.resource_mut::<Autosave>();
-    a.last = Instant::now();
-    match r {
-        Ok(_) => {
-            a.revision = rev;
-            a.last_written = Some(Instant::now());
+    let now = (ed.revision, ed.doc.epoch);
+    let mut file = None;
+    if *seen != Some(now) {
+        if !ed.doc.is_dirty() {
+            *seen = Some(now);
+            crashcopy::clear(crashcopy::Clear::Saved);
+        } else if snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+            // the snapshot clones every changed brush: twice a second at most while a stroke changes them each frame
+            *seen = Some(now);
+            *snapped = Some(Instant::now());
+            file = Some(crashcopy::snapshot(&ed.doc));
         }
-        Err(e) => wlog!("автосохранение: {e}"),
+    }
+    // the map's file changed under the editor, so the copy cannot be rebuilt from it: the whole map is
+    // rendered here instead, which holds a frame on a big map
+    let every = world.resource::<Autosave>().every;
+    if crashcopy::wants_full() && gave.is_none_or(|t| t.elapsed() >= every) {
+        *gave = Some(Instant::now());
+        crashcopy::give_full(&world.resource::<editor::Editor>().doc);
+    }
+    let written = crashcopy::written_at();
+    let mut a = world.resource_mut::<Autosave>();
+    if let Some(f) = file {
+        a.file = f;
+    }
+    if a.last_written != written {
+        a.last_written = written;
     }
 }
 

@@ -776,12 +776,21 @@ pub fn write_as(world: &mut World, touched: &BTreeSet<usize>, id: Option<u64>, l
     {
         let t = world.resource::<Terrain>();
         let ed = world.resource::<Editor>();
+        let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+        let keep = |o: &str, n: &str| crate::paint::keep_factor(&vfs, o, n);
         for (sid, list) in &by_solid {
             let (Some(text), Some(owner)) = (ed.doc.solid(*sid), ed.doc.solid_owner(*sid)) else { continue };
             let mut text = text.to_string();
             for &pi in list {
-                text = write_patch(&text, &t.patches[pi]);
-                text = crate::paint::set_material(&text, t.patches[pi].side, &t.patches[pi].material);
+                let p = &t.patches[pi];
+                if crate::disp_make::side_power(&text, p.side) != Some(p.power) {
+                    match crate::disp_make::rewrite_disp(&text, p) {
+                        Some(x) => text = x,
+                        None => crate::wlog!("рельеф: не переписать квадрат {} стороны {}", p.solid, p.side),
+                    }
+                }
+                text = write_patch(&text, p);
+                text = crate::paint::set_material_sized(&text, t.patches[pi].side, &t.patches[pi].material, keep);
             }
             solids.push((*sid, Some(text), owner.clone()));
         }

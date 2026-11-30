@@ -93,8 +93,8 @@
       ]
     },
     {
-      "say": "Поставьте у стены стол: в каталоге — «стол».",
-      "point": ["view"],
+      "say": "Поставьте у стены стол: в каталоге нажмите «Мебель» и выберите стол.",
+      "point": ["kind:kind_furniture", "view"],
       "done": { "model": "table|стол", "n": 1, "ground": true },
       "show": [{ "cmd": "place", "class": "prop_physics", "model": "models/props_c17/furnituretable002a.mdl", "pos": [260, -220, 0] }]
     },

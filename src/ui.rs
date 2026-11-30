@@ -29,6 +29,7 @@ mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
 mod things;
+pub(crate) mod mech;
 mod toolgroups;
 mod windows;
 
@@ -182,6 +183,7 @@ pub struct UiState {
     confirm_exit: bool,
     pub lamp: crate::lamp::Lamp,
     pub thing: things::ThingUi,
+    pub mech: mech::MechUi,
     num: NumEdit,
     drag: Option<bool>,
     hd: handles::Handles,
@@ -290,6 +292,7 @@ impl UiState {
             confirm_exit: false,
             lamp: Default::default(),
             thing: Default::default(),
+            mech: Default::default(),
             num: NumEdit::default(),
             drag: None,
             hd: handles::Handles::default(),
@@ -1307,6 +1310,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
+    let esc = keys.just_pressed(KeyCode::Escape);
+    if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
+        return;
+    }
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
         return;
     }
@@ -1534,6 +1541,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
                     return;
                 };
+                if world.resource::<UiState>().mech.zone {
+                    world.resource_mut::<Actions>().push(Action::Mech(crate::mech::MechReq::Zone { lo, hi, once: false }));
+                    return;
+                }
                 world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), material: Some(material), ..Default::default() }));
             }
         }
@@ -3475,7 +3486,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Thing => {}
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Новый блок");
+                theme::section(ui, if u.mech.zone { "Новая зона" } else { "Новый блок" });
+                let r = ui.checkbox(&mut u.mech.zone, "Зона: невидимая, срабатывает, когда в неё входят");
+                theme::mark(ui.ctx(), "block:zone", r.rect);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

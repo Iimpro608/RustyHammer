@@ -1,0 +1,1104 @@
+//! «Механизмы»: doors that open in the game, buttons, moving parts and zones, and the links between things
+//! in plain words («Когда нажали → Дверь у входа → Открыть»).
+//!
+//! Keys, flags, inputs and outputs are those of Garry's Mod's own bin/base.fgd: prop_door_rotating; the Door
+//! base with func_door and func_door_rotating; the Button base with func_button; func_movelinear; the Trigger
+//! and TriggerOnce bases with trigger_multiple and trigger_once; LightInputs (light, light_spot);
+//! ambient_generic; Targetname (Kill).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use bevy::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::ActionResult;
+use crate::doc::{Doc, Head, SolidOwner, fmt_num};
+use crate::editor::Editor;
+use crate::outputs::{self, Output};
+
+/// The plain name a person gave a thing («Дверь у входа»); `targetname` is made from it in Latin letters.
+pub const NAME_KEY: &str = "rh_name";
+
+pub const TRIGGER_MATERIAL: &str = "tools/toolstrigger";
+
+/// What a thing is to a beginner.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Door,
+    Button,
+    Mover,
+    Zone,
+    Light,
+    Sound,
+    Other,
+}
+
+pub fn kind_of(class: &str) -> Kind {
+    match class.to_ascii_lowercase().as_str() {
+        "func_door" | "func_door_rotating" | "prop_door_rotating" => Kind::Door,
+        "func_button" => Kind::Button,
+        "func_movelinear" => Kind::Mover,
+        "trigger_multiple" | "trigger_once" => Kind::Zone,
+        "light" | "light_spot" => Kind::Light,
+        "ambient_generic" => Kind::Sound,
+        _ => Kind::Other,
+    }
+}
+
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Door => "Дверь",
+            Kind::Button => "Кнопка",
+            Kind::Mover => "Подвижная часть",
+            Kind::Zone => "Зона",
+            Kind::Light => "Свет",
+            Kind::Sound => "Звук",
+            Kind::Other => "Вещь",
+        }
+    }
+}
+
+/// A moment of the source: label and output.
+pub type Moment = (&'static str, &'static str);
+/// An action on the target: label and input.
+pub type Act = (&'static str, &'static str);
+
+pub fn moments(class: &str) -> &'static [Moment] {
+    match class.to_ascii_lowercase().as_str() {
+        "func_button" => &[("Когда нажали", "OnPressed")],
+        "trigger_multiple" => &[("Когда вошли", "OnStartTouch"), ("Когда вышли", "OnEndTouch")],
+        // TriggerOnce has no OnEndTouch: the zone is gone after the first touch
+        "trigger_once" => &[("Когда вошли", "OnStartTouch")],
+        "func_door" | "func_door_rotating" | "prop_door_rotating" => &[("Когда открылась", "OnFullyOpen"), ("Когда закрылась", "OnFullyClosed")],
+        "func_movelinear" => &[("Когда доехала", "OnFullyOpen"), ("Когда вернулась", "OnFullyClosed")],
+        _ => &[],
+    }
+}
+
+pub fn acts(class: &str) -> Vec<Act> {
+    let mut v: Vec<Act> = match kind_of(class) {
+        Kind::Door => vec![("Открыть", "Open"), ("Закрыть", "Close"), ("Переключить", "Toggle"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
+        Kind::Light => vec![("Включить", "TurnOn"), ("Выключить", "TurnOff"), ("Переключить", "Toggle")],
+        Kind::Sound => vec![("Играть", "PlaySound"), ("Остановить", "StopSound")],
+        Kind::Mover => vec![("Поехать", "Open"), ("Вернуться", "Close")],
+        Kind::Button => vec![("Нажать", "Press"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
+        Kind::Zone => vec![("Включить", "Enable"), ("Выключить", "Disable")],
+        Kind::Other => vec![],
+    };
+    v.push(("Убрать", "Kill"));
+    v
+}
+
+pub fn moment_label(class: &str, output: &str) -> String {
+    moments(class).iter().find(|m| m.1.eq_ignore_ascii_case(output)).map(|m| m.0.to_string()).unwrap_or_else(|| output.to_string())
+}
+
+pub fn act_label(class: &str, input: &str) -> String {
+    acts(class).iter().find(|a| a.1.eq_ignore_ascii_case(input)).map(|a| a.0.to_string()).unwrap_or_else(|| input.to_string())
+}
+
+/// The name shown for a thing: the person's own, else its name in the map.
+pub fn shown_name(h: &Head) -> String {
+    h.get(NAME_KEY).filter(|s| !s.is_empty()).or_else(|| h.get("targetname").filter(|s| !s.is_empty())).unwrap_or("").to_string()
+}
+
+/// Latin letters for a map name: the engine and the console read these safely.
+pub fn translit(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        let t = match c {
+            'а' => "a", 'б' => "b", 'в' => "v", 'г' => "g", 'д' => "d", 'е' | 'ё' | 'э' => "e", 'ж' => "zh", 'з' => "z", 'и' | 'й' => "i",
+            'к' => "k", 'л' => "l", 'м' => "m", 'н' => "n", 'о' => "o", 'п' => "p", 'р' => "r", 'с' => "s", 'т' => "t", 'у' => "u",
+            'ф' => "f", 'х' => "h", 'ц' => "c", 'ч' => "ch", 'ш' => "sh", 'щ' => "sch", 'ъ' | 'ь' => "", 'ы' => "y", 'ю' => "yu", 'я' => "ya",
+            c if c.is_ascii_alphanumeric() => {
+                out.push(c);
+                continue;
+            }
+            _ => "_",
+        };
+        out.push_str(t);
+    }
+    let mut s = String::new();
+    for c in out.chars() {
+        if c == '_' && (s.is_empty() || s.ends_with('_')) {
+            continue;
+        }
+        s.push(c);
+    }
+    let s = s.trim_end_matches('_').to_string();
+    if s.is_empty() { "thing".into() } else { s }
+}
+
+fn taken_names(doc: &Doc, except: Option<u64>) -> HashSet<String> {
+    doc.heads().into_iter().filter(|(id, _)| Some(*id) != except).filter_map(|(_, h)| h.get("targetname").map(|n| n.to_ascii_lowercase())).filter(|n| !n.is_empty()).collect()
+}
+
+fn unique(base: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base}_{n}")).find(|c| !taken.contains(c)).unwrap()
+}
+
+/// «Дверь 3»: the next free plain name of a kind.
+fn next_plain(doc: &Doc, word: &str) -> String {
+    let used: HashSet<String> = doc.heads().into_iter().map(|(_, h)| shown_name(&h)).collect();
+    (1..).map(|n| format!("{word} {n}")).find(|c| !used.contains(c)).unwrap()
+}
+
+/// Gives a thing a name when it has none; returns its targetname.
+fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
+    if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
+        return n.to_string();
+    }
+    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| next_plain(doc, kind_of(h.class()).word()));
+    let t = unique(&translit(&plain), &taken_names(doc, Some(id)));
+    h.set(NAME_KEY, plain);
+    h.set("targetname", t.clone());
+    t
+}
+
+/// Targets the engine resolves by itself, not by a name in the map.
+fn special_target(t: &str) -> bool {
+    t.starts_with('!') || t.is_empty()
+}
+
+// ------------------------------------------------------------------------------------------ brush mechanisms
+
+pub struct Mech {
+    pub key: &'static str,
+    pub class: &'static str,
+    pub label: &'static str,
+    pub what: &'static str,
+}
+
+pub static MECHS: &[Mech] = &[
+    Mech { key: "slide", class: "func_door", label: "Дверь, которая едет", what: "Отъезжает в сторону, вверх или вниз, когда игрок нажмёт E или по сигналу." },
+    Mech { key: "swing", class: "func_door_rotating", label: "Дверь на петлях", what: "Поворачивается на петлях: дверь, ворота, люк, подъёмный мост." },
+    Mech { key: "button", class: "func_button", label: "Кнопка", what: "Игрок нажимает E, глядя на неё; в «Что происходит» — что она делает." },
+    Mech { key: "mover", class: "func_movelinear", label: "Подвижная часть", what: "Едет из одного места в другое по сигналу: лифт, платформа, мост." },
+];
+
+pub fn mech(key: &str) -> Option<&'static Mech> {
+    MECHS.iter().find(|m| m.key == key)
+}
+
+/// Door flags (Door base): 32 Toggle — stays until used again; 256 Use Opens.
+pub const SF_DOOR_TOGGLE: u32 = 32;
+pub const SF_DOOR_USE: u32 = 256;
+/// 2048 Starts locked, the same on prop_door_rotating.
+pub const SF_DOOR_LOCKED: u32 = 2048;
+/// func_door_rotating: 2 Reverse Dir, 64 X Axis, 128 Y Axis.
+pub const SF_ROT_REVERSE: u32 = 2;
+pub const SF_ROT_X: u32 = 64;
+pub const SF_ROT_Y: u32 = 128;
+/// func_button: 1 Don't move, 1024 Use Activates.
+pub const SF_BUTTON_STILL: u32 = 1;
+pub const SF_BUTTON_USE: u32 = 1024;
+/// TriggerOnce: 1 Clients, 64 Everything.
+pub const SF_TRIGGER_CLIENTS: u32 = 1;
+pub const SF_TRIGGER_ALL: u32 = 64;
+
+pub fn flags(h: &Head) -> u32 {
+    h.get("spawnflags").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0).max(0) as u32
+}
+
+pub fn num(h: &Head, k: &str, d: f64) -> f64 {
+    h.get(k).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(d)
+}
+
+/// Unit vector of a `movedir` (pitch yaw roll, Source).
+pub fn dir_of(a: [f64; 3]) -> [f64; 3] {
+    let (p, y) = (a[0].to_radians(), a[1].to_radians());
+    [p.cos() * y.cos(), p.cos() * y.sin(), -p.sin()]
+}
+
+pub fn num3(h: &Head, k: &str) -> [f64; 3] {
+    vec_of(h, k).unwrap_or([0.0; 3])
+}
+
+fn vec_of(h: &Head, k: &str) -> Option<[f64; 3]> {
+    let v: Vec<f64> = h.get(k)?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    (v.len() >= 3).then(|| [v[0], v[1], v[2]])
+}
+
+fn fmt3(v: [f64; 3]) -> String {
+    format!("{} {} {}", fmt_num(v[0] as f32), fmt_num(v[1] as f32), fmt_num(v[2] as f32))
+}
+
+/// How far a func_door travels: its size along the direction less 2 and the lip (CBaseDoor::Spawn).
+pub fn slide_span(lo: [f64; 3], hi: [f64; 3], d: [f64; 3]) -> f64 {
+    (0..3).map(|k| (d[k] * (hi[k] - lo[k] - 2.0)).abs()).sum()
+}
+
+/// A hinge: a point on it and its axis (0 up, 1 along X, 2 along Y).
+pub type Hinge = ([f64; 3], usize);
+
+/// Where hinges can go on a block: up its two short ends, and along its bottom and top (a hatch or a bridge).
+pub fn hinges(lo: [f64; 3], hi: [f64; 3]) -> Vec<Hinge> {
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let long_x = hi[0] - lo[0] >= hi[1] - lo[1];
+    if long_x {
+        vec![([lo[0], c[1], c[2]], 0), ([hi[0], c[1], c[2]], 0), ([c[0], c[1], lo[2]], 1), ([c[0], c[1], hi[2]], 1)]
+    } else {
+        vec![([c[0], lo[1], c[2]], 0), ([c[0], hi[1], c[2]], 0), ([c[0], c[1], lo[2]], 2), ([c[0], c[1], hi[2]], 2)]
+    }
+}
+
+/// Keys of a new mechanism made of the blocks inside `lo..hi`, set to work at once.
+pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> {
+    let m = mech(key).map(|m| m.class).unwrap_or("func_door");
+    let mut kv: Vec<(String, String)> = vec![("classname".into(), m.into())];
+    let mut set = |k: &str, v: String| kv.push((k.into(), v));
+    match key {
+        "slide" => {
+            // up by its own height less a hand's width: a gate or a portcullis
+            let d = [0.0, 0.0, 1.0];
+            let span = slide_span(lo, hi, d);
+            set("movedir", "-90 0 0".into());
+            set("speed", "100".into());
+            set("lip", fmt_num((span - (span - 8.0).max(8.0)) as f32));
+            set("wait", "-1".into());
+            set("spawnflags", (SF_DOOR_USE | SF_DOOR_TOGGLE).to_string());
+            set("forceclosed", "0".into());
+        }
+        "swing" => {
+            let h = hinges(lo, hi)[0];
+            set("origin", fmt3(h.0));
+            set("distance", "90".into());
+            set("speed", "100".into());
+            set("wait", "-1".into());
+            set("spawnflags", (SF_DOOR_USE | SF_DOOR_TOGGLE).to_string());
+            set("solidbsp", "0".into());
+        }
+        "button" => {
+            set("movedir", "0 0 0".into());
+            set("speed", "200".into());
+            set("lip", "0".into());
+            set("wait", "1".into());
+            set("sounds", "14".into());
+            set("spawnflags", (SF_BUTTON_STILL | SF_BUTTON_USE).to_string());
+        }
+        _ => {
+            set("movedir", "-90 0 0".into());
+            set("movedistance", "128".into());
+            set("speed", "64".into());
+            set("startposition", "0".into());
+            set("spawnflags", "0".into());
+        }
+    }
+    kv
+}
+
+/// What a mechanism does when it works, for drawing: slide by a vector, or turn about a hinge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    Slide([f64; 3]),
+    /// Hinge point, axis (0 up, 1 X, 2 Y), degrees with their sign.
+    Turn([f64; 3], usize, f64),
+}
+
+/// The motion of a brush mechanism whose brushes span `lo..hi`; none for one that does not move.
+pub fn motion(h: &Head, lo: [f64; 3], hi: [f64; 3]) -> Option<Motion> {
+    let f = flags(h);
+    match h.class().to_ascii_lowercase().as_str() {
+        "func_door" => {
+            let d = dir_of(vec_of(h, "movedir").unwrap_or([0.0; 3]));
+            let s = slide_span(lo, hi, d) - num(h, "lip", 0.0);
+            Some(Motion::Slide(d.map(|c| c * s)))
+        }
+        "func_button" if f & SF_BUTTON_STILL == 0 => {
+            let d = dir_of(vec_of(h, "movedir").unwrap_or([0.0; 3]));
+            let s: f64 = (0..3).map(|k| (d[k] * (hi[k] - lo[k])).abs()).sum::<f64>() - num(h, "lip", 0.0);
+            Some(Motion::Slide(d.map(|c| c * s)))
+        }
+        "func_movelinear" => {
+            let d = dir_of(vec_of(h, "movedir").unwrap_or([0.0; 3]));
+            let s = num(h, "movedistance", 100.0);
+            Some(Motion::Slide(d.map(|c| c * s)))
+        }
+        "func_door_rotating" => {
+            let o = vec_of(h, "origin").unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]);
+            let axis = if f & SF_ROT_X != 0 { 1 } else if f & SF_ROT_Y != 0 { 2 } else { 0 };
+            let deg = num(h, "distance", 90.0) * if f & SF_ROT_REVERSE != 0 { -1.0 } else { 1.0 };
+            Some(Motion::Turn(o, axis, deg))
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------ links
+
+/// A row of «Что происходит»: the moment, the target and the action, in the file's own words too.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub index: usize,
+    pub row: Output,
+    pub moment: String,
+    /// Entities the target name reaches.
+    pub targets: Vec<u64>,
+    pub target_name: String,
+    pub act: String,
+}
+
+/// Names in the map: targetname (lower case) to the ids carrying it, with each id's class and shown name.
+#[derive(Default, Clone)]
+pub struct Index {
+    pub by_name: HashMap<String, Vec<u64>>,
+    pub info: HashMap<u64, (String, String, String)>,
+    pub heads: HashMap<u64, Head>,
+    pub rev: u64,
+}
+
+pub fn index(doc: &Doc, rev: u64) -> Index {
+    let mut ix = Index { rev, ..Default::default() };
+    for (id, h) in doc.heads() {
+        let t = h.get("targetname").unwrap_or("").to_string();
+        if !t.is_empty() {
+            ix.by_name.entry(t.to_ascii_lowercase()).or_default().push(id);
+        }
+        ix.info.insert(id, (h.class().to_string(), t, shown_name(&h)));
+        if !h.conn.is_empty() || !shown_name(&h).is_empty() || kind_of(h.class()) != Kind::Other {
+            ix.heads.insert(id, h);
+        }
+    }
+    ix
+}
+
+impl Index {
+    pub fn reach(&self, target: &str) -> Vec<u64> {
+        if let Some(p) = target.strip_suffix('*') {
+            let p = p.to_ascii_lowercase();
+            return self.by_name.iter().filter(|(n, _)| n.starts_with(&p)).flat_map(|(_, v)| v.iter().copied()).collect();
+        }
+        let mut v = self.by_name.get(&target.to_ascii_lowercase()).cloned().unwrap_or_default();
+        // a target may be a class name: the engine finds every entity of that class
+        if v.is_empty() {
+            v = self.info.iter().filter(|(_, i)| i.0.eq_ignore_ascii_case(target)).map(|(id, _)| *id).collect();
+        }
+        v
+    }
+
+    pub fn links(&self, id: u64) -> Vec<Link> {
+        let Some(h) = self.heads.get(&id) else { return Vec::new() };
+        outputs::rows(&h.conn)
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let targets = self.reach(&row.target);
+                let tclass = targets.first().and_then(|t| self.info.get(t)).map(|i| i.0.clone()).unwrap_or_default();
+                let target_name = match targets.first().and_then(|t| self.info.get(t)) {
+                    Some((_, _, shown)) if !shown.is_empty() && targets.len() == 1 => shown.clone(),
+                    _ => row.target.clone(),
+                };
+                Link { index, moment: moment_label(h.class(), &row.event), act: act_label(&tclass, &row.input), targets, target_name, row }
+            })
+            .collect()
+    }
+
+    /// Rows of other things aimed at `id`: (source id, row).
+    pub fn incoming(&self, id: u64) -> Vec<(u64, Output)> {
+        let Some((_, name, _)) = self.info.get(&id) else { return Vec::new() };
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (from, h) in &self.heads {
+            for r in outputs::rows(&h.conn) {
+                if outputs::names(&r.target, name) {
+                    out.push((*from, r));
+                }
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    }
+
+    /// Rows whose target reaches nothing: (source id, row).
+    pub fn broken(&self) -> Vec<(u64, Output)> {
+        let mut out = Vec::new();
+        for (from, h) in &self.heads {
+            for r in outputs::rows(&h.conn) {
+                if !special_target(&r.target) && self.reach(&r.target).is_empty() {
+                    out.push((*from, r));
+                }
+            }
+        }
+        out.sort_by_key(|x| x.0);
+        out
+    }
+}
+
+/// Keys that hold another thing's name; a rename follows them.
+const NAME_REFS: [&str; 4] = ["parentname", "target", "slavename", "chainstodoor"];
+
+/// Heads after `id` is called `plain`: its own name and every row and key that named it.
+pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<Vec<(u64, Head)>, String> {
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return Err("Имя не может быть пустым".into());
+    }
+    if plain.contains(['"', ',', '\n']) {
+        return Err("В имени не может быть кавычек и запятых".into());
+    }
+    let mut h = doc.head(id).ok_or_else(|| format!("нет вещи {id}"))?;
+    let old = h.get("targetname").unwrap_or("").to_string();
+    let new = unique(&translit(plain), &taken_names(doc, Some(id)));
+    h.set(NAME_KEY, plain);
+    h.set("targetname", new.clone());
+    let nl = doc.line_break();
+    let mut out: BTreeMap<u64, Head> = BTreeMap::new();
+    out.insert(id, h);
+    if !old.is_empty() && !old.eq_ignore_ascii_case(&new) {
+        for (other, oh) in doc.heads() {
+            let mut x = out.remove(&other).unwrap_or(oh);
+            let mut rows = outputs::rows(&x.conn);
+            let mut touched = false;
+            for r in rows.iter_mut() {
+                if r.target.eq_ignore_ascii_case(&old) {
+                    r.target = new.clone();
+                    touched = true;
+                }
+            }
+            if touched {
+                x.conn = outputs::block_keep(&x.conn, &rows, nl);
+            }
+            for k in NAME_REFS {
+                if x.get(k).is_some_and(|v| v.eq_ignore_ascii_case(&old)) {
+                    x.set(k, new.clone());
+                    touched = true;
+                }
+            }
+            if touched || other == id {
+                out.insert(other, x);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+// ------------------------------------------------------------------------------------------ the command
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MechReq {
+    /// The selected blocks (or `ids`) become one mechanism of `kind`: slide, swing, button, mover.
+    Make {
+        kind: String,
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+    },
+    /// A zone over the box lo..hi (Source corners); `once` makes it work one time.
+    Zone {
+        lo: [f64; 3],
+        hi: [f64; 3],
+        #[serde(default)]
+        once: bool,
+    },
+    /// A row of «Что происходит»: when `event` of `from` happens, `input` goes to `to` after `delay` s. The
+    /// target gets a name when it has none.
+    Link {
+        from: u64,
+        event: String,
+        to: u64,
+        input: String,
+        #[serde(default)]
+        delay: Option<f32>,
+    },
+    /// Takes away the row at `index` of `from`.
+    Unlink { from: u64, index: usize },
+    /// Gives a thing a plain name; its map name and every link to it follow.
+    Rename {
+        #[serde(rename = "ent")]
+        id: u64,
+        name: String,
+    },
+    /// Where a swinging mechanism turns: one of the places `hinges` lists (0..4).
+    Hinge {
+        #[serde(rename = "ent")]
+        id: u64,
+        at: usize,
+    },
+    /// The rows of an entity in plain words, the rows aimed at it, and the moments and actions it has.
+    Links {
+        #[serde(rename = "ent")]
+        id: u64,
+    },
+    /// Rows that lead to nothing.
+    Broken,
+    /// The thing a brush belongs to.
+    Owner { brush: u64 },
+    /// Plays the motion of a mechanism in the view, closed to open and back.
+    Preview {
+        #[serde(rename = "ent")]
+        id: u64,
+    },
+    /// A thing becomes the selection, the brushes of a brush entity included, and the camera turns to it.
+    Select {
+        #[serde(rename = "ent")]
+        id: u64,
+        #[serde(default)]
+        focus: bool,
+    },
+}
+
+/// The brushes of an entity and their box (Source).
+pub fn brushes_of(world: &World, id: u64) -> (Vec<u64>, Option<([f64; 3], [f64; 3])>) {
+    let ed = world.resource::<Editor>();
+    let ids: Vec<u64> = ed.doc.solids().filter(|(_, o)| o.entity() == Some(id)).map(|(s, _)| s).collect();
+    let b = world.get_resource::<crate::brushes::Brushes>();
+    let mut bx: Option<([f64; 3], [f64; 3])> = None;
+    for s in &ids {
+        let Some(i) = b.and_then(|b| b.info.get(s)) else { continue };
+        bx = Some(match bx {
+            None => (i.geo.lo, i.geo.hi),
+            Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(i.geo.lo[k])), [0, 1, 2].map(|k| hi[k].max(i.geo.hi[k]))),
+        });
+    }
+    (ids, bx)
+}
+
+/// The entity the selection is: one point entity, or brushes all of one brush entity.
+pub fn selected_entity(world: &World) -> Option<u64> {
+    let sel = world.resource::<crate::editor::Selection>();
+    if sel.ids.len() == 1 {
+        return sel.ids.iter().next().copied();
+    }
+    let bs = world.get_resource::<crate::brushes::BrushSel>()?;
+    let ed = world.resource::<Editor>();
+    let mut owner = None;
+    for s in &bs.ids {
+        let e = ed.doc.solid_owner(*s)?.entity()?;
+        if owner.is_some_and(|o| o != e) {
+            return None;
+        }
+        owner = Some(e);
+    }
+    owner
+}
+
+pub fn links_json(ix: &Index, id: u64) -> Value {
+    let class = ix.info.get(&id).map(|i| i.0.clone()).unwrap_or_default();
+    json!({
+        "id": id,
+        "class": class,
+        "kind": kind_of(&class).word(),
+        "name": ix.info.get(&id).map(|i| i.2.clone()).unwrap_or_default(),
+        "targetname": ix.info.get(&id).map(|i| i.1.clone()).unwrap_or_default(),
+        "moments": moments(&class).iter().map(|m| json!([m.0, m.1])).collect::<Vec<_>>(),
+        "acts": acts(&class).iter().map(|a| json!([a.0, a.1])).collect::<Vec<_>>(),
+        "links": ix.links(id).iter().map(|l| json!({"index": l.index, "moment": l.moment, "target": l.target_name, "targets": l.targets, "act": l.act, "delay": l.row.delay_s(), "row": outputs::row_json(&l.row)})).collect::<Vec<_>>(),
+        "incoming": ix.incoming(id).iter().map(|(from, r)| json!({"from": from, "event": r.event, "input": r.input})).collect::<Vec<_>>(),
+    })
+}
+
+pub fn action(world: &mut World, r: MechReq) -> ActionResult {
+    if world.get_resource::<Editor>().is_none() {
+        return Err("Карта не открыта".into());
+    }
+    match r {
+        MechReq::Make { kind, ids } => make(world, &kind, ids),
+        MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
+        MechReq::Link { from, event, to, input, delay } => {
+            let (mut fh, mut th, nl) = {
+                let ed = world.resource::<Editor>();
+                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.head(to).ok_or(format!("нет вещи {to}"))?, ed.doc.line_break())
+            };
+            if !moments(fh.class()).iter().any(|m| m.1 == event) {
+                return Err(format!("{}: нет момента {event}", fh.class()));
+            }
+            if !acts(th.class()).iter().any(|a| a.1 == input) {
+                return Err(format!("{}: нет действия {input}", th.class()));
+            }
+            let name = {
+                let ed = world.resource::<Editor>();
+                if from == to { ensure_name(&ed.doc, to, &mut fh) } else { ensure_name(&ed.doc, to, &mut th) }
+            };
+            let mut rows = outputs::rows(&fh.conn);
+            let mut o = Output::new(&event, &name, &input);
+            if let Some(d) = delay.filter(|d| *d > 0.0) {
+                o.delay = fmt_num(d);
+            }
+            rows.push(o);
+            fh.conn = outputs::block(&rows, nl);
+            let mut heads = vec![(from, fh)];
+            if from != to {
+                heads.push((to, th));
+            }
+            outputs::apply_heads(world, "Связь", heads, None)?;
+            let ix = index(&world.resource::<Editor>().doc, 0);
+            Ok(links_json(&ix, from))
+        }
+        MechReq::Unlink { from, index: k } => {
+            let (mut h, nl) = {
+                let ed = world.resource::<Editor>();
+                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.line_break())
+            };
+            let mut rows = outputs::rows(&h.conn);
+            if k >= rows.len() {
+                return Err(format!("нет связи {k}"));
+            }
+            rows.remove(k);
+            h.conn = outputs::block(&rows, nl);
+            outputs::apply_heads(world, "Связь убрана", vec![(from, h)], None)?;
+            let ix = index(&world.resource::<Editor>().doc, 0);
+            Ok(links_json(&ix, from))
+        }
+        MechReq::Rename { id, name } => {
+            let heads = renamed(&world.resource::<Editor>().doc, id, &name)?;
+            let n = heads.len();
+            outputs::apply_heads(world, "Имя", heads, None)?;
+            let ix = index(&world.resource::<Editor>().doc, 0);
+            let mut v = links_json(&ix, id);
+            v["changed"] = json!(n);
+            Ok(v)
+        }
+        MechReq::Hinge { id, at } => {
+            let (_, bx) = brushes_of(world, id);
+            let (lo, hi) = bx.ok_or("у этой вещи нет блоков")?;
+            let hs = hinges(lo, hi);
+            let (p, axis) = *hs.get(at).ok_or("петли: 0..3")?;
+            let mut h = world.resource::<Editor>().doc.head(id).ok_or("нет вещи")?;
+            let f = flags(&h) & !(SF_ROT_X | SF_ROT_Y);
+            h.set("origin", fmt3(p));
+            h.set("spawnflags", (f | [0, SF_ROT_X, SF_ROT_Y][axis]).to_string());
+            outputs::apply_heads(world, "Петли", vec![(id, h)], None)?;
+            Ok(json!({"origin": p, "axis": axis}))
+        }
+        MechReq::Links { id } => {
+            let ix = index(&world.resource::<Editor>().doc, 0);
+            if !ix.info.contains_key(&id) {
+                return Err(format!("нет вещи {id}"));
+            }
+            Ok(links_json(&ix, id))
+        }
+        MechReq::Owner { brush } => {
+            let ed = world.resource::<Editor>();
+            let id = ed.doc.solid_owner(brush).ok_or(format!("нет блока {brush}"))?.entity();
+            let class = id.and_then(|id| ed.doc.head(id)).map(|h| h.class().to_string());
+            Ok(json!({"id": id, "class": class}))
+        }
+        MechReq::Broken => {
+            let ix = index(&world.resource::<Editor>().doc, 0);
+            Ok(json!(ix.broken().iter().map(|(from, r)| json!({"from": from, "row": outputs::row_json(r)})).collect::<Vec<_>>()))
+        }
+        MechReq::Preview { id } => {
+            let secs = preview_secs(world, id).ok_or("эта вещь не двигается")?;
+            world.resource_mut::<Preview>().0 = Some((id, std::time::Instant::now(), secs));
+            Ok(json!({"id": id, "seconds": secs * 2.0}))
+        }
+        MechReq::Select { id, focus } => {
+            if world.resource::<Editor>().doc.head(id).is_none() {
+                return Err(format!("нет вещи {id}"));
+            }
+            select_entity(world, id);
+            if focus {
+                focus_on(world, id)?;
+            }
+            Ok(json!({"id": id}))
+        }
+    }
+}
+
+/// Selects a thing: a point entity, or the brushes of a brush entity.
+pub fn select_entity(world: &mut World, id: u64) {
+    let point = world.resource::<Editor>().doc.is_point(id);
+    if point {
+        world.resource_mut::<crate::brushes::BrushSel>().ids.clear();
+        world.resource_mut::<crate::editor::Selection>().ids = [id].into_iter().collect();
+    } else {
+        let (ids, _) = brushes_of(world, id);
+        crate::brushes::select(world, ids, false, None, None);
+    }
+}
+
+fn focus_on(world: &mut World, id: u64) -> Result<(), String> {
+    if world.resource::<Editor>().doc.is_point(id) {
+        return crate::actions::focus_ids(world, &[id]).map(|_| ());
+    }
+    let (_, bx) = brushes_of(world, id);
+    let (lo, hi) = bx.ok_or("у этой вещи нет блоков")?;
+    let a = Vec3::from_array(crate::scene::to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
+    let b = Vec3::from_array(crate::scene::to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
+    let c = (a + b) * 0.5;
+    let r = ((a - b).length() * 0.5).max(64.0);
+    let (cam, tf) = crate::actions::main_cam_pub(world).ok_or("no camera")?;
+    let mut dir = tf.forward().as_vec3();
+    if dir.y > -0.25 {
+        dir = Vec3::new(dir.x, -0.35, dir.z).normalize();
+    }
+    let eye = c - dir * (r * 2.6);
+    let mut tf2 = tf;
+    let (pitch, yaw) = (-dir.y.asin().to_degrees(), (-dir.z).atan2(dir.x).to_degrees());
+    world.resource_scope(|_, mut ctl: Mut<crate::CamCtl>| crate::place_camera(&mut tf2, &mut ctl, eye, pitch, yaw));
+    world.entity_mut(cam).insert(tf2);
+    Ok(())
+}
+
+fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
+    let m = mech(kind).ok_or_else(|| format!("kind: {}", MECHS.iter().map(|m| m.key).collect::<Vec<_>>().join(", ")))?;
+    let ids: Vec<u64> = ids.unwrap_or_else(|| world.resource::<crate::brushes::BrushSel>().ids.iter().copied().collect());
+    if ids.is_empty() {
+        return Err("Сначала выберите блок".into());
+    }
+    let (lo, hi) = {
+        let b = world.resource::<crate::brushes::Brushes>();
+        let mut bx: Option<([f64; 3], [f64; 3])> = None;
+        for s in &ids {
+            let i = b.info.get(s).ok_or_else(|| format!("нет блока {s}"))?;
+            if i.geo.disp {
+                return Err("Рельеф не может стать механизмом".into());
+            }
+            bx = Some(match bx {
+                None => (i.geo.lo, i.geo.hi),
+                Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(i.geo.lo[k])), [0, 1, 2].map(|k| hi[k].max(i.geo.hi[k]))),
+            });
+        }
+        bx.ok_or("нет блоков")?
+    };
+    // a brush changes entity by leaving its old place and coming back under a new id in the new one
+    let mut solids = Vec::new();
+    let mut moved = Vec::new();
+    let eid;
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        eid = ed.doc.alloc_id();
+        let owner = SolidOwner::New { id: eid, kv: new_keys(m.key, lo, hi), conn: String::new() };
+        for id in &ids {
+            let (Some(text), Some(old)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
+            let nid = ed.doc.alloc_id();
+            let text = crate::reshape::with_new_ids(&text, nid, || ed.doc.alloc_id());
+            solids.push((*id, None, old));
+            solids.push((nid, Some(text), owner.clone()));
+            moved.push(nid);
+        }
+    }
+    let (moved, _) = crate::brushes::apply_hand_edit(world, m.label, solids, &moved)?;
+    crate::brushes::select(world, moved.clone(), false, None, None);
+    Ok(json!({"id": eid, "class": m.class, "brushes": moved}))
+}
+
+fn zone(world: &mut World, a: [f64; 3], b: [f64; 3], once: bool) -> ActionResult {
+    if (0..3).any(|k| (a[k] - b[k]).abs() < 8.0) {
+        return Err("Зона: каждая сторона хотя бы 8 единиц".into());
+    }
+    if !crate::brushes::ensure_material(world, TRIGGER_MATERIAL) {
+        return Err(format!("нет материала {TRIGGER_MATERIAL}"));
+    }
+    let (sid, text, owner, eid) = {
+        let mut ed = world.resource_mut::<Editor>();
+        let text = crate::brushedit::box_solid(a, b, TRIGGER_MATERIAL, || ed.doc.alloc_id());
+        let sid = crate::brushedit::key_id(&text).ok_or("zone: no id")?;
+        let eid = ed.doc.alloc_id();
+        let mut kv: Vec<(String, String)> = vec![("classname".into(), if once { "trigger_once" } else { "trigger_multiple" }.into())];
+        kv.push(("spawnflags".into(), SF_TRIGGER_CLIENTS.to_string()));
+        kv.push(("StartDisabled".into(), "0".into()));
+        if !once {
+            kv.push(("wait".into(), "1".into()));
+        }
+        (sid, text, SolidOwner::New { id: eid, kv, conn: String::new() }, eid)
+    };
+    crate::editor::apply_mixed(world, "Зона", Vec::new(), vec![(sid, Some(text), owner)])?;
+    crate::brushes::select(world, vec![sid], false, Some(sid), None);
+    Ok(json!({"id": eid, "brush": sid}))
+}
+
+// ------------------------------------------------------------------------------------------ the motion shown
+
+/// The mechanism whose motion plays in the view: id, start, seconds one way.
+#[derive(Resource, Default)]
+pub struct Preview(pub Option<(u64, std::time::Instant, f32)>);
+
+fn preview_secs(world: &World, id: u64) -> Option<f32> {
+    let h = world.resource::<Editor>().doc.head(id)?;
+    let speed = num(&h, "speed", 100.0).max(1.0);
+    let len = if h.class().eq_ignore_ascii_case("prop_door_rotating") {
+        num(&h, "distance", 90.0).abs()
+    } else {
+        let (_, bx) = brushes_of(world, id);
+        let (lo, hi) = bx?;
+        match motion(&h, lo, hi)? {
+            Motion::Slide(v) => (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
+            Motion::Turn(_, _, deg) => deg.abs(),
+        }
+    };
+    Some(((len / speed) as f32).clamp(0.4, 4.0))
+}
+
+/// How far along its way a previewed mechanism is (0 closed, 1 open), or none when nothing plays.
+pub fn preview_phase(p: &Preview) -> Option<(u64, f32)> {
+    let (id, at, secs) = p.0?;
+    let t = at.elapsed().as_secs_f32() / secs;
+    // there, a short rest, and back
+    let x = if t < 1.0 {
+        t
+    } else if t < 1.4 {
+        1.0
+    } else if t < 2.4 {
+        2.4 - t
+    } else {
+        return None;
+    };
+    let s = x * x * (3.0 - 2.0 * x);
+    Some((id, s))
+}
+
+/// Source point `p` turned about `hinge` on `axis` by `deg`.
+pub fn turn(p: [f64; 3], hinge: [f64; 3], axis: usize, deg: f64) -> [f64; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    let d = [p[0] - hinge[0], p[1] - hinge[1], p[2] - hinge[2]];
+    let r = match axis {
+        // yaw: counter-clockwise seen from above
+        0 => [d[0] * c - d[1] * s, d[0] * s + d[1] * c, d[2]],
+        1 => [d[0], d[1] * c - d[2] * s, d[1] * s + d[2] * c],
+        _ => [d[0] * c + d[2] * s, d[1], -d[0] * s + d[2] * c],
+    };
+    [hinge[0] + r[0], hinge[1] + r[1], hinge[2] + r[2]]
+}
+
+// ------------------------------------------------------------------------------------------ drawing
+
+/// What is drawn for the selected thing, worked out when the map or the selection changes.
+#[derive(Resource, Default)]
+pub struct Lines {
+    key: Option<(u64, Option<u64>, Option<std::time::Instant>)>,
+    /// Source → target of each link of the selected thing, and of those aimed at it.
+    links: Vec<(Vec3, Vec3)>,
+    /// Hinge of a swinging door: its two ends.
+    hinge: Option<(Vec3, Vec3)>,
+    /// Where a sliding part goes: from its middle.
+    arrow: Option<(Vec3, Vec3)>,
+    /// The selected thing's middle, for the line to the target being chosen.
+    from: Option<Vec3>,
+    /// Boxes that play the motion, and how: one per brush (or the door model).
+    ghosts: Vec<([f64; 3], [f64; 3])>,
+    ghost_motion: Option<Motion>,
+    /// The ghost is a prop door's model box: it stands at the door's origin, turned by its yaw.
+    prop: bool,
+    ghost_yaw: f64,
+}
+
+fn bevy(p: [f64; 3]) -> Vec3 {
+    Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))
+}
+
+/// The middle of a thing: a point entity's origin, a brush entity's box.
+fn middle(world: &World, id: u64) -> Option<[f64; 3]> {
+    let ed = world.resource::<Editor>();
+    if ed.doc.is_point(id) {
+        let o = ed.doc.get(id)?.vec3("origin")?;
+        return Some([o[0] as f64, o[1] as f64, o[2] as f64]);
+    }
+    let (_, bx) = brushes_of(world, id);
+    bx.map(|(lo, hi)| [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0))
+}
+
+fn prepare(world: &mut World) {
+    if world.get_resource::<Editor>().is_none() {
+        return;
+    }
+    let sel = selected_entity(world);
+    let pv = world.resource::<Preview>().0.map(|p| p.1);
+    let key = Some((world.resource::<Editor>().revision, sel, pv));
+    if world.resource::<Lines>().key == key {
+        return;
+    }
+    let mut l = Lines { key, ..Default::default() };
+    if let Some(id) = sel {
+        l.from = middle(world, id).map(bevy);
+        let ix = index(&world.resource::<Editor>().doc, 0);
+        let mut pairs: Vec<(u64, u64)> = ix.links(id).iter().flat_map(|k| k.targets.iter().map(move |t| (id, *t))).collect();
+        pairs.extend(ix.incoming(id).into_iter().map(|(f, _)| (f, id)));
+        for (a, b) in pairs {
+            if let (Some(p), Some(q)) = (middle(world, a), middle(world, b)) {
+                l.links.push((bevy(p), bevy(q)));
+            }
+        }
+        if let (Some(h), (_, Some((lo, hi)))) = (world.resource::<Editor>().doc.head(id), brushes_of(world, id)) {
+            match motion(&h, lo, hi) {
+                Some(Motion::Turn(o, axis, _)) => {
+                    let (a, b) = match axis {
+                        0 => ([o[0], o[1], lo[2]], [o[0], o[1], hi[2]]),
+                        1 => ([lo[0], o[1], o[2]], [hi[0], o[1], o[2]]),
+                        _ => ([o[0], lo[1], o[2]], [o[0], hi[1], o[2]]),
+                    };
+                    l.hinge = Some((bevy(a), bevy(b)));
+                }
+                Some(Motion::Slide(v)) => {
+                    let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+                    l.arrow = Some((bevy(c), bevy([c[0] + v[0], c[1] + v[1], c[2] + v[2]])));
+                }
+                None => {}
+            }
+        }
+    }
+    if let Some((pid, _, _)) = world.resource::<Preview>().0 {
+        let h = world.resource::<Editor>().doc.head(pid);
+        if let Some(h) = h {
+            if h.class().eq_ignore_ascii_case("prop_door_rotating") {
+                let model = h.get("model").unwrap_or(crate::build::leaf::DOOR_MODEL).to_string();
+                let bx = world.get_resource::<crate::assets::Lib>().and_then(|lib| crate::build::leaf::model_box(&lib.vfs, &model));
+                if let Some((lo, hi)) = bx {
+                    let o = num3(&h, "origin");
+                    let yaw = num3(&h, "angles")[1];
+                    let deg = num(&h, "distance", 90.0) * if num(&h, "opendir", 0.0) as i32 == 2 { -1.0 } else { 1.0 };
+                    l.ghosts.push((lo, hi));
+                    l.ghost_yaw = yaw;
+                    l.prop = true;
+                    l.ghost_motion = Some(Motion::Turn(o, 0, deg));
+                }
+            } else {
+                let (ids, bx) = brushes_of(world, pid);
+                if let Some((lo, hi)) = bx {
+                    l.ghost_motion = motion(&h, lo, hi);
+                    let b = world.resource::<crate::brushes::Brushes>();
+                    l.ghosts = ids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+                }
+            }
+        }
+    }
+    world.insert_resource(l);
+}
+
+/// The 12 edges of a box after `f` moved its corners.
+fn edges(g: &mut Gizmos<MechGizmos>, lo: [f64; 3], hi: [f64; 3], f: impl Fn([f64; 3]) -> [f64; 3], c: Color) {
+    let p: Vec<Vec3> = (0..8).map(|i| bevy(f([0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] })))).collect();
+    for i in 0..8usize {
+        for k in 0..3 {
+            let j = i | (1 << k);
+            if j != i {
+                g.line(p[i], p[j], c);
+            }
+        }
+    }
+}
+
+fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Res<crate::ui::UiState>>, ed: Option<Res<Editor>>) {
+    let link = Color::srgba(0.886, 0.69, 0.36, 0.95);
+    for (a, b) in &l.links {
+        g.line(*a, *b, link);
+        g.sphere(Isometry3d::from_translation(*b), 6.0, link);
+    }
+    if let Some((a, b)) = l.hinge {
+        g.line(a, b, Color::srgb(0.95, 0.3, 0.25));
+    }
+    if let Some((a, b)) = l.arrow {
+        g.arrow(a, b, Color::srgb(0.45, 0.85, 1.0));
+    }
+    // the line to what is under the pointer while the target is chosen
+    if let (Some(u), Some(ed), Some(from)) = (u, ed, l.from) {
+        if u.mech.pick.is_some() {
+            let to = u.mech.hover.and_then(|id| ed.doc.get(id).and_then(|e| e.vec3("origin")).map(|o| Vec3::from_array(crate::scene::to_bevy32(o))));
+            if let Some(to) = to.or(u.hit.map(|h| h.0)) {
+                g.line(from, to, Color::srgb(0.45, 0.85, 1.0));
+            }
+        }
+    }
+    let Some((_, s)) = preview_phase(&pv) else { return };
+    let Some(m) = l.ghost_motion else { return };
+    let ghost = Color::srgba(0.45, 0.85, 1.0, 0.9);
+    let yaw = l.ghost_yaw;
+    for (lo, hi) in &l.ghosts {
+        match m {
+            Motion::Slide(v) => edges(&mut g, *lo, *hi, |p| [p[0] + v[0] * s as f64, p[1] + v[1] * s as f64, p[2] + v[2] * s as f64], ghost),
+            Motion::Turn(o, _, deg) if l.prop => {
+                // a prop door: its model box stands at its origin, turned by its yaw
+                edges(&mut g, *lo, *hi, |p| turn([o[0] + p[0], o[1] + p[1], o[2] + p[2]], o, 0, yaw + deg * s as f64), ghost)
+            }
+            Motion::Turn(o, axis, deg) => edges(&mut g, *lo, *hi, |p| turn(p, o, axis, deg * s as f64), ghost),
+        }
+    }
+}
+
+/// Links, hinges and the motion are drawn over the blocks: a hinge lies inside its door.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct MechGizmos;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(MechGizmos, GizmoConfig { depth_bias: -1.0, ..default() });
+    app.init_resource::<Lines>().add_systems(Update, (prepare, draw).chain());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_in_latin() {
+        assert_eq!(translit("Дверь у входа"), "dver_u_vhoda");
+        assert_eq!(translit("Кнопка 2"), "knopka_2");
+        assert_eq!(translit("  !!"), "thing");
+        let taken: HashSet<String> = ["dver_1".to_string(), "dver_1_2".to_string()].into_iter().collect();
+        assert_eq!(unique("dver_1", &taken), "dver_1_3");
+    }
+
+    #[test]
+    fn plain_words_follow_the_fgd() {
+        assert_eq!(moments("func_button"), &[("Когда нажали", "OnPressed")]);
+        assert!(moments("trigger_once").iter().all(|m| m.1 != "OnEndTouch"));
+        assert!(acts("prop_door_rotating").contains(&("Открыть", "Open")));
+        assert!(acts("light").contains(&("Включить", "TurnOn")));
+        assert!(acts("ambient_generic").contains(&("Остановить", "StopSound")));
+        assert!(acts("func_movelinear").contains(&("Поехать", "Open")));
+        assert_eq!(acts("info_target"), vec![("Убрать", "Kill")]);
+        assert_eq!(act_label("func_door", "Unlock"), "Отпереть");
+        assert_eq!(moment_label("func_door", "OnUser1"), "OnUser1");
+    }
+
+    #[test]
+    fn a_slide_door_rises_by_its_height_less_a_hand() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [64.0, 8.0, 112.0]);
+        let kv = new_keys("slide", lo, hi);
+        let h = Head { kv, conn: String::new() };
+        assert_eq!(h.class(), "func_door");
+        match motion(&h, lo, hi) {
+            Some(Motion::Slide(v)) => assert!((v[2] - 102.0).abs() < 1e-6 && v[0].abs() < 1e-9, "{v:?}"),
+            m => panic!("{m:?}"),
+        }
+        assert_eq!(flags(&h) & SF_DOOR_USE, SF_DOOR_USE);
+        let d = dir_of([0.0, 90.0, 0.0]);
+        assert!((d[1] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_swing_door_turns_on_its_end() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [48.0, 4.0, 96.0]);
+        let h = Head { kv: new_keys("swing", lo, hi), conn: String::new() };
+        let Some(Motion::Turn(o, axis, deg)) = motion(&h, lo, hi) else { panic!() };
+        assert_eq!((o, axis, deg), ([0.0, 2.0, 48.0], 0, 90.0));
+        let p = turn([48.0, 2.0, 0.0], o, axis, deg);
+        assert!((p[0] - 0.0).abs() < 1e-9 && (p[1] - 50.0).abs() < 1e-9, "{p:?}");
+        assert_eq!(hinges(lo, hi)[2], ([24.0, 2.0, 0.0], 1));
+    }
+
+    const MAP: &str = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"light\"\n\t\"targetname\" \"lamp\"\n\t\"origin\" \"0 0 0\"\n}\nentity\n{\n\t\"id\" \"3\"\n\t\"classname\" \"info_target\"\n\t\"parentname\" \"lamp\"\n\t\"origin\" \"0 0 0\"\n\tconnections\n\t{\n\t\t\"OnUser1\" \"lamp,TurnOn,,0,-1\"\n\t\t\"OnUser2\" \"gone,Kill,,0,-1\"\n\t\t\"OnUser3\" \"!self,Kill,,0,-1\"\n\t\t\"OnUser4\" \"light,TurnOff,,0,-1\"\n\t}\n}\n";
+
+    #[test]
+    fn rename_follows_every_link() {
+        let doc = Doc::from_text("m.vmf".into(), MAP.into()).unwrap();
+        let heads = renamed(&doc, 2, "Лампа у входа").unwrap();
+        let get = |id| heads.iter().find(|h| h.0 == id).map(|h| h.1.clone()).unwrap();
+        assert_eq!(get(2).get("targetname"), Some("lampa_u_vhoda"));
+        assert_eq!(get(2).get(NAME_KEY), Some("Лампа у входа"));
+        let three = get(3);
+        assert_eq!(three.get("parentname"), Some("lampa_u_vhoda"));
+        assert!(three.conn.contains("\"OnUser1\" \"lampa_u_vhoda,TurnOn,,0,-1\"") && three.conn.contains("\"OnUser2\" \"gone,Kill,,0,-1\""), "{}", three.conn);
+        assert!(renamed(&doc, 2, " ").is_err());
+    }
+
+    #[test]
+    fn broken_and_incoming() {
+        let doc = Doc::from_text("m.vmf".into(), MAP.into()).unwrap();
+        let ix = index(&doc, 0);
+        let b = ix.broken();
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].1.target, "gone");
+        assert_eq!(ix.incoming(2).len(), 1);
+        let l = ix.links(3);
+        assert_eq!((l[0].target_name.as_str(), l[0].act.as_str()), ("lamp", "Включить"));
+        // a class name reaches every entity of that class
+        assert_eq!(l[3].targets, vec![2]);
+    }
+}

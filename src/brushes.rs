@@ -512,7 +512,7 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
 
 /// `apply_mixed` for a hand edit of brushes, with [`release_parts`]; the ids it returns are the brushes'
 /// ids after the step.
-fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
+pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
     let (solids, leaves, renames, parts) = release_parts(world, solids);
     editor::apply_mixed(world, label, leaves, solids)?;
     let ids: Vec<u64> = ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect();
@@ -683,7 +683,7 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 
 impl Brushes {
     pub(crate) fn pickable(&self, id: u64) -> bool {
-        self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id) && self.shown(i))
+        self.info.get(&id).is_some_and(|i| !i.geo.disp && (!i.geo.tools || i.geo.trigger) && !self.hidden.contains(&id) && self.shown(i))
     }
 
     fn shown(&self, i: &Info) -> bool {
@@ -709,7 +709,7 @@ impl Brushes {
             Box::new(self.info.iter())
         };
         for (id, i) in all {
-            if skip.contains(id) || i.geo.disp || self.hidden.contains(id) || (!any_kind && i.geo.tools) {
+            if skip.contains(id) || i.geo.disp || self.hidden.contains(id) || (!any_kind && i.geo.tools && !i.geo.trigger) {
                 continue;
             }
             let Some(t0) = slab(o, d, i.geo.lo, i.geo.hi) else { continue };
@@ -1790,7 +1790,7 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     Ok(json!({"brushes": n, "whole_coords_before": [ints_before.0, ints_before.1], "whole_coords": [ints.0, ints.1], "carried": ents.len(), "height": h.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()}))}))
 }
 
-fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach: Option<usize>) {
+pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach: Option<usize>) {
     if !ids.is_empty() {
         world.resource_mut::<Selection>().ids.clear();
     }
@@ -2890,6 +2890,9 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
         "func_breakable" => ("ломается", "разбивается в игре"),
         "func_physbox" => ("падает", "подчиняется физике в игре"),
         "func_ladder" => ("лестница", "по нему лезут вверх"),
+        "func_button" => ("кнопка", "игрок нажимает её в игре"),
+        "func_movelinear" => ("подвижная часть", "едет по сигналу в игре"),
+        "trigger_multiple" | "trigger_once" => ("зона", "невидима в игре, срабатывает, когда в неё входят"),
         _ => (class, ""),
     }
 }

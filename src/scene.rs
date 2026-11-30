@@ -272,7 +272,7 @@ pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut 
         if has_disp && side.dispinfo.is_none() {
             continue;
         }
-        if mname.starts_with("tools/") {
+        if mname.starts_with("tools/") && mname != crate::mech::TRIGGER_MATERIAL {
             n.skipped += 1;
             continue;
         }
@@ -474,6 +474,8 @@ pub struct SolidGeo {
     pub disp: bool,
     /// Every side a tool texture (clips, nodraw, skybox): not drawn, not pickable.
     pub tools: bool,
+    /// A tool brush with the trigger texture: a zone, drawn see-through and picked like a block.
+    pub trigger: bool,
     /// Some side is water: the brush belongs to the «Вода» layer, not «Блоки мира».
     pub water: bool,
 }
@@ -499,6 +501,7 @@ pub fn solid_geo(s: &source_vmf::prelude::Solid) -> SolidGeo {
         planes: planes.into_iter().flatten().map(|p| (p.n, p.d)).collect(),
         disp: s.sides.iter().any(|d| d.dispinfo.is_some()),
         tools: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")),
+        trigger: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")) && s.sides.iter().any(|d| normalize(&d.material) == crate::mech::TRIGGER_MATERIAL),
         water: s.sides.iter().any(|d| crate::layers::of_world(&d.material) == crate::layers::Layer::Water),
     }
 }

@@ -68,6 +68,7 @@ mod tagger;
 mod terrain;
 mod things;
 mod outputs;
+mod mech;
 mod sculpt;
 mod water;
 mod disp_stale;
@@ -515,6 +516,7 @@ fn main() {
     zones::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
+    mech::add(&mut app);
     faces::add(&mut app);
     build::add(&mut app);
     lessons::add(&mut app);
@@ -568,6 +570,7 @@ fn main() {
         .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
         .init_resource::<work::Problems>()
+        .init_resource::<mech::Preview>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))

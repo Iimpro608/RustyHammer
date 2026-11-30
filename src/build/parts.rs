@@ -9,7 +9,7 @@
 //!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
 //!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
 //!   stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=GROUP]
-//!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=AT,W|...] [g=GROUP]  (o: gates)
+//!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=AT,W|...] [gz=Z,Z,...] [g=GROUP]  (o: gates; gz: ground at stations evenly from a to b)
 //!   ramp1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TOP ms=SIDE [g=GROUP]
 //! A wall's bt=H puts battlements H high on its top.
 //! A slab of kind `found` is a foundation.
@@ -134,6 +134,9 @@ pub fn format(b: &Built) -> String {
             if !f.gates.is_empty() {
                 t.push_str(&format!(" o={}", f.gates.iter().map(|(at, w)| format!("{},{}", fmt(*at), fmt(*w))).collect::<Vec<_>>().join("|")));
             }
+            if !f.ground.is_empty() {
+                t.push_str(&format!(" gz={}", f.ground.iter().map(|g| fmt(*g)).collect::<Vec<_>>().join(",")));
+            }
             t
         }
         Part::Ramp(r) => format!(
@@ -242,7 +245,7 @@ pub fn parse(s: &str) -> Option<Built> {
                 Some(o) => o.split('|').map(|g| v2(g).map(|v| (v[0], v[1]))).collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
             };
-            Part::Fence(Fence { kind: get("k")?.into(), a: v2(get("a")?)?, b: v2(get("b")?)?, bottom: z[0], base: z[1], h: get("h")?.parse().ok()?, mat: get("m")?.into(), gates })
+            Part::Fence(Fence { kind: get("k")?.into(), a: v2(get("a")?)?, b: v2(get("b")?)?, bottom: z[0], base: z[1], h: get("h")?.parse().ok()?, mat: get("m")?.into(), gates, ground: get("gz").map(nums).unwrap_or(Some(Vec::new()))? })
         }
         "ramp1" => {
             let z = nums(get("z")?)?;
@@ -336,7 +339,7 @@ mod tests {
         };
         assert_eq!(parse(&format(&s)), Some(s));
         let f = Built {
-            part: Part::Fence(Fence { kind: "stake".into(), a: [0.0, 0.0], b: [96.0, 32.0], bottom: -16.0, base: 0.0, h: 56.0, mat: "M".into(), gates: vec![(40.0, 48.0)] }),
+            part: Part::Fence(Fence { kind: "stake".into(), a: [0.0, 0.0], b: [96.0, 32.0], bottom: -16.0, base: 0.0, h: 56.0, mat: "M".into(), gates: vec![(40.0, 48.0)], ground: vec![-4.0, 0.0, 6.0, 10.0] }),
             group: Some("r1".into()),
         };
         assert_eq!(parse(&format(&f)), Some(f));

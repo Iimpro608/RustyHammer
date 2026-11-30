@@ -99,49 +99,53 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
     let set = &u.icons;
     let resp = egui::Window::new("Ещё инструменты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("more_tools")).open(&mut open).collapsible(false).resizable(false).default_pos(egui::pos2(100.0, 90.0)).show(ctx, |ui| {
         ui.label(theme::faint("Звёздочка закрепляет инструмент на панели слева"));
-        for (title, items) in ITEMS {
-            theme::section(ui, title);
-            egui::Grid::new(("more_grid", *title)).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
-                for (k, (c, name, line)) in items.iter().enumerate() {
-                    let d = cmds::def(*c);
-                    let (r, resp) = ui.allocate_exact_size(vec2(236.0, 52.0), Sense::click());
-                    let star = Rect::from_center_size(r.right_top() + vec2(-14.0, 14.0), vec2(20.0, 20.0));
-                    theme::mark(ui.ctx(), format!("more:{}", d.id), r);
-                    theme::mark(ui.ctx(), format!("pin:{}", d.id), star);
-                    let pinned = s.pinned.iter().any(|p| p == d.id);
-                    let hover = resp.hovered();
-                    ui.painter().rect_filled(r, theme::RADIUS, if hover { theme::SURFACE_HI } else { theme::SURFACE });
-                    icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(22.0, 0.0), vec2(24.0, 24.0)), d.icon, theme::TEXT, set);
-                    ui.painter().text(r.left_top() + vec2(44.0, 9.0), egui::Align2::LEFT_TOP, *name, egui::FontId::proportional(14.0), theme::TEXT);
-                    let line = if *c == Cmd::Problems && problems > 0 { format!("{line} · найдено {problems}") } else { line.to_string() };
-                    let g = ui.painter().layout(line, egui::FontId::proportional(11.5), theme::TEXT_DIM, r.width() - 52.0);
-                    ui.painter().galley(r.left_top() + vec2(44.0, 28.0), g, theme::TEXT_DIM);
-                    let star_hover = hover && ui.ctx().pointer_hover_pos().is_some_and(|p| star.expand(4.0).contains(p));
-                    let col = if pinned { theme::ACCENT } else if star_hover { theme::TEXT } else { theme::TEXT_FAINT.gamma_multiply(if hover { 1.0 } else { 0.6 }) };
-                    icons::paint(ui.painter(), star.shrink(2.0), icons::Icon::Favorite, col, set);
-                    if resp.clicked() {
-                        if star_hover {
-                            if pinned {
-                                s.pinned.retain(|p| p != d.id);
+        // on a short window (1600×900 and less, or a large interface) the last rows would fall below the edge
+        let room = (crate::ui::theme::work_rect().height() - 90.0).max(160.0);
+        egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, |ui| {
+            for (title, items) in ITEMS {
+                theme::section(ui, title);
+                egui::Grid::new(("more_grid", *title)).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
+                    for (k, (c, name, line)) in items.iter().enumerate() {
+                        let d = cmds::def(*c);
+                        let (r, resp) = ui.allocate_exact_size(vec2(236.0, 52.0), Sense::click());
+                        let star = Rect::from_center_size(r.right_top() + vec2(-14.0, 14.0), vec2(20.0, 20.0));
+                        theme::mark(ui.ctx(), format!("more:{}", d.id), r);
+                        theme::mark(ui.ctx(), format!("pin:{}", d.id), star);
+                        let pinned = s.pinned.iter().any(|p| p == d.id);
+                        let hover = resp.hovered();
+                        ui.painter().rect_filled(r, theme::RADIUS, if hover { theme::SURFACE_HI } else { theme::SURFACE });
+                        icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(22.0, 0.0), vec2(24.0, 24.0)), d.icon, theme::TEXT, set);
+                        ui.painter().text(r.left_top() + vec2(44.0, 9.0), egui::Align2::LEFT_TOP, *name, egui::FontId::proportional(14.0), theme::TEXT);
+                        let line = if *c == Cmd::Problems && problems > 0 { format!("{line} · найдено {problems}") } else { line.to_string() };
+                        let g = ui.painter().layout(line, egui::FontId::proportional(11.5), theme::TEXT_DIM, r.width() - 52.0);
+                        ui.painter().galley(r.left_top() + vec2(44.0, 28.0), g, theme::TEXT_DIM);
+                        let star_hover = hover && ui.ctx().pointer_hover_pos().is_some_and(|p| star.expand(4.0).contains(p));
+                        let col = if pinned { theme::ACCENT } else if star_hover { theme::TEXT } else { theme::TEXT_FAINT.gamma_multiply(if hover { 1.0 } else { 0.6 }) };
+                        icons::paint(ui.painter(), star.shrink(2.0), icons::Icon::Favorite, col, set);
+                        if resp.clicked() {
+                            if star_hover {
+                                if pinned {
+                                    s.pinned.retain(|p| p != d.id);
+                                } else {
+                                    s.pinned.push(d.id.to_string());
+                                }
                             } else {
-                                s.pinned.push(d.id.to_string());
+                                run = Some(*c);
                             }
+                        }
+                        let tip = if pinned { "Убрать с панели" } else { "Закрепить на панели слева" };
+                        if star_hover {
+                            resp.on_hover_text(tip);
                         } else {
-                            run = Some(*c);
+                            resp.on_hover_text(cmds::tip(*c, s));
+                        }
+                        if k % 3 == 2 {
+                            ui.end_row();
                         }
                     }
-                    let tip = if pinned { "Убрать с панели" } else { "Закрепить на панели слева" };
-                    if star_hover {
-                        resp.on_hover_text(tip);
-                    } else {
-                        resp.on_hover_text(cmds::tip(*c, s));
-                    }
-                    if k % 3 == 2 {
-                        ui.end_row();
-                    }
-                }
-            });
-        }
+                });
+            }
+        });
     });
     if let Some(r) = resp {
         u.extra.marks.insert("more_win", r.response.rect);

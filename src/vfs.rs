@@ -41,6 +41,8 @@ pub struct Vfs {
     pub roots: Vec<PathBuf>,
     pub vpk_paths: Vec<PathBuf>,
     pub gma_paths: Vec<PathBuf>,
+    /// Each mounted package's own title, beside `gma_paths`.
+    pub gma_titles: Vec<String>,
     pub missing_roots: Vec<PathBuf>,
     /// The project's own content folder: looked at before everything else and rescanned after an import,
     /// so a new file shows up without reading the whole game again.
@@ -71,6 +73,7 @@ pub fn game_sources(gmod: &Path) -> Vec<Source> {
             addons.sort();
             out.extend(addons.into_iter().map(Source::Folder));
         }
+        out.extend(workshop_packages(gmod).into_iter().map(Source::Gma));
     }
     for dir in [game, gmod.join("sourceengine")] {
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -82,6 +85,26 @@ pub fn game_sources(gmod: &Path) -> Vec<Source> {
             v.sort();
             out.extend(v.into_iter().map(Source::Vpk));
         }
+    }
+    out
+}
+
+/// Addon packages the game mounts by itself: garrysmod/addons/*.gma, the workshop cache, and Steam's
+/// workshop/content/4000/<id>/*.gma beside the game's steamapps/common folder.
+pub fn workshop_packages(gmod: &Path) -> Vec<PathBuf> {
+    let game = gmod.join("garrysmod");
+    let mut dirs = vec![game.join("addons"), game.join("cache").join("workshop")];
+    if let Some(steamapps) = gmod.parent().and_then(|c| c.parent()) {
+        if let Ok(rd) = std::fs::read_dir(steamapps.join("workshop").join("content").join("4000")) {
+            dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gma"))).collect();
+        v.sort();
+        out.extend(v);
     }
     out
 }
@@ -100,52 +123,65 @@ pub fn addons_sources(dir: &Path) -> Vec<Source> {
 /// Layout: "GMAD", version, steam id, time, [required content…], name, description, author, addon version,
 /// then entries (number, name, size, crc) until number 0, then the files back to back.
 pub fn gma_index(path: &Path) -> Result<Vec<(String, u64, u64)>, String> {
-    let b = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut at = 0usize;
-    let take = |at: &mut usize, n: usize| -> Result<&[u8], String> {
-        let s = b.get(*at..*at + n).ok_or("файл обрывается")?;
-        *at += n;
-        Ok(s)
+    gma_header(path).map(|(_, files)| files)
+}
+
+/// The addon's title and its files. Only the header is read: workshop packages run to gigabytes.
+pub fn gma_header(path: &Path) -> Result<(String, Vec<(String, u64, u64)>), String> {
+    use std::io::{BufRead, BufReader, Read};
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let total = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut r = BufReader::with_capacity(1 << 16, f);
+    let mut at = 0u64;
+    let take = |r: &mut BufReader<std::fs::File>, at: &mut u64, n: usize| -> Result<Vec<u8>, String> {
+        let mut b = vec![0; n];
+        r.read_exact(&mut b).map_err(|_| "файл обрывается".to_string())?;
+        *at += n as u64;
+        Ok(b)
     };
-    let cstr = |at: &mut usize| -> Result<String, String> {
-        let end = b[*at..].iter().position(|&c| c == 0).ok_or("файл обрывается")? + *at;
-        let s = String::from_utf8_lossy(&b[*at..end]).into_owned();
-        *at = end + 1;
-        Ok(s)
+    let cstr = |r: &mut BufReader<std::fs::File>, at: &mut u64| -> Result<String, String> {
+        let mut b = Vec::new();
+        r.read_until(0, &mut b).map_err(|e| e.to_string())?;
+        if b.pop() != Some(0) {
+            return Err("файл обрывается".into());
+        }
+        *at += b.len() as u64 + 1;
+        Ok(String::from_utf8_lossy(&b).into_owned())
     };
-    if take(&mut at, 4)? != b"GMAD" {
+    if take(&mut r, &mut at, 4)? != b"GMAD" {
         return Err("это не пакет GMA".into());
     }
-    let version = take(&mut at, 1)?[0];
-    take(&mut at, 16)?;
+    let version = take(&mut r, &mut at, 1)?[0];
+    take(&mut r, &mut at, 16)?;
     if version > 1 {
-        while !cstr(&mut at)?.is_empty() {}
+        while !cstr(&mut r, &mut at)?.is_empty() {}
     }
-    for _ in 0..3 {
-        cstr(&mut at)?;
+    let title = cstr(&mut r, &mut at)?;
+    for _ in 0..2 {
+        cstr(&mut r, &mut at)?;
     }
-    take(&mut at, 4)?;
+    take(&mut r, &mut at, 4)?;
     let mut files = Vec::new();
     loop {
-        let n = u32::from_le_bytes(take(&mut at, 4)?.try_into().unwrap());
+        let n = u32::from_le_bytes(take(&mut r, &mut at, 4)?.try_into().unwrap());
         if n == 0 {
             break;
         }
-        let name = cstr(&mut at)?;
-        let size = i64::from_le_bytes(take(&mut at, 8)?.try_into().unwrap()).max(0) as u64;
-        take(&mut at, 4)?;
+        let name = cstr(&mut r, &mut at)?;
+        let size = i64::from_le_bytes(take(&mut r, &mut at, 8)?.try_into().unwrap()).max(0) as u64;
+        take(&mut r, &mut at, 4)?;
         files.push((name, size));
     }
-    let mut off = at as u64;
+    let mut off = at;
     let mut out = Vec::with_capacity(files.len());
     for (name, size) in files {
         out.push((name, off, size));
         off += size;
     }
-    if off > b.len() as u64 {
+    if off > total {
         return Err("файл обрывается".into());
     }
-    Ok(out)
+    Ok((title, out))
 }
 
 pub fn normalize(p: &str) -> String {
@@ -226,13 +262,18 @@ impl Vfs {
         }
         let folders: Vec<Vec<(String, PathBuf)>> = roots.par_iter().map(|r| index_root(r)).collect();
         let vpks_opened: Vec<Option<source_vpk::Vpk>> = vpk_paths.par_iter().map(|p| source_vpk::Vpk::open(p).ok()).collect();
-        let gmas_read: Vec<Option<Vec<(String, u64, u64)>>> = gma_paths.par_iter().map(|p| gma_index(p).ok()).collect();
+        let t = std::time::Instant::now();
+        let gmas_read: Vec<Option<(String, Vec<(String, u64, u64)>)>> = gma_paths.par_iter().map(|p| gma_header(p).ok()).collect();
+        if !gma_paths.is_empty() {
+            crate::wlog!("пакеты GMA: {} заголовков за {:.2} с", gma_paths.len(), t.elapsed().as_secs_f32());
+        }
         let (mut folders, mut vpks_opened, mut gmas_read) = (folders.into_iter(), vpks_opened.into_iter(), gmas_read.into_iter());
 
         let mut map: HashMap<String, Src> = HashMap::new();
         let mut vpks = Vec::new();
         let mut kept_vpks = Vec::new();
         let mut gmas = Vec::new();
+        let mut gma_titles = Vec::new();
         let (mut vi, mut gi) = (0, 0);
         for s in sources {
             match s {
@@ -256,7 +297,7 @@ impl Vfs {
                 }
                 Source::Gma(p) if gma_paths.get(gi) == Some(p) => {
                     gi += 1;
-                    let Some(files) = gmas_read.next().flatten() else { continue };
+                    let Some((title, files)) = gmas_read.next().flatten() else { continue };
                     let idx = gmas.len() as u32;
                     for (name, at, len) in files {
                         let n = normalize(&name);
@@ -265,11 +306,12 @@ impl Vfs {
                         }
                     }
                     gmas.push(p.clone());
+                    gma_titles.push(title);
                 }
                 _ => {}
             }
         }
-        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, missing_roots, project: Default::default() }
+        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default() }
     }
 
     /// Puts the project's content folder in front (or takes it away) and reads what is in it now.
@@ -342,6 +384,51 @@ impl Vfs {
         v.extend(own);
         v.sort();
         v
+    }
+
+    /// Models that come from installed addons (unpacked folders in garrysmod/addons and .gma packages), with the
+    /// addon's name. The base game's VPKs and the project's mount roots are not counted.
+    pub fn addon_models(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self
+            .map
+            .iter()
+            .filter(|(k, _)| k.starts_with("models/") && k.ends_with(".mdl"))
+            .filter_map(|(k, s)| {
+                let from = match s {
+                    Src::Gma(i, ..) => self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+                    Src::Loose(p) => {
+                        let s = p.to_string_lossy().replace('\\', "/");
+                        let at = s.to_ascii_lowercase().find("/garrysmod/addons/")?;
+                        s[at + 18..].split('/').next().unwrap_or_default().to_string()
+                    }
+                    Src::Vpk(_) => return None,
+                };
+                Some((k.clone(), from))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The file is read from an addon package, which the compilers cannot open.
+    pub fn in_package(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        !self.project.read().unwrap().files.contains_key(&key) && matches!(self.map.get(&key), Some(Src::Gma(..)))
+    }
+
+    /// The title of the addon package a file is read from, and the file's size in it.
+    pub fn package_of(&self, rel: &str) -> Option<(String, u64)> {
+        let key = normalize(rel);
+        if self.project.read().unwrap().files.contains_key(&key) {
+            return None;
+        }
+        match self.map.get(&key)? {
+            Src::Gma(i, _, len) => {
+                let t = self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty());
+                Some((t.unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), *len))
+            }
+            _ => None,
+        }
     }
 
     pub fn origin(&self, rel: &str) -> Option<String> {

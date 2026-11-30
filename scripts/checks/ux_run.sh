@@ -32,9 +32,12 @@ for sc in ${UX_SCALES:-1.0 1.5}; do
     # the owner works on this machine: the editor under test yields the CPU
     powershell -NoProfile -Command "(Get-Process -Id $(cat /proc/$pid/winpid)).PriorityClass='BelowNormal'" 2>/dev/null
     sleep 3
-    PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_SHOTS=$SB/shots WF_TAG=$tag timeout ${UX_TIMEOUT:-900} $PY "$C/$script" $arg > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
+    PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_EDITOR_ERR="$SB/$tag.log" WF_SHOTS=$SB/shots WF_TAG=$tag timeout ${UX_TIMEOUT:-900} $PY "$C/$script" $arg > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
     echo "== $tag"; grep -E "^FAIL|FAILS|Traceback" "$SB/res_$tag.txt"
-    PYTHONIOENCODING=utf-8 $PY -c "import socket;s=socket.create_connection(('127.0.0.1',$PORT));s.sendall(b'{\"cmd\":\"quit\",\"id\":1}\n');s.recv(99)" 2>/dev/null
+    # quit only the editor that held the port; whatever else is on it is not ours
+    if grep -qE "порт управления 127\.0\.0\.1:$PORT$(printf '\r')?$" "$SB/$tag.log"; then
+      PYTHONIOENCODING=utf-8 $PY -c "import socket;s=socket.create_connection(('127.0.0.1',$PORT));s.sendall(b'{\"cmd\":\"quit\",\"id\":1}\n');s.recv(99)" 2>/dev/null
+    fi
     sleep 3
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null

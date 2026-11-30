@@ -36,14 +36,14 @@ pub struct Roof {
 /// Local frame of a rectangle: centre, axis along the ridge, axis across, the two side lengths.
 fn frame(r: &Roof) -> Result<(V2, V2, V2, f64, f64), String> {
     if r.rect.len() != 4 {
-        return Err("крыша встаёт только на прямоугольную комнату".into());
+        return Err(NOT_RECT.into());
     }
     let p = &r.rect;
     for i in 0..4 {
         let a = unit2(sub2(p[(i + 1) % 4], p[i]));
         let b = unit2(sub2(p[(i + 2) % 4], p[(i + 1) % 4]));
         if dot2(a, b).abs() > 0.01 {
-            return Err("крыша встаёт только на прямоугольную комнату".into());
+            return Err(NOT_RECT.into());
         }
     }
     let k = r.side % 4;
@@ -65,14 +65,141 @@ fn lifted(z: ZPlane, d: f64) -> ZPlane {
     ZPlane { c: z.c + d, g: z.g }
 }
 
+pub const NOT_RECT: &str = "крыша встаёт на прямоугольную комнату или на дом буквой Г";
+
+type Slope = (Vec<(V2, Lab)>, ZPlane);
+
+/// Counter-clockwise rectangle, labels of the bottom, right, top and left edges.
+fn rect_poly(at: &dyn Fn(f64, f64) -> V2, xa: f64, xb: f64, ya: f64, yb: f64, l: [Lab; 4]) -> Vec<(V2, Lab)> {
+    vec![(at(xa, ya), l[0]), (at(xb, ya), l[1]), (at(xb, yb), l[2]), (at(xa, yb), l[3])]
+}
+
+/// Keeps the part of `p` where plane `a` is not below plane `b`; the new edge is a seam.
+fn above(p: &[(V2, Lab)], a: ZPlane, b: ZPlane) -> Vec<(V2, Lab)> {
+    let g = sub2(a.g, b.g);
+    let gg = dot2(g, g);
+    if gg < 1e-12 {
+        return if a.c >= b.c { p.to_vec() } else { Vec::new() };
+    }
+    let q = mul2(g, -(a.c - b.c) / gg);
+    geom::clip_poly(p, q, mul2(g, -1.0), Lab::End { contact: true })
+}
+
+/// An L-shaped outline: the wider wing's roof runs its full length, the other wing's roof runs into it
+/// and ends where its slopes go under the wider wing's slope, along the two valleys. With one pitch every
+/// seam is a vertical plane over a straight line in plan, as on a hip.
+fn l_slopes(r: &Roof, tan: f64) -> Result<Vec<Slope>, String> {
+    let p = &r.rect;
+    let n = p.len();
+    for i in 0..n {
+        let a = unit2(sub2(p[(i + 1) % n], p[i]));
+        let b = unit2(sub2(p[(i + 2) % n], p[(i + 1) % n]));
+        if dot2(a, b).abs() > 0.01 {
+            return Err(NOT_RECT.into());
+        }
+    }
+    let reflex: Vec<usize> = (0..n).filter(|&i| geom::cross2(sub2(p[i], p[(i + n - 1) % n]), sub2(p[(i + 1) % n], p[i])) < 0.0).collect();
+    let &[k] = reflex.as_slice() else { return Err(NOT_RECT.into()) };
+    // local axes with the missing corner of the bounding box towards +x +y
+    let ex = mul2(unit2(sub2(p[k], p[(k + n - 1) % n])), -1.0);
+    let ey = geom::left(ex);
+    let loc: Vec<V2> = p.iter().map(|q| [dot2(*q, ex), dot2(*q, ey)]).collect();
+    let x0 = loc.iter().map(|q| q[0]).fold(f64::MAX, f64::min);
+    let x1 = loc.iter().map(|q| q[0]).fold(f64::MIN, f64::max);
+    let y0 = loc.iter().map(|q| q[1]).fold(f64::MAX, f64::min);
+    let y1 = loc.iter().map(|q| q[1]).fold(f64::MIN, f64::max);
+    let [cx, cy] = loc[k];
+    let at = move |x: f64, y: f64| add2(mul2(ex, x), mul2(ey, y));
+    let world = |c: f64, gx: f64, gy: f64| ZPlane { c, g: add2(mul2(ex, gx), mul2(ey, gy)) };
+    let (h, o) = (r.wt / 2.0, r.over);
+    let (rim, cut) = (Lab::Rim, Lab::End { contact: true });
+    // the wing along x is [x0, x1] × [y0, cy]; the one along y is [x0, cx] × [y0, y1]
+    let along_x = match (cy - y0) - (cx - x0) {
+        d if d > 0.5 => true,
+        d if d < -0.5 => false,
+        _ => r.side % 2 == 0,
+    };
+    if r.shape == "flat" {
+        let f = ZPlane::flat(r.zb);
+        let (main, wing) = if along_x {
+            (
+                rect_poly(&at, x0 - h - o, x1 + h + o, y0 - h - o, cy + h + o, [rim, rim, rim, rim]),
+                rect_poly(&at, x0 - h - o, cx + h + o, cy + h + o, y1 + h + o, [cut, rim, rim, rim]),
+            )
+        } else {
+            (
+                rect_poly(&at, x0 - h - o, cx + h + o, y0 - h - o, y1 + h + o, [rim, rim, rim, rim]),
+                rect_poly(&at, cx + h + o, x1 + h + o, y0 - h - o, cy + h + o, [rim, rim, rim, cut]),
+            )
+        };
+        return Ok(vec![(main, f), (wing, f)]);
+    }
+    if r.shape != "gable" {
+        return Err("на дом буквой Г встаёт двускатная или плоская крыша".into());
+    }
+    let z = r.zb;
+    // (the slope facing the other wing, the far slope) of the wider wing, then the other wing's two slopes
+    let (face, back, s1, s2) = if along_x {
+        let (ym, xm) = ((y0 + cy) / 2.0, (x0 + cx) / 2.0);
+        let (yt, yb) = (cy + h, y0 - h);
+        let (xl, xr) = (x0 - h, cx + h);
+        (
+            (rect_poly(&at, x0 - h - o, x1 + h + o, ym, yt + o, [cut, rim, rim, rim]), world(z + yt * tan, 0.0, -tan)),
+            (rect_poly(&at, x0 - h - o, x1 + h + o, yb - o, ym, [rim, rim, cut, rim]), world(z - yb * tan, 0.0, tan)),
+            (rect_poly(&at, xl - o, xm, ym, y1 + h + o, [rim, cut, rim, rim]), world(z - xl * tan, tan, 0.0)),
+            (rect_poly(&at, xm, xr + o, ym, y1 + h + o, [rim, rim, rim, cut]), world(z + xr * tan, -tan, 0.0)),
+        )
+    } else {
+        let (xm, ym) = ((x0 + cx) / 2.0, (y0 + cy) / 2.0);
+        let (xr, xl) = (cx + h, x0 - h);
+        let (yb, yt) = (y0 - h, cy + h);
+        (
+            (rect_poly(&at, xm, xr + o, y0 - h - o, y1 + h + o, [rim, rim, rim, cut]), world(z + xr * tan, -tan, 0.0)),
+            (rect_poly(&at, xl - o, xm, y0 - h - o, y1 + h + o, [rim, cut, rim, rim]), world(z - xl * tan, tan, 0.0)),
+            (rect_poly(&at, xm, x1 + h + o, yb - o, ym, [rim, rim, cut, rim]), world(z - yb * tan, 0.0, tan)),
+            (rect_poly(&at, xm, x1 + h + o, ym, yt + o, [cut, rim, rim, rim]), world(z + yt * tan, 0.0, -tan)),
+        )
+    };
+    let (fp, fz) = face;
+    let (p1, z1) = s1;
+    let (p2, z2) = s2;
+    let mut out = vec![back];
+    out.push((above(&fp, fz, z1), fz));
+    out.push((above(&above(&fp, z1, fz), fz, z2), fz));
+    out.push((above(&p1, z1, fz), z1));
+    out.push((above(&p2, z2, fz), z2));
+    Ok(out)
+}
+
+/// Each wall's band between its outer and inner faces, mitred at the corners, from corner `start` on.
+fn ring(p: &[V2], h: f64, start: usize) -> Vec<Vec<(V2, Lab)>> {
+    let n = p.len();
+    let out_n = |i: usize| {
+        let d = unit2(sub2(p[(i + 1) % n], p[i]));
+        [d[1], -d[0]]
+    };
+    let off = |i: usize, s: f64| add2(p[i], mul2(add2(out_n((i + n - 1) % n), out_n(i)), s));
+    let e = Lab::End { contact: true };
+    (0..n)
+        .map(|j| {
+            let i = (start + j) % n;
+            let i2 = (i + 1) % n;
+            vec![(off(i, h), Lab::Outer), (off(i2, h), e), (off(i2, -h), Lab::Inner), (off(i, -h), e)]
+        })
+        .collect()
+}
+
 /// Sides of the brushes of a roof, each brush pruned of sides that touch it only along an edge.
 pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
-    let (c, ex, ey, lx, ly) = frame(r)?;
     if !(0.0..=70.0).contains(&r.pitch) {
         return Err("уклон крыши — от 0 до 70°".into());
     }
     let tan = r.pitch.to_radians().tan();
     let lift = r.thick / r.pitch.to_radians().cos();
+    if r.rect.len() == 6 {
+        return pieces(r, l_slopes(r, tan)?, lift, 0);
+    }
+    let (c, ex, ey, lx, ly) = frame(r)?;
     // outer faces of the walls, and the eaves
     let (hx, hy) = (lx / 2.0 + r.wt / 2.0, ly / 2.0 + r.wt / 2.0);
     let (ox, oy) = (hx + r.over, hy + r.over);
@@ -109,10 +236,15 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
         }
         s => return Err(format!("{s}: неизвестная крыша")),
     }
+    pieces(r, slopes, lift, r.side % 4)
+}
+
+/// Slabs over the slopes and, with gables on, the fill between the wall tops and the underside.
+fn pieces(r: &Roof, slopes: Vec<Slope>, lift: f64, start: usize) -> Result<Vec<Vec<SideSpec>>, String> {
     let stops: Vec<(V2, V2)> = r
         .stop
         .iter()
-        .filter(|&&i| i < 4)
+        .filter(|&&i| i < 4 && r.rect.len() == 4)
         .map(|&i| {
             let d = sub2(r.rect[(i + 1) % 4], r.rect[i]);
             (r.rect[i], [d[1], -d[0]])
@@ -124,6 +256,7 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
         }
         p
     };
+    let rim = Lab::Rim;
     let mut out = Vec::new();
     let flat = r.shape == "flat";
     for (poly, under) in &slopes {
@@ -143,18 +276,9 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
         out.push(prune(sides)?);
     }
     if r.fill && !flat {
-        // the walls' ring between their outer and inner faces, four quads without overlap
-        let (ix, iy) = (hx - r.wt, hy - r.wt);
         let o = Lab::Outer;
-        let i_ = Lab::Inner;
         let e = Lab::End { contact: true };
-        let ring = [
-            vec![(at(-hx, -hy), o), (at(hx, -hy), e), (at(ix, -iy), i_), (at(-ix, -iy), e)],
-            vec![(at(hx, -hy), o), (at(hx, hy), e), (at(ix, iy), i_), (at(ix, -iy), e)],
-            vec![(at(hx, hy), o), (at(-hx, hy), e), (at(-ix, iy), i_), (at(ix, iy), e)],
-            vec![(at(-hx, hy), o), (at(-hx, -hy), e), (at(-ix, -iy), i_), (at(-ix, iy), e)],
-        ];
-        for q in &ring {
+        for q in &ring(&r.rect, r.wt / 2.0, start) {
             for (poly, under) in &slopes {
                 let mut p = stopped(q.clone(), o);
                 let n = poly.len();
@@ -296,6 +420,70 @@ mod tests {
         // outer half-width 134, rise 134·tan35 = 93.8, plus the lifted top
         let top = b.iter().flat_map(|s| s.iter().flat_map(|x| x.pts.iter().map(|p| p[2]))).fold(f64::MIN, f64::max);
         assert!(top > 144.0 + 93.0 && top < 144.0 + 94.5 + 8.0 / 35f64.to_radians().cos() + 0.5, "{top}");
+    }
+
+    fn inside_convex(p: &[(V2, Lab)], q: V2) -> Option<f64> {
+        let n = p.len();
+        let mut m = f64::MAX;
+        for i in 0..n {
+            let (a, b) = (p[i].0, p[(i + 1) % n].0);
+            let d = geom::cross2(sub2(b, a), sub2(q, a)) / len2(sub2(b, a));
+            m = m.min(d);
+        }
+        Some(m).filter(|m| *m > 0.0)
+    }
+
+    #[test]
+    fn l_roof_covers_once_and_meets_at_seams() {
+        // wings 256 and 192 wide, both ways round, and equal wings with either one leading
+        let ls = [
+            vec![[0.0, 0.0], [640.0, 0.0], [640.0, 256.0], [192.0, 256.0], [192.0, 576.0], [0.0, 576.0]],
+            vec![[0.0, 0.0], [640.0, 0.0], [640.0, 192.0], [256.0, 192.0], [256.0, 576.0], [0.0, 576.0]],
+            vec![[0.0, 0.0], [512.0, 0.0], [512.0, 512.0], [256.0, 512.0], [256.0, 256.0], [0.0, 256.0]],
+            vec![[0.0, 0.0], [512.0, 0.0], [512.0, 256.0], [256.0, 256.0], [256.0, 512.0], [0.0, 512.0]],
+        ];
+        for (li, l) in ls.iter().enumerate() {
+            for side in 0..2 {
+                let mut r = roof("gable");
+                r.rect = l.clone();
+                r.side = side;
+                let tan = r.pitch.to_radians().tan();
+                let s = l_slopes(&r, tan).unwrap();
+                let b = roof_brushes(&r).unwrap();
+                parse_all(&b);
+                // the eave outline
+                let eave: Vec<V2> = ring(l, r.wt / 2.0 + r.over, 0).iter().map(|q| q[0].0).collect();
+                let under = |q: V2| super::super::room::inside(&eave, q) && (0..6).all(|i| seg(q, eave[i], eave[(i + 1) % 6]).0 > 1.0);
+                let mut tops: Vec<(V2, f64)> = Vec::new();
+                for x in (-40..=680).step_by(7) {
+                    for y in (-40..=620).step_by(7) {
+                        let q = [x as f64 + 0.31, y as f64 + 0.17];
+                        let hit: Vec<f64> = s.iter().filter(|(p, _)| p.len() >= 3 && inside_convex(p, q).is_some_and(|m| m > 1e-3)).map(|(_, z)| z.at(q)).collect();
+                        if under(q) {
+                            assert!(hit.len() == 1, "L{li} side {side}: {} slopes over {q:?}", hit.len());
+                            tops.push((q, hit[0]));
+                        } else {
+                            assert!(hit.len() <= 1, "L{li} side {side}: {} slopes over {q:?}", hit.len());
+                        }
+                    }
+                }
+                // neighbouring samples never jump: the surface is continuous over the seams
+                for (q, z) in &tops {
+                    for (q2, z2) in &tops {
+                        if len2(sub2(*q, *q2)) < 7.5 {
+                            assert!((z - z2).abs() < 7.5 * tan + 0.01, "L{li} side {side}: step at {q:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn seg(q: V2, a: V2, b: V2) -> (f64, f64) {
+        let d = sub2(b, a);
+        let t = dot2(sub2(q, a), d) / dot2(d, d);
+        let p = add2(a, mul2(d, t.clamp(0.0, 1.0)));
+        (len2(sub2(q, p)), t)
     }
 
     #[test]

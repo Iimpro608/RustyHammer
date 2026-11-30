@@ -368,9 +368,9 @@ fn bar(
     // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
     // player's eyes or listening is on, so there is always a way back
     let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
-    let Some(at) = uis.as_mut().and_then(|u| {
+    let Some((at, row)) = uis.as_mut().and_then(|u| {
         u.tg.light_pin = pin;
-        u.tg.light_at
+        u.tg.light_at.map(|a| (a, u.tg.light_row))
     }) else {
         return Ok(());
     };
@@ -382,8 +382,8 @@ fn bar(
     // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
     // instead of pushed back over it
     let bar_id = egui::Id::new("light_bar");
-    let at = match ctx.memory(|m| m.area_rect(bar_id)) {
-        Some(prev) if at.x + prev.width() > room.max.x => egui::pos2(room.min.x + 4.0, at.y + prev.height().min(80.0) + 4.0),
+    let at = match (ctx.memory(|m| m.area_rect(bar_id)), row) {
+        (Some(prev), Some(row)) if at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
         _ => at,
     };
     egui::Area::new(bar_id)
@@ -462,6 +462,9 @@ fn bar(
                 }
             });
         });
+    if let Some(r) = ctx.memory(|m| m.area_rect(bar_id)) {
+        theme::mark(&ctx, "light:bar", r);
+    }
     Ok(())
 }
 
@@ -1429,5 +1432,22 @@ fn things(n: usize) -> &'static str {
         "вещи"
     } else {
         "вещей"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn illum_position_is_read_after_the_eye_position() {
+        let mut b = vec![0u8; 128];
+        b[0..4].copy_from_slice(b"IDST");
+        for (k, v) in [1.5f32, -2.0, 3.25].iter().enumerate() {
+            b[92 + k * 4..96 + k * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // Source (x, y, z) -> Bevy (x, z, -y)
+        assert_eq!(illum_position(&b), Some(Vec3::new(1.5, 3.25, 2.0)));
+        assert_eq!(illum_position(b"MDLX"), None);
     }
 }

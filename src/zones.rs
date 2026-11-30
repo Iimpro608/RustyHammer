@@ -30,7 +30,38 @@ pub static KINDS: &[(&str, &str)] = &[
     ("widowsfield.mill.room", "Внутри мельницы"),
 ];
 
+/// Soundscapes every Garry's Mod install has (Half-Life 2 and the game's own), for a map without its own.
+pub static STOCK: &[(&str, &str)] = &[
+    ("construct.outside", "Под открытым небом: ветер"),
+    ("coast.cliffside", "Обрыв: сильный ветер"),
+    ("d1_canals.shore_and_reeds", "Берег с камышом"),
+    ("coast.general_shoreline", "Морской берег"),
+    ("d1_town.Street", "Мёртвая деревня"),
+    ("coast.general_oldwoodbuilding", "Старый деревянный дом"),
+    ("d1_town.WoodBuilding", "Внутри дома"),
+    ("construct.inside", "Внутри: тихо"),
+    ("d1_canals.general_dripping_tunnel", "Сырой подвал, капает вода"),
+    ("d1_town.CaveTunnel", "Пещера"),
+    ("d1_town.WaterCave", "Пещера с водой"),
+];
+
 const PALETTE: &[[u8; 3]] = &[[120, 190, 110], [220, 170, 90], [150, 140, 210], [110, 110, 150], [190, 130, 100], [230, 210, 140], [90, 150, 170], [110, 200, 210], [90, 170, 240], [200, 120, 170], [240, 150, 200]];
+
+/// The plain-named soundscapes for this map: its own on the working copy, the stock ones elsewhere.
+pub fn kinds(plain: bool) -> &'static [(&'static str, &'static str)] {
+    if plain { STOCK } else { KINDS }
+}
+
+fn known(name: &str) -> Option<(usize, &'static str)> {
+    let find = |l: &'static [(&'static str, &'static str)]| l.iter().position(|(k, _)| k.eq_ignore_ascii_case(name)).map(|i| (i, l[i].1));
+    find(KINDS).or_else(|| find(STOCK))
+}
+
+/// Kind of a new zone when none was picked: the first plain-named one the content has.
+pub fn default_kind(plain: bool, names: &[String]) -> String {
+    let l = kinds(plain);
+    l.iter().find(|(k, _)| names.iter().any(|n| n.eq_ignore_ascii_case(k))).unwrap_or(&l[0]).0.to_string()
+}
 
 /// Radius of a new zone, units (about 19 m).
 pub const NEW_RADIUS: f32 = 1000.0;
@@ -38,11 +69,11 @@ pub const NEW_RADIUS: f32 = 1000.0;
 const DRAW_RANGE: f32 = 9000.0;
 
 pub fn title(name: &str) -> String {
-    KINDS.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, t)| t.to_string()).unwrap_or_else(|| name.to_string())
+    known(name).map(|(_, t)| t.to_string()).unwrap_or_else(|| name.to_string())
 }
 
 pub fn colour(name: &str) -> [u8; 3] {
-    if let Some(i) = KINDS.iter().position(|(k, _)| k.eq_ignore_ascii_case(name)) {
+    if let Some((i, _)) = known(name) {
         return PALETTE[i % PALETTE.len()];
     }
     let h = name.bytes().fold(2166136261u32, |h, b| (h ^ b.to_ascii_lowercase() as u32).wrapping_mul(16777619));
@@ -177,7 +208,10 @@ pub fn op(world: &mut World, r: &WorldReq) -> Option<ActionResult> {
             }
             // at ear height above the ground, as the generator sets them
             p[2] += 64.0;
-            let name = r.scape.clone().or_else(|| world.resource::<WorldUi>().zone_kind.clone()).unwrap_or_else(|| KINDS[0].0.to_string());
+            let name = {
+                let w = world.resource::<WorldUi>();
+                r.scape.clone().or_else(|| w.zone_kind.clone()).unwrap_or_else(|| default_kind(w.plain, w.scape_names.as_deref().unwrap_or_default()))
+            };
             let radius = r.radius.unwrap_or(NEW_RADIUS);
             let e = Ent {
                 kv: vec![
@@ -222,6 +256,7 @@ pub fn state(world: &mut World) -> Value {
         "zones_on": w.zones_on,
         "adding": w.zone_add,
         "kind_for_new": w.zone_kind,
+        "kinds": kinds(w.plain).iter().filter(|(k, _)| w.scape_names.as_ref().is_some_and(|n| n.iter().any(|n| n.eq_ignore_ascii_case(k)))).map(|(k, t)| json!({"name": k, "title": t})).collect::<Vec<_>>(),
         "listening": l.and_then(|l| l.previewing()),
         "selected": sel,
         "count": zs.len(),

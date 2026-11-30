@@ -132,6 +132,8 @@ pub struct Catalog {
     no_file: Vec<Item>,
     /// Goes up each time the export is read, so the missing-file pass runs again.
     pub loads: u64,
+    /// Why the export failed when only the game's own models are shown.
+    pub export_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,6 +173,19 @@ struct Slot {
     captured: Arc<Mutex<Option<bool>>>,
     file: PathBuf,
 }
+
+/// Categories when there is no export to name them; the codes are the palette's.
+const STOCK_CATS: &[(&str, &str)] = &[
+    ("tree", "Деревья"),
+    ("stump", "Пни, брёвна, коряги"),
+    ("plant", "Кусты, трава, цветы"),
+    ("rock", "Камни и скалы"),
+    ("light", "Свет и огонь"),
+    ("furn", "Мебель"),
+    ("camp", "Лагерь, обоз, знаки"),
+    ("ware", "Утварь, бочки, ящики"),
+    ("build", "Постройки, заборы, стены"),
+];
 
 pub const THUMB: u32 = 96;
 pub const THUMB_KEEP: usize = 1200;
@@ -292,6 +307,7 @@ impl Catalog {
             own: Vec::new(),
             no_file: Vec::new(),
             loads: 0,
+            export_error: None,
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -322,21 +338,22 @@ impl Catalog {
         let out = self.cache_json.display().to_string();
         let tools = self.tools.display().to_string();
         let Some(script) = export_script() else {
-            self.state = LoadState::Failed("no_script: scripts/wf_export.py is not next to the program".into());
+            self.state = self.stock_only("no_script: scripts/wf_export.py is not next to the program".into());
             return;
         };
         crate::wlog!("каталог: собираю ({})", script.display());
         self.state = match owner::spawn(&self.python, &script, &[&out, &tools]) {
             Ok(p) => LoadState::Exporting(p, Instant::now()),
-            Err(e) => LoadState::Failed(e),
+            Err(e) => self.stock_only(e),
         };
     }
 
     fn read_json(&mut self, map_models: &HashSet<String>) -> Result<(), String> {
         let t = std::fs::read_to_string(&self.cache_json).map_err(|e| e.to_string())?;
         let f: CatFile = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-        let mut on_map: HashSet<String> = f.items.iter().filter(|i| i.pack == "map").map(|i| i.path.clone()).collect();
-        on_map.extend(map_models.iter().cloned());
+        // the export's "map" rows are the Widows Field map's own models: on another map they are not on it, and
+        // one the content has no file for must not stay in the catalogue as a magenta box
+        let on_map = map_models;
         let mut seen = HashSet::new();
         let mut items = Vec::new();
         // a model the map already uses keeps its pack entry, flagged
@@ -348,17 +365,32 @@ impl Catalog {
         }
         for mut it in f.items.into_iter().filter(|i| i.pack == "map") {
             if seen.insert(it.path.clone()) {
-                it.on_map = true;
+                it.on_map = on_map.contains(&it.path);
                 items.push(it);
             }
         }
         self.items = items;
         self.no_file.clear();
         self.loads += 1;
-        self.merge_own();
         self.cats = f.cats;
         self.bans = f.bans;
+        self.export_error = None;
+        self.merge_own();
         Ok(())
+    }
+
+    /// The export could not run (no packs, no palette scripts, no Python): the game's own models are still offered.
+    fn stock_only(&mut self, error: String) -> LoadState {
+        if self.cats.is_empty() {
+            self.cats = STOCK_CATS.iter().map(|(c, l)| CatLabel { code: c.to_string(), label: l.to_string() }).collect();
+        }
+        self.items.retain(|i| i.pack == crate::stock::PACK || i.pack == OWN_PACK);
+        self.no_file.clear();
+        self.loads += 1;
+        crate::wlog!("каталог пакетов не собран, показаны стандартные модели игры: {error}");
+        self.export_error = Some(error);
+        self.merge_own();
+        LoadState::Ready
     }
 
     /// Models the export lists but the mounted content does not have: no tile for them, placing one gives a magenta
@@ -382,6 +414,22 @@ impl Catalog {
 
     fn merge_own(&mut self) {
         self.items.retain(|i| i.pack != OWN_PACK);
+        let have: HashSet<String> = self.items.iter().chain(self.no_file.iter()).map(|i| i.path.clone()).collect();
+        for (path, _, cat) in crate::stock::MODELS.iter().filter(|m| !have.contains(m.0)) {
+            let cat_label = self.cats.iter().find(|c| c.code == *cat).map(|c| c.label.clone()).or_else(|| STOCK_CATS.iter().find(|c| c.0 == *cat).map(|c| c.1.to_string())).unwrap_or_default();
+            self.items.push(Item {
+                path: path.to_string(),
+                pack: crate::stock::PACK.into(),
+                pack_title: crate::stock::PACK_TITLE.into(),
+                cat: cat.to_string(),
+                cat_label,
+                banned: false,
+                static_prop: true,
+                on_map: false,
+                lo: [0.0; 3],
+                hi: [0.0; 3],
+            });
+        }
         for it in &self.own {
             match self.items.iter_mut().find(|i| i.path == it.path) {
                 // the project's file is the one the editor and the build use
@@ -408,10 +456,10 @@ impl Catalog {
         matches!(&self.state, LoadState::Exporting(p, _) if p.done())
     }
 
-    /// «Уже стоит на карте» from the models the map uses now; models built into the map stay flagged.
+    /// «Уже стоит на карте» from the models the map uses now.
     pub fn refresh_on_map(&mut self, map_models: &HashSet<String>) {
         let mut changed = false;
-        for it in self.items.iter_mut().filter(|i| i.pack != "map") {
+        for it in self.items.iter_mut().chain(self.no_file.iter_mut()) {
             let on = map_models.contains(&it.path);
             if it.on_map != on {
                 it.on_map = on;
@@ -434,9 +482,9 @@ impl Catalog {
         self.state = match code {
             Some(0) => match self.read_json(map_models) {
                 Ok(()) => LoadState::Ready,
-                Err(e) => LoadState::Failed(e),
+                Err(e) => self.stock_only(e),
             },
-            _ => LoadState::Failed(lines.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n")),
+            _ => self.stock_only(lines.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n")),
         };
         true
     }
@@ -502,6 +550,9 @@ impl Catalog {
         if let Some(n) = self.own_name(path) {
             return n;
         }
+        if let Some(n) = crate::stock::name(path) {
+            return n.to_string();
+        }
         let short = crate::names::short(path);
         match self.tags.get(path).map(|a| a.noun.as_str()).filter(|n| !n.is_empty()) {
             Some(n) => format!("{n} · {short}"),
@@ -566,6 +617,10 @@ impl Catalog {
             h.push(' ');
             h.push_str(&n.to_lowercase());
         }
+        if let Some(n) = crate::stock::name(path) {
+            h.push(' ');
+            h.push_str(&n.to_lowercase());
+        }
         for t in self.tags_of(path) {
             h.push(' ');
             h.push_str(&tagger::label(&t).to_lowercase());
@@ -616,7 +671,8 @@ impl Catalog {
             k if k.starts_with("kit:") => self.kits.get(&k[4..]).map(|v| v.iter().filter_map(|p| self.item(p)).collect()).unwrap_or_default(),
             _ => self.items.iter().collect(),
         };
-        base.into_iter()
+        let mut found: Vec<&Item> = base
+            .into_iter()
             .filter(|i| show_hidden || cat.starts_with("ban") || cat.starts_with("kit:") || !(i.banned || i.cat == "sky"))
             .filter(|i| match cat {
                 "" | "recent" => true,
@@ -628,7 +684,12 @@ impl Catalog {
             .filter(|i| pack.is_empty() || i.pack == pack)
             .filter(|i| q.is_empty() || i.path.contains(&q) || self.haystack(&i.path).contains(&q))
             .filter(|i| tf.on.is_empty() || tf.passes(&self.tags_of(&i.path)))
-            .collect()
+            .collect();
+        // a word that starts with the query first: «бочка» puts barrels before «тумбочка»
+        if !q.is_empty() {
+            found.sort_by_key(|i| !self.haystack(&i.path).split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)));
+        }
+        found
     }
 
     /// Asks for a thumbnail; returns it when it is ready.

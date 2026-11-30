@@ -499,7 +499,7 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
                 let nl = ed.doc.line_break();
                 (sid, box_text(sid, &side_ids, lo, hi, &mat, nl))
             };
-            editor::apply_mixed(world, "Создать воду", vec![], vec![(sid, Some(text), SolidOwner::World)])?;
+            editor::apply_mixed_stroke(world, "Создать воду", vec![], vec![(sid, Some(text), SolidOwner::World)], r.stroke)?;
             select(world, vec![sid]);
             world.resource_mut::<WaterDraw>().last = Some(format!("{sid}"));
             let mut v = info(world)?;
@@ -551,21 +551,85 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         }
         return true;
     }
-    let (start, cur, level, depth) = {
+    let (start, cur, level, depth, auto) = {
         let mut d = world.resource_mut::<WaterDraw>();
         let s = d.start.take();
+        let auto = d.level.is_none() && d.rim.is_some();
         let l = d.level.or(d.rim).or(s.map(|s| s[2]));
         d.rim = None;
-        (s, d.cur, l, d.depth)
+        (s, d.cur, l, d.depth, auto)
     };
-    if let (Some(s), Some(c), Some(level)) = (start, cur, level) {
-        let req = WaterReq { op: "create".into(), rect: Some([s[0], s[1], c[0], c[1]]), level: Some(level), depth: Some(depth), ..Default::default() };
+    if let (Some(s), Some(c), Some(mut level)) = (start, cur, level) {
+        // the rectangle as «create» snaps it, so the dug bank lies under the water's edge
+        let st = {
+            let v = world.resource::<ViewState>();
+            if v.snap { v.grid.max(1.0) as f64 } else { 1.0 }
+        };
+        let q = |v: f64| (v / st).round() * st;
+        let rect = [q(s[0].min(c[0])), q(s[1].min(c[1])), q(s[0].max(c[0])), q(s[1].max(c[1]))];
+        let mut stroke = None;
+        if auto {
+            // a surface exactly at the rim lies on the ground around the dip and flickers with it
+            level -= SINK;
+            if floor_level(world.resource::<Brushes>(), rect, level + 64.0).is_none_or(|f| f > level - MIN_POND) {
+                // flat ground: a pond needs a hollow, so the ground inside is dug out first, in the same step
+                let id = crate::tools::seed_now();
+                if dig(world, rect, level + SINK, id) > 0 {
+                    stroke = Some(id);
+                }
+            }
+        }
+        let req = WaterReq { op: "create".into(), rect: Some([s[0], s[1], c[0], c[1]]), level: Some(level), depth: Some(depth), stroke, ..Default::default() };
         match op(world, req) {
             Ok(_) => world.resource_mut::<WaterDraw>().armed = false,
             Err(e) => world.resource_mut::<WaterDraw>().last = Some(e),
         }
     }
     true
+}
+
+/// Water drawn with its level from the rim sits this far under the rim.
+const SINK: f64 = 4.0;
+/// A hollow shallower than this under the level is no pond: the ground is dug.
+const MIN_POND: f64 = 24.0;
+/// Depth a dug pond gets in its middle, at most; small ponds get a quarter of their width.
+const DIG: f64 = 96.0;
+
+/// Digs a bowl into the ground inside `r`, from the border at `rim` down to its middle, as part of undo step `id`.
+/// Returns how many vertices went down.
+fn dig(world: &mut World, r: [f64; 4], rim: f64, id: u64) -> usize {
+    let c = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+    let Some((under, cz, step)) = world.get_resource::<crate::terrain::Terrain>().and_then(|t| {
+        let (i, z) = crate::sculpt::floor_at(t, c[0], c[1], rim)?;
+        let p = &t.patches[i];
+        Some((i, z, (p.hi[0] - p.lo[0]).max(p.hi[1] - p.lo[1]) / (p.n - 1) as f64))
+    }) else {
+        return 0;
+    };
+    // one vertex step along the border stays at the rim: the triangles from it to the first dug vertex
+    // would otherwise sink the bank under the water's edge
+    let depth = DIG.min((r[2] - r[0]).min(r[3] - r[1]) * 0.25);
+    let m = step + 1.0;
+    let r = [r[0] + m, r[1] + m, r[2] - m, r[3] - m];
+    if r[2] - r[0] < step || r[3] - r[1] < step {
+        return 0;
+    }
+    let reach = ((r[2] - r[0]).powi(2) + (r[3] - r[1]).powi(2)).sqrt() / 2.0 + 1.0;
+    let smooth = |a: f64, b: f64, x: f64| {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    crate::shapes::reshape_as(world, under, [c[0], c[1], cz], reach, depth + 128.0, "Создать воду", id, |v| {
+        if v[0] <= r[0] || v[0] >= r[2] || v[1] <= r[1] || v[1] >= r[3] {
+            return None;
+        }
+        // a rounded square: 0 in the middle, 1 at the middle of each side
+        let u = 2.0 * (v[0] - r[0]) / (r[2] - r[0]) - 1.0;
+        let w = 2.0 * (v[1] - r[1]) / (r[3] - r[1]) - 1.0;
+        let s = (u.powi(4) + w.powi(4)).powf(0.25);
+        let goal = rim - depth * (1.0 - smooth(0.35, 1.0, s));
+        (goal < v[2] - 0.5).then_some(goal)
+    })
 }
 
 fn preview(d: Res<WaterDraw>, mut g: Gizmos<WaterGizmo>) {
@@ -614,7 +678,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
         egui::Frame::new().fill(egui::Color32::from_rgba_unmultiplied(22, 23, 26, 240)).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(420.0);
             ui.label(egui::RichText::new("Создать воду").strong());
-            ui.label(theme::dim("Протяните прямоугольник по земле. Уровень — самая низкая точка края: вода заполнит низину и не перельётся."));
+            ui.label(theme::dim("Протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама."));
             ui.horizontal(|ui| {
                 ui.label("Глубина");
                 let r = ui.add(egui::DragValue::new(&mut d.depth).range(MIN_DEPTH..=4096.0).speed(4.0).suffix(" ед."));

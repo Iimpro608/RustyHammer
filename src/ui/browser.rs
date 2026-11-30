@@ -424,7 +424,16 @@ pub fn panel(
                 egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| ui.label(egui::RichText::new(e.as_str()).monospace().size(11.0)));
             });
         }
-        LoadState::Ready => {}
+        LoadState::Ready => {
+            if let Some(e) = cat.export_error.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::dim("Только стандартные модели игры")).on_hover_text("Модели пакетов не собраны: ".to_string() + &crate::catalog::failure_text(&e));
+                    let r = ui.small_button("Повторить").on_hover_text("Собрать каталог пакетов ещё раз");
+                    theme::mark(ui.ctx(), "browser:retry", r.rect);
+                    retry = r.clicked();
+                });
+            }
+        }
     }
     if retry {
         cat.start_export();
@@ -668,10 +677,14 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
         u.browser.cat_key = Some(key);
     }
     let scatter = u.tool == Tool::Scatter;
+    // with «Растения» in hand a click fills that brush; switching to «Поставить» would drop the brush unasked
+    let foliage = u.tool == Tool::Foliage;
     ui.horizontal(|ui| {
         ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
         if scatter {
             ui.label(theme::faint("щелчок — в кисть или из неё"));
+        } else if foliage {
+            ui.label(theme::faint("щелчок — в кисть «Растения» или из неё"));
         }
     });
     let set = &u.icons;
@@ -684,6 +697,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     let mut fav_toggle = None;
     let mut replace = None;
     let mut to_brush = None;
+    let mut to_foliage = None;
     let mut edit = None;
     let mut where_model: Option<String> = None;
     let mut kit_edit: Option<(String, String, bool)> = None;
@@ -700,7 +714,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                     if thumb.is_none() {
                         want.push(path.clone());
                     }
-                    let selected = matches!(&u.tool, Tool::Place(m) if m == path) || (scatter && u.scatter.models.contains(path));
+                    let selected = matches!(&u.tool, Tool::Place(m) if m == path) || (scatter && u.scatter.models.contains(path)) || (foliage && u.foliage.models.contains(path));
                     let fav = cat.favorites.contains(path);
                     let name = cat.display(path);
                     let resp = if u.browser.view == View::Rows {
@@ -713,7 +727,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                         super::resources::own_badge(ui.painter(), resp.rect);
                     }
                     theme::mark(ui.ctx(), format!("model:{k}"), resp.rect);
-                    let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
+                    let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter || foliage { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
                     let resp = resp.on_hover_ui(|ui| {
                         model_tip(ui, cat, path, set, what);
                         theme::mark(ui.ctx(), "tip:model", ui.min_rect());
@@ -724,6 +738,8 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                             replace = Some(path.clone());
                         } else if scatter {
                             to_brush = Some(path.clone());
+                        } else if foliage {
+                            to_foliage = Some(path.clone());
                         } else {
                             pick = Some(path.clone());
                         }
@@ -780,6 +796,16 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     }
     if let Some(p) = pick {
         u.tool = Tool::Place(p);
+    }
+    if let Some(p) = to_foliage {
+        match u.foliage.models.iter().position(|m| *m == p) {
+            Some(k) => {
+                u.foliage.models.remove(k);
+            }
+            None => u.foliage.models.push(p),
+        }
+        u.foliage.preset = None;
+        u.foliage.own = None;
     }
     if let Some(p) = to_brush {
         if let Some(k) = u.scatter.models.iter().position(|m| *m == p) {

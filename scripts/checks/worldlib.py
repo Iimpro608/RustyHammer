@@ -76,6 +76,7 @@ def free_port():
 class Ed:
     def __init__(self, tag, path, scale=1.0):
         settings(scale)
+        self.scale = scale
         self.tag = tag
         self.port = free_port()
         self.log = f'{W}/{tag}.log'
@@ -197,6 +198,14 @@ class Ed:
             self.inp({'key_down': 'Control'}, {'key': k}, {'key_up': 'Control'}, frames=frames)
         else:
             self.inp({'key': k}, frames=frames)
+
+    def world_tile(self, frames=10):
+        """The «Мир» tile of the «Свет» row. At large scales the light bar is pushed back over the row and
+        hides the top of the tile, so the click goes to its caption."""
+        t = self.rect('tool:Мир')
+        if t is None:
+            raise RuntimeError('no rect tool:Мир')
+        self.inp({'move': [(t[0] + t[2]) / 2, t[3] - 6 * self.scale]}, {'wait': 2}, {'click': 'left'}, frames=frames)
 
     def world(self, **kw):
         return self.call(cmd='world', **kw)

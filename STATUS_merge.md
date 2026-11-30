@@ -13,7 +13,7 @@
   opt_build_words 19 ok; repeats t5p/world_newmap 3x: 0 editor faults.
 - 1.5 pass stopped after t2 (s6c1–15 ok, h8_face 15/1, h8_house 20, h8_castle 27, t1 8, t2 23); rest of 1.5 NOT RUN.
 - Batch 13 queue (merge in this order onto batch, then setup_checks.py, build, gate ≤15 min, publish):
-  main 84295f1 (s6c16), newmap 5bd30e0 (nogame line; supersedes ef92037/86bd23f; gate: newmap_nogame, newmap_install,
+  main 84295f1 (s6c16), newmap a794213 (on 9e67dde; build refusal reason, Esc, start layout at 1.5; supersedes 5bd30e0/ef92037/86bd23f; also newmap_builddialog, newmap_startlayout; gate: newmap_nogame, newmap_install,
   newmap_reopenbuild), world 0d8a2e4 (incl. 6eba61e, 8b1665e; tidy() deletes passed sandboxes — check a second run),
   assets c44da18 (+ any newer: addon_out reword), terrain d64ea6c (gate: tpa, tpn), opt branch head (60974dc: optnav,
   opt_lod_tree needs uv numpy+pillow; recheck opt_plain/opt_heavy). Expected later: house (h8_face 24 px, steep site),

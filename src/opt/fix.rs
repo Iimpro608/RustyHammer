@@ -192,13 +192,31 @@ pub fn apply(world: &mut World, ids: &[u64]) -> Result<usize, String> {
     Ok(n)
 }
 
-fn run_check(python: &Path, script: &Path, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str, f64>, bool), String> {
-    let (code, lines) = crate::owner::run(python, script, &["check", &vmf.display().to_string(), &dir.display().to_string()])?;
-    let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
-    let v: Value = serde_json::from_str(&last).map_err(|_| format!("проверка не ответила (код {code}): {}", lines.iter().rev().take(3).cloned().collect::<Vec<_>>().join(" | ")))?;
-    let leaked = v["leaked"].as_bool().unwrap_or(false);
-    if v["exit"].as_i64() != Some(0) && !leaked {
-        return Err(format!("vbsp остановился (код {}), журнал: {}", v["exit"], dir.join("vbsp.log").display()));
+/// How a check build compiles: the working copy through edits.py, any other map with its project's own vbsp.
+enum Checker {
+    Wf { python: PathBuf, script: PathBuf },
+    Plain(crate::plainbuild::Setup),
+}
+
+fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str, f64>, bool), String> {
+    let (exit, leaked) = match how {
+        Checker::Wf { python, script } => {
+            let (code, lines) = crate::owner::run(python, script, &["check", &vmf.display().to_string(), &dir.display().to_string()])?;
+            let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
+            let v: Value = serde_json::from_str(&last).map_err(|_| format!("проверка не ответила (код {code}): {}", lines.iter().rev().take(3).cloned().collect::<Vec<_>>().join(" | ")))?;
+            (v["exit"].as_i64().unwrap_or(-1), v["leaked"].as_bool().unwrap_or(false))
+        }
+        Checker::Plain(setup) => {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let at = dir.join(format!("{}.vmf", crate::limits::TEST_NAME));
+            std::fs::copy(vmf, &at).map_err(|e| format!("{}: {e}", at.display()))?;
+            let (code, lines) = crate::plainbuild::vbsp_only(setup, &at)?;
+            (code as i64, lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")))
+        }
+    };
+    if exit != 0 && !leaked {
+        return Err(format!("vbsp остановился (код {exit}), журнал: {}", dir.join("vbsp.log").display()));
     }
     let lb = crate::limits::read_last(dir);
     if let Some(e) = lb.error {
@@ -211,9 +229,15 @@ fn run_check(python: &Path, script: &Path, vmf: &Path, dir: &Path) -> Result<(Ha
 
 /// Compiles the document as it is and with the change, in `out`/check, on a thread.
 pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
-    let paths = &world.resource::<crate::AppPaths>().0;
-    let (python, script) = (paths.python.clone(), paths.edits_py.clone());
-    let dir: PathBuf = crate::limits::out_dir(paths).join("check");
+    let (how, dir) = if crate::app::is_plain(world) {
+        let (_, s) = crate::plainbuild::current(world).ok_or("карта ещё не открыта")?;
+        let s = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
+        let dir = s.out.join("check");
+        (Checker::Plain(s), dir)
+    } else {
+        let paths = &world.resource::<crate::AppPaths>().0;
+        (Checker::Wf { python: paths.python.clone(), script: paths.edits_py.clone() }, crate::limits::out_dir(paths).join("check"))
+    };
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
     let rev = ed.revision;
     let text = ed.doc.render();
@@ -238,8 +262,8 @@ pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
                 let (bv, av) = (dir.join("before.vmf"), dir.join("after.vmf"));
                 std::fs::write(&bv, &text).map_err(|e| e.to_string())?;
                 std::fs::write(&av, d.render()).map_err(|e| e.to_string())?;
-                let (before, leak0) = run_check(&python, &script, &bv, &dir.join("before"))?;
-                let (after, leak1) = run_check(&python, &script, &av, &dir.join("after"))?;
+                let (before, leak0) = run_check(&how, &bv, &dir.join("before"))?;
+                let (after, leak1) = run_check(&how, &av, &dir.join("after"))?;
                 Ok(Checked { before, after, leaked: leak1 && !leak0, sec: (t.elapsed().as_secs_f64() * 10.0).round() / 10.0 })
             })();
             if let Err(e) = &r {

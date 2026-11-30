@@ -182,9 +182,17 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path) -> Vec<String> {
     a
 }
 
+/// vbsp alone on `vmf`, the BSP and vbsp.log beside it: for check builds that only need the geometry lumps.
+pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String> {
+    let base = vmf.with_extension("");
+    let st = Arc::new(Mutex::new(JobState::default()));
+    let log = vmf.parent().map(|d| d.join("vbsp.log")).unwrap_or_else(|| PathBuf::from("vbsp.log"));
+    run(&st, "vbsp", &setup.tools[0], &args(setup, 0, "draft", &base), &log)
+}
+
 fn fatal(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    (l.contains("leaked") || l.contains("error") || l.contains("exceeded")) && !l.contains("warning")
+    (l.contains("leaked") || l.contains("error") || l.contains("exceeded")) && !l.contains("warning") && !l.contains("culling")
 }
 
 /// Runs one compiler, its log beside the map, progress from its 0...1...2 dots.
@@ -318,7 +326,9 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
                             s.exit = Some(-1);
                             return;
                         }
-                        let bad = lines.iter().any(|l| fatal(l));
+                        // the compilers exit non-zero on a real error; «Error! … Deleted.» and plane culling go on.
+                        // A leak still writes a map, without visibility.
+                        let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                         if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
                             s.error = Some(explain(stage, &lines, &base));
                             s.exit = Some(if code == 0 { 1 } else { code });
@@ -347,6 +357,7 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
             }
             let mb = std::fs::metadata(&bsp).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
             let mut s = st.lock().unwrap();
+            save_times(&setup.out, &m, &s.done);
             s.finished = Some(json!({"ev": "finished", "mode": m, "out": bsp.display().to_string(), "map": setup.name, "installed": null, "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
             s.exit = Some(0);
         })
@@ -358,16 +369,39 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": false}))
 }
 
-/// Seconds the modes would take, roughly by the map's size.
+/// Seconds of each stage of the last good build per mode, beside the map's output.
+const TIMES: &str = ".plaintimes.json";
+
+fn save_times(out: &Path, mode: &str, done: &std::collections::HashMap<String, f64>) {
+    let p = out.join(TIMES);
+    let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    all.insert(mode.to_string(), json!(done));
+    let _ = std::fs::write(&p, Value::Object(all).to_string());
+}
+
+/// Seconds the modes would take: this map's last builds when there were any, else a guess by its size.
 pub fn plan(world: &World) -> Value {
     let n = world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) as f64;
-    let draft = 6.0 + n * 0.02;
-    let full = 20.0 + n * 0.1;
-    let missing = current(world).and_then(|(_, s)| s.err()).map(|m| m.into_iter().map(|m| m.ru).collect::<Vec<_>>());
+    let guess = |mode: &str| -> serde_json::Map<String, Value> {
+        let (b, v, r) = if mode == "full" { (4.0 + n * 0.02, 4.0 + n * 0.05, 12.0 + n * 0.03) } else { (2.0 + n * 0.01, 1.0 + n * 0.002, 3.0 + n * 0.008) };
+        [("vbsp", b), ("vvis", v), ("vrad", r)].into_iter().map(|(k, x)| (k.to_string(), json!((x * 10.0_f64).round() / 10.0))).collect()
+    };
+    let cur = current(world);
+    let seen: serde_json::Map<String, Value> =
+        cur.as_ref().and_then(|(_, s)| s.as_ref().ok()).and_then(|s| std::fs::read_to_string(s.out.join(TIMES)).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let missing = cur.and_then(|(_, s)| s.err()).map(|m| m.into_iter().map(|m| m.ru).collect::<Vec<_>>());
+    let mode = |m: &str, why: &str| {
+        let (est, measured) = match seen.get(m).and_then(|v| v.as_object()).filter(|o| o.len() == 3) {
+            Some(o) => (o.clone(), true),
+            None => (guess(m), false),
+        };
+        let total: f64 = est.values().filter_map(|v| v.as_f64()).sum();
+        json!({"why": why, "stages": ["vbsp", "vvis", "vrad"], "estimate": est, "measured": measured, "total": total.round()})
+    };
     json!({
         "plain": true,
-        "draft": {"why": "вся карта, быстрый свет", "stages": ["vbsp", "vvis", "vrad"], "total": draft.round()},
-        "full": {"why": "вся карта, полный свет", "stages": ["vbsp", "vvis", "vrad"], "total": full.round()},
+        "draft": mode("draft", "вся карта, быстрый свет"),
+        "full": mode("full", "вся карта, полный свет"),
         "missing": missing,
     })
 }

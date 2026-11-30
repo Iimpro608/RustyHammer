@@ -590,6 +590,8 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         }
         if let Some(Err(e)) = &plan {
             ui.colored_label(theme::WARN, format!("Время не посчитать: {}", crate::log::ru(e)));
+        } else {
+            crate::opt::cost::summary(ui, plan.as_ref().and_then(|p| p.as_ref().ok()), b.plain, actions);
         }
         theme::rule(ui);
         let missing: Vec<String> = match (&plan, b.plain) {

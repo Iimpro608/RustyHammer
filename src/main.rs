@@ -9,6 +9,7 @@ mod brush;
 mod bsp;
 mod litbsp;
 mod lightcheck;
+mod lamp;
 mod lit;
 mod litbake;
 mod litcheck;
@@ -69,6 +70,8 @@ mod disp_new;
 mod paint;
 mod autopaint;
 mod shapes;
+mod sky3d;
+mod erosion;
 mod trail;
 mod texture;
 mod idle;
@@ -516,6 +519,7 @@ fn main() {
     foliage::add(&mut app);
     listen::add(&mut app);
     world::add(&mut app);
+    sky3d::add(&mut app);
     zones::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
@@ -534,6 +538,7 @@ fn main() {
     paint::add(&mut app);
     autopaint::add(&mut app);
     shapes::add(&mut app);
+    erosion::add(&mut app);
     trail::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);
@@ -962,6 +967,7 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
                 *files_for = Some(key);
                 let models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
                 let mut c = world.resource_mut::<Catalog>();
+                c.set_installed(&vfs);
                 c.refresh_on_map(&models);
                 c.drop_missing(&vfs);
             }

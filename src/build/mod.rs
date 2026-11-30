@@ -968,9 +968,30 @@ fn sides_count(p: &Plan) -> (usize, usize) {
     (b, s)
 }
 
+/// The card's materials follow the open map; the first frame of the tool or the first request sets them.
+fn presets(world: &mut World) {
+    let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+    if path != world.resource::<BuildUi>().preset_for {
+        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
+        let mut u = world.resource_mut::<BuildUi>();
+        u.preset_for = path;
+        default_materials(&mut u, widows);
+        // heights of another map mean nothing here
+        u.level = None;
+        u.last_top = None;
+        u.last_base = None;
+        u.draw = None;
+    }
+}
+
 pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
     if !world.contains_resource::<crate::brushes::Brushes>() {
         return Err("the map is not loaded".into());
+    }
+    // a request may build before the tool was ever opened: brushes whose materials are not loaded are not drawn
+    if !matches!(r.op.as_str(), "info" | "screen") {
+        presets(world);
+        ensure_mats(world);
     }
     refresh(world);
     match r.op.as_str() {
@@ -1944,18 +1965,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     if !world.contains_resource::<crate::brushes::Brushes>() {
         return;
     }
-    let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
-    if path != world.resource::<BuildUi>().preset_for {
-        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
-        let mut u = world.resource_mut::<BuildUi>();
-        u.preset_for = path;
-        default_materials(&mut u, widows);
-        // heights of another map mean nothing here
-        u.level = None;
-        u.last_top = None;
-        u.last_base = None;
-        u.draw = None;
-    }
+    presets(world);
     refresh(world);
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();

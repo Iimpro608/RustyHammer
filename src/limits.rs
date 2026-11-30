@@ -260,18 +260,35 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// Where the open map's build lands: the Widows Field working copy in the shared output under its test name,
+/// any other map in its project's output under its own name.
+pub fn target_of(world: &World) -> (PathBuf, String) {
+    if crate::app::is_plain(world) {
+        if let (Some((l, _)), Some(ed)) = (crate::plainbuild::current(world), world.get_resource::<Editor>()) {
+            let map = &ed.doc.path;
+            let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
+            return (crate::plainbuild::out_dir(&l, map), name);
+        }
+    }
+    (out_dir(&world.resource::<crate::AppPaths>().0), TEST_NAME.to_string())
+}
+
 pub fn read_last(out: &Path) -> LastBuild {
-    let bsp_path = out.join(format!("{TEST_NAME}.bsp"));
+    read_last_named(out, TEST_NAME)
+}
+
+pub fn read_last_named(out: &Path, name: &str) -> LastBuild {
+    let bsp_path = out.join(format!("{name}.bsp"));
     let mut lb = LastBuild { bsp: bsp_path.clone(), when: mtime(&bsp_path), ..Default::default() };
     match Bsp::read(&bsp_path) {
         Ok(b) => fill_from_bsp(&mut lb, &b),
         Err(e) => lb.error = Some(e),
     }
-    let packed = out.join("final").join(format!("{TEST_NAME}.bsp"));
+    let packed = out.join("final").join(format!("{name}.bsp"));
     if let Ok(p) = Bsp::read(&packed) {
         lb.values.insert("pakfile", p.lumps[40].size() as f64);
     }
-    for log in ["vbsp.log", &format!("{TEST_NAME}.log")] {
+    for log in ["vbsp.log", &format!("{name}.log")] {
         if let Ok(t) = std::fs::read(out.join(log)) {
             read_log(&mut lb, &String::from_utf8_lossy(&t));
             break;
@@ -761,6 +778,11 @@ fn chip_cell() -> &'static Mutex<Chip> {
     C.get_or_init(|| Mutex::new(Chip::default()))
 }
 
+/// Titles of the limits the map is over now.
+pub fn over() -> Vec<String> {
+    chip_cell().lock().unwrap().over.clone()
+}
+
 /// Status bar indicator: the fullest limit; a click opens the window.
 pub fn status_chip(ui: &mut egui::Ui) {
     let c = chip_cell().lock().unwrap().clone();
@@ -798,13 +820,51 @@ pub struct LimitsState {
     pub only_bad: bool,
     pub expanded: Option<&'static str>,
     stats: StatCache,
+    /// Output folder and map name of the open map's build.
+    target: Option<(PathBuf, String)>,
 }
 
 impl Default for LimitsState {
     fn default() -> Self {
         let past = Instant::now() - Duration::from_secs(60);
-        Self { open: false, last: None, last_job: None, bsp_seen: None, checked: past, scan: None, scan_rev: None, scanned: past, snap: None, snap_mem: None, snap_seen: None, only_bad: false, expanded: None, stats: StatCache::new() }
+        Self {
+            open: false,
+            last: None,
+            last_job: None,
+            bsp_seen: None,
+            checked: past,
+            scan: None,
+            scan_rev: None,
+            scanned: past,
+            snap: None,
+            snap_mem: None,
+            snap_seen: None,
+            only_bad: false,
+            expanded: None,
+            stats: StatCache::new(),
+            target: None,
+        }
     }
+}
+
+/// Another map opened: the last build and the snapshot belong to the old one.
+fn track_target(world: &mut World) {
+    let t = target_of(world);
+    let Some(mut st) = world.get_resource_mut::<LimitsState>() else { return };
+    if st.target.as_ref() == Some(&t) {
+        return;
+    }
+    let past = Instant::now() - Duration::from_secs(60);
+    st.target = Some(t);
+    st.last = None;
+    st.last_job = None;
+    st.bsp_seen = None;
+    st.checked = past;
+    st.snap = None;
+    st.snap_mem = None;
+    st.snap_seen = None;
+    st.scan_rev = None;
+    st.scanned = past;
 }
 
 impl LimitsState {
@@ -825,11 +885,11 @@ pub fn write_snapshot(out: &Path, doc: &Doc) {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<LimitsState>().add_systems(Update, refresh).add_systems(EguiPrimaryContextPass, window_system);
+    app.init_resource::<LimitsState>().add_systems(Update, (track_target, refresh).chain()).add_systems(EguiPrimaryContextPass, window_system);
 }
 
-fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crate::AppPaths>) {
-    let out = out_dir(&paths.0);
+fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>) {
+    let Some((out, name)) = st.target.clone() else { return };
     if let Some(job) = st.last_job.clone() {
         if let Some(lb) = job.lock().unwrap().take() {
             st.last = Some(Arc::new(lb));
@@ -838,7 +898,7 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
     }
     if st.last_job.is_none() && st.checked.elapsed() > Duration::from_secs(2) {
         st.checked = Instant::now();
-        let bsp = out.join(format!("{TEST_NAME}.bsp"));
+        let bsp = out.join(format!("{name}.bsp"));
         let seen = mtime(&bsp).or_else(|| mtime(&out.join("vbsp.log")));
         if seen != st.bsp_seen || st.last.is_none() && seen.is_some() {
             st.bsp_seen = seen;
@@ -846,7 +906,7 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>, paths: Res<crat
             st.last_job = Some(slot.clone());
             let out2 = out.clone();
             crate::bg::spawn(move || {
-                let lb = read_last(&out2);
+                let lb = read_last_named(&out2, &name);
                 *slot.lock().unwrap() = Some(lb);
             });
         }
@@ -1082,9 +1142,10 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
     if fresh {
         world.init_resource::<LimitsState>();
     }
+    track_target(world);
     if refresh || fresh {
-        let out = out_dir(&world.resource::<crate::AppPaths>().0);
-        let lb = read_last(&out);
+        let (out, name) = target_of(world);
+        let lb = read_last_named(&out, &name);
         let mut st = world.resource_mut::<LimitsState>();
         st.last = Some(Arc::new(lb));
         st.checked = Instant::now();

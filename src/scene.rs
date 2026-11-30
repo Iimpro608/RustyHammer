@@ -121,6 +121,10 @@ pub struct MatCpu {
     pub xf2: [f32; 6],
     /// Drawn at its texture colour in game light (UnlitGeneric, sprites, sky, additive).
     pub unlit: bool,
+    /// tex2 multiplies tex1 rather than blending by vertex alpha.
+    pub multiply2: bool,
+    /// `$nofog`: fog passes it by.
+    pub nofog: bool,
 }
 
 pub struct MeshCpu {
@@ -212,6 +216,10 @@ pub struct Acc {
     pub uv: Vec<[f32; 2]>,
     pub col: Vec<[f32; 4]>,
     pub idx: Vec<u32>,
+    /// Displacements only: per vertex, the sum of its own triangles' normals, unscaled. A border vertex is
+    /// lit by the sum over every square that shares it (`weld_disp_normals`); one square's fan alone breaks
+    /// the shading along each border.
+    pub fan: Vec<[f32; 3]>,
 }
 
 impl Acc {
@@ -221,6 +229,7 @@ impl Acc {
         self.nrm.extend_from_slice(&a.nrm);
         self.uv.extend_from_slice(&a.uv);
         self.col.extend_from_slice(&a.col);
+        self.fan.extend_from_slice(&a.fan);
         self.idx.extend(a.idx.iter().map(|i| i + base));
     }
 
@@ -298,6 +307,7 @@ pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut 
             for k in 0..d.pos.len() {
                 acc.pos.push(to_bevy(d.pos[k]));
                 acc.nrm.push(to_bevy(brush::normalize3(normals[k])));
+                acc.fan.push(to_bevy(normals[k]));
                 acc.uv.push(uvf(d.flat[k]));
                 acc.col.push([1.0, 1.0, 1.0, d.alpha[k]]);
             }
@@ -318,6 +328,47 @@ pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut 
             }
             for i in 1..f.verts.len() as u32 - 1 {
                 acc.idx.extend_from_slice(&[base, base + i, base + i + 1]);
+            }
+        }
+    }
+}
+
+/// Where displacement vertices of different squares meet (same point within 1/8 unit), each gets the normal of
+/// all their triangles together, so the light runs on across the border. With `only`, just the points of those
+/// meshes are rewritten (in every mesh that has them): the caller passes every square touching them.
+pub fn weld_disp_normals(meshes: &mut [&mut Acc], only: Option<&[usize]>) {
+    let q = |p: [f32; 3]| ((p[0] * 8.0).round() as i64, (p[1] * 8.0).round() as i64, (p[2] * 8.0).round() as i64);
+    let rewrite: Vec<bool> = (0..meshes.len()).map(|i| only.is_none_or(|o| o.contains(&i))).collect();
+    let mut wanted: HashMap<(i64, i64, i64), [f32; 3]> = HashMap::new();
+    for (i, m) in meshes.iter().enumerate() {
+        if !rewrite[i] {
+            continue;
+        }
+        for p in &m.pos[..m.fan.len()] {
+            wanted.entry(q(*p)).or_insert([0.0; 3]);
+        }
+    }
+    let mut seen: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    for m in meshes.iter() {
+        for (p, f) in m.pos.iter().zip(&m.fan) {
+            if let Some(s) = wanted.get_mut(&q(*p)) {
+                s[0] += f[0];
+                s[1] += f[1];
+                s[2] += f[2];
+                *seen.entry(q(*p)).or_default() += 1;
+            }
+        }
+    }
+    for m in meshes.iter_mut() {
+        for k in 0..m.fan.len() {
+            let key = q(m.pos[k]);
+            if seen.get(&key).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            let Some(&s) = wanted.get(&key) else { continue };
+            let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            if l > 1e-12 {
+                m.nrm[k] = [s[0] / l, s[1] / l, s[2] / l];
             }
         }
     }
@@ -560,12 +611,16 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         for (k, a) in p.map {
             merged.entry(k).or_default().append(&a);
         }
-        for (_, v) in &p.pieces {
-            for (k, a) in v {
-                merged.entry(k.clone()).or_default().append(a);
-            }
-        }
         pieces.extend(p.pieces);
+    }
+    {
+        let mut disp: Vec<&mut Acc> = pieces.iter_mut().flat_map(|(_, v)| v.iter_mut().filter(|(k, _)| k.3).map(|(_, a)| a)).collect();
+        weld_disp_normals(&mut disp, None);
+    }
+    for (_, v) in &pieces {
+        for (k, a) in v {
+            merged.entry(k.clone()).or_default().append(a);
+        }
     }
     let mut world = Vec::new();
     let mut keys: Vec<Key> = merged.keys().cloned().collect();
@@ -764,7 +819,7 @@ pub fn build_assets(
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
         out.materials.push((
             name.clone(),
-            MatCpu { tex1, tex2, tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha], mode, xf1: d.xf1.unwrap_or(IDENT), xf2: d.xf2.unwrap_or(IDENT), unlit: material::is_unlit(d) },
+            MatCpu { tex1, tex2, tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha], mode, xf1: d.xf1.unwrap_or(IDENT), xf2: d.xf2.unwrap_or(IDENT), unlit: material::is_unlit(d), multiply2: d.multiply2, nofog: d.nofog },
         ));
     }
 
@@ -916,6 +971,39 @@ pub fn default_paths() -> Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn square(pos: Vec<[f32; 3]>, fan: Vec<[f32; 3]>) -> Acc {
+        let nrm = fan.iter().map(|f| {
+            let l = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+            [f[0] / l, f[1] / l, f[2] / l]
+        }).collect();
+        Acc { pos, nrm, fan, ..Default::default() }
+    }
+
+    #[test]
+    fn a_shared_point_is_lit_by_both_squares() {
+        // a ridge along the border: each square alone leans its border normal away from the other
+        let mut a = square(vec![[0.0, 10.0, 0.0], [-64.0, 0.0, 0.0]], vec![[0.3, 1.0, 0.0], [0.3, 1.0, 0.0]]);
+        let mut b = square(vec![[0.0, 10.0, 0.0], [64.0, 0.0, 0.0]], vec![[-0.3, 1.0, 0.0], [-0.3, 1.0, 0.0]]);
+        let mut c = square(vec![[640.0, 0.0, 0.0]], vec![[0.5, 1.0, 0.0]]);
+        weld_disp_normals(&mut [&mut a, &mut b, &mut c], None);
+        assert_eq!(a.nrm[0], b.nrm[0]);
+        assert!((a.nrm[0][1] - 1.0).abs() < 1e-6, "the two fans cancel sideways: {:?}", a.nrm[0]);
+        // points no other square has keep their own normal
+        assert!(a.nrm[1][0] > 0.2 && b.nrm[1][0] < -0.2 && c.nrm[0][0] > 0.4);
+    }
+
+    #[test]
+    fn rewelding_one_square_reads_the_neighbours_own_fans() {
+        let mut a = square(vec![[0.0, 0.0, 0.0]], vec![[1.0, 1.0, 0.0]]);
+        let mut b = square(vec![[0.0, 0.0, 0.0]], vec![[-1.0, 1.0, 0.0]]);
+        weld_disp_normals(&mut [&mut a, &mut b], None);
+        // a changes; welding again from a alone gives the same as from scratch, not a drift toward the old value
+        a.fan[0] = [3.0, 1.0, 0.0];
+        weld_disp_normals(&mut [&mut a, &mut b], Some(&[0]));
+        let want = brush::normalize3([2.0, 2.0, 0.0]);
+        assert!((b.nrm[0][0] as f64 - want[0]).abs() < 1e-6 && a.nrm[0] == b.nrm[0], "{:?}", b.nrm[0]);
+    }
 
     #[test]
     fn angles_round_trip() {

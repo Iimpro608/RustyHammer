@@ -307,7 +307,6 @@ fn noun_mat(noun: &str) -> Option<&'static str> {
 }
 
 /// Precise noun and its kind from a model path: the file name decides first, then the folders.
-#[cfg(test)]
 pub fn noun_of(path: &str) -> Option<(&'static str, &'static str)> {
     noun_where(path).map(|n| (n.0, n.1))
 }

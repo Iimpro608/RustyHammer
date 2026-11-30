@@ -8,6 +8,9 @@ pub struct MatDesc {
     pub shader: String,
     pub base: Option<String>,
     pub base2: Option<String>,
+    /// The second texture multiplies the first (UnlitTwoTexture) instead of blending by vertex alpha.
+    pub multiply2: bool,
+    pub nofog: bool,
     /// uv' = rot*scale*(uv - center) + center + translate, packed as [a b tx; c d ty]
     pub xf1: Option<[f32; 6]>,
     pub xf2: Option<[f32; 6]>,
@@ -165,11 +168,20 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     }
     d.xf1 = get("$basetexturetransform").and_then(parse_transform);
     d.xf2 = get("$basetexturetransform2").and_then(parse_transform);
+    if d.shader == "unlittwotexture" {
+        // base × texture2, as the sky room clouds are made; a TextureScroll proxy on the second sets its tiling
+        d.base2 = get("$texture2").filter(|s| !s.is_empty()).map(vtf_path);
+        d.multiply2 = true;
+        let scroll = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies")).and_then(|p| p.block("texturescroll"));
+        let scale = scroll.filter(|s| s.get("texturescrollvar").is_some_and(|v| v.trim().eq_ignore_ascii_case("$texture2transform"))).and_then(|s| s.get("texturescale"));
+        d.xf2 = get("$texture2transform").and_then(parse_transform).or_else(|| scale.and_then(|s| parse_transform(&format!("center .5 .5 scale {s} {s}"))));
+    }
     if is_true(get("$alphatest")) {
         d.alphatest = Some(get("$alphatestreference").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.5).clamp(0.01, 0.99));
     }
     d.translucent = is_true(get("$translucent"));
     d.additive = is_true(get("$additive"));
+    d.nofog = is_true(get("$nofog"));
     if let Some(a) = get("$alpha").and_then(|v| v.trim().parse::<f32>().ok()) {
         if a < 1.0 {
             d.alpha = a.clamp(0.0, 1.0);

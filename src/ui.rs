@@ -172,8 +172,7 @@ pub struct UiState {
     pub(crate) tg: toolgroups::Groups,
     help: bool,
     confirm_exit: bool,
-    light_color: [u8; 3],
-    light_brightness: f32,
+    pub lamp: crate::lamp::Lamp,
     num: NumEdit,
     drag: Option<bool>,
     hd: handles::Handles,
@@ -285,8 +284,7 @@ impl UiState {
             tg: Default::default(),
             help: help_first_time(),
             confirm_exit: false,
-            light_color: [255, 200, 140],
-            light_brightness: 200.0,
+            lamp: Default::default(),
             num: NumEdit::default(),
             drag: None,
             hd: handles::Handles::default(),
@@ -622,6 +620,16 @@ pub(crate) fn cam_control(
             } else {
                 t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
             }
+            let said = if shift {
+                format!("{} {:.0}", if t.brush == crate::sculpt::Brush::Stamp { "Высота" } else { "Сила" }, t.strength)
+            } else if t.brush == crate::sculpt::Brush::Ramp {
+                format!("Ширина {:.0}", t.ramp_width)
+            } else if t.brush == crate::sculpt::Brush::Trail {
+                format!("Ширина {:.0}", t.path_width)
+            } else {
+                format!("{} {:.0}", if t.brush == crate::sculpt::Brush::Stamp { "Размер" } else { "Радиус" }, t.radius)
+            };
+            t.wheel_said = Some((said, std::time::Instant::now()));
         } else if ui.tool.is_brush() && ctrl && !looking {
             // Ctrl+wheel sizes the brush
             let k = 1.15f32.powf(notches);
@@ -675,6 +683,7 @@ fn hotkeys(
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
     drawing: Option<Res<crate::disp_new::TerrainDraw>>,
+    mut world_ui: ResMut<crate::world::WorldUi>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -709,12 +718,26 @@ fn hotkeys(
             ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if ui.tab == Tab::World {
+            // the open choice of sky or colour table first, then a zone being placed, then the tab
+            if world_ui.sky_pick || world_ui.lut_pick {
+                world_ui.sky_pick = false;
+                world_ui.lut_pick = false;
+            } else if world_ui.zone_add {
+                actions.push(Action::World(crate::world::WorldReq { op: "zone_arm".into(), on: Some(false), ..Default::default() }));
+            } else {
+                ui.tab = Tab::Props;
+            }
         } else if ui.tool == Tool::Build {
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if drawing.as_ref().is_some_and(|d| d.armed) {
             // the «Новый рельеф» card answers Esc itself: its question, else the drawing's «Отмена»
+        } else if ui.tool == Tool::Terrain && ui.terrain.erode_busy.is_some() {
+            ui.terrain.erode_cancel = true;
+        } else if ui.tool == Tool::Terrain && ui.terrain.level_pick {
+            ui.terrain.level_pick = false;
         } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
             ui.terrain.ramp_a = None;
         } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {
@@ -1014,6 +1037,27 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
             return None;
         }
     }
+    // the two picked points say nothing of the ground under the other corners: on a slope, or with one end
+    // on a block and the other beside it, the bottom goes down to the lowest ground under the footprint
+    let from = sa[2].max(sb[2]) as f64 + 64.0;
+    let step = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 16.0).max(16.0);
+    let (nx, ny) = (((hi[0] - lo[0]) / step).ceil() as usize, ((hi[1] - lo[1]) / step).ceil() as usize);
+    let none = std::collections::HashSet::new();
+    let mut floor: Option<f64> = None;
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let x = lo[0] + (hi[0] - lo[0]) * i as f64 / nx.max(1) as f64;
+            let y = lo[1] + (hi[1] - lo[1]) * j as f64 / ny.max(1) as f64;
+            if let Some(z) = brushes.ground_z(x, y, from, 128.0, &none) {
+                floor = Some(floor.map_or(z, |f: f64| f.min(z)));
+            }
+        }
+    }
+    if let Some(f) = floor {
+        let h = hi[2] - lo[2];
+        lo[2] = f.floor();
+        hi[2] = lo[2] + h;
+    }
     Some(((lo, hi), stuck))
 }
 
@@ -1159,8 +1203,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
                 }
-            } else if let Some(p) = origin {
-                ghost_origin = Some(p + Vec3::Y * 32.0);
+            } else if let (Some(p), Some((_, n))) = (origin, hit) {
+                ghost_origin = Some(world.resource::<UiState>().lamp.origin(p, n));
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1207,18 +1251,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             kv: scale_kv,
                         },
                         None => {
-                            let u = world.resource::<UiState>();
-                            Action::Place {
-                                model: None,
-                                class: Some("light".into()),
-                                pos,
-                                angles: None,
-                                skin: None,
-                                ground: false,
-                                color: Some(u.light_color),
-                                brightness: Some(u.light_brightness),
-                                kv: None,
-                            }
+                            let (p, n) = hit.unwrap_or((o, Vec3::Y));
+                            crate::lamp::show_light(world);
+                            world.resource::<UiState>().lamp.place(origin.unwrap_or(p), n)
                         }
                     };
                     world.resource_mut::<Actions>().push(a);
@@ -1739,9 +1774,15 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     let Some(ui) = ui else { return };
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
-            let c = Color::srgb_u8(ui.light_color[0], ui.light_color[1], ui.light_color[2]);
+            let lc = ui.lamp.color();
+            let c = Color::srgb_u8(lc[0], lc[1], lc[2]);
             gizmos.sphere(Isometry3d::from_translation(o), 10.0, c);
-            gizmos.line(o, o - Vec3::Y * 32.0, c);
+            if let Some((p, n)) = ui.hit {
+                gizmos.line(o, p, c);
+                // where the light stops («Дальность»), as a ring on what was clicked
+                let n = if n.y < 0.0 { -n } else { n };
+                gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), ui.lamp.reach_m * crate::tools::UNITS_PER_M, c.with_alpha(0.5));
+            }
         }
     }
     if ui.tool.is_brush() {
@@ -2908,7 +2949,7 @@ fn ui_system(
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>();
         actions.ui_report = serde_json::json!({
-            "tab": if u.tab == Tab::Browser { "browser" } else { "props" },
+            "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
             "source": if u.browser.source == browser::Source::Catalog { "catalog" } else { "map" },
             "view": u.browser.view.code(),
@@ -3086,8 +3127,11 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Foliage => {
             // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
-            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.42).max(160.0) };
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0) };
             egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
+        }
+        Tool::Light => {
+            frame.show(ui, |ui| card::new_light(ui, u));
         }
         Tool::Block => {
             frame.show(ui, |ui| {

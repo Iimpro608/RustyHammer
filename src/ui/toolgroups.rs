@@ -184,6 +184,8 @@ pub struct Groups {
     pub light_pin: bool,
     /// Where the light bar goes: after the tools of the open «Свет» row.
     pub light_at: Option<egui::Pos2>,
+    /// The open «Свет» row itself: a bar too wide to sit after it goes under it.
+    pub light_row: Option<egui::Rect>,
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
@@ -249,6 +251,7 @@ impl Groups {
 #[allow(clippy::too_many_arguments)]
 pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
     g.light_at = None;
+    g.light_row = None;
     let Some(open) = g.shown() else { return };
     let Some(tile) = g.tiles.get(&open).copied() else { return };
     let all: Vec<&ToolDef> = of(open).collect();
@@ -273,7 +276,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         (all.clone(), Vec::new())
     };
     let h = tile.height().clamp(30.0, 50.0);
-    let w = if h < 44.0 { 40.0 } else { 70.0 };
+    let w: f32 = if h < 44.0 { 40.0 } else { 70.0 };
     let r = egui::Area::new(egui::Id::new("tool_group_row"))
         .order(egui::Order::Middle)
         .fixed_pos(egui::pos2(strip.right() + 4.0, tile.top()))
@@ -287,7 +290,10 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                     for d in shown {
                         let on = held == Some(d.id);
                         let tip = format!("{}\n{}", cmds::tip(d.cmd, st), d.hint);
-                        let clicked = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
+                        // a long caption («Новый рельеф») widens its tile instead of running into the next one
+                        let px = if h < 44.0 { 10.5 } else { 11.5 };
+                        let text_w = if h < 38.0 { 0.0 } else { ui.painter().layout_no_wrap(d.label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x + 14.0 };
+                        let clicked = ui.allocate_ui(egui::vec2(w.max(text_w), h),|ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
                         if clicked {
                             run.push(d.cmd);
                             g.mode_req = d.mode;
@@ -306,6 +312,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     theme::mark(ctx, format!("group:row:{}", open.code()), r.response.rect);
     if open == Group::Light {
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
+        g.light_row = Some(r.response.rect);
     }
 }
 

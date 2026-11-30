@@ -1039,6 +1039,27 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
             return None;
         }
     }
+    // the two picked points say nothing of the ground under the other corners: on a slope, or with one end
+    // on a block and the other beside it, the bottom goes down to the lowest ground under the footprint
+    let from = sa[2].max(sb[2]) as f64 + 64.0;
+    let step = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 16.0).max(16.0);
+    let (nx, ny) = (((hi[0] - lo[0]) / step).ceil() as usize, ((hi[1] - lo[1]) / step).ceil() as usize);
+    let none = std::collections::HashSet::new();
+    let mut floor: Option<f64> = None;
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let x = lo[0] + (hi[0] - lo[0]) * i as f64 / nx.max(1) as f64;
+            let y = lo[1] + (hi[1] - lo[1]) * j as f64 / ny.max(1) as f64;
+            if let Some(z) = brushes.ground_z(x, y, from, 128.0, &none) {
+                floor = Some(floor.map_or(z, |f: f64| f.min(z)));
+            }
+        }
+    }
+    if let Some(f) = floor {
+        let h = hi[2] - lo[2];
+        lo[2] = f.floor();
+        hi[2] = lo[2] + h;
+    }
     Some(((lo, hi), stuck))
 }
 

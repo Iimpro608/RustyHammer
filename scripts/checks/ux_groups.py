@@ -213,5 +213,39 @@ for simple in (False, True):
         fresh()
     fresh()
 
+
+def tiles_apart(where):
+    """Every tile of the open row keeps its width: egui squeezes tiles that do not fit and their captions run
+    together («ВращатьПоставитьРассыпать» at 1.5), so tiles must not overlap nor shrink below a bare tile."""
+    u = e.ui()
+    rows = [r for k, r in u['rects'].items() if k.startswith('group:row:')]
+    if not rows:
+        e.check(False, f'{where}: a row is open')
+        return
+    r = rows[0]
+    # «…» carries two marks (its tile and group:more), one rect
+    ts = sorted({tuple(t) for k, t in u['rects'].items() if (k.startswith('tool:') or k.startswith('group:more:')) and inside(t, r)}, key=lambda t: t[0])
+    narrow = [t for t in ts if t[2] - t[0] < 30]
+    clash = [(a, b) for a, b in zip(ts, ts[1:]) if abs(a[1] - b[1]) < 4 and b[0] < a[2] - 1]
+    e.check(len(ts) >= 2 and not narrow and not clash, f'{where}: {len(ts)} tiles, none squeezed {narrow} or overlapping {clash}')
+
+
+for simple in (False, True):
+    mode = 'simple' if simple else 'full'
+    e.call(cmd='settings', set={'simple': simple})
+    e.settle(6)
+    for key, code in (('1', 'things'), ('2', 'build'), ('3', 'ground'), ('4', 'light')):
+        fresh()
+        e.inp({'key': key}, frames=4)
+        e.settle(4)
+        tiles_apart(f'{mode} «{code}»')
+        m = e.mark(f'group:more:{code}')
+        if m:
+            e.click(centre(m))
+            e.settle(4)
+            tiles_apart(f'{mode} «{code}» with «…» open')
+        e.shot(f'groups_{mode}_{code}_tiles')
+    fresh()
+
 e.call(cmd='settings', set={'simple': False})
 sys.exit(1 if e.done() else 0)

@@ -47,6 +47,9 @@ pub struct Vfs {
     /// The project's own content folder: looked at before everything else and rescanned after an import,
     /// so a new file shows up without reading the whole game again.
     project: std::sync::RwLock<Overlay>,
+    /// Folders the editor reads although the map's project does not name them (the launch mount.cfg): players
+    /// are not known to have them, so their files count as a package's.
+    borrowed: std::sync::RwLock<Vec<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -311,7 +314,11 @@ impl Vfs {
                 _ => {}
             }
         }
-        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default() }
+        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default() }
+    }
+
+    pub fn set_borrowed(&self, roots: Vec<PathBuf>) {
+        *self.borrowed.write().unwrap() = roots;
     }
 
     /// Puts the project's content folder in front (or takes it away) and reads what is in it now.
@@ -416,7 +423,7 @@ impl Vfs {
         !self.project.read().unwrap().files.contains_key(&key) && matches!(self.map.get(&key), Some(Src::Gma(..)))
     }
 
-    /// The title of the addon package a file is read from, and the file's size in it.
+    /// The title of the package a file is read from (an addon .gma or a borrowed folder), and the file's size.
     pub fn package_of(&self, rel: &str) -> Option<(String, u64)> {
         let key = normalize(rel);
         if self.project.read().unwrap().files.contains_key(&key) {
@@ -427,7 +434,13 @@ impl Vfs {
                 let t = self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty());
                 Some((t.unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), *len))
             }
-            _ => None,
+            Src::Loose(p) => {
+                let b = self.borrowed.read().unwrap();
+                let root = b.iter().find(|r| p.starts_with(r))?;
+                let title = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                Some((title, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+            }
+            Src::Vpk(_) => None,
         }
     }
 

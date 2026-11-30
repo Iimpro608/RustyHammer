@@ -120,6 +120,8 @@ pub struct Group {
     pub forget: Vec<String>,
     /// World keyvalues (the sky): key, before, after.
     pub world: Vec<(String, Option<String>, Option<String>)>,
+    /// Keyvalues and outputs of brush entities: id, before, after.
+    pub heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>,
 }
 
 impl Group {
@@ -504,28 +506,56 @@ pub fn apply(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>) ->
 
 /// [`apply`] that adds to the previous undo step when it belongs to the same stroke.
 pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
+    apply_full(world, label, states, Vec::new(), stroke)
+}
+
+/// [`apply_stroke`] with keyvalues and outputs of brush entities in the same step: (id, before, after).
+pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
     let mut changes = Vec::new();
+    let mut brushes = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
         for (id, after) in states {
             let before = ed.doc.get(id).cloned();
-            if before.is_some() && !ed.doc.is_point(id) {
-                return Err(format!("{id}: brush entities are read-only"));
+            if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
+                return Err(format!("{id}: a brush entity goes away with its brushes"));
             }
             if before == after {
                 continue;
             }
             changes.push(Change { id, before, after });
         }
-        for c in &changes {
-            ed.doc.put(c.id, c.after.clone())?;
+        for (i, (id, _, h)) in heads.iter().enumerate() {
+            match ed.doc.set_head(*id, h) {
+                Ok(s) => brushes.extend(s),
+                Err(e) => {
+                    for (id, before, _) in heads[..i].iter().rev() {
+                        let _ = ed.doc.set_head(*id, before);
+                    }
+                    return Err(e);
+                }
+            }
         }
-        if !changes.is_empty() {
+        for (k, c) in changes.iter().enumerate() {
+            if let Err(e) = ed.doc.put(c.id, c.after.clone()) {
+                for c in changes[..k].iter().rev() {
+                    let _ = ed.doc.put(c.id, c.before.clone());
+                }
+                for (id, before, _) in heads.iter().rev() {
+                    let _ = ed.doc.set_head(*id, before);
+                }
+                return Err(e);
+            }
+        }
+        if !changes.is_empty() || !heads.is_empty() {
             ed.revision += 1;
         }
         for c in &changes {
             ed.retouch(c.id, &c.before);
         }
+    }
+    if !brushes.is_empty() {
+        crate::brushes::changed(world, &brushes);
     }
     let ids: Vec<u64> = changes.iter().map(|c| c.id).collect();
     for id in &ids {
@@ -539,13 +569,21 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
             }
         }
     }
-    if !changes.is_empty() {
+    if !changes.is_empty() || !heads.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
         h.branch += 1;
         match h.undo.last_mut() {
-            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.changes.extend(changes),
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new() }),
+            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
+                g.changes.extend(changes);
+                for (id, before, after) in heads {
+                    match g.heads.iter_mut().find(|c| c.0 == id) {
+                        Some(c) => c.2 = after,
+                        None => g.heads.push((id, before, after)),
+                    }
+                }
+            }
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads }),
         }
     }
     Ok(ids)
@@ -570,8 +608,8 @@ pub fn apply_mixed_stroke(
         let mut ed = world.resource_mut::<Editor>();
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
-            if before.is_some() && !ed.doc.is_point(id) {
-                return Err(format!("{id}: brush entities are read-only"));
+            if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
+                return Err(format!("{id}: a brush entity goes away with its brushes"));
             }
             if before != after {
                 changes.push(Change { id, before, after });
@@ -630,7 +668,7 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new() }),
         }
     }
     Ok(())
@@ -651,7 +689,7 @@ pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String)
     let mut h = world.resource_mut::<History>();
     h.redo.clear();
     h.branch += 1;
-    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))] });
+    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new() });
     Ok(())
 }
 
@@ -673,7 +711,7 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     h.branch += 1;
     match h.undo.last_mut() {
         Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
-        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)] }),
+        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new() }),
     }
     Ok(())
 }
@@ -693,7 +731,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new() });
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new() });
         }
     }
 }
@@ -726,6 +764,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         if redo { h.redo.push(g) } else { h.undo.push(g) }
         return None;
     }
+    let mut head_brushes: Vec<u64> = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
         // one step may change an entity more than once (a stroke): undo walks back, redo forward
@@ -749,6 +788,13 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 let _ = ed.doc.add_solid(c.id, t, c.owner.clone());
             }
         }
+        // after the brushes: a new brush entity lives in its brushes
+        let order: Box<dyn Iterator<Item = &(u64, crate::doc::Head, crate::doc::Head)>> = if redo { Box::new(g.heads.iter()) } else { Box::new(g.heads.iter().rev()) };
+        for (id, before, after) in order {
+            if let Ok(s) = ed.doc.set_head(*id, if redo { after } else { before }) {
+                head_brushes.extend(s);
+            }
+        }
         if redo {
             for k in &g.forget {
                 if !ed.forget.contains(k) {
@@ -763,7 +809,8 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
     if !g.forget.is_empty() {
         world.resource_mut::<crate::brushes::Brushes>().rev += 1;
     }
-    let sids: Vec<u64> = g.solids.iter().map(|c| c.id).collect();
+    let mut sids: Vec<u64> = g.solids.iter().map(|c| c.id).collect();
+    sids.extend(head_brushes.into_iter().filter(|id| !g.solids.iter().any(|c| c.id == *id)));
     if !sids.is_empty() {
         crate::brushes::changed(world, &sids);
     }

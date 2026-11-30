@@ -312,32 +312,38 @@ type SolidChange = (u64, Option<String>, SolidOwner);
 /// A hand edit (grips, «Вершины», «Резать», «Сделать полым», a move between entities) on a part made by
 /// «Строить»: the build tool would redo the part's brushes from its recipe and lose the edit, so the part
 /// gives up the recipe. All its brushes move, under new ids, into a plain entity with the same keys but
-/// `rh_part`, in the same undo step. Returns the changes to apply, old id → new id, and how many parts.
-fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChange>, HashMap<u64, u64>, usize) {
-    let key = crate::build::parts::KEY;
+/// `rh_part`, in the same undo step. The door, window and gate props of a released wall stay where they
+/// are but lose `rh_leaf`, or the next wall built on the same line would take them for its own. Returns
+/// the brush changes, the prop changes, old id → new id, and how many parts.
+fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChange>, Vec<(u64, Option<Ent>)>, HashMap<u64, u64>, usize) {
+    use crate::build::{leaf, parts};
+    let key = parts::KEY;
     let mut ed = world.resource_mut::<Editor>();
-    let managed = |ed: &Editor, o: &SolidOwner| match o {
-        SolidOwner::Entity(e) if ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == key)) => Some(*e),
-        _ => None,
-    };
-    let parts: BTreeSet<u64> = solids.iter().filter_map(|(_, _, o)| managed(&ed, o)).collect();
+    // a part built in this session is still a `New` owner until the next save: key parts by entity id
+    let managed = |ed: &Editor, o: &SolidOwner| o.entity().filter(|_| ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == key)));
+    let parts: BTreeMap<u64, SolidOwner> = solids.iter().filter_map(|(_, _, o)| managed(&ed, o).map(|e| (e, o.clone()))).collect();
     if parts.is_empty() {
-        return (solids, HashMap::new(), 0);
+        return (solids, Vec::new(), HashMap::new(), 0);
     }
+    let mut tags: HashSet<String> = HashSet::new();
     let mut plain: HashMap<u64, SolidOwner> = HashMap::new();
-    for e in &parts {
-        let o = SolidOwner::Entity(*e);
-        let kv: Vec<(String, String)> = ed.doc.owner_kv(&o).unwrap_or_default().into_iter().filter(|(k, _)| k != key && k != "id").collect();
-        let conn = ed.doc.owner_conn(&o);
+    for (e, o) in &parts {
+        let kv_all = ed.doc.owner_kv(o).unwrap_or_default();
+        let recipe = kv_all.iter().find(|(k, _)| k == key).and_then(|(_, v)| parts::parse(v));
+        if let Some(parts::Part::Wall(w)) = recipe.map(|b| b.part) {
+            tags.extend(w.openings.iter().filter(|o| o.leaf).flat_map(|o| [leaf::tag(&w, o), leaf::legacy_tag(&w, o)]));
+        }
+        let kv: Vec<(String, String)> = kv_all.into_iter().filter(|(k, _)| k != key && k != "id").collect();
+        let conn = ed.doc.owner_conn(o);
         let id = ed.doc.alloc_id();
         plain.insert(*e, SolidOwner::New { id, kv, conn });
     }
     let mut out = Vec::new();
     let mut renames = HashMap::new();
     let mut touched = HashSet::new();
-    let mut rehome = |ed: &mut Editor, out: &mut Vec<SolidChange>, renames: &mut HashMap<u64, u64>, id: u64, text: Option<String>, e: u64| {
+    let rehome = |ed: &mut Editor, out: &mut Vec<SolidChange>, renames: &mut HashMap<u64, u64>, id: u64, text: Option<String>, e: u64| {
         if ed.doc.solid(id).is_some() {
-            out.push((id, None, SolidOwner::Entity(e)));
+            out.push((id, None, parts[&e].clone()));
         }
         if let Some(t) = text {
             let nid = ed.doc.alloc_id();
@@ -347,8 +353,8 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
         }
     };
     for (id, text, o) in solids {
-        match o {
-            SolidOwner::Entity(e) if parts.contains(&e) => {
+        match o.entity() {
+            Some(e) if parts.contains_key(&e) => {
                 touched.insert(id);
                 rehome(&mut ed, &mut out, &mut renames, id, text, e);
             }
@@ -358,10 +364,7 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
     let rest: Vec<(u64, u64, String)> = ed
         .doc
         .solids()
-        .filter_map(|(id, o)| match o {
-            SolidOwner::Entity(e) if parts.contains(e) && !touched.contains(&id) => Some((id, *e)),
-            _ => None,
-        })
+        .filter_map(|(id, o)| o.entity().filter(|e| parts.contains_key(e) && !touched.contains(&id)).map(|e| (id, e)))
         .collect::<Vec<_>>()
         .into_iter()
         .filter_map(|(id, e)| ed.doc.solid(id).map(|t| (id, e, t.to_string())))
@@ -369,14 +372,24 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
     for (id, e, t) in rest {
         rehome(&mut ed, &mut out, &mut renames, id, Some(t), e);
     }
-    (out, renames, parts.len())
+    let leaves: Vec<(u64, Option<Ent>)> = ed
+        .doc
+        .points()
+        .filter(|(_, e)| e.get(leaf::KEY).is_some_and(|t| tags.contains(t)))
+        .map(|(id, e)| {
+            let mut e = e.clone();
+            e.remove(leaf::KEY);
+            (id, Some(e))
+        })
+        .collect();
+    (out, leaves, renames, parts.len())
 }
 
 /// `apply_mixed` for a hand edit of brushes, with [`release_parts`]; the ids it returns are the brushes'
 /// ids after the step.
 fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
-    let (solids, renames, parts) = release_parts(world, solids);
-    editor::apply_mixed(world, label, Vec::new(), solids)?;
+    let (solids, leaves, renames, parts) = release_parts(world, solids);
+    editor::apply_mixed(world, label, leaves, solids)?;
     if parts > 0 {
         crate::build::refresh(world);
     }

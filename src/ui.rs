@@ -2914,6 +2914,7 @@ fn ui_system(
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
+        actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 

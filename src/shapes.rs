@@ -58,6 +58,8 @@ pub struct Shapes {
     pub moved: usize,
     /// Length of the last ditch led along a path.
     pub ditch_len: f64,
+    /// Ditches dropped before release (right button, Esc, the tool or the window left, another map).
+    pub ditch_dropped: u32,
     /// The ditch being led while the button is held.
     lead: Option<Lead>,
 }
@@ -171,6 +173,40 @@ struct ShapeLines;
 pub fn add(app: &mut App) {
     app.insert_gizmo_config(ShapeLines, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
     app.init_resource::<Shapes>().add_systems(Update, ghost);
+    // before the hotkeys see Esc (it would close the tool) and the view sees the right button (it would look around)
+    app.add_systems(PreUpdate, guard_lead.after(bevy::input::InputSystems));
+}
+
+/// Ends a ditch being led without digging it: the right button or Esc cancel it; leaving the tool or the window,
+/// another map, or a release the tool did not see drop it, so a path is never dug later than the release that
+/// ended it.
+fn guard_lead(
+    mut shapes: ResMut<Shapes>,
+    ui: Option<ResMut<UiState>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+    mut focus: MessageReader<bevy::window::WindowFocused>,
+    terrain: Option<Res<Terrain>>,
+) {
+    let lost_focus = focus.read().any(|f| !f.focused);
+    if shapes.lead.is_none() {
+        return;
+    }
+    let Some(mut ui) = ui else {
+        shapes.lead = None;
+        return;
+    };
+    let cancel = keys.clear_just_pressed(KeyCode::Escape) | mouse.clear_just_pressed(MouseButton::Right);
+    let ditch = ui.tool == crate::ui::Tool::Terrain && ui.terrain.brush == Brush::Stamp && ui.terrain.stamp == Stamp::Ditch;
+    let missed = !mouse.pressed(MouseButton::Left) && !mouse.just_released(MouseButton::Left);
+    let gone = terrain.is_none_or(|t| t.is_added());
+    if cancel || !ditch || lost_focus || missed || gone {
+        shapes.lead = None;
+        shapes.ditch_dropped += 1;
+        if cancel {
+            ui.terrain.wheel_said = Some(("Канава отменена — ничего не выкопано".into(), std::time::Instant::now()));
+        }
+    }
 }
 
 fn smooth(a: f64, b: f64, x: f64) -> f64 {
@@ -612,7 +648,7 @@ fn ghost(
 pub fn report(world: &World) -> serde_json::Value {
     let s = world.resource::<Shapes>();
     let lead = s.lead.as_ref().map(|l| l.pts.len());
-    serde_json::json!({ "ramps": s.ramps, "stamps": s.stamps, "ditches": s.ditches, "ditch_len": s.ditch_len, "moved": s.moved, "leading": lead })
+    serde_json::json!({ "ramps": s.ramps, "stamps": s.stamps, "ditches": s.ditches, "ditch_len": s.ditch_len, "ditch_dropped": s.ditch_dropped, "moved": s.moved, "leading": lead })
 }
 
 #[cfg(test)]

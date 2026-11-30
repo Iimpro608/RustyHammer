@@ -22,7 +22,10 @@ for f in ('settings.json', 'prefs.json'):
 nmlib.install_copy(SB + '/assetstarget/release/rusty-hammer.exe')
 
 VOWELS = 'аеёиоуыэюяйь'
-QUERIES = {'стол': None, 'бочка': None, 'забор': None, 'дерево': 'tree'}
+# query → the kind tag every tile of the first row must carry, besides its noun naming the thing
+QUERIES = {'стол': 'kind_furniture', 'стул': 'kind_furniture', 'бочка': 'kind_ware', 'кровать': 'kind_furniture', 'фонарь': 'kind_light',
+           'забор': 'kind_building', 'дерево': 'kind_tree'}
+LATIN = re.compile('[a-z]', re.I)
 
 
 def names_it(title, q):
@@ -34,7 +37,8 @@ def names_it(title, q):
 
 
 def search(ed, text):
-    ed.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': text}, frames=20)
+    last = {'text': text} if text else {'key': 'Delete'}
+    ed.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, last, frames=20)
     ed.settle(10)
 
 
@@ -72,16 +76,28 @@ try:
     ed.click('group:things', frames=6)
     ed.click('tool:Поставить', frames=6)
     ed.wait_rect('browser:sources')
-    for q, cat in QUERIES.items():
+    search(ed, '')
+    rows = ed.ui().get('cat_rows') or []
+    ed.shot('all')
+    check(rows and not [r for r in rows if LATIN.search(r['title'] or '')], f'unfiltered: every label is Russian: {[r["title"] for r in rows if LATIN.search(r["title"] or "")][:4]}')
+    check(not [r for r in rows if re.search(r'[-_]lod\d*\.mdl$', r['model'])], 'no -lod copies offered')
+    for q, kind in QUERIES.items():
         search(ed, q)
         row = first_row(ed, q)
+        # the first search after the catalogue changed also builds its word index; a keystroke after that is the cost
+        first = (ed.call(cmd='catalog', query=q, limit=1) or {}).get('ms')
         r = ed.call(cmd='catalog', query=q, limit=1) or {}
         ms, total = r.get('ms'), r.get('total') or 0
+        print(f'  «{q}»: first {first} ms, again {ms} ms', flush=True)
         ed.shot(f'q_{q}')
         check(total < 2000, f'«{q}» finds {total} models, not every model with a tag that merely contains the letters')
         check(ms is not None and ms < 60, f'«{q}» search takes {ms} ms inside the editor')
-        bad = [r['title'] for r in row if not (names_it(r['title'], q) or (cat and r.get('cat') == cat))]
-        check(bool(row) and not bad, f'«{q}»: the first row ({len(row)} tiles, search {ms} ms) is the thing asked; off: {bad[:4]}; row: {[r["title"] for r in row][:6]}')
+        # the thing asked: its own noun names it (дерево: any tree), its kind tag agrees, the label says it in Russian
+        def is_it(r):
+            named = names_it(r.get('noun') or '', q) or names_it(r['title'], q) or (q == 'дерево' and r.get('kind') == 'kind_tree')
+            return named and r.get('kind') in (kind, None) and not LATIN.search(r['title'] or '')
+        bad = [(r['title'], r.get('kind'), r['model']) for r in row if not is_it(r)]
+        check(bool(row) and not bad, f'«{q}»: the first row ({len(row)} tiles, search {ms} ms) is the thing asked; off: {bad[:3]}; row: {[r["title"] for r in row][:6]}')
 finally:
     ed.stop()
 finish()

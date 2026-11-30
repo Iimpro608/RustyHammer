@@ -24,7 +24,19 @@ mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued fur
 - Places with 3 shadowed lamps (auto-cut 12 -> 3): 45–56 fps, p50 18–21 ms; same places «без теней» 195–223 fps.
 - GPU main opaque pass 0.2–2.75 ms; shadow passes are not in Bevy's GPU timings. CPU summed over cores
   goes 9–10 -> 28–35 ms per frame: the cost looks CPU-side, per shadow view (6 per lamp). Not proven: a
-  `--features trace` profile build was stopped by the pause. Next: profile, then cache static lamp shadow maps.
+  `--features trace` profile build was stopped by the pause.
+- Profile 2026-11-30 (trace build, wood_3 q3, 12 shadowed lamps before the cut = 72 cube faces, window
+  visible; script lit2/trace_sum.py over the last 6 s, 5 frames). Per frame: render world ~110 ms, main
+  world ~10 ms (egui 1.5). Core3d runs ~74 times a frame (one per view) at ~0.85 ms each. Biggest parts:
+  Bevy's per-view GPU-preprocess setup (unpack_bins 11.6, shadow pass 6.1, build_indirect 4.2,
+  early_gpu_preprocess 3.4, clear_indirect 2.2 ms), write_binned_instance_buffers for the light views 14 ms,
+  queue_submit ~16 ms. All of it scales with the number of shadow views, not with our code; the GPU
+  itself is idle (main pass ~1 ms). Trace overhead inflates absolute numbers ~3x.
+- Lamps outside the view frustum + reach already get no shadow (`shadow_lights`). Experiment: every model
+  part as NotShadowCaster (env switch, not kept) gave 54/35/50 -> 47/66/54 fps at wood_3/camp_b_fire/
+  hamlet_street, inside the run-to-run noise: the cost is the fixed per-view overhead, not the props.
+  What is left: static cube maps rendered once and reused (not in Bevy 0.19, our own render-graph node),
+  or fewer faces per lamp.
 # Branch light: status on 2026-11-29 (evening)
 
 `light` is merged into `main` (d314892); this branch continues from `main`.

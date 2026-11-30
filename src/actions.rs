@@ -137,6 +137,9 @@ pub enum Action {
         dir: Option<[f32; 3]>,
         #[serde(default)]
         select: bool,
+        /// Only the ground (displacements): what a part's foot should stand on, through any walls above it.
+        #[serde(default)]
+        ground: bool,
     },
     /// Move by `delta` or to `to` (the first entity goes to `to`, the others keep their offsets).
     Move {
@@ -1688,7 +1691,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(json!({"selection": sel.ids.iter().collect::<Vec<_>>()}))
         }
-        Action::Raycast { from, dir, select } => (|| {
+        Action::Raycast { from: Some(f), dir: Some(d), ground: true, .. } => (|| {
+            let o = [f[0] as f64, f[1] as f64, f[2] as f64];
+            let d = [d[0] as f64, d[1] as f64, d[2] as f64];
+            let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if n == 0.0 {
+                return Err("dir is zero".into());
+            }
+            let d = [d[0] / n, d[1] / n, d[2] / n];
+            let Some((_, _, t)) = crate::disp_make::pick(world, o, d) else { return Ok(json!({"hit": false})) };
+            Ok(json!({"hit": true, "point": [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t], "distance": t}))
+        })(),
+        Action::Raycast { from, dir, select, .. } => (|| {
             let (o, d) = match (from, dir) {
                 (Some(f), Some(d)) => (Vec3::from_array(to_bevy32(f)), Vec3::from_array(to_bevy32(d)).normalize_or_zero()),
                 _ => {

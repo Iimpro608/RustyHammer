@@ -119,6 +119,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     if let Some(p) = presets.iter().find(|p| u.foliage.preset == Some(p.key) && !p.models.is_empty()) {
         ui.label(theme::faint(&format!("«{}»: модели {}", p.label, p.from)));
     }
+    if u.foliage.models.is_empty() {
+        let r = ui.add(egui::Label::new(egui::RichText::new("Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте").color(theme::WARN)).wrap());
+        theme::mark(ui.ctx(), "foliage:pick_hint", r.rect);
+    }
     if let Some(mut name) = u.foliage_kit_name.take() {
         let mut keep = true;
         ui.horizontal(|ui| {
@@ -192,9 +196,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     theme::mark(ui.ctx(), "foliage:lean", r.rect);
     let r = ui.checkbox(&mut u.foliage.erase_any, "Shift стирает любые вещи").on_hover_text("Иначе Shift убирает только модели этой кисти");
     theme::mark(ui.ctx(), "foliage:erase_any", r.rect);
-    if u.foliage.models.is_empty() {
-        ui.colored_label(theme::WARN, "Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте");
-    } else {
+    if !u.foliage.models.is_empty() {
         let mut drop = None;
         let mut want = Vec::new();
         ui.horizontal_wrapped(|ui| {

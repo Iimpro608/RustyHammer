@@ -136,7 +136,7 @@ edits = [
         nr = dict(id=new_id(), op='add_solid', solid=OE.solid_record(sb), when=when)'''),
     ('''        solids[sid] = [rid, r['keys'][k]['hash'] if r and r['op'] == 'move_structure' else '']''',
      '''        solids[sid] = [rid, r['keys'][k]['hash'] if r and r['op'] == 'move_structure' else k if isinstance(k, str) else '']'''),
-    ('''    return f'{st["id"]}: блок не найден ({st["op"]})\'''',
+    ('''    return f'{st["id"]}: браш не найден ({st["op"]})\'''',
      '''    if st.get('reason') == 'changed':
         return f'{st["id"]}: правка земли не применена - генератор переделал эту землю; правка хранится'
     return f'{st["id"]}: блок не найден ({st["op"]})\''''),

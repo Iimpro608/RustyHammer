@@ -257,7 +257,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         return true;
     }
     if let Some(mut d) = world.resource::<UiState>().grips.drag.clone() {
-        let grid = world.resource::<ViewState>().grid.max(1.0);
+        let grid = world.resource::<ViewState>().block_grid();
         if let Some((_, r)) = ray {
             match d.grip.kind {
                 Kind::Face(_) | Kind::Stretch(_) => match d.head_on {

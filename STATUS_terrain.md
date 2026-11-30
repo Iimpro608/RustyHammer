@@ -467,3 +467,25 @@ Each was reproduced first; each check fails on the code before the fix.
 - Checks: `tp4.py` (rough ground, 8 barrels beside the path on the squares it crosses: barrels and ground move
   0.0000; file and drawn seams 0.000, 0.04°; Ctrl+Z byte for byte; reopen; draft build exit 0; top shots) 1.0
   and 1.5; `tsn.py new` checks T-junctions in the file and the card after «Тропа» (1.0, 1.5); tpn, tpa ALL OK.
+- «Поднять», «Опустить», «Шум» work by the distance the brush travels, not by time: one pass over a spot lifts it
+  by strength × 72/35 at the centre (a person's height at the default 35), at any speed. Only after 0.2 s at rest
+  does the old time rate apply, still capped at 48. Before: a pass at 1000 units/s lifted 16, at 200 units/s 80,
+  and slower without limit. The reported 1544 did not reproduce on the code before this change (the castle
+  lesson's stroke gave 117, four 3 s strokes over 900 × 900 gave 63); it predates the 48 cap. Check `tup.py`:
+  slow 75.9, fast 75.7, the 900 × 900 walk 94, the castle stroke 219; 1.0 and 1.5.
+- B6-05 ramp notch: «Склон», «Штамп», the brushes and «Тропа» decided which vertices are hidden under another
+  floor square by square, while moving them. A square already moved stood over its neighbour's shared border,
+  that border counted as hidden and stayed put, and the seam closing left a straight trench along the border.
+  The masks are now decided for all squares before anything moves. `trp.py wide|moderate` drives both tester
+  recipes through input (stamp card by wheel and slider, ramp width on its slider): without the fix the wide one
+  is 195 units off its line at (696, -520) next to the border y = -512; with it 0.0 at 1.0 and 1.5 for both,
+  Ctrl+Z/Ctrl+Y, reopen, draft build exit 0. `tsn.py new` lays the wide recipe through the port at the end.
+- B6-08 auto-paint rectangles. Two causes. (1) A square that took another blend got the other material's texture
+  scale, so its whole square looked different: fixed by 03e07b1 (texel size kept on a swap). (2) A vertex outside
+  the circle showing both textures of its blend snapped to one of them when the square took another blend, so the
+  change ran on to the square's border: now such a vertex keeps the square on its own blend (`remap` takes only
+  vertices within 8/255 of one texture). The tester's map ground is now pure grass, so (2) is shown by the unit
+  test `a_mixed_vertex_outside_the_circle_keeps_the_face_on_its_blend`; `tap.py` drives the tester's recipe
+  (green patch, raised, one click at its edge): 2 squares take the rock blend, outside the circle 0.2/255 in the
+  file and 0 changed screen cells at 1.0 and 1.5. A square on the rock blend shows its own grass, about 4/255
+  apart along its border on screen. B6-14 was already marked fixed in batch 8.

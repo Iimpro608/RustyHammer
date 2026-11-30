@@ -106,6 +106,14 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 - A new map listed its sun, sun disc, fog and shadows as «далеко за краем карты» (4 on every size): they stand at sky/2, and the bounds came from the drawn world without the sky walls. «Outside» now means outside the box of all brushes, sky included, and also past the drawn world's bounds. Whole-map classes are never counted.
 - newmap_noproblems: every size shows 0 at 1.0 and 1.5, and a crate written above the sky is still the one problem. It failed (4 per size) on the old exe.
 
+### Heightmap export and «Положить в игру» (2026-11-30)
+
+- Heightmap export takes only a .png name (adds the extension when there is none). It refuses the map and its project, and a folder. An existing file is replaced only when the save dialog asked; the system save dialog asks by default, and a direct `export` call needs `replace: true`. It writes `*.png.rh_part`, then renames. Covered in newmap_heightmap; the old exe replaced a picture silently.
+- Game-folder reasons name the button and the folder («Нажмите «Найти…» в строке Garry's Mod… выберите папку GarrysMod»). Picking the inner `garrysmod` folder is taken as its GarrysMod.
+- A failed install gives the reason in Russian by error kind; the system text goes to the log. A failed game start says to type `map <name>` in the console. `WF_GMOD=""` simulates a machine without Steam.
+- newmap_install (none / wrong / inner garrysmod / right game; blocked maps folder) passes at 1.0 and 1.5, shots looked at.
+- Seen, not changed: without a game every texture is the purple-black checker; only the build window explains why.
+
 ### Foreign maps (newmap_foreign.py, 17 files)
 
 | file | from | MB | opens | s | untouched save = file | edit touches only its blocks | visgroups | note lists |

@@ -1,6 +1,6 @@
 #!/bin/sh
 # UI regression checks through real input, at Windows scale 1.0 and 1.5.
-# usage: ux_run.sh <sandbox dir> <exe> [check.py ...]
+# usage: ux_run.sh <sandbox dir> <exe> [check.py[@arg] ...]   (UX_ARGS: more editor arguments, e.g. --start)
 # The sandbox holds base/, edit.orig/, owner_edits.orig.json, set_full.json, prefs.json and lad/wfedit
 # (catalog.json, tags.json, thumbs); every run starts from a fresh copy of it.
 SB=$1
@@ -11,24 +11,28 @@ C=$(dirname "$0")
 CHECKS=${*:-"ux_menus.py ux_handles.py ux_cosmetic.py ux_windows.py ux_scale.py ux_more.py ux_simple.py ux_hidden.py ux_lift.py ux_groups.py ux_slope.py ux_deck.py ux_hidecarry.py"}
 PORT=${UX_PORT:-27760}
 fails=0
-for sc in 1.0 1.5; do
+for sc in ${UX_SCALES:-1.0 1.5}; do
   for t in $CHECKS; do
-    tag="${t%.py}_$sc"
+    # check.py@arg passes one argument to the check
+    script=${t%%@*}
+    arg=
+    case $t in *@*) arg=${t#*@} ;; esac
+    tag="${script%.py}${arg:+_$arg}_$sc"
     rm -rf "$SB/autosave" "$SB/edit" "$SB/owner_edits_history"
     # the project file keeps layers and grid per map: a check that switches a layer off must not leak into the next
     rm -f "$SB/widows_field.rhproj"
     mkdir -p "$SB/autosave" "$SB/out" "$SB/shots"
     cp -r "$SB/edit.orig" "$SB/edit"
     cp "$SB/owner_edits.orig.json" "$SB/owner_edits.json"
-    cp "$SB/set_full.json" "$SB/settings_run.json"
+    cp "$SB/${UX_SET:-set_full.json}" "$SB/settings_run.json"
     WF_SCALE=$sc LOCALAPPDATA=$SB/lad WF_EDIT_BASE=$SB/base WF_AUTOSAVE_DIR=$SB/autosave WF_EDIT_DIR=$SB/edit \
       WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json WF_MAPS_DIR=$SB/maps \
-      "$EXE" --control $PORT --hidden > "$SB/$tag.log" 2>&1 &
+      "$EXE" --control $PORT --hidden $UX_ARGS > "$SB/$tag.log" 2>&1 &
     pid=$!
     # the owner works on this machine: the editor under test yields the CPU
     powershell -NoProfile -Command "(Get-Process -Id $(cat /proc/$pid/winpid)).PriorityClass='BelowNormal'" 2>/dev/null
     sleep 3
-    PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_SHOTS=$SB/shots WF_TAG=$tag timeout 900 $PY "$C/$t" > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
+    PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_SHOTS=$SB/shots WF_TAG=$tag timeout ${UX_TIMEOUT:-900} $PY "$C/$script" $arg > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
     echo "== $tag"; grep -E "^FAIL|FAILS|Traceback" "$SB/res_$tag.txt"
     PYTHONIOENCODING=utf-8 $PY -c "import socket;s=socket.create_connection(('127.0.0.1',$PORT));s.sendall(b'{\"cmd\":\"quit\",\"id\":1}\n');s.recv(99)" 2>/dev/null
     sleep 3

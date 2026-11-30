@@ -170,8 +170,8 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path) -> Vec<String> {
         a.push(setup.search.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
     }
     match (stage, mode) {
-        (1, "draft") => a.push("-fast".into()),
-        (2, "draft") => a.extend(["-ldr", "-fast", "-bounce", "2", "-noextra", "-fastambient"].map(String::from)),
+        (1, "draft" | "area") => a.push("-fast".into()),
+        (2, "draft" | "area") => a.extend(["-ldr", "-fast", "-bounce", "2", "-noextra", "-fastambient"].map(String::from)),
         (2, _) => a.extend(["-both", "-final", "-smooth", "45"].map(String::from)),
         _ => {}
     }
@@ -267,20 +267,118 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
     e
 }
 
-/// Starts the build; the build window follows the returned job.
-pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
+/// Where «Положить в игру» puts the map: the game's maps folder, or WF_INSTALL_DIR (the checks use a sandbox).
+pub fn install_dir(setup: &Setup) -> PathBuf {
+    match std::env::var_os("WF_INSTALL_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => setup.game.join("maps"),
+    }
+}
+
+/// Lowest and highest plane point of a brush; Hammer writes plane points on the face corners.
+fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for line in t.lines().filter(|l| l.trim_start().starts_with("\"plane\"")) {
+        for p in line.split('(').skip(1) {
+            let v: Vec<f64> = p.split(')').next().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() == 3 {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// Entities that act on the whole map and stay in an area build wherever they stand.
+const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
+
+/// The map cut to a box and sealed with sky: brushes and things that reach into the box, the whole-map
+/// entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the box.
+pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Result<(String, usize, usize), String> {
+    let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
+    let lo = [b[0] as f64, b[1] as f64, b[2] as f64];
+    let hi = [b[3] as f64, b[4] as f64, b[5] as f64];
+    let inside = |a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] <= hi[k] && z[k] >= lo[k]);
+    let solids: Vec<u64> = d.solids().map(|(id, _)| id).collect();
+    let mut kept_solids = 0;
+    for id in solids {
+        let keep = d.solid(id).and_then(solid_box).is_some_and(|(a, z)| inside(a, z));
+        if keep {
+            kept_solids += 1;
+        } else {
+            d.put_solid(id, None)?;
+        }
+    }
+    let points: Vec<(u64, String, Option<[f32; 3]>)> = d.points().map(|(id, e)| (id, e.class().to_ascii_lowercase(), e.vec3("origin"))).collect();
+    let mut kept_points = 0;
+    for (id, class, o) in points {
+        let spawnpoint = matches!(class.as_str(), "info_player_start" | "info_player_deathmatch");
+        let keep = !spawnpoint && class != "sky_camera" && (GLOBAL.contains(&class.as_str()) || o.is_some_and(|o| inside([o[0] as f64, o[1] as f64, o[2] as f64], [o[0] as f64, o[1] as f64, o[2] as f64])));
+        if !keep {
+            d.put(id, None)?;
+            continue;
+        }
+        kept_points += 1;
+        // a whole-map entity left outside the sky box would leak the map
+        if let Some(o) = o {
+            let c = [0, 1, 2].map(|k| (o[k] as f64).clamp(lo[k] + 8.0, hi[k] - 8.0) as f32);
+            if c != o {
+                let mut e = d.get(id).cloned().ok_or("entity")?;
+                e.set("origin", crate::doc::fmt_vec3(c));
+                d.put(id, Some(e))?;
+            }
+        }
+    }
+    let nl = d.line_break();
+    const T: f64 = 16.0;
+    let walls = [
+        ([lo[0] - T, lo[1] - T, lo[2] - T], [hi[0] + T, hi[1] + T, lo[2]]),
+        ([lo[0] - T, lo[1] - T, hi[2]], [hi[0] + T, hi[1] + T, hi[2] + T]),
+        ([lo[0] - T, lo[1] - T, lo[2]], [lo[0], hi[1] + T, hi[2]]),
+        ([hi[0], lo[1] - T, lo[2]], [hi[0] + T, hi[1] + T, hi[2]]),
+        ([lo[0], lo[1] - T, lo[2]], [hi[0], lo[1], hi[2]]),
+        ([lo[0], hi[1], lo[2]], [hi[0], hi[1] + T, hi[2]]),
+    ];
+    for (a, z) in walls {
+        let sid = d.alloc_id();
+        let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
+        let t = crate::water::box_text(sid, &sides, a, z, "TOOLS/TOOLSSKYBOX", nl).replace("TOOLS/TOOLSNODRAW", "TOOLS/TOOLSSKYBOX");
+        d.add_solid(sid, t, crate::doc::SolidOwner::World)?;
+    }
+    let id = d.alloc_id();
+    let mut e = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+    e.set("classname", "info_player_start");
+    e.set("origin", crate::doc::fmt_vec3(spawn));
+    e.set("angles", "0 0 0");
+    d.put(id, Some(e))?;
+    Ok((d.render(), kept_solids, kept_points))
+}
+
+/// Starts the build; the build window follows the returned job. `area` cuts the map to a box first.
+pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
-    if mode == "area" {
-        return Err("«Область» собирается только у рабочей копии Вдовьего поля; соберите черновик всей карты".into());
+    if mode == "area" && area.is_none() {
+        return Err("для «Области» нужен кусок карты".into());
     }
-    if req.install == Some(true) {
-        return Err("эта карта не кладётся в игру из редактора: готовый файл лежит в папке сборки".into());
-    }
+    let install = req.install.unwrap_or(false);
+    let launch = install && req.launch.unwrap_or(false);
     let Some((_, s)) = current(world) else { return Err("the map is not loaded".into()) };
     let setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
     std::fs::create_dir_all(&setup.out).map_err(|e| format!("не создать папку сборки {}: {e}", setup.out.display()))?;
     let base = setup.out.join(&setup.name);
-    let text = world.resource::<Editor>().doc.render();
+    let mut text = world.resource::<Editor>().doc.render();
+    let mut cut = None;
+    if let Some((b, spawn)) = area {
+        let path = world.resource::<Editor>().doc.path.clone();
+        let (t, ns, np) = cut_area(&path, text, b, spawn)?;
+        text = t;
+        cut = Some(json!({"box": b, "spawn": spawn, "brushes": ns, "entities": np}));
+    }
+    let target = install.then(|| install_dir(&setup).join(format!("{}.bsp", setup.name)));
+    let game_root = setup.game.parent().map(Path::to_path_buf);
     std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
     let _ = std::fs::remove_file(base.with_extension("bsp"));
     let _ = std::fs::remove_file(base.with_extension("lin"));
@@ -289,7 +387,16 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
     {
         let mut s = state.lock().unwrap();
         s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-        s.why = format!("в папку {}", setup.out.display());
+        if install {
+            s.stages.push("install".into());
+        }
+        s.why = match &target {
+            Some(t) => format!("в папку {}, затем в игру: {}", setup.out.display(), t.display()),
+            None => format!("в папку {}", setup.out.display()),
+        };
+        if let Some(c) = &cut {
+            s.area = Some(json!({"ev": "area", "box": c["box"], "spawn": c["spawn"], "brushes": c["brushes"], "entities": c["entities"]}));
+        }
         if !setup.skipped.is_empty() {
             s.lines.push(format!("сборка не читает VPK и GMA из проекта: {}", setup.skipped.join(", ")));
         }
@@ -356,17 +463,35 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
                 }
             }
             let mb = std::fs::metadata(&bsp).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+            let mut installed = None;
+            if let Some(t) = &target {
+                {
+                    let mut s = st.lock().unwrap();
+                    s.current = Some("install".into());
+                    s.stage_started = Some(Instant::now());
+                }
+                let t1 = Instant::now();
+                let r = t.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(&bsp, t));
+                let mut s = st.lock().unwrap();
+                if let Err(e) = r {
+                    s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана, но в игру не легла: {}: {e}", t.display()), "line": e.to_string()}));
+                    s.exit = Some(1);
+                    return;
+                }
+                s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                installed = Some(t.display().to_string());
+            }
             let mut s = st.lock().unwrap();
             save_times(&setup.out, &m, &s.done);
-            s.finished = Some(json!({"ev": "finished", "mode": m, "out": bsp.display().to_string(), "map": setup.name, "installed": null, "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
+            s.finished = Some(json!({"ev": "finished", "mode": m, "out": bsp.display().to_string(), "map": setup.name, "installed": installed, "gmod": game_root.as_ref().map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
             s.exit = Some(0);
         })
         .map_err(|e| e.to_string())?;
     let mut b = world.resource_mut::<BuildUi>();
-    b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch: false, launched: None, state });
+    b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;
     b.show_job = true;
-    Ok(json!({"started": true, "mode": mode, "plain": true, "install": false}))
+    Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
 /// Seconds of each stage of the last good build per mode, beside the map's output.
@@ -389,19 +514,30 @@ pub fn plan(world: &World) -> Value {
     let cur = current(world);
     let seen: serde_json::Map<String, Value> =
         cur.as_ref().and_then(|(_, s)| s.as_ref().ok()).and_then(|s| std::fs::read_to_string(s.out.join(TIMES)).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let target = cur.as_ref().and_then(|(_, s)| s.as_ref().ok()).map(|s| install_dir(s).join(format!("{}.bsp", s.name)));
     let missing = cur.and_then(|(_, s)| s.err()).map(|m| m.into_iter().map(|m| m.ru).collect::<Vec<_>>());
+    const STAGES: [&str; 3] = ["vbsp", "vvis", "vrad"];
     let mode = |m: &str, why: &str| {
-        let (est, measured) = match seen.get(m).and_then(|v| v.as_object()).filter(|o| o.len() == 3) {
-            Some(o) => (o.clone(), true),
+        // the saved times may also hold «cut» and «install»; the estimate is the three compilers only
+        let measured: Option<serde_json::Map<String, Value>> = seen
+            .get(m)
+            .and_then(|v| v.as_object())
+            .filter(|o| STAGES.iter().all(|k| o.get(*k).is_some_and(|x| x.is_f64())))
+            .map(|o| STAGES.iter().map(|k| (k.to_string(), o[*k].clone())).collect());
+        let (est, measured) = match measured {
+            Some(o) => (o, true),
             None => (guess(m), false),
         };
         let total: f64 = est.values().filter_map(|v| v.as_f64()).sum();
-        json!({"why": why, "stages": ["vbsp", "vvis", "vrad"], "estimate": est, "measured": measured, "total": total.round()})
+        json!({"why": why, "stages": STAGES, "estimate": est, "measured": measured, "total": total.round()})
     };
     json!({
         "plain": true,
         "draft": mode("draft", "вся карта, быстрый свет"),
         "full": mode("full", "вся карта, полный свет"),
+        "area": mode("area", "кусок вокруг камеры или выбранного, быстрый свет"),
+        "install_to": target.as_ref().map(|t| t.display().to_string()),
+        "install_exists": target.as_ref().is_some_and(|t| t.is_file()),
         "missing": missing,
     })
 }

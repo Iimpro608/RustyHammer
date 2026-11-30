@@ -81,7 +81,14 @@ enum Drag {
     Pan,
     Move { start: egui::Pos2, ids: Vec<u64> },
     Boxed { start: egui::Pos2 },
+    /// The selected brushes as a whole.
+    Brushes { start: egui::Pos2 },
+    /// One side of the selected brush: `k` 0 across, 1 up; `out` +1 or -1 along it; `at` where it is now.
+    Side { start: egui::Pos2, id: u64, k: usize, out: f32, at: f32 },
 }
+
+/// Half the size of a side handle of the selected brush, UI points.
+const SIDE_HALF: f32 = 5.0;
 
 pub struct View {
     pub on: bool,
@@ -186,6 +193,10 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
 fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: &[([f32; 3], [f32; 3])], mut zones: Option<&mut crate::zones::Top>) {
     let ai = a.index();
     let mut fit_sel = false;
+    let picked: Vec<(u64, [f32; 3], [f32; 3])> = cx
+        .brush
+        .map(|b| b.ids.iter().zip(&b.boxes).map(|(id, (l, h))| (*id, l.map(|x| x as f32), h.map(|x| x as f32))).collect())
+        .unwrap_or_default();
     ui.horizontal(|ui| {
         let v = &mut u.extra.ortho.v[ai];
         ui.checkbox(&mut v.follow, "за камерой").on_hover_text("Середина вида идёт за 3D-камерой");
@@ -214,13 +225,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     if fit_sel {
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
-        for id in &cx.sel.ids {
-            if let Some(p) = cx.ents.pick.get(id) {
-                let (l, h) = src_box(p.lo, p.hi);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(l[k]);
-                    hi[k] = hi[k].max(h[k]);
-                }
+        let things = cx.sel.ids.iter().filter_map(|id| cx.ents.pick.get(id)).map(|p| src_box(p.lo, p.hi));
+        for (l, h) in things.chain(picked.iter().map(|(_, l, h)| (*l, *h))) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(l[k]);
+                hi[k] = hi[k].max(h[k]);
             }
         }
         if lo[0] <= hi[0] {
@@ -420,19 +429,81 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     }
     let hovered_id = best.map(|b| b.2);
 
+    // the selected brushes: drag inside to move them, a side handle of a single one to move that side
+    let mut grab: Option<Drag> = None;
+    let mut over_brush = false;
+    {
+        let v = &u.extra.ortho.v[ai];
+        let live = match (&v.drag, resp.interact_pointer_pos()) {
+            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s))),
+            (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
+                let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
+                Some(Live::Side(*id, *k, *out, snap_to(cx, at + d) - at))
+            }
+            _ => None,
+        };
+        for (id, lo, hi) in &picked {
+            let (mut l0, mut l1) = a.flat(*lo);
+            let (mut h0, mut h1) = a.flat(*hi);
+            match live {
+                Some(Live::Move(off)) => {
+                    l0 += off.0;
+                    h0 += off.0;
+                    l1 += off.1;
+                    h1 += off.1;
+                }
+                Some(Live::Side(sid, k, out, d)) if sid == *id => {
+                    let (l, h) = if k == 0 { (&mut l0, &mut h0) } else { (&mut l1, &mut h1) };
+                    if out > 0.0 {
+                        *h = (*h + d).max(*l + 1.0);
+                    } else {
+                        *l = (*l + d).min(*h - 1.0);
+                    }
+                }
+                _ => {}
+            }
+            let r = Rect::from_two_pos(to_screen(v, rect, (l0, l1)), to_screen(v, rect, (h0, h1)));
+            painter.rect(r, 0.0, ACCENT.gamma_multiply(0.12), egui::Stroke::new(1.8, ACCENT), egui::StrokeKind::Middle);
+            if let Some(hp) = hover {
+                over_brush |= r.contains(hp);
+            }
+            if picked.len() != 1 || r.width() < 4.0 * SIDE_HALF || r.height() < 4.0 * SIDE_HALF {
+                continue;
+            }
+            let sides = [(0usize, -1.0f32, r.left_center(), l0, "l"), (0, 1.0, r.right_center(), h0, "r"), (1, -1.0, r.center_bottom(), l1, "b"), (1, 1.0, r.center_top(), h1, "t")];
+            for (k, out, c, at, code) in sides {
+                let hr = Rect::from_center_size(c, vec2(2.0 * SIDE_HALF, 2.0 * SIDE_HALF));
+                let hot = hover.is_some_and(|hp| hr.expand(3.0).contains(hp));
+                painter.rect(hr, 1.0, if hot { Color32::WHITE } else { ACCENT }, egui::Stroke::new(1.0, Color32::from_rgb(20, 20, 22)), egui::StrokeKind::Middle);
+                super::theme::mark(ui.ctx(), format!("ortho:side:{}:{code}", a.code()), hr);
+                if hot {
+                    grab = Some(Drag::Side { start: egui::Pos2::ZERO, id: *id, k, out, at });
+                }
+            }
+        }
+        if matches!(v.drag, Some(Drag::Side { .. })) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if let Some(Drag::Side { k, .. }) = &grab {
+            ui.ctx().set_cursor_icon(if *k == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        }
+    }
+
+    let over_grip = grab.is_some();
     // picking and dragging with the left button
     let shift = ui.input(|i| i.modifiers.shift);
     if resp.drag_started_by(egui::PointerButton::Primary) {
         let start = resp.interact_pointer_pos().unwrap_or(rect.center());
-        let d = match hovered_id {
-            Some(id) => {
+        let d = match (grab, hovered_id) {
+            (Some(Drag::Side { id, k, out, at, .. }), _) => Drag::Side { start, id, k, out, at },
+            (_, None) if over_brush => Drag::Brushes { start },
+            (_, Some(id)) => {
                 let ids = if cx.sel.ids.contains(&id) { cx.sel.ids.iter().copied().collect() } else { cx.groups.expand(&[id]) };
                 if !cx.sel.ids.contains(&id) {
                     cx.actions.push(Action::Select { ids: Some(ids.clone()), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
                 }
                 Drag::Move { start, ids }
             }
-            None => Drag::Boxed { start },
+            (_, None) => Drag::Boxed { start },
         };
         u.extra.ortho.v[ai].drag = Some(d);
     }
@@ -449,6 +520,22 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                 let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     cx.actions.push(Action::Move { ids: Some(ids.clone()), delta: Some(a.lift(off.0, off.1)), to: None });
+                }
+            }
+            (Some(Drag::Brushes { start }), Some(p)) => {
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s);
+                if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
+                    let d = a.lift(off.0, off.1);
+                    cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "move".into(), delta: Some(d.map(|x| x as f64)), ..Default::default() }));
+                }
+            }
+            (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
+                let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
+                let d = snap_to(cx, at + d) - at;
+                if d.abs() > 0.01 {
+                    let n = if *k == 0 { a.lift(*out, 0.0) } else { a.lift(0.0, *out) };
+                    let req = crate::brushes::BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some(n.map(|x| x as f64)), dist: Some((d * out) as f64), ..Default::default() };
+                    cx.actions.push(Action::Brush(req));
                 }
             }
             (Some(Drag::Boxed { start }), Some(p)) => {
@@ -477,7 +564,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         let w = to_world(&u.extra.ortho.v[ai], rect, hp);
         zones.as_deref_mut().is_some_and(|z| z.click(w.0, w.1, cx.actions))
     });
-    if resp.clicked() && !zone_click {
+    if resp.clicked() && !zone_click && !(over_brush && hovered_id.is_none()) {
         match hovered_id {
             Some(id) => cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: shift, clear: false, min: None, max: None, exact: false }),
             None if !shift => cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true }),
@@ -504,7 +591,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             }
         }
     }
-    if let Some(id) = hovered_id {
+    if over_grip && u.extra.ortho.v[ai].drag.is_none() {
+        resp.on_hover_text("Тяните — сдвинуть эту грань браша по сетке");
+    } else if over_brush && hovered_id.is_none() && u.extra.ortho.v[ai].drag.is_none() {
+        resp.on_hover_text("Выбранный браш: тяните — сдвинуть его; квадратики по краям — двигать грани");
+    } else if let Some(id) = hovered_id {
         if u.extra.ortho.v[ai].drag.is_none() {
             resp.on_hover_text(format!("{}\nщелчок — выбрать, тянуть — сдвинуть; колесо — масштаб; средняя или правая кнопка — двигать вид; двойной щелчок — камеру сюда", super::overlay::title(cx.ed, cx.cat, id)));
         }
@@ -521,6 +612,18 @@ fn shown(cx: &Cx, id: u64) -> bool {
     }
     cx.sel.ids.contains(&id)
         || (!cx.ents.layer.get(&id).is_some_and(|l| cx.view.layers_off.contains(l)) && (!cx.view.only_mine || cx.ents.mine.contains(&id)))
+}
+
+#[derive(Clone, Copy)]
+enum Live {
+    Move((f32, f32)),
+    Side(u64, usize, f32, f32),
+}
+
+/// A coordinate on the grid, or on whole units with snapping off.
+fn snap_to(cx: &Cx, x: f32) -> f32 {
+    let g = if cx.view.snap { cx.view.grid.max(1.0) } else { 1.0 };
+    (x / g).round() * g
 }
 
 fn snap_off(cx: &Cx, h: f32, v: f32) -> (f32, f32) {

@@ -83,12 +83,15 @@ def build(ed):
         time.sleep(0.5)
         if ed.rect('build:go') != a:
             continue
+        t_go = time.time()
         ed.click('build:go', frames=10)
         t0 = time.time()
         while time.time() - t0 < 5 and not ed.call(cmd='compile', op='status').get('job'):
             time.sleep(0.3)
         if ed.call(cmd='compile', op='status').get('job'):
             break
+    # the floor search runs in the build's own thread: the job is there as soon as the click is
+    check(time.time() - t_go < 3, f'the build window shows the job at once: {time.time() - t_go:.1f} s after the click')
     t0, job = time.time(), {}
     while time.time() - t0 < 900:
         job = ed.call(cmd='compile', op='status').get('job') or {}
@@ -101,6 +104,25 @@ def build(ed):
     check(job.get('exit') == 0 and not job.get('error'), f'draft build finished: exit {job.get("exit")}, error {job.get("error")}')
     said = [l for l in nmlib.log_text().splitlines() if 'дно карты для сборки' in l]
     check(any('Lowered' in l for l in said), f'the build lowered the floor in its copy: {said[-1:]}')
+    return ((job.get('finished') or {}).get('out') or '').replace('\\', '/')
+
+
+def area_build(ed, box):
+    """An area build of the moat: the floor is lowered, then the area is cut from that copy."""
+    n = len([l for l in nmlib.log_text().splitlines() if 'дно карты для сборки' in l])
+    # the player starts inside the cut, beside the moat
+    r = ed.call(cmd='compile', op='start', mode='area', box=box, spawn=[0, -500, 100])
+    check(r.get('started'), f'area build started: {r}')
+    t0, job = time.time(), {}
+    while time.time() - t0 < 600:
+        job = ed.call(cmd='compile', op='status').get('job') or {}
+        if job and not job.get('running', True):
+            break
+        time.sleep(1)
+    a = job.get('area') or {}
+    check(job.get('exit') == 0 and a.get('brushes', 0) > 0, f'area build finished: exit {job.get("exit")}, cut {a}, error {job.get("error")}')
+    said = [l for l in nmlib.log_text().splitlines() if 'дно карты для сборки' in l][n:]
+    check(any('Lowered' in l for l in said), f'the area build lowered the floor too: {said}')
     return ((job.get('finished') or {}).get('out') or '').replace('\\', '/')
 
 
@@ -164,7 +186,7 @@ ed = Ed(tag, QUIET, scale=scale)
 Ed.check = lambda self, c, m: check(c, m)
 L = Lesson.__new__(Lesson)
 L.e, L.id, L.cam, L.notes = ed, 'castle', None, []
-path = None
+path, aout = None, None
 try:
     # the moat at (0, -850) in the middle of the view, clear of the lesson card at the bottom
     L.start([0, -1700, 800], [43, 90])
@@ -203,6 +225,13 @@ try:
         time.sleep(0.3)
     saved = open(path, 'rb').read()
     out = build(ed)
+    made_boxes = solid_boxes(saved.decode('utf-8', 'replace'), made)
+    if made_boxes:
+        # the area build publishes under the same name and logs: the full one is proved first
+        proof(out, floor, around(made_boxes, 0))
+        out = None
+        lo, hi = around(made_boxes, 512)
+        aout = area_build(ed, [lo[0], lo[1], -1024, hi[0], hi[1], 1024])
 finally:
     ed.stop()
 
@@ -211,5 +240,9 @@ check(shell_floor(saved.decode('utf-8', 'replace')) == floor, 'the saved map kee
 moat = solid_boxes(saved.decode('utf-8', 'replace'), made)
 check(len(moat) == len(made) > 0, f'the new water is in the saved map: {len(moat)} of {made}')
 if moat:
-    proof(out, floor, around(moat, 0))
+    if out:
+        proof(out, floor, around(moat, 0))
+    if aout:
+        print('area build:')
+        proof(aout, floor, around(moat, 0))
 end()

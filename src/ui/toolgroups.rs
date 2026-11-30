@@ -130,7 +130,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
     tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
-    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, "roof"),
+    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
@@ -277,23 +277,40 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     };
     let h = tile.height().clamp(30.0, 50.0);
     let w: f32 = if h < 44.0 { 40.0 } else { 70.0 };
+    let px = if h < 44.0 { 10.5 } else { 11.5 };
+    // a long caption («Новый рельеф») widens its tile instead of running into the next one
+    let tile_w = |label: &str| if h < 38.0 { w } else { w.max(ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x) + 14.0) };
+    // egui squeezes tiles to the room left on screen and their captions then run together: what does not
+    // fit goes behind «…» instead (a large interface on a small window)
+    let room = theme::work_rect().right() - strip.right() - 16.0;
+    let (mut front, mut back) = (front, back);
+    let held_id = holding(tool, mode).map(|h| h.id);
+    loop {
+        let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
+        let more = if !back.is_empty() && !g.more { w + 2.0 } else { 0.0 };
+        let total: f32 = shown.iter().map(|d| tile_w(d.label) + 2.0).sum::<f32>() + more + 8.0;
+        // with «…» open everything is shown, on two lines if need be
+        if g.more || total <= room || front.len() <= 1 {
+            break;
+        }
+        let Some(i) = front.iter().rposition(|d| Some(d.id) != held_id) else { break };
+        back.insert(0, front.remove(i));
+    }
     let r = egui::Area::new(egui::Id::new("tool_group_row"))
         .order(egui::Order::Middle)
         .fixed_pos(egui::pos2(strip.right() + 4.0, tile.top()))
         .constrain_to(theme::work_rect())
         .show(ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.set_max_width(room);
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
                     let held = holding(tool, mode).map(|h| h.id);
                     for d in shown {
                         let on = held == Some(d.id);
                         let tip = format!("{}\n{}", cmds::tip(d.cmd, st), d.hint);
-                        // a long caption («Новый рельеф») widens its tile instead of running into the next one
-                        let px = if h < 44.0 { 10.5 } else { 11.5 };
-                        let text_w = if h < 38.0 { 0.0 } else { ui.painter().layout_no_wrap(d.label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x + 14.0 };
-                        let clicked = ui.allocate_ui(egui::vec2(w.max(text_w), h),|ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
+                        let clicked = ui.allocate_ui(egui::vec2(tile_w(d.label), h),|ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
                         if clicked {
                             run.push(d.cmd);
                             g.mode_req = d.mode;

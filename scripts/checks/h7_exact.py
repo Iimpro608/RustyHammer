@@ -5,6 +5,7 @@ usage: h7_exact.py [scale]"""
 import shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h7_' + scale.replace('.', '')
@@ -77,6 +78,7 @@ try:
     ctrl('z')
     ctrl('z')
     check(any(x[k] == [0, 0] for x in walls()), f'two undos put it back: {[(x["a"], x["b"]) for x in walls()]}')
+    stands(ed, check, 'at the end')
 finally:
     ed.stop()
 print('FAILS', len(FAILS))

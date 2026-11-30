@@ -399,6 +399,11 @@ pub struct Stroke {
 const PASS: f64 = 72.0 / 35.0;
 /// Raise and lower while the brush rests in one place: units per second at the centre per point of strength.
 const RATE: f64 = 1.6;
+/// «Красить» by the distance the brush travels: alpha (0..255) one pass moves the centre by, per point of
+/// strength. 35 takes it about two thirds of the way, so one quick stroke shows.
+const PAINT_PASS: f64 = 170.0 / 35.0;
+/// «Красить» by time: alpha per second at the centre per point of strength.
+const PAINT_RATE: f64 = 8.0;
 /// Holding the button without moving changes the centre by at most this much.
 const HOLD_CAP: f64 = 48.0;
 
@@ -543,7 +548,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let paint = brush == Brush::Paint;
     // a press held in one place stops changing the height after HOLD_CAP: one long click cannot make a spike
     let shaping = matches!(brush, Brush::Raise | Brush::Lower | Brush::Noise);
-    let (capped, amount) = {
+    let (capped, amount, tint) = {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
         let ds = st.prev.map_or(0.0, |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt());
@@ -552,6 +557,8 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         st.still = if ds > 0.5 { 0.0 } else { st.still + dt };
         let resting = st.still > 0.2;
         let amount = s * if resting { RATE * dt } else { PASS * ds / r };
+        // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
+        let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
         let moved = st.hold.is_none_or(|(at, _)| ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
         if moved {
             st.hold = Some((c, 0.0));
@@ -559,10 +566,10 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let (at, done) = st.hold.unwrap();
         let step = if shaping && resting { amount } else { 0.0 };
         if done >= HOLD_CAP && resting {
-            (true, amount)
+            (true, amount, tint)
         } else {
             st.hold = Some((at, done + step));
-            (false, amount)
+            (false, amount, tint)
         }
     };
     if capped && shaping {
@@ -683,7 +690,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 if paint {
                     let to = to.unwrap_or(0.0);
                     let a = p.alpha[k];
-                    let na = toward(a, to, s * 8.0 * dt * w);
+                    let na = toward(a, to, tint * w);
                     if (na - a).abs() > 1e-9 {
                         p.alpha[k] = na;
                         any = true;
@@ -747,6 +754,10 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     }
     world.resource_mut::<Stroke>().before = before;
     if touched.is_empty() {
+        if paint && ui.swatch.is_none() {
+            // without a swatch the stroke shows the second texture, and a fresh map is already all of it
+            world.resource_mut::<UiState>().terrain.wheel_said = Some(("Выберите цвет в палитре справа".into(), Instant::now()));
+        }
         return;
     }
     write(world, &touched);

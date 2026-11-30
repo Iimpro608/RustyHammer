@@ -489,3 +489,13 @@ Each was reproduced first; each check fails on the code before the fix.
   (green patch, raised, one click at its edge): 2 squares take the rock blend, outside the circle 0.2/255 in the
   file and 0 changed screen cells at 1.0 and 1.5. A square on the rock blend shows its own grass, about 4/255
   apart along its border on screen. B6-14 was already marked fixed in batch 8.
+- «Красить» for a newcomer (wf-ux): paint moved only by time (8 × strength alpha/s), so a quick stroke moved the
+  blend ~26–85 of 255 and did not show. Now each frame takes the larger of the time rate and a by-distance rate
+  (one pass moves the centre 170 at strength 35). With no swatch on a fresh Grass map (already all second
+  texture) a stroke that changes nothing says «Выберите цвет в палитре справа» next to the cursor. `tpv.py`:
+  without the change 85 of 255, silent; now 239, screen colour difference 106 at 1.0 and 107 at 1.5, the words
+  shown. t5p, tap OK. Note for checks: input and the circle are in window points, shots in pixels (×scale).
+- Barrels in tp4_10_side_after.png lean because the port `place` stood them on «Шум» ground; follow_ground
+  only moves things up or down.
+- Next: wf-merge asks to rerun tnm on integration (look_down «no ground under 862,456») and hand the fix for batch
+  13 — not started. wf-light: «Рельеф (браш N)» in src/ui/explain.rs is not my line; to forward to its owner.

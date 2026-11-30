@@ -1,8 +1,25 @@
 """Review #11, the recorder: while one process records owner edits, a second `edits.py save` waits for it and
 then records on top, instead of both reading one snapshot. Sandbox paths only."""
 import os, subprocess, sys, time
-sys.path.insert(0, os.path.dirname(__file__))
-from sb8lib import *
+
+# copied alone into the run folder by run_checks.py, so it cannot import sb8lib
+SB = 'C:/rh_sandbox'
+W = os.environ.get('SB8_DIR') or SB + '/sb8'
+FAILS = []
+
+
+def check(c, msg):
+    print(('ok   ' if c else 'FAIL ') + msg, flush=True)
+    if not c:
+        FAILS.append(msg)
+
+
+def env():
+    e = dict(os.environ)
+    e.update({'WF_EDIT_BASE': W + '/base', 'WF_EDIT_DIR': W + '/edit', 'WF_OUT_DIR': W + '/out',
+              'WF_OWNER_EDITS': W + '/owner_edits.json', 'LOCALAPPDATA': W + '/lad', 'PYTHONIOENCODING': 'utf-8'})
+    return e
+
 
 TOOLS = r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools'
 PY = sys.executable
@@ -24,3 +41,4 @@ t0 = time.time()
 r = subprocess.run([PY, os.path.join(TOOLS, 'edits.py'), 'save'], env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
 check(r.returncode == 0 and time.time() - t0 < 30, 'a save with nobody else recording does not wait')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

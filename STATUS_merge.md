@@ -15,7 +15,7 @@
 - Batch 13 queue (merge in this order onto batch, then setup_checks.py, build, gate ≤15 min, publish):
   main 84295f1 (s6c16), newmap a794213 (on 9e67dde; build refusal reason, Esc, start layout at 1.5; supersedes 5bd30e0/ef92037/86bd23f; also newmap_builddialog, newmap_startlayout; gate: newmap_nogame, newmap_install,
   newmap_reopenbuild), world 0d8a2e4 (incl. 6eba61e, 8b1665e; tidy() deletes passed sandboxes — check a second run),
-  assets c44da18 (+ any newer: addon_out reword), terrain d64ea6c (gate: tpa, tpn), opt branch head (60974dc: optnav,
+  assets c44da18 (+ any newer: addon_out reword), terrain d64ea6c (gate: tpa, tpn), opt ea77a31 (on 9e67dde; model.rs/scene.rs card_share, opt_wf_use.py; incl. 60974dc: optnav,
   opt_lod_tree needs uv numpy+pillow; recheck opt_plain/opt_heavy). Expected later: house (h8_face 24 px, steep site),
   wf-crash (crash-copy P1 for app — may interrupt a full set).
 - Before batch 13 gate: switch my rig ux_run.ps1 to `python checks\ownport.py start --err … --out … -- exe …` (GPU slot;
@@ -23,7 +23,7 @@
   sandbox subfolders.
 - Then: full set on batch 13 to the END at 1.0 and 1.5 (lead's order), prune sbmerge per the disk rule (passed checks'
   out/ and exe copies go, shots/logs/keep_crash stay).
-- Python patches outside git: still pending, unchanged (save_speed hcommon/regen, opt pack/buildmodes, pipeline content).## Batch 12 — published 20261130-133614-e47f885 (2026-11-30 13:36), current
+- Python patches outside git: pipeline_project_content.patch is now P1 (wf-opt: WF «Поставить на карту» models not found by vbsp, 366 props dropped); apply it first with proof, then `opt_wf_use.py after 1.0` on sbwfuse must go green. Others still pending, unchanged (save_speed hcommon/regen, opt pack/buildmodes, pipeline content).## Batch 12 — published 20261130-133614-e47f885 (2026-11-30 13:36), current
 On batch 11: main e60b04b (s6c15), house 019e88a (fence on slopes), world 57a8c3f (daylight switch, world_walk),
 newmap d6afb1d (P1: build in a private work folder, BSP published by rename), assets d8870a1 (P1 addon_models, workshop packing).
 - Hand merge plainbuild.rs newmap × assets: newmap's build() in <out>/.rh_build/<id> kept; addon models unpack into

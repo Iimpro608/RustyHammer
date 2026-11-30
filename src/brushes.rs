@@ -169,7 +169,22 @@ pub struct BrushSel {
     /// says so while they stay selected.
     pub released: Option<(BTreeSet<u64>, usize)>,
     last_click: Option<(Instant, u64)>,
+    /// The brush «Вычесть» cuts out of the others: the one picked last, or the one «Поменять» chose.
+    pub cutter: Option<u64>,
     drag: Option<(Transform, Vec<(Entity, Transform)>)>,
+}
+
+impl BrushSel {
+    /// What «Вычесть» would cut out: the chosen brush, else the smallest one selected.
+    pub fn cutter(&self, b: &Brushes) -> Option<u64> {
+        if self.ids.len() < 2 {
+            return None;
+        }
+        self.cutter.filter(|c| self.ids.contains(c)).or_else(|| {
+            let vol = |id: &u64| b.info.get(id).map_or(f64::MAX, |i| (0..3).map(|k| i.geo.hi[k] - i.geo.lo[k]).product::<f64>());
+            self.ids.iter().copied().min_by(|x, y| vol(x).total_cmp(&vol(y)))
+        })
+    }
 }
 
 /// What the interface shows about brushes; rebuilt when they change.
@@ -200,6 +215,10 @@ pub struct BrushView {
     pub built: usize,
     /// Parts a hand edit just made plain, when the selection is still those brushes.
     pub released: usize,
+    /// What «Вычесть» would cut out, with two or more selected.
+    pub cutter: Option<u64>,
+    /// One brush with a level top: its height can be typed.
+    pub flat_top: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1187,15 +1206,15 @@ pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) 
 }
 
 fn refresh_boxes(world: &mut World) {
-    let v: Vec<([f32; 3], [f32; 3])> = {
+    let (v, ids): (Vec<([f32; 3], [f32; 3])>, Vec<u64>) = {
         let b = world.resource::<Brushes>();
         b.info
             .iter()
             .filter(|(id, i)| !i.geo.disp && !i.geo.tools && !b.hidden.contains(id) && i.geo.lo != i.geo.hi)
-            .map(|(_, i)| ([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32], [i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]))
-            .collect()
+            .map(|(id, i)| (([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32], [i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]), *id))
+            .unzip()
     };
-    world.insert_resource(crate::work::BrushBoxes(v));
+    world.insert_resource(crate::work::BrushBoxes(v, ids));
 }
 
 // ------------------------------------------------------------------------------------------ frame
@@ -1210,6 +1229,9 @@ fn update(world: &mut World) {
     };
     if world.resource::<Brushes>().off != off {
         world.resource_mut::<Brushes>().off = off;
+    }
+    if world.get_resource::<crate::work::BrushBoxes>().is_none_or(|b| b.1.is_empty()) && !world.resource::<Brushes>().info.is_empty() {
+        refresh_boxes(world);
     }
     // a point entity picked elsewhere ends the brush selection
     if !world.resource::<Selection>().ids.is_empty() && !world.resource::<BrushSel>().ids.is_empty() {
@@ -1307,6 +1329,11 @@ fn refresh_view(world: &mut World) {
     });
     let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
     v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
+    v.cutter = s.cutter(b);
+    if s.ids.len() == 1 {
+        let id = *s.ids.iter().next().unwrap();
+        v.flat_top = world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
+    }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
         v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
     }
@@ -1417,10 +1444,19 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
     }
     if v.count > 0 && v.count <= 400 {
         let c = Color::srgba(0.886, 0.69, 0.36, 0.35);
-        for (lo, hi) in &v.boxes {
+        // what «Вычесть» would cut out stands red, through walls too: it is often inside the other
+        let cut = Color::srgba(0.95, 0.25, 0.2, 1.0);
+        let cut_hidden = Color::srgba(0.95, 0.25, 0.2, 0.45);
+        for ((lo, hi), id) in v.boxes.iter().zip(&v.ids) {
             let a = Vec3::from_array(to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
             let b = Vec3::from_array(to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
-            g.cube(Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0))), c);
+            let tf = Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0)));
+            if v.cutter == Some(*id) {
+                g.cube(tf.with_scale(tf.scale + Vec3::splat(1.0)), cut);
+                over.cube(tf, cut_hidden);
+            } else {
+                g.cube(tf, c);
+            }
         }
     }
 }
@@ -1584,6 +1620,7 @@ fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach:
     if !add {
         s.ids.clear();
         s.name = None;
+        s.cutter = None;
     }
     s.ids.extend(ids);
     s.seed = seed;
@@ -1670,7 +1707,21 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 select(world, ids, r.add, Some(id), Some(reach));
             } else {
                 select(world, vec![id], r.add, Some(id), None);
+                world.resource_mut::<BrushSel>().cutter = Some(id);
             }
+            info(world)
+        }
+        "cutter_swap" => {
+            // the next selected brush becomes the one cut out
+            let next = {
+                let s = world.resource::<BrushSel>();
+                let cur = s.cutter(world.resource::<Brushes>());
+                let ids: Vec<u64> = s.ids.iter().copied().collect();
+                r.brush.filter(|b| s.ids.contains(b)).or_else(|| cur.and_then(|c| ids.iter().position(|i| *i == c)).map(|k| ids[(k + 1) % ids.len()]))
+            };
+            let Some(next) = next else { return Err("Вычесть: выберите два браша".into()) };
+            world.resource_mut::<BrushSel>().cutter = Some(next);
+            world.resource_mut::<Brushes>().rev += 1;
             info(world)
         }
         "clear" => {
@@ -1942,8 +1993,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         }
         "subtract" => {
             let sel: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
-            let last = world.resource::<BrushSel>().last_click.map(|c| c.1);
-            let Some(cutter) = r.brush.or(last).filter(|c| sel.contains(c)) else {
+            let chosen = world.resource::<BrushSel>().cutter(world.resource::<Brushes>());
+            let Some(cutter) = r.brush.or(chosen).filter(|c| sel.contains(c)) else {
                 return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
             };
             let targets: Vec<u64> = sel.iter().copied().filter(|id| *id != cutter).collect();
@@ -2345,6 +2396,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "split_next": v.split_next,
         "built": v.built,
         "released": v.released,
+        "cutter": v.cutter,
     }))
 }
 
@@ -2593,6 +2645,32 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.add_space(6.0);
     theme::section(ui, "Форма");
+    if let ([id], true) = (v.ids.as_slice(), v.count == 1) {
+        ui.horizontal(|ui| {
+            if v.flat_top {
+                ui.label(theme::dim("Высота"));
+                // the typed or dragged number is held until it is let go, then the top moves once
+                let hid = egui::Id::new(("brush_height", *id));
+                let cur = v.hi[2] - v.lo[2];
+                let mut h: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(cur);
+                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх браша встанет на эту высоту от низа; то же делает квадратик на верхней грани");
+                theme::mark(ui.ctx(), "brush:height", r.rect);
+                if r.drag_stopped() || r.lost_focus() {
+                    ui.data_mut(|d| d.remove::<f64>(hid));
+                    if (h - cur).abs() >= 0.5 {
+                        actions.push(Action::Brush(BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() }));
+                    }
+                } else if r.changed() || r.dragged() || r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(hid, h));
+                }
+            }
+            let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
+            theme::mark(ui.ctx(), "brush:slope", b.rect);
+            if b.clicked() {
+                actions.tool_req = Some(crate::actions::ToolReq::Slope);
+            }
+        });
+    }
     let tid = egui::Id::new("brush_hollow_t");
     let mut t: f64 = ui.data_mut(|d| d.get_temp(tid)).unwrap_or(HOLLOW_DEFAULT);
     ui.horizontal(|ui| {
@@ -2632,11 +2710,20 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if b.clicked() {
             actions.push(req("merge"));
         }
-        let b = ui.button("Вычесть").on_hover_text("Браш, выбранный последним, вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
-        theme::mark(ui.ctx(), "brush:subtract", b.rect);
-        if b.clicked() {
-            actions.push(req("subtract"));
-        }
+        ui.horizontal(|ui| {
+            let b = ui.button("Вычесть").on_hover_text("Красный браш вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
+            theme::mark(ui.ctx(), "brush:subtract", b.rect);
+            if b.clicked() {
+                actions.push(req("subtract"));
+            }
+            let b = ui.button("Поменять").on_hover_text("Вырезать другой из выбранных брашей");
+            theme::mark(ui.ctx(), "brush:cutter_swap", b.rect);
+            if b.clicked() {
+                actions.push(req("cutter_swap"));
+            }
+        });
+        let r = ui.label(egui::RichText::new("красный вырежется из остальных").color(egui::Color32::from_rgb(232, 90, 70)));
+        theme::mark(ui.ctx(), "brush:cutter_note", r.rect);
     }
     ui.add_space(6.0);
     theme::section(ui, "Своё имя");

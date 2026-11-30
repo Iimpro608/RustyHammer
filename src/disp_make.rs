@@ -217,6 +217,69 @@ fn dispinfo(start: V3, normal: V3, power: u32, depth: usize, nl: &str, dist: Opt
     s
 }
 
+/// The `alphas` rows of the solid's displacement replaced by `rows` (0 shows $basetexture, 255 $basetexture2).
+pub(crate) fn set_alpha_rows(text: &str, rows: &[Vec<f64>]) -> String {
+    let nl = nl_of(text);
+    let mut out: Vec<String> = Vec::new();
+    let mut state = 0;
+    for line in text.split(nl) {
+        let s = line.trim();
+        match state {
+            0 if s == "alphas" => state = 1,
+            1 if s == "{" => state = 2,
+            2 if s == "}" => state = 3,
+            2 => {
+                if let Some(r) = s.strip_prefix("\"row").and_then(|r| r.split('"').next()).and_then(|r| r.parse::<usize>().ok()) {
+                    if let Some(row) = rows.get(r) {
+                        let ind = &line[..line.len() - line.trim_start().len()];
+                        let v: Vec<String> = row.iter().map(|a| num(a.clamp(0.0, 255.0))).collect();
+                        out.push(format!("{ind}\"row{r}\" \"{}\"", v.join(" ")));
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push(line.to_string());
+    }
+    out.join(nl)
+}
+
+/// Every alpha of the solid's displacement set to `a`.
+pub(crate) fn set_alphas(text: &str, a: f64) -> String {
+    let n = text.lines().find_map(|l| l.trim().strip_prefix("\"power\" \"").and_then(|p| p.trim_end_matches('"').parse::<u32>().ok())).map_or(0, |p| (1usize << p) + 1);
+    set_alpha_rows(text, &vec![vec![a; n]; n])
+}
+
+/// The alpha most of the solid's displacement vertices carry.
+pub(crate) fn main_alpha(text: &str) -> Option<f64> {
+    let mut seen = false;
+    let mut count: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+    let mut inside = false;
+    for l in text.lines() {
+        let s = l.trim();
+        if s == "alphas" {
+            seen = true;
+            continue;
+        }
+        if seen && s == "{" {
+            inside = true;
+            continue;
+        }
+        if inside && s == "}" {
+            break;
+        }
+        if inside {
+            if let Some(v) = s.split('"').nth(3) {
+                for x in v.split_whitespace().filter_map(|t| t.parse::<f64>().ok()) {
+                    *count.entry(x.round() as i64).or_default() += 1;
+                }
+            }
+        }
+    }
+    count.into_iter().max_by_key(|(_, c)| *c).map(|(a, _)| a as f64)
+}
+
 /// The face polygon and normal of side `side`.
 fn face(text: &str, side: usize) -> Option<(Vec<V3>, V3)> {
     let solid = crate::brushedit::parse(text)?;

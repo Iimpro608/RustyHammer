@@ -78,6 +78,10 @@ pub struct Settings {
     pub problems_ignored_kinds: Vec<String>,
     /// Single things whose problems are not counted, as "id:kind".
     pub problems_ignored: Vec<String>,
+    /// Maps open in the even editor light instead of their own night and weather. Never written into a map.
+    pub daylight: bool,
+    /// The note about editing a dark map in even light was read.
+    pub daylight_hint_seen: bool,
 }
 
 impl Default for Settings {
@@ -119,6 +123,8 @@ impl Default for Settings {
             layers_pinned: false,
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),
+            daylight: false,
+            daylight_hint_seen: false,
         }
     }
 }

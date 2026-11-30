@@ -64,8 +64,13 @@ try:
         return all((t['origin'][0] - o[0]) ** 2 + (t['origin'][1] - o[1]) ** 2 > 700 ** 2 for t in trees)
     r = next(q for q in sorted(rocks, key=lambda q: -(q['box'][1][2] - q['box'][0][2])) if lonely(q))
     b = r['box']
-    u = aim([(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2, b[1][2] - 4], dist=500, pitch=70)
-    check(u.get('hover') and 'камень' in u['hover'][0] and u.get('surface_label') is False, f'rock model: hover {u.get("hover")}, surface {u.get("surface")}')
+    # a cluster of stones has ground between them in the middle of its box: aim at points across the top
+    # until the cursor is on stone, the way a hand would
+    for fx, fy in [(0.5, 0.5), (0.35, 0.5), (0.65, 0.5), (0.5, 0.35), (0.5, 0.65), (0.3, 0.3), (0.7, 0.7), (0.3, 0.7), (0.7, 0.3)]:
+        u = aim([b[0][0] + (b[1][0] - b[0][0]) * fx, b[0][1] + (b[1][1] - b[0][1]) * fy, b[1][2] - 4], dist=500, pitch=70)
+        if u.get('hover'):
+            break
+    check(u.get('hover') and 'камень' in u['hover'][0] and u.get('surface_label') is False, f'rock model: hover {u.get("hover")}, surface label {u.get("surface_label")}')
     print(e.shot('rock'))
 
     # water

@@ -133,7 +133,20 @@ pub fn add(app: &mut App) {
     if std::env::var("WF_GPU_TIMES").is_ok_and(|v| v == "1") {
         app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
     }
-    app.init_resource::<Perf>().add_systems(First, sample).add_systems(Last, speed_line);
+    app.init_resource::<Perf>().init_resource::<WinState>().add_systems(First, (sample, win_state)).add_systems(Last, speed_line);
+}
+
+/// Whether the system reports the window covered or minimised: then it paces frames down to a few a second,
+/// and frame times say nothing about the editor's own speed.
+#[derive(Resource, Default)]
+pub struct WinState {
+    pub occluded: bool,
+}
+
+fn win_state(mut ev: MessageReader<bevy::window::WindowOccluded>, mut s: ResMut<WinState>) {
+    for e in ev.read() {
+        s.occluded = e.occluded;
+    }
 }
 
 static LINE: std::sync::Mutex<(Option<Instant>, String)> = std::sync::Mutex::new((None, String::new()));

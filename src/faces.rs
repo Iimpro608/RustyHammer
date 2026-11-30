@@ -515,8 +515,11 @@ fn refresh_now(world: &mut World) {
         let s = world.resource::<FaceSel>();
         (s.rev, s.hover)
     };
-    let brushes = world.get_resource::<brushes::BrushSel>().map_or(0, |b| b.ids.len());
-    if world.resource::<FaceView>().seen == (rev, srev, hover, brushes) {
+    let picked: Vec<u64> = world.get_resource::<brushes::BrushSel>().map(|b| b.ids.iter().copied().collect()).unwrap_or_default();
+    let brushes = picked.len();
+    // which brushes, not only how many: another pick of the same count has other materials
+    let key = picked.iter().fold(brushes, |h, id| h.wrapping_mul(1_000_003).wrapping_add(*id as usize));
+    if world.resource::<FaceView>().seen == (rev, srev, hover, key) {
         return;
     }
     // faces of brushes that are gone drop out
@@ -525,7 +528,7 @@ fn refresh_now(world: &mut World) {
         world.resource::<FaceSel>().faces.iter().copied().filter(|(id, _)| ed.doc.solid(*id).is_some()).collect()
     };
     world.resource_mut::<FaceSel>().faces = alive.clone();
-    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, brushes), eyedrop: world.resource::<FaceSel>().eyedrop, ..default() };
+    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, key), eyedrop: world.resource::<FaceSel>().eyedrop, ..default() };
     v.map_mats = world.resource::<FaceView>().map_mats.clone();
     if v.map_mats.is_empty() {
         if let Some(b) = world.get_resource::<Brushes>() {
@@ -547,6 +550,18 @@ fn refresh_now(world: &mut World) {
             }
             if let Some((poly, _)) = face_poly(text, *s) {
                 v.polys.push(to_bevy_poly(&poly));
+            }
+        }
+        // no face picked: the card speaks of all sides of the selected brushes
+        if alive.is_empty() {
+            for id in &picked {
+                let Some(text) = ed.doc.solid(*id) else { continue };
+                for kv in brushedit::side_kvs(text) {
+                    let m = crate::vfs::normalize(get(&kv, "material").unwrap_or(""));
+                    if !m.starts_with("tools/") {
+                        mats.insert(m);
+                    }
+                }
             }
         }
         if let Some((id, s)) = hover {
@@ -771,8 +786,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
         }
         ui.vertical(|ui| {
             let name = match (&v.material, v.count) {
-                (_, 0) if v.brushes > 0 => format!("браши: {}", v.brushes),
-                (_, 0) => "—".to_string(),
+                (_, 0) if v.brushes == 0 => "—".to_string(),
                 (Some(m), _) => m.clone(),
                 (None, _) => "разные материалы".into(),
             };

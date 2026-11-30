@@ -133,6 +133,11 @@ fn read_params(ed: &Editor, game: bool) -> NightParams {
     NightParams { ray, moon, ambient, fog }
 }
 
+/// The map sets its own light or fog, so the flat view has something of the map's to show.
+pub fn has_weather(ed: &Editor) -> bool {
+    ed.doc.points().any(|(_, e)| e.class().eq_ignore_ascii_case("light_environment") || e.class().eq_ignore_ascii_case("env_fog_controller"))
+}
+
 fn lin(c: f32) -> f32 {
     (c / 255.0).clamp(0.0, 1.0).powf(2.2)
 }
@@ -151,6 +156,17 @@ pub fn set_choice(world: &mut World, night: Option<bool>, sky: Option<bool>) -> 
     }
     sync(world);
     Ok(world.resource::<EnvState>().info.clone())
+}
+
+/// The flat view's moon, fog and sky on; the game-light views show them anyway.
+pub fn show_weather(world: &mut World) {
+    let mut st = world.resource_mut::<EnvState>();
+    if !st.game && !(st.night && st.sky) {
+        st.night = true;
+        st.sky = true;
+        drop(st);
+        sync(world);
+    }
 }
 
 fn want(world: &mut World) -> View {
@@ -178,15 +194,21 @@ fn want(world: &mut World) -> View {
 /// Brings moon, ambient, fog, clear colour and sky in line with the inputs; does nothing when they
 /// have not changed since the last call.
 pub fn sync(world: &mut World) {
-    let v = want(world);
+    let mut v = want(world);
     if world.resource::<EnvState>().applied == Some(v) {
         return;
     }
     let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
     if map_changed {
+        // a freshly opened map shows its own weather at once, unless this person edits in even light
+        let daylight = world.get_resource::<crate::settings::Settings>().is_some_and(|s| s.daylight);
+        let weather = v.map.is_some() && !daylight && world.get_resource::<Editor>().is_some_and(has_weather);
         let mut st = world.resource_mut::<EnvState>();
         st.sky_image = None;
         st.sky_error = None;
+        st.night = weather;
+        st.sky = weather;
+        v = want(world);
     }
     world.resource_mut::<EnvState>().game = v.game;
     let params = if v.moon { world.get_resource::<Editor>().map(|ed| read_params(ed, v.game)) } else { None };

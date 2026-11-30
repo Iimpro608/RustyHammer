@@ -4,7 +4,7 @@ camera with both ticked: the map is cut to a box sealed with sky, built, copied 
 folder here, WF_INSTALL_DIR) and the game start stops at the dry run (WF_LAUNCH_DRY). «Полная» ticked into the game
 only, then the «Открыть в игре» button of the finished build. Nothing reaches the real game folder.
 Usage: newmap_buildmodes.py [scale]. Exits nonzero on any failure."""
-import os, shutil, sys, time
+import os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import *  # noqa: F401,F403
@@ -72,7 +72,8 @@ try:
     e.wait_loaded()
     name = os.path.splitext(os.path.basename(e.app()['map']))[0]
     no_tour(e)
-    e.call(cmd='camera', pos=[300, -200, 200], ang=[20, 90])
+    # high over the flat ground (z 0): the box around the camera alone would not reach it
+    e.call(cmd='camera', pos=[300, -200, 1400], ang=[20, 90])
     e.settle(6)
 
     plan = dialog(e)
@@ -104,11 +105,14 @@ try:
     check(os.path.isfile(out) and open(out, 'rb').read() == open(inst, 'rb').read(), 'the copy is the built map')
     check((job.get('launched') or '').startswith('не запускалось (проверка)'), f'game start stopped at the dry run: {job.get("launched")}')
     a = job.get('area') or {}
-    check(a.get('spawn') and abs(a['spawn'][0] - 300) < 1 and abs(a['spawn'][1] + 200) < 1, f'spawn at the camera: {a.get("spawn")}')
+    sp = a.get('spawn') or [0, 0, 9999]
+    check(abs(sp[0] - 300) < 1 and abs(sp[1] + 200) < 1 and 0 <= sp[2] <= 40, f'spawn on the ground under the camera: {sp}')
+    check(a['box'][2] < 0, f'the box reaches down to the ground: {a["box"]}')
     check(0 < (a.get('brushes') or 0) < 64 + 6, f'only the squares in the box: {a.get("brushes")}')
     b = B.read(out)
     print('bsp:', {k: v for k, v in b.items() if k != 'classes'})
     check(b['classes'].count('info_player_start') == 1, 'one spawn')
+    check(all(abs(x - y) < 1 for x, y in zip(b['spawn_origin'], sp)), f'the spawn in the BSP stands there: {b["spawn_origin"]}')
     check(b['sky_faces'] >= 6 and b['dispinfo'] > 0 and b['lighting_ldr'] > 0, f'sealed with sky, ground, light: {b["sky_faces"]} {b["dispinfo"]} {b["lighting_ldr"]}')
     vlog = open(os.path.dirname(out) + '/vbsp.log', encoding='latin1').read()
     check('leaked' not in vlog.lower(), 'area: no leak')
@@ -119,10 +123,32 @@ try:
     st = e.call(cmd='compile', op='status')
     check(st['install'] is False and st['launch'] is False, 'into the game is off again for the next build')
     check(plan.get('install_exists') is True, 'the dialog knows a map lies there already')
+    check(st.get('job_window') is False, 'the window of the last build closed when the dialog opened again')
     e.click('build:mode:full')
     e.click('build:install', frames=4)
+    e.click('build:gentle', frames=4)
+    check(e.call(cmd='compile', op='status')['gentle'] is True, '«Щадящий режим» ticked')
     print(e.shot('dialog_full'))
     e.click('build:go', frames=8)
+    # the compilers of this build, seen while they run: idle priority (4) and a quarter of the cores
+    want = str(max(2, (os.cpu_count() or 8) // 4))
+    seen = {}
+    t0 = time.time()
+    while time.time() - t0 < 900:
+        r = subprocess.run(['powershell', '-NoProfile', '-Command',
+                            "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(vbsp|vvis|vrad)' } | ForEach-Object { \"$($_.Name)|$($_.Priority)|$($_.CommandLine)\" }"],
+                           capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            name, prio, cmdline = (line.split('|', 2) + ['', ''])[:3]
+            if (W + '/out').replace('/', '\\').lower() in cmdline.replace('/', '\\').lower():
+                seen[name.split('.')[0].lower().rstrip('+')] = (prio, cmdline)
+        job = e.call(cmd='compile', op='status')['job']
+        if job and not job['running']:
+            break
+        time.sleep(0.3)
+    print('gentle compilers seen:', {k: (v[0], v[1][-120:]) for k, v in seen.items()}, flush=True)
+    check(seen and all(p == '4' and f'-threads {want} ' in c for p, c in seen.values()),
+          f'gentle: compilers at idle priority with -threads {want}: {[(k, v[0]) for k, v in seen.items()]}')
     job = wait_job(e)
     check(job['exit'] == 0 and not job['error'] and not job.get('launched'), f'full build, not opened: exit {job["exit"]} {job.get("launched")}')
     b = B.read(job['finished']['out'])

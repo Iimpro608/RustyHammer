@@ -84,7 +84,7 @@ pub struct BrowserUi {
     pub tag_edit: Option<String>,
     pub name_buf: String,
     cat_key: Option<(String, String, bool, Vec<String>, u64)>,
-    cat_rows: Vec<String>,
+    pub(crate) cat_rows: Vec<String>,
     counts: HashMap<String, usize>,
     map_key: Option<(u64, usize, u64)>,
     map_groups: Vec<MapGroup>,
@@ -425,12 +425,20 @@ pub fn panel(
             });
         }
         LoadState::Ready => {
-            if let Some(e) = cat.export_error.clone() {
+            // where the models come from, in one line; a failed packs export is said here with its «Повторить»
+            if u.browser.source == Source::Catalog || cat.export_error.is_some() {
+                let line = cat.sources().iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(" · ");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::dim("Только стандартные модели игры")).on_hover_text("Модели пакетов не собраны: ".to_string() + &crate::catalog::failure_text(&e));
-                    let r = ui.small_button("Повторить").on_hover_text("Собрать каталог пакетов ещё раз");
-                    theme::mark(ui.ctx(), "browser:retry", r.rect);
-                    retry = r.clicked();
+                    let r = ui
+                        .label(theme::faint(format!("Откуда модели: {line}")))
+                        .on_hover_text("Всё это уже можно ставить на карту, ничего не загружая.\nПакеты проекта — подключённые к проекту папки и mount.cfg.\nАддоны и мастерская — garrysmod/addons и подписки мастерской Steam.\nСтандартные игры — модели Garry's Mod и Half-Life 2, есть у всех.\nСвои — файлы, добавленные во вкладке «Ресурсы».");
+                    theme::mark(ui.ctx(), "browser:sources", r.rect);
+                    if let Some(e) = cat.export_error.clone() {
+                        ui.label(theme::dim("· пакеты проекта не собраны")).on_hover_text(crate::catalog::failure_text(&e));
+                        let r = ui.small_button("Повторить").on_hover_text("Собрать каталог пакетов ещё раз");
+                        theme::mark(ui.ctx(), "browser:retry", r.rect);
+                        retry = r.clicked();
+                    }
                 });
             }
         }

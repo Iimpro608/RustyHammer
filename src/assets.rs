@@ -40,7 +40,8 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
         Mode::Mask(r) => (AlphaMode::Mask(r), r),
         // negative: the depth and shadow passes cut at this alpha, the colour pass blends
         Mode::Blend => (AlphaMode::Blend, -0.5),
-        Mode::Add => (AlphaMode::Add, 0.0),
+        // Bevy blends Add as premultiplied alpha: the shader must zero alpha (wf.wgsl reads this mark)
+        Mode::Add => (AlphaMode::Add, -2.0),
     };
     // VMT colours are gamma-space; the shader works in linear light
     let lin = |c: f32| c.max(0.0).powf(2.2);

@@ -1,13 +1,66 @@
 {
   "id": "nature",
   "title": "Сцена на природе",
-  "about": "Лепить, размыть, красить, пруд, заселить поляну, погода в «Мире»",
-  "minutes": 20,
-  "picture": "nature",
-  "map": {
-    "size": "small",
-    "ground": "grass",
-    "time": "day"
-  },
-  "steps": []
+  "about": "Холм и пруд, мягкие склоны, краска земли, деревья и туманное утро",
+  "minutes": 15,
+  "picture": "tool_scatter",
+  "map": { "size": "small", "ground": "grass", "time": "day" },
+  "steps": [
+    {
+      "say": "Откройте «Земля» — плитка слева.",
+      "point": ["group:ground"],
+      "done": { "group": "ground" }
+    },
+    {
+      "say": "Возьмите «Лепить».",
+      "point": ["tool:Лепить"],
+      "done": { "row": "tool.terrain" }
+    },
+    {
+      "say": "Кисть «Поднять» уже выбрана. Ведите по земле с зажатой кнопкой — вырастет холм.",
+      "point": ["terrain:brush:raise", "view"],
+      "done": { "label": "Рельеф", "n": 1 }
+    },
+    {
+      "say": "На карточке справа выберите «Штамп», потом «Яма», и щёлкните рядом с холмом — будет место для пруда.",
+      "point": ["terrain:stamp:pit", "terrain:brush:stamp"],
+      "done": { "label": "Штамп", "n": 1 }
+    },
+    {
+      "say": "Кисть «Размыть»: проведите по краям холма и ямы — склоны станут мягче.",
+      "point": ["terrain:brush:blur"],
+      "done": { "brush": "blur", "label": "Рельеф", "n": 2 }
+    },
+    {
+      "say": "Возьмите «Вода» в ряду «Земля» и протяните прямоугольник поверх ямы.",
+      "point": ["tool:Вода", "group:ground"],
+      "done": { "label": "Создать воду", "n": 1 }
+    },
+    {
+      "say": "«Красить»: проведите по склону холма — земля возьмёт второй слой.",
+      "point": ["tool:Красить", "group:ground"],
+      "done": { "brush": "paint", "label": "Рельеф", "n": 3 }
+    },
+    {
+      "say": "Откройте «Вещи», возьмите «Растения», набор «Лес», и проведите кистью вокруг холма.",
+      "point": ["foliage:preset:forest", "tool:Растения", "group:things"],
+      "done": { "label": "Растения", "n": 1 }
+    },
+    {
+      "say": "Откройте «Свет» → «Мир» и выберите «Туманное утро».",
+      "point": ["world:preset:misty_morning", "tool:Мир", "group:light"],
+      "done": { "label": "Мир: туманное утро", "n": 1 },
+      "show": [{ "cmd": "world", "op": "preset", "preset": "misty_morning" }]
+    },
+    {
+      "say": "Сохраните карту — Ctrl+S или «Сохранить» слева.",
+      "point": ["tool:Сохранить"],
+      "done": { "saved": true }
+    },
+    {
+      "say": "«Собрать» → «Черновик» → «Собрать»: карта соберётся, и её можно открыть в игре.",
+      "point": ["tool:Собрать", "build:mode:draft", "build:go"],
+      "done": { "built": true }
+    }
+  ]
 }

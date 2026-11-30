@@ -3,7 +3,7 @@
   "title": "Дом с комнатами, улица и дорога к нему",
   "about": "Две комнаты, дверь и окна, крыша, лестница, ограда, вещи и свет, деревья вокруг",
   "minutes": 15,
-  "picture": "house",
+  "picture": "build_room",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "steps": [
     {

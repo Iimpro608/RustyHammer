@@ -539,6 +539,10 @@ pub struct LoadArgs {
 const SKIP_BRUSH_CLASSES: &[&str] =
     &["func_areaportal", "func_areaportalwindow", "func_viscluster", "func_occluder", "func_ladder", "func_clip_vphysics"];
 
+/// Where the first view stands, best first: maps of other games and modes (DM, TTT, CS:S, TF2) often
+/// have no info_player_start at all.
+const SPAWN_CLASSES: &[&str] = &["info_player_start", "info_player_deathmatch", "info_player_terrorist", "info_player_counterterrorist", "info_player_teamspawn"];
+
 pub const IDENT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 pub fn is_prop_class(class: &str) -> bool {
@@ -609,15 +613,17 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         .map(|g| ([g.lo[0] as f32, g.lo[1] as f32, g.lo[2] as f32], [g.hi[0] as f32, g.hi[1] as f32, g.hi[2] as f32]))
         .collect();
 
-    let mut spawn = None;
+    // rank in SPAWN_CLASSES, origin, angles
+    let mut spawn: Option<(usize, [f32; 3], [f32; 3])> = None;
     let mut model_set: HashSet<String> = HashSet::new();
     let mut static_users: HashSet<String> = HashSet::new();
     for (_, e) in doc.points() {
         let class = e.class().to_ascii_lowercase();
-        if class == "info_player_start" && spawn.is_none() {
-            if let Some(o) = e.vec3("origin") {
-                let a = e.vec3("angles").unwrap_or([0.0; 3]);
-                spawn = Some((o, a));
+        if let Some(rank) = SPAWN_CLASSES.iter().position(|c| *c == class) {
+            if spawn.is_none_or(|s| rank < s.0) {
+                if let Some(o) = e.vec3("origin") {
+                    spawn = Some((rank, o, e.vec3("angles").unwrap_or([0.0; 3])));
+                }
             }
         }
         if let Some(m) = prop_model(e) {
@@ -745,7 +751,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     st.brushes_s = t.elapsed().as_secs_f32();
     log(p, format!("Блоки: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
 
-    let spawn = spawn.map(|(o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
+    let spawn = spawn.map(|(_, o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
     st.total_s = t0.elapsed().as_secs_f32();
     st.models_missing.sort();
     st.models_failed.sort();

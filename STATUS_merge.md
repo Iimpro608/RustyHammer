@@ -72,7 +72,11 @@ It needs an independent review first; the report goes to `tools/map-editor/CODEX
 - world 18ae88f (on top of 4c061b9, which is in integration): 976c906 («Мир» as the third right-panel tab, sky fog, moon disc,
   colour table picker) and beaa1a8 («Звуки места»: soundscape zones in 3D and the top view, with an additive listen.rs API).
   env.rs: keep both moon_short and the world fields. Checks: world_panel, world_sounds, ux_groups.
-- main: wf-rust's next merge hash was not delivered.
+- main fd13fa6 (on top of integration 133297e): «Блок», «Вершины» and «Резать» become tiles in the «Строить» row. A hand edit of an rh_part
+  drops the recipe and keeps the brushes as a plain func_detail in the same undo step. toolgroups.rs: keep one copy each of
+  tool.block, tool.vertex and tool.clip (light added them too).
+  Checks: reclock, s6c1, s6c3–s6c6 pass; s6c7 fails on the release notice only. run_checks.py takes the s6c* scripts from
+  scratchpad/<name>.py, so copy them there from the repo first.
 
 ## Rig notes (scratchpad/sbmerge)
 - `setup_checks.py` builds the check copies; run it without `| Select -Last 1` once, since an assert there leaves stale copies

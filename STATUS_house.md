@@ -289,6 +289,75 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - **All house checks now assert where parts stand**: `scripts/checks/onground.py` (`stands(ed, check, label)`) is called before saving in h1–h8. The earlier checks only asserted that parts appeared with the right count, kind and recipe fields; they started on a test map with no level set and never opened a second map, so neither fault could show.
 - New control ops for checks: `house op=ground_z` (the ground under points, built parts left out), `op=gap` (air under a part at points), `op=ray_at` (what the tool takes as the ground under window positions).
 
+## «Проём» in any block (2026-12-01)
+
+- **Where:**
+  - «Проём…» on the block card next to «Материал и текстура…» (`brush:cut`);
+  - in the bar over selected blocks (`bar:cut`, new `ui/extra.rs::brush_bar`, shown with the float-bar setting);
+  - in the command search: «Проём в стене: прямоугольник, арка, круг, овал» (`tool.cutout`).
+  - All three open the tool `Tool::Cutout` (`src/ui/cutout.rs`). The control port takes `tool name=cutout`.
+- **Tool card:**
+  - shape: Прямоугольник / Арка / Круг / Овал (`cut:shape:<code>`);
+  - for round shapes, sides: «само», 8, 12, 16 or 24 (`cut:sides:<n>`);
+  - «Готово» (`cut:done`);
+  - a «Своей формой» section that explains «Вычесть» and has its button (`cut:subtract`).
+- **Drag on an upright face of a block:**
+  - Green outline on both faces while dragging. The cursor label shows the shape, size in m and units, and height above the wall's bottom.
+  - On the grid; Ctrl turns snapping off. A circle stays square.
+  - The hole is kept 4 units inside the wall. A bottom within 4 units of the wall's bottom goes right down to it, as a door.
+  - A right press drops the drag, Esc leaves the tool; the context menu is off in the tool.
+  - On release: brush op `cut_add` (normal, two corners on the face, shape, sides) cuts it through.
+- **Geometry** (`src/cutout.rs`):
+  - The hole outline is a convex polygon with whole-unit corners.
+  - Circle and oval: corners at half steps, so top, bottom and sides are flat. They are pushed out by 1/cos(π/n) so the flat sides lie on the box dragged.
+  - Arch: a rectangle under a half ellipse (rise = min(half width, height)).
+  - «Само» sides: the fewest multiple of 4 between 8 and 24 that keeps the curve within 1.5 units of the true one. That gives 64 → 12, 96–128 → 16, 256 → 24.
+  - Each piece the hole touches is split by upright planes square to the wall: left of the hole, right of it, and one column per sloped or flat edge on the far side of that edge. That makes sides + 2 convex pieces at most, then neighbours that merge into one convex brush are merged.
+  - Pieces under 0.5 cubic units are dropped, a piece under 1 unit thick refuses the cut.
+- **Finish:**
+  - Faces on the old faces' planes take the material and axes of the old face they cover (`dress`). A wall face with mixed finish where a new face would straddle it is refused.
+  - Faces in the hole take the wall's edge material: existing reveals first, then the top, then the ends, never a tool texture.
+- **Reading holes back:** no extra keys in the VMF.
+  - The pieces of one slab (same owner, same thickness, touching) are cut at mid-thickness. The 2D hull minus the pieces gives the holes; a gap open to the top or the sides is a notch, not a hole.
+  - The hull is checked by volume.
+  - The hole's shape and sides come from the outline (`classify`).
+- **Card «Проёмы»** (one list for box walls and for walls with round holes): «круг · 1,83 × 1,83 м», then:
+  - ◀ ▶ ниже выше, «Заделать»;
+  - ширина / высота / от пола fields, applied on release or Enter;
+  - sides 8/12/16/24 for round ones.
+  - Box-only walls keep `openings.rs` (`hole_move`, `hole_fill`, new `hole_size`). Any other wall goes through `cut_move`, `cut_fill`, `cut_size`, which rebuild the wall from its hull and its other holes.
+  - Each is one undo step.
+  - A cut on a part made with «Строить» makes it plain blocks, as «Вычесть» does, with the card notice.
+  - With the pieces of a wall with holes selected, «Вычесть»/«Поменять» and the red cutter are hidden.
+- **Check** `scripts/checks/cut_shapes.py [scale] [look]` on a new map, through real input, one 256×16×192 block per shape with brick outside and plaster inside:
+  - each of the three ways in;
+  - a drag on the face;
+  - one undo step;
+  - pieces valid, convex, whole units, ≥1 thick;
+  - 3072 sample points: none in the hole, one elsewhere;
+  - outer finish unchanged; hole faces in the edge material;
+  - Ctrl+Z gives the block back byte for byte; Ctrl+Y;
+  - right press cancels; a drag off the block stays 4 inside;
+  - ▶ moves the circle 16, the width field makes it 128 wide, «Заделать» fills the oval;
+  - save → reopen lists the same openings;
+  - vbsp++ quiet.
+  - Results: 78 passed, 0 failed at 1.0 and at 1.5; at 1.25 the tool card, the drag label and the card fit (shots looked at). s6c18 passes at 1.0 and 1.5 (49), s6c17 at 1.0 (29), 199 unit tests pass.
+- **Walls at an angle** (2026-12-01, later):
+  - A hole goes through along `d`, the whole-unit level direction nearest the wall's normal (components up to 64; on a wall along an axis, the normal itself). `t`, along the wall, is square to `d`.
+  - Every plane the cut adds goes through whole-unit points: a hole corner's (x, y) on the line along `d` at its u, its z, and that point plus `d`. Corners are moved along the wall to the nearest u such a point has (`Frame::snap_u`, `fit`). At 45° that is within 0.36 unit, at 30° and 17° within a few hundredths.
+  - The block's own sides are kept exactly as they were. A rotated block keeps its rotated, fractional planes; the corners of the pieces are fractional there, because they are where those planes meet.
+  - Where a shape cannot keep its corners on such points without denting, the cut is refused: «На косой стене проём такой формы ровно не вырезать — сделайте его побольше или выберите меньше сторон». The same guard sits in `cut_piece` before any plane is made.
+  - The volume check uses the length through the wall along `d` (`Frame::through`).
+  - Fixed on the way: `hull2` now drops repeated corners before sorting. On a 45° wall, the same corner from two faces could differ in the last digits and collapse a section.
+  - Card size fields show whole units.
+  - Unit test `holes_in_turned_walls_stand_on_whole_unit_planes`: 45°, 30° (26:15), 17° (245:75) and both axes, four shapes each. It asserts whole-unit planes, valid pieces, volume, sampled union, and read-back.
+  - Check `cut_shapes.py` adds twelve blocks turned 45°, 30° and 17° with brush `rotate`, one per shape, then drags on each through real input. It asserts: one undo step; the card lists the shape at the dragged size; every added plane on whole-unit points; valid convex pieces; sampled union; outside finish unchanged; Ctrl+Z exact (17° oval); ▶ moves the 30° circle 16 along its wall; save → reopen lists all; vbsp++ quiet.
+  - Results: cut_shapes.py 172 passed, 0 failed at 1.0 and at 1.5 (frames looked at: 17° drag, 45° arch, 30° circle moved, 17° reopened at 1.5); vbsp++ 0 problems; 205 unit tests pass. The refusal for a shape that would dent is not reached by these sizes and was not driven through the editor.
+- **Not yet:**
+  - a block without a parallel back face, or thicker than 256 units, is refused («Этот блок толще 256 ед. или это не простой блок»);
+  - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;
+  - a round hole on a «Строить» wall turns it into plain blocks, so its card no longer edits it as a wall.
+
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.

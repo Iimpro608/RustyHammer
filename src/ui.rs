@@ -12,6 +12,7 @@ mod foreign;
 mod card;
 mod extra;
 pub(crate) mod foliage;
+mod cutout;
 mod grips;
 mod handles;
 mod more;
@@ -80,6 +81,7 @@ pub enum Tool {
     Block,
     Vertex,
     Clip,
+    Cutout,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -105,6 +107,7 @@ impl Tool {
             Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
+            Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
         }
     }
 
@@ -223,6 +226,8 @@ pub struct UiState {
     /// A cut line being drawn: the press (ray and screen point) and the ends so far, Source units.
     pub clip: Option<(Ray3d, Vec2)>,
     pub clip_line: Option<([f64; 3], [f64; 3])>,
+    /// «Проём»: the shape, its sides and the hole being dragged.
+    pub cut: cutout::CutUi,
     pub grips: grips::Grips,
     browser: browser::BrowserUi,
     card: card::CardUi,
@@ -315,6 +320,7 @@ impl UiState {
             block_pick: false,
             clip: None,
             clip_line: None,
+            cut: Default::default(),
             grips: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
@@ -346,6 +352,8 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, cutout::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -403,6 +411,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Block => Tool::Block,
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
+            ToolReq::Cutout => Tool::Cutout,
         };
     }
 }
@@ -557,7 +566,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && ui.tool != Tool::Build {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
@@ -1512,6 +1521,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 };
                 world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), material: Some(material), ..Default::default() }));
             }
+        }
+        Tool::Cutout => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            cutout::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -2829,6 +2842,7 @@ fn ui_system(
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;
         extra::finder_bar(&ctx, u, &finder, cx.actions, s, view_rect);
@@ -3389,6 +3403,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Light => {
             frame.show(ui, |ui| card::new_light(ui, u));
+        }
+        Tool::Cutout => {
+            frame.show(ui, |ui| cutout::options(ui, u, actions));
         }
         Tool::Block => {
             frame.show(ui, |ui| {

@@ -167,8 +167,7 @@ for simple in (False, True):
             e.settle(10)
         e.settle(6)
         u = e.ui()
-        z = u.get('zoom') or 1
-        vr = u['view_rect'][2] * z
+        vr = u['view_rect'][2]
         over = {k: r for k, r in u['rects'].items() if k.startswith(('light:', 'listen:')) and r[2] > vr + 1}
         e.check(not over, f'{mode}: with game light the bar stays inside the view (right {vr:.0f}, over {over})')
         e.shot(f'groups_{mode}_light_game')

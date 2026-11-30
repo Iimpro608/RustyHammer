@@ -120,6 +120,11 @@ fn read_room(world: &World) -> Option<Room> {
     Some(Room { lo, hi, origin, scale, fog })
 }
 
+/// Inside of the 3D sky room (between its tool walls), Source units; none when the map has no such room.
+pub fn room_box(world: &World) -> Option<([f64; 3], [f64; 3])> {
+    read_room(world).map(|r| (r.lo, r.hi))
+}
+
 /// Rebuilds the sky room's own meshes and marks the models inside it.
 fn build_room(world: &mut World, st: &mut Sky3d) {
     for e in world.query_filtered::<Entity, With<SkyPart>>().iter(world).collect::<Vec<_>>() {

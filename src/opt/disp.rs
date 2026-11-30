@@ -32,7 +32,26 @@ struct Info {
     distances: Grid,
     offsets: Grid,
     alphas: Grid,
+    /// Per-triangle flags, two per quad: walkable / buildable and the hand-set surface marks.
+    tags: Grid,
+    /// Something whose rows the lowering would not carry over: an unknown per-vertex group, or a restricted
+    /// `allowed_verts` mask.
+    foreign: bool,
 }
+
+/// Why a displacement keeps its grid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keep {
+    /// A coarser grid would change its shape or painting.
+    Shape,
+    /// Triangles inside one coarse cell carry different flags (a hand-marked spot or a walkable edge).
+    Tags,
+    /// It holds data this fix does not know how to thin out.
+    Foreign,
+}
+
+/// Per-vertex and per-triangle groups the lowering thins out.
+const KNOWN: [&str; 6] = ["normals", "distances", "offsets", "offset_normals", "alphas", "triangle_tags"];
 
 fn rows_of(lines: &[&str], a: usize, b: usize) -> Grid {
     lines[a..=b].iter().filter_map(|l| kv(l)).filter(|(k, _)| k.starts_with("row")).map(|(_, v)| v.split_whitespace().filter_map(|x| x.parse().ok()).collect()).collect()
@@ -58,7 +77,24 @@ fn read(lines: &[&str], a: usize, b: usize) -> Option<Info> {
         i += 1;
     }
     let get = |n: &str| groups.iter().find(|g| g.0 == n).map(|g| rows_of(lines, g.1, g.2)).unwrap_or_default();
-    Some(Info { power: power?, normals: get("normals"), distances: get("distances"), offsets: get("offsets"), alphas: get("alphas"), groups })
+    let foreign = groups.iter().any(|(name, g0, g1)| {
+        if name == "allowed_verts" {
+            // all -1: every vertex allowed, true at any power; anything else is a mask made for this grid
+            lines[g0 + 1..*g1].iter().filter_map(|l| kv(l)).any(|(_, v)| v.split_whitespace().any(|x| x != "-1"))
+        } else {
+            !KNOWN.contains(&name.as_str()) && lines[g0 + 1..*g1].iter().any(|l| kv(l).is_some())
+        }
+    });
+    Some(Info {
+        power: power?,
+        normals: get("normals"),
+        distances: get("distances"),
+        offsets: get("offsets"),
+        alphas: get("alphas"),
+        tags: get("triangle_tags"),
+        foreign,
+        groups,
+    })
 }
 
 impl Info {
@@ -82,7 +118,38 @@ impl Info {
         self.alphas.get(r).and_then(|x| x.get(c)).copied().unwrap_or(0.0)
     }
 
-    /// Whether a grid one power lower draws the same shape and painting.
+    /// Whether a grid one power lower draws the same shape, painting and triangle flags; why not otherwise.
+    fn keep(&self) -> Option<Keep> {
+        if !self.coarse_ok() {
+            return Some(Keep::Shape);
+        }
+        if self.foreign {
+            return Some(Keep::Foreign);
+        }
+        if !self.tags_even() {
+            return Some(Keep::Tags);
+        }
+        None
+    }
+
+    /// Each coarse quad covers 2×2 fine quads, eight triangles; its two triangles can only carry one flag value
+    /// for all of them. Tag row r holds quad row r, two values per quad.
+    fn tags_even(&self) -> bool {
+        let q = self.n() - 1;
+        if self.tags.is_empty() {
+            return true;
+        }
+        if self.tags.len() != q || self.tags.iter().any(|r| r.len() != 2 * q) {
+            return false;
+        }
+        (0..q / 2).all(|rr| {
+            (0..q / 2).all(|cc| {
+                let first = self.tags[2 * rr][4 * cc];
+                (0..2).all(|dr| (0..4).all(|k| self.tags[2 * rr + dr][4 * cc + k] == first))
+            })
+        })
+    }
+
     fn coarse_ok(&self) -> bool {
         let n = self.n();
         if self.power <= MIN_POWER || self.normals.len() != n || self.distances.len() != n {
@@ -166,6 +233,7 @@ struct Side {
     side: usize,
     power: u32,
     ok: bool,
+    why: Option<Keep>,
     lo: [f64; 3],
     hi: [f64; 3],
 }
@@ -187,7 +255,8 @@ fn sides_of(id: u64, text: &str) -> Vec<Side> {
                 hi[c] = hi[c].max(v[c]);
             }
         }
-        out.push(Side { solid: id, side: k, power: info.power, ok: info.coarse_ok(), lo, hi });
+        let why = info.keep();
+        out.push(Side { solid: id, side: k, power: info.power, ok: why.is_none(), why, lo, hi });
     }
     out
 }
@@ -227,6 +296,29 @@ pub struct Plan {
     pub verts_after: usize,
     pub tris_before: usize,
     pub tris_after: usize,
+    /// Squares flat enough to lower that stay as they are: marked triangles, or data the fix does not thin out.
+    pub held_tags: usize,
+    pub held_foreign: usize,
+    /// Squares that could go lower themselves but touch a held one: neighbours change only together.
+    pub held_near: usize,
+}
+
+impl Plan {
+    /// Why some squares stay, in a sentence; empty when nothing is held back.
+    pub fn held_text(&self) -> String {
+        let n = |k| crate::names::count(k, "участок", "участка", "участков");
+        let mut s = Vec::new();
+        if self.held_tags > 0 {
+            s.push(format!("Не упрощаю {}: там вручную отмечены треугольники (где ходить, где строить), упрощение стёрло бы эти отметки.", n(self.held_tags)));
+        }
+        if self.held_foreign > 0 {
+            s.push(format!("Не упрощаю {}: в них данные, которые этот способ не умеет переносить.", n(self.held_foreign)));
+        }
+        if !s.is_empty() && self.held_near > 0 {
+            s.push(format!("И ещё {} рядом с ними: соседние участки меняются только вместе, иначе между ними будут щели.", n(self.held_near)));
+        }
+        s.join(" ")
+    }
 }
 
 /// Lowers what can go lower, a step at a time, until nothing more can without a visible change.
@@ -239,7 +331,10 @@ pub fn plan(doc: &Doc) -> Plan {
             owners.insert(id, o.clone());
         }
     }
-    let start: HashMap<(u64, usize), u32> = texts.iter().flat_map(|(id, t)| sides_of(*id, t)).map(|s| ((s.solid, s.side), s.power)).collect();
+    let first: Vec<Side> = texts.iter().flat_map(|(id, t)| sides_of(*id, t)).collect();
+    let start: HashMap<(u64, usize), u32> = first.iter().map(|s| ((s.solid, s.side), s.power)).collect();
+    let held_tags = first.iter().filter(|s| s.why == Some(Keep::Tags)).count();
+    let held_foreign = first.iter().filter(|s| s.why == Some(Keep::Foreign)).count();
     let mut changed: std::collections::BTreeSet<u64> = Default::default();
     for _ in 0..3 {
         let sides: Vec<Side> = texts.iter().flat_map(|(id, t)| sides_of(*id, t)).collect();
@@ -297,7 +392,7 @@ pub fn plan(doc: &Doc) -> Plan {
             }
         }
     }
-    let mut p = Plan { total: start.len(), ..Default::default() };
+    let mut p = Plan { total: start.len(), held_tags, held_foreign, ..Default::default() };
     let end: HashMap<(u64, usize), u32> = texts.iter().flat_map(|(id, t)| sides_of(*id, t)).map(|s| ((s.solid, s.side), s.power)).collect();
     for (k, &a) in &start {
         let b = end.get(k).copied().unwrap_or(a);
@@ -308,6 +403,10 @@ pub fn plan(doc: &Doc) -> Plan {
         if b < a {
             p.lowered += 1;
         }
+    }
+    if held_tags + held_foreign > 0 {
+        let fine: std::collections::HashSet<(u64, usize)> = first.iter().filter(|s| s.why.is_none()).map(|s| (s.solid, s.side)).collect();
+        p.held_near = fine.iter().filter(|k| end.get(k) == start.get(k)).count();
     }
     p.changes = changed.into_iter().filter_map(|id| Some((id, texts.remove(&id)?, owners.get(&id)?.clone()))).collect();
     p
@@ -351,7 +450,7 @@ pub fn apply(world: &mut World) -> Result<usize, String> {
 }
 
 pub fn json_of(p: &Plan) -> Value {
-    json!({"total": p.total, "lowered": p.lowered, "solids": p.changes.len(), "verts_before": p.verts_before, "verts_after": p.verts_after, "tris_before": p.tris_before, "tris_after": p.tris_after})
+    json!({"total": p.total, "lowered": p.lowered, "solids": p.changes.len(), "verts_before": p.verts_before, "verts_after": p.verts_after, "tris_before": p.tris_before, "tris_after": p.tris_after, "held_tags": p.held_tags, "held_foreign": p.held_foreign, "held_near": p.held_near, "held": p.held_text()})
 }
 
 #[cfg(test)]
@@ -407,6 +506,70 @@ mod tests {
         assert_eq!(rows, 5 * 5 + 4, "{t}");
         let tags = t.lines().skip_while(|l| l.trim() != "triangle_tags").find(|l| l.trim_start().starts_with("\"row0\"")).unwrap();
         assert_eq!(tags.split('"').nth(3).unwrap().split_whitespace().count(), 8);
+    }
+
+    /// Rewrites row `r` of the solid's `triangle_tags` with `f(column) -> value`.
+    fn set_tags(t: &str, r: usize, f: impl Fn(usize) -> String) -> String {
+        let at = t.find("triangle_tags").unwrap();
+        let (head, tail) = t.split_at(at);
+        let key = format!("\"row{r}\" \"");
+        let s = tail.find(&key).unwrap() + key.len();
+        let e = s + tail[s..].find('"').unwrap();
+        let n = tail[s..e].split_whitespace().count();
+        let row: Vec<String> = (0..n).map(f).collect();
+        format!("{head}{}{}{}", &tail[..s], row.join(" "), &tail[e..])
+    }
+
+    fn tag_rows(t: &str) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        let mut on = false;
+        for l in t.lines() {
+            let l = l.trim();
+            if l == "triangle_tags" {
+                on = true;
+            } else if on && l == "}" {
+                break;
+            } else if on && l.starts_with("\"row") {
+                out.push(l.split('"').nth(3).unwrap().split_whitespace().map(String::from).collect());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_marked_triangle_in_an_odd_row_keeps_its_square() {
+        // flat and evenly painted, so the shape alone would let it go to power 2 and drop row 1 of the tags
+        let marked = set_tags(&ground(2, 0.0, 3, 0.0), 1, |c| if c == 2 { "1".into() } else { "9".into() });
+        let d = map(&[marked, ground(4, 512.0, 3, 0.0), ground(3, 4096.0, 3, 0.0)]);
+        let p = plan(&d);
+        let ids: Vec<u64> = p.changes.iter().map(|c| c.0).collect();
+        assert_eq!(ids, vec![3], "only the square away from the marked one is lowered");
+        assert_eq!((p.held_tags, p.held_foreign, p.held_near), (1, 0, 1));
+        let t = p.held_text();
+        assert!(t.contains("Не упрощаю 1 участок:") && t.contains("И ещё 1 участок рядом"), "{t}");
+    }
+
+    #[test]
+    fn marks_that_fill_a_coarse_cell_carry_over() {
+        // quads 0..1 of rows 0..1 (one coarse cell) marked 1, the rest 9: the coarse grid holds the same marks
+        let mut t = ground(2, 0.0, 3, 0.0);
+        for r in 0..2 {
+            t = set_tags(&t, r, |c| if c < 4 { "1".into() } else { "9".into() });
+        }
+        let p = plan(&map(&[t]));
+        assert_eq!(p.lowered, 1);
+        // power 3 → 2: 4 quad rows of 4 quads, the marked cell is coarse quad (0, 0)
+        let rows = tag_rows(&p.changes[0].1);
+        assert_eq!(rows.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![8; 4], "{rows:?}");
+        assert_eq!(rows[0][..2], ["1".to_string(), "1".to_string()]);
+        assert!(rows[0][2..].iter().chain(rows[1..].iter().flatten()).all(|v| v == "9"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_restricted_vertex_mask_keeps_its_square() {
+        let t = ground(2, 0.0, 3, 0.0).replacen(&format!("\"10\" \"{}\"", vec!["-1"; 10].join(" ")), &format!("\"10\" \"{} 0\"", vec!["-1"; 9].join(" ")), 1);
+        let p = plan(&map(&[t]));
+        assert_eq!((p.lowered, p.held_foreign), (0, 1));
     }
 
     #[test]

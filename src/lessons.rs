@@ -110,6 +110,15 @@ pub struct Done {
     /// ground under it, a roof on the tops of walls, a thing with its origin at the ground.
     #[serde(default)]
     pub ground: bool,
+    /// Somewhere the ground stands at least this much above where the map made it (a hill really grew).
+    #[serde(default)]
+    pub rise: Option<f64>,
+    /// Somewhere the ground lies at least this much below where the map made it (a pit, a ditch).
+    #[serde(default)]
+    pub dig: Option<f64>,
+    /// The ground's blend really changed somewhere since the step began.
+    #[serde(default)]
+    pub painted: bool,
     /// A stair counts only when its top end is at a door and its top step at the door's sill.
     #[serde(default)]
     pub to_door: bool,
@@ -155,6 +164,13 @@ fn doors(parts: &[Value]) -> Vec<([f64; 2], f64)> {
         }
     }
     out
+}
+
+fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l2 = (d[0] * d[0] + d[1] * d[1]).max(1e-9);
+    let t = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0);
+    (p[0] - a[0] - d[0] * t).hypot(p[1] - a[1] - d[1] * t)
 }
 
 /// A stair whose top end stands at a door and whose top step is level with its sill: one can walk in.
@@ -227,6 +243,16 @@ pub struct Lessons {
     show_req: Option<Vec<Value>>,
     /// A ground stroke being shown: the request, when its phase began, the phase, how long its input runs (s).
     stroke: Option<(Value, std::time::Instant, u8, f32)>,
+    /// Ground heights per patch when the current step began: `rise` and `dig` count from these, since a new
+    /// map's ground need not lie on the brush faces.
+    ground0: Option<((usize, usize), Vec<Vec<f64>>, Vec<Vec<f64>>)>,
+    /// Since the step began: most the ground rose, sank, and most a blend alpha moved (shown to checks).
+    moved: [f64; 3],
+}
+
+/// Per patch: vertex heights and blend alphas.
+fn ground_now(world: &World) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    world.get_resource::<crate::terrain::Terrain>().map_or_else(Default::default, |t| t.patches.iter().map(|p| (p.pos.iter().map(|q| q[2]).collect(), p.alpha.clone())).unzip())
 }
 
 impl Lessons {
@@ -303,6 +329,33 @@ fn holds(world: &mut World, d: &Done) -> bool {
     if let Some(lab) = &d.label {
         let c = world.get_resource::<crate::editor::History>().map_or(0, |h| h.undo.iter().filter(|g| g.label == *lab).count());
         if c < n {
+            return false;
+        }
+    }
+    if d.painted {
+        let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return false };
+        let Some((_, _, a0)) = &world.resource::<Lessons>().ground0 else { return false };
+        // a stroke that really blended: some vertex moved at least a quarter of the way between the two textures
+        let moved = a0.len() == t.patches.len() && t.patches.iter().zip(a0).any(|(p, a0)| p.alpha.iter().zip(a0).any(|(a, b)| (a - b).abs() >= 64.0));
+        if !moved {
+            return false;
+        }
+    }
+    if d.rise.is_some() || d.dig.is_some() {
+        let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return false };
+        let l = world.resource::<Lessons>();
+        let Some((_, z0, _)) = &l.ground0 else { return false };
+        let (mut up, mut down) = (0.0f64, 0.0f64);
+        // a patch count that changed means new ground: nothing to compare with yet
+        if z0.len() == t.patches.len() {
+            for (p, z0) in t.patches.iter().zip(z0) {
+                for (q, z0) in p.pos.iter().zip(z0) {
+                    up = up.max(q[2] - z0);
+                    down = down.max(z0 - q[2]);
+                }
+            }
+        }
+        if d.rise.is_some_and(|r| up < r) || d.dig.is_some_and(|r| down < r) {
             return false;
         }
     }
@@ -394,6 +447,22 @@ fn begin_stroke(world: &mut World, v: Value) {
     world.resource_mut::<Lessons>().stroke = Some((v, std::time::Instant::now(), 0, 0.0));
 }
 
+fn other_layer(world: &World, pts: &[[f64; 2]]) -> Option<String> {
+    let t = world.get_resource::<crate::terrain::Terrain>()?;
+    let pal = world.get_resource::<crate::paint::Palette>()?;
+    let n = pts.len().max(1) as f64;
+    let c = [pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n];
+    let p = t.patches.iter().find(|p| p.lo[0] <= c[0] && c[0] <= p.hi[0] && p.lo[1] <= c[1] && c[1] <= p.hi[1])?;
+    let pair = crate::paint::pair_of(&pal.pairs, &p.material)?;
+    let mean = p.alpha.iter().sum::<f64>() / p.alpha.len().max(1) as f64;
+    // the texture the paint would move the blend furthest toward, by the paint's own plan
+    let gap = |s: &str| match crate::paint::plan(&pal.pairs, &p.material, &p.alpha, s, &[]) {
+        crate::paint::Plan::Alpha(to) => (to - mean).abs(),
+        _ => -1.0,
+    };
+    Some(if gap(&pair.a) >= gap(&pair.b) { pair.a.clone() } else { pair.b.clone() })
+}
+
 fn drive_stroke(world: &mut World) {
     let Some((v, at, phase, dur)) = world.resource::<Lessons>().stroke.clone() else { return };
     let el = at.elapsed().as_secs_f32();
@@ -405,12 +474,32 @@ fn drive_stroke(world: &mut World) {
         }
         let brush = v.get("brush").and_then(|b| b.as_str()).and_then(crate::sculpt::Brush::from_code);
         let stamp = v.get("stamp").and_then(|b| b.as_str()).and_then(|s| crate::shapes::Stamp::ALL.into_iter().find(|x| x.code() == s));
+        if let (Some(b), Some(mut u)) = (brush, world.get_resource_mut::<UiState>()) {
+            u.terrain.brush = b;
+        }
+        // `"swatch": "other"`: the texture of the ground's pair that shows less under the stroke, so the paint is seen
+        let want_other = v.get("swatch").and_then(|s| s.as_str()) == Some("other");
+        if want_other {
+            crate::paint::build(world);
+        }
+        let other = want_other.then(|| other_layer(world, &stroke_pts(&v))).flatten();
+        // the palette is read once «Красить» is open: give it a moment before painting without a colour
+        if want_other && other.is_none() && el < 3.0 {
+            return;
+        }
         if let Some(mut u) = world.get_resource_mut::<UiState>() {
+            if let Some(o) = other {
+                u.terrain.swatch = Some(o);
+            }
             if let Some(b) = brush {
                 u.terrain.brush = b;
             }
             if let Some(s) = stamp {
                 u.terrain.stamp = s;
+            }
+            // `swatch`: the palette tile by its place, as the card points at it
+            if let Some(i) = v.get("swatch").and_then(|s| s.as_u64()) {
+                u.terrain.swatch = u.terrain.swatches.get(i as usize).map(|s| s.0.clone());
             }
             u.terrain.ramp_a = None;
             u.terrain.path_pts.clear();
@@ -432,10 +521,13 @@ fn drive_stroke(world: &mut World) {
                 ms += 450;
             }
         } else {
-            steps.extend([Step::Move(screen[0]), Step::Sleep(150), Step::Press("left".into())]);
+            // `hold`: ms the button stays down at each point; raise and lower work by time, a quick pass barely moves the ground
+            let hold = v.get("hold").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
+            steps.extend([Step::Move(screen[0]), Step::Sleep(150), Step::Press("left".into()), Step::Sleep(hold)]);
+            ms += hold;
             for s in &screen[1..] {
-                steps.push(Step::Drag { to: *s, frames: 0, ms: 350 });
-                ms += 350;
+                steps.extend([Step::Drag { to: *s, frames: 0, ms: 350 }, Step::Sleep(hold)]);
+                ms += 350 + hold;
             }
             steps.extend([Step::Sleep(150), Step::Release("left".into())]);
             ms += 300;
@@ -490,12 +582,34 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
     if v.get("cmd").and_then(|c| c.as_str()) == Some("house") && v.get("op").and_then(|c| c.as_str()) == Some("stair") && v.get("door").is_some() {
         let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
         let parts = info.ok().and_then(|i| i.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
-        let (a, b) = (v2(v.get("a")), v2(v.get("b")));
-        let sill = b.and_then(|b| doors(&parts).into_iter().min_by(|x, y| (x.0[0] - b[0]).hypot(x.0[1] - b[1]).total_cmp(&(y.0[0] - b[0]).hypot(y.0[1] - b[1]))).map(|d| d.1));
+        let (mut a, mut b) = (v2(v.get("a")), v2(v.get("b")));
+        let near = b.and_then(|b| doors(&parts).into_iter().min_by(|x, y| (x.0[0] - b[0]).hypot(x.0[1] - b[1]).total_cmp(&(y.0[0] - b[0]).hypot(y.0[1] - b[1]))));
+        // the door the user made may be on another wall than the lesson's: the stair goes to that door,
+        // from outside, its run as long as the lesson's
+        if let (Some((c, _)), Some(a0), Some(b0)) = (near, a, b) {
+            let walls: Vec<[f64; 2]> = parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")).filter_map(|w| Some({ let (p, q) = (v2(w.get("a"))?, v2(w.get("b"))?); [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0] })).collect();
+            let mid = [walls.iter().map(|p| p[0]).sum::<f64>() / walls.len().max(1) as f64, walls.iter().map(|p| p[1]).sum::<f64>() / walls.len().max(1) as f64];
+            let wall = parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")).filter_map(|w| Some((v2(w.get("a"))?, v2(w.get("b"))?))).min_by(|x, y| seg_dist(c, x.0, x.1).total_cmp(&seg_dist(c, y.0, y.1)));
+            if let Some((p, q)) = wall {
+                let len = (q[0] - p[0]).hypot(q[1] - p[1]).max(1e-6);
+                let mut n = [-(q[1] - p[1]) / len, (q[0] - p[0]) / len];
+                if (c[0] - mid[0]) * n[0] + (c[1] - mid[1]) * n[1] < 0.0 {
+                    n = [-n[0], -n[1]];
+                }
+                let run = (b0[0] - a0[0]).hypot(b0[1] - a0[1]).max(64.0);
+                let top = [c[0] + n[0] * 10.0, c[1] + n[1] * 10.0];
+                b = Some(top);
+                a = Some([top[0] + n[0] * run, top[1] + n[1] * run]);
+            }
+        }
         let g = a.and_then(|a| ground_at(world, a[0], a[1]));
         if let Some(o) = v.as_object_mut() {
             o.remove("door");
-            if let (Some(s), Some(g)) = (sill, g) {
+            if let (Some(a), Some(b)) = (a, b) {
+                o.insert("a".into(), serde_json::json!(a));
+                o.insert("b".into(), serde_json::json!(b));
+            }
+            if let (Some((_, s)), Some(g)) = (near, g) {
                 o.insert("h".into(), serde_json::json!((s - g).max(8.0)));
             }
         }
@@ -578,12 +692,35 @@ pub fn check(world: &mut World) {
         finish(world);
         return;
     };
+    if (step.done.rise.is_some() || step.done.dig.is_some() || step.done.painted) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z, _)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
+        let (z, a) = ground_now(world);
+        world.resource_mut::<Lessons>().ground0 = Some(((li, si), z, a));
+    }
+    if let (Some(t), Some((_, z0, a0))) = (world.get_resource::<crate::terrain::Terrain>(), &world.resource::<Lessons>().ground0) {
+        let mut m = [0.0f64; 3];
+        if z0.len() == t.patches.len() && a0.len() == t.patches.len() {
+            for ((p, z0), a0) in t.patches.iter().zip(z0).zip(a0) {
+                for (q, z) in p.pos.iter().zip(z0) {
+                    m[0] = m[0].max(q[2] - z);
+                    m[1] = m[1].max(z - q[2]);
+                }
+                for (a, b) in p.alpha.iter().zip(a0) {
+                    m[2] = m[2].max((a - b).abs());
+                }
+            }
+        }
+        world.resource_mut::<Lessons>().moved = m;
+    }
     let ok = holds(world, &step.done);
     // present but misplaced: the same condition without the place holds
     let wrong = if ok {
         None
     } else if step.done.to_door && holds(world, &Done { to_door: false, ..step.done.clone() }) {
         Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. Ctrl+Z и тяните от земли прямо к двери.")
+    } else if step.done.painted && holds(world, &Done { painted: false, ..step.done.clone() }) {
+        Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
+    } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
+        Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
     } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
         Some("Сделано, но не на земле — висит в воздухе. Ctrl+Z и повторите на земле.")
     } else {
@@ -677,14 +814,18 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         picker(&ctx, &mut l, &settings, &mut actions);
     }
     if actions.ui_report.is_object() {
-        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len()})));
+        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved})));
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
     }
     let Some(u) = u else { return Ok(()) };
     let Some((li, si)) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return Ok(()) };
     let Some(lesson) = l.list.get(li).cloned() else { return Ok(()) };
     let Some(step) = lesson.steps.get(si) else { return Ok(()) };
-    let target = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _)| k == m).map(|(_, r)| *r));
+    // the full layout keeps the kinds inside the folded filter block
+    if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));
+    }
+    let target =step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _)| k == m).map(|(_, r)| *r));
     if let Some(t) = target {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;

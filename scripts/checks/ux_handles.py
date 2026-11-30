@@ -28,6 +28,10 @@ def fresh(cam=CAM):
     e.call(cmd='tool', name='select')
     e.call(cmd='settings', set={'handle_size': 1.0})
     e.call(cmd='camera', **cam)
+    # the «Неизвестное, сохранено как есть» note sits over the top left of the view, where a tall tree's Z tip lands
+    ok = (e.ui().get('rects') or {}).get('foreign:ok')
+    if ok:
+        e.inp({'move': centre(ok)}, {'wait': 2}, {'click': 'left'}, frames=6)
     e.inp({'move': vp(0.5, 0.02)}, frames=4)
 
 
@@ -78,6 +82,8 @@ if pid:
     tz = h['tips'][2] if h['tips'] else None
     if tz:
         e.inp({'move': tz}, frames=3)
+        e.shot('7_z_tip')
+        print('  7 tip', tz, 'ui', {k: e.ui().get(k) for k in ('over_ui', 'hover_mark')})
         e.check(e.ui()['handles']['hover'] == 'z', f'7 the Z arrow tip still offers Z ({e.ui()["handles"]["hover"]})')
 
 # ---------------------------------------------------------------- body drag with Shift and Alt

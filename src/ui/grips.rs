@@ -1,7 +1,9 @@
 //! Grips on the one selected brush. With «Выбор»/«Двигать» a square sits at the middle of every face turned
 //! to the camera; dragging it pushes or pulls that face along its normal. With «Вершины» there is a square
 //! on every corner and a dot in the middle of every edge; dragging moves them over the ground plane, with Alt
-//! up and down. Everything goes by the grid and becomes one undo step on release.
+//! up and down. With several brushes selected a square sits on each side of the box round them; dragging
+//! it moves that end of them all (see `brushes::stretch_plan`). Everything goes by the grid and becomes one
+//! undo step on release.
 
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -23,6 +25,8 @@ const HEAD_ON: f32 = 0.9;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Face(usize),
+    /// A side of the box round several selected brushes: −x, +x, −y, +y, −z, +z.
+    Stretch(usize),
     Corner(usize),
     Edge(usize, usize),
 }
@@ -63,6 +67,8 @@ pub struct GripDrag {
 #[derive(Default)]
 pub struct Grips {
     pub brush: Option<u64>,
+    /// The selection the grips were made for.
+    sel: Vec<u64>,
     rev: u64,
     corners_mode: bool,
     /// «Скат»: only the top corners and edges, and a drag takes them up and down (Alt along the ground).
@@ -95,10 +101,8 @@ fn bevy(p: [f64; 3]) -> Vec3 {
 
 /// Grips of the one selected editable brush, rebuilt when the selection, the document or the mode changes.
 fn refresh(world: &mut World, corners_mode: bool) {
-    let one = {
-        let s = world.resource::<BrushSel>();
-        (s.ids.len() == 1).then(|| *s.ids.iter().next().unwrap())
-    };
+    let sel: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+    let one = (sel.len() == 1).then(|| sel[0]);
     let rev = world.resource::<Editor>().revision;
     {
         let mut u = world.resource_mut::<UiState>();
@@ -106,9 +110,46 @@ fn refresh(world: &mut World, corners_mode: bool) {
             u.grips.slope = false;
         }
         let g = &u.grips;
-        if g.brush == one && g.rev == rev && g.corners_mode == corners_mode && g.built_slope == g.slope {
+        if g.sel == sel && g.rev == rev && g.corners_mode == corners_mode && g.built_slope == g.slope {
             return;
         }
+    }
+    // several brushes: a square on each side of the box round them pulls that end of them all
+    let many = (sel.len() >= 2 && sel.len() <= 400 && !corners_mode)
+        .then(|| world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.bounds(&sel.iter().copied().collect::<std::collections::BTreeSet<u64>>())))
+        .flatten();
+    if let Some((lo, hi)) = many {
+        let list: Vec<Grip> = (0..6)
+            .map(|s| {
+                let (k, up) = (s / 2, s % 2 == 1);
+                let mut c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+                c[k] = if up { hi[k] } else { lo[k] };
+                let mut n = [0.0; 3];
+                n[k] = if up { 1.0 } else { -1.0 };
+                // the side's outline, for the preview while dragging
+                let (a, b) = ((k + 1) % 3, (k + 2) % 3);
+                let verts = [(lo[a], lo[b]), (hi[a], lo[b]), (hi[a], hi[b]), (lo[a], hi[b])]
+                    .iter()
+                    .map(|(u, v)| {
+                        let mut p = c;
+                        p[a] = *u;
+                        p[b] = *v;
+                        bevy(p)
+                    })
+                    .collect();
+                Grip { kind: Kind::Stretch(s), center: bevy(c), normal: (bevy(n) - bevy([0.0; 3])).normalize_or_zero(), verts, src: vec![], screen: None }
+            })
+            .collect();
+        let mut u = world.resource_mut::<UiState>();
+        u.grips.brush = sel.first().copied();
+        u.grips.sel = sel;
+        u.grips.rev = rev;
+        u.grips.corners_mode = corners_mode;
+        u.grips.built_slope = false;
+        u.grips.list = list;
+        u.grips.corners.clear();
+        u.grips.edges.clear();
+        return;
     }
     let slope = world.resource::<UiState>().grips.slope;
     let mut corners: Vec<Vec3> = Vec::new();
@@ -151,6 +192,7 @@ fn refresh(world: &mut World, corners_mode: bool) {
         .unwrap_or_default();
     let mut u = world.resource_mut::<UiState>();
     u.grips.brush = one;
+    u.grips.sel = sel;
     u.grips.rev = rev;
     u.grips.corners_mode = corners_mode;
     u.grips.built_slope = slope;
@@ -198,7 +240,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         for g in u.grips.list.iter_mut() {
             // a face grip only on faces turned to the camera; the hidden ones would sit on top of the visible ones
             let shown = match g.kind {
-                Kind::Face(_) => cam.as_ref().is_some_and(|(_, gt)| g.normal.dot(g.center - gt.translation()) < 0.0),
+                Kind::Face(_) | Kind::Stretch(_) => cam.as_ref().is_some_and(|(_, gt)| g.normal.dot(g.center - gt.translation()) < 0.0),
                 _ => true,
             };
             g.screen = if shown { cam.as_ref().and_then(|(c, gt)| c.world_to_viewport(gt, g.center).ok()) } else { None };
@@ -218,7 +260,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         let grid = world.resource::<ViewState>().grid.max(1.0);
         if let Some((_, r)) = ray {
             match d.grip.kind {
-                Kind::Face(_) => match d.head_on {
+                Kind::Face(_) | Kind::Stretch(_) => match d.head_on {
                     Some((p0, upp)) => {
                         let p = ray.map(|r| r.0).unwrap_or(p0);
                         d.dist = (((p0.y - p.y) * upp) / grid).round() * grid;
@@ -261,6 +303,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
             let brush = Some(d.brush);
             let req = match d.grip.kind {
                 Kind::Face(side) if d.dist.abs() >= 0.5 => Some(BrushReq { op: "face_move".into(), brush, side: Some(side), dist: Some(d.dist as f64), ..Default::default() }),
+                Kind::Stretch(side) if d.dist.abs() >= 0.5 => Some(BrushReq { op: "stretch".into(), side: Some(side), dist: Some(d.dist as f64), ..Default::default() }),
                 Kind::Corner(_) | Kind::Edge(..) if d.off.length() >= 0.5 => {
                     let s = to_source(d.off);
                     let to = d.grip.src.iter().map(|p| [p[0] + s[0].round() as f64, p[1] + s[1].round() as f64, p[2] + s[2].round() as f64]).collect();
@@ -295,7 +338,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
     };
     let Some((Some(brush), grip)) = hit else { return false };
     let head_on = match (grip.kind, &cam) {
-        (Kind::Face(_), Some((c, gt))) if grip.normal.dot(*r.direction).abs() > HEAD_ON => {
+        (Kind::Face(_) | Kind::Stretch(_), Some((c, gt))) if grip.normal.dot(*r.direction).abs() > HEAD_ON => {
             // units per pixel at the face: a known span beside it, measured on screen
             let side = gt.right() * 64.0;
             match (c.world_to_viewport(gt, grip.center), c.world_to_viewport(gt, grip.center + side)) {
@@ -305,19 +348,28 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         }
         _ => None,
     };
-    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0: None, up: alt, head_on, refused: None, checked: None });
+    // taken at the press: a quick hand is already a step further by the next frame
+    let t0 = matches!(grip.kind, Kind::Face(_) | Kind::Stretch(_)).then(|| line_param(r, grip.center, grip.normal)).flatten();
+    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0, up: alt, head_on, refused: None, checked: None });
     true
 }
 
 /// What the brush would answer to the drag as it stands: the same test the change itself runs.
 fn refusal(world: &World, d: &GripDrag) -> Option<String> {
+    if let Kind::Stretch(side) = d.grip.kind {
+        let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+        if d.dist.abs() < 0.5 {
+            return None;
+        }
+        return crate::brushes::stretch_plan(world, &ids, side, d.dist as f64).err().map(|e| e.replacen("Так не", "так не", 1));
+    }
     let text = world.resource::<Editor>().doc.solid(d.brush)?.to_string();
     match d.grip.kind {
         Kind::Face(side) => {
             if d.dist.abs() < 0.5 {
                 return None;
             }
-            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: браш вывернется или потеряет другую грань".to_string())
+            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: блок вывернется или потеряет другую грань".to_string())
         }
         _ => {
             if d.off.length() < 0.5 {
@@ -339,12 +391,13 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
 fn mark_name(k: Kind) -> String {
     match k {
         Kind::Face(s) => format!("grip:{s}"),
+        Kind::Stretch(s) => format!("stretch:{s}"),
         Kind::Corner(i) => format!("vert:{i}"),
         Kind::Edge(a, b) => format!("edge:{a}-{b}"),
     }
 }
 
-/// The grips, each marked for the `ui` report: `grip:<side>`, `vert:<corner>`, `edge:<a>-<b>`.
+/// The grips, each marked for the `ui` report: `grip:<side>`, `stretch:<side>`, `vert:<corner>`, `edge:<a>-<b>`.
 pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
     if g.brush.is_none() {
         return;
@@ -380,7 +433,7 @@ pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
             // left of the grip: the hover card of the thing sits to the right
             let at = egui::pos2(s.x / zoom - 12.0, s.y / zoom - 8.0);
             let text = match d.grip.kind {
-                Kind::Face(_) => format!("{}{:.0} ед.", if d.dist > 0.0 { "+" } else { "" }, d.dist),
+                Kind::Face(_) | Kind::Stretch(_) => format!("{}{:.0} ед.", if d.dist > 0.0 { "+" } else { "" }, d.dist),
                 _ => {
                     // + 0.0 turns a -0 into 0
                     let v = to_source(d.off).map(|x| x.round() + 0.0);
@@ -404,7 +457,7 @@ pub fn draw(gizmos: &mut Gizmos, g: &Grips) {
     let Some(d) = &g.drag else { return };
     let c = if d.refused.is_some() { Color::srgb(1.0, 0.3, 0.25) } else { Color::srgb(1.0, 0.75, 0.3) };
     match d.grip.kind {
-        Kind::Face(_) => {
+        Kind::Face(_) | Kind::Stretch(_) => {
             let off = d.grip.normal * d.dist;
             let vs: Vec<Vec3> = d.grip.verts.iter().map(|v| *v + off).collect();
             for i in 0..vs.len() {

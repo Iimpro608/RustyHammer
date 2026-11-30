@@ -74,7 +74,7 @@ try:
     check(len(moved) == 1 and abs((moved[0][2] - 777) % 16) < 0.01, f'the corner went straight up by grid steps: {c0} -> {moved}')
     check(len(cs1) == 8, f'still 8 corners: {len(cs1)}')
     h = e.call(cmd='history').get('undo') or []
-    check(undo_n() == n0 + 1 and h[-1].get('label') == 'Вершины браша', f'one undo step «Вершины браша»: {h[-1:]}')
+    check(undo_n() == n0 + 1 and h[-1].get('label') == 'Вершины блока', f'one undo step «Вершины блока»: {h[-1:]}')
 
     # the front top edge over the ground, towards the camera
     e.settle(6)

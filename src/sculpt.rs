@@ -382,6 +382,10 @@ pub struct Stroke {
     pub dabs: u32,
     /// Where the cursor rests and how far the centre has risen or sunk since it came to rest there.
     hold: Option<(V3, f64)>,
+    /// The brush centre at the last dab, and seconds since it last moved: «Поднять», «Опустить» and «Шум» work by
+    /// the distance the brush travels, and by time only once it has come to rest.
+    prev: Option<V3>,
+    still: f64,
     /// Shift held: the stroke smooths whatever brush is chosen.
     pub smoothing: bool,
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
@@ -389,8 +393,17 @@ pub struct Stroke {
     paint_to: HashMap<usize, Option<f64>>,
 }
 
-/// Raise and lower: units per second at the centre per point of strength (35 gives 56 units/s).
+/// Raise and lower while the brush moves: one pass over a spot lifts it by this much per point of strength, at any
+/// speed (with the smooth falloff the weights along a pass through the centre add up to one radius). 35, the
+/// default, gives a person's height.
+const PASS: f64 = 72.0 / 35.0;
+/// Raise and lower while the brush rests in one place: units per second at the centre per point of strength.
 const RATE: f64 = 1.6;
+/// «Красить» by the distance the brush travels: alpha (0..255) one pass moves the centre by, per point of
+/// strength. 35 takes it about two thirds of the way, so one quick stroke shows.
+const PAINT_PASS: f64 = 170.0 / 35.0;
+/// «Красить» by time: alpha per second at the centre per point of strength.
+const PAINT_RATE: f64 = 8.0;
 /// Holding the button without moving changes the centre by at most this much.
 const HOLD_CAP: f64 = 48.0;
 
@@ -482,6 +495,8 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.last = None;
         s.dabs = 0;
         s.hold = None;
+        s.prev = None;
+        s.still = 0.0;
         world.resource_mut::<Terrain>().busy = true;
         let _s = info_span!("sculpt_start").entered();
     }
@@ -533,20 +548,28 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let paint = brush == Brush::Paint;
     // a press held in one place stops changing the height after HOLD_CAP: one long click cannot make a spike
     let shaping = matches!(brush, Brush::Raise | Brush::Lower | Brush::Noise);
-    let capped = {
+    let (capped, amount, tint) = {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
+        let ds = st.prev.map_or(0.0, |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt());
+        st.prev = Some(c);
+        // the cursor reports a move every few frames: frames between moves are not rest
+        st.still = if ds > 0.5 { 0.0 } else { st.still + dt };
+        let resting = st.still > 0.2;
+        let amount = s * if resting { RATE * dt } else { PASS * ds / r };
+        // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
+        let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
         let moved = st.hold.is_none_or(|(at, _)| ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
         if moved {
             st.hold = Some((c, 0.0));
         }
         let (at, done) = st.hold.unwrap();
-        let step = if shaping { s * RATE * dt } else { 0.0 };
-        if done >= HOLD_CAP {
-            true
+        let step = if shaping && resting { amount } else { 0.0 };
+        if done >= HOLD_CAP && resting {
+            (true, amount, tint)
         } else {
             st.hold = Some((at, done + step));
-            false
+            (false, amount, tint)
         }
     };
     if capped && shaping {
@@ -592,19 +615,23 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             centres.iter().map(|(_, cc)| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
         };
         let fall = |d: f64| ui.falloff.w(d / r);
-        for &pi in &surf {
-            // which vertices the brush reaches: inside the circle, near its height, and not under another
-            // floor of the same surface (a hill over a cave mouth hides the ground below it)
-            let reach: Vec<bool> = {
-                let p = &t.patches[pi];
-                p.pos
+        // which vertices the brush reaches: inside the circle, near its height, and not under another floor of the
+        // same surface (a hill over a cave mouth hides the ground below it). Decided before anything moves: a
+        // square already moved would hide its neighbour's border.
+        let reaches: Vec<Vec<bool>> = surf
+            .iter()
+            .map(|&pi| {
+                t.patches[pi]
+                    .pos
                     .iter()
                     .map(|v| {
                         let (d, cc) = near(v);
                         d < r && (v[2] - cc[2]).abs() <= band && !covered(&t, &surf, pi, *v, cc[2])
                     })
                     .collect()
-            };
+            })
+            .collect();
+        for (&pi, reach) in surf.iter().zip(&reaches) {
             let p = &mut t.patches[pi];
             let old: Vec<f64> = p.pos.iter().map(|v| v[2]).collect();
             let mut any = false;
@@ -663,7 +690,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 if paint {
                     let to = to.unwrap_or(0.0);
                     let a = p.alpha[k];
-                    let na = toward(a, to, s * 8.0 * dt * w);
+                    let na = toward(a, to, tint * w);
                     if (na - a).abs() > 1e-9 {
                         p.alpha[k] = na;
                         any = true;
@@ -672,14 +699,14 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 }
                 let z = v[2];
                 let nz = match brush {
-                    Brush::Raise => z + s * RATE * dt * w,
-                    Brush::Lower => z - s * RATE * dt * w,
+                    Brush::Raise => z + amount * w,
+                    Brush::Lower => z - amount * w,
                     Brush::Smooth => z + (neighbour_mean(&old, p.n, k) - z) * ease(s / 100.0 * 8.0, w),
                     Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
                     Brush::Noise => {
                         let scale = (r / 2.5).max(24.0);
                         let (x, y) = ui.mirror.fold(v[0], v[1], mid);
-                        z + s * RATE * dt * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
+                        z + amount * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
                     }
                     Brush::Blur => blurred[k],
                     Brush::Plateau => {
@@ -727,6 +754,10 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     }
     world.resource_mut::<Stroke>().before = before;
     if touched.is_empty() {
+        if paint && ui.swatch.is_none() {
+            // without a swatch the stroke shows the second texture, and a fresh map is already all of it
+            world.resource_mut::<UiState>().terrain.wheel_said = Some(("Выберите цвет в палитре справа".into(), Instant::now()));
+        }
         return;
     }
     write(world, &touched);
@@ -776,12 +807,21 @@ pub fn write_as(world: &mut World, touched: &BTreeSet<usize>, id: Option<u64>, l
     {
         let t = world.resource::<Terrain>();
         let ed = world.resource::<Editor>();
+        let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+        let keep = |o: &str, n: &str| crate::paint::keep_factor(&vfs, o, n);
         for (sid, list) in &by_solid {
             let (Some(text), Some(owner)) = (ed.doc.solid(*sid), ed.doc.solid_owner(*sid)) else { continue };
             let mut text = text.to_string();
             for &pi in list {
-                text = write_patch(&text, &t.patches[pi]);
-                text = crate::paint::set_material(&text, t.patches[pi].side, &t.patches[pi].material);
+                let p = &t.patches[pi];
+                if crate::disp_make::side_power(&text, p.side) != Some(p.power) {
+                    match crate::disp_make::rewrite_disp(&text, p) {
+                        Some(x) => text = x,
+                        None => crate::wlog!("рельеф: не переписать квадрат {} стороны {}", p.solid, p.side),
+                    }
+                }
+                text = write_patch(&text, p);
+                text = crate::paint::set_material_sized(&text, t.patches[pi].side, &t.patches[pi].material, keep);
             }
             solids.push((*sid, Some(text), owner.clone()));
         }

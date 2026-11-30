@@ -142,8 +142,8 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
         miss.push(Missing {
             key: "game",
             ru: match &gmod {
-                Some(_) => "В указанной папке нет Garry's Mod (нет garrysmod/gameinfo.txt). Укажите папку игры.".into(),
-                None => "Не найдена папка Garry's Mod: ни в настройках проекта, ни в библиотеках Steam. Укажите её.".into(),
+                Some(_) => "В выбранной папке нет Garry's Mod. Нажмите «Найти…» в строке Garry's Mod в «Настройки сборки» и выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into(),
+                None => "Garry's Mod не нашёлся сам. Нажмите «Найти…» в строке Garry's Mod в «Настройки сборки» и выберите папку GarrysMod — обычно Steam\\steamapps\\common\\GarrysMod.".into(),
             },
         });
     }
@@ -178,11 +178,18 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     if own.is_dir() {
         search.push(own);
     }
+    // the compilers see what the editor shows: the launch mount.cfg stands in for the project's, or adds its folders
+    let content = crate::app::project::content(l);
+    let cli_mount = crate::app::project::cli().0.clone();
+    // garrysmod/ and its addon folders the compilers find through gameinfo.txt
+    let game_dir = l.game_dir();
+    search.extend(content.borrowed.iter().filter(|p| game_dir.as_ref().is_none_or(|g| !p.starts_with(g))).cloned());
     for m in l.proj.mounts.iter().filter(|m| m.on) {
         let p = l.abs(&m.path);
         match m.kind {
             MountKind::Folder => search.push(p),
             MountKind::MountCfg => {
+                let p = cli_mount.clone().unwrap_or(p);
                 if !p.is_file() {
                     miss.push(Missing { key: "mount", ru: "Не найден mount.cfg проекта: без него сборка не увидит модели и текстуры.".into() });
                 }
@@ -306,7 +313,7 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
-        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её брашем или небом.");
+        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.");
         if let Ok(t) = std::fs::read_to_string(base.with_extension("lin")) {
             let pts: Vec<Vec<f64>> = t.lines().map(|l| l.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|p| p.len() == 3).collect();
             if let Some(h) = pts.get(1).or(pts.first()) {
@@ -355,7 +362,7 @@ fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
 }
 
 /// Entities that act on the whole map and stay in an area build wherever they stand.
-const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
+pub const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
 
 /// The map cut to a box and sealed with sky: brushes and things that reach into the box, the whole-map
 /// entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the box.
@@ -428,7 +435,7 @@ const MARK: &str = ".rh_job";
 
 fn new_work(out: &Path) -> Result<PathBuf, String> {
     let root = out.join(WORK);
-    std::fs::create_dir_all(&root).map_err(|e| format!("не создать папку сборки {}: {e}", root.display()))?;
+    std::fs::create_dir_all(&root).map_err(|e| no_room(out, &e))?;
     // leftovers of builds cut short by a crash or a power loss, a day old and marked as ours
     if let Ok(rd) = std::fs::read_dir(&root) {
         for d in rd.flatten().map(|e| e.path()).filter(|d| d.join(MARK).is_file()) {
@@ -448,10 +455,28 @@ fn new_work(out: &Path) -> Result<PathBuf, String> {
                 return Ok(d);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("не создать папку сборки {}: {e}", d.display())),
+            Err(e) => return Err(no_room(out, &e)),
         }
     }
-    Err(format!("не создать папку сборки в {}", root.display()))
+    Err(no_room(out, &std::io::Error::from(std::io::ErrorKind::AlreadyExists)))
+}
+
+fn no_room(out: &Path, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    crate::wlog!("папка сборки {}: {e}", out.display());
+    let why = match e.kind() {
+        K::PermissionDenied => "нет прав на запись".to_string(),
+        K::AlreadyExists | K::NotADirectory => "на пути к ней лежит файл, а не папка".to_string(),
+        K::StorageFull | K::QuotaExceeded => "на диске нет места".to_string(),
+        K::NotFound => "нет такого диска или папки".to_string(),
+        _ => format!("ошибка системы: {e}"),
+    };
+    format!("В папку сборки {} не записать ({why}). Выберите другую: «Настройки сборки» → «Другая папка…».", out.display())
+}
+
+/// vbsp's log of the published `<name>.bsp`, beside it.
+pub fn vbsp_log_name(name: &str) -> String {
+    format!("{name}.vbsp.log")
 }
 
 /// The compilers' logs into the output folder, then the work folder away.
@@ -485,6 +510,16 @@ fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Starts the build; the build window follows the returned job. `area` cuts the map to a box first.
 pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
+    let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    let r = begin(world, req, area);
+    match &r {
+        Ok(_) => crate::wlog!("сборка «{mode}» начата"),
+        Err(e) => crate::wlog!("сборка «{mode}» не начата: {e}"),
+    }
+    r
+}
+
+fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if mode == "area" && area.is_none() {
         return Err("для «Области» нужен кусок карты".into());
@@ -539,20 +574,18 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
             return Err(e);
         }
     };
-    // this map's last times of the mode, or the guess by size before its first build
-    let estimate: std::collections::HashMap<String, f64> =
-        plan(world).get(&mode).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
+    let mut stages: Vec<String> = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
+    if !own.is_empty() || !workshop.is_empty() {
+        stages.push("pack".into());
+    }
+    if install {
+        stages.push("install".into());
+    }
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
-        s.estimate = estimate;
-        s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-        if !own.is_empty() || !workshop.is_empty() {
-            s.stages.push("pack".into());
-        }
-        if install {
-            s.stages.push("install".into());
-        }
+        s.estimate = saved_times(&setup.out, &mode, &stages);
+        s.stages = stages;
         s.why = match &target {
             Some(t) => format!("в папку {}, затем в игру: {}", setup.out.display(), t.display()),
             None => format!("в папку {}", setup.out.display()),
@@ -571,7 +604,10 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         .spawn(move || {
             let code = build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
             close_work(&work, &setup.out, &setup.name);
-            st.lock().unwrap().exit = Some(code);
+            let mut s = st.lock().unwrap();
+            let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
+            crate::wlog!("сборка «{m}» {how}{}", s.error.as_ref().and_then(|e| e.get("ru")).and_then(|x| x.as_str()).map(|e| format!(": {e}")).unwrap_or_default());
+            s.exit = Some(code);
         })
         .map_err(|e| e.to_string());
     spawned?;
@@ -668,6 +704,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": format!("Карта собрана, но не легла в папку сборки: {}: {e}", published.display()), "line": e.to_string()}));
         return 1;
     }
+    // vbsp.log of the output folder is the last run of any map built there; this one stays with the map
+    let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
     if let Some(t) = target {
@@ -680,7 +718,19 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         let r = replace_with_copy(&published, t);
         let mut s = st.lock().unwrap();
         if let Err(e) = r {
-            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана, но в игру не легла: {}: {e}", t.display()), "line": e.to_string()}));
+            let maps = t.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let why = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => format!(
+                    "Windows не дала записать карту в {maps}. Если в игре открыта эта карта, выйдите из неё и нажмите «Собрать ещё раз»; если нет, проверьте папку игры в «Настройки сборки»."
+                ),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory | std::io::ErrorKind::NotFound => format!(
+                    "На месте папки карт игры ({maps}) не папка. Проверьте папку игры в «Настройки сборки»: в ней должна быть папка garrysmod с папкой maps."
+                ),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "На диске с игрой нет места. Освободите место и нажмите «Собрать ещё раз».".to_string(),
+                _ => format!("Карту не удалось записать в {maps}. Проверьте папку игры в «Настройки сборки» и нажмите «Собрать ещё раз»."),
+            };
+            s.lines.push(format!("в игру не легла: {}: {e}", t.display()));
+            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана и лежит в папке сборки, но в игру не легла. {why}"), "line": ""}));
             return 1;
         }
         s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
@@ -697,7 +747,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
 /// goes on the compilers' search path.
 fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
     let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
-    let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+    // the models of the file the compilers get, not of what is spawned in the view: a brush's plants may not be
+    let models: Vec<String> = world.get_resource::<Editor>().map(|ed| crate::content::refs(&ed.doc).models.into_keys().collect()).unwrap_or_default();
     let mut n = 0;
     for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
         let stem = m.trim_end_matches(".mdl");
@@ -723,6 +774,17 @@ fn save_times(out: &Path, mode: &str, done: &std::collections::HashMap<String, f
     let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     all.insert(mode.to_string(), json!(done));
     let _ = std::fs::write(&p, Value::Object(all).to_string());
+}
+
+/// This map's last times of the mode for each of `stages` that has one; none before the compilers have been timed
+/// (a guess by size is too rough to show).
+fn saved_times(out: &Path, mode: &str, stages: &[String]) -> std::collections::HashMap<String, f64> {
+    let seen: serde_json::Map<String, Value> = std::fs::read_to_string(out.join(TIMES)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(m) = seen.get(mode).and_then(|v| v.as_object()) else { return Default::default() };
+    if !["vbsp", "vvis", "vrad"].iter().all(|k| m.get(*k).is_some_and(|x| x.is_f64())) {
+        return Default::default();
+    }
+    stages.iter().filter_map(|s| Some((s.clone(), m.get(s)?.as_f64()?))).collect()
 }
 
 /// Seconds the modes would take: this map's last builds when there were any, else a guess by its size.
@@ -841,6 +903,25 @@ mod tests {
         replace_with_copy(&out.join("n.bsp"), &out.join("m.bsp")).unwrap();
         assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"new map");
         assert!(!out.join("m.bsp.rh_part").exists());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_repeated_build_has_a_time_for_every_stage_it_measured() {
+        let out = std::env::temp_dir().join(format!("pb_times_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let stages: Vec<String> = ["vbsp", "vvis", "vrad", "pack", "install"].map(String::from).to_vec();
+        assert!(saved_times(&out, "draft", &stages).is_empty());
+        let done: std::collections::HashMap<String, f64> = [("vbsp", 1.2), ("vvis", 0.4), ("vrad", 3.0), ("pack", 0.6), ("install", 0.0)].map(|(k, v)| (k.to_string(), v)).into();
+        save_times(&out, "draft", &done);
+        let t = saved_times(&out, "draft", &stages);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t["pack"], 0.6);
+        assert_eq!(t["install"], 0.0);
+        // only the stages of this job
+        assert_eq!(saved_times(&out, "draft", &stages[..3]).len(), 3);
+        assert!(saved_times(&out, "full", &stages).is_empty());
         let _ = std::fs::remove_dir_all(&out);
     }
 }

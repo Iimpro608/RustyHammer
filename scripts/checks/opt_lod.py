@@ -76,15 +76,9 @@ def copies_of(text, model):
 
 
 def open_heavy(e):
-    """«Ещё» → «Что тяжёлое»; at a large UI scale the item sits below the fold, the wheel brings it up."""
-    e.click('tool:Ещё', frames=6)
-    for _ in range(8):
-        r = e.wait_rect('more:view.heavy')
-        if r[3] < 850:
-            break
-        a = e.wait_rect('more:tool.light')
-        e.inp({'move': [(a[0] + a[2]) / 2, (a[1] + a[3]) / 2]}, {'wheel': -4}, frames=6)
-    e.click('more:view.heavy', frames=8)
+    """«Ещё» → «Что тяжёлое»."""
+    import optnav
+    optnav.open_heavy(e)
 
 
 # at 1.5 a 1600×900 window cuts the «Ещё» list off below «Что тяжёлое» (no scrolling there): a 1440p screen

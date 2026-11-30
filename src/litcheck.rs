@@ -417,7 +417,7 @@ fn bad_report(lights: Vec<(DocLight, String)>, buried: Vec<u64>, bvh: Arc<Bvh>, 
         .par_iter()
         .filter_map(|(l, name)| {
             let why = if buried.contains(&l.id) {
-                "внутри браша: свет не выходит наружу".to_string()
+                "внутри блока: свет не выходит наружу".to_string()
             } else {
                 let o = bv(l.origin);
                 if let Some(t) = &terrain {
@@ -584,7 +584,7 @@ fn window(world: &mut World) {
                 } else {
                     "Свет последней сборки"
                 }));
-                let r = ui.checkbox(&mut c.probe, "Щуп под курсором").on_hover_text("Свет на поверхности под курсором и на игроке, стоящем там");
+                let r = ui.checkbox(&mut c.probe, "Свет под курсором").on_hover_text("Сколько света на поверхности под курсором и на игроке, стоящем там");
                 theme::mark(ui.ctx(), "light:probe", r.rect);
                 theme::section(ui, "Самые тёмные места");
                 let busy = c.dark_job.is_some();
@@ -602,14 +602,15 @@ fn window(world: &mut World) {
                 });
                 if let Some((_, r)) = &c.dark {
                     ui.label(theme::dim(format!(
-                        "Проверено мест, куда можно дойти от точек появления: {}, темно в {} ({:.0}%). Свет на игроке, по одному месту на клетку {} ед.:",
+                        "Проверено мест, куда может дойти игрок: {}, из них тёмных {} ({:.0}%).",
                         r.samples,
                         r.dark,
                         100.0 * r.dark as f32 / r.samples.max(1) as f32,
-                        SPOT_CELL as i32
                     )));
                     if r.spots.iter().all(|s| s.why.is_empty()) {
-                        ui.label(theme::dim("Тёмных мест нет: луна и источники света достают везде, куда можно дойти."));
+                        ui.label(theme::dim("Тёмных мест нет: луна и источники света достают везде, куда можно дойти. Ниже — самые тёмные из проверенных, по одному на каждые 10 м:"));
+                    } else {
+                        ui.label(theme::dim("Самые тёмные, по одному на каждые 10 м:"));
                     }
                     egui::ScrollArea::vertical().id_salt("dark_spots").max_height(list_h).show(ui, |ui| {
                         for (k, s) in r.spots.iter().enumerate() {
@@ -708,7 +709,7 @@ fn probe_label(mut contexts: bevy_egui::EguiContexts, mut c: ResMut<Check>, lit:
             ui.label(format!("поверхность{approx} {sl:.4} · {}", words(sl)));
             match pl {
                 Some(l) => ui.label(format!("игрок здесь{approx} {l:.4} · {}", words(l))),
-                None => ui.label(theme::dim("игрок здесь: в толще браша")),
+                None => ui.label(theme::dim("игрок здесь: в толще блока")),
             };
             if s.exact() && !lm {
                 ui.label(theme::faint("не грань сборки: по кубу освещения"));

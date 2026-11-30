@@ -299,14 +299,14 @@ pub fn merge(texts: &[String], mut fresh: impl FnMut() -> u64) -> Result<String,
 impl Refusal {
     pub fn text(&self) -> &'static str {
         match self {
-            Refusal::NoBrush => "это не браш, который можно менять",
+            Refusal::NoBrush => "это не блок, который можно менять",
             Refusal::Merged => "вершины слились бы в одну",
-            Refusal::Flat => "браш стал бы плоским",
-            Refusal::Concave => "браш стал бы вогнутым: вершина ушла бы внутрь",
-            Refusal::Miss => "линия не проходит через браш",
-            Refusal::Thin => "стены такой толщины заполнят браш целиком",
-            Refusal::Sliver => "остался бы кусок тоньше единицы — сдвиньте вычитаемый браш по сетке",
-            Refusal::Apart => "вместе они не складываются в один выпуклый браш: между ними щель или уступ, или они заходят друг в друга",
+            Refusal::Flat => "блок стал бы плоским",
+            Refusal::Concave => "блок стал бы вогнутым: вершина ушла бы внутрь",
+            Refusal::Miss => "линия не проходит через блок",
+            Refusal::Thin => "стены такой толщины заполнят блок целиком",
+            Refusal::Sliver => "остался бы кусок тоньше единицы — сдвиньте вычитаемый блок по сетке",
+            Refusal::Apart => "вместе они не складываются в один выпуклый блок: между ними щель или уступ, или они заходят друг в друга",
         }
     }
 }
@@ -463,6 +463,97 @@ fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
         return None;
     }
     Some(with_sides(text, &keep))
+}
+
+/// `text` with every side wearing the look (material, texture axes) of the side of `sources` that lies the
+/// same way: on the same plane over the same spot first, then on the same plane, then the same kind of side
+/// (on the outline `lo`..`hi` or inside it, as an opening's reveal), then any facing that way. Texture axes
+/// carry their shift in world terms, so a side on the same plane keeps its pattern where it was. Err with a
+/// plain reason when a side has nothing facing its way to take the look from, or when a side on the outline
+/// covers old sides that look different (brick on one half, plaster on the other): one look would paint over
+/// the other.
+pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Result<String, String> {
+    let lost = || "Отделку стены не перенести на новые части — проём не тронут".to_string();
+    struct Src {
+        n: V3,
+        d: f64,
+        c: V3,
+        lo: V3,
+        hi: V3,
+        kv: Vec<(String, String)>,
+    }
+    let polys = |t: &str| -> Option<Vec<(V3, f64, V3, V3, V3, usize)>> {
+        let solid = brushedit::parse(t)?;
+        let (faces, _) = brush::solid_faces(&solid);
+        Some(
+            faces
+                .iter()
+                .filter(|f| f.verts.len() >= 3)
+                .map(|f| {
+                    let k = f.verts.len() as f64;
+                    let c = [0, 1, 2].map(|a| f.verts.iter().map(|v| v[a]).sum::<f64>() / k);
+                    let l = [0, 1, 2].map(|a| f.verts.iter().map(|v| v[a]).fold(f64::MAX, f64::min));
+                    let h = [0, 1, 2].map(|a| f.verts.iter().map(|v| v[a]).fold(f64::MIN, f64::max));
+                    (f.normal, dot(f.normal, f.verts[0]), c, l, h, f.side_index)
+                })
+                .collect(),
+        )
+    };
+    let mut src: Vec<Src> = Vec::new();
+    for t in sources {
+        let kvs = brushedit::side_kvs(t);
+        for (n, d, c, l, h, i) in polys(t).ok_or_else(lost)? {
+            if let Some(kv) = kvs.get(i) {
+                src.push(Src { n, d, c, lo: l, hi: h, kv: kv.clone() });
+            }
+        }
+    }
+    let inner = |n: V3, c: V3| {
+        let a = (0..3).max_by(|x, y| n[*x].abs().total_cmp(&n[*y].abs())).unwrap();
+        c[a] > lo[a] + EPS && c[a] < hi[a] - EPS
+    };
+    let mut sides = brushedit::side_kvs(text);
+    for (n, d, c, flo, fhi, i) in polys(text).ok_or_else(lost)? {
+        if !inner(n, c) {
+            let a = (0..3).max_by(|x, y| n[*x].abs().total_cmp(&n[*y].abs())).unwrap();
+            let looks: std::collections::BTreeSet<(String, String, String)> = src
+                .iter()
+                .filter(|s| dot(s.n, n) > 0.999 && (s.d - d).abs() < EPS)
+                .filter(|s| (0..3).filter(|k| *k != a).all(|k| s.hi[k].min(fhi[k]) - s.lo[k].max(flo[k]) > EPS))
+                .map(|s| {
+                    let get = |k: &str| s.kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                    (get("material").to_ascii_uppercase(), get("uaxis"), get("vaxis"))
+                })
+                .collect();
+            if looks.len() > 1 {
+                return Err("С одной стороны у стены разная отделка — после сдвига одна закрасила бы другую. Проём не тронут".into());
+            }
+        }
+        let tier = |s: &Src| {
+            let plane = (s.d - d).abs() < EPS;
+            if plane && (0..3).all(|a| c[a] > s.lo[a] - EPS && c[a] < s.hi[a] + EPS) {
+                0
+            } else if plane {
+                1
+            } else if inner(s.n, s.c) == inner(n, c) {
+                2
+            } else {
+                3
+            }
+        };
+        let best = src.iter().filter(|s| dot(s.n, n) > 0.999).min_by(|p, q| {
+            tier(p).cmp(&tier(q)).then((p.d - d).abs().total_cmp(&(q.d - d).abs())).then(len(sub(p.c, c)).total_cmp(&len(sub(q.c, c))))
+        }).ok_or_else(lost)?;
+        let Some(side) = sides.get_mut(i) else { continue };
+        for key in ["material", "uaxis", "vaxis", "rotation", "lightmapscale", "smoothing_groups"] {
+            let Some(v) = best.kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()) else { continue };
+            match side.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = v,
+                None => side.push((key.to_string(), v)),
+            }
+        }
+    }
+    Ok(with_sides(text, &sides))
 }
 
 /// The solid under a new id, with new side ids.
@@ -644,18 +735,35 @@ pub fn point_edges(pts: &[V3]) -> Vec<(usize, usize)> {
 }
 
 /// Shapes the «Блок» tool can draw besides a plain block.
-pub const SHAPES: [(&str, &str); 4] = [("block", "Блок"), ("wedge", "Клин"), ("cylinder", "Цилиндр"), ("spike", "Пирамида")];
+pub const SHAPES: [(&str, &str); 5] = [("block", "Блок"), ("wedge", "Клин"), ("gable", "Двускатная"), ("cylinder", "Цилиндр"), ("spike", "Пирамида")];
 
-/// Corners of a shape filling the box `lo`..`hi`: a wedge rises towards +y, a cylinder of `sides` stands
-/// in the base's ellipse, a spike has its tip over the middle. Coordinates are whole units.
+/// Corners of a shape filling the box `lo`..`hi`: a wedge rises towards +y («wedge-y», «wedge+x»,
+/// «wedge-x» towards the others), a gable has its ridge over the middle along the longer side, a cylinder
+/// of `sides` stands in the base's ellipse, a spike has its tip over the middle. Coordinates are whole units.
 pub fn shape_points(shape: &str, lo: V3, hi: V3, sides: u32) -> Option<Vec<V3>> {
     let (x0, y0, z0, x1, y1, z1) = (lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
     let base = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]];
     Some(match shape {
         "block" => base.iter().flat_map(|p| [*p, [p[0], p[1], z1]]).collect(),
-        "wedge" => {
+        "wedge" | "wedge+y" | "wedge-y" | "wedge+x" | "wedge-x" => {
             let mut v = base.to_vec();
-            v.extend([[x0, y1, z1], [x1, y1, z1]]);
+            v.extend(match shape {
+                "wedge-y" => [[x0, y0, z1], [x1, y0, z1]],
+                "wedge+x" => [[x1, y0, z1], [x1, y1, z1]],
+                "wedge-x" => [[x0, y0, z1], [x0, y1, z1]],
+                _ => [[x0, y1, z1], [x1, y1, z1]],
+            });
+            v
+        }
+        "gable" => {
+            let mut v = base.to_vec();
+            if x1 - x0 >= y1 - y0 {
+                let ym = ((y0 + y1) / 2.0).round();
+                v.extend([[x0, ym, z1], [x1, ym, z1]]);
+            } else {
+                let xm = ((x0 + x1) / 2.0).round();
+                v.extend([[xm, y0, z1], [xm, y1, z1]]);
+            }
             v
         }
         "spike" => {

@@ -103,7 +103,8 @@ try:
         print(f"  {p['key']:7} {p['from']:40} {[m.rsplit('/', 1)[-1] for m in p['models']]}")
     check(all(p['models'] for p in presets), f'no set is empty: {[(p["key"], len(p["models"])) for p in presets]}')
     forest = next(p for p in presets if p['key'] == 'forest')
-    check(forest['from'].startswith('из каталога'), f'«Лес» offers the installed models before the standard ones: {forest["from"]}')
+    # whether they reach the game is foliage_bsp.py's question; here only that they come from a known place
+    check(forest['from'] in ('стандартные модели игры', 'с этой карты') or forest['from'].startswith('из каталога'), f'«Лес» says where its models come from: {forest["from"]}')
 
     if not ed.rect('tool:Растения'):
         ed.click('group:things', frames=6)

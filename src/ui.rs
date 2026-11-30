@@ -16,6 +16,7 @@ mod grips;
 mod handles;
 mod more;
 mod newmap;
+mod nogame;
 mod ortho;
 pub(crate) mod overlay;
 pub(crate) mod resources;
@@ -102,8 +103,8 @@ impl Tool {
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
             Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
-            Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
-            Tool::Clip => ("Резать", "выберите браш и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
+            Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
         }
     }
 
@@ -202,8 +203,12 @@ pub struct UiState {
     pub block: Option<Vec3>,
     /// What «Блок» draws: the shape, a cylinder's sides and the height.
     pub block_shape: &'static str,
+    /// The shape the drag makes now: a wedge rises the way the drag goes.
+    pub block_shape_now: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
+    /// What the brush card showed this frame, for the `ui` command.
+    pub brush_card: Option<serde_json::Value>,
     /// «Блок» has looked at the camera since it was picked (and tipped a flat one down).
     block_seen: bool,
     /// The block was started on a brush: its far corner is found on the start's level, through whatever
@@ -233,22 +238,6 @@ pub struct UiState {
     sel_radius: f32,
     rand_scale: [f32; 2],
     pub(crate) extra: extra::ExtraUi,
-}
-
-fn help_flag() -> std::path::PathBuf {
-    catalog::cache_dir().join("help_seen")
-}
-
-/// «Как пользоваться» opens by itself on the very first start only, however it is then closed
-/// (button, Esc, or replaced by the tour).
-fn help_first_time() -> bool {
-    let f = help_flag();
-    if f.exists() {
-        return false;
-    }
-    let _ = std::fs::create_dir_all(catalog::cache_dir());
-    let _ = std::fs::write(f, "1");
-    true
 }
 
 impl UiState {
@@ -287,7 +276,7 @@ impl UiState {
             more_open: false,
             was_placing: false,
             tg: Default::default(),
-            help: help_first_time(),
+            help: false,
             confirm_exit: false,
             lamp: Default::default(),
             num: NumEdit::default(),
@@ -314,9 +303,11 @@ impl UiState {
             measure: (None, None),
             block: None,
             block_shape: "block",
+            block_shape_now: "block",
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
             block_seen: false,
+            brush_card: None,
             block_level: false,
             block_box: None,
             block_stuck: [false; 4],
@@ -355,7 +346,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -975,14 +966,18 @@ struct HoverKey {
     brush_tool: bool,
 }
 
-/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): the base snapped
-/// outward to the grid, the bottom at the lower of the two ground heights. None for a base under one cell.
+/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): each side on the
+/// nearest grid line, so a drag from one line to the next is one cell and not three; a side that would
+/// close the base goes outward instead. The bottom at the lower of the two ground heights. None for a base
+/// under one cell.
 pub fn block_corners(a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<([f64; 3], [f64; 3])> {
     let (sa, sb) = (to_source(a), to_source(b));
     let g = grid.max(1.0) as f64;
-    let lo = |k: usize| ((sa[k].min(sb[k]) as f64) / g).floor() * g;
-    let hi = |k: usize| ((sa[k].max(sb[k]) as f64) / g).ceil() * g;
-    let (x0, x1, y0, y1) = (lo(0), hi(0), lo(1), hi(1));
+    let side = |k: usize| {
+        let (m, n) = ((sa[k].min(sb[k]) as f64) / g, (sa[k].max(sb[k]) as f64) / g);
+        if n.round() > m.round() { (m.round() * g, n.round() * g) } else { (m.floor() * g, n.ceil() * g) }
+    };
+    let ((x0, x1), (y0, y1)) = (side(0), side(1));
     if x1 - x0 < g || y1 - y0 < g {
         return None;
     }
@@ -996,9 +991,13 @@ fn stick_reach(grid: f32) -> f64 {
     (grid as f64 * 0.5).clamp(4.0, 32.0)
 }
 
+/// A block's bottom read from f32 ray maths a hair under a whole unit (15.99998 on a top or ground at 16)
+/// stands on that unit, not one below it.
+const HEIGHT_SNAP: f64 = 1e-3;
+
 /// The block of a drag from `a` to `b` with its sides laid on the faces of neighbouring brushes where
 /// they come within reach, so a beginner's block meets a wall flush instead of a grid step off. The
-/// rest goes outward by the grid as [`block_corners`]. Returns the box and which of −x, +x, −y, +y stuck.
+/// rest goes to the grid as [`block_corners`]. Returns the box and which of −x, +x, −y, +y stuck.
 fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<(([f64; 3], [f64; 3]), [bool; 4])> {
     let (mut lo, mut hi) = block_corners(a, b, grid, height)?;
     let (sa, sb) = (to_source(a), to_source(b));
@@ -1050,9 +1049,37 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     // what is lower under the rest of it, as a roof over a room does
     let start = [sa[0] as f64, sa[1] as f64, sa[2] as f64];
     // (the top itself: a start on a brush's side meets nothing just under it, or meets it at once)
-    if brushes.ray([start[0], start[1], start[2] + 2.0], [0.0, 0.0, -1.0], &none, false).is_some_and(|h| (1.0..=3.0).contains(&h.1)) {
+    if let Some((on, t0)) = brushes.ray([start[0], start[1], start[2] + 2.0], [0.0, 0.0, -1.0], &none, false).filter(|h| (1.0..=3.0).contains(&h.1)) {
+        // on a sloped top (a chimney on a roof) the bottom goes to where that top is lowest under the block,
+        // so no gap shows on the downhill side; what is under the block beyond that brush does not count
+        let top = brushes.info.get(&on).map_or(start[2], |i| i.geo.hi[2]) + 2.0;
+        // a roof's edge inside the footprint is where it is lowest, and fixed steps step over it: the
+        // samples take the edges too, a hair inside the roof
+        let marks = |k: usize| {
+            let mut v: Vec<f64> = (0..=4).map(|i| lo[k] + (hi[k] - lo[k]) * i as f64 / 4.0).collect();
+            if let Some(i) = brushes.info.get(&on) {
+                for e in [i.geo.lo[k] + 0.05, i.geo.hi[k] - 0.05] {
+                    if e > lo[k] && e < hi[k] {
+                        v.push(e);
+                    }
+                }
+            }
+            v
+        };
+        // the start comes from f32 view maths (15.99998 on a top at 16): the height of the top itself is
+        // the brush's own, met by the f64 ray from just above it
+        let mut z = start[2] + 2.0 - t0;
+        for x in marks(0) {
+            for y in marks(1) {
+                if let Some((id, t)) = brushes.ray([x, y, top], [0.0, 0.0, -1.0], &none, false) {
+                    if id == on {
+                        z = z.min(top - t);
+                    }
+                }
+            }
+        }
         let h = hi[2] - lo[2];
-        lo[2] = start[2].round();
+        lo[2] = (z + HEIGHT_SNAP).floor();
         hi[2] = lo[2] + h;
         return Some(((lo, hi), stuck));
     }
@@ -1073,7 +1100,7 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     }
     if let Some(f) = floor {
         let h = hi[2] - lo[2];
-        lo[2] = f.floor();
+        lo[2] = (f + HEIGHT_SNAP).floor();
         hi[2] = lo[2] + h;
     }
     Some(((lo, hi), stuck))
@@ -1083,6 +1110,21 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
 /// one starts and the far corner of a drag runs off towards the horizon.
 const BLOCK_MIN_PITCH: f32 = 30.0;
 const BLOCK_PITCH: f32 = 55.0;
+
+/// A wedge rises the way the drag went, along the axis it went further.
+fn shape_along(shape: &'static str, a: Vec3, b: Vec3) -> &'static str {
+    if shape != "wedge" {
+        return shape;
+    }
+    let (sa, sb) = (to_source(a), to_source(b));
+    let (dx, dy) = (sb[0] - sa[0], sb[1] - sa[1]);
+    match (dx.abs() > dy.abs(), dx > 0.0, dy >= 0.0) {
+        (true, true, _) => "wedge+x",
+        (true, false, _) => "wedge-x",
+        (false, _, true) => "wedge",
+        (false, _, false) => "wedge-y",
+    }
+}
 
 /// Where a block drag starts, and whether on a brush. On a brush's top it starts there; a press on a
 /// brush's side goes through it to the level that brush stands on, as a wall in front hides the floor
@@ -1101,7 +1143,11 @@ fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> 
     if n.y.abs() >= 0.3 {
         return (Some(p), true);
     }
-    let Some(base) = b.info.get(&id).map(|i| i.geo.lo[2] as f32) else { return (Some(p), true) };
+    let Some((base, top)) = b.info.get(&id).map(|i| (i.geo.lo[2] as f32, i.geo.hi[2] as f32)) else { return (Some(p), true) };
+    // the side of something low, a floor's edge: the pointer is on the ground by it, not behind it
+    if top - base < 32.0 {
+        return (Some(p), false);
+    }
     let dy = r.direction.y;
     let s = (base - r.origin.y) / dy;
     if dy < -1e-3 && s > 0.0 {
@@ -1280,8 +1326,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
                 }
-            } else if let (Some(p), Some((_, n))) = (origin, hit) {
-                ghost_origin = Some(world.resource::<UiState>().lamp.origin(p, n));
+            } else if let (Some(p), Some((hp, n))) = (origin, hit) {
+                // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
+                let at = if n.y.abs() < 0.7 { hp } else { p };
+                let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
+                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1328,9 +1377,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             kv: scale_kv,
                         },
                         None => {
-                            let (p, n) = hit.unwrap_or((o, Vec3::Y));
+                            let n = hit.map_or(Vec3::Y, |h| h.1);
                             crate::lamp::show_light(world);
-                            world.resource::<UiState>().lamp.place(origin.unwrap_or(p), n)
+                            world.resource::<UiState>().lamp.place_at(o, n)
                         }
                     };
                     world.resource_mut::<Actions>().push(a);
@@ -1408,9 +1457,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
             if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
-                if press {
-                    world.resource_mut::<Actions>().last_ui = Some("Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз".into());
-                }
+                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
+                world.resource_mut::<Actions>().last_ui = Some(why.into());
                 return;
             }
             if press {
@@ -1439,9 +1487,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 _ => None,
             };
             {
+                let end = far.or(hit.map(|h| h.0));
                 let mut u = world.resource_mut::<UiState>();
                 u.block_box = shaped.map(|s| s.0);
                 u.block_stuck = shaped.map_or([false; 4], |s| s.1);
+                u.block_shape_now = match (start, end) {
+                    (Some(a), Some(b)) => shape_along(u.block_shape, a, b),
+                    _ => u.block_shape,
+                };
             }
             if buttons.just_released(MouseButton::Left) {
                 let start = world.resource_mut::<UiState>().block.take();
@@ -1451,7 +1504,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
                 let (shape, sides, material) = {
                     let u = world.resource::<UiState>();
-                    (u.block_shape, u.block_sides, u.block_material.clone())
+                    (u.block_shape_now, u.block_sides, u.block_material.clone())
                 };
                 let Some(((lo, hi), _)) = shaped else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
@@ -1541,8 +1594,17 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 } else if p0.distance(p1) < 5.0 {
                     click_pick(world, p1, r, shift);
                 } else if tool == Tool::Select {
+                    // things and blocks are never selected together, and a frame that caught a thing is
+                    // about that thing: blocks only when it caught none, and Shift adds to things already held
                     let ids = box_pick(world, p0, p1);
-                    world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
+                    let adding_things = shift && !world.resource::<Selection>().ids.is_empty();
+                    let blocks = if ids.is_empty() && !adding_things { frame_blocks(world, p0, p1) } else { Vec::new() };
+                    if !ids.is_empty() || blocks.is_empty() {
+                        world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: !shift, min: None, max: None, exact: false });
+                    }
+                    if !blocks.is_empty() {
+                        world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(blocks), add: shift, ..Default::default() }));
+                    }
                 }
             }
         }
@@ -1607,6 +1669,53 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
     };
     drop(u);
     world.resource_mut::<Actions>().push(select_one(id, false));
+}
+
+/// Brushes lying wholly inside the screen rectangle, as a frame in Hammer takes them; the ground and
+/// brushes as big as the map are left out, so a frame over a house takes the house and not the land.
+/// A brush the ground hides on every side (the 3D sky room under the map, a cellar under a hill) is not
+/// taken; one hidden only by other brushes is, as walls under a roof are part of the house.
+fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
+    let Ok((cam, gt)) = q.single(world) else { return vec![] };
+    let (cam, gt) = (cam.clone(), *gt);
+    let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return vec![] };
+    let mut out: Vec<u64> = brushes
+        .info
+        .iter()
+        .filter(|(id, i)| !i.geo.disp && !i.geo.tools && !i.huge() && brushes.pickable(**id))
+        .filter(|(_, i)| {
+            (0..8).all(|c| {
+                let p = [0, 1, 2].map(|k| if c >> k & 1 == 1 { i.geo.hi[k] } else { i.geo.lo[k] });
+                cam.world_to_viewport(&gt, Vec3::from(scene::to_bevy(p))).is_ok_and(|s| s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y)
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let eye = gt.translation();
+    let terrain = brushes.terrain();
+    out.retain(|id| {
+        let Some(i) = brushes.info.get(id) else { return false };
+        let (lo, hi) = (i.geo.lo, i.geo.hi);
+        // points spread over every side, a hair inside it: one seen straight from the eye shows the brush
+        (0..6).any(|f| {
+            let (k, up) = (f / 2, f % 2 == 1);
+            (0..9).any(|n| {
+                let mut p = [0.0f64; 3];
+                for a in 0..3 {
+                    let at = [0.1, 0.5, 0.9][if a == (k + 1) % 3 { n % 3 } else { n / 3 }];
+                    p[a] = lo[a] + (hi[a] - lo[a]) * at;
+                }
+                p[k] = if up { hi[k] - 0.01 } else { lo[k] + 0.01 };
+                let to = Vec3::from(scene::to_bevy(p)) - eye;
+                let dist = to.length();
+                dist < 1.0 || terrain.as_ref().is_none_or(|t| t.ray(eye, to / dist, dist).is_none_or(|h| h.t > dist - 1.0))
+            })
+        })
+    });
+    out.sort_unstable();
+    out
 }
 
 /// Visible point entities whose origin projects inside the screen rectangle and is not behind
@@ -1937,7 +2046,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             match ui.block_box {
                 Some((lo, hi)) => {
                     // the shape's own outline: its corners joined where they share two faces
-                    let pts = crate::reshape::shape_points(ui.block_shape, lo, hi, ui.block_sides).unwrap_or_default();
+                    let pts = crate::reshape::shape_points(ui.block_shape_now, lo, hi, ui.block_sides).unwrap_or_default();
                     let at = |p: [f64; 3]| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
                     for (i, j) in crate::reshape::point_edges(&pts) {
                         gizmos.line(at(pts[i]), at(pts[j]), c);
@@ -2289,7 +2398,9 @@ fn ui_system(
                 let set = &u.icons;
                 let s = &*settings;
                 let mut c = None;
-                if theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true).clicked() {
+                let r = theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true);
+                theme::mark(ui.ctx(), "top:help", r.rect);
+                if r.clicked() {
                     c = Some(Cmd::Help);
                 }
                 if theme::icon_button(ui, set, Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true).clicked() {
@@ -2652,7 +2763,7 @@ fn ui_system(
                 let (w, d, h) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
                 let mut txt = format!("{} × {} × {} ед.\n{} × {} × {} м", n(w), n(d), n(h), m(w), m(d), m(h));
                 if u.block_stuck.iter().any(|s| *s) {
-                    txt.push_str("\nприжат к соседнему брашу");
+                    txt.push_str("\nприжат к соседнему блоку");
                 }
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "block_size".into()));
                 let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(190, 230, 255));
@@ -2838,21 +2949,43 @@ fn ui_system(
 
     // windows
     if let Some(r) = &restore {
-        egui::Window::new("Найдена автокопия").constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
-            ui.label(format!(
-                "Автокопия {} новее рабочей копии карты: в ней {}, которых нет в файле.",
-                if r.age_min == 0 { "минуту назад".to_string() } else { format!("от {} назад", crate::names::count(r.age_min as usize, "минуты", "минут", "минут")) },
-                crate::names::count(r.count(), "изменённая вещь", "изменённые вещи", "изменённых вещей")
-            ));
-            ui.label(kb("Так бывает, если редактор закрылся без сохранения или упал."));
-            ui.horizontal(|ui| {
-                if ui.button("Восстановить").clicked() {
-                    actions.push(Action::Restore { apply: true });
-                }
-                if ui.button("Не нужно").on_hover_text("Автокопия будет переименована в .discarded.vmf").clicked() {
-                    actions.push(Action::Restore { apply: false });
-                }
-            });
+        let when = if r.age_min == 0 { "меньше минуты назад".to_string() } else { format!("{} назад", crate::names::count(r.age_min as usize, "минуту", "минуты", "минут")) };
+        let changes = crate::names::count(r.count(), "изменение", "изменения", "изменений");
+        // above the floating bars and the first-steps card: the answer decides what the map is
+        egui::Window::new("Несохранённая работа").order(egui::Order::Foreground).constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
+            ui.set_max_width(460.0);
+            if r.same {
+                ui.label(format!("В прошлый раз редактор закрылся, не сохранив карту. Работа уцелела: {changes}, записано {when}."));
+                ui.label(kb("После восстановления карту нужно сохранить как обычно."));
+                ui.horizontal_wrapped(|ui| {
+                    let yes = ui.button(format!("Восстановить несохранённое ({changes})"));
+                    crate::ui::theme::mark(ui.ctx(), "restore:yes", yes.rect);
+                    if yes.clicked() {
+                        actions.push(Action::Restore { apply: true });
+                    }
+                    let no = ui.button("Не нужно").on_hover_text("Копия не удаляется: она останется в папке данных редактора");
+                    crate::ui::theme::mark(ui.ctx(), "restore:no", no.rect);
+                    if no.clicked() {
+                        actions.push(Action::Restore { apply: false });
+                    }
+                });
+            } else {
+                let what = if r.said > 0 { format!(" ({changes})") } else { String::new() };
+                ui.label(format!("Осталась копия несохранённой работы над этой картой{what}, записана {when}. Но сама карта с тех пор изменилась: её сохранили заново или правили в другой программе."));
+                ui.label(kb("Поэтому копия не накладывается на карту — так можно было бы потерять новое. Её можно открыть рядом как отдельную карту и перенести нужное."));
+                ui.horizontal_wrapped(|ui| {
+                    let open = ui.button("Открыть как отдельную карту").on_hover_text("Копия сохранится рядом с картой под новым именем и откроется. Сама карта не изменится");
+                    crate::ui::theme::mark(ui.ctx(), "restore:open", open.rect);
+                    if open.clicked() {
+                        actions.push(Action::Restore { apply: true });
+                    }
+                    let del = ui.button("Удалить копию");
+                    crate::ui::theme::mark(ui.ctx(), "restore:delete", del.rect);
+                    if del.clicked() {
+                        actions.push(Action::Restore { apply: false });
+                    }
+                });
+            }
         });
     }
     // a clean save is not news worth a window that waits for «Понятно» and outlives the map
@@ -3045,7 +3178,8 @@ fn ui_system(
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
         let cat_rows: Vec<serde_json::Value> =
-            u.browser.cat_rows.iter().take(24).map(|p| serde_json::json!({"model": p, "title": cat.map(|c| c.display(p)), "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone())})).collect();
+            u.browser.cat_rows.iter().zip(&u.browser.cat_labels).take(24).map(|(p, l)| serde_json::json!({"model": p, "title": l, "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone()), "kind": cat.map(|c| c.tags_of(p).into_iter().find(|t| t.starts_with("kind_"))), "noun": cat.and_then(|c| c.tags.get(p)).map(|a| a.noun.clone()), "pack": cat.and_then(|c| c.item(p)).map(|i| i.pack.clone())})).collect();
+        let brush_card = u.brush_card.take();
         actions.ui_report = serde_json::json!({
             "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
@@ -3093,6 +3227,7 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
+        actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
@@ -3128,7 +3263,7 @@ fn ui_system(
 fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
     let all = lines.join("\n").to_lowercase();
     let why = if all.contains("leak") {
-        "карта «протекает» — где-то дыра наружу (вода, окно, щель между брашами)"
+        "карта «протекает» — где-то дыра наружу (вода, окно, щель между блоками)"
     } else if all.contains("max_map") || all.contains("exceeded") || all.contains("limit") {
         "превышен один из пределов движка (число вещей, граней или света)"
     } else if all.contains("no such file") || all.contains("not found") || all.contains("не найден") {
@@ -3228,7 +3363,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Foliage => {
             // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
             let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
-            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need.min(ui.available_height() * 0.6)) };
+            // below it the catalogue needs about 330 points for its search, filters and one row of tiles
+            let room = (ui.available_height() - 330.0).max(150.0);
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need).min(room) };
             let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
             theme::mark(ui.ctx(), "foliage:card", out.inner_rect);
         }

@@ -5,6 +5,21 @@
   0.00 on a rerun (wf-world, 2026-11-30). Likely a frame taken before the baked view redrew after the hide;
   check what the matrix waits on before the shot.
 
+## Beginner walk of «Свет» (scripts/checks/light_walk.py <scale> day|night)
+New small map, «Дом целиком», a lamp of each kind inside and in the yard, sliders, «Осветить», three modes,
+undo/redo, save, reopen, draft build. Passes at 1.0/1.5 × day/night: room 8–15 → 75–82 with lamps, every
+lamp in open air (room box or 4–400 over ground outside the house), baked view loads this build's BSP and
+agrees with fast within 5 %. Fixed on the way: torch snapped into the wall, lamp into the ceiling, bar over
+the view at 1.5, jargon on the lamp card and in «Проверка света», baked view never finding a new map's build
+(it looked beside the VMF; builds land in the project's out folder). Not mine: «браш» in the terrain hover
+status; Escape does not close the finished build window.
+
+## Built-in sets on a new map reach the BSP (scripts/checks/foliage_bsp.py)
+Sets take the map's models, the project's own folder, else stock game models; never addons or export packs
+(those are .gma: the build unpacks them for vbsp, players without the subscription would not have them).
+Check by result: a stroke of every set, save, draft build, each planted model is a static prop and is in the
+game's VPKs or the BSP pakfile. 1.0 and 1.5: 17 of 17, missing 0.
+
 ## Plants on a new map (ad4bd92)
 A set takes the map's models, else this install's catalogue by kind tag (project folder, then the pack with
 most fitting models, topped up from the next), else `stock.rs` (wf-assets). The card says where the models

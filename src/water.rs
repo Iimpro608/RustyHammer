@@ -492,6 +492,8 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
                 return Err(format!("глубина воды — не меньше {MIN_DEPTH} ед.").into());
             }
             let mat = water_material(world);
+            // a map with no water yet has never loaded this material, and a brush without it is not drawn
+            crate::brushes::ensure_material(world, &mat);
             let (sid, text) = {
                 let mut ed = world.resource_mut::<Editor>();
                 let sid = ed.doc.alloc_id();

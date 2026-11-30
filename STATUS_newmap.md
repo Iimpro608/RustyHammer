@@ -22,6 +22,8 @@ Branched from `integration` (a33ed89).
 
 8. **Maps made elsewhere** (`src/doc.rs`, `src/foreign.rs`, `src/ui/foreign.rs`). A survey of 17 VMFs on this disk (game Hammer examples, VMF crate samples, BSPSource decompiles, Hammer++ saves up to 37 MB): every file that is a map opens in 3–6 s, saves untouched byte for byte, and an edit of one entity and one brush leaves every other byte as it was. A changed entity is now written back into its own block (only changed values, removed lines, new keys after the head), so keys Hammer wrote after `connections`, odd spacing and unknown children stay. A note «Неизвестное, сохранено как есть» (top left of the view, «Что именно?» / «Понятно») lists what the editor neither draws nor edits: func_instance contents, info_overlay, infodecal, Hammer-hidden things, Hammer groups, entities without an id, cordon frames (the empty `cordons` block every map has does not count) and other blocks (Hammer++ `*_plus`). Maps made by «Новая карта» get no note. Control command `foreign` (close).
 9. **Visgroups in «Слои»** (`src/visgroups.rs`). A Hammer map's visgroups appear under «Группы из Hammer» in the «Слои» menu with their colour, nesting and size; a switch hides the group's things and brushes (brush entities by their brushes) in the view only, like Hammer's eye; a child turned on inside a switched-off parent brings the parent on and keeps the siblings off; «Показать всё» turns them all on. The file is not touched. Control command `visgroups` (list, hide, show, only, all).
+10. **First view of a map without info_player_start** (`src/main.rs` `overview`, `frame_overview`, `frame_box`, `refit_overview`; `src/scene.rs` `SPAWN_CLASSES`; `src/sky3d.rs` `room_box`). The view stands at info_player_start, else at info_player_deathmatch, info_player_terrorist, info_player_counterterrorist or info_player_teamspawn (DM, TTT, CS:S, TF2 maps). Without any of them: from the south-west, 40° down, over the box of all brushes and terrain (displacements count), without tool brushes and without the 3D sky room around sky_camera; the distance is fitted to height and width so every corner lands inside the 3D view, and the box's middle is the view's middle (the eye moved sideways, the panels taken into account). Opened from the start screen, the first frame still has the start screen's layout: for 3 s the overview is framed again once the map's panels are up, unless the camera was moved. `status` reports `camera_view` (field of view, window size) for the checks.
+11. **«С чего начать» under a modal card**: the tiles are off the screen while egui has a modal layer (the «Новая карта» card is an `egui::Modal`, which the window test did not see). Clicks under the card were already blocked by egui; the tiles were drawn under the dimmed backdrop.
 
 ## Checks (scripts/checks, sandbox scratchpad/sbnew, ports 27940–27959)
 
@@ -38,7 +40,9 @@ Branched from `integration` (a33ed89).
 - `newmap_buildmodes.py [scale]`: the three modes offered, «Положить в игру» / «Открыть в игре» off and «Открыть» locked until «Положить» is ticked; «Область» + both: cut (50 brushes in the box), sealed, no leak, one spawn at the camera, copied into the sandbox install folder (bytes equal), the game start stopped at the dry run; next dialog off again and knows the file is there; «Полная» into the game only, then the «Открыть в игре» button; the real game maps folder unchanged. 1.0 and 1.5.
 - `newmap_foreign.py`: the survey table (opens, seconds, entities, untouched save, edit touches only its own blocks, displacement powers, visgroups, instances, overlays/decals, cordons, hidden, groups, entities with the generic icon, what the note lists). Exits nonzero on any data change.
 - `newmap_foreign_ui.py [scale]`: rp_duskfall copy: the note with overlays/decals/cordons, «Что именно?», «Понятно»; 86 groups; the top group off hides 51 things and 761 brushes in 0.2 s; Chapel back on brings the parent on, siblings off; no unsaved mark; saved under a new name = the original byte for byte. 1.0 and 1.5.
-- `newmap_starter.py [scale]`: each tile opens its tool through a click; tiles hide while working and under «Мир» / «Границы мира», return after Esc, go when a crate is placed, back after undo, «Убрать». 1.0 and 1.5.
+- `newmap_starter.py [scale]`: the tiles are off the screen under the «Файл → Новая карта…» card, a click where a tile stood changes nothing, Esc brings them back; each tile opens its tool through a click; tiles hide while working and under «Мир» / «Границы мира», return after Esc, go when a crate is placed, back after undo, «Убрать». 1.0 and 1.5.
+
+- `newmap_overview.py [scale]`: small sandbox maps written by the check: a tower 8000 high (every box corner inside the 3D view), terrain only in a tool shell (the ground inside the view and over 35% of its width, not at the default place), a playable part plus a sky room around sky_camera (the editor finds that room; the playable part inside the view, centred on it, over 35% of its width; the room out of the view), the same with info_player_deathmatch and info_player_teamspawn (the view at the deathmatch spawn, eye height, its yaw). 1.0 and 1.5 pass; the published build 6e62143 fails 8 of them.
 
 ## Checks of the batch 41c84a0 (2026-11-30)
 
@@ -95,6 +99,36 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 
 - nmlib port guard: a port answers only when the editor's log shows its own pid with that port; otherwise the run stops and kills its editor.
 
+### Build safety, review 4 P1 (2026-11-30)
+
+- Plain builds run in a new folder `<out>/.rh_build/<ms>-<pid>-<k>` (marked `.rh_job`, removed when the build ends). The cut map of «Область», the compilers' files and addon models (`.rh_addon_models`) live only there. The BSP is renamed over the last good one only when whole, and the logs are moved out. Install copies beside the game's map and renames over it.
+- An output folder that is the map's folder, above it, or its content is refused in plain Russian, in the build window (`Missing` key `output`) and in «Настройки сборки». `.plaintimes.json` stays in `<out>`.
+- newmap_buildsafe: 7 of 7 failed on the old exe (source vmf overwritten; a cancelled full build deleted the last BSP). It passes at 1.0 and 1.5; buildmodes and ownblend pass at 1.0.
+
+### «Проблемы» on an empty map
+
+- A new map listed its sun, sun disc, fog and shadows as «далеко за краем карты» (4 on every size): they stand at sky/2, and the bounds came from the drawn world without the sky walls. «Outside» now means outside the box of all brushes, sky included, and also past the drawn world's bounds. Whole-map classes are never counted.
+- newmap_noproblems: every size shows 0 at 1.0 and 1.5, and a crate written above the sky is still the one problem. It failed (4 per size) on the old exe.
+
+### Heightmap export and «Положить в игру» (2026-11-30)
+
+- Heightmap export takes only a .png name (adds the extension when there is none). It refuses the map and its project, and a folder. An existing file is replaced only when the save dialog asked; the system save dialog asks by default, and a direct `export` call needs `replace: true`. It writes `*.png.rh_part`, then renames. Covered in newmap_heightmap; the old exe replaced a picture silently.
+- Game-folder reasons name the button and the folder («Нажмите «Найти…» в строке Garry's Mod… выберите папку GarrysMod»). Picking the inner `garrysmod` folder is taken as its GarrysMod.
+- A failed install gives the reason in Russian by error kind; the system text goes to the log. A failed game start says to type `map <name>` in the console. `WF_GMOD=""` simulates a machine without Steam.
+- newmap_install (none / wrong / inner garrysmod / right game; blocked maps folder) passes at 1.0 and 1.5, shots looked at.
+
+### No Garry's Mod: the line and «Найти…» (2026-11-30)
+
+- Start screen: a line across the top «Игра Garry's Mod не найдена — материалы и модели не видны» with «Найти…»; the emblem shrinks by its height so the buttons stay put. 3D view of a map whose project has no game (and takes game content): the same line over the view. Once found but the map was read without it: «Перечитать» (only when saved).
+- «Найти…» asks for the GarrysMod folder (`project pick what=gmod`). A folder without the game is refused under the line; the inner `garrysmod` folder counts as its GarrysMod. The choice is kept in `gmod.txt` beside settings.json for every map without its own game folder, a project with a wrong game folder takes it, and a saved open map is read again.
+- `WF_PICK_DRY=1` makes «Найти…» only note what was asked (`project asked`), so a hidden check never puts a system dialog on the desktop.
+- newmap_nogame: passes at 1.0 and 1.5, shots looked at (checker → ground after the pick, no line after a restart). The start screen's left column ends above the version line with the line shown.
+- Seen, not mine: at 1.5 without any line, «или перетащите файл .vmf» runs into the version line on the start screen.
+
+### Batch-12 world_walk «Черновик» stall
+
+- Not reproduced on the same exe: world_walk (own sandbox) and newmap_reopenbuild (default new map → save → restart → «Последние проекты» → draft) pass at 1.0 and 1.5. In the stalled run no work folder was made and no error was logged, so start() was never reached; the GPU had reset several times minutes before.
+
 ### Foreign maps (newmap_foreign.py, 17 files)
 
 | file | from | MB | opens | s | untouched save = file | edit touches only its blocks | visgroups | note lists |
@@ -112,3 +146,12 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 
 - Foreign maps: func_instance contents, info_overlay and infodecal are outlines with names only (not real geometry); Hammer groups select brush by brush, cordons are not shown. A file without a `world` block is refused as before, nothing is written.
 - The limits window reads the last build of the working copy (rp_wf_edit) even on a plain map; plain maps' own BSP is not read there yet.
+
+## Foreign-map walk (task 3), stopped mid-way 2026-11-30
+
+- Done: a794213 (build dialog refusal/log/Esc/wording/first estimate; start screen layout), handed to wf-merge.
+- New: scripts/checks/newmap_walk.py: drag .vmf in, look around, click+carry a prop, sculpt on a displacement, Ctrl+S, diff blocks, reopen, draft build. Maps: ttt_traitorcheck (game sample), gm_wildwest2_mines_d, rp_ruined_forest_temple_d (decompiled), sandbox copies in sbnew/walk.
+- traitorcheck: passes (open 2 s, only the moved door changed, draft 4 s).
+- Found and fixed (src/main.rs, compiled, not yet re-walked): a foreign map without info_player_start opened at the first Widows Field place (2200,-11846), an empty grey view. Places now apply only to the working copy; other maps get an overview of all brushes (`overview`).
+- Next: run `python -I -X utf8 scripts/checks/newmap_walk.py 1.0` (all three maps), look at the shots (opened view of each map), report the findings list to team-lead, send others to owners. Notice «Неизвестное, сохранено как есть» (cordon) shows on the TTT map; judge whether it is too scary.
+- Disk rule: delete the sandbox when a check passes.

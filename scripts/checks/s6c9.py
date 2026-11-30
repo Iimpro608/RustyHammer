@@ -80,7 +80,7 @@ try:
     corners = e.call(cmd='brush', op='corners', brush=kept)['corners'] if kept else []
     print('merged', i.get('ids'), lo, hi, len(corners), hist[-1:])
     check(i.get('selected') == 1 and len(corners) == 8 and abs(lo[0] - A[0][0]) < 0.01 and abs(hi[0] - B[1][0]) < 0.01, f'one box over both: {lo} {hi}, {len(corners)} corners')
-    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Слить браши', f'one undo step: {hist[-1:]}')
+    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Слить блоки', f'one undo step: {hist[-1:]}')
     check(not e.try_call(cmd='brush', op='corners', brush=b)[0], 'the second brush is gone')
     print(e.shot('merged'))
     e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=10)

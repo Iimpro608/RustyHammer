@@ -1,4 +1,42 @@
-# Branch app: status on 2026-11-29 (late)
+# Branch app: status on 2026-11-30
+
+## Copy of unsaved work (crash copy), 2026-11-30
+
+Code: `src/crashcopy.rs` (all of it), thin hooks in `src/main.rs` (`autosave` system, `check_autosave`, `on_render_error`), the answer in `src/actions.rs` (`Action::Restore`), the window in `src/ui.rs`. Checks: `scripts/checks/crash_copy.py <exe> [--scale 1.5] [case ...]`, `scripts/checks/crash_copy_perf.py <exe>`.
+
+Second step (changes-only file), same day:
+- The copy is two files per editor now. `….crash.delta` (JSON) holds only the changed things, brushes and world keys with the base identity; it is the one written 2 s after the last edit, and its cost follows the change, not the map (2–48 ms on Widows Field; the first one of a session also hashes the map's file once, in the background). `….crash.vmf`, the whole map, follows it and is spaced 50× its own cost as before; it is only needed to open a copy as a separate map after the map itself changed. A panic or a lost device writes the changes file alone.
+- On opening, the newer of the two files that match the map is used (the changes are laid over the map's own text). If only the changes file is left and the map changed, «Открыть как отдельную карту» lays them over the map as it is today, into the separate file.
+- So the big-map gap is gone for the usual case; what is left: after the map was changed by another program, the separate map can lack the edits made since the last whole-map write (up to a minute on a big map).
+- Proof: `crash_copy.py <exe> kill5wf` (sandbox copy of the Widows Field working copy, opened as a plain map, so its ground is untextured there) at 1.0 and 1.5: the house (40–41 changes, a 100 KB file) is on disk 2.1 / 1.8 s after the click, longest frame meanwhile 7.0 / 25.5 ms, kill at 5.2 s when the whole-map file does not have the house yet, restart, offer, click, 15 of 15 / 14 of 14 pieces, picture equal to the one before the kill. The nine regular cases at 1.0 and 1.5: 81 checks each, all ok. `crash_copy_perf.py`, 4 runs: longest frame from «settled» to both files written 6.6 / 8.0 / 52.0 / 18.4 ms; the 52 ms run had a 60.8 ms frame in its quiet seconds too (other work on the machine), not proven to be unrelated. `cargo test --release`: 173 passed.
+- Both check scripts delete their sandbox when everything passed (shots and the editors' stderr logs stay).
+
+How it works now (first step; read together with the above):
+- The main thread hands over a snapshot of what differs from the map's file (changed things, changed brushes, changed world keys) at most twice a second. Nothing is rendered or written on the main thread.
+- A background thread (below normal priority) rebuilds the map from its file plus the snapshot and writes the copy 2 s after the last change; work that never pauses is written every 30 s. The next write waits 50× the time the last one took (a minute at most), so a big map is not rewritten every few seconds. A panic, an error exit and a lost graphics device write the same snapshot on the spot. A hang needs nothing special: the writer does not depend on the main thread.
+- One file per running editor: `<map>.<path hash>.<pid>-<start time>.crash.vmf` in the autosave folder. Its last block `rusty_hammer_copy` holds the base it was made against (size, time, FNV-64 of the map file's text), the number of changes and the changed world keys. Payload and identity are one file, written to a temporary name, synced and renamed.
+- A copy is rebuilt only while the map on disk still has the size and time the document was read with (checked before and after reading). If another program changed the file under the open editor, the writer asks the main thread for the whole text (one frame held, at most once per «Автокопия» interval) — the only case left where the main thread renders.
+- Each editor holds `<session>.alive` open without sharing. Another editor skips copies whose session is still running, never deletes or overwrites a copy of another session, and a clean exit or a save removes only its own.
+- A write that was begun before a save, «не сохранять» or a map switch is not put in place afterwards (epoch checked under the same lock as the rename), and a snapshot older than the copy on disk is never written.
+- On opening a map: a copy whose base is the map as it is on disk (size and content hash; the time alone does not matter) is offered as «Восстановить несохранённое (N изменений)» / «Не нужно» (set aside as `<map>.<hash>.discarded.vmf`). A copy made against another state of the map is never laid over it: «Открыть как отдельную карту» writes it beside the map as `<name>_copy.vmf` and opens it, «Удалить копию» deletes it. Copies of builds before this one (`*.autosave.vmf`, no identity) are treated as made against another state, and only when newer than the map.
+- After «Восстановить» the copy becomes this editor's own, so the work stays on disk until the next write.
+- Restored brushes load their materials first (a house restored onto a map that had none of its materials came back with no faces).
+
+Proof (sandbox `scratchpad/sbcrash`, real input, hidden window; logs `scratchpad/app/cc_run_*.txt`, shots `scratchpad/sbcrash/shots`):
+- `crash_copy.py` on this build, scale 1.0 and 1.5: 80 checks each, all ok. panic, timed (a copy 2.0–2.5 s after the last edit, then a kill), hang, gpu: copy on disk, offer, a click on «Восстановить несохранённое», 5 of 5 pieces. kill5: «Дом целиком» placed by a click on a saved new map, kill 5.1 s later, restart, offer (39 changes), click, 14 of 14 pieces, and the picture of the house from a fixed camera equals the one before the kill (difference 0.0 against 25–47 from bare ground). two: B is not offered A's work, B closes cleanly, A's copy is still there, C takes it back. changed: offer with `same_map: false`, only «Открыть как отдельную карту» and «Удалить копию», map untouched; the first gives `crashmap_copy.vmf` with the work, the map byte for byte (sha256), the copy used up. saved: after Ctrl+S and a clean exit, and after Ctrl+S and a kill, no copy and no offer. world: a sky change alone is copied, offered and back in the saved file.
+- The same script on the published build 20261130-133614-e47f885 (scale 1.0): panic and timed write a copy (timed after 58 s) but the next start offers nothing; kill5: no copy, no offer; two: A's copy is gone after B's clean exit; changed and world: nothing offered. saved passes. hang and gpu cannot be started there (no such crash_test).
+- Offer windows looked at in the shots at 1.0 and 1.5 (both kinds). At 1.5 on a new map the window was under the floating light bar and the click missed; it is a foreground window now.
+- `crash_copy_perf.py`: sandbox copy of the Widows Field working copy (29 MB, 9592 things), frames coming all the time, 4 runs. The write takes 200–228 ms on the background thread; the longest frame from «settled» to «written» is 7.8–11.5 ms against 7.7–10.4 ms in the quiet seconds before; no frame over 50 ms.
+- `cargo test --release`: 172 passed (3 new in `crashcopy`). The dev-profile `cargo test` was not run (it would rebuild every dependency).
+- Older checks `q12.py` and `q18.py` are changed to the new file names and the new answer for a changed map; they and `cx2.py` were NOT run.
+
+Not covered, said plainly:
+- The last ≤0.5 s before a panic or hang (the snapshot is taken at most twice a second), and on a big map whatever was done since the last write (see the spacing above).
+- A copy cannot be rebuilt in the background once the map file changed under the open editor; until the main thread hands over the whole text the previous copy stays.
+- Undo history, the recorder's lineage of a restored removal and queued forgets are not in the copy (review P2, last paragraph): the copy is the map's content only.
+- No three-way merge of a mismatched copy: it is opened beside the map, the owner carries things over by hand.
+- `crash_test hang|gpu` do not exist in the published build, so those two cases cannot be shown failing there.
+- The «Автокопия … мин» setting now only limits how often the main thread renders the whole map in the fallback above.
 
 ## Done (verified through input unless noted)
 - Batch 1 (7943cb9): name Rusty Hammer, exe rusty-hammer.exe, «О программе», data folder %LOCALAPPDATA%/RustyHammer, start screen with recent maps, drag-and-drop, File menu, plain-map lossless save, Save As, unsaved-changes dialog.

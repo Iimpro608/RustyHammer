@@ -12,7 +12,7 @@ GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
 # python-only fixtures, then scripts that need a running editor
 PURE = ['review1', 'brush_rt', 'carry', 'ent18', 'reclock']
 LIVE = ['uxovl', 'hd', 'simple', 'fc', 'qa4', 'qa3', 'cx34', 'cx7', 'cx8', 'cx2']
-OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12', 'cx10', 'cx11', 'cx11b', 'cx22', 'cx24', 'cx27', 'cx19', 'cx17', 'cx9', 'cx25', 'cx21', 'cx23', 'cx21t', 's6c1', 's6c2', 's6c3', 's6c4', 's6c5', 's6c6', 's6c7', 's6c8', 's6c9', 's6c10', 's6c11', 's6c12', 's6c13', 's6c14', 's6c15']
+OWN = ['mm_check', 'q67', 'b2', 'l3', 's4', 'q8', 'q9', 'q10', 'q18', 'q17', 'q20', 'q23', 'q29', 'q16', 'q14', 'q12', 'cx10', 'cx11', 'cx11b', 'cx22', 'cx24', 'cx27', 'cx19', 'cx17', 'cx9', 'cx25', 'cx21', 'cx23', 'cx21t', 's6c1', 's6c2', 's6c3', 's6c4', 's6c5', 's6c6', 's6c7', 's6c8', 's6c9', 's6c10', 's6c11', 's6c12', 's6c13', 's6c14', 's6c15', 's6c16']
 
 
 def fresh():

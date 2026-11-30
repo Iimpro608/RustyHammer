@@ -65,12 +65,12 @@ pub struct SurfaceHover {
     key: Option<(Vec2, Vec3, u64, u64)>,
 }
 
-/// The owner's name of a project material («снег»), else the file name.
+/// The owner's name of a project material («снег»), else its plain name («камень»).
 fn short(material: &str) -> String {
     if let Some(t) = crate::content::material_title(material) {
         return t.to_lowercase();
     }
-    material.rsplit('/').next().unwrap_or(material).to_ascii_lowercase()
+    crate::paint::name_of(material)
 }
 
 /// What a Bevy-space ray meets first among terrain, water and brushes; entities are not looked at.

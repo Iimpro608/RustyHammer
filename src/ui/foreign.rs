@@ -56,3 +56,64 @@ pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Se
     }
     Ok(())
 }
+
+/// Outlines past this distance are not drawn, units; names only within `NAME_DIST`, the nearest `NAMES` of them.
+const LINE_DIST: f32 = 9000.0;
+const NAME_DIST: f32 = 2500.0;
+const NAMES: usize = 60;
+
+/// Instance contents, overlays and decals of a map made elsewhere, as thin outlines with a plain name over
+/// the 3D view; drawn only, never picked.
+pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &Camera, gt: &GlobalTransform, view: &crate::editor::ViewState) {
+    use crate::foreign::Kind;
+    let shapes = crate::foreign::shapes();
+    if shapes.is_empty() {
+        *crate::foreign::DRAWN.lock().unwrap() = (0, 0);
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "foreign_outlines".into())).with_clip_rect(view_rect);
+    let eye = gt.translation();
+    let fwd = gt.forward().as_vec3();
+    let project = |p: Vec3| ((p - eye).dot(fwd) > 1.0).then(|| cam.world_to_viewport(gt, p).ok()).flatten().map(|s| egui::pos2(s.x / u.zoom, s.y / u.zoom));
+    let colour = |k: Kind| match k {
+        Kind::Instance => egui::Color32::from_rgba_unmultiplied(120, 200, 230, 190),
+        Kind::Overlay => egui::Color32::from_rgba_unmultiplied(205, 160, 255, 200),
+        Kind::Decal => egui::Color32::from_rgba_unmultiplied(255, 175, 110, 220),
+    };
+    let (mut lines, mut names) = (0, Vec::new());
+    for s in shapes.iter() {
+        if view.hidden.contains(&s.id) {
+            continue;
+        }
+        let d = s.anchor.distance(eye);
+        let near = s.lines.iter().any(|l| l[0].distance(eye) < LINE_DIST);
+        if !near {
+            continue;
+        }
+        let stroke = egui::Stroke::new(1.2, colour(s.kind));
+        for l in &s.lines {
+            if let (Some(a), Some(b)) = (project(l[0]), project(l[1])) {
+                painter.line_segment([a, b], stroke);
+                lines += 1;
+            }
+        }
+        if d < NAME_DIST {
+            if let Some(q) = project(s.anchor) {
+                if view_rect.contains(q) {
+                    names.push((d, q, s));
+                }
+            }
+        }
+    }
+    names.sort_by(|a, b| a.0.total_cmp(&b.0));
+    names.truncate(NAMES);
+    for (_, q, s) in &names {
+        let font = egui::FontId::proportional(12.0);
+        let col = if s.missing { theme::WARN } else { colour(s.kind).to_opaque() };
+        let g = painter.layout_no_wrap(s.label.clone(), font, col);
+        let r = egui::Rect::from_center_size(*q - egui::vec2(0.0, 12.0 + g.size().y / 2.0), g.size() + egui::vec2(10.0, 4.0));
+        painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(20, 21, 24, 200));
+        painter.galley(r.min + egui::vec2(5.0, 2.0), g, col);
+    }
+    *crate::foreign::DRAWN.lock().unwrap() = (lines, names.len());
+}

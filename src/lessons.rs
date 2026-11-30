@@ -112,6 +112,9 @@ pub struct Done {
     /// Somewhere the ground lies at least this much below where the map made it (a pit, a ditch).
     #[serde(default)]
     pub dig: Option<f64>,
+    /// The ground's blend really changed somewhere since the step began.
+    #[serde(default)]
+    pub painted: bool,
     /// A stair counts only when its top end is at a door and its top step at the door's sill.
     #[serde(default)]
     pub to_door: bool,
@@ -238,11 +241,14 @@ pub struct Lessons {
     stroke: Option<(Value, std::time::Instant, u8, f32)>,
     /// Ground heights per patch when the current step began: `rise` and `dig` count from these, since a new
     /// map's ground need not lie on the brush faces.
-    ground0: Option<((usize, usize), Vec<Vec<f64>>)>,
+    ground0: Option<((usize, usize), Vec<Vec<f64>>, Vec<Vec<f64>>)>,
+    /// Since the step began: most the ground rose, sank, and most a blend alpha moved (shown to checks).
+    moved: [f64; 3],
 }
 
-fn heights(world: &World) -> Vec<Vec<f64>> {
-    world.get_resource::<crate::terrain::Terrain>().map_or_else(Vec::new, |t| t.patches.iter().map(|p| p.pos.iter().map(|q| q[2]).collect()).collect())
+/// Per patch: vertex heights and blend alphas.
+fn ground_now(world: &World) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    world.get_resource::<crate::terrain::Terrain>().map_or_else(Default::default, |t| t.patches.iter().map(|p| (p.pos.iter().map(|q| q[2]).collect(), p.alpha.clone())).unzip())
 }
 
 impl Lessons {
@@ -322,10 +328,19 @@ fn holds(world: &mut World, d: &Done) -> bool {
             return false;
         }
     }
+    if d.painted {
+        let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return false };
+        let Some((_, _, a0)) = &world.resource::<Lessons>().ground0 else { return false };
+        // a stroke that really blended: some vertex moved at least a quarter of the way between the two textures
+        let moved = a0.len() == t.patches.len() && t.patches.iter().zip(a0).any(|(p, a0)| p.alpha.iter().zip(a0).any(|(a, b)| (a - b).abs() >= 64.0));
+        if !moved {
+            return false;
+        }
+    }
     if d.rise.is_some() || d.dig.is_some() {
         let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return false };
         let l = world.resource::<Lessons>();
-        let Some((_, z0)) = &l.ground0 else { return false };
+        let Some((_, z0, _)) = &l.ground0 else { return false };
         let (mut up, mut down) = (0.0f64, 0.0f64);
         // a patch count that changed means new ground: nothing to compare with yet
         if z0.len() == t.patches.len() {
@@ -422,6 +437,22 @@ fn begin_stroke(world: &mut World, v: Value) {
     world.resource_mut::<Lessons>().stroke = Some((v, std::time::Instant::now(), 0, 0.0));
 }
 
+fn other_layer(world: &World, pts: &[[f64; 2]]) -> Option<String> {
+    let t = world.get_resource::<crate::terrain::Terrain>()?;
+    let pal = world.get_resource::<crate::paint::Palette>()?;
+    let n = pts.len().max(1) as f64;
+    let c = [pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n];
+    let p = t.patches.iter().find(|p| p.lo[0] <= c[0] && c[0] <= p.hi[0] && p.lo[1] <= c[1] && c[1] <= p.hi[1])?;
+    let pair = crate::paint::pair_of(&pal.pairs, &p.material)?;
+    let mean = p.alpha.iter().sum::<f64>() / p.alpha.len().max(1) as f64;
+    // the texture the paint would move the blend furthest toward, by the paint's own plan
+    let gap = |s: &str| match crate::paint::plan(&pal.pairs, &p.material, &p.alpha, s, &[]) {
+        crate::paint::Plan::Alpha(to) => (to - mean).abs(),
+        _ => -1.0,
+    };
+    Some(if gap(&pair.a) >= gap(&pair.b) { pair.a.clone() } else { pair.b.clone() })
+}
+
 fn drive_stroke(world: &mut World) {
     let Some((v, at, phase, dur)) = world.resource::<Lessons>().stroke.clone() else { return };
     let el = at.elapsed().as_secs_f32();
@@ -433,12 +464,32 @@ fn drive_stroke(world: &mut World) {
         }
         let brush = v.get("brush").and_then(|b| b.as_str()).and_then(crate::sculpt::Brush::from_code);
         let stamp = v.get("stamp").and_then(|b| b.as_str()).and_then(|s| crate::shapes::Stamp::ALL.into_iter().find(|x| x.code() == s));
+        if let (Some(b), Some(mut u)) = (brush, world.get_resource_mut::<UiState>()) {
+            u.terrain.brush = b;
+        }
+        // `"swatch": "other"`: the texture of the ground's pair that shows less under the stroke, so the paint is seen
+        let want_other = v.get("swatch").and_then(|s| s.as_str()) == Some("other");
+        if want_other {
+            crate::paint::build(world);
+        }
+        let other = want_other.then(|| other_layer(world, &stroke_pts(&v))).flatten();
+        // the palette is read once «Красить» is open: give it a moment before painting without a colour
+        if want_other && other.is_none() && el < 3.0 {
+            return;
+        }
         if let Some(mut u) = world.get_resource_mut::<UiState>() {
+            if let Some(o) = other {
+                u.terrain.swatch = Some(o);
+            }
             if let Some(b) = brush {
                 u.terrain.brush = b;
             }
             if let Some(s) = stamp {
                 u.terrain.stamp = s;
+            }
+            // `swatch`: the palette tile by its place, as the card points at it
+            if let Some(i) = v.get("swatch").and_then(|s| s.as_u64()) {
+                u.terrain.swatch = u.terrain.swatches.get(i as usize).map(|s| s.0.clone());
             }
             u.terrain.ramp_a = None;
             u.terrain.path_pts.clear();
@@ -631,9 +682,24 @@ pub fn check(world: &mut World) {
         finish(world);
         return;
     };
-    if (step.done.rise.is_some() || step.done.dig.is_some()) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
-        let z = heights(world);
-        world.resource_mut::<Lessons>().ground0 = Some(((li, si), z));
+    if (step.done.rise.is_some() || step.done.dig.is_some() || step.done.painted) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z, _)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
+        let (z, a) = ground_now(world);
+        world.resource_mut::<Lessons>().ground0 = Some(((li, si), z, a));
+    }
+    if let (Some(t), Some((_, z0, a0))) = (world.get_resource::<crate::terrain::Terrain>(), &world.resource::<Lessons>().ground0) {
+        let mut m = [0.0f64; 3];
+        if z0.len() == t.patches.len() && a0.len() == t.patches.len() {
+            for ((p, z0), a0) in t.patches.iter().zip(z0).zip(a0) {
+                for (q, z) in p.pos.iter().zip(z0) {
+                    m[0] = m[0].max(q[2] - z);
+                    m[1] = m[1].max(z - q[2]);
+                }
+                for (a, b) in p.alpha.iter().zip(a0) {
+                    m[2] = m[2].max((a - b).abs());
+                }
+            }
+        }
+        world.resource_mut::<Lessons>().moved = m;
     }
     let ok = holds(world, &step.done);
     // present but misplaced: the same condition without the place holds
@@ -641,6 +707,8 @@ pub fn check(world: &mut World) {
         None
     } else if step.done.to_door && holds(world, &Done { to_door: false, ..step.done.clone() }) {
         Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. Ctrl+Z и тяните от земли прямо к двери.")
+    } else if step.done.painted && holds(world, &Done { painted: false, ..step.done.clone() }) {
+        Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
         Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
     } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
@@ -736,7 +804,7 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         picker(&ctx, &mut l, &settings, &mut actions);
     }
     if actions.ui_report.is_object() {
-        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len()})));
+        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved})));
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
     }
     let Some(u) = u else { return Ok(()) };

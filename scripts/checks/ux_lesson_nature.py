@@ -30,8 +30,14 @@ L.drag(L.px([-650, -300, 0]), L.px([-250, 100, 0]))
 L.done(5, 'a pond')
 e.shot('lesson_pond')
 L.click('tool:Красить', frames=6)
-L.stroke([[0, 200, 0], [300, 350, 0], [100, 450, 0]])
-L.stroke([[0, 200, 0], [300, 350, 0], [100, 450, 0]])
+# as the card says: the colour the hill does not have yet; the first tile, and the second if the first changed nothing
+for sw in ('paint:swatch:0', 'paint:swatch:1'):
+    L.click(sw, frames=4)
+    for _ in range(3):
+        L.stroke([[0, 200, 0], [300, 350, 0], [100, 450, 0]], hold=300)
+    if (L.lesson().get('moved') or [0, 0, 0])[2] >= 64 or L.lesson().get('step') != 6:
+        break
+print('  ground moved', L.lesson().get('moved'))
 L.done(6, 'painted')
 e.shot('lesson_paint')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)

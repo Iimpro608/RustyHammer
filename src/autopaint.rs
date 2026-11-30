@@ -15,16 +15,34 @@ use crate::scene::to_bevy;
 use crate::terrain::{Patch, Terrain};
 use crate::ui::UiState;
 
-/// The three roles, in the order of the card: steep, flat, by the water.
-pub const ROLES: [&str; 3] = ["Склоны", "Ровное", "У воды"];
+/// The roles, in the order of the card: steep, flat, by the water, high ground.
+pub const ROLES: [&str; 4] = ["Склоны", "Ровное", "У воды", "Вершины"];
 
-/// Ground steeper than this (normal z) is all rock; flatter than FLAT has none.
-const STEEP: f64 = 0.74;
-const FLAT: f64 = 0.90;
+/// The slope (degrees) where ground turns to rock: half rock there, all rock SPREAD degrees steeper, none SPREAD
+/// degrees flatter. 34 gives the first version's 26°…42°.
+pub const SLOPE: std::ops::RangeInclusive<f32> = 15.0..=60.0;
+const SPREAD: f64 = 8.0;
+/// «Вершины» fade in over this many units below and above their height.
+const HIGH_FADE: f64 = 64.0;
+
+/// What the owner set on the card: where slopes begin and how high «Вершины» start (None: the role is off).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rules {
+    pub slope: f64,
+    pub high: Option<f64>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules { slope: 34.0, high: None }
+    }
+}
 /// Mud reaches this far from the water's edge, in units, and this far above or below its surface.
 const SHORE: f64 = 192.0;
 const SHORE_Z: f64 = 64.0;
 const LIFT: f64 = 2.0;
+/// Alpha changes below this (of 255) do not show: a face that would change no more is left as it is.
+const SAME: f64 = 3.0;
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -43,6 +61,8 @@ pub struct AutoPaint {
     pub for_selection: bool,
     /// Brush centre, radius and terrain revision the plan was made for.
     made_at: Option<(V3, f64, u64)>,
+    /// The roles and rules it was made with.
+    made_with: Option<(Rules, [Option<String>; 4])>,
     rev: u64,
     shown: Option<u64>,
     ents: Vec<Entity>,
@@ -50,6 +70,12 @@ pub struct AutoPaint {
     /// Faces left as they were and why, for the card.
     pub skipped: usize,
     pub applied: u32,
+    /// Said on the card after a click that changed nothing; a new plan or a write takes it away.
+    pub said: Option<String>,
+    /// The plan for the selection is for the whole ground.
+    pub whole: bool,
+    /// The faces of that plan, planned again when a role or a rule changes.
+    sel_list: Vec<(usize, Vec<f64>)>,
 }
 
 #[derive(Component)]
@@ -65,11 +91,13 @@ fn ramp(a: f64, b: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Rock, grass and mud weight of a vertex from its normal's z and its nearness to water.
-pub fn weights(nz: f64, shore: f64) -> [f64; 3] {
-    let rock = ramp(FLAT, STEEP, nz);
-    let mud = (1.0 - rock) * shore;
-    [rock, (1.0 - rock) * (1.0 - shore), mud]
+/// Rock, grass, mud and high-ground weight of a vertex from its normal's z, its nearness to water and its height.
+pub fn weights(nz: f64, shore: f64, z: f64, rules: Rules) -> [f64; 4] {
+    let deg = |d: f64| d.clamp(0.0, 89.0).to_radians().cos();
+    let rock = ramp(deg(rules.slope - SPREAD), deg(rules.slope + SPREAD), nz);
+    let top = rules.high.map_or(0.0, |h| ramp(h - HIGH_FADE, h + HIGH_FADE, z)) * (1.0 - rock);
+    let mud = (1.0 - rock - top) * shore;
+    [rock, 1.0 - rock - top - mud, mud, top]
 }
 
 /// Nearness to water, 1 at the edge, 0 from SHORE on. `water`: (lo, hi) boxes of the water brushes.
@@ -157,18 +185,18 @@ pub fn plan_face(pairs: &[Pair], p: &Patch, inside: &[f64], want: &[HashMap<Stri
         }
     }
     let (_, q, alpha) = best?;
-    let same = q.mat.eq_ignore_ascii_case(&cur.mat) && alpha.iter().zip(&p.alpha).all(|(x, y)| (x - y).abs() < 0.5);
+    let same = q.mat.eq_ignore_ascii_case(&cur.mat) && alpha.iter().zip(&p.alpha).all(|(x, y)| (x - y).abs() < SAME);
     (!same).then(|| Change { patch: usize::MAX, mat: q.mat.clone(), alpha, inside: inside.to_vec() })
 }
 
 /// What each texture is wanted at each vertex of `p`, from the roles.
-fn wants(p: &Patch, roles: &[Option<String>; 3], water: &[(V3, V3)]) -> Vec<HashMap<String, f64>> {
+fn wants(p: &Patch, roles: &[Option<String>; 4], rules: Rules, water: &[(V3, V3)]) -> Vec<HashMap<String, f64>> {
     let nrm = vertex_normals(p);
     p.pos
         .iter()
         .zip(&nrm)
         .map(|(v, n)| {
-            let w = weights(n[2], shore(water, *v));
+            let w = weights(n[2], shore(water, *v), v[2], Rules { high: rules.high.filter(|_| roles[3].is_some()), ..rules });
             let mut m: HashMap<String, f64> = HashMap::new();
             for (r, x) in roles.iter().zip(w) {
                 if let Some(t) = r {
@@ -188,6 +216,7 @@ fn water_boxes(world: &World) -> Vec<(V3, V3)> {
 fn make_plan(world: &mut World, faces: Vec<(usize, Vec<f64>)>) -> (Vec<Change>, usize) {
     crate::paint::build(world);
     let roles = world.resource::<UiState>().terrain.auto_roles.clone();
+    let rules = world.resource::<UiState>().terrain.auto_rules;
     let pairs = world.resource::<Palette>().pairs.clone();
     let water = water_boxes(world);
     let t = world.resource::<Terrain>();
@@ -199,7 +228,7 @@ fn make_plan(world: &mut World, faces: Vec<(usize, Vec<f64>)>) -> (Vec<Change>, 
             skipped += 1;
             continue;
         }
-        let want = wants(p, &roles, &water);
+        let want = wants(p, &roles, rules, &water);
         match plan_face(&pairs, p, &inside, &want) {
             Some(mut c) => {
                 c.patch = pi;
@@ -253,18 +282,57 @@ pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui
         }
         return;
     };
+    let alt = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight));
+    if alt && just_pressed && !over_ui {
+        // Alt+click takes the height where «Вершины» begin
+        let mut u = world.resource_mut::<UiState>();
+        if u.terrain.auto_roles[3].is_some() {
+            u.terrain.auto_rules.high = Some(c[2].round());
+        }
+        return;
+    }
     let trev = world.resource::<Terrain>().rev;
-    let stale = world.resource::<AutoPaint>().made_at.is_none_or(|(m, mr, tr)| ((m[0] - c[0]).powi(2) + (m[1] - c[1]).powi(2)).sqrt() > r * 0.05 || (mr - r).abs() > 0.5 || tr != trev);
+    let with = {
+        let t = &world.resource::<UiState>().terrain;
+        (t.auto_rules, t.auto_roles.clone())
+    };
+    let stale = world.resource::<AutoPaint>().made_at.is_none_or(|(m, mr, tr)| ((m[0] - c[0]).powi(2) + (m[1] - c[1]).powi(2)).sqrt() > r * 0.05 || (mr - r).abs() > 0.5 || tr != trev)
+        || world.resource::<AutoPaint>().made_with.as_ref() != Some(&with);
     if stale {
         let faces = circle(world, under, c, r);
         let (plan, skipped) = make_plan(world, faces);
         let mut a = world.resource_mut::<AutoPaint>();
+        if !plan.is_empty() {
+            a.said = None;
+        }
         a.plan = plan;
         a.skipped = skipped;
         a.made_at = Some((c, r, trev));
+        a.made_with = Some(with);
         a.rev += 1;
     }
     if just_pressed && !over_ui {
+        // the rim fades into what was there, so every click would creep it a little further; when the middle of
+        // the circle already shows what the rules want, the click is taken as changing nothing
+        let settled = {
+            let a = world.resource::<AutoPaint>();
+            let t = world.resource::<Terrain>();
+            a.plan.iter().all(|c| {
+                let p = &t.patches[c.patch];
+                let same_mat = c.mat.eq_ignore_ascii_case(&p.material);
+                same_mat && (0..p.alpha.len()).all(|k| c.inside[k] < 0.999 || (c.alpha[k] - p.alpha[k]).abs() < SAME)
+            }) && !a.plan.is_empty()
+        };
+        if settled {
+            let mut a = world.resource_mut::<AutoPaint>();
+            a.plan.clear();
+            a.rev += 1;
+        }
+        let a = world.resource::<AutoPaint>();
+        if a.plan.is_empty() {
+            let said = if a.skipped > 0 { "Эту землю авто-краска не красит: у неё нет смеси текстур" } else { "Здесь уже так — земля покрашена по этим правилам" };
+            world.resource_mut::<AutoPaint>().said = Some(said.into());
+        }
         apply(world);
     }
 }
@@ -294,32 +362,63 @@ pub fn apply(world: &mut World) {
     let mut a = world.resource_mut::<AutoPaint>();
     a.made_at = None;
     a.for_selection = false;
+    a.whole = false;
+    a.sel_list.clear();
+    a.said = None;
     a.applied += 1;
     a.rev += 1;
 }
 
 /// The card's buttons: plan the selected faces, apply, cancel.
 fn requests(world: &mut World) {
-    let (sel, ok, cancel) = {
+    let (sel, ok, cancel, all) = {
         let Some(mut u) = world.get_resource_mut::<UiState>() else { return };
         let t = &mut u.terrain;
-        (std::mem::take(&mut t.auto_sel), std::mem::take(&mut t.auto_apply), std::mem::take(&mut t.auto_cancel))
+        let all = std::mem::take(&mut t.auto_all);
+        (std::mem::take(&mut t.auto_sel), std::mem::take(&mut t.auto_apply), std::mem::take(&mut t.auto_cancel), all)
     };
     if !world.contains_resource::<Terrain>() {
         return;
     }
-    if sel {
+    if sel || all {
         let faces: Vec<(u64, usize)> = world.get_resource::<crate::faces::FaceSel>().map_or(vec![], |s| s.faces.iter().copied().collect());
         let list: Vec<(usize, Vec<f64>)> = {
             let t = world.resource::<Terrain>();
-            (0..t.patches.len()).filter(|&i| faces.contains(&(t.patches[i].solid, t.patches[i].side))).map(|i| (i, vec![1.0; t.patches[i].pos.len()])).collect()
+            // the whole ground: floors only, so cave ceilings and walls keep their paint
+            (0..t.patches.len())
+                .filter(|&i| if all { t.patches[i].normal[2] >= 0.5 } else { faces.contains(&(t.patches[i].solid, t.patches[i].side)) })
+                .map(|i| (i, vec![1.0; t.patches[i].pos.len()]))
+                .collect()
         };
-        let (plan, skipped) = make_plan(world, list);
+        let with = {
+            let t = &world.resource::<UiState>().terrain;
+            (t.auto_rules, t.auto_roles.clone())
+        };
+        let (plan, skipped) = make_plan(world, list.clone());
         let mut a = world.resource_mut::<AutoPaint>();
         a.plan = plan;
         a.skipped = skipped;
+        a.sel_list = list;
+        a.made_with = Some(with);
         a.for_selection = true;
+        a.whole = all;
+        a.said = None;
         a.rev += 1;
+    }
+    if world.resource::<AutoPaint>().for_selection && !sel && !all {
+        let with = {
+            let t = &world.resource::<UiState>().terrain;
+            (t.auto_rules, t.auto_roles.clone())
+        };
+        if world.resource::<AutoPaint>().made_with.as_ref() != Some(&with) {
+            let list = world.resource::<AutoPaint>().sel_list.clone();
+            let (plan, skipped) = make_plan(world, list);
+            let mut a = world.resource_mut::<AutoPaint>();
+            a.plan = plan;
+            a.skipped = skipped;
+            a.made_with = Some(with);
+            a.rev += 1;
+        }
     }
     if ok && world.resource::<AutoPaint>().for_selection {
         apply(world);
@@ -328,6 +427,8 @@ fn requests(world: &mut World) {
         let mut a = world.resource_mut::<AutoPaint>();
         a.plan.clear();
         a.for_selection = false;
+        a.whole = false;
+        a.sel_list.clear();
         a.made_at = None;
         a.rev += 1;
     }
@@ -336,12 +437,18 @@ fn requests(world: &mut World) {
 /// The plan drawn over the ground in the colours of the textures it lays.
 fn preview(world: &mut World) {
     if world.contains_resource::<UiState>() {
-        let n = {
+        let (n, said, whole) = {
             let a = world.resource::<AutoPaint>();
-            (a.plan.len(), a.for_selection)
+            ((a.plan.len(), a.for_selection), a.said.clone(), a.whole)
         };
+        if world.resource::<UiState>().terrain.auto_whole != whole {
+            world.resource_mut::<UiState>().terrain.auto_whole = whole;
+        }
         if world.resource::<UiState>().terrain.auto_planned != n {
             world.resource_mut::<UiState>().terrain.auto_planned = n;
+        }
+        if world.resource::<UiState>().terrain.auto_said != said {
+            world.resource_mut::<UiState>().terrain.auto_said = said;
         }
     }
     let on = world.get_resource::<UiState>().is_some_and(|u| u.tool == crate::ui::Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Auto);
@@ -373,6 +480,7 @@ fn preview(world: &mut World) {
             Some(0) => [0.70, 0.70, 0.74],
             Some(1) => [0.38, 0.78, 0.26],
             Some(2) => [0.55, 0.34, 0.16],
+            Some(3) => [0.92, 0.94, 1.0],
             _ => pal.swatches.iter().find(|s| s.tex == tex).map_or([0.5; 3], |s| s.rgb),
         };
         let t = world.resource::<Terrain>();
@@ -418,19 +526,19 @@ fn preview(world: &mut World) {
 }
 
 /// Default roles from the palette's names: a rock that is not cave rock, something green, dark earth.
-pub fn default_roles(sw: &[(String, String)]) -> [Option<String>; 3] {
+pub fn default_roles(sw: &[(String, String)]) -> [Option<String>; 4] {
     let find = |f: &dyn Fn(&str) -> bool| sw.iter().find(|(_, n)| f(n)).map(|(t, _)| t.clone());
     let rock = find(&|n| (n.starts_with("камень") && !n.contains("пещер")) || n.starts_with("скала")).or_else(|| find(&|n| n.starts_with("камень")));
     let grass = find(&|n| n.contains("зелён") || n.starts_with("трава") || n.starts_with("мох"));
     let mud = find(&|n| n.starts_with("грязь") || n.contains("тёмн")).or_else(|| find(&|n| n.starts_with("земля")));
-    [rock, grass, mud]
+    [rock, grass, mud, None]
 }
 
 pub fn report(world: &World) -> Value {
     let a = world.resource::<AutoPaint>();
     json!({
         "plan": a.plan.iter().map(|c| json!({"patch": c.patch, "mat": c.mat})).collect::<Vec<_>>(),
-        "for_selection": a.for_selection, "skipped": a.skipped, "applied": a.applied, "shown": a.shown.is_some() && !a.ents.is_empty(),
+        "for_selection": a.for_selection, "whole": a.whole, "skipped": a.skipped, "applied": a.applied, "said": a.said, "shown": a.shown.is_some() && !a.ents.is_empty(),
     })
 }
 
@@ -438,7 +546,7 @@ pub fn report(world: &World) -> Value {
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize, bool)) {
     use crate::ui::theme;
     if t.swatches.is_empty() {
-        ui.label(theme::dim("Наведите кисть на землю — здесь появятся текстуры карты"));
+        ui.label(theme::dim("У земли этой карты нет смесей текстур — красить нечем"));
         return;
     }
     if t.auto_roles.iter().all(|r| r.is_none()) {
@@ -460,16 +568,35 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
             }
             let on = t.auto_pick == Some(i);
             ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(if on { 3.0 } else { 1.0 }, if on || resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
-            let name = tex.as_ref().and_then(|x| t.swatches.iter().find(|(s, _)| s == x)).map_or("не выбрано".to_string(), |(_, n)| n.clone());
+            let name = tex.as_ref().and_then(|x| t.swatches.iter().find(|(s, _)| s == x)).map_or(if i == 3 { "нет".to_string() } else { "не выбрано".to_string() }, |(_, n)| n.clone());
             let l = ui.label(name);
             theme::mark(&ctx, format!("auto:role:{i}"), r.union(l.rect));
             if resp.on_hover_text("Выбрать другую текстуру").clicked() || l.clicked() {
                 t.auto_pick = if on { None } else { Some(i) };
             }
         });
+        if i == 3 && t.auto_roles[3].is_some() {
+            ui.horizontal(|ui| {
+                ui.add_sized([62.0, 20.0], egui::Label::new(theme::dim("выше")));
+                let mut h = t.auto_rules.high.unwrap_or(512.0);
+                let r = ui.add(egui::DragValue::new(&mut h).speed(4.0).suffix(" ед.")).on_hover_text("Высота, с которой начинаются вершины; Alt+щелчок по земле — взять её");
+                theme::mark(&ctx, "auto:high", r.rect);
+                if r.changed() || t.auto_rules.high.is_none() {
+                    t.auto_rules.high = Some(h);
+                }
+            });
+        }
         if t.auto_pick == Some(i) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                if i == 3 {
+                    let r = ui.selectable_label(t.auto_roles[3].is_none(), "нет");
+                    theme::mark(&ctx, "auto:choose:none", r.rect);
+                    if r.clicked() {
+                        t.auto_roles[3] = None;
+                        t.auto_pick = None;
+                    }
+                }
                 for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                     if let Some(id) = t.thumbs.get(&ctx, tex) {
@@ -485,10 +612,20 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
             });
         }
     }
+    ui.horizontal(|ui| {
+        ui.add_sized([62.0, 20.0], egui::Label::new(theme::dim("Склон от")));
+        let mut deg = t.auto_rules.slope as f32;
+        let r = ui.add(egui::Slider::new(&mut deg, SLOPE).step_by(1.0).suffix("°")).on_hover_text("Круче этого — текстура склонов");
+        theme::mark(&ctx, "auto:slope", r.rect);
+        if r.changed() {
+            t.auto_rules.slope = deg as f64;
+        }
+    });
     ui.add_space(4.0);
     let (n, for_sel) = planned;
     if for_sel {
-        ui.colored_label(theme::ACCENT, format!("Выделенная земля: перекрасится {n} кв."));
+        let what = if t.auto_whole { "Вся земля" } else { "Выделенная земля" };
+        ui.colored_label(theme::ACCENT, if n == 0 { format!("{what}: здесь уже так — менять нечего") } else { format!("{what}: перекрасится {n} кв.") });
         ui.horizontal(|ui| {
             let r = ui.button("Применить");
             theme::mark(&ctx, "auto:apply", r.rect);
@@ -502,11 +639,20 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
             }
         });
     } else {
+        if let Some(s) = &t.auto_said {
+            let r = ui.colored_label(theme::ACCENT, s.as_str());
+            theme::mark(&ctx, "auto:said", r.rect);
+        }
         ui.label(theme::dim("Наведите — на земле видно, что получится; щелчок красит круг"));
         let r = ui.button("Покрасить выделенную землю…").on_hover_text("Земля, выделенная в «Гранях»: сначала будет видно, что получится");
         theme::mark(&ctx, "auto:selection", r.rect);
         if r.clicked() {
             t.auto_sel = true;
+        }
+        let r = ui.button("Покрасить всю землю…").on_hover_text("Все склоны, низины и вершины карты по этим правилам: сначала будет видно, что получится");
+        theme::mark(&ctx, "auto:all", r.rect);
+        if r.clicked() {
+            t.auto_all = true;
         }
     }
 }
@@ -522,9 +668,19 @@ mod tests {
 
     #[test]
     fn roles_by_slope_and_water() {
-        assert_eq!(weights(1.0, 0.0), [0.0, 1.0, 0.0]);
-        assert_eq!(weights(0.5, 0.0), [1.0, 0.0, 0.0]);
-        assert_eq!(weights(1.0, 1.0), [0.0, 0.0, 1.0]);
+        let r = Rules::default();
+        assert_eq!(weights(1.0, 0.0, 0.0, r), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(weights(0.5, 0.0, 0.0, r), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(weights(1.0, 1.0, 0.0, r), [0.0, 0.0, 1.0, 0.0]);
+        // high ground: flat and above the height, unless steep
+        let hi = Rules { high: Some(500.0), ..r };
+        assert_eq!(weights(1.0, 0.0, 700.0, hi), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(weights(0.5, 0.0, 700.0, hi)[0], 1.0);
+        assert_eq!(weights(1.0, 0.0, 300.0, hi), [0.0, 1.0, 0.0, 0.0]);
+        // a steeper threshold leaves a 35° slope green
+        let nz = 35f64.to_radians().cos();
+        assert!(weights(nz, 0.0, 0.0, r)[0] > 0.5);
+        assert_eq!(weights(nz, 0.0, 0.0, Rules { slope: 50.0, ..r })[0], 0.0);
         assert_eq!(shore(&[([0.0, 0.0, -10.0], [100.0, 100.0, 0.0])], [50.0, 300.0, 4.0]), 0.0);
         assert!(shore(&[([0.0, 0.0, -10.0], [100.0, 100.0, 0.0])], [50.0, 110.0, 4.0]) > 0.9);
         assert_eq!(shore(&[([0.0, 0.0, -300.0], [100.0, 100.0, 0.0])], [50.0, 50.0, -250.0]), 1.0);

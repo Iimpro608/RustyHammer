@@ -50,7 +50,7 @@ try:
     check(st0['count'] == 139 and st0['everywhere'] > 0, f'all soundscapes read as zones: {st0["count"]}, {st0["everywhere"]} reach as far as seen')
     check(not st0['zones_on'], 'zones hidden at start')
     ed.key('4')
-    ed.click('tool:Мир', frames=10)
+    ed.world_tile()
 
     # zones on
     ed.click('world:zones', frames=8)

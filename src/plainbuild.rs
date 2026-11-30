@@ -182,9 +182,17 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path) -> Vec<String> {
     a
 }
 
+/// vbsp alone on `vmf`, the BSP and vbsp.log beside it: for check builds that only need the geometry lumps.
+pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String> {
+    let base = vmf.with_extension("");
+    let st = Arc::new(Mutex::new(JobState::default()));
+    let log = vmf.parent().map(|d| d.join("vbsp.log")).unwrap_or_else(|| PathBuf::from("vbsp.log"));
+    run(&st, "vbsp", &setup.tools[0], &args(setup, 0, "draft", &base), &log)
+}
+
 fn fatal(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    (l.contains("leaked") || l.contains("error") || l.contains("exceeded")) && !l.contains("warning")
+    (l.contains("leaked") || l.contains("error") || l.contains("exceeded")) && !l.contains("warning") && !l.contains("culling")
 }
 
 /// Runs one compiler, its log beside the map, progress from its 0...1...2 dots.
@@ -358,7 +366,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     let install = req.install.unwrap_or(false);
     let launch = install && req.launch.unwrap_or(false);
     let Some((_, s)) = current(world) else { return Err("the map is not loaded".into()) };
-    let setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
+    let mut setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
     std::fs::create_dir_all(&setup.out).map_err(|e| format!("не создать папку сборки {}: {e}", setup.out.display()))?;
     let base = setup.out.join(&setup.name);
     let mut text = world.resource::<Editor>().doc.render();
@@ -374,11 +382,18 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
     let _ = std::fs::remove_file(base.with_extension("bsp"));
     let _ = std::fs::remove_file(base.with_extension("lin"));
+    let unpacked = unpack_addon_models(world, &setup.out.join("addon_models"))?;
+    if unpacked > 0 {
+        setup.search.push(setup.out.join("addon_models"));
+    }
     let own = crate::content::pack_files(world);
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
         s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
+        if !own.is_empty() {
+            s.stages.push("pack".into());
+        }
         if install {
             s.stages.push("install".into());
         }
@@ -425,7 +440,9 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                             s.exit = Some(-1);
                             return;
                         }
-                        let bad = lines.iter().any(|l| fatal(l));
+                        // the compilers exit non-zero on a real error; «Error! … Deleted.» and plane culling go on.
+                        // A leak still writes a map, without visibility.
+                        let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                         if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
                             s.error = Some(explain(stage, &lines, &base));
                             s.exit = Some(if code == 0 { 1 } else { code });
@@ -437,6 +454,12 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
             }
             let bsp = base.with_extension("bsp");
             if !own.is_empty() {
+                {
+                    let mut s = st.lock().unwrap();
+                    s.current = Some("pack".into());
+                    s.stage_started = Some(Instant::now());
+                }
+                let t = Instant::now();
                 let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
                 let r = files.and_then(|f| crate::content::pak::add(&bsp, &f));
                 let mut s = st.lock().unwrap();
@@ -444,6 +467,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                     Ok(bytes) => {
                         s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(bytes)));
                         s.pak = Some(json!({"own_files": own.len(), "own_bytes": bytes}));
+                        s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
                     }
                     Err(e) => {
                         s.error = Some(json!({"stage": "pack", "ru": format!("Свои ресурсы не упаковались в карту: {e}"), "line": e}));
@@ -472,6 +496,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                 installed = Some(t.display().to_string());
             }
             let mut s = st.lock().unwrap();
+            save_times(&setup.out, &m, &s.done);
             s.finished = Some(json!({"ev": "finished", "mode": m, "out": bsp.display().to_string(), "map": setup.name, "installed": installed, "gmod": game_root.as_ref().map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
             s.exit = Some(0);
         })
@@ -483,19 +508,71 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
-/// Seconds the modes would take, roughly by the map's size.
+/// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's
+/// such models are written out beside the build and that folder goes on the compilers' search path.
+fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
+    let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(dir);
+    let mut n = 0;
+    for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
+        let stem = m.trim_end_matches(".mdl");
+        for ext in [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"] {
+            let rel = format!("{stem}{ext}");
+            let Some(b) = lib.vfs.read(&rel) else { continue };
+            let f = dir.join(&rel);
+            if let Some(p) = f.parent() {
+                std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            std::fs::write(&f, b).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Seconds of each stage of the last good build per mode, beside the map's output.
+const TIMES: &str = ".plaintimes.json";
+
+fn save_times(out: &Path, mode: &str, done: &std::collections::HashMap<String, f64>) {
+    let p = out.join(TIMES);
+    let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    all.insert(mode.to_string(), json!(done));
+    let _ = std::fs::write(&p, Value::Object(all).to_string());
+}
+
+/// Seconds the modes would take: this map's last builds when there were any, else a guess by its size.
 pub fn plan(world: &World) -> Value {
     let n = world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) as f64;
-    let draft = 6.0 + n * 0.02;
-    let full = 20.0 + n * 0.1;
-    let area = 6.0 + n * 0.01;
-    let target = current(world).and_then(|(_, s)| s.ok()).map(|s| install_dir(&s).join(format!("{}.bsp", s.name)));
-    let missing = current(world).and_then(|(_, s)| s.err()).map(|m| m.into_iter().map(|m| m.ru).collect::<Vec<_>>());
+    let guess = |mode: &str| -> serde_json::Map<String, Value> {
+        let (b, v, r) = if mode == "full" { (4.0 + n * 0.02, 4.0 + n * 0.05, 12.0 + n * 0.03) } else { (2.0 + n * 0.01, 1.0 + n * 0.002, 3.0 + n * 0.008) };
+        [("vbsp", b), ("vvis", v), ("vrad", r)].into_iter().map(|(k, x)| (k.to_string(), json!((x * 10.0_f64).round() / 10.0))).collect()
+    };
+    let cur = current(world);
+    let seen: serde_json::Map<String, Value> =
+        cur.as_ref().and_then(|(_, s)| s.as_ref().ok()).and_then(|s| std::fs::read_to_string(s.out.join(TIMES)).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let target = cur.as_ref().and_then(|(_, s)| s.as_ref().ok()).map(|s| install_dir(s).join(format!("{}.bsp", s.name)));
+    let missing = cur.and_then(|(_, s)| s.err()).map(|m| m.into_iter().map(|m| m.ru).collect::<Vec<_>>());
+    const STAGES: [&str; 3] = ["vbsp", "vvis", "vrad"];
+    let mode = |m: &str, why: &str| {
+        // the saved times may also hold «cut» and «install»; the estimate is the three compilers only
+        let measured: Option<serde_json::Map<String, Value>> = seen
+            .get(m)
+            .and_then(|v| v.as_object())
+            .filter(|o| STAGES.iter().all(|k| o.get(*k).is_some_and(|x| x.is_f64())))
+            .map(|o| STAGES.iter().map(|k| (k.to_string(), o[*k].clone())).collect());
+        let (est, measured) = match measured {
+            Some(o) => (o, true),
+            None => (guess(m), false),
+        };
+        let total: f64 = est.values().filter_map(|v| v.as_f64()).sum();
+        json!({"why": why, "stages": STAGES, "estimate": est, "measured": measured, "total": total.round()})
+    };
     json!({
         "plain": true,
-        "draft": {"why": "вся карта, быстрый свет", "stages": ["vbsp", "vvis", "vrad"], "total": draft.round()},
-        "full": {"why": "вся карта, полный свет", "stages": ["vbsp", "vvis", "vrad"], "total": full.round()},
-        "area": {"why": "кусок вокруг камеры или выбранного, быстрый свет", "stages": ["vbsp", "vvis", "vrad"], "total": area.round()},
+        "draft": mode("draft", "вся карта, быстрый свет"),
+        "full": mode("full", "вся карта, полный свет"),
+        "area": mode("area", "кусок вокруг камеры или выбранного, быстрый свет"),
         "install_to": target.as_ref().map(|t| t.display().to_string()),
         "install_exists": target.as_ref().is_some_and(|t| t.is_file()),
         "missing": missing,

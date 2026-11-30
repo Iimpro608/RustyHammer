@@ -120,7 +120,11 @@ pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui
     let t = world.resource::<UiState>().terrain.clone();
     match t.brush {
         Brush::Ramp => match t.ramp_a {
-            None => world.resource_mut::<UiState>().terrain.ramp_a = Some(c),
+            None => {
+                let mut u = world.resource_mut::<UiState>();
+                u.terrain.ramp_a = Some(c);
+                u.terrain.ramp_said = None;
+            }
             Some(a) => {
                 world.resource_mut::<UiState>().terrain.ramp_a = None;
                 if ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() < 8.0 {
@@ -134,6 +138,9 @@ pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui
                 let mut s = world.resource_mut::<Shapes>();
                 s.ramps += 1;
                 s.moved = n;
+                if n == 0 {
+                    world.resource_mut::<UiState>().terrain.ramp_said = Some("Земля между точками уже такая — склону нечего менять. Поставьте концы на разной высоте".into());
+                }
             }
         },
         Brush::Stamp => {
@@ -154,7 +161,12 @@ pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui
 
 /// Moves the vertices of the surface under `c` (within `reach` across and `band` in height) to `to(v)`, closes the
 /// seams and writes it all, with things standing on the ground, as one undo step. Returns how many vertices moved.
-fn reshape(world: &mut World, under: usize, c: V3, reach: f64, band: f64, label: &str, to: impl Fn(V3) -> Option<f64>) -> usize {
+pub(crate) fn reshape(world: &mut World, under: usize, c: V3, reach: f64, band: f64, label: &str, to: impl Fn(V3) -> Option<f64>) -> usize {
+    reshape_as(world, under, c, reach, band, label, crate::tools::seed_now(), to)
+}
+
+/// `reshape` as part of undo step `id`: another change with the same id and label joins it.
+pub(crate) fn reshape_as(world: &mut World, under: usize, c: V3, reach: f64, band: f64, label: &str, id: u64, to: impl Fn(V3) -> Option<f64>) -> usize {
     let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
     let mut moved = 0;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
@@ -188,7 +200,7 @@ fn reshape(world: &mut World, under: usize, c: V3, reach: f64, band: f64, label:
     if touched.is_empty() {
         return 0;
     }
-    let id = Some(crate::tools::seed_now());
+    let id = Some(id);
     crate::sculpt::write_as(world, &touched, id, label);
     if world.resource::<UiState>().terrain.follow {
         crate::sculpt::follow_ground(world, &before, id, label);

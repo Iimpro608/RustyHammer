@@ -5,7 +5,8 @@ import json, os, shutil, socket, subprocess, sys, time
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = SB + '/sbworld'
 SHOTS = W + '/shots'
-BUILT = SB + '/worldtarget/release/rusty-hammer.exe'
+# WF_EXE: check a published build instead of this branch's own
+BUILT = os.environ.get('WF_EXE', SB + '/worldtarget/release/rusty-hammer.exe')
 EXE = W + '/bin/wfworld.exe'
 # WF_PY_ROOT: a copy of maps_src/widows_field with patched Python, to try a records change before it lands
 PY_ROOT = os.environ.get('WF_PY_ROOT', 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field')
@@ -76,6 +77,7 @@ def free_port():
 class Ed:
     def __init__(self, tag, path, scale=1.0):
         settings(scale)
+        self.scale = scale
         self.tag = tag
         self.port = free_port()
         self.log = f'{W}/{tag}.log'
@@ -197,6 +199,13 @@ class Ed:
             self.inp({'key_down': 'Control'}, {'key': k}, {'key_up': 'Control'}, frames=frames)
         else:
             self.inp({'key': k}, frames=frames)
+
+    def world_tile(self, frames=10):
+        """The «Мир» tile of the «Свет» row, clicked in its middle: the light bar sits just under the row."""
+        t = self.rect('tool:Мир')
+        if t is None:
+            raise RuntimeError('no rect tool:Мир')
+        self.inp({'move': [(t[0] + t[2]) / 2, (t[1] + t[3]) / 2]}, {'wait': 2}, {'click': 'left'}, frames=frames)
 
     def world(self, **kw):
         return self.call(cmd='world', **kw)

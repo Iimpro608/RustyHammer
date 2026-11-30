@@ -360,3 +360,66 @@ Each was reproduced first; each check fails on the code before the fix.
   2. «Авто-краска» click that writes nothing (ground already matches): say «здесь уже так» on the card
      (wf-ux repro: near place:baggage_o0 after raise/smooth).
   3. The rest of the UE5-style list from the lead, after «Тропа».
+
+## Walk on a new map and the UE5-style comforts (2026-11-30)
+
+- «Красить» on a new map: the swatch row with pictures and plain names shows before any hover. The palette
+  takes only blends that pair with a texture now showing on the ground (4 on «Новая карта»: земля тёмная,
+  земля зелёная, скала бурая, скала серая). It is rebuilt when the ground's materials or what shows change.
+  Names have more words (бетон, асфальт, кирпич, плитка, доски, металл, штукатурка, пол); the fallback is
+  «покрытие», never a file name. File-name chips show only when the palette is empty.
+- Live view after a material swap: `brushes::live_mesh` merged faces by material only and built meshes
+  without vertex colours, so a detached displacement showed only its first texture. A «Красить» stroke that
+  switched a square to another blend turned the whole square into rock until reopen. The key now keeps the
+  displacement flag.
+- «Авто-краска»: a click that changes nothing writes nothing and says «Здесь уже так — земля покрашена по
+  этим правилам» (mark `auto:said`). Fourth role «Вершины» (above a height; Alt+click takes it), slider
+  «Склон от» (15–60°), «Покрасить всю землю…» (floors only, preview, then Применить = one step).
+- Water: a rectangle whose level is taken from the rim sits 4 units under the rim. On flat ground (hollow
+  under 24 units) a bowl is dug first, in the same undo step; one vertex step along the border stays at the
+  rim, so the bank closes (no «Край воды выше берега»). Hint text says so.
+- «Склон» between two equal heights writes nothing and says why (`ramp_said`). Stamp and ramp at the map edge:
+  one step each.
+- «Новый рельеф»: a drag within 64 units of a neighbour's edge snaps onto it; the border vertices take the
+  neighbour's heights (worst step 0.00 beside raised ground).
+- Brush «Край» as five picture tiles (плавный, ровный, купол, остриё, во весь круг), `terrain:falloff:<code>`;
+  the inner ring sits where the chosen edge halves. «Зеркало» off / X / Y / both about the ground's middle;
+  mirrored rings and the axis drawn; one undo step. «Выровнять»/«Площадка»: «высота: начало мазка / N ед.»
+  and a pipette (or Alt+click). Wheel and Shift+wheel show «Радиус N» / «Сила N» by the cursor for 1.2 s.
+- «Обветрить» (`src/erosion.rs`): thermal erosion on a background thread (talus 0.6, 4 s limit, Esc or
+  «Остановить» cancels and writes nothing); result applied as one step if the ground did not change meanwhile.
+- Checks: `scripts/checks/tnm.py` (new map in a sandbox, stages 1–7: palette, auto «уже так», water flat and
+  in a dip, edge stamp/ramp, new ground over a hole beside raised ground, falloff/wheel/mirror/pipette/erosion/
+  whole-map auto paint, save and reopen): all pass at 1.0 and 1.5. cargo test 135.
+- On the tip after merging integration 15b16bb: tnm ALL OK at 1.0 and 1.5; t2, t2b, t2s, t2t, t3, t3b, t3n,
+  t3r, t4, t4w, t5a, t5p, t6, t7s, t8p, t9r ALL OK; cargo test 135; rt_paint on painted.vmf and
+  autopainted.vmf ALL OK; vbsp++ cut of the walked new map (64 squares, 2 ponds) CUT OK, no leak.
+- t1 fails on «rock model»: the cursor lands between the stones of a rock cluster and reads «Рельеф».
+  It fails the same way on integration without this branch's changes; not from this batch.
+- Not verified through input: Esc during an erosion pass (the pass ends in milliseconds on these sizes; the
+  unit test `cancel_leaves_nothing` covers the cancel path).
+## Owner's bug: creases along the 512 squares, a whole square changing its look (2026-11-30)
+
+- Creases: shading only. Edge heights of neighbouring squares were already equal after every tool (0.000 in the
+  file and as drawn). The drawn normals were not: `scene::mesh_solid` summed each displacement vertex's normal
+  from its own square's triangles, so the two sides of a border were lit with normals 13–45° apart.
+  Now each displacement mesh keeps its vertices' own fan sums (`Acc::fan`), and `scene::weld_disp_normals` lights
+  every point that squares share with the sum over all of them. At load: across all squares. After an edit
+  (`brushes::weld_around`): the changed squares and every square touching them; the neighbours are redrawn too.
+  Re-welding reads each square's own fan, so repeated strokes do not drift.
+- Whole square changing its look: the editor drew a sculpted (detached) square without its blend alphas
+  (`brushes::live_mesh`, fixed in f1c139c), so it showed the blend's first texture over the whole square.
+  The file was never changed. Shots with the owner's build 767b513 against this build: flip_old_2_ramp /
+  flip_new_2_ramp.
+- Port `disp op:seams rect:[x0,y0,x1,y1]`: over drawn floor displacements, the points squares share, largest
+  height gap and largest angle between their lit normals.
+- Check `scripts/checks/tsn.py new|wf`: Лепить, Склон, Шум, Сгладить, Размыть, Выровнять, Площадка, Штамп,
+  Тропа, Обветрить, Заменить землю over a 4-square corner by input; after each: file heights equal at shared
+  points, drawn heights equal, drawn normals within 1°, no square's material/alphas changed (except Тропа), a
+  low side shot with trees hidden. Before the fix (same code, weld off): 11 fails, 13–45°. After: ALL OK on a new
+  map and on Вдовье поле at 1.0 and 1.5 (worst 0.04°). cargo test 137 (two weld tests).
+- Saved maps: nothing to repair. Normals are not stored; the editor welds on every load, and the game smooths
+  displacement normals across neighbours itself. The pristine and the edited Вдовье поле have only two unequal
+  shared points, both the generator's known ~15-unit gaps at (-768, 4224) and (-1408, 4352).
+- Rerun after the change: tnm, t2, t2t, t3n, t5p, t7s, t8p, t9r ALL OK. t7s once ran past the 10 s shutdown
+  wait of terlib (checks all passed); the same timeout was seen before this change.

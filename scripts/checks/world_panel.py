@@ -35,7 +35,7 @@ try:
     # open it the way the owner does: key 4 opens «Свет», then the «Мир» tile
     ed.key('4')
     check(ed.rect('tool:Мир') is not None, 'the «Мир» tile is in the «Свет» row')
-    ed.click('tool:Мир', frames=10)
+    ed.world_tile()
     info = ed.world(op='info')
     rs = ed.rects()
     check(info['open'] and rs.get('world:window') is not None and rs.get('tab:world') is not None, 'the tile opens the «Мир» tab of the right panel')
@@ -44,29 +44,68 @@ try:
     win = rs['world:window']
     row = next((r for n, r in rs.items() if n.startswith('group:row:')), None)
     check(win[0] > rs['strip'][2] and row is not None and win[0] > row[2], f'the tab is to the right of the tool strip and the light row: {win} / {rs["strip"]} / {row}')
-    for name in ('world:preset:dead_night', 'world:preset:grey_day', 'world:dome', 'world:moon_bright'):
+    for name in ('world:preset:moon_night', 'world:preset:storm', 'world:dome', 'world:moon_bright'):
         check(rs.get(name) is not None and rs[name][1] >= win[1] - 1 and rs[name][3] <= win[3] + 1, f'{name} is in sight without scrolling: {rs.get(name)} in {win}')
     ed.shot('open')
     # the tile once more goes back to «Свойства», and once more to «Мир»
-    ed.click('tool:Мир', frames=8)
+    ed.world_tile(frames=8)
     check(not ed.world(op='info')['open'] and ed.rect('world:window') is None, 'the tile again goes back to «Свойства»')
     ed.click('tab:world', frames=8)
     check(ed.world(op='info')['open'], 'the «Мир» tab opens by its own button')
 
+    # Esc: first the open sky list, then the tab itself
+    ed.click('world:sky_pick', frames=8)
+    check(ed.rect('world:sky_pick') is not None and any(n.startswith('world:sky:') for n in ed.rects()), 'the sky list is open')
+    ed.key('Escape', frames=8)
+    check(ed.world(op='info')['open'] and not any(n.startswith('world:sky:') for n in ed.rects()), 'Esc closes the sky list, the tab stays')
+    ed.key('Escape', frames=8)
+    check(not ed.world(op='info')['open'] and ed.rect('world:window') is None, 'the next Esc closes «Мир»')
+    ed.click('tab:world', frames=8)
+
+    # what the game draws beyond the world, now drawn in the window too
+    sh = ed.world(op='info')['shown']
+    room = sh.get('room') or {}
+    check(room.get('scale') == 16.0 and sh.get('room_meshes', 0) >= 2, f'the 3D sky room is found and drawn at scale 16: {room} / {sh.get("room_meshes")} meshes')
+    check(sh.get('camera') is not None and sh.get('sky_on_camera'), f'the 3D sky has its own camera with the 2D sky behind it: {sh.get("camera")}')
+    d = sh.get('disc') or {}
+    check(d.get('core', {}).get('material') == 'widowsfield/sky/moon' and d['core'].get('texture') and d.get('glow', {}).get('texture'), f'the moon disc and its glow have their pictures: {d.get("core")} / {d.get("glow")}')
+    h0, b0 = info0['moon']['height'], info0['moon']['bearing']
+    ed.call(cmd='camera', pos=[-11264, -4608, 200], ang=[-h0, b0])
+    ed.settle(12)
+    d = ed.world(op='info')['shown']['disc']
+    check(d['looking_at'] > 0.99 and d['glow']['alpha'] > 0.7, f'looking at the moon: the disc straight ahead, the glow full: {d["looking_at"]:.3f} / {d["glow"]["alpha"]}')
+    ed.shot('moon_disc')
+    # the sky itself, straight up over the open field: the clouds of the far view add onto the 2D sky
+    # (its up face averages about 17 25 35); additive drawn as opaque covered it with near black
+    from PIL import Image
+    import numpy as np
+    ed.call(cmd='camera', pos=[-11264, -4608, 900], ang=[-85, 90])
+    ed.settle(12)
+    v = ed.rect('view') or [78 * scale, 38 * scale, 1228, 873]
+    a = np.asarray(Image.open(ed.shot('sky_up')).convert('RGB')).astype(float)
+    a = a[int(v[1]):int(v[3]), int(v[0]):int(v[2])]
+    h, w, _ = a.shape
+    # the lower part of the view: the light bar and the startup notice lie over the top at 1.5
+    a = a[int(h * 0.65):int(h * 0.95), int(w * 0.1):int(w * 0.6)]
+    m, sd = a.mean((0, 1)), a[..., 2].std()
+    # the flat night preview dims the 2D sky: with the clouds blue is near 19 here, covered near 3-8
+    check(m[2] >= 12 and sd >= 1.5, f'the sky overhead is the sky with clouds, not black: mean {m.round(1).tolist()}, spread {sd:.1f}')
+
     # preset tile
-    ed.click('world:preset:dead_night', frames=10)
+    ed.click('world:preset:storm', frames=10)
     info = ed.world(op='info')
     le, fog = keys(info, 'moon'), keys(info, 'fog')
-    check(le.get('_light') == '90 100 130 70' and fog.get('fogcolor') == '14 16 22', f'«Глухая ночь» sets moon and fog: {le.get("_light")} / {fog.get("fogcolor")}')
+    check(le.get('_light') == '125 135 150 150' and fog.get('fogcolor') == '58 64 72', f'«Гроза» sets moon and fog: {le.get("_light")} / {fog.get("fogcolor")}')
+    check(info['sky'] == 'widowsfield_overcast', f'the map keeps its own sky under a tile: {info["sky"]}')
     st = ed.call(cmd='status')
-    check(st['env'].get('fog', {}).get('color') == [14, 16, 22], f'the 3D view fog follows at once: {st["env"].get("fog")}')
-    check(st['env'].get('moon') == [90, 100, 130, 70], f'the 3D view moon follows at once: {st["env"].get("moon")}')
-    ed.shot('preset_dead_night')
+    check(st['env'].get('fog', {}).get('color') == [58, 64, 72], f'the 3D view fog follows at once: {st["env"].get("fog")}')
+    check(st['env'].get('moon') == [125, 135, 150, 150], f'the 3D view moon follows at once: {st["env"].get("moon")}')
+    ed.shot('preset_storm')
     ed.key('z', ctrl=True)
     info = ed.world(op='info')
     check(keys(info, 'moon') == keys(info0, 'moon') and keys(info, 'fog') == keys(info0, 'fog') and keys(info, 'disc') == keys(info0, 'disc'), 'one Ctrl+Z takes the whole preset back')
     ed.key('y', ctrl=True)
-    check(keys(ed.world(op='info'), 'fog').get('fogcolor') == '14 16 22', 'Ctrl+Y brings it again')
+    check(keys(ed.world(op='info'), 'fog').get('fogcolor') == '58 64 72', 'Ctrl+Y brings it again')
     ed.key('z', ctrl=True)
 
     # the moon on the sky dome
@@ -113,6 +152,9 @@ try:
     sc = float(sk0.get('scale', '16'))
     check(sk.get('fogenable') == '1' and sk.get('fogcolor') == fg.get('fogcolor'), f'«туман и за горизонтом» sets the far view fog: {sk.get("fogenable")} {sk.get("fogcolor")}')
     check(abs(float(sk['fogend']) - round(float(fg['fogend']) / sc)) < 1 and abs(float(sk['fogstart']) - round(float(fg['fogstart']) / sc)) < 1, f'its distances are the map fog over the far view scale {sc}: {sk.get("fogstart")}..{sk.get("fogend")}')
+    ed.settle(10)
+    sh = ed.world(op='info')['shown']
+    check(sh.get('camera_fog') and (sh.get('room') or {}).get('fog'), f'and the 3D sky in the window is fogged at once: {sh.get("camera_fog")} {(sh.get("room") or {}).get("fog")}')
     ed.shot('sky_fog')
     ed.key('z', ctrl=True)
     check(keys(ed.world(op='info'), 'sky3d') == sk0, 'the far view fog is one undo step')
@@ -247,6 +289,17 @@ for k in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control'
 check(a.get('sky') == b.get('sky'), f'replay gives the saved sky: {a.get("sky")} vs {b.get("sky")}')
 RP = W + '/maps/world_replay.vmf'
 open(RP, 'w', encoding='utf-8', newline='\n').write(out)
+
+# the generator's own hook (run.py calls owner_edits.apply after each rebuild), through its command line
+# on a copy of the generator output: the sky and the weather outlive a rebuild
+import subprocess
+REB = W + '/maps/world_rebuild.vmf'
+r = subprocess.run([sys.executable, GEN + '/owner_edits.py', W + '/base/rp_widowsfield_a1.gen.vmf', '--edits', W + '/owner_edits.json', '--out', REB],
+                   capture_output=True, text=True, encoding='utf-8', env=env())
+check(r.returncode == 0 and os.path.exists(REB), f'owner_edits.py replays onto a rebuilt map: {r.returncode} {(r.stderr or r.stdout).strip()[-200:]}')
+if os.path.exists(REB):
+    c = atmos(open(REB, encoding='utf-8').read())
+    check(c.get('sky') == want['sky'] and all(c.get(k) == b.get(k) for k in ('light_environment', 'env_fog_controller', 'env_sun', 'sky_camera')), f'after the rebuild: sky {c.get("sky")}, moon, fog, disc and far fog as saved')
 
 # the saved map opens again with the same atmosphere
 ed = Ed(tag + 'b', EDIT, scale)

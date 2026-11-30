@@ -1,7 +1,10 @@
 //! «Что тяжёлое»: what makes the map heavy, from the last compiled BSP traced back to the document,
 //! with the hot faces drawn over the 3D view.
 
+pub mod cost;
+pub mod disp;
 pub mod fix;
+pub mod lod;
 pub mod props;
 pub mod heavy;
 
@@ -121,6 +124,13 @@ pub struct OptState {
     props_rev: Option<u64>,
     pcmd: Option<props::Kind>,
     pub pnote: Option<String>,
+    /// «Сделать LOD» panel of one model.
+    pub lod: Option<lod::Lod>,
+    lod_cmd: Option<FixCmd>,
+    was_open: bool,
+    /// «Облегчить рельеф» pressed.
+    pub disp_cmd: bool,
+    lod_tex: std::collections::HashMap<std::path::PathBuf, egui::TextureHandle>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,6 +171,11 @@ impl Default for OptState {
             props_rev: None,
             pcmd: None,
             pnote: None,
+            lod: None,
+            lod_cmd: None,
+            was_open: false,
+            disp_cmd: false,
+            lod_tex: Default::default(),
         }
     }
 }
@@ -181,6 +196,14 @@ pub fn add(app: &mut App) {
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
 fn bsp_path(world: &World) -> std::path::PathBuf {
+    // any other map builds into its project's output under its own name
+    if crate::app::is_plain(world) {
+        if let Some((l, _)) = crate::plainbuild::current(world) {
+            let map = &world.resource::<Editor>().doc.path;
+            let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
+            return crate::plainbuild::out_dir(&l, map).join(format!("{name}.bsp"));
+        }
+    }
     let out = crate::limits::out_dir(&world.resource::<crate::AppPaths>().0);
     let name = format!("{}.bsp", crate::limits::TEST_NAME);
     let all = [out.join(&name), out.join("area").join(&name), out.join("final").join(&name), out.join("area/final").join(&name)];
@@ -278,7 +301,15 @@ fn finish(world: &mut World) {
         }
         Err(e) => {
             crate::wlog!("что тяжёлое: {e}");
+            // a list from a build that is gone would point at faces that no longer exist
             st.error = Some(e);
+            st.report = None;
+            st.rows.clear();
+            st.mrows.clear();
+            st.shown = None;
+            st.fix = None;
+            st.done.clear();
+            st.note = None;
         }
     }
 }
@@ -369,10 +400,16 @@ fn drive(world: &mut World) {
     if std::mem::take(&mut *open_cell().lock().unwrap()) {
         world.resource_mut::<OptState>().open = true;
     }
-    let (open, have, busy, want) = {
+    let (open, have, busy, mut want) = {
         let st = world.resource::<OptState>();
         (st.open, st.report.is_some(), st.job.is_some(), st.want)
     };
+    // reopened after the build was redone or deleted: read it again
+    if open && !world.resource::<OptState>().was_open && (have || world.resource::<OptState>().error.is_some()) && !busy {
+        let now = std::fs::metadata(bsp_path(world)).and_then(|m| m.modified()).ok();
+        want |= now != world.resource::<OptState>().bsp_when;
+    }
+    world.resource_mut::<OptState>().was_open = open;
     if open && !busy && (!have && world.resource::<OptState>().error.is_none() || want) && world.contains_resource::<Editor>() {
         world.resource_mut::<OptState>().want = false;
         start(world);
@@ -380,6 +417,23 @@ fn drive(world: &mut World) {
     finish(world);
     run_fix(world);
     run_props(world);
+    run_lod(world);
+    let dialog = world.get_resource::<crate::buildjob::BuildUi>().is_some_and(|b| b.dialog);
+    disp::refresh(world, world.resource::<OptState>().open || dialog);
+    if std::mem::take(&mut world.resource_mut::<OptState>().disp_cmd) {
+        let r = disp::apply(world);
+        let note = match r {
+            Ok(n) => {
+                crate::wlog!("рельеф: проще {n} участков");
+                format!("Сделано: {} рельефа проще. Отменить — Ctrl+Z. Новые цифры будут после сборки.", crate::names::count(n, "участок", "участка", "участков"))
+            }
+            Err(e) => format!("Не сделано: {e}"),
+        };
+        world.resource_mut::<OptState>().note = Some(note.clone());
+        if let Some(mut a) = world.get_resource_mut::<crate::actions::Actions>() {
+            a.last_ui = Some(note);
+        }
+    }
     if let Some((lo, hi)) = world.resource_mut::<OptState>().fly.take() {
         let _ = focus_box(world, lo, hi);
     }
@@ -428,6 +482,39 @@ fn run_props(world: &mut World) {
     st.props = rows;
     st.pfix = fixes;
     st.props_rev = Some(rev);
+}
+
+fn run_lod(world: &mut World) {
+    let Some(mut l) = world.resource_mut::<OptState>().lod.take() else { return };
+    lod::poll(&mut l);
+    let cmd = world.resource_mut::<OptState>().lod_cmd.take();
+    let mut keep = true;
+    match cmd {
+        Some(FixCmd::Check) if l.running().is_none() => {
+            if let Err(e) = lod::start(world, &mut l) {
+                l.made = Some(Err(e));
+            }
+        }
+        Some(FixCmd::Apply) if l.running().is_none() => match lod::apply(world, &l) {
+            Ok(n) => {
+                let m = l.made.as_ref().and_then(|r| r.as_ref().ok()).map(|m| m.model.clone()).unwrap_or_default();
+                crate::wlog!("LOD: {n} копий → {m}");
+                world.resource_mut::<OptState>().pnote = Some(format!(
+                    "Сделано: {} теперь с LOD ({m}). Отменить — Ctrl+Z; файл модели останется в «Ресурсах» среди неиспользуемых.",
+                    crate::names::count(n, "копия", "копии", "копий")
+                ));
+                keep = false;
+            }
+            Err(e) => {
+                crate::wlog!("LOD: не поставлен: {e}");
+                world.resource_mut::<OptState>().pnote = Some(format!("Не поставлено: {e}"));
+            }
+        },
+        _ => {}
+    }
+    if keep {
+        world.resource_mut::<OptState>().lod = Some(l);
+    }
 }
 
 fn run_fix(world: &mut World) {
@@ -645,6 +732,10 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
     }
     let mut apply = None;
     let mut sel: Option<Vec<u64>> = None;
+    let mut lod_open: Option<(String, bool)> = None;
+    let mut lod_cmd: Option<Option<FixCmd>> = None;
+    let lod_st = &st.lod;
+    let lod_tex = &mut st.lod_tex;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for (kind, ids, tris) in &st.pfix {
             let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
@@ -698,9 +789,20 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
                         if b.on_hover_text("Выделить все копии").clicked() {
                             sel = Some(r.ids.clone());
                         }
+                        if lod_can(&r.facts) {
+                            let on = lod_st.as_ref().is_some_and(|l| l.src == r.model);
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Сделать LOD").size(13.5)).selected(on).min_size(egui::vec2(110.0, 30.0)));
+                            theme::mark(ui.ctx(), format!("opt:model:{k}:lod"), b.rect);
+                            if b.on_hover_text("Упрощённые копии модели для дальних расстояний").clicked() {
+                                lod_open = Some((r.model.clone(), !on));
+                            }
+                        }
                         ui.label(egui::RichText::new(fmt_n(r.tris as f64)).size(14.0).color(theme::ACCENT));
                     });
                 });
+                if let Some(l) = lod_st.as_ref().filter(|l| l.src == r.model) {
+                    lod_panel(ui, l, lod_tex, &mut lod_cmd);
+                }
             });
             theme::mark(ui.ctx(), format!("opt:model:{k}"), fr.response.rect);
             ui.add_space(4.0);
@@ -713,6 +815,219 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
         st.pcmd = Some(k);
         st.pnote = None;
     }
+    match lod_open {
+        Some((m, true)) => {
+            st.lod = Some(lod::Lod::new(&m));
+            st.pnote = None;
+        }
+        Some((_, false)) => st.lod = None,
+        None => {}
+    }
+    match lod_cmd {
+        Some(None) => st.lod = None,
+        Some(c) => st.lod_cmd = c,
+        None => {}
+    }
+}
+
+/// «Сделать LOD» is offered for a static model with no levels and enough triangles to gain from them.
+fn lod_can(f: &props::Facts) -> bool {
+    f.ok && f.lods <= 1 && f.static_prop && f.tris >= lod::MIN_TRIS
+}
+
+fn lod_image(ctx: &egui::Context, tex: &mut std::collections::HashMap<std::path::PathBuf, egui::TextureHandle>, p: &std::path::Path) -> Option<egui::TextureHandle> {
+    if let Some(t) = tex.get(p) {
+        return Some(t.clone());
+    }
+    let img = image::open(p).ok()?.to_rgba8();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    // nearest: the at-distance pictures must keep their real pixels
+    let t = ctx.load_texture(p.display().to_string(), ci, egui::TextureOptions::NEAREST);
+    tex.insert(p.to_path_buf(), t.clone());
+    Some(t)
+}
+
+/// What «Сделать LOD» will do, its run, the levels with their triangles and switch distances, and how each looks.
+fn lod_panel(ui: &mut egui::Ui, l: &lod::Lod, tex: &mut std::collections::HashMap<std::path::PathBuf, egui::TextureHandle>, cmd: &mut Option<Option<FixCmd>>) {
+    ui.add_space(6.0);
+    let fr = egui::Frame::new().fill(theme::BG).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(egui::RichText::new("Сделать LOD").size(14.5).color(theme::TEXT));
+        ui.label(
+            egui::RichText::new(
+                "LOD — упрощённые копии модели: вдали игра рисует их вместо полной. Получится новая модель под своим именем в «Ресурсах» \
+                 проекта; исходная модель и папка игры не меняются. Сначала соберите уровни и посмотрите, потом ставьте на карту.",
+            )
+            .size(12.5)
+            .color(theme::TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        let made = matches!(l.made, Some(Ok(_)));
+        ui.horizontal(|ui| {
+            let busy = l.running().is_some();
+            let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(if made { "Собрать заново" } else { "Собрать уровни" }).size(13.5)).min_size(egui::vec2(140.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:lod:make", b.rect);
+            if b.on_hover_text("Упростить и собрать модель во временной папке. Карта не меняется").clicked() {
+                *cmd = Some(Some(FixCmd::Check));
+            }
+            let b = ui.add_enabled(made && !busy, egui::Button::new(egui::RichText::new("Поставить на карту").size(13.5)).min_size(egui::vec2(150.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:lod:apply", b.rect);
+            if b.on_hover_text("Положить модель в «Ресурсы» и перевести на неё все копии одним шагом; Ctrl+Z вернёт как было").clicked() {
+                *cmd = Some(Some(FixCmd::Apply));
+            }
+            let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));
+            theme::mark(ui.ctx(), "opt:lod:cancel", b.rect);
+            if b.clicked() {
+                *cmd = Some(None);
+            }
+        });
+        if let Some(s) = l.running() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(theme::dim(format!("Упрощаю и собираю модель, {s:.0} с…")));
+            });
+        }
+        match &l.made {
+            Some(Err(e)) => {
+                ui.colored_label(theme::WARN, format!("Не получилось: {e}"));
+            }
+            Some(Ok(m)) => {
+                ui.add_space(4.0);
+                egui::Grid::new("opt_lod_levels").num_columns(3).spacing(egui::vec2(18.0, 4.0)).show(ui, |ui| {
+                    for h in ["", "треугольников", "включается"] {
+                        ui.label(theme::faint(h));
+                    }
+                    ui.end_row();
+                    for (i, lv) in m.levels.iter().enumerate() {
+                        ui.label(egui::RichText::new(if i == 0 { "полная".to_string() } else { format!("LOD {i}") }).size(13.0));
+                        let less = 100.0 - lv.tris as f64 * 100.0 / m.src_tris.max(1) as f64;
+                        ui.label(egui::RichText::new(if i == 0 { fmt_n(lv.tris as f64) } else { format!("{}  (−{:.0} %)", fmt_n(lv.tris as f64), less) }).size(13.0).color(if i == 0 { theme::TEXT } else { theme::AXIS[1] }));
+                        ui.label(egui::RichText::new(match lv.units {
+                            Some(u) if i > 0 => format!("дальше ≈ {} м", lod::metres(u)),
+                            _ => "вблизи".to_string(),
+                        }).size(13.0));
+                        ui.end_row();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Уровень в модели переключается не по расстоянию, а по размеру модели на экране. Расстояния даны для экрана 1920×1080 \
+                         и обычного угла обзора; на 2560×1440 переход случится примерно в 1,3 раза дальше, на экране меньше — ближе.",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_FAINT),
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Вблизи, без текстур — видна форма").size(13.0).color(theme::TEXT));
+                ui.horizontal_wrapped(|ui| {
+                    for (i, lv) in m.levels.iter().enumerate() {
+                        if let Some(t) = lod_image(ui.ctx(), tex, &lv.close) {
+                            ui.vertical(|ui| {
+                                let r = ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(120.0, 120.0)));
+                                theme::mark(ui.ctx(), format!("opt:lod:close:{i}"), r.rect);
+                                ui.label(theme::faint(if i == 0 { "полная".to_string() } else { format!("LOD {i}") }));
+                            });
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("На расстоянии смены — в настоящую величину на экране").size(13.0).color(theme::TEXT));
+                let ppp = ui.ctx().pixels_per_point();
+                for (i, lv) in m.levels.iter().enumerate().skip(1) {
+                    let (Some(at), Some(u)) = (&lv.at, lv.units) else { continue };
+                    let Some(t) = lod_image(ui.ctx(), tex, at) else { continue };
+                    ui.label(theme::faint(format!("{} → LOD {i}, ≈ {} м: слева было, справа станет", if i == 1 { "полная".to_string() } else { format!("LOD {}", i - 1) }, lod::metres(u))));
+                    let sz = t.size_vec2() / ppp;
+                    let r = ui.add(egui::Image::new(&t).fit_to_exact_size(sz));
+                    theme::mark(ui.ctx(), format!("opt:lod:at:{i}"), r.rect);
+                }
+                ui.label(theme::faint(format!("Новая модель: {} · {} (уйдёт в карту при сборке)", m.model, crate::content::mb(m.bytes))));
+            }
+            None => {}
+        }
+    });
+    theme::mark(ui.ctx(), "opt:lod:panel", fr.response.rect);
+    let key = egui::Id::new("opt_lod_seen");
+    let now = (l.src.clone(), l.made.is_some());
+    if ui.ctx().data(|d| d.get_temp::<(String, bool)>(key)) != Some(now.clone()) {
+        ui.scroll_to_rect(fr.response.rect, None);
+        ui.ctx().data_mut(|d| d.insert_temp(key, now));
+    }
+}
+
+/// The heaviest thing in one plain sentence, and the fix that needs no build to offer.
+pub fn verdict_text(rep: &Report) -> String {
+    let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
+    let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let pct = v / m.limit() * 100.0;
+    let top = rep.pieces.iter().enumerate().max_by(|a, b| m.of(a.1).total_cmp(&m.of(b.1)));
+    if pct < 50.0 {
+        return format!(
+            "Карта лёгкая: швы {:.0} %, грани {:.0} % предела движка. Ниже — что занимает больше всего, если захотите облегчить заранее.",
+            rep.tj_lump as f64 / 655.36,
+            rep.faces as f64 / 655.36
+        );
+    }
+    let mut s = format!("Больше всего занято: {} — {pct:.0} % предела движка.", m.title().to_lowercase());
+    if let Some((_, p)) = top {
+        s += &format!(" Больше всех берёт «{}» — {} %.", title(p), format!("{:.1}", m.of(p) / m.limit() * 100.0).replace('.', ","));
+        if m == Measure::Seams && p.world < p.solids.len() {
+            s += " Кнопка «Облегчить» в его строке уберёт эти швы из предела.";
+        } else if p.world * 2 > p.cost.brushes {
+            s += " Это мировые браши: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.";
+        }
+    }
+    s
+}
+
+/// Limits the map is over, before anything else: past them the map does not build or load right.
+pub fn over_text() -> Option<String> {
+    let over = crate::limits::over();
+    (!over.is_empty()).then(|| {
+        format!("Сверх предела движка: {}. Это важнее всего, что ниже, — подробности в «Лимитах» (строка внизу окна).", over.iter().map(|t| t.to_lowercase()).collect::<Vec<_>>().join(", "))
+    })
+}
+
+fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
+    if let Some(t) = over_text() {
+        let r = ui.label(egui::RichText::new(t).size(13.5).color(theme::WARN));
+        theme::mark(ui.ctx(), "opt:over", r.rect);
+    }
+    if let Some(rep) = &st.report {
+        let r = ui.label(egui::RichText::new(verdict_text(rep)).size(13.5).color(theme::TEXT));
+        theme::mark(ui.ctx(), "opt:verdict", r.rect);
+    }
+    let Some(p) = disp::cached().filter(|p| p.lowered > 0) else { return };
+    ui.add_space(4.0);
+    let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(disp::LABEL).size(14.5).color(theme::TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(104.0, 30.0)));
+                theme::mark(ui.ctx(), "opt:disp:apply", b.rect);
+                if b.on_hover_text("Одним шагом; отменить — Ctrl+Z").clicked() {
+                    st.disp_cmd = true;
+                }
+            });
+        });
+        ui.label(egui::RichText::new(disp_gain(&p)).size(13.0).color(theme::ACCENT));
+        ui.label(egui::RichText::new(DISP_WHAT).size(12.0).color(theme::TEXT_DIM));
+    });
+    theme::mark(ui.ctx(), "opt:disp", fr.response.rect);
+}
+
+pub const DISP_WHAT: &str = "Ровные и плавные участки рельефа построены гуще, чем видно глазу. Их сетка станет реже — форма и раскраска \
+    остаются (отличие меньше 2 см), соседние участки меняются только вместе, чтобы не было щелей. Меньше треугольников в кадре и быстрее свет.";
+
+pub fn disp_gain(p: &disp::Plan) -> String {
+    format!(
+        "{} из {} · −{} вершин, −{} треугольников",
+        crate::names::count(p.lowered, "участок", "участка", "участков"),
+        p.total,
+        fmt_n((p.verts_before - p.verts_after) as f64),
+        fmt_n((p.tris_before - p.tris_after) as f64)
+    )
 }
 
 /// What «Облегчить» offers for a row: the change, the expected gain, the check build and its numbers.
@@ -855,6 +1170,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
         if let Some(e) = &st.error {
             ui.colored_label(theme::WARN, format!("Не прочитать сборку: {}. Собери карту («Собрать»), потом «Обновить».", read_error_ru(&e.to_string())));
         }
+        main_ui(ui, st, brushes);
         let Some(rep) = st.report.clone() else { return };
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1004,6 +1320,14 @@ pub struct OptReq {
     pub models: Option<bool>,
 }
 
+fn lod_json(st: &OptState) -> Value {
+    st.lod.as_ref().map(|l| {
+        let mut v = l.json();
+        v["queued"] = json!(st.lod_cmd.is_some());
+        v
+    }).unwrap_or(Value::Null)
+}
+
 fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
     json!({
         "piece": r.piece, "title": r.title, "sub": r.sub, "kind": p.kind, "value": m.of(p),
@@ -1037,6 +1361,12 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         if req.refresh {
             st.want = true;
         }
+        if req.op == "disp_apply" {
+            st.disp_cmd = true;
+        }
+    }
+    if req.op == "disp" {
+        disp::refresh(world, true);
     }
     let rev = world.get_resource::<Editor>().map(|e| e.revision).unwrap_or(0);
     let st = world.resource::<OptState>();
@@ -1070,10 +1400,12 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
             }))
         }
         "models" => Ok(json!({
-            "open": st.open, "models": st.models, "ready": st.props_rev.is_some() && st.pcmd.is_none(), "note": st.pnote,
+            "open": st.open, "models": st.models, "ready": st.props_rev.is_some() && st.pcmd.is_none(), "note": st.pnote, "lod": lod_json(st),
+            "lod_can": st.props.iter().filter(|r| lod_can(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
             "fixes": st.pfix.iter().map(|(k, ids, tris)| json!({"kind": k.code(), "copies": ids.len(), "tris": tris, "ids": ids.iter().take(2000).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "rows": st.props.iter().take(req.top.unwrap_or(10)).map(props::row_json).collect::<Vec<_>>(),
         })),
-        o => Err(format!("op: heavy, wait or models, not {o}")),
+        "disp" | "disp_apply" => Ok(json!({"plan": disp::cached().map(|p| disp::json_of(&p)), "queued": st.disp_cmd, "note": st.note, "verdict": st.report.as_ref().map(|r| verdict_text(r)), "over": over_text()})),
+        o => Err(format!("op: heavy, wait, models, disp or disp_apply, not {o}")),
     }
 }

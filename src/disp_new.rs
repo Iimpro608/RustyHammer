@@ -69,7 +69,41 @@ fn snapped(world: &World, r: [f64; 4]) -> [f64; 4] {
     let v = world.resource::<ViewState>();
     let st = if v.snap { v.grid.max(1.0) as f64 } else { 1.0 };
     let q = |x: f64| (x / st).round() * st;
-    [q(r[0].min(r[2])), q(r[1].min(r[3])), q(r[0].max(r[2])), q(r[1].max(r[3]))]
+    let g = [q(r[0].min(r[2])), q(r[1].min(r[3])), q(r[0].max(r[2])), q(r[1].max(r[3]))];
+    edge_snap(world, g)
+}
+
+/// A side of the rectangle this close to the edge of ground beside it goes onto that edge: the new border then lies on
+/// the neighbour's border and takes its heights, with no strip of nothing between them.
+const EDGE_SNAP: f64 = 64.0;
+
+fn edge_snap(world: &World, r: [f64; 4]) -> [f64; 4] {
+    let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return r };
+    let mut out = r;
+    // (side index, axis, the other axis' span)
+    for (i, axis) in [(0usize, 0usize), (2, 0), (1, 1), (3, 1)] {
+        let o = 1 - axis;
+        let (lo, hi) = (r[o], r[o + 2]);
+        let mut best: Option<f64> = None;
+        for p in &t.patches {
+            if p.normal[2] < 0.5 || p.hi[o] <= lo + 1.0 || p.lo[o] >= hi - 1.0 {
+                continue;
+            }
+            for e in [p.lo[axis], p.hi[axis]] {
+                let d = (e - r[i]).abs();
+                if d <= EDGE_SNAP && best.is_none_or(|b| d < (b - r[i]).abs()) {
+                    best = Some(e);
+                }
+            }
+        }
+        if let Some(e) = best {
+            out[i] = e.round();
+        }
+    }
+    if out[2] - out[0] < MIN_SIDE || out[3] - out[1] < MIN_SIDE {
+        return r;
+    }
+    out
 }
 
 /// Parts of `r` where terrain already lies within REACH of `at`, one rectangle per patch. Sharing only an edge with

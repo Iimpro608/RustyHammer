@@ -368,9 +368,9 @@ fn bar(
     // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
     // player's eyes or listening is on, so there is always a way back
     let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
-    let Some(at) = uis.as_mut().and_then(|u| {
+    let Some((at, row)) = uis.as_mut().and_then(|u| {
         u.tg.light_pin = pin;
-        u.tg.light_at
+        u.tg.light_at.map(|a| (a, u.tg.light_row))
     }) else {
         return Ok(());
     };
@@ -379,7 +379,14 @@ fn bar(
     let zoom = ctx.zoom_factor();
     let room = uis.as_ref().and_then(|u| u.view_rect).map_or_else(crate::ui::theme::work_rect, |r| egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()));
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
-    egui::Area::new(egui::Id::new("light_bar"))
+    // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
+    // instead of pushed back over it
+    let bar_id = egui::Id::new("light_bar");
+    let at = match (ctx.memory(|m| m.area_rect(bar_id)), row) {
+        (Some(prev), Some(row)) if at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
+        _ => at,
+    };
+    egui::Area::new(bar_id)
         .order(egui::Order::Middle)
         .fixed_pos(at)
         .constrain_to(room)
@@ -455,6 +462,9 @@ fn bar(
                 }
             });
         });
+    if let Some(r) = ctx.memory(|m| m.area_rect(bar_id)) {
+        theme::mark(&ctx, "light:bar", r);
+    }
     Ok(())
 }
 
@@ -980,15 +990,38 @@ fn rebuild_buffer(world: &mut World) {
 }
 
 /// One record per drawn model, and the MeshTag on its parts pointing at it.
+/// A model's `$illumposition` (studiohdr_t, after the eye position), in Bevy model space.
+fn illum_position(b: &[u8]) -> Option<Vec3> {
+    if b.get(0..4) != Some(b"IDST") {
+        return None;
+    }
+    let f = |o: usize| b.get(o..o + 4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let p = [f(92)?, f(96)?, f(100)?];
+    p.iter().all(|v| v.is_finite()).then(|| Vec3::from_array(crate::scene::to_bevy32(p)))
+}
+
 fn prop_records(world: &mut World) -> Vec<f32> {
     let Some(bake) = world.resource::<Lit>().bake.clone() else { return Vec::new() };
     let bvh = world.resource::<crate::editor::Editor>().world_bvh.clone();
     let roots: Vec<(u64, Entity, Vec3)> = {
         let ents = world.resource::<Ents>();
+        let ed = world.resource::<crate::editor::Editor>();
+        let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+        let mut illum: HashMap<String, Option<Vec3>> = HashMap::new();
         let mut q = world.try_query::<(Entity, &EntRoot, &Kind)>().unwrap();
         q.iter(world)
             .filter(|(_, _, k)| matches!(k, Kind::Model { .. }))
-            .filter_map(|(e, r, _)| ents.pick.get(&r.id).map(|p| (r.id, e, (p.lo + p.hi) * 0.5)))
+            .filter_map(|(e, r, _)| {
+                let p = ents.pick.get(&r.id)?;
+                // the engine lights a prop at origin + illumposition, not at the middle of its box: a model whose
+                // mesh lies to one side of its origin is lit where the origin stands (against a wall: in it)
+                let at = ed.doc.get(r.id).and_then(|d| {
+                    let m = crate::vfs::normalize(d.get("model")?);
+                    let ip = *illum.entry(m.clone()).or_insert_with(|| vfs.as_ref().and_then(|v| v.read(&m)).and_then(|b| illum_position(&b)));
+                    Some(crate::editor::ent_transform(d).transform_point(ip?))
+                });
+                Some((r.id, e, at.unwrap_or((p.lo + p.hi) * 0.5)))
+            })
             .collect()
     };
     use rayon::prelude::*;
@@ -1212,8 +1245,11 @@ fn shadow_cap(world: &mut World, n: usize) -> usize {
             }
             l.cap_held = (held, Some(now));
         } else if now.duration_since(at) > Duration::from_secs(10) {
+            // never measured (saving, building, a frame limit): undo, and wait as after a failed try
             l.cap_probe = None;
             l.shadow_cap = prev;
+            l.cap_cool = Some(now + Duration::from_secs(30));
+            l.cap_held = (held, Some(now));
         }
     } else if let Some(c) = l.shadow_cap.filter(|_| measured && median < SLOW_MS * 0.5 && l.cap_raise.is_some_and(|t| now > t)) {
         // the machine may have been busy with something else when the cut was made: give one lamp back
@@ -1352,7 +1388,8 @@ pub fn status(l: &Lit) -> String {
         Mode::Flat => String::new(),
         Mode::Fast => {
             let mut s = format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников"));
-            if let Some(c) = l.shadow_cap.filter(|c| *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
+            // a cut still on trial may be undone within a second: say nothing until it is kept
+            if let Some(c) = l.shadow_cap.filter(|c| l.cap_probe.is_none() && *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
                 s += &format!(" · тени у ламп: {c} из {}, больше эта карта не тянет", QUALITY[l.quality.min(QUALITY.len() - 1)].1);
             }
             s
@@ -1395,5 +1432,22 @@ fn things(n: usize) -> &'static str {
         "вещи"
     } else {
         "вещей"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn illum_position_is_read_after_the_eye_position() {
+        let mut b = vec![0u8; 128];
+        b[0..4].copy_from_slice(b"IDST");
+        for (k, v) in [1.5f32, -2.0, 3.25].iter().enumerate() {
+            b[92 + k * 4..96 + k * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // Source (x, y, z) -> Bevy (x, z, -y)
+        assert_eq!(illum_position(&b), Some(Vec3::new(1.5, 3.25, 2.0)));
+        assert_eq!(illum_position(b"MDLX"), None);
     }
 }

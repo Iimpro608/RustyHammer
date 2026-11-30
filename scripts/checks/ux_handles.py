@@ -94,11 +94,34 @@ if pid:
     e.call(cmd='undo')
     e.click(p)
     o0 = e.ent(pid)['origin']
-    e.inp({'move': p}, {'wait': 2}, {'key_down': 'Alt'}, {'press': 'left'}, {'drag': {'to': [p[0], p[1] - 90], 'frames': 12}}, {'wait': 2}, {'release': 'left'}, {'key_up': 'Alt'}, frames=4)
+    # Alt pressed in the drag lifts the thing itself
+    n0 = e.call(cmd='list', limit=1)['total']
+    e.inp({'move': p}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [p[0], p[1] - 3], 'frames': 3}}, {'wait': 2},
+          {'key_down': 'Alt'}, {'wait': 2}, {'drag': {'to': [p[0], p[1] - 90], 'frames': 12}}, {'wait': 2}, {'release': 'left'}, {'key_up': 'Alt'}, frames=4)
     o1 = e.ent(pid)['origin']
-    e.check(o1[2] - o0[2] > 20 and math.hypot(o1[0] - o0[0], o1[1] - o0[1]) < 8, f'B Alt lifts the body: dz {o1[2] - o0[2]:.0}, dxy {math.hypot(o1[0] - o0[0], o1[1] - o0[1]):.0}')
+    n1 = e.call(cmd='list', limit=1)['total']
+    e.check(o1[2] - o0[2] > 20 and math.hypot(o1[0] - o0[0], o1[1] - o0[1]) < 8, f'B Alt in the drag lifts the body: dz {o1[2] - o0[2]:.0f}, dxy {math.hypot(o1[0] - o0[0], o1[1] - o0[1]):.0f}')
+    e.check(n1 == n0, f'B Alt in the drag makes no copy ({n0} -> {n1})')
     e.shot('B_alt_lift')
     e.call(cmd='undo')
+    # Alt held at the press copies: the original stays, the copy goes where the drag ends
+    e.click(p)
+    o0 = e.ent(pid)['origin']
+    e.inp({'move': p}, {'wait': 2}, {'key_down': 'Alt'}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [p[0] + 120, p[1] + 30], 'frames': 12}},
+          {'wait': 2}, {'release': 'left'}, {'wait': 2}, {'key_up': 'Alt'}, frames=6)
+    o1 = e.ent(pid)['origin']
+    n2 = e.call(cmd='list', limit=1)['total']
+    sel = e.call(cmd='list', selected=True, limit=2)['entities']
+    e.check(n2 == n0 + 1, f'B Alt at the press makes one copy ({n0} -> {n2})')
+    e.check(math.hypot(o1[0] - o0[0], o1[1] - o0[1]) < 0.5, f'B the original stays put ({o0[:2]} -> {o1[:2]})')
+    if sel and sel[0]['id'] != pid:
+        c = sel[0]['origin']
+        e.check(math.hypot(c[0] - o0[0], c[1] - o0[1]) > 30, f'B the copy stands where the drag ended ({c[:2]})')
+    else:
+        e.check(False, f'B the copy is selected ({sel and sel[0]["id"]})')
+    e.shot('B_alt_copy')
+    e.call(cmd='undo')
+    e.check(e.call(cmd='list', limit=1)['total'] == n0, 'B one undo takes the copy away')
 
 # ---------------------------------------------------------------- large handles: the click spot stays clickable
 fresh()

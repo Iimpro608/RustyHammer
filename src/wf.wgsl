@@ -10,7 +10,8 @@ struct WfParams {
     xf1b: vec4<f32>,
     xf2a: vec4<f32>,
     xf2b: vec4<f32>,
-    // x: alpha-test cutoff (0 = off), y: 1 = textured, z: 1 = two-texture blend, w: 1 = unlit material
+    // x: alpha-test cutoff (0 = off, -0.5 blended, -2 additive), y: 1 = textured, z: 1 = two-texture blend,
+    // 2 = multiplied, w: 1 = unlit material, 2 = unlit and $nofog, -1 = lit and $nofog
     flags: vec4<f32>,
 };
 
@@ -231,8 +232,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.y < 0.5) {
         c = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
+    if (p.flags.z > 1.5) {
+        c = c * c2;
+    }
 #ifdef VERTEX_COLORS
-    if (p.flags.z > 0.5) {
+    if (p.flags.z > 0.5 && p.flags.z < 1.5) {
         c = vec4<f32>(mix(c.rgb, c2.rgb, clamp(in.color.a, 0.0, 1.0)), c.a);
     }
 #endif
@@ -281,7 +285,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let hatch = eb < 0.0;
         let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
         var rgb = c.rgb * light * expo;
-        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5) {
+        // models are lit per vertex in float, with no lightmap byte and so no sRGB toe: plain product
+        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5 && tag == 0u) {
             rgb = c.rgb * ldr_lightmap(light * expo);
         }
         if (lights.ambient_color.g > 0.5) {
@@ -302,14 +307,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         // the night preview of env.rs
         let moon = lights.directional_lights[0];
         light = lights.ambient_color.rgb * (0.55 + 0.45 * sky) + moon.color.rgb * max(dot(n, moon.direction_to_light), 0.0);
+        // unlit materials (sky room clouds, sprites) keep their own colour at night, as in the game
+        if (p.flags.w > 0.5) {
+            light = vec3<f32>(1.0);
+        }
         out = vec4<f32>(c.rgb * light, c.a);
     }
     // the fog binding exists only for views with DistanceFog
 #ifdef DISTANCE_FOG
     let fog = bevy_pbr::mesh_view_bindings::fog;
-    if (fog.mode == 1u) {
+    // flags.w: 2 unlit and $nofog, -1 lit and $nofog
+    let nofog = p.flags.w > 1.5 || p.flags.w < -0.5;
+    if (fog.mode == 1u && !nofog) {
         out = bevy_pbr::fog::linear_fog(fog, out, distance(in.world_position.xyz, view.world_position), vec3<f32>(0.0));
     }
 #endif
+    if (p.flags.x < -1.5) {
+        // additive: the pipeline blends premultiplied, so a zero alpha keeps what is behind
+        out = vec4<f32>(out.rgb, 0.0);
+    }
     return out;
 }

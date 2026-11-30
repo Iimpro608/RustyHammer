@@ -14,6 +14,8 @@
 - 7671ec9: integration 15b16bb merged in (ui_report conflict, both kept).
 - 999588e: «Вычесть» (card, palette, `brush op=subtract`): the brush clicked last is cut out of the other selected ones; each becomes convex pieces of only the two brushes' planes; refused when apart or a piece would be under 1 unit. Check s6c11 runs a vbsp area build after the restart: quiet.
 
+- 2376317 (after the move to RustyHammer): «Блок» bottom goes to the lowest ground under the whole footprint (before: the lower of the two picked points, so a corner over a slope hung in the air). s6c8 and new s6c12 assert the card's ground probe max ≤ 1 and take low side shots; pass at 1.0 and 1.5.
+
 Proof on 999588e's build (sandbox `scratchpad/sbq`, port 27737): s6c1–s6c11, fc, qa4, brush_rt, carry, cx9, cx23, review1 pass; s6c7–s6c11 also at WF_SCALE=1.5; cargo test 136 pass.
 
 **Not done:** a texture-lock switch in the UI (lock is always on for move/turn); the faces swatch stays empty when whole brushes are picked; wf-ux's findings from «Блоки с нуля» not received yet. 2D views: brushes cannot be picked there yet (pick in 3D, then edit in 2D).

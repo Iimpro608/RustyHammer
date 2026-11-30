@@ -1045,15 +1045,28 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     // what is lower under the rest of it, as a roof over a room does
     let start = [sa[0] as f64, sa[1] as f64, sa[2] as f64];
     // (the top itself: a start on a brush's side meets nothing just under it, or meets it at once)
-    if let Some((on, _)) = brushes.ray([start[0], start[1], start[2] + 2.0], [0.0, 0.0, -1.0], &none, false).filter(|h| (1.0..=3.0).contains(&h.1)) {
+    if let Some((on, t0)) = brushes.ray([start[0], start[1], start[2] + 2.0], [0.0, 0.0, -1.0], &none, false).filter(|h| (1.0..=3.0).contains(&h.1)) {
         // on a sloped top (a chimney on a roof) the bottom goes to where that top is lowest under the block,
         // so no gap shows on the downhill side; what is under the block beyond that brush does not count
         let top = brushes.info.get(&on).map_or(start[2], |i| i.geo.hi[2]) + 2.0;
-        let mut z = start[2];
-        for i in 0..=4 {
-            for j in 0..=4 {
-                let x = lo[0] + (hi[0] - lo[0]) * i as f64 / 4.0;
-                let y = lo[1] + (hi[1] - lo[1]) * j as f64 / 4.0;
+        // a roof's edge inside the footprint is where it is lowest, and fixed steps step over it: the
+        // samples take the edges too, a hair inside the roof
+        let marks = |k: usize| {
+            let mut v: Vec<f64> = (0..=4).map(|i| lo[k] + (hi[k] - lo[k]) * i as f64 / 4.0).collect();
+            if let Some(i) = brushes.info.get(&on) {
+                for e in [i.geo.lo[k] + 0.05, i.geo.hi[k] - 0.05] {
+                    if e > lo[k] && e < hi[k] {
+                        v.push(e);
+                    }
+                }
+            }
+            v
+        };
+        // the start comes from f32 view maths (15.99998 on a top at 16): the height of the top itself is
+        // the brush's own, met by the f64 ray from just above it
+        let mut z = start[2] + 2.0 - t0;
+        for x in marks(0) {
+            for y in marks(1) {
                 if let Some((id, t)) = brushes.ray([x, y, top], [0.0, 0.0, -1.0], &none, false) {
                     if id == on {
                         z = z.min(top - t);
@@ -1062,7 +1075,7 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
             }
         }
         let h = hi[2] - lo[2];
-        lo[2] = z.floor();
+        lo[2] = (z + 1e-4).floor();
         hi[2] = lo[2] + h;
         return Some(((lo, hi), stuck));
     }
@@ -1577,10 +1590,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 } else if p0.distance(p1) < 5.0 {
                     click_pick(world, p1, r, shift);
                 } else if tool == Tool::Select {
+                    // things and blocks are never selected together, and a frame that caught a thing is
+                    // about that thing: blocks only when it caught none, and Shift adds to things already held
                     let ids = box_pick(world, p0, p1);
-                    let blocks = frame_blocks(world, p0, p1);
+                    let adding_things = shift && !world.resource::<Selection>().ids.is_empty();
+                    let blocks = if ids.is_empty() && !adding_things { frame_blocks(world, p0, p1) } else { Vec::new() };
                     if !ids.is_empty() || blocks.is_empty() {
-                        world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
+                        world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: !shift, min: None, max: None, exact: false });
                     }
                     if !blocks.is_empty() {
                         world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(blocks), add: shift, ..Default::default() }));
@@ -1653,6 +1669,8 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
 
 /// Brushes lying wholly inside the screen rectangle, as a frame in Hammer takes them; the ground and
 /// brushes as big as the map are left out, so a frame over a house takes the house and not the land.
+/// As with things, only what shows: a brush whose every side is behind something else (the 3D sky room
+/// under the ground, a cellar under a hill) is not taken.
 fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
     let (lo, hi) = (a.min(b), a.max(b));
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
@@ -1671,7 +1689,28 @@ fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
         })
         .map(|(id, _)| *id)
         .collect();
-    out.truncate(MAX_SEL_BOXES);
+    let eye = gt.translation();
+    let bvh = world.resource::<editor::Editor>().world_bvh.clone();
+    out.retain(|id| {
+        let Some(i) = brushes.info.get(id) else { return false };
+        let (lo, hi) = (i.geo.lo, i.geo.hi);
+        // points spread over every side, a hair inside it: one seen straight from the eye shows the brush
+        (0..6).any(|f| {
+            let (k, up) = (f / 2, f % 2 == 1);
+            (0..9).any(|n| {
+                let mut p = [0.0f64; 3];
+                for a in 0..3 {
+                    let at = [0.1, 0.5, 0.9][if a == (k + 1) % 3 { n % 3 } else { n / 3 }];
+                    p[a] = lo[a] + (hi[a] - lo[a]) * at;
+                }
+                p[k] = if up { hi[k] - 0.01 } else { lo[k] + 0.01 };
+                let to = Vec3::from(scene::to_bevy(p)) - eye;
+                let dist = to.length();
+                dist < 1.0 || bvh.ray(eye, to / dist, dist).is_none_or(|h| h.t > dist - 1.0)
+            })
+        })
+    });
+    out.sort_unstable();
     out
 }
 

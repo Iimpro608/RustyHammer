@@ -5,6 +5,18 @@ import json, os, re, struct, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *
 
+
+def show_tool(e, label):
+    """Opens the «Строить» row (and its «…») until the tile is on screen."""
+    e.settle(4)
+    for mark in ('group:build', 'group:more:build'):
+        if e.rect(f'tool:{label}'):
+            break
+        if e.rect(mark):
+            e.click(mark, frames=6)
+            e.settle(4)
+    return e.rect(f'tool:{label}')
+
 CAM = dict(pos=[-8150, 10900, 1250], ang=[35, 90])
 
 
@@ -33,9 +45,8 @@ try:
     e.call(cmd='camera', **CAM)
     e.settle(10)
     # the strip tile picks the tool
-    if not e.rect('tool:Блок'):
-        e.full()
-    check(e.rect('tool:Блок') is not None, 'the «Блок» tile is on the strip')
+    e.full()
+    check(show_tool(e, 'Блок') is not None, 'the «Блок» tile is on the strip')
     e.click('tool:Блок', frames=6)
     check(e.ui().get('tool') == 'Block', f'tool picked: {e.ui().get("tool")}')
     n0 = len(e.call(cmd='history').get('undo') or [])

@@ -10,6 +10,8 @@ build = "build.rs"
 [features]
 # frame trace for finding slow systems: writes trace-*.json (chrome://tracing / Perfetto)
 trace = ["bevy/trace_chrome"]
+# live heap bytes and asset counts in perf/status, for telling Rust memory from driver memory
+memtrace = []
 
 [dependencies]
 bevy = { version = "0.19.1", features = ["wav", "mp3"] }

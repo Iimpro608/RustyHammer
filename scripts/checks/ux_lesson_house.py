@@ -248,7 +248,7 @@ for p in parts:
                       w['base'] + o['z0']) for w in parts if w.get('kind') == 'wall' for o in w.get('ops', []) if o.get('kind') == 'door']
             top = p['z'][2]
             e.check(any(((b[0] - s[0]) ** 2 + (b[1] - s[1]) ** 2) ** 0.5 < 72 and abs(top - s[2]) <= 16 for s in sills),
-                    f'stair {p.get("ent")} leads to a door sill (top {top:.0f}, sills {[round(s[2]) for s in sills]})')
+                    f'stair {p.get("ent")} leads to a door sill (top end {[round(x) for x in b]} at {top:.0f}, doors {[[round(x) for x in s] for s in sills]})')
     elif k == 'roof':
         e.check(any(abs(w['top'] - p['z']) < 2 for w in walls), f'roof {p.get("ent")} sits on wall tops (z {p["z"]:.0f}, tops {sorted({round(w["top"]) for w in walls})})')
 for kind, n in (('door', 1), ('window', 2)):

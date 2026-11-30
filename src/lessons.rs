@@ -153,6 +153,13 @@ fn doors(parts: &[Value]) -> Vec<([f64; 2], f64)> {
     out
 }
 
+fn seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let l2 = (d[0] * d[0] + d[1] * d[1]).max(1e-9);
+    let t = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0);
+    (p[0] - a[0] - d[0] * t).hypot(p[1] - a[1] - d[1] * t)
+}
+
 /// A stair whose top end stands at a door and whose top step is level with its sill: one can walk in.
 fn stair_to_door(p: &Value, parts: &[Value]) -> bool {
     let (Some(b), Some(z1)) = (v2(p.get("b")), p.get("z").and_then(|z| z.get(2)).and_then(|x| x.as_f64())) else { return false };
@@ -480,12 +487,34 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
     if v.get("cmd").and_then(|c| c.as_str()) == Some("house") && v.get("op").and_then(|c| c.as_str()) == Some("stair") && v.get("door").is_some() {
         let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
         let parts = info.ok().and_then(|i| i.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
-        let (a, b) = (v2(v.get("a")), v2(v.get("b")));
-        let sill = b.and_then(|b| doors(&parts).into_iter().min_by(|x, y| (x.0[0] - b[0]).hypot(x.0[1] - b[1]).total_cmp(&(y.0[0] - b[0]).hypot(y.0[1] - b[1]))).map(|d| d.1));
+        let (mut a, mut b) = (v2(v.get("a")), v2(v.get("b")));
+        let near = b.and_then(|b| doors(&parts).into_iter().min_by(|x, y| (x.0[0] - b[0]).hypot(x.0[1] - b[1]).total_cmp(&(y.0[0] - b[0]).hypot(y.0[1] - b[1]))));
+        // the door the user made may be on another wall than the lesson's: the stair goes to that door,
+        // from outside, its run as long as the lesson's
+        if let (Some((c, _)), Some(a0), Some(b0)) = (near, a, b) {
+            let walls: Vec<[f64; 2]> = parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")).filter_map(|w| Some({ let (p, q) = (v2(w.get("a"))?, v2(w.get("b"))?); [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0] })).collect();
+            let mid = [walls.iter().map(|p| p[0]).sum::<f64>() / walls.len().max(1) as f64, walls.iter().map(|p| p[1]).sum::<f64>() / walls.len().max(1) as f64];
+            let wall = parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")).filter_map(|w| Some((v2(w.get("a"))?, v2(w.get("b"))?))).min_by(|x, y| seg_dist(c, x.0, x.1).total_cmp(&seg_dist(c, y.0, y.1)));
+            if let Some((p, q)) = wall {
+                let len = (q[0] - p[0]).hypot(q[1] - p[1]).max(1e-6);
+                let mut n = [-(q[1] - p[1]) / len, (q[0] - p[0]) / len];
+                if (c[0] - mid[0]) * n[0] + (c[1] - mid[1]) * n[1] < 0.0 {
+                    n = [-n[0], -n[1]];
+                }
+                let run = (b0[0] - a0[0]).hypot(b0[1] - a0[1]).max(64.0);
+                let top = [c[0] + n[0] * 10.0, c[1] + n[1] * 10.0];
+                b = Some(top);
+                a = Some([top[0] + n[0] * run, top[1] + n[1] * run]);
+            }
+        }
         let g = a.and_then(|a| ground_at(world, a[0], a[1]));
         if let Some(o) = v.as_object_mut() {
             o.remove("door");
-            if let (Some(s), Some(g)) = (sill, g) {
+            if let (Some(a), Some(b)) = (a, b) {
+                o.insert("a".into(), serde_json::json!(a));
+                o.insert("b".into(), serde_json::json!(b));
+            }
+            if let (Some((_, s)), Some(g)) = (near, g) {
                 o.insert("h".into(), serde_json::json!((s - g).max(8.0)));
             }
         }

@@ -2658,6 +2658,7 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
                     Some(path) => format!("Снимок сохранён: {path}"),
                     None if n("no_ground_below") > 0 => format!("Сделано не со всем: нет земли внизу, не сдвинуто: {}", n("no_ground_below")),
                     None if n("skipped") > 0 => format!("Сделано не со всем, пропущено: {}", n("skipped")),
+                    None if v.get("notice").is_some_and(|x| x.is_string()) => v["notice"].as_str().unwrap_or_default().to_string(),
                     None => "Готово".into(),
                 }
             }

@@ -686,7 +686,6 @@ fn watch_load(world: &mut World) {
         retarget_autosave(world, &path);
     }
     let e = entry_now(world, &path, mode);
-    let saved = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let list = recent::touch(e);
     let mut s = world.resource_mut::<Session>();
     s.recent = list;
@@ -696,7 +695,8 @@ fn watch_load(world: &mut World) {
     s.current = Some(path.clone());
     s.mode = Some(mode);
     if new_map {
-        s.saved_at = saved;
+        // the file's own time is not a save: a map just copied or downloaded would read «сохранено только что»
+        s.saved_at = None;
         queue_thumb(world, &path);
     }
     crate::wlog!("открыта {} — {}", path.display(), mode.label().0);

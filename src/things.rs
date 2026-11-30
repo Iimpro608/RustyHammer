@@ -14,6 +14,8 @@ use crate::icons::Icon;
 pub enum Mount {
     /// A player's feet: on the ground or a floor only.
     Feet,
+    /// On the ground or a floor only, at the point clicked.
+    Floor,
     /// Above the clicked point by this many units; on a wall, out from it by the same.
     Above(f32),
     /// Out from the clicked surface by this many units, pointing away from it.
@@ -64,9 +66,10 @@ pub static KINDS: &[Kind] = &[
         label: "Огонь",
         what: "Горит без конца, светится и обжигает того, кто в него встанет.",
         icon: Icon::EntFire,
-        mount: Mount::Above(0.0),
-        // 1 — горит без конца, 4 — горит с начала
-        keys: &[("firesize", "64"), ("fireattack", "4"), ("firetype", "0"), ("health", "30"), ("ignitionpoint", "32"), ("damagescale", "1.0"), ("spawnflags", "5")],
+        mount: Mount::Floor,
+        // 1 burns for ever, 4 starts lit, 16 stays where it stands: without it the game drops the fire to
+        // whatever is below when it lights (base.fgd, env_fire)
+        keys: &[("firesize", "64"), ("fireattack", "4"), ("firetype", "0"), ("health", "30"), ("ignitionpoint", "32"), ("damagescale", "1.0"), ("spawnflags", "21")],
     },
     Kind {
         key: "smoke",
@@ -292,45 +295,73 @@ pub fn box_in_brush(lo: [f64; 3], hi: [f64; 3], blo: [f64; 3], bhi: [f64; 3], pl
     })
 }
 
+/// Flags of a model kept across a change of its class. The bits are from Garry's Mod `bin/base.fgd`:
+/// prop_physics (BasePropPhysics) and prop_dynamic (prop_dynamic_base) share only BreakableProp's 16 and 32;
+/// 64 and 256 mean different things in the two (gravity-gun motion / +USE output against hitbox render box /
+/// collision off), so they are dropped on the way between them. prop_static has no flags: they are kept for the
+/// way back.
+pub fn prop_flags_after(flags: u32, from: &str, to: &str) -> u32 {
+    let kind = |c: &str| {
+        let c = c.to_ascii_lowercase();
+        if c.starts_with("prop_physics") {
+            1
+        } else if c.starts_with("prop_dynamic") {
+            2
+        } else {
+            0
+        }
+    };
+    match (kind(from), kind(to)) {
+        (1, 2) | (2, 1) => flags & !(64 | 256),
+        _ => flags,
+    }
+}
+
 /// What is wrong with a spawn at `origin` (Source units, the feet), if anything.
 pub fn spawn_trouble(world: &World, origin: [f32; 3]) -> Option<SpawnTrouble> {
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
+    let ed = world.resource::<crate::editor::Editor>();
+    let in_block = |lo: [f64; 3], hi: [f64; 3]| {
+        let Some(b) = brushes else { return false };
+        b.info.iter().any(|(id, i)| {
+            if i.geo.disp || i.geo.tools || i.geo.water || b.hidden.contains(id) || !box_in_brush(lo, hi, i.geo.lo, i.geo.hi, &i.geo.planes) {
+                return false;
+            }
+            let class = match &i.owner {
+                crate::doc::SolidOwner::World => None,
+                crate::doc::SolidOwner::Entity(e) => ed.doc.get(*e).map(|e| e.class().to_string()),
+                crate::doc::SolidOwner::New { kv, .. } => kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.clone()),
+            };
+            class.is_none_or(|c| !passable(&c))
+        })
+    };
+    trouble_at(
+        origin,
+        |start| crate::ground::under_terrain(world, start, 4000.0).map(|h| h.0),
+        in_block,
+        |from, reach| ed.world_bvh.ray(from, Vec3::Y, reach).is_some(),
+    )
+}
+
+/// The spawn check on its own: `buried` gives how far up the terrain surface is from a Bevy point inside it,
+/// `in_block` whether a Source box cuts into a solid block, `ceiling` whether anything is within `reach` above.
+fn trouble_at(origin: [f32; 3], buried: impl Fn(Vec3) -> Option<f32>, in_block: impl Fn([f64; 3], [f64; 3]) -> bool, ceiling: impl Fn(Vec3, f32) -> bool) -> Option<SpawnTrouble> {
     let feet = Vec3::from_array(crate::scene::to_bevy32(origin));
     // under the terrain: the middle, or a corner well under a slope
     let r = HULL_HALF - 2.0;
     for (k, (dx, dz)) in [(0.0, 0.0), (r, r), (-r, r), (r, -r), (-r, -r)].into_iter().enumerate() {
-        let start = feet + Vec3::new(dx, 1.0, dz);
-        if let Some((up, _)) = crate::ground::under_terrain(world, start, 4000.0) {
+        if let Some(up) = buried(feet + Vec3::new(dx, 1.0, dz)) {
             if up + 1.0 > if k == 0 { CENTRE_BURY } else { CORNER_BURY } {
                 return Some(SpawnTrouble::Buried);
             }
         }
     }
-    if let Some(b) = world.get_resource::<crate::brushes::Brushes>() {
-        let s = HULL_HALF as f64 - HULL_SLACK;
-        let o = origin.map(|c| c as f64);
-        let lo = [o[0] - s, o[1] - s, o[2] + HULL_SLACK];
-        let hi = [o[0] + s, o[1] + s, o[2] + HULL_HEIGHT as f64 - HULL_SLACK];
-        let doc = &world.resource::<crate::editor::Editor>().doc;
-        let hidden: &HashSet<u64> = &b.hidden;
-        for (id, i) in &b.info {
-            if i.geo.disp || i.geo.tools || i.geo.water || hidden.contains(id) {
-                continue;
-            }
-            if !box_in_brush(lo, hi, i.geo.lo, i.geo.hi, &i.geo.planes) {
-                continue;
-            }
-            let class = match &i.owner {
-                crate::doc::SolidOwner::World => None,
-                crate::doc::SolidOwner::Entity(e) => doc.get(*e).map(|e| e.class().to_string()),
-                crate::doc::SolidOwner::New { kv, .. } => kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.clone()),
-            };
-            if class.is_none_or(|c| !passable(&c)) {
-                return Some(SpawnTrouble::InBlock);
-            }
-        }
+    let s = HULL_HALF as f64 - HULL_SLACK;
+    let o = origin.map(|c| c as f64);
+    if in_block([o[0] - s, o[1] - s, o[2] + HULL_SLACK], [o[0] + s, o[1] + s, o[2] + HULL_HEIGHT as f64 - HULL_SLACK]) {
+        return Some(SpawnTrouble::InBlock);
     }
-    let ed = world.resource::<crate::editor::Editor>();
-    if ed.world_bvh.ray(feet + Vec3::Y, Vec3::Y, HULL_HEIGHT - 1.0).is_some() {
+    if ceiling(feet + Vec3::Y, HULL_HEIGHT - 1.0) {
         return Some(SpawnTrouble::LowCeiling);
     }
     None
@@ -342,17 +373,22 @@ pub fn spawn_feet(world: &World, at: Vec3) -> Option<Vec3> {
     let skip = HashSet::new();
     let r = HULL_HALF - 1.0;
     let start = at.y + HULL_HEIGHT * 0.5;
-    let centre = crate::ground::surface_at(world, at.x, at.z, start, HULL_HEIGHT, &skip)?;
-    let mut y = centre.y;
-    for (dx, dz) in [(r, r), (-r, r), (r, -r), (-r, -r)] {
-        if let Some(s) = crate::ground::surface_at(world, at.x + dx, at.z + dz, start, HULL_HEIGHT, &skip) {
-            // a wall beside the spot is not ground to stand on
-            if s.y > y && s.y - centre.y < HULL_HEIGHT * 0.5 {
-                y = s.y;
-            }
+    let probe = |dx: f32, dz: f32| crate::ground::surface_at(world, at.x + dx, at.z + dz, start, HULL_HEIGHT, &skip).map(|s| s.y);
+    let centre = probe(0.0, 0.0)?;
+    let y = feet_y(centre, [(r, r), (-r, r), (r, -r), (-r, -r)].map(|(dx, dz)| probe(dx, dz)));
+    Some(Vec3::new(at.x, y, at.z))
+}
+
+/// Feet height from the surface under the middle and under the corners of the box.
+fn feet_y(centre: f32, corners: [Option<f32>; 4]) -> f32 {
+    let mut y = centre;
+    for s in corners.into_iter().flatten() {
+        // a wall beside the spot is not ground to stand on
+        if s > y && s - centre < HULL_HEIGHT * 0.5 {
+            y = s;
         }
     }
-    Some(Vec3::new(at.x, y.ceil() + 1.0, at.z))
+    y.ceil() + 1.0
 }
 
 #[cfg(test)]
@@ -368,6 +404,134 @@ mod tests {
             ([0.0, 0.0, 1.0], hi[2]),
             ([0.0, 0.0, -1.0], -lo[2]),
         ]
+    }
+
+    /// A few convex blocks in Source units, with the probes the editor uses on a real map.
+    struct Blocks(Vec<([f64; 3], [f64; 3], Vec<([f64; 3], f64)>)>);
+
+    impl Blocks {
+        fn add_box(&mut self, lo: [f64; 3], hi: [f64; 3]) {
+            self.0.push((lo, hi, cube(lo, hi)));
+        }
+
+        /// Top of a block over (x, y): the lowest of its upward faces there.
+        fn top(b: &([f64; 3], [f64; 3], Vec<([f64; 3], f64)>), x: f64, y: f64) -> Option<f64> {
+            if x < b.0[0] || x > b.1[0] || y < b.0[1] || y > b.1[1] {
+                return None;
+            }
+            b.2.iter().filter(|(n, _)| n[2] > 1e-6).map(|(n, d)| (d - n[0] * x - n[1] * y) / n[2]).reduce(f64::min)
+        }
+
+        /// The ground a probe from `start` down finds over (x, y).
+        fn surface(&self, x: f64, y: f64, start: f64) -> Option<f32> {
+            self.0.iter().filter_map(|b| Self::top(b, x, y)).filter(|z| *z <= start).reduce(f64::max).map(|z| z as f32)
+        }
+
+        /// Feet for a click over (x, y) on a surface at `z`, by the editor's rule.
+        fn feet(&self, x: f64, y: f64, z: f64) -> [f32; 3] {
+            let start = z + HULL_HEIGHT as f64 * 0.5;
+            let r = (HULL_HALF - 1.0) as f64;
+            let c = self.surface(x, y, start).unwrap();
+            let y_ = feet_y(c, [(r, r), (-r, r), (r, -r), (-r, -r)].map(|(dx, dy)| self.surface(x + dx, y + dy, start)));
+            [x as f32, y as f32, y_]
+        }
+
+        fn trouble(&self, o: [f32; 3]) -> Option<SpawnTrouble> {
+            trouble_at(
+                o,
+                |_| None,
+                |lo, hi| self.0.iter().any(|(blo, bhi, p)| box_in_brush(lo, hi, *blo, *bhi, p)),
+                |from, reach| {
+                    let s = crate::scene::to_source(from);
+                    let (x, y, z) = (s[0] as f64, s[1] as f64, s[2] as f64);
+                    self.0.iter().any(|(lo, hi, _)| x > lo[0] && x < hi[0] && y > lo[1] && y < hi[1] && lo[2] >= z && lo[2] <= z + reach as f64)
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn no_false_alarm_on_stairs() {
+        let mut b = Blocks(Vec::new());
+        for i in 0..6 {
+            b.add_box([32.0 * i as f64, -64.0, -16.0], [32.0 * i as f64 + 32.0, 64.0, 16.0 * (i + 1) as f64]);
+        }
+        for x in (8..180).step_by(5) {
+            let x = x as f64;
+            let z = b.surface(x, 0.0, 1000.0).unwrap() as f64;
+            let o = b.feet(x, 0.0, z);
+            assert_eq!(b.trouble(o), None, "click at x {x}, feet {o:?}");
+        }
+    }
+
+    #[test]
+    fn no_false_alarm_on_a_sloped_block() {
+        // a ramp of 30°: the top face is z = x·tan 30°
+        let (s, c) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        let planes = vec![([-s, 0.0, c], 0.0), ([1.0, 0.0, 0.0], 300.0), ([0.0, 1.0, 0.0], 100.0), ([0.0, -1.0, 0.0], 100.0), ([0.0, 0.0, -1.0], 0.0)];
+        let b = Blocks(vec![([0.0, -100.0, 0.0], [300.0, 100.0, 300.0 * s / c], planes)]);
+        for x in (20..280).step_by(13) {
+            let x = x as f64;
+            let o = b.feet(x, 0.0, b.surface(x, 0.0, 1000.0).unwrap() as f64);
+            assert_eq!(b.trouble(o), None, "click at x {x}, feet {o:?}");
+        }
+    }
+
+    #[test]
+    fn no_false_alarm_on_sloped_ground() {
+        // terrain z = x / 2 (27°); the feet are raised to the highest corner, as `spawn_feet` does
+        let ground = |x: f32| x * 0.5;
+        let buried = |p: Vec3| {
+            let s = crate::scene::to_source(p);
+            let up = ground(s[0]) - s[2];
+            (up > 0.0).then_some(up)
+        };
+        let r = HULL_HALF - 1.0;
+        for x in (0..400).step_by(17) {
+            let x = x as f32;
+            let feet = feet_y(ground(x), [Some(ground(x + r)), Some(ground(x - r)), Some(ground(x + r)), Some(ground(x - r))]);
+            assert_eq!(trouble_at([x, 0.0, feet], buried, |_, _| false, |_, _| false), None, "x {x}");
+            // standing on the middle only, the uphill corners are well in the slope
+            assert_eq!(trouble_at([x, 0.0, ground(x)], buried, |_, _| false, |_, _| false), Some(SpawnTrouble::Buried), "x {x}");
+        }
+    }
+
+    #[test]
+    fn close_to_a_wall_is_fine_and_in_it_is_not() {
+        for (wall, want) in [(17.0, None), (16.0, None), (10.0, Some(SpawnTrouble::InBlock))] {
+            let mut b = Blocks(Vec::new());
+            b.add_box([-500.0, -500.0, -16.0], [500.0, 500.0, 0.0]);
+            b.add_box([wall, -500.0, 0.0], [wall + 16.0, 500.0, 200.0]);
+            let o = b.feet(0.0, 0.0, 0.0);
+            assert_eq!(o[2], 1.0, "the top of the wall is not ground to stand on");
+            assert_eq!(b.trouble(o), want, "wall at {wall}");
+        }
+    }
+
+    #[test]
+    fn thin_floor_above_a_room() {
+        let mut b = Blocks(Vec::new());
+        b.add_box([-500.0, -500.0, -16.0], [500.0, 500.0, 0.0]);
+        b.add_box([-200.0, -200.0, 128.0], [200.0, 200.0, 136.0]);
+        assert_eq!(b.trouble(b.feet(0.0, 0.0, 136.0)), None, "on the upper floor");
+        assert_eq!(b.trouble(b.feet(0.0, 0.0, 0.0)), None, "in the room under it");
+        let mut low = Blocks(Vec::new());
+        low.add_box([-500.0, -500.0, -16.0], [500.0, 500.0, 0.0]);
+        low.add_box([-200.0, -200.0, 64.0], [200.0, 200.0, 72.0]);
+        // a block ceiling lower than a player cuts into the box first
+        assert_eq!(low.trouble(low.feet(0.0, 0.0, 0.0)), Some(SpawnTrouble::InBlock));
+        // a ceiling that is not a block (terrain, a model) is found by the ray up
+        assert_eq!(trouble_at([0.0, 0.0, 1.0], |_| None, |_, _| false, |_, reach| reach > 60.0), Some(SpawnTrouble::LowCeiling));
+    }
+
+    #[test]
+    fn model_flags_survive_a_change_of_kind() {
+        // motion disabled and asleep stay; the gravity-gun bit would turn into «hitbox render box»
+        assert_eq!(prop_flags_after(8 | 1 | 64, "prop_physics", "prop_dynamic"), 9);
+        // «collision off» of a dynamic prop is «+USE output» for a physics one
+        assert_eq!(prop_flags_after(256 | 16, "prop_dynamic", "prop_physics_multiplayer"), 16);
+        assert_eq!(prop_flags_after(8 | 256, "prop_physics", "prop_static"), 8 | 256);
+        assert_eq!(prop_flags_after(8, "prop_static", "prop_physics"), 8);
     }
 
     #[test]

@@ -2750,6 +2750,7 @@ fn ui_system(
             let out = egui::ScrollArea::vertical().id_salt("thing_panel").max_height(h).show(ui, |ui| frame.show(ui, |ui| things::tool_panel(ui, u, &mut actions, &lib.vfs, playing.as_deref())));
             theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
         }
+        things::cursor_hint(ui.ctx(), u);
         if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
         }
@@ -3317,7 +3318,7 @@ fn ui_system(
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
-        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking});
+        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 

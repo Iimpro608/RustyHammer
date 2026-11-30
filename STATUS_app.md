@@ -12,6 +12,15 @@ Done:
 - Check `scripts/checks/things.py [scale] [look]`: 1.0 all ok, 1.5 all ok, 1.25 look (tool and spawn ghost) ok; shots in `scratchpad/sbthing/shots`. Covers place every kind by clicks, spawn on the ground, cards, Ctrl+D / Ctrl+Z / Delete, both problems, model kind switch, own sound from «Ресурсы», save (only new entities in the file), reopen, draft build with the entities in lump 0 and the cubemap in lump 42.
 - `cargo test --release`: 206 passed.
 
+Second pass, same day:
+- Model kind keeps the map's flags; only bits that change meaning between prop_physics and prop_dynamic (64, 256) are dropped on the way between them (`things::prop_flags_after`, bits from Garry's Mod `bin/base.fgd`: BasePropPhysics, prop_dynamic_base, BreakableProp). prop_static has no flags; they are kept for the way back.
+- Fire only on the ground or a floor; on a wall or ceiling a word by the cursor says why and a click puts nothing. Fire gets flag 16 «Don't drop» (base.fgd env_fire), spawnflags 21, so it burns where the preview showed.
+- The spawn check on the card is dropped when another map is opened (keyed by the map's collision tree) and redone when the blocks or the ground's collision change. Replacing a Bevy resource keeps its «added» tick, so that tick cannot tell maps apart.
+- The card's position fields had the same gap (kept by id and revision): after opening another map they showed, and on edit would write, the old map's numbers. They are reset on the same map change.
+- things.py at 1.0 and 1.5: 81 checks each, all ok. `cargo test --release`: 212 passed.
+- Unit tests: no false alarm on stairs, a 30° block ramp, sloped ground, next to a wall (and an alarm inside it), a thin floor above a room; low ceilings; model flags.
+- things.py: fire refused on a wall, crate flags 72 → 8 through dynamic and back, fire flag 21 in the file, a second map with a buried spawn of the same id shows «в земле».
+
 Not covered:
 - A spawn below the whole map (under the ground's base brush) is not reported: the ground check only counts points inside the ground's brush, so a cave under the ground is not called buried.
 - Whether GMod keeps a `prop_physics` whose model has no prop_data is not proven in game (the game was not started).

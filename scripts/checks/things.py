@@ -22,12 +22,14 @@ built = os.environ.get('WF_EXE', SB + '/apptarget/release/rusty-hammer.exe')
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 look = 'look' in sys.argv[2:]
 tag = f'thing{int(scale * 100)}'
-for d in ('maps', 'lad', 'autosave', 'out', 'edit', 'drop'):
+for d in ('maps', 'lad', 'autosave', 'out', 'edit', 'drop', 'other'):
     shutil.rmtree(f'{W}/{d}', ignore_errors=True)
 for f in ('settings.json', 'prefs.json'):
     if os.path.exists(f'{W}/{f}'):
         os.remove(f'{W}/{f}')
 nmlib.install_copy(built)
+for f in glob.glob(f'{nmlib.SHOTS}/{tag}_*.png'):
+    os.remove(f)
 json.dump({'tour_done': True}, open(W + '/settings.json', 'w', encoding='utf-8'))
 
 KINDS = {'spawn': 'info_player_start', 'sound': 'ambient_generic', 'fire': 'env_fire', 'smoke': 'env_smokestack',
@@ -51,6 +53,14 @@ def wait(cond, limit=30, step=0.3):
 
 def of(cls):
     return [x for x in ed.call(cmd='list', **{'class': cls}, limit=500)['entities']]
+
+
+def has(name, limit=10):
+    """The rect of a widget once it is drawn; frames go on meanwhile."""
+    try:
+        return ed.wait_rect(name, limit)
+    except RuntimeError:
+        return None
 
 
 def ui_thing():
@@ -79,6 +89,10 @@ def take_tool():
 def select(i):
     ed.call(cmd='select', ids=[i])
     ed.settle(6)
+    # the «На карте» list keeps its tab on a selection; the card is one click away, as for a hand
+    tab = next((k for k in ed.rects() if k.startswith('seg:Свойства')), None)
+    if tab:
+        ed.click(tab, frames=6)
 
 
 def problems():
@@ -197,21 +211,41 @@ try:
     if so:
         check(so[2] - (ground_z(so[0], so[1]) or 0) > 8, f'the sound hangs above the ground: {so}')
 
+    # 2b. fire stays off walls: a word by the cursor, and a click puts nothing
+    box = ed.call(cmd='brush', op='box', lo=[-80, 300, 0], hi=[80, 420, 300])
+    # a selected block is passed through by the placing tools
+    ed.call(cmd='brush', op='clear')
+    ed.call(cmd='camera', pos=[0, -100, 120], ang=[0, 90])
+    ed.settle(10)
+    ed.click('thing:kind:fire', frames=4)
+    # the middle of the wall's face on screen
+    c = ed.call(cmd='house', op='screen', pts=[[0, 300, 120]])['px'][0]
+    # the hover ray is not cast every frame: wait for its answer, nudging the mouse as a hand does
+    t = wait(lambda: (lambda x: x if x.get('refuse') else None)((ed.inp({'move': [c[0] + 1, c[1]]}, {'move': c}, frames=4), ui_thing())[1]), 10) or ui_thing()
+    check(t.get('ghost') is None and t.get('refuse') and ed.rect('thing:refuse'), f'on a wall the fire is refused with a word by the cursor: {t.get("refuse")}')
+    print(ed.shot('2b_fire_wall'))
+    ed.click_at(*c, frames=8)
+    check(len(of('env_fire')) == 1, f'a click on the wall puts no fire: {len(of("env_fire"))}')
+    ed.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
+    check(len(of('env_fire')) == 1, 'undo took the block away, not the fire')
+    ed.call(cmd='camera', pos=[0, -900, 500], ang=[30, 90])
+    ed.settle(6)
+
     # 3. cards: plain words, the spawn says it stands free
     ed.key('Escape', frames=8)
     if sp:
         select(sp['id'])
-        check(wait(lambda: ed.rect('thing:spawn:ok'), 10) is not None, 'the spawn card says the player fits')
+        check(has('thing:spawn:ok', 10) is not None, 'the spawn card says the player fits')
         check((ui_thing().get('spawn') or {}).get('trouble') is None, f'no trouble for the spawn: {ui_thing().get("spawn")}')
         print(ed.shot('3_spawn_card'))
     if placed.get('sound'):
         select(placed['sound']['id'])
-        check(wait(lambda: ed.rect('thing:sound:loop'), 10) is not None, 'the sound card has «Повторять»')
+        check(has('thing:sound:loop', 10) is not None, 'the sound card has «Повторять»')
         ed.click('thing:sound:loop', frames=6)
         print(ed.shot('3_sound_card'))
     if placed.get('smoke'):
         select(placed['smoke']['id'])
-        check(wait(lambda: ed.rect('thing:smoke:height'), 10) is not None, 'the smoke card has its height')
+        check(has('thing:smoke:height', 10) is not None, 'the smoke card has its height')
         print(ed.shot('3_smoke_card'))
 
     # 4. copy, undo, delete
@@ -280,9 +314,11 @@ try:
     check(bool(m), 'a crate to switch')
     if m:
         select(m[0]['id'])
-        check(wait(lambda: ed.rect('card:kind:1'), 10) is not None, 'the model card offers how it behaves')
+        check(has('card:kind:1', 10) is not None, 'the model card offers how it behaves')
         print(ed.shot('6_model_kind'))
         ed.click('card:kind:1', frames=8)
+        # motion disabled (8) must survive; gravity-gun motion (64) means «hitbox render box» on a dynamic prop
+        ed.call(cmd='set', ids=[m[0]['id']], kv={'spawnflags': '72'})
         c1 = ed.call(cmd='list', model='wood_crate001a')['entities'][0]['class']
         check(c1.startswith('prop_physics'), f'«Можно толкать» makes it prop_physics: {c1}')
         ed.click('card:kind:2', frames=8)
@@ -312,7 +348,7 @@ try:
         if own:
             select(own[0]['id'])
             print(ed.shot('7_own_sound'))
-            check(wait(lambda: ed.rect('thing:sound:change'), 10) is not None, 'its card offers «Сменить звук…»')
+            check(has('thing:sound:change', 10) is not None, 'its card offers «Сменить звук…»')
 
     # 8. save: only the new things are new; reopen keeps them
     ed.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=20)
@@ -332,7 +368,8 @@ try:
     check(snd and int(snd[0].get('spawnflags', '0')) & 32 == 32 and snd[0].get('radius') == '1250', f'«Повторять» off writes flag 32: {snd}')
     check(by.get('env_sprite', {}).get('model') == 'sprites/glow01.vmt', f'glow has its sprite: {by.get("env_sprite")}')
     check(by.get('env_smokestack', {}).get('SmokeMaterial', '').lower() == 'particle/smokestack.vmt', f'smoke has its material: {by.get("env_smokestack")}')
-    check(by.get('prop_physics', {}).get('spawnflags') == '0', f'the crate switched with cleared flags: {by.get("prop_physics")}')
+    check(by.get('prop_physics', {}).get('spawnflags') == '8', f'the crate kept «motion disabled» through the switches and lost only bit 64: {by.get("prop_physics")}')
+    check(by.get('env_fire', {}).get('spawnflags') == '21', f'fire stays where it was put (flag 16): {by.get("env_fire")}')
     ed.call(cmd='open', path=path, force=True)
     ed.wait_loaded()
     time.sleep(1)
@@ -341,7 +378,7 @@ try:
 
     # 9. a draft build carries them into the BSP
     ed.click('tool:Собрать', frames=10)
-    wait(lambda: ed.rect('build:go'), 20)
+    has('build:go', 20)
     ed.click('build:mode:draft')
     ed.click('build:go', frames=8)
     job, t0 = None, time.time()
@@ -362,11 +399,33 @@ try:
             check(cls in classes, f'BSP entities carry {cls}')
         check(classes.count('ambient_generic') == 2 and 'ruchey.wav' in ents, 'both sounds, the own one by its file')
         check(len(B.lump(data, 42)) // 16 >= 1, f'the reflection point became a cubemap sample: {len(B.lump(data, 42)) // 16}')
+
+    # 10. another map whose spawn has the same id: its card must not show this map's answer
+    ed.key('Escape')
+    sid = of('info_player_start')[0]['id']
+    select(sid)
+    check(has('thing:spawn:ok', 10) is not None, 'this map: the spawn stands free')
+    text = open(path, encoding='utf-8').read()
+    m2 = re.search(r'("classname" "info_player_start"[^{}]*?"origin" ")([-\d.]+) ([-\d.]+) ([-\d.]+)"', text)
+    # outside the first map's project, so nothing of that project is laid over it
+    os.makedirs(W + '/other', exist_ok=True)
+    other = W + '/other/veschi_b.vmf'
+    open(other, 'w', encoding='utf-8', newline='').write(text[:m2.start(2)] + f'{m2.group(2)} {m2.group(3)} {float(m2.group(4)) - 40:g}' + text[m2.end(4):])
+    ed.call(cmd='open', path=other, force=True)
+    ed.wait_loaded()
+    time.sleep(1)
+    sid2 = of('info_player_start')[0]['id']
+    o2 = of('info_player_start')[0]['origin']
+    check(abs(o2[2] - (float(m2.group(4)) - 40)) < 0.5, f'the other map opened as written: {o2}')
+    check(sid2 == sid, f'the spawn of the other map has the same id: {sid} / {sid2}')
+    select(sid2)
+    check(has('thing:spawn:warn', 10) is not None and not ed.rect('thing:spawn:ok'), f'and its card says it is in the ground: {ui_thing().get("spawn")}')
+    print(ed.shot('10_other_map'))
 except Done:
     pass
 finally:
     ed.stop()
 if not nmlib.FAILS and not look:
-    for d in ('maps', 'lad', 'autosave', 'out', 'edit', 'drop', 'bin', 'base'):
+    for d in ('maps', 'lad', 'autosave', 'out', 'edit', 'drop', 'other', 'bin', 'base'):
         shutil.rmtree(f'{W}/{d}', ignore_errors=True)
 finish()

@@ -46,7 +46,7 @@ try:
     check(s.get('kind') == 'terrain' and s.get('text', '').startswith('Рельеф') and not u.get('hover'), f'terrain under the cursor: {s}, hover {u.get("hover")}')
     check(u.get('surface_label') is True, 'the label is drawn')
     print(e.shot('terrain'))
-    e.inp({'wait': 30}, frames=4)
+    e.inp({'sleep': 600}, frames=4)
     note = (e.call(cmd='explain') or {}).get('note') or {}
     check('Рельеф' in ((note.get('why') or {}).get('text') or ''), f'status line after resting: {note}')
     e.inp({'click': 'left'}, frames=6)

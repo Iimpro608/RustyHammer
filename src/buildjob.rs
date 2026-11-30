@@ -80,6 +80,8 @@ pub struct JobState {
     pub finished: Option<Value>,
     pub area: Option<Value>,
     pub pak: Option<Value>,
+    /// What the build kept from the last one, in words for the window.
+    pub reused: Vec<String>,
     pub exit: Option<i32>,
     pub cancelled: bool,
     pub stage_started: Option<Instant>,
@@ -195,9 +197,13 @@ fn no_window(c: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
 
-fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String]) -> Result<(u32, Arc<Mutex<JobState>>), String> {
+fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], own: Option<&std::path::Path>) -> Result<(u32, Arc<Mutex<JobState>>), String> {
     let mut c = Command::new(python);
     c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    // the project's own content folder: the compilers search it first and the packer takes from it
+    if let Some(d) = own {
+        c.env("WF_PROJECT_CONTENT", d);
+    }
     if let Some(dir) = script.parent() {
         c.current_dir(dir);
     }
@@ -270,6 +276,7 @@ fn take_line(st: &Arc<Mutex<JobState>>, l: String) {
         "finished" => s.finished = Some(v.clone()),
         "area" => s.area = Some(v.clone()),
         "pak" => s.pak = Some(v.clone()),
+        "reuse" => s.reused.extend(v.get("items").and_then(|x| x.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from))),
         _ => {}
     }
 }
@@ -400,7 +407,8 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
         args.push(format!("--box={},{},{},{},{},{}", b[0], b[1], b[2], b[3], b[4], b[5]));
         args.push(format!("--spawn={},{},{}", s[0], s[1], s[2]));
     }
-    let (pid, state) = spawn(&python, &script, &args)?;
+    let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
+    let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
     let mut b = world.resource_mut::<BuildUi>();
     b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;
@@ -457,7 +465,7 @@ fn status_json(b: &BuildUi) -> Value {
             "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
-            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak,
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
         })
     });
@@ -608,6 +616,10 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 ui.checkbox(&mut b.launch, "Открыть карту в Garry's Mod после сборки");
             });
         }
+        if let Some(l) = crate::content::pack_line() {
+            let r = ui.label(theme::dim(l)).on_hover_text("Модели, материалы и звуки из папки проекта, которые стоят на карте: они упакуются в файл карты");
+            theme::mark(ui.ctx(), "build:own", r.rect);
+        }
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
@@ -681,6 +693,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         });
         if !st.why.is_empty() {
             ui.label(theme::faint(&st.why));
+        }
+        for r in &st.reused {
+            ui.label(theme::faint(format!("· {r}")));
         }
         if let Some(a) = &st.area {
             ui.label(theme::faint(format!(
@@ -773,6 +788,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             let map = f.get("map").and_then(|x| x.as_str()).unwrap_or(crate::limits::TEST_NAME);
             let mb = f.get("mb").and_then(|x| x.as_f64()).map(|m| format!(", {m:.0} МБ")).unwrap_or_default();
             ui.label(egui::RichText::new(format!("Карта собрана{mb}.")).color(theme::AXIS[1]));
+            if let Some(n) = st.pak.as_ref().and_then(|p| p.get("own_files")).and_then(|n| n.as_u64()) {
+                let bytes = st.pak.as_ref().and_then(|p| p.get("own_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
+                let r = ui.label(theme::dim(format!("Свои ресурсы в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
+                theme::mark(ui.ctx(), "job:own", r.rect);
+            }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
                     ui.label(theme::faint("Файлы карты не менялись — упаковка взята из прошлой сборки."));

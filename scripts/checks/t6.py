@@ -39,7 +39,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
     before = est(e)
     print('before:', before)
     check(all(v is not None for v in before.values()), 'every terrain row has an estimate')

@@ -90,11 +90,34 @@ for simple in (False, True):
             e.check(e.mark('tool:Фигура') is not None, 'simple: «…» shows the rest of the row')
             e.shot('groups_simple_more')
         fresh()
+        # «Строить»: «Комната» first; a tool taken from «…» stays as a sixth tile until another hidden one
+        e.inp({'key': '2'}, frames=4)
+        e.settle(4)
+        tiles = sorted((r[0], k) for k, r in e.ui()['rects'].items() if k.startswith('tool:') and row('build') and inside(r, row('build')))
+        e.check(tiles and tiles[0][1] == 'tool:Комната', f'simple: «Комната» opens the «Строить» row ({[k for _, k in tiles]})')
+        for name, gone in (('Ограда', None), ('Фундамент', 'Ограда')):
+            m = e.mark('group:more:build')
+            if not m:
+                e.check(False, f'simple: «…» in the «Строить» row before «{name}»')
+                break
+            e.click(centre(m))
+            e.settle(4)
+            e.click(centre(e.mark(f'tool:{name}')))
+            e.settle(6)
+            e.check(e.mark('group:more:build') is not None and e.mark(f'tool:{name}') is not None, f'simple: «{name}» from «…» stays as a tile of its own')
+            if gone:
+                e.check(e.mark(f'tool:{gone}') is None, f'simple: «{name}» takes the place of «{gone}»')
+            e.shot(f'groups_simple_extra_{name}')
+        e.inp({'key': 'Escape'}, frames=3)
+        e.inp({'key': '2'}, frames=4)
+        e.settle(4)
+        e.check(e.mark('tool:Фундамент') is not None, 'simple: the extra tile is still there when the row opens again')
+        fresh()
 
     # «Земля»: «Рельеф» in its row, one click takes it
     e.inp({'key': '3'}, frames=4)
     e.settle(4)
-    t = e.mark('tool:Рельеф')
+    t = e.mark('tool:Лепить')
     e.check(row('ground') is not None and t is not None, f'{mode}: key 3 opens «Земля» with «Рельеф»')
     if t:
         e.click(centre(t))
@@ -108,7 +131,7 @@ for simple in (False, True):
         e.settle(4)
         u = e.ui()
         e.check(u.get('tool_mode') == 'paint' and u.get('tool_row') == 'terrain.paint', f'{mode}: «Красить» takes the paint brush ({u.get("tool_mode")}, {u.get("tool_row")})')
-        e.click(centre(e.mark('tool:Рельеф')))
+        e.click(centre(e.mark('tool:Лепить')))
         e.settle(4)
         u = e.ui()
         e.check(u.get('tool_mode') == 'sculpt' and u.get('tool_row') == 'tool.terrain', f'{mode}: «Рельеф» puts the paint brush away ({u.get("tool_mode")})')
@@ -128,6 +151,36 @@ for simple in (False, True):
     lm = e.mark('light:mode')
     e.check(r is not None and lm is not None and lm[0] >= r[2] - 2, f'{mode}: key 4 opens «Свет» with the light bar after its tools {r} {lm}')
     e.shot(f'groups_{mode}_light')
+    # game light widens the bar (check, overlay, quality in «Полный»); it stays over the view, not the card
+    # with the wide «Мир» panel docked when the build has it
+    wt = e.mark('tab:world')
+    if wt:
+        e.click(centre(wt))
+        e.settle(8)
+        lm = e.mark('light:mode')
+    if lm:
+        w = (lm[2] - lm[0]) / 3
+        e.click([lm[0] + w * 1.5, (lm[1] + lm[3]) / 2])
+        for _ in range(40):
+            if (e.call(cmd='status').get('light') or {}).get('mode', '').startswith('Как в игре'):
+                break
+            e.settle(10)
+        e.settle(6)
+        u = e.ui()
+        z = u.get('zoom') or 1
+        vr = u['view_rect'][2] * z
+        over = {k: r for k, r in u['rects'].items() if k.startswith(('light:', 'listen:')) and r[2] > vr + 1}
+        e.check(not over, f'{mode}: with game light the bar stays inside the view (right {vr:.0f}, over {over})')
+        e.shot(f'groups_{mode}_light_game')
+        lm = e.mark('light:mode')
+        if lm:
+            e.click([lm[0] + (lm[2] - lm[0]) / 6, (lm[1] + lm[3]) / 2])
+            e.settle(10)
+    for k in ('tab:props', 'tab:things', 'seg:Вещи'):
+        if wt and e.mark(k):
+            e.click(centre(e.mark(k)))
+            e.settle(4)
+            break
     # eyes on: the bar stays after Esc and after another group is opened
     eb = e.mark('light:eyes')
     if eb:

@@ -208,6 +208,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             b.slide = None;
             b.sel = None;
             b.egrab = None;
+            b.plain = None;
         }
         if let Some((line, short)) = card_seams(b) {
             let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(
@@ -218,6 +219,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         ui.add_space(6.0);
         let editing = b.kind == Kind::Edit;
         if editing {
+            if let (None, Some((_, why))) = (&b.sel, b.plain.clone()) {
+                ui.label(egui::RichText::new("Простой брусок").size(14.0).strong());
+                let r = ui.add_enabled(why.is_none(), egui::Button::new("Считать стеной")).on_hover_text("Брусок станет стеной «Строить»: с маркерами, проёмами и стыками");
+                theme::mark(ui.ctx(), "build:adopt", r.rect);
+                if r.clicked() {
+                    b.adopt = true;
+                }
+                if let Some(w) = why {
+                    ui.label(theme::faint(format!("Нельзя: {w}.")));
+                }
+                return;
+            }
             let Some(s) = b.sel.clone() else {
                 ui.label(theme::faint("Щёлкните по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, Ctrl+Z отменяет."));
                 return;
@@ -249,6 +262,23 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                     x.delete = true;
                 }
             }
+            if b.expert {
+                if let Some(e) = b.ends.as_mut() {
+                    ui.add_space(4.0);
+                    theme::section(ui, "Точно");
+                    egui::Grid::new("build_ends").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+                        for (k, name) in [(0, "a"), (1, "b")] {
+                            ui.label(name.to_uppercase());
+                            for (c, axis) in [(0, "x"), (1, "y")] {
+                                let r = ui.add(egui::DragValue::new(&mut e[k][c]).speed(1.0).max_decimals(3).prefix(format!("{axis} ")));
+                                theme::mark(ui.ctx(), format!("build:end:{name}:{axis}"), r.rect);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.label(theme::faint("Концы в единицах карты; стыки с соседями пересоберутся."));
+                }
+            }
             ui.add_space(4.0);
         }
         let view = b.view_kind();
@@ -276,6 +306,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             let r = ui.add_enabled(has, egui::Checkbox::new(&mut b.op_leaf, "Со створкой")).on_hover_text("Модель двери, ставня или створки ворот; проём берёт её размер");
             theme::mark(ui.ctx(), "build:op_leaf", r.rect);
             ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
+            ui.label(theme::faint("Над полом или потолком — люк: «Ширина» поперёк, «Высота» вдоль. Лестница на этаж прорезает потолок над собой сама."));
         }
         let walls = matches!(view, Kind::Wall | Kind::Room);
         if view == Kind::Roof {

@@ -122,10 +122,10 @@ fn prune(dir: &Path, stem: &str, keep: usize) {
 pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value, String> {
     let (text, changed, changed_brushes) = {
         let ed = world.get_resource::<Editor>().ok_or("no map is open")?;
+        let _s = bevy::log::info_span!("save_render").entered();
         if ed.doc.path == target {
             ed.doc.check_disk()?;
         }
-        let _s = bevy::log::info_span!("save_render").entered();
         (ed.doc.render(), ed.doc.changed_ent_count(), ed.doc.changed_solid_count())
     };
     let backup = {

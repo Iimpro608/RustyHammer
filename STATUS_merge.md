@@ -1,29 +1,32 @@
 # Integration state, 2026-11-30 night
 
-## Batch 6 — merged, NOT published (paused for the folder move)
-Worktree wfedit-merge is on branch `batch`; `integration` was fast-forwarded to it after each passing build.
-Merges: world ae2b08a, main d281748 (conflicts in 8 files resolved to integration's side: one `Cmd::ToolBuild` +
-mode_req, one copy each of tool.block/vertex/clip; the block tile takes main's shape wording), assets 08ba082,
-app 1ec7f51, house b622bc9, ux 613ae6c, then main 335f209. terrain, opt, light had nothing new.
-- Held: newmap 09eb4df (its STATUS_newmap.md still says the final-exe checks were not run; asked wf-newmap to commit
-  the results). save-safety stays out (CODEX_REVIEW_3).
-- Build and cargo test 132 pass on both 6f7003b and the 335f209 merge.
-- 6f7003b exe: review1 4, brush_rt 20, carry 14, rt 18 (real Python copies), all 0 fails.
-- 335f209-merge exe: brush_rt 20; run_checks reclock, s6c1, s6c3–s6c7 ALL OK; assets_phys 6 ok (the a08a017 fix works);
-  assets_catmiss 4; world_panel 57, 0 fails (WF_EDITS_PY = sbmerge/py/edits_sb.py → byte copy of the real chain).
-- Not run: ux_handles (new sbmerge/ux_run.ps1 never saw the port line: fix its wait, the editor may log the port to
-  stdout or in another form), ux_lesson_house (stopped by the pause), the 1.5 runs. carry/rt not re-run on 335f209.
-- Next: fix ux_run.ps1, run ux_handles (case 7) and ux_lesson_house, publish, then the Python queue below.
+## Batch 6 — published 20261130-104252-8e9cbcb (2026-11-30 10:42)
+Project root moved to `C:/Users/user/Desktop/RustyHammer` (builds in `builds/dev`, docs in `docs/`, `py_history/`, `qa_1129/`).
+The rig (sbmerge *.ps1/*.py) and tracked paths were fixed in 4fdb494. Worktree wfedit-merge is on `batch`;
+`integration` is fast-forwarded to it after each passing build.
+- Merges: world ae2b08a + 8f043d5; main d281748, 335f209, c5a656f, bfc1cf0; assets 08ba082 + 9689de1; app 1ec7f51;
+  house b622bc9 + e32893b; ux 613ae6c + 48356f1 (a0dadea, 261d460, 885987d WIP lessons 2–4); newmap 1caf7af (not
+  9f88910); opt bbb5e94; terrain f1c139c; light 327c074 (not b4ac5c7/99a2eb3).
+- Hand resolutions: main d281748 × integration (8 files, integration's side: one `Cmd::ToolBuild` + mode_req, one
+  copy each of tool.block/vertex/clip); plainbuild.rs opt × newmap (plan() measured/guessed estimate from the three
+  compilers for draft/full/area, install fields kept; save_times after install); main.rs mod list (sky3d + erosion).
+- 8e9cbcb: build ok, cargo test 153; review1 4, brush_rt 20, carry 14, rt 18 (real Python chain copies), 0 fails.
+  Published exe smoke-opens through current.txt (devcheck.py).
+- Running after publish (1.0, then 1.5): batch6d.ps1 — s6c1–s6c12, h8_face, t2/t5p/t7s/t9r/tnm, assets_phys/a2/newmap,
+  opt_plain/heavy, newmap_flow/buildmodes, world_panel/sounds/newmap, ux_handles/groups/lesson_house (ux_run.ps1,
+  port line now read with shared access). rt_paint needs its VMF arguments, not in the set yet.
+- Held: save-safety (CODEX_REVIEW_3). Known fail: t1 «rock model» (pre-existing, wf-assets).
 
-## Published dev folders (`tools/map-editor/RustyHammer/dev`)
-- `20261130-042523-767b513`: batch 5. **current**.
-- `20261130-034442-114f1cf`: batch 4. prev.
+## Published dev folders (`C:/Users/user/Desktop/RustyHammer/builds/dev`)
+- `20261130-104252-8e9cbcb`: batch 6. **current**.
+- `20261130-042523-767b513`: batch 5. prev.
+- `20261130-034442-114f1cf`: batch 4.
 - `20261130-031809-d0e3ac2`: batch 3.
 - `20261130-022608-312eeea`: batch 2.
 - `20261130-000413-0b7b2b0`: batch 1.
-- Launch: `maps_src/widows_field/build_hammer/open_rusty_hammer.bat` (current) and `open_rusty_hammer_prev.bat` (prev).
+- Launch: `C:/Users/user/Desktop/RustyHammer/Rusty Hammer.bat` (reads builds/dev/current.txt).
 
-## Branch `integration` = 767b513 (`batch` points at the same commit)
+## Earlier batches
 Batch 3 merges: light 7541146, main fac2468, ux b3961ba, terrain dd675f7, house 3a1165a, world 4c061b9,
 newmap f2b4038, opt 61518fa, app fc84860, assets c662441 (d0e3ac2).
 
@@ -56,7 +59,7 @@ branches' own exes at 1.0 they all pass. On batch 4 at 1.0, t5p and a2 pass. The
   `status.light_check.dark_busy` instead of a frame count.
 
 ## FIRST next session: save-safety (wf-app). Not in tonight's batches or the real Python files
-It needs an independent review first; the report goes to `tools/map-editor/CODEX_REVIEW_3.md`.
+It needs an independent review first; the report goes to `docs/CODEX_REVIEW_3.md`.
 - Branch `save-safety` (worktree scratchpad/wt_safe) holds 3 commits on integration d0e3ac2: fff928f, 11651f1, 020621e. app-save-async
   is folded into it.
   - N02: a build starts only from a saved and recorded revision, read from out/.build_input.vmf (buildjob.rs, actions.rs).
@@ -73,25 +76,8 @@ It needs an independent review first; the report goes to `tools/map-editor/CODEX
   - review1, brush_rt, carry, rt, rt_disp, rt_water, rt_water2 and rt_whole pass;
   - cx34 passes, and cx34 #3 passes only once undo_removal is in the real edits.py.
 
-## Queued, not merged (take in this order)
-- assets a08a017, wf-assets' final for tonight: 899e8a8, 322f3bb («физ.» mark), a7a5ee7 (ghost box for an Alt-copy) and the a08a017 assets_phys
-  timing fix (move, a few frames, then click). It sits on top of 9986f3c, which is in batch 5. 899e8a8: the catalogue leaves out models the mounted content has no file for (kept aside,
-  not dropped; catalog.rs, main.rs catalog_poll). Check: assets_catmiss.py, b3, src.
-- assets 9986f3c (ready, already merged on top of integration d0e3ac2; it includes caf3e0b): B3/B4 build strip, Alt-copy, ux_lift's
-  Alt after the press, and models with prop_data and no allowstatic placed as prop_physics (vbsp used to delete them as statics).
-  Checks: assets_a2, src, b1–b3, altcopy, assets_phys, ux_handles, ux_lift, ux_deck.
-- (in batch 5) house d9666db (on top of 6a69e4b; it includes 997420d): default materials come from the game's archives, chosen per map
-  (base hl2/garrysmod; the Widows Field set only for `*widowsfield*`), plus `info` builds `card` separately. Also h7_exact.
-  Checks: h2, h_plinth, h4 + vbsp, h7_exact.
-- (in batch 5) ux 81f103c (on top of a55f272): «Обучение» opened from «Как пользоваться» and from «С чего начать»; long titles wrap.
-- world 18ae88f (on top of 4c061b9, which is in integration): 976c906 («Мир» as the third right-panel tab, sky fog, moon disc,
-  colour table picker) and beaa1a8 («Звуки места»: soundscape zones in 3D and the top view, with an additive listen.rs API).
-  env.rs: keep both moon_short and the world fields. Checks: world_panel, world_sounds, ux_groups.
-- main fd13fa6 (on top of integration 133297e): «Блок», «Вершины» and «Резать» become tiles in the «Строить» row. A hand edit of an rh_part
-  drops the recipe and keeps the brushes as a plain func_detail in the same undo step. toolgroups.rs: keep one copy each of
-  tool.block, tool.vertex and tool.clip (light added them too).
-  Checks: reclock, s6c1, s6c3–s6c6 pass; s6c7 fails on the release notice only. run_checks.py takes the s6c* scripts from
-  scratchpad/<name>.py, so copy them there from the repo first.
+## Queued, not merged
+- Nothing besides save-safety; everything handed over up to 10:30 went into batch 6.
 
 ## Rig notes (scratchpad/sbmerge)
 - `setup_checks.py` builds the check copies; run it without `| Select -Last 1` once, since an assert there leaves stale copies
@@ -101,7 +87,7 @@ It needs an independent review first; the report goes to `tools/map-editor/CODEX
   `-threads 6` is in `py_chainS`.
 
 ## Python (outside git)
-Applied to the real files on 11-30 at 03:20. The copies from before the write are `tools/map-editor/py_history/*.2026-11-30_before-batch3-chain`
+Applied to the real files on 11-30 at 03:20. The copies from before the write are `RustyHammer/py_history/*.2026-11-30_before-batch3-chain`
 (edits, owner_edits, hcommon, regen).
 - edits.py 678FB4D8270A → A5D3E9E59E5A. Changes: world_key (sbworld/world_key_patch.py), a status line for world_key,
   sbopt/to_entity_edits.diff (with `check`), wfedit-app save_speed_edits.py, vpk_index_edits.py.
@@ -120,5 +106,5 @@ Applied to the real files on 11-30 at 03:20. The copies from before the write ar
   3. sbopt/build_pack.diff → pack.py and sbopt/build_buildmodes.diff → buildmodes.py (opt; check opt_build.py)
   4. sbassets/pipeline_project_content.patch → pipeline.py (WF_PROJECT_CONTENT)
 
-  There are copies of the patches and the chain script in `tools/map-editor/py_history/pending_2026-11-30/`, in case the scratchpad is cleared.
+  There are copies of the patches and the chain script in `RustyHammer/py_history/pending_2026-11-30/`, in case the scratchpad is cleared.
   The save_speed scripts live in the wfedit-app worktree.

@@ -426,6 +426,84 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
     Ok((d.render(), kept_solids, kept_points))
 }
 
+/// Room left between the lowest ground or water and the floor of the map's shell.
+const UNDER: f64 = 64.0;
+
+fn materials(t: &str) -> impl Iterator<Item = &str> {
+    t.lines().filter_map(|l| l.trim().strip_prefix("\"material\" \"").and_then(|r| r.strip_suffix('"')))
+}
+
+/// Every side a nodraw or sky tool texture, no displacement: a piece of the shell the map is sealed with.
+fn shell_piece(t: &str) -> bool {
+    !crate::brushedit::has_disp(t) && materials(t).all(|m| m.eq_ignore_ascii_case("TOOLS/TOOLSNODRAW") || m.eq_ignore_ascii_case("TOOLS/TOOLSSKYBOX"))
+}
+
+/// The ground stands on the floor slab of its shell, and displacements neither seal nor fill: ground dug
+/// below that floor (a ditch, a pond) and water put there are outside the map. vbsp then drops the water
+/// and vrad leaves that ground black, and a player walks on the floor over it. The copy that is built gets
+/// the floor and the shell walls that stand on it lowered under the lowest such ground and water.
+/// Returns the text and (old, new) height of the floor's top when it moved.
+pub fn seal_under(path: &Path, text: String) -> Result<(String, Option<(f64, f64)>), String> {
+    let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text.clone())?;
+    let world: Vec<(u64, String, [f64; 3], [f64; 3])> = d
+        .solids()
+        .filter(|(_, o)| matches!(o, crate::doc::SolidOwner::World))
+        .filter_map(|(id, _)| {
+            let t = d.solid(id)?;
+            let (lo, hi) = solid_box(t)?;
+            Some((id, t.to_string(), lo, hi))
+        })
+        .collect();
+    let floor = world
+        .iter()
+        .filter(|(_, t, lo, hi)| shell_piece(t) && hi[2] - lo[2] < (hi[0] - lo[0]).min(hi[1] - lo[1]))
+        .max_by(|a, b| {
+            let area = |x: &(u64, String, [f64; 3], [f64; 3])| ((x.3[0] - x.2[0]) * (x.3[1] - x.2[1])).round();
+            area(a).total_cmp(&area(b)).then(b.3[2].total_cmp(&a.3[2]))
+        })
+        .map(|(id, _, lo, hi)| (*id, *lo, *hi));
+    let Some((fid, flo, fhi)) = floor else { return Ok((text, None)) };
+    let over = |lo: &[f64; 3], hi: &[f64; 3]| lo[0] < fhi[0] && hi[0] > flo[0] && lo[1] < fhi[1] && hi[1] > flo[1];
+    let mut low = f64::MAX;
+    for (id, _) in d.solids() {
+        let Some(t) = d.solid(id) else { continue };
+        let Some((lo, hi)) = solid_box(t) else { continue };
+        if !over(&lo, &hi) {
+            continue;
+        }
+        // ground that stands on this floor, not displacements of some other sealed room under it
+        if crate::brushedit::has_disp(t) && (lo[2] - fhi[2]).abs() < 1.0 {
+            for p in crate::terrain::patches_of(id, t) {
+                low = low.min(p.lo[2]);
+            }
+        } else if materials(t).any(|m| crate::layers::of_world(m) == crate::layers::Layer::Water) && hi[2] > flo[2] && lo[2] < fhi[2] {
+            low = low.min(lo[2]);
+        }
+    }
+    if low >= fhi[2] + 1.0 {
+        return Ok((text, None));
+    }
+    let thick = fhi[2] - flo[2];
+    let top = (((low - UNDER) / 16.0).floor() * 16.0).max(-crate::app::newmap::ENGINE_LIMIT + thick);
+    if top >= fhi[2] {
+        return Ok((text, None));
+    }
+    let bottom = top - thick;
+    for (id, t, lo, hi) in &world {
+        let moved = if *id == fid {
+            crate::water::move_coord(t, 2, &[(fhi[2], top), (flo[2], bottom)])
+        } else if shell_piece(t) && hi[2] > fhi[2] && ((lo[2] - fhi[2]).abs() < 1.0 || (lo[2] - flo[2]).abs() < 1.0) && (0..2).any(|k| (lo[k] - flo[k]).abs() < 1.0 || (hi[k] - fhi[k]).abs() < 1.0) {
+            // a wall standing on the floor (or on its underside) at its edge
+            let to = if (lo[2] - fhi[2]).abs() < 1.0 { top } else { bottom };
+            crate::water::move_coord(t, 2, &[(lo[2], to)])
+        } else {
+            continue;
+        };
+        d.put_solid(*id, Some(moved.ok_or("brush text not understood")?))?;
+    }
+    Ok((d.render(), Some((fhi[2], top))))
+}
+
 /// Each build runs in a folder of its own under `<out>/.rh_build`, made new for it and removed after it; only the
 /// finished map and the compilers' logs come out of it, by rename. Nothing else in the output folder, and nothing
 /// beside the map, is written or deleted by a build.
@@ -543,7 +621,13 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         close_work(&work, &setup.out, &setup.name);
         return Err("сборка писала бы в файл карты".into());
     }
-    let mut text = world.resource::<Editor>().doc.render();
+    let (mut text, lowered) = match seal_under(&source, world.resource::<Editor>().doc.render()) {
+        Ok(x) => x,
+        Err(e) => {
+            close_work(&work, &setup.out, &setup.name);
+            return Err(e);
+        }
+    };
     let mut cut = None;
     if let Some((b, spawn)) = area {
         let (t, ns, np) = match cut_area(&source, text, b, spawn) {
@@ -595,6 +679,10 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         }
         if !setup.skipped.is_empty() {
             s.lines.push(format!("сборка не читает VPK и GMA из проекта: {}", setup.skipped.join(", ")));
+        }
+        if let Some((from, to)) = lowered {
+            crate::wlog!("дно карты для сборки: {from:.0} -> {to:.0}");
+            s.lines.push("Земля или вода опущены ниже дна карты — для сборки дно опущено под них, файл карты не изменён.".to_string());
         }
     }
     let st = state.clone();
@@ -875,6 +963,51 @@ mod tests {
         for o in ["", "out", "build/out", "C:/builds/castle", "../castle_out"] {
             assert!(output_refused(&proj(o), map).is_none(), "{o}");
         }
+    }
+
+    fn new_map() -> String {
+        use crate::app::newmap::{NewMapReq, Spec, vmf_text};
+        vmf_text(&Spec::of(&NewMapReq::default()).unwrap()).unwrap()
+    }
+
+    fn shell(t: &str) -> Vec<([f64; 3], [f64; 3])> {
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        d.solids().filter_map(|(id, _)| d.solid(id)).filter(|t| shell_piece(t)).filter_map(solid_box).collect()
+    }
+
+    #[test]
+    fn ground_dug_through_the_floor_gets_the_floor_under_it() {
+        let path = Path::new("m.vmf");
+        let t = new_map();
+        let (same, moved) = seal_under(path, t.clone()).unwrap();
+        assert!(moved.is_none());
+        assert_eq!(same, t);
+        let before = shell(&t);
+        let (_, old_top) = before.iter().map(|(lo, hi)| (lo[2], hi[2])).fold((0.0, f64::MAX), |a, b| if b.1 < a.1 { b } else { a });
+
+        // a ditch: one ground vertex 200 under the ground
+        let dug = t.replacen("\"row4\" \"0 0 0 0 0 0 0 0 0\"", "\"row4\" \"0 0 0 0 -200 0 0 0 0\"", 1);
+        assert_ne!(dug, t);
+        let (out, moved) = seal_under(path, dug).unwrap();
+        let (from, to) = moved.unwrap();
+        assert_eq!(from, old_top);
+        assert!(to <= -200.0 - UNDER, "{to}");
+        let after = shell(&out);
+        assert_eq!(after.len(), before.len());
+        let floor_top = after.iter().map(|(_, hi)| hi[2]).fold(f64::MAX, f64::min);
+        assert_eq!(floor_top, to);
+        // the four sky walls stand on the new floor, the roof stays
+        assert_eq!(after.iter().filter(|(lo, _)| lo[2] == to).count(), 4);
+        assert_eq!(after.iter().map(|(_, hi)| hi[2]).fold(f64::MIN, f64::max), before.iter().map(|(_, hi)| hi[2]).fold(f64::MIN, f64::max));
+
+        // water under the floor
+        let mut d = crate::doc::Doc::from_text(path.to_path_buf(), t).unwrap();
+        let sid = d.alloc_id();
+        let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
+        let nl = d.line_break();
+        d.add_solid(sid, crate::water::box_text(sid, &sides, [0.0, 0.0, -196.0], [256.0, 256.0, -68.0], "nature/water_coast01", nl), crate::doc::SolidOwner::World).unwrap();
+        let (_, moved) = seal_under(path, d.render()).unwrap();
+        assert!(moved.unwrap().1 <= -196.0 - UNDER);
     }
 
     #[test]

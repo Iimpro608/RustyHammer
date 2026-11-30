@@ -361,7 +361,7 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - A wall exactly 256 thick plus rounding is no longer refused (`MAX_THICK + EPS`).
   - Unit test `a_hole_runs_square_through_turned_walls_of_any_thickness`. It measures the shift at the back face from the planes the cut wrote, against the prediction, and checks the old (64, 1) case comes out at 2 units.
   - `cut_shapes.py`: one 256-thick block turned 23° with a circle; every turned block's added planes are checked for the shift between the front face and the back face; Ctrl+Z on the thick one.
-  - Results: cut_shapes.py 193 passed, 0 failed at 1.0 and at 1.5 (largest shift 0.0001 across 256, 0.0000 on the 16-thick blocks; frame of the 23° thick block looked at); vbsp++ 0 problems; 206 unit tests pass.
+  - Results: cut_shapes.py 193 passed, 0 failed at 1.0 and at 1.5 (largest shift 0.0001 across 256, 0.0000 on the 16-thick blocks; frame of the 23° thick block looked at); vbsp++ 0 problems; 208 unit tests pass.
 - **Blocks turned with «Повернуть» keep fractional sides.** `brushedit::transform` (src/brushedit.rs, free turns: `free_turn`, `corner_points`, `tf_points` with 4 decimals) writes each side through three of its face corners, turned and rounded to 4 decimals. gen/owner_edits.py (`transform_solid_text`, `corner_points`) replays the same moves and must give the same text, because later edits find brushes by hash.
   - Snapping those corners to whole units is not a small or safe change there.
     - Each side is defined by only three of its corners; rounded on their own they tilt the sides by up to about 1/256. Opposite faces stop being parallel, a thin block can lose a face, and a wall stops being one slab for «Проём».

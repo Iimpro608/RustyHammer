@@ -440,7 +440,7 @@ fn begin_stroke(world: &mut World, v: Value) {
     let water = v.get("water").and_then(|t| t.as_bool()).unwrap_or(false);
     let mut a = world.resource_mut::<Actions>();
     if !water {
-        a.push(Action::Tool { name: "terrain".into(), model: None });
+        a.push(Action::Tool { name: "terrain".into(), model: None, kind: None, sound: None });
     }
     // from the south, looking down at 55°: every point well inside the view and clear of the side panels
     a.push(Action::Camera { pos: Some([c[0] as f32, (c[1] - r * 1.15) as f32, (gz + r * 1.65) as f32]), ang: Some([55.0, 90.0]) });

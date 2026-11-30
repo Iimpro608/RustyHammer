@@ -391,10 +391,14 @@ pub enum Trouble {
     Banned,
     NotStatic,
     Outside,
+    /// The map has nowhere for a player to appear; a map-wide problem, kept under id 0.
+    NoSpawn,
+    /// A spawn in the ground, in a block or under a low ceiling.
+    SpawnStuck,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 6] = [Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 8] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -404,6 +408,8 @@ impl Trouble {
             Trouble::Banned => "banned",
             Trouble::NotStatic => "not_static",
             Trouble::Outside => "outside",
+            Trouble::NoSpawn => "no_spawn",
+            Trouble::SpawnStuck => "spawn_stuck",
         }
     }
 
@@ -415,6 +421,8 @@ impl Trouble {
             Trouble::Banned => "запрещённая модель",
             Trouble::NotStatic => "статичная без $staticprop",
             Trouble::Outside => "далеко за краем карты",
+            Trouble::NoSpawn => "на карте нет точки появления",
+            Trouble::SpawnStuck => "точка появления в земле или в блоке",
         }
     }
 
@@ -426,7 +434,8 @@ impl Trouble {
             Trouble::Twin => Some("удалить лишнюю копию"),
             Trouble::Outside => Some("удалить"),
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
-            Trouble::Banned => None,
+            Trouble::NoSpawn => Some("поставить точку появления"),
+            Trouble::Banned | Trouble::SpawnStuck => None,
         }
     }
 
@@ -438,7 +447,8 @@ impl Trouble {
             Trouble::Twin => Some("Удалить копию"),
             Trouble::Outside => Some("Удалить"),
             Trouble::NotStatic => Some("Сделать подвижной"),
-            Trouble::Banned => None,
+            Trouble::NoSpawn => Some("Поставить"),
+            Trouble::Banned | Trouble::SpawnStuck => None,
         }
     }
 
@@ -451,13 +461,15 @@ impl Trouble {
             Trouble::Banned => "Эта модель запрещена на сервере. Замените её другой — кнопкой «Заменить» в карточке.",
             Trouble::NotStatic => "Модель не умеет стоять неподвижной вещью: в игре она растопырится в позе привязки. Подвижная выглядит так же и стоит правильно.",
             Trouble::Outside => "Вещь далеко за краем карты: её никто не увидит, а сборка карты может на неё ругаться.",
+            Trouble::NoSpawn => "Игроку негде появиться: игра поставит его в случайное место, часто внутри стены или под землёй.",
+            Trouble::SpawnStuck => "Игрок появится застрявшим и не сможет сдвинуться. Перенесите точку или поднимите её на землю.",
         }
     }
 
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -476,6 +488,7 @@ impl Trouble {
             Trouble::Banned => Icon::WarnBanned,
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
+            Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
         }
     }
 }
@@ -550,6 +563,7 @@ pub fn scan(world: &mut World) -> ActionResult {
         })
     });
     let mut items = Vec::new();
+    let mut spawns: Vec<(u64, [f32; 3])> = Vec::new();
     {
         let ed = world.resource::<Editor>();
         let ents = world.resource::<Ents>();
@@ -559,6 +573,9 @@ pub fn scan(world: &mut World) -> ActionResult {
         let mut twins: HashMap<(String, i64, i64, i64), u64> = HashMap::new();
         let mut on_ground: Vec<(u64, String)> = Vec::new();
         for (id, e) in ed.doc.points() {
+            if crate::things::is_spawn(e.class()) {
+                spawns.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
+            }
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
             let b = scene::to_bevy32(o);
             let b = Vec3::from_array(b);
@@ -619,6 +636,14 @@ pub fn scan(world: &mut World) -> ActionResult {
             }
         }));
     }
+    if spawns.is_empty() {
+        items.push(Problem { id: 0, kind: Trouble::NoSpawn, detail: "игроку негде появиться".into(), lift: None });
+    }
+    for (id, o) in spawns {
+        if let Some(t) = crate::things::spawn_trouble(world, o) {
+            items.push(Problem { id, kind: Trouble::SpawnStuck, detail: t.text().into(), lift: None });
+        }
+    }
     {
         let set = world.resource::<crate::settings::Settings>();
         let kinds: HashSet<&str> = set.problems_ignored_kinds.iter().map(|s| s.as_str()).collect();
@@ -629,7 +654,7 @@ pub fn scan(world: &mut World) -> ActionResult {
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let rev = world.resource::<Editor>().revision;
     let mut by_id: HashMap<u64, Vec<Trouble>> = HashMap::new();
-    for p in &items {
+    for p in items.iter().filter(|p| p.id != 0) {
         by_id.entry(p.id).or_default().push(p.kind);
     }
     let mut pr = world.resource_mut::<Problems>();
@@ -668,7 +693,7 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             Trouble::Twin | Trouble::Outside => delete.push(p.id),
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
-            Trouble::Banned => {}
+            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck => {}
         }
     }
     ground.retain(|id| !delete.contains(id));

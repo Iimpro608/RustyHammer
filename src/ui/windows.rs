@@ -251,7 +251,7 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
             }
         }
     }
-    let rows: [(Icon, &str); 12] = [
+    let rows: [(Icon, &str); 16] = [
         (Icon::EntLight, "Свет (цвет значка — цвет света)"),
         (Icon::EntSpot, "Прожектор"),
         (Icon::EntSun, "Солнце и небо"),
@@ -262,7 +262,11 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
         (Icon::EntSpawn, "Точка появления"),
         (Icon::EntRope, "Верёвка"),
         (Icon::EntFog, "Туман"),
-        (Icon::EntParticles, "Частицы, дым"),
+        (Icon::EntSmoke, "Дым"),
+        (Icon::EntSteam, "Пар"),
+        (Icon::EntSpark, "Искры"),
+        (Icon::EntCubemap, "Точка отражений"),
+        (Icon::EntParticles, "Частицы"),
         (Icon::EntGeneric, "Прочие сущности"),
     ];
     for (icon, text) in rows {

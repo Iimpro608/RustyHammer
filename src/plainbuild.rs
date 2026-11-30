@@ -355,7 +355,7 @@ fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
 }
 
 /// Entities that act on the whole map and stay in an area build wherever they stand.
-const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
+pub const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
 
 /// The map cut to a box and sealed with sky: brushes and things that reach into the box, the whole-map
 /// entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the box.

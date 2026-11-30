@@ -169,7 +169,7 @@ def run(sel):
     os.makedirs(OUT, exist_ok=True)
     rows = []
     install_copy()
-    e = Ed('nmfor')
+    e = Ed('nmfor' + ('15' if os.environ.get('NM_SCALE') == '1.5' else ''), scale=float(os.environ.get('NM_SCALE', '1.0')))
     try:
         e.settle(10)
         for key, kind, src in sel:

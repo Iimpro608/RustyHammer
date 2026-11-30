@@ -58,19 +58,15 @@ fn tools_pp() -> Option<PathBuf> {
     crate::app::resource_dir("../toolsplusplus/tools++_windows", "vbsp++.exe").or_else(|| crate::app::resource_dir("toolsplusplus/tools++_windows", "vbsp++.exe"))
 }
 
-/// Where a compiler is: the project's own setting, else tools++ shipped beside the editor, else the game's bin.
-pub fn tool_path(l: &Located, stage: &str, gmod: Option<&Path>) -> Option<PathBuf> {
+/// Where a compiler is: the project's own setting, else tools++ shipped beside the editor. The game's own
+/// compilers are used only when chosen in the settings: they refuse several stock GMod skies, and a beginner
+/// would get a vbsp error about skybox flags instead of the real reason.
+pub fn tool_path(l: &Located, stage: &str) -> Option<PathBuf> {
     let set = l.proj.tools.get(stage).map(|s| s.trim().to_string()).unwrap_or_default();
     if !set.is_empty() {
         return Some(l.abs(&set)).filter(|p| p.is_file());
     }
-    if let Some(d) = tools_pp() {
-        let p = d.join(format!("{stage}++.exe"));
-        if p.is_file() {
-            return Some(tidy(p));
-        }
-    }
-    gmod.map(|g| g.join("bin").join(format!("{stage}.exe"))).filter(|p| p.is_file()).map(tidy)
+    tools_pp().map(|d| d.join(format!("{stage}++.exe"))).filter(|p| p.is_file()).map(tidy)
 }
 
 fn stage_word(s: &str) -> &'static str {
@@ -111,7 +107,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     }
     let mut tools: Vec<PathBuf> = Vec::new();
     for stage in ["vbsp", "vvis", "vrad"] {
-        match tool_path(l, stage, gmod.as_deref()) {
+        match tool_path(l, stage) {
             Some(p) => tools.push(p),
             None => {
                 let set = l.proj.tools.get(stage).map(|s| s.trim().to_string()).unwrap_or_default();
@@ -122,7 +118,10 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
                         _ => "vrad",
                     },
                     ru: if set.is_empty() {
-                        format!("Не найдена программа сборки {}: её нет ни рядом с редактором, ни в папке игры. Укажите файл {stage}.exe.", stage_word(stage))
+                        format!(
+                            "Не найдена программа сборки {}: рядом с редактором нет папки toolsplusplus с {stage}++.exe. Верните эту папку или укажите файл в «Настройки сборки». Программа из папки игры ({stage}.exe) тоже подойдёт, но некоторые небеса она не собирает.",
+                            stage_word(stage)
+                        )
                     } else {
                         format!("Программа сборки {} не найдена там, где указано в проекте. Укажите файл заново.", stage_word(stage))
                     },
@@ -603,7 +602,7 @@ pub fn settings_json(world: &World) -> Value {
     let open = crate::ui::buildset::is_open();
     let Some((l, s)) = current(world) else { return json!({"open": open, "map": null}) };
     let gmod = l.game_dir();
-    let tools: serde_json::Map<String, Value> = ["vbsp", "vvis", "vrad"].iter().map(|k| (k.to_string(), json!(tool_path(&l, k, gmod.as_deref()).map(|p| p.display().to_string())))).collect();
+    let tools: serde_json::Map<String, Value> = ["vbsp", "vvis", "vrad"].iter().map(|k| (k.to_string(), json!(tool_path(&l, k).map(|p| p.display().to_string())))).collect();
     match s {
         Ok(s) => json!({"open": open, "ok": true, "game": s.game.display().to_string(), "tools": tools, "search": s.search, "skipped": s.skipped, "out": s.out.display().to_string(), "missing": []}),
         Err(m) => json!({"open": open, "ok": false, "game": gmod.map(|g| g.display().to_string()), "tools": tools,

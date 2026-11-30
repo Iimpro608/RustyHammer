@@ -179,7 +179,7 @@ if vmf and model:
             sp = bsp_static_props(bsp)
             ents = bsp_lump(data, 0).decode('latin1').lower()
             check(model in sp or model in ents, f'the addon model is in the BSP ({"static prop" if model in sp else "entity"})')
-            unpacked = glob.glob(W + '/out/**/addon_models/' + model, recursive=True)
+            unpacked = glob.glob(W + '/out/**/.rh_addon_models/' + model, recursive=True)
             print('  unpacked for the compilers:', unpacked[:1] or 'no (the model is in an unpacked addon folder)', flush=True)
         else:
             check(False, f'a BSP in {W}/out')

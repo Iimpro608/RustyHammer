@@ -452,7 +452,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     }
     // held in the view with nothing to work under the cursor: said by the cursor for as long as it lasts
     if world.resource::<Stroke>().armed && hit.is_none() && world.resource::<Stroke>().id.is_none() {
-        let why = if hidden { "Земля здесь закрыта блоком — кисть берёт только видимую землю" } else { "Здесь нет земли: кисть лепит только рельеф (displacement)" };
+        let why = if hidden { "Земля здесь закрыта блоком — кисть берёт только видимую землю" } else { "Здесь нет рельефа — кисть лепит только землю, сделанную рельефом" };
         world.resource_mut::<UiState>().terrain.wheel_said = Some((why.into(), Instant::now()));
     }
     let at = hit.map(|(_, p)| [p[0] as f64, p[1] as f64, p[2] as f64]);

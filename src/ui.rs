@@ -103,8 +103,8 @@ impl Tool {
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
             Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
-            Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
-            Tool::Clip => ("Резать", "выберите браш и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
+            Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
         }
     }
 
@@ -1456,9 +1456,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
             if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
-                if press {
-                    world.resource_mut::<Actions>().last_ui = Some("Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз".into());
-                }
+                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
+                world.resource_mut::<Actions>().last_ui = Some(why.into());
                 return;
             }
             if press {
@@ -2735,7 +2734,7 @@ fn ui_system(
                 let (w, d, h) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
                 let mut txt = format!("{} × {} × {} ед.\n{} × {} × {} м", n(w), n(d), n(h), m(w), m(d), m(h));
                 if u.block_stuck.iter().any(|s| *s) {
-                    txt.push_str("\nприжат к соседнему брашу");
+                    txt.push_str("\nприжат к соседнему блоку");
                 }
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "block_size".into()));
                 let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(190, 230, 255));
@@ -3235,7 +3234,7 @@ fn ui_system(
 fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
     let all = lines.join("\n").to_lowercase();
     let why = if all.contains("leak") {
-        "карта «протекает» — где-то дыра наружу (вода, окно, щель между брашами)"
+        "карта «протекает» — где-то дыра наружу (вода, окно, щель между блоками)"
     } else if all.contains("max_map") || all.contains("exceeded") || all.contains("limit") {
         "превышен один из пределов движка (число вещей, граней или света)"
     } else if all.contains("no such file") || all.contains("not found") || all.contains("не найден") {

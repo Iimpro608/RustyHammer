@@ -74,6 +74,7 @@ impl Perf {
             "cpu_core_pct": if wall > 0.0 { ((cpu / wall) * 1000.0).round() / 10.0 } else { 0.0 },
             "ram_mb": (ws as f64 / 1048576.0).round(),
             "private_mb": (private as f64 / 1048576.0).round(),
+            "heap_mb": heap_mb(),
             "gpu_mem": gpu,
             "frame_at_ms": self.stamps.iter().copied().collect::<Vec<_>>(),
             "awake": crate::idle::REASONS.lock().map(|v| v.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>()).unwrap_or_default(),
@@ -161,6 +162,59 @@ fn speed_line(p: Res<Perf>, dev: Option<Res<RenderDevice>>) {
     let vram = dev.and_then(|d| d.wgpu_device().generate_allocator_report()).map(|r| format!(" · видеопамять {:.0} МБ", r.total_reserved_bytes as f64 / 1048576.0)).unwrap_or_default();
     l.1 = format!("{frames} · память {:.0} МБ{vram}", memory().0 as f64 / 1048576.0);
     l.0 = Some(Instant::now());
+}
+
+#[cfg(feature = "memtrace")]
+pub mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    pub static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+    pub struct Counting;
+
+    // SAFETY: forwards to the system allocator unchanged and only counts sizes
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(l) };
+            if !p.is_null() {
+                LIVE.fetch_add(l.size() as isize, Ordering::Relaxed);
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc_zeroed(l) };
+            if !p.is_null() {
+                LIVE.fetch_add(l.size() as isize, Ordering::Relaxed);
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            unsafe { System.dealloc(p, l) };
+            LIVE.fetch_sub(l.size() as isize, Ordering::Relaxed);
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            let q = unsafe { System.realloc(p, l, n) };
+            if !q.is_null() {
+                LIVE.fetch_add(n as isize - l.size() as isize, Ordering::Relaxed);
+            }
+            q
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    pub fn live_mb() -> f64 {
+        (LIVE.load(Ordering::Relaxed) as f64 / 1048576.0).round()
+    }
+}
+
+fn heap_mb() -> Option<f64> {
+    #[cfg(feature = "memtrace")]
+    return Some(heap::live_mb());
+    #[cfg(not(feature = "memtrace"))]
+    None
 }
 
 pub fn memory_mb() -> f64 {

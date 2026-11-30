@@ -982,28 +982,38 @@ pub fn changed(world: &mut World, ids: &[u64]) {
     };
     let mut renames: Vec<(String, String)> = Vec::new();
     {
-        let mut b = world.resource_mut::<Brushes>();
-        let ctx = b.ctx.clone();
-        for (id, text, owner) in &states {
-            let old = b.info.get(id).map(|i| i.key.hash.clone());
-            match (text, owner) {
+        let ctx = world.resource::<Brushes>().ctx.clone();
+        // parse, mesh and key are per brush: thousands of them after a big move or undo
+        use rayon::prelude::*;
+        let built: Vec<(u64, Option<Option<Info>>)> = states
+            .par_iter()
+            .map(|(id, text, owner)| match (text, owner) {
                 (Some(t), Some(o)) => {
-                    let Some(solid) = brushedit::parse(t) else { continue };
+                    let Some(solid) = brushedit::parse(t) else { return (*id, None) };
                     let geo = scene::solid_geo(&solid);
                     let mut map = HashMap::new();
                     scene::mesh_solid(&solid, &ctx, &mut map, &mut scene::MeshCount::default());
                     let mut v: Vec<(ChunkKey, Acc)> = map.into_iter().collect();
                     v.sort_by(|a, b| a.0.cmp(&b.0));
-                    let key = brushedit::key(t);
-                    if let Some(o) = &old {
-                        if *o != key.hash {
-                            renames.push((o.clone(), key.hash.clone()));
+                    (*id, Some(Some(Info { geo, owner: o.clone(), key: brushedit::key(t), cur: Some(v) })))
+                }
+                _ => (*id, Some(None)),
+            })
+            .collect();
+        let mut b = world.resource_mut::<Brushes>();
+        for (id, info) in built {
+            match info {
+                None => {}
+                Some(Some(info)) => {
+                    if let Some(o) = b.info.get(&id).map(|i| i.key.hash.clone()) {
+                        if o != info.key.hash {
+                            renames.push((o, info.key.hash.clone()));
                         }
                     }
-                    b.info.insert(*id, Info { geo, owner: o.clone(), key, cur: Some(v) });
+                    b.info.insert(id, info);
                 }
-                _ => {
-                    b.info.remove(id);
+                Some(None) => {
+                    b.info.remove(&id);
                 }
             }
         }
@@ -1372,14 +1382,15 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
     let ed = world.resource::<Editor>();
-    let mut solids = Vec::new();
-    for id in &s.ids {
-        let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { continue };
-        if brushedit::has_disp(t) {
-            continue;
-        }
-        solids.push((*id, Some(brushedit::transform(t, m)), o.clone()));
-    }
+    use rayon::prelude::*;
+    let ids: Vec<u64> = s.ids.iter().copied().collect();
+    let solids: Vec<(u64, Option<String>, SolidOwner)> = ids
+        .par_iter()
+        .filter_map(|id| {
+            let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { return None };
+            (!brushedit::has_disp(t)).then(|| (*id, Some(brushedit::transform(t, m)), o.clone()))
+        })
+        .collect();
     let q = src_m3_to_bevy_quat(&m.r);
     let mut ents = Vec::new();
     let hidden = &world.resource::<crate::editor::ViewState>().hidden;
@@ -1434,7 +1445,8 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     }
     {
         let mut b = world.resource_mut::<Brushes>();
-        b.moved.retain(|g| !g.iter().any(|id| ids.contains(id)));
+        let set: HashSet<u64> = ids.iter().copied().collect();
+        b.moved.retain(|g| !g.iter().any(|id| set.contains(id)));
         b.moved.push(ids.clone());
         b.rev += 1;
     }

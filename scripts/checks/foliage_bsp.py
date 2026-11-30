@@ -7,7 +7,7 @@ import glob, json, os, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 import nmlib
 from nmlib import Ed, check, finish
-from assetslib import bsp_pak_names, bsp_static_props, hl2_file
+from assetslib import HL2, Vpk, bsp_pak_names, bsp_static_props
 
 SB = nmlib.SB
 nmlib.W = SB + '/sbfol'
@@ -50,12 +50,17 @@ def view_at(fx, fy):
     return [v[0] + (v[2] - v[0]) * fx, v[1] + (v[3] - v[1]) * fy]
 
 
-def in_game(m):
+# what every Garry's Mod player has: the game's own VPKs and the HL2 content it ships with
+GAME_VPKS = []
+for d in glob.glob(os.path.dirname(HL2) + '/sourceengine/*_dir.vpk') + glob.glob(os.path.dirname(HL2) + '/garrysmod/*_dir.vpk'):
     try:
-        hl2_file(m)
-        return True
-    except KeyError:
-        return False
+        GAME_VPKS.append(Vpk(d))
+    except Exception:
+        pass
+
+
+def in_game(m):
+    return any(m in v.files for v in GAME_VPKS)
 
 
 try:
@@ -84,7 +89,7 @@ try:
     # one stroke per set, each on its own strip of the view
     for k, p in enumerate(presets):
         ed.click(f'foliage:preset:{p["key"]}', frames=4)
-        y = 0.35 + 0.12 * k
+        y = 0.45 + 0.1 * k
         a, b = view_at(0.25, y), view_at(0.75, y)
         n0 = len(statics())
         ed.inp({'move': a}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': b, 'frames': 30}}, {'wait': 3}, {'release': 'left'}, frames=6)

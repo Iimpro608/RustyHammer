@@ -536,7 +536,7 @@ fn atlas_image(size: u32, layers: u32, data: Vec<u8>) -> Image {
 }
 
 /// The compiled map to read: WF_LIGHT_BSP; for the working copy the newest of the editor's own build
-/// and the generator's; for any other VMF a BSP of the same name beside it.
+/// and the generator's; for any other VMF the newest of its project's build and a BSP of the same name beside it.
 pub fn find_bsp(world: &World) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("WF_LIGHT_BSP") {
         return Some(PathBuf::from(p));
@@ -544,7 +544,8 @@ pub fn find_bsp(world: &World) -> Option<PathBuf> {
     let doc = &world.get_resource::<crate::editor::Editor>()?.doc.path;
     let paths = &world.get_resource::<crate::AppPaths>()?.0;
     let cands = if crate::app::is_plain(world) {
-        vec![doc.with_extension("bsp")]
+        let (out, name) = crate::limits::target_of(world);
+        vec![out.join(format!("{name}.bsp")), doc.with_extension("bsp")]
     } else {
         let name = &paths.map_name;
         vec![
@@ -1413,11 +1414,12 @@ pub fn status(l: &Lit) -> String {
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
             let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            let mut s = format!("сверено с игрой 30.11: улица до +13 %, подземелья ±2 %, тёмные комнаты ±5 % · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
+            // the line is cut to the bar's width: what the person needs goes first, the accuracy note last
+            let mut s = format!("свет сборки {file} {age}, с тех пор изменено {changed} {}", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }
-            s
+            s + " · сверено с игрой 30.11: улица до +13 %, подземелья ±2 %, тёмные комнаты ±5 %"
         }
     }
 }

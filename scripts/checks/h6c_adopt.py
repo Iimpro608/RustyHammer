@@ -6,6 +6,7 @@ usage: h6c_adopt.py [scale]"""
 import re, shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h6c_' + scale.replace('.', '')
@@ -118,6 +119,7 @@ try:
     click(spot)
     ed.click('build:adopt', frames=10)
     ed.settle(6)
+    stands(ed, check, 'before saving')
     ctrl('s')
     time.sleep(1)
     txt = open(MAP, encoding='utf-8').read()

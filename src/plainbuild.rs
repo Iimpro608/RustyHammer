@@ -80,11 +80,53 @@ fn stage_word(s: &str) -> &'static str {
 /// Where the compiled map goes: WF_OUT_DIR/<map> in test runs, else the project's output, else `out` beside the map.
 pub fn out_dir(l: &Located, map: &Path) -> PathBuf {
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
-    match std::env::var_os("WF_OUT_DIR") {
+    let p = match std::env::var_os("WF_OUT_DIR") {
         Some(o) => PathBuf::from(o).join(&name),
         None if !l.proj.output.trim().is_empty() => l.abs(&l.proj.output),
         None => map.parent().map(|d| d.join("out")).unwrap_or_else(|| PathBuf::from("out")),
+    };
+    std::path::absolute(&p).unwrap_or(p)
+}
+
+/// A path's parts, absolute and lower case, `.` and `..` resolved without touching the disk.
+fn parts(p: &Path) -> Vec<String> {
+    let a = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut v: Vec<String> = Vec::new();
+    for c in a.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                v.pop();
+            }
+            c => v.push(c.as_os_str().to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()),
+        }
     }
+    v
+}
+
+/// `a` is `b` or somewhere under it.
+fn within(a: &Path, b: &Path) -> bool {
+    let (a, b) = (parts(a), parts(b));
+    a.len() >= b.len() && a[..b.len()] == b[..]
+}
+
+/// Why this project's output folder cannot take a build of `map`: it is the map's folder or above it, or the
+/// map's own resources. The compilers write files named after the map there, and an «Область» build writes a
+/// cut-down copy of the map.
+pub fn output_refused(l: &Located, map: &Path) -> Option<String> {
+    let out = out_dir(l, map);
+    let folder = map.parent().unwrap_or(Path::new("."));
+    if within(folder, &out) {
+        return Some(
+            "Папка сборки — это папка карты или папка над ней: сборка писала бы свои файлы рядом с файлом карты. Укажите в «Настройки сборки» отдельную папку, например «out» внутри папки карты."
+                .to_string(),
+        );
+    }
+    let content = l.content_dir();
+    if within(&out, &content) || within(&content, &out) {
+        return Some("Папка сборки совпадает с папкой своих ресурсов карты. Укажите в «Настройки сборки» отдельную папку, например «out» внутри папки карты.".to_string());
+    }
+    None
 }
 
 fn tidy(p: PathBuf) -> PathBuf {
@@ -153,6 +195,9 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
             }
             MountKind::Vpk | MountKind::Gma => skipped.push(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
         }
+    }
+    if let Some(why) = output_refused(l, map) {
+        miss.push(Missing { key: "output", ru: why });
     }
     if !miss.is_empty() {
         return Err(miss);
@@ -374,6 +419,70 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
     Ok((d.render(), kept_solids, kept_points))
 }
 
+/// Each build runs in a folder of its own under `<out>/.rh_build`, made new for it and removed after it; only the
+/// finished map and the compilers' logs come out of it, by rename. Nothing else in the output folder, and nothing
+/// beside the map, is written or deleted by a build.
+const WORK: &str = ".rh_build";
+/// Marks a work folder as made by a build: only such folders are ever removed.
+const MARK: &str = ".rh_job";
+
+fn new_work(out: &Path) -> Result<PathBuf, String> {
+    let root = out.join(WORK);
+    std::fs::create_dir_all(&root).map_err(|e| format!("не создать папку сборки {}: {e}", root.display()))?;
+    // leftovers of builds cut short by a crash or a power loss, a day old and marked as ours
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for d in rd.flatten().map(|e| e.path()).filter(|d| d.join(MARK).is_file()) {
+            let old = std::fs::metadata(d.join(MARK)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86_400);
+            if old {
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    for k in 0..100 {
+        let d = root.join(format!("{stamp}-{}-{k}", std::process::id()));
+        // create_dir, not create_dir_all: the folder must not have existed
+        match std::fs::create_dir(&d) {
+            Ok(()) => {
+                std::fs::write(d.join(MARK), b"").map_err(|e| format!("{}: {e}", d.display()))?;
+                return Ok(d);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("не создать папку сборки {}: {e}", d.display())),
+        }
+    }
+    Err(format!("не создать папку сборки в {}", root.display()))
+}
+
+/// The compilers' logs into the output folder, then the work folder away.
+fn close_work(work: &Path, out: &Path, name: &str) {
+    for f in ["vbsp.log", "vvis.log", "vrad.log", &format!("{name}.log"), &format!("{name}.lin")] {
+        let p = work.join(f);
+        if p.is_file() {
+            let _ = std::fs::rename(&p, out.join(f));
+        }
+    }
+    if work.join(MARK).is_file() && work.parent().is_some_and(|p| p.ends_with(WORK)) {
+        let _ = std::fs::remove_dir_all(work);
+    }
+}
+
+/// `to` replaced by `from` only once the new file is whole: a copy beside it, then a rename over it.
+fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let part = to.with_extension("bsp.rh_part");
+    let r = std::fs::copy(from, &part).and_then(|n| if n == std::fs::metadata(from)?.len() { Ok(()) } else { Err(std::io::Error::other("копия неполная")) });
+    match r.and_then(|_| std::fs::rename(&part, to)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(e)
+        }
+    }
+}
+
 /// Starts the build; the build window follows the returned job. `area` cuts the map to a box first.
 pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
@@ -385,26 +494,51 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     let gentle = req.gentle.unwrap_or(false);
     let Some((_, s)) = current(world) else { return Err("the map is not loaded".into()) };
     let mut setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
-    std::fs::create_dir_all(&setup.out).map_err(|e| format!("не создать папку сборки {}: {e}", setup.out.display()))?;
-    let base = setup.out.join(&setup.name);
+    let source = world.resource::<Editor>().doc.path.clone();
+    let published = setup.out.join(format!("{}.bsp", setup.name));
+    let target = install.then(|| install_dir(&setup).join(format!("{}.bsp", setup.name)));
+    if let Some(t) = &target {
+        if parts(t) == parts(&published) || parts(t) == parts(&source) {
+            return Err(format!("Папка «в игру» {} — это папка сборки или папка карты. Укажите папку игры в «Настройки сборки».", t.display()));
+        }
+    }
+    let work = new_work(&setup.out)?;
+    let base = work.join(&setup.name);
+    if parts(&base.with_extension("vmf")) == parts(&source) {
+        close_work(&work, &setup.out, &setup.name);
+        return Err("сборка писала бы в файл карты".into());
+    }
     let mut text = world.resource::<Editor>().doc.render();
     let mut cut = None;
     if let Some((b, spawn)) = area {
-        let path = world.resource::<Editor>().doc.path.clone();
-        let (t, ns, np) = cut_area(&path, text, b, spawn)?;
+        let (t, ns, np) = match cut_area(&source, text, b, spawn) {
+            Ok(x) => x,
+            Err(e) => {
+                close_work(&work, &setup.out, &setup.name);
+                return Err(e);
+            }
+        };
         text = t;
         cut = Some(json!({"box": b, "spawn": spawn, "brushes": ns, "entities": np}));
     }
-    let target = install.then(|| install_dir(&setup).join(format!("{}.bsp", setup.name)));
     let game_root = setup.game.parent().map(Path::to_path_buf);
-    std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
-    let _ = std::fs::remove_file(base.with_extension("bsp"));
-    let _ = std::fs::remove_file(base.with_extension("lin"));
-    if let Some(dir) = unpack_addon_models(world, &setup.out)? {
-        setup.search.push(dir);
+    let prepared = std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display())).and_then(|_| unpack_addon_models(world, &work.join(".rh_addon_models")));
+    match prepared {
+        Ok(n) if n > 0 => setup.search.push(work.join(".rh_addon_models")),
+        Ok(_) => {}
+        Err(e) => {
+            close_work(&work, &setup.out, &setup.name);
+            return Err(e);
+        }
     }
     let own = crate::content::pack_files(world);
-    let workshop = crate::content::workshop_files(world)?;
+    let workshop = match crate::content::workshop_files(world) {
+        Ok(w) => w,
+        Err(e) => {
+            close_work(&work, &setup.out, &setup.name);
+            return Err(e);
+        }
+    };
     // this map's last times of the mode, or the guess by size before its first build
     let estimate: std::collections::HashMap<String, f64> =
         plan(world).get(&mode).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
@@ -432,113 +566,15 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     }
     let st = state.clone();
     let m = mode.clone();
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("plain-build".into())
         .spawn(move || {
-            let t0 = Instant::now();
-            for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
-                if st.lock().unwrap().cancelled {
-                    st.lock().unwrap().exit = Some(-1);
-                    return;
-                }
-                {
-                    let mut s = st.lock().unwrap();
-                    s.current = Some(stage.to_string());
-                    s.stage_started = Some(Instant::now());
-                }
-                let t = Instant::now();
-                let a = args(&setup, k, &m, &base, gentle);
-                st.lock().unwrap().lines.push(format!("{} {}", setup.tools[k].display(), a.join(" ")));
-                let r = run(&st, stage, &setup.tools[k], &a, &setup.out.join(format!("{stage}.log")), gentle);
-                let mut s = st.lock().unwrap();
-                match r {
-                    Err(e) => {
-                        s.error = Some(json!({"stage": stage, "ru": format!("Не запустилась программа сборки: {e}"), "line": e}));
-                        s.exit = Some(1);
-                        return;
-                    }
-                    Ok((code, lines)) => {
-                        if s.cancelled {
-                            s.exit = Some(-1);
-                            return;
-                        }
-                        // the compilers exit non-zero on a real error; «Error! … Deleted.» and plane culling go on.
-                        // A leak still writes a map, without visibility.
-                        let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
-                        if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
-                            s.error = Some(explain(stage, &lines, &base));
-                            s.exit = Some(if code == 0 { 1 } else { code });
-                            return;
-                        }
-                        s.done.insert(stage.to_string(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
-                    }
-                }
-            }
-            let bsp = base.with_extension("bsp");
-            if !own.is_empty() || !workshop.is_empty() {
-                {
-                    let mut s = st.lock().unwrap();
-                    s.current = Some("pack".into());
-                    s.stage_started = Some(Instant::now());
-                }
-                let t = Instant::now();
-                let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
-                let ws_bytes: u64 = workshop.iter().map(|(_, b)| b.len() as u64).sum();
-                let mut own_bytes = 0;
-                let r = files.and_then(|mut f| {
-                    own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum();
-                    f.extend(workshop.iter().cloned());
-                    crate::content::pak::add(&bsp, &f)
-                });
-                let mut s = st.lock().unwrap();
-                match r {
-                    Ok(_) => {
-                        let mut pak = json!({});
-                        if !own.is_empty() {
-                            s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(own_bytes)));
-                            pak["own_files"] = json!(own.len());
-                            pak["own_bytes"] = json!(own_bytes);
-                        }
-                        if !workshop.is_empty() {
-                            s.lines.push(format!("в карту вложены модели мастерской: {} файлов, {}", workshop.len(), crate::content::mb(ws_bytes)));
-                            pak["workshop_files"] = json!(workshop.len());
-                            pak["workshop_bytes"] = json!(ws_bytes);
-                        }
-                        s.pak = Some(pak);
-                        s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
-                    }
-                    Err(e) => {
-                        s.error = Some(json!({"stage": "pack", "ru": format!("Свои ресурсы не упаковались в карту: {e}"), "line": e}));
-                        s.exit = Some(1);
-                        return;
-                    }
-                }
-            }
-            let mb = std::fs::metadata(&bsp).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
-            let mut installed = None;
-            if let Some(t) = &target {
-                {
-                    let mut s = st.lock().unwrap();
-                    s.current = Some("install".into());
-                    s.stage_started = Some(Instant::now());
-                }
-                let t1 = Instant::now();
-                let r = t.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(&bsp, t));
-                let mut s = st.lock().unwrap();
-                if let Err(e) = r {
-                    s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана, но в игру не легла: {}: {e}", t.display()), "line": e.to_string()}));
-                    s.exit = Some(1);
-                    return;
-                }
-                s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
-                installed = Some(t.display().to_string());
-            }
-            let mut s = st.lock().unwrap();
-            save_times(&setup.out, &m, &s.done);
-            s.finished = Some(json!({"ev": "finished", "mode": m, "out": bsp.display().to_string(), "map": setup.name, "installed": installed, "gmod": game_root.as_ref().map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
-            s.exit = Some(0);
+            let code = build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
+            close_work(&work, &setup.out, &setup.name);
+            st.lock().unwrap().exit = Some(code);
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+    spawned?;
     let mut b = world.resource_mut::<BuildUi>();
     b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;
@@ -546,61 +582,137 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
-/// The folder of a build's own unpacked addon models, inside the output, and the list of files it wrote there.
-const ADDON_DIR: &str = ".rh_addon_models";
-const ADDON_WRITTEN: &str = ".rh_written";
+/// The compilers, packing, publishing and install of one build in its work folder; the exit code.
+#[allow(clippy::too_many_arguments)]
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+    let t0 = Instant::now();
+    for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
+        if st.lock().unwrap().cancelled {
+            return -1;
+        }
+        {
+            let mut s = st.lock().unwrap();
+            s.current = Some(stage.to_string());
+            s.stage_started = Some(Instant::now());
+        }
+        let t = Instant::now();
+        let a = args(setup, k, m, base, gentle);
+        st.lock().unwrap().lines.push(format!("{} {}", setup.tools[k].display(), a.join(" ")));
+        let r = run(st, stage, &setup.tools[k], &a, &work.join(format!("{stage}.log")), gentle);
+        let mut s = st.lock().unwrap();
+        match r {
+            Err(e) => {
+                s.error = Some(json!({"stage": stage, "ru": format!("Не запустилась программа сборки: {e}"), "line": e}));
+                return 1;
+            }
+            Ok((code, lines)) => {
+                if s.cancelled {
+                    return -1;
+                }
+                // the compilers exit non-zero on a real error; «Error! … Deleted.» and plane culling go on.
+                // A leak still writes a map, without visibility.
+                let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+                if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
+                    s.error = Some(explain(stage, &lines, base));
+                    return if code == 0 { 1 } else { code };
+                }
+                s.done.insert(stage.to_string(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+            }
+        }
+    }
+    let bsp = base.with_extension("bsp");
+    if !own.is_empty() || !workshop.is_empty() {
+        {
+            let mut s = st.lock().unwrap();
+            s.current = Some("pack".into());
+            s.stage_started = Some(Instant::now());
+        }
+        let t = Instant::now();
+        let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
+        let ws_bytes: u64 = workshop.iter().map(|(_, b)| b.len() as u64).sum();
+        let mut own_bytes = 0;
+        let r = files.and_then(|mut f| {
+            own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum();
+            f.extend(workshop.iter().cloned());
+            crate::content::pak::add(&bsp, &f)
+        });
+        let mut s = st.lock().unwrap();
+        match r {
+            Ok(_) => {
+                let mut pak = json!({});
+                if !own.is_empty() {
+                    s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(own_bytes)));
+                    pak["own_files"] = json!(own.len());
+                    pak["own_bytes"] = json!(own_bytes);
+                }
+                if !workshop.is_empty() {
+                    s.lines.push(format!("в карту вложены модели мастерской: {} файлов, {}", workshop.len(), crate::content::mb(ws_bytes)));
+                    pak["workshop_files"] = json!(workshop.len());
+                    pak["workshop_bytes"] = json!(ws_bytes);
+                }
+                s.pak = Some(pak);
+                s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+            }
+            Err(e) => {
+                s.error = Some(json!({"stage": "pack", "ru": format!("Свои ресурсы не упаковались в карту: {e}"), "line": e}));
+                return 1;
+            }
+        }
+    }
+    if st.lock().unwrap().cancelled {
+        return -1;
+    }
+    // the last good map stays until the new one is whole: one rename on the same disk replaces it
+    let published = setup.out.join(format!("{}.bsp", setup.name));
+    if let Err(e) = std::fs::rename(&bsp, &published) {
+        st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": format!("Карта собрана, но не легла в папку сборки: {}: {e}", published.display()), "line": e.to_string()}));
+        return 1;
+    }
+    let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+    let mut installed = None;
+    if let Some(t) = target {
+        {
+            let mut s = st.lock().unwrap();
+            s.current = Some("install".into());
+            s.stage_started = Some(Instant::now());
+        }
+        let t1 = Instant::now();
+        let r = replace_with_copy(&published, t);
+        let mut s = st.lock().unwrap();
+        if let Err(e) = r {
+            s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана, но в игру не легла: {}: {e}", t.display()), "line": e.to_string()}));
+            return 1;
+        }
+        s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+        installed = Some(t.display().to_string());
+    }
+    let mut s = st.lock().unwrap();
+    save_times(&setup.out, m, &s.done);
+    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
+    0
+}
 
 /// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's
-/// such models are written into a folder of the build's own and that folder goes on the compilers' search path.
-/// Only files an earlier build listed as its own are ever removed; with no such model nothing is touched.
-fn unpack_addon_models(world: &World, out: &Path) -> Result<Option<PathBuf>, String> {
-    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(None) };
+/// such models are written out into the build's own work folder (`dir` is new and goes with it) and that folder
+/// goes on the compilers' search path.
+fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
     let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut n = 0;
     for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
         let stem = m.trim_end_matches(".mdl");
         for ext in [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"] {
             let rel = format!("{stem}{ext}");
-            if let Some(b) = lib.vfs.read(&rel) {
-                files.push((rel, b));
+            let Some(b) = lib.vfs.read(&rel) else { continue };
+            let f = dir.join(&rel);
+            if let Some(p) = f.parent() {
+                std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
             }
+            std::fs::write(&f, b).map_err(|e| format!("{}: {e}", f.display()))?;
         }
+        n += 1;
     }
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let dir = out.join(ADDON_DIR);
-    let list = dir.join(ADDON_WRITTEN);
-    let ours: std::collections::BTreeSet<String> = std::fs::read_to_string(&list).map(|t| t.lines().map(String::from).collect()).unwrap_or_default();
-    for rel in &ours {
-        // a line from the list is a path the build wrote under the folder; anything else is left alone
-        if !rel.is_empty() && !rel.contains("..") && !Path::new(rel).is_absolute() {
-            let _ = std::fs::remove_file(dir.join(rel));
-        }
-    }
-    let mut written = Vec::new();
-    let mut result = Ok(());
-    for (rel, b) in &files {
-        let f = dir.join(rel);
-        if f.exists() {
-            result = Err(format!("{}: в папке сборки уже лежит чужой файл с этим именем — уберите его", f.display()));
-            break;
-        }
-        if let Some(p) = f.parent() {
-            if let Err(e) = std::fs::create_dir_all(p) {
-                result = Err(format!("{}: {e}", p.display()));
-                break;
-            }
-        }
-        if let Err(e) = std::fs::write(&f, b) {
-            result = Err(format!("{}: {e}", f.display()));
-            break;
-        }
-        written.push(rel.clone());
-    }
-    // the list is written even after a failure, so the next build can clear what this one left
-    std::fs::write(&list, written.join("\n")).map_err(|e| format!("{}: {e}", list.display()))?;
-    result.map(|_| Some(dir))
+    Ok(n)
 }
 
 /// Seconds of each stage of the last good build per mode, beside the map's output.
@@ -676,5 +788,59 @@ pub fn cancel() {
             c.creation_flags(NO_WINDOW);
         }
         let _ = c.status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::project::{Kind, Project};
+
+    fn proj(output: &str) -> Located {
+        let proj = Project { output: output.into(), ..Default::default() };
+        Located { file: PathBuf::from("C:/maps/castle/castle.rhproj"), kind: Kind::Found, exists: false, proj }
+    }
+
+    #[test]
+    fn output_beside_or_above_the_map_is_refused() {
+        if std::env::var_os("WF_OUT_DIR").is_some() {
+            return;
+        }
+        let map = Path::new("C:/maps/castle/castle.vmf");
+        for o in [".", "./", "..", "C:/maps", "C:/MAPS/Castle", "content", "content/materials", "C:/maps/castle/x/.."] {
+            assert!(output_refused(&proj(o), map).is_some(), "{o}");
+        }
+        for o in ["", "out", "build/out", "C:/builds/castle", "../castle_out"] {
+            assert!(output_refused(&proj(o), map).is_none(), "{o}");
+        }
+    }
+
+    #[test]
+    fn a_work_folder_is_new_and_leaves_only_logs() {
+        let out = std::env::temp_dir().join(format!("pb_work_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("m.bsp"), b"good").unwrap();
+        let a = new_work(&out).unwrap();
+        let b = new_work(&out).unwrap();
+        assert_ne!(a, b);
+        std::fs::write(a.join("m.vmf"), b"cut").unwrap();
+        std::fs::write(a.join("vbsp.log"), b"log").unwrap();
+        close_work(&a, &out, "m");
+        close_work(&b, &out, "m");
+        assert!(!a.exists() && !b.exists());
+        assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"good");
+        assert_eq!(std::fs::read(out.join("vbsp.log")).unwrap(), b"log");
+        assert!(!out.join("m.vmf").exists());
+        // a folder not made by a build is never removed
+        let foreign = out.join(WORK).join("mine");
+        std::fs::create_dir_all(&foreign).unwrap();
+        close_work(&foreign, &out, "m");
+        assert!(foreign.exists());
+        std::fs::write(out.join("n.bsp"), b"new map").unwrap();
+        replace_with_copy(&out.join("n.bsp"), &out.join("m.bsp")).unwrap();
+        assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"new map");
+        assert!(!out.join("m.bsp.rh_part").exists());
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

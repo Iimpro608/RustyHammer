@@ -548,6 +548,18 @@ fn door_sill(walls: &[Wall], a: V2, b: V2) -> Option<(f64, V2)> {
         .map(|x| x.1)
 }
 
+/// The ground along a fence at its stations; empty where it is level, or not ground all the way.
+pub(crate) fn fence_ground(world: &World, a: V2, b: V2) -> Vec<f64> {
+    let l = len2(sub2(b, a));
+    let n = (l / site::FENCE_STATION).ceil().max(1.0) as usize;
+    let d = unit2(sub2(b, a));
+    let g: Option<Vec<f64>> = (0..=n).map(|i| ground(world, add2(a, mul2(d, l * i as f64 / n as f64)), 1e5)).collect();
+    match g {
+        Some(g) if g.iter().any(|z| (z - g[0]).abs() > 0.5) => g,
+        _ => Vec::new(),
+    }
+}
+
 fn walls_of(parts: &[Found]) -> Vec<(u64, Wall)> {
     parts
         .iter()
@@ -982,7 +994,7 @@ fn part_json_of(f: &Found) -> Value {
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
             "brushes": f.solids.len(), "group": f.built.group}),
@@ -1506,7 +1518,8 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let h = r.h.unwrap_or(u.fence_h);
             let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
             let bottom = if level_at_point(world, a).is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
-            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![] };
+            let ground = if level_at_point(world, a).is_some() { Vec::new() } else { fence_ground(world, a, b) };
+            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![], ground };
             plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
         "slab" => {

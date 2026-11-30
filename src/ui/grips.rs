@@ -65,6 +65,9 @@ pub struct Grips {
     pub brush: Option<u64>,
     rev: u64,
     corners_mode: bool,
+    /// «Скат»: only the top corners and edges, and a drag takes them up and down (Alt along the ground).
+    pub slope: bool,
+    built_slope: bool,
     pub list: Vec<Grip>,
     /// Corners and edges of the brush, for the outline drawn while dragging a corner.
     corners: Vec<Vec3>,
@@ -98,11 +101,16 @@ fn refresh(world: &mut World, corners_mode: bool) {
     };
     let rev = world.resource::<Editor>().revision;
     {
-        let g = &world.resource::<UiState>().grips;
-        if g.brush == one && g.rev == rev && g.corners_mode == corners_mode {
+        let mut u = world.resource_mut::<UiState>();
+        if !corners_mode || (u.grips.brush.is_some() && u.grips.brush != one) {
+            u.grips.slope = false;
+        }
+        let g = &u.grips;
+        if g.brush == one && g.rev == rev && g.corners_mode == corners_mode && g.built_slope == g.slope {
             return;
         }
     }
+    let slope = world.resource::<UiState>().grips.slope;
     let mut corners: Vec<Vec3> = Vec::new();
     let mut edges: Vec<(usize, usize)> = Vec::new();
     let list: Vec<Grip> = one
@@ -116,8 +124,11 @@ fn refresh(world: &mut World, corners_mode: bool) {
                 let cs = crate::reshape::corners(text);
                 edges = crate::reshape::edges(text);
                 corners = cs.iter().map(|c| bevy(*c)).collect();
-                let mut out: Vec<Grip> = cs.iter().enumerate().map(|(i, c)| Grip { kind: Kind::Corner(i), center: bevy(*c), normal: Vec3::ZERO, verts: vec![], src: vec![*c], screen: None }).collect();
-                for (a, b) in &edges {
+                // a top corner has another straight under it
+                let top: Vec<bool> = cs.iter().map(|c| cs.iter().any(|o| (o[0] - c[0]).abs() < 0.5 && (o[1] - c[1]).abs() < 0.5 && o[2] < c[2] - 0.5)).collect();
+                let keep = |i: usize| !slope || top[i];
+                let mut out: Vec<Grip> = cs.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(i, c)| Grip { kind: Kind::Corner(i), center: bevy(*c), normal: Vec3::ZERO, verts: vec![], src: vec![*c], screen: None }).collect();
+                for (a, b) in edges.iter().filter(|(a, b)| keep(*a) && keep(*b)) {
                     out.push(Grip { kind: Kind::Edge(*a, *b), center: (bevy(cs[*a]) + bevy(cs[*b])) * 0.5, normal: Vec3::ZERO, verts: vec![], src: vec![cs[*a], cs[*b]], screen: None });
                 }
                 return Some(out);
@@ -142,6 +153,7 @@ fn refresh(world: &mut World, corners_mode: bool) {
     u.grips.brush = one;
     u.grips.rev = rev;
     u.grips.corners_mode = corners_mode;
+    u.grips.built_slope = slope;
     u.grips.list = list;
     u.grips.corners = corners;
     u.grips.edges = edges;
@@ -196,6 +208,8 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         let k = world.resource::<ButtonInput<KeyCode>>();
         (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight), k.just_pressed(KeyCode::Escape))
     };
+    // corners go up and down with Alt, or without it for «Скат»
+    let alt = alt != world.resource::<UiState>().grips.slope;
     if esc && world.resource::<UiState>().grips.drag.is_some() {
         world.resource_mut::<UiState>().grips.drag = None;
         return true;

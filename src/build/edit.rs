@@ -771,6 +771,9 @@ fn apply(world: &World, p: &mut Part, s: &EditSet, room: bool, sel_top: f64, dz:
                     g.0 *= k;
                 }
                 (fe.a, fe.b) = (a, b);
+                if !fe.ground.is_empty() || fe.bottom < fe.base - 0.5 {
+                    fe.ground = super::fence_ground(world, a, b);
+                }
                 if fe.bottom < fe.base - 0.5 {
                     fe.bottom = bottom_for(world, a, b, 8.0, fe.base, fe.base + fe.h, sink);
                 }

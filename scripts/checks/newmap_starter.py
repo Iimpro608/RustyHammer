@@ -1,4 +1,5 @@
-"""«С чего начать» on a new map, through input: the five tiles show over the empty map; each opens its tool
+"""«С чего начать» on a new map, through input: the five tiles show over the empty map and are off the screen
+under the modal «Новая карта» card (a click where a tile stood does nothing); each opens its tool
 («Рельеф», drawing water, «Растения», «Строить» on a room, the «Мир» window); the tiles step aside
 while a tool works, come back after Esc, go for the session with «Убрать», and do not show once the map has a
 thing of its own. Usage: newmap_starter.py [scale]"""
@@ -47,6 +48,25 @@ try:
     e.wait_rect('starter:terrain')
     check(shown(e), 'five tiles over the empty map')
     print(e.shot('tiles'))
+
+    # «Файл → Новая карта…» over the empty map: the card is modal, the tiles are off the screen under it and a
+    # click where a tile stood neither opens its tool nor closes the card
+    tile = e.rect('starter:terrain')
+    tool0 = e.ui().get('tool')
+    e.click('menu:Файл', frames=6)
+    e.click('file:new', frames=8)
+    e.wait_rect('newmap:name')
+    e.settle(4)
+    check(e.app().get('new_map') is True, '«Файл → Новая карта…» opens the card')
+    left = [k for k in e.rects() if k.startswith('starter:')]
+    check(not left, f'no tiles under the «Новая карта» card: {left}')
+    print(e.shot('modal'))
+    e.click_at((tile[0] + tile[2]) / 2, (tile[1] + tile[3]) / 2, frames=8)
+    check(e.ui().get('tool') == tool0 and e.app().get('new_map') is True, f'a click where «Слепить рельеф» stood does nothing: tool {e.ui().get("tool")}, card {e.app().get("new_map")}')
+    e.key('Escape', frames=8)
+    check(not e.app().get('new_map'), 'Esc closes the card')
+    e.wait_rect('starter:terrain')
+    check(shown(e), 'tiles back once the card is closed')
 
     e.click('starter:terrain', frames=8)
     check(e.ui().get('tool') == 'Terrain', f'«Слепить рельеф» opens the terrain brush: {e.ui().get("tool")}')

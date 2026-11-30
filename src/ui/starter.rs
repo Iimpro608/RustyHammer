@@ -1,5 +1,5 @@
 //! «С чего начать»: five big tiles over a map that has nothing but what «Новая карта» put in it. Each opens
-//! the tool for that first step; they step aside while a tool is at work or any window is open, and are
+//! the tool for that first step; they step aside while a tool is at work or any window or modal card is open, and are
 //! gone once the map has anything of its own.
 
 use std::collections::HashSet;
@@ -47,9 +47,13 @@ fn is_empty(doc: &Doc) -> bool {
     true
 }
 
-/// A window is on screen, wherever it stands. egui keeps a fold state under `<id>/collapsing` for every
-/// window it has drawn and for nothing else, which tells windows from the floating bars and chips.
+/// A window or a modal card is on screen, wherever it stands. egui keeps a fold state under `<id>/collapsing`
+/// for every window it has drawn and for nothing else, which tells windows from the floating bars and chips;
+/// a modal is a plain area and has none, so it is asked for by itself (as of the last frame).
 fn window_shown(ctx: &egui::Context) -> bool {
+    if ctx.memory(|m| m.top_modal_layer()).is_some() {
+        return true;
+    }
     let shown = ctx.memory(|m| m.areas().visible_layer_ids());
     shown.into_iter().any(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground) && egui::collapsing_header::CollapsingState::load(ctx, l.id.with("collapsing")).is_some())
 }

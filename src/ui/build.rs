@@ -490,7 +490,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch) && !editing {
             crenel_row(ui, b);
         }
-        if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch) && b.level.is_none() && !editing {
+        if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch) && !editing {
             ui.horizontal(|ui| {
                 let r = ui.checkbox(&mut b.plinth, "Цоколь").on_hover_text(
                     "Каменное основание под стенами на голой земле: верх над самой высокой землёй, низ под самой низкой. Без него стены режут грани земли, и швов карты уходит вчетверо больше.",
@@ -506,6 +506,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                     }
                 }
             });
+            let slope = match (b.plinth, view) {
+                (true, _) => "На склоне цоколь встаёт над самой высокой землёй под постройкой и уходит под самую низкую: пол не тонет, щелей под стенами нет.",
+                (false, Kind::Room | Kind::Tower) => "На склоне пол встаёт по самой высокой земле под постройкой, стены уходят под самую низкую.",
+                (false, _) => "На склоне стена стоит на земле там, откуда тянули, и уходит под самую низкую землю вдоль себя.",
+            };
+            let r = ui.label(theme::faint(slope));
+            theme::mark(ui.ctx(), "build:slope", r.rect);
         }
         if editing {
             return;
@@ -537,7 +544,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         theme::section(ui, "Уровень");
         let text = match b.level {
             None => "по земле: стена встаёт туда, где щёлкнули".to_string(),
-            Some(z) => format!("этаж на высоте {z:.0} ед."),
+            Some(z) => format!("этаж на высоте {z:.0} ед.: на стенах и перекрытиях этой высоты; рядом с ними нет — на земле"),
         };
         ui.label(theme::dim(text));
         ui.horizontal(|ui| {
@@ -595,7 +602,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch | Kind::House) {
                 material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
                 material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
-                if if editing { has_found } else { b.plinth && b.level.is_none() } {
+                if if editing { has_found } else { b.plinth } {
                     material_row(ui, b, f, vfs, Slot::Stone, "Цоколь", "Кладка цоколя; верх — как у фундамента");
                 }
             }

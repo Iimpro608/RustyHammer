@@ -17,6 +17,7 @@ def env(extra=None):
         'WF_EDIT_BASE': W + '/base', 'WF_AUTOSAVE_DIR': W + '/autosave', 'WF_EDIT_DIR': W + '/edit', 'WF_OUT_DIR': W + '/out',
         'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
         'LOCALAPPDATA': W + '/lad', 'WF_MAPS_DIR': MAPS, 'PYTHONIOENCODING': 'utf-8',
+        'WF_TOOLSPP': 'C:/Users/user/Desktop/gmod-server/tools/map-editor/toolsplusplus/tools++_windows',
     })
     if extra:
         e.update(extra)

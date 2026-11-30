@@ -14,6 +14,7 @@ mod extra;
 pub(crate) mod foliage;
 mod cutout;
 mod grips;
+mod guide;
 mod handles;
 mod lift;
 mod more;
@@ -93,7 +94,7 @@ impl Tool {
     fn hint(&self) -> (&'static str, &'static str) {
         match self {
             Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
-            Tool::Move => ("Переместить", "тяните стрелки; Shift — копия"),
+            Tool::Move => ("Переместить", "тяните стрелки; Alt при нажатии — копия"),
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Alt + мышь вверх-вниз — высота, Esc — хватит"),
             Tool::Light => ("Свет", "щелчок ставит источник, Alt + мышь вверх-вниз — выше или ниже, Esc — хватит"),
@@ -358,7 +359,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -713,6 +714,8 @@ fn hotkeys(
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
             ui.extra.palette = None;
+        } else if ui.help {
+            ui.help = false;
         } else if ui.more_open {
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
@@ -758,8 +761,6 @@ fn hotkeys(
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
-        } else if ui.help {
-            ui.help = false;
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
         } else if ui.tg.open.is_some() {
@@ -3152,11 +3153,6 @@ fn ui_system(
     }
     if settings.legend && !u.help && windows::legend(&ctx, &u.icons, ed.as_deref(), &ents, view_rect) {
         settings.legend = false;
-    }
-    if u.help {
-        if windows::help(&ctx, u, ed.as_deref(), &ents, &settings) {
-            u.help = false;
-        }
     }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
         let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });

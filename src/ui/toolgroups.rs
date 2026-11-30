@@ -59,7 +59,7 @@ impl Group {
         }
     }
 
-    fn about(self) -> &'static str {
+    pub fn about(self) -> &'static str {
         match self {
             Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, линейка",
             Group::Build => "Стены, комнаты, грани и материалы",
@@ -121,7 +121,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольца вокруг вещи: повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
-    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; колесо — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),

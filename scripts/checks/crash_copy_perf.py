@@ -68,10 +68,10 @@ def brief(p):
     return {k: round(p[k], 1) if isinstance(p.get(k), float) else p.get(k) for k in KEYS}
 
 
-def writes():
-    """How long each write of the copy took, from the editor's log."""
+def writes(what='записана в копию'):
+    """How long each write of the changes took (or of the whole map, 'записана целиком'), from the editor's log."""
     log = ''.join(open(p, encoding='utf-8', errors='replace').read() for p in glob.glob(SB + '/lad/**/rusty-hammer.log', recursive=True))
-    return [int(l.rsplit(',', 1)[1].split()[0]) for l in log.splitlines() if 'записана в копию' in l]
+    return [int(l.rsplit('(', 1)[1].split(' мс')[0].split()[-1]) for l in log.splitlines() if what in l]
 
 
 fails = []
@@ -92,6 +92,7 @@ try:
         time.sleep(6)
         quiet = call(cmd='perf', reset=True)
         before = len(writes())
+        whole = len(writes('записана целиком'))
         call(cmd='move', ids=[one['id']], delta=[0, 0, 8])
         call(cmd='perf', reset=True)
         t1 = time.time()
@@ -101,16 +102,18 @@ try:
         while time.time() - t1 < 90 and len(writes()) == before:
             time.sleep(0.05)
         wrote = time.time() - t1
+        # the whole map is rewritten after the changes, the oftener the smaller it is
+        while time.time() - t1 < 20 and len(writes('записана целиком')) == whole:
+            time.sleep(0.05)
         time.sleep(0.5)
         busy = call(cmd='perf', reset=True)
         cost = writes()
+        full = writes('записана целиком')
         runs.append((quiet, busy, len(cost) > before))
-        print(f'run {k}: copy on disk {wrote:.1f} s after the move; the write took {cost[-1] if cost else "?"} ms off the main thread', flush=True)
+        print(f'run {k}: changes on disk {wrote:.1f} s after the move, written in {cost[-1] if cost else "?"} ms; the whole map {"written in " + str(full[-1]) + " ms" if len(full) > whole else "not rewritten in this window"}, both off the main thread', flush=True)
         print('   quiet 6 s         ', brief(quiet), flush=True)
         print('   the move, 1.7 s   ', brief(moved), flush=True)
         print('   settled → written ', brief(busy), flush=True)
-        # the next write waits 50 times what this one took
-        time.sleep(min(61.0, (cost[-1] if cost else 1000) * 50 / 1000 + 1.0))
     slow = 0
     for quiet, busy, done in runs:
         if not done:
@@ -129,5 +132,8 @@ finally:
     if proc.poll() is None:
         proc.kill()
         proc.wait(60)
+if not fails:
+    for d in ('edit', 'out', 'autosave', 'base', 'bin', 'lad'):
+        shutil.rmtree(f'{SB}/{d}', ignore_errors=True)
 print('FAILED: ' + '; '.join(fails) if fails else 'all ok')
 sys.exit(1 if fails else 0)

@@ -29,6 +29,8 @@ pub enum Cmd {
     ToolVertex,
     ToolClip,
     Hollow,
+    MergeBrushes,
+    SubtractBrush,
     ToWorld,
     TieEntity,
     Undo,
@@ -168,6 +170,8 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolVertex, id: "tool.vertex", label: "Вершины браша", words: "вершины углы рёбра ребро форма скос vertex vertices edge corner shape", icon: Icon::ToolVertex, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyV)]) },
     Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Разрезать браш", words: "резать разрезать разрез отрезать пила нож clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать браш полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить браши в один", words: "слить объединить склеить merge join", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::SubtractBrush, id: "brush.subtract", label: "Вычесть браш из остальных", words: "вычесть вырезать проём дыра subtract carve hole", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::ToWorld, id: "brush.to_world", label: "Браши в мир", words: "мир worldspawn отвязать move to world", icon: Icon::AlignWorld, need: Need::Sel, keys: &[], hammer: Some(&[ctrl_shift(K::KeyW)]) },
     Def { cmd: Cmd::TieEntity, id: "brush.tie", label: "Браши в сущность (func_detail)", words: "привязать сущность деталь tie entity func_detail", icon: Icon::Group, need: Need::Sel, keys: &[], hammer: Some(&[ctrl(K::KeyT)]) },
     Def { cmd: Cmd::ToolTerrain, id: "tool.terrain", label: "Рельеф: лепить землю", words: "рельеф земля холм яма поднять опустить сгладить выровнять шум краска кисть terrain sculpt displacement", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
@@ -354,6 +358,8 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::ShowAll => Action::Show { ids: None },
         Cmd::Duplicate => Action::Duplicate { ids: None, offset: None },
         Cmd::Hollow => Action::Brush(crate::brushes::BrushReq { op: "hollow".into(), ..Default::default() }),
+        Cmd::MergeBrushes => Action::Brush(crate::brushes::BrushReq { op: "merge".into(), ..Default::default() }),
+        Cmd::SubtractBrush => Action::Brush(crate::brushes::BrushReq { op: "subtract".into(), ..Default::default() }),
         Cmd::ToWorld => Action::Brush(crate::brushes::BrushReq { op: "to_world".into(), ..Default::default() }),
         Cmd::TieEntity => Action::Brush(crate::brushes::BrushReq { op: "tie".into(), ..Default::default() }),
         Cmd::Copy => Action::Copy { ids: None },
@@ -426,7 +432,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::Hollow | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.

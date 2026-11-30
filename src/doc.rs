@@ -423,6 +423,11 @@ impl Doc {
         Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 
+    /// The file as it was read or last saved.
+    pub fn source(&self) -> &str {
+        &self.text
+    }
+
     pub fn get(&self, id: u64) -> Option<&Ent> {
         self.slots.get(&id).and_then(|s| s.cur.as_ref())
     }
@@ -690,6 +695,93 @@ impl Doc {
         s
     }
 
+    /// A changed point entity as its own block with only the changed values, removed lines and new keys
+    /// touched: Hammer and other tools write keys after `connections` or in their own order, and the rest of
+    /// the block (comments, spacing, unknown children) stays as it was. None when the block does not read
+    /// back as `orig`.
+    fn kv_spliced(&self, r: Range<usize>, orig: &Ent, cur: &Ent) -> Option<String> {
+        if orig.subs != cur.subs {
+            return None;
+        }
+        let block = &self.text[r];
+        // (key, value, line range, value range) of the keyvalues at depth 1, the way parse_entity reads them
+        let mut lines: Vec<(String, String, Range<usize>, Range<usize>)> = Vec::new();
+        let mut head_end = None;
+        let mut open_end = None;
+        let (mut depth, mut pos, mut named) = (0i32, 0usize, false);
+        for line in block.split_inclusive('\n') {
+            let t = line.trim();
+            let at = pos;
+            pos += line.len();
+            if depth == 0 {
+                if t == "{" {
+                    depth = 1;
+                    open_end = Some(pos);
+                }
+                continue;
+            }
+            if depth == 1 {
+                if t == "}" {
+                    depth = 0;
+                    continue;
+                }
+                if !named {
+                    if let Some((k, v)) = kv_line(line) {
+                        let ve = at + line.rfind('"')?;
+                        lines.push((k, v.clone(), at..pos, ve - v.len()..ve));
+                        if head_end.is_none() || head_end == Some(at) {
+                            head_end = Some(pos);
+                        }
+                        continue;
+                    }
+                }
+                if t == "{" {
+                    named = false;
+                    depth = 2;
+                } else if !t.is_empty() {
+                    named = true;
+                }
+                continue;
+            }
+            if t == "{" {
+                depth += 1;
+            } else if t == "}" {
+                depth -= 1;
+            }
+        }
+        if lines.len() != orig.kv.len() || lines.iter().zip(&orig.kv).any(|(l, o)| l.0 != o.0 || l.1 != o.1) {
+            return None;
+        }
+        let mut used = vec![false; cur.kv.len()];
+        let mut sp: Vec<(usize, usize, String)> = Vec::new();
+        for (k, v, line, val) in &lines {
+            match cur.kv.iter().enumerate().position(|(i, (ck, _))| !used[i] && ck == k) {
+                Some(i) => {
+                    used[i] = true;
+                    if &cur.kv[i].1 != v {
+                        sp.push((val.start, val.end, cur.kv[i].1.clone()));
+                    }
+                }
+                None => sp.push((line.start, line.end, String::new())),
+            }
+        }
+        let add: String = cur.kv.iter().zip(&used).filter(|(_, u)| !**u).map(|((k, v), _)| format!("\t\"{k}\" \"{v}\"{}", self.nl)).collect();
+        if !add.is_empty() {
+            let at = head_end.or(open_end)?;
+            sp.push((at, at, add));
+        }
+        sp.sort_by_key(|x| (x.0, x.1));
+        let mut out = String::with_capacity(block.len() + 64);
+        let mut p = 0;
+        for (a, b, t) in sp {
+            out.push_str(&block[p..a]);
+            out.push_str(&t);
+            p = b;
+        }
+        out.push_str(&block[p..]);
+        Some(out)
+    }
+
     /// Brush edits as replacements of file ranges, sorted; added world brushes go in before the world's brace.
     fn splices(&self) -> Vec<(usize, usize, String)> {
         let mut v: Vec<(usize, usize, String)> = Vec::new();
@@ -809,7 +901,10 @@ impl Doc {
                     } else if s.orig == s.cur {
                         self.copy_spliced(&mut out, range.clone(), &sp);
                     } else if let Some(e) = &s.cur {
-                        out.push_str(&self.ent_text(e));
+                        match s.orig.as_ref().and_then(|o| self.kv_spliced(range.clone(), o, e)) {
+                            Some(t) => out.push_str(&t),
+                            None => out.push_str(&self.ent_text(e)),
+                        }
                     }
                 }
             }
@@ -1030,6 +1125,23 @@ mod tests {
         assert!(out[e9..cams].contains("\"id\" \"11\""), "{out}");
         let w = out.find("world").unwrap();
         assert!(out[w..out.find("entity").unwrap()].contains("\"id\" \"2\""));
+    }
+
+    #[test]
+    fn edited_entity_keeps_its_block() {
+        // keys after the connections, spaces, an unknown child: only the touched values change
+        let ent = "entity\n{\n\t\"id\" \"5\"\n\t\"classname\" \"logic_compare\"\n\t\"targetname\"  \"a\"\n\tconnections\n\t{\n\t\t\"OnEqualTo\" \"x,y,,0,-1\"\n\t}\n\t\"origin\" \"1 2 3\"\n\t\"spawnflags\" \"1\"\n\tfoo_block\n\t{\n\t\t\"k\" \"v\"\n\t}\n\teditor\n\t{\n\t\t\"color\" \"1 2 3\"\n\t}\n}\n";
+        let t = SAMPLE.replace("entity\n{\n\t\"id\" \"5\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"1 2 3\"\n\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n}\n", ent);
+        let mut d = Doc::from_text("x.vmf".into(), t.clone()).unwrap();
+        let mut e = d.get(5).unwrap().clone();
+        e.set("origin", "4 5 6");
+        e.remove("spawnflags");
+        e.set("angles", "0 90 0");
+        d.put(5, Some(e)).unwrap();
+        let want = t.replace("\"origin\" \"1 2 3\"\n\t\"spawnflags\" \"1\"\n", "\"origin\" \"4 5 6\"\n").replace("\t\"targetname\"  \"a\"\n", "\t\"targetname\"  \"a\"\n\t\"angles\" \"0 90 0\"\n");
+        assert_eq!(d.render(), want);
+        let back = Doc::from_text("x.vmf".into(), want).unwrap();
+        assert_eq!(back.get(5).unwrap().get("origin"), Some("4 5 6"));
     }
 
     #[test]

@@ -245,7 +245,13 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
         }
     }
     kinds.sort_by(|a, b| b.1.cmp(&a.1));
-    ui.label(theme::dim(format!("Фон по местам: ветер, река, склеп. На карте {} зон, {} видов", zs.len(), kinds.len())));
+    let pl = crate::names::plural;
+    let count = if zs.is_empty() {
+        "Зон на карте пока нет".to_string()
+    } else {
+        format!("На карте {} {}, разных звуков: {}", zs.len(), pl(zs.len(), "зона", "зоны", "зон"), kinds.len())
+    };
+    ui.label(theme::dim(format!("Фон по местам: ветер, река, склеп. {count}")));
     let listening = cx.listen.and_then(|l| l.previewing()).map(str::to_string);
 
     let mut on = w.zones_on;
@@ -258,13 +264,14 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
     let mut h = holes;
     let r = ui.checkbox(&mut h, "Дыры: где тихо и где спорят");
     theme::mark(ui.ctx(), "world:holes", r.rect);
-    if r.on_hover_text("По местам, куда может дойти игрок: красное — ни одна зона не берёт, жёлтое — спорят несколько").changed() {
+    if r.on_hover_text("По местам, куда может дойти игрок: зелёное и синее — слышна одна зона, красное — ни одна не берёт, жёлтое — спорят несколько").changed() {
         reqs.push(WorldReq { op: "holes".into(), on: Some(h), ..Default::default() });
     }
     if holes {
         let line = match cx.listen.and_then(|l| l.holes()) {
             _ if cx.listen.is_some_and(|l| l.holes_busy()) => "считаю, где тихо…".to_string(),
-            Some((g, c)) => format!("Тихих мест: {} клеток, спорных: {} (клетка 10×10 м)", g.len(), c.len()),
+            Some((g, c)) if g.is_empty() && c.is_empty() => "Везде слышна ровно одна зона: ни тихих мест, ни спорных".to_string(),
+            Some((g, c)) => format!("Тихих мест (красное): {}, спорных (жёлтое): {} — клетки по 10×10 м", g.len(), c.len()),
             None => "считаю, где тихо…".to_string(),
         };
         let r = ui.label(theme::faint(line));
@@ -621,7 +628,15 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
                 }
             }
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new(sky.clone().unwrap_or_else(|| "неба нет".into())).color(TEXT));
+                let title = match sky.as_deref() {
+                    Some(s) => crate::world::sky_title(s).map_or_else(|| s.to_string(), str::to_string),
+                    None => "неба нет".into(),
+                };
+                let r = ui.label(egui::RichText::new(title).color(TEXT));
+                theme::mark(ui.ctx(), "world:sky_name", r.rect);
+                if let Some(s) = sky.as_deref() {
+                    r.on_hover_text(format!("В файле: {s}"));
+                }
                 ui.label(theme::dim("Облака, звёзды, край земли"));
                 ui.add_space(4.0);
                 let r = ui.add_sized([ui.available_width().min(170.0), 30.0], egui::Button::new(if w.sky_pick { "Скрыть выбор" } else { "Сменить небо…" }));
@@ -638,7 +653,8 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
             let cols = ((full + 6.0) / 98.0).floor().max(1.0) as usize;
             egui::Grid::new("world_skies").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
                 for (i, s) in skies.iter().enumerate() {
-                    let on = sky.as_deref() == Some(s.as_str());
+                    // a map set to the hidden HDR twin still shows its sky as the picked one
+                    let on = sky.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(s) || c.strip_suffix("_hdr").is_some_and(|b| b.eq_ignore_ascii_case(s)));
                     let (r, resp) = ui.allocate_exact_size(vec2(92.0, 108.0), Sense::click());
                     let img = Rect::from_min_size(r.min, vec2(92.0, 88.0));
                     match w.thumbs.get(s).cloned().flatten() {
@@ -651,10 +667,16 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
                     }
                     let edge = if on { ACCENT } else if resp.hovered() { TEXT } else { LINE };
                     ui.painter().rect_stroke(img, 5, Stroke::new(if on { 2.5 } else { 1.0 }, edge), egui::StrokeKind::Inside);
-                    let name: String = if s.chars().count() > 13 { s.chars().take(12).chain(std::iter::once('…')).collect() } else { s.clone() };
+                    let title = crate::world::sky_title(s);
+                    let full = title.unwrap_or(s.as_str());
+                    let name: String = if full.chars().count() > 15 { full.chars().take(14).chain(std::iter::once('…')).collect() } else { full.to_string() };
                     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 9.0), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.0), if on { ACCENT } else { TEXT_DIM });
                     theme::mark(ui.ctx(), format!("world:sky:{s}"), r);
-                    if resp.on_hover_text(s.as_str()).clicked() && !on {
+                    let tip = match title {
+                        Some(t) => format!("{t}\nВ файле: {s}"),
+                        None => s.clone(),
+                    };
+                    if resp.on_hover_text(tip).clicked() && !on {
                         reqs.push(WorldReq { op: "sky".into(), sky: Some(s.clone()), ..Default::default() });
                     }
                     if i % cols == cols - 1 {

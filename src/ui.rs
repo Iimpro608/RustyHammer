@@ -16,6 +16,7 @@ mod grips;
 mod handles;
 mod more;
 mod newmap;
+mod nogame;
 mod ortho;
 pub(crate) mod overlay;
 pub(crate) mod resources;
@@ -204,6 +205,13 @@ pub struct UiState {
     pub block_shape: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
+    /// What the brush card showed this frame, for the `ui` command.
+    pub brush_card: Option<serde_json::Value>,
+    /// «Блок» has looked at the camera since it was picked (and tipped a flat one down).
+    block_seen: bool,
+    /// The block was started on a brush: its far corner is found on the start's level, through whatever
+    /// stands in between.
+    block_level: bool,
     /// The block the drag would make, Source units, and which of its sides lie on a neighbour's face.
     pub block_box: Option<([f64; 3], [f64; 3])>,
     pub block_stuck: [bool; 4],
@@ -311,6 +319,9 @@ impl UiState {
             block_shape: "block",
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
+            block_seen: false,
+            brush_card: None,
+            block_level: false,
             block_box: None,
             block_stuck: [false; 4],
             block_material: crate::brushes::BOX_MATERIAL.to_string(),
@@ -348,7 +359,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -375,6 +386,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
         ui.browser.replace_for = false;
     }
     if let Some(t) = actions.tool_req.take() {
+        ui.grips.slope = matches!(t, ToolReq::Slope);
         ui.tool = match t {
             ToolReq::Select => Tool::Select,
             ToolReq::Move => Tool::Move,
@@ -402,7 +414,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 Tool::Foliage
             }
             ToolReq::Block => Tool::Block,
-            ToolReq::Vertex => Tool::Vertex,
+            ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
         };
     }
@@ -775,7 +787,7 @@ fn hotkeys(
     if jp(KeyCode::F12) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if std::fs::create_dir_all(&cli.shots_dir).is_ok() {
-            actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None });
+            actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None, even: false });
         }
     }
     if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
@@ -1071,6 +1083,62 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     Some(((lo, hi), stuck))
 }
 
+/// The camera's tilt below the horizon that «Блок» needs, degrees. From flatter a wall hides where the next
+/// one starts and the far corner of a drag runs off towards the horizon.
+const BLOCK_MIN_PITCH: f32 = 30.0;
+const BLOCK_PITCH: f32 = 55.0;
+
+/// Where a block drag starts, and whether on a brush. On a brush's top it starts there; a press on a
+/// brush's side goes through it to the level that brush stands on, as a wall in front hides the floor
+/// behind it where the next wall begins.
+fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> (Option<Vec3>, bool) {
+    let Some((p, n)) = hit else { return (None, false) };
+    let (Some(r), Some(b)) = (ray, world.get_resource::<crate::brushes::Brushes>()) else { return (Some(p), false) };
+    let (o, d) = (to_source(r.origin), to_source(*r.direction));
+    let o = [o[0] as f64, o[1] as f64, o[2] as f64];
+    let d = [d[0] as f64, d[1] as f64, d[2] as f64];
+    let Some((id, t)) = b.ray(o, d, &HashSet::new(), false) else { return (Some(p), false) };
+    // the pointer met that brush and not something before it (ground, a thing)
+    if ((t as f32) - r.origin.distance(p)).abs() > 2.0 {
+        return (Some(p), false);
+    }
+    if n.y.abs() >= 0.3 {
+        return (Some(p), true);
+    }
+    let Some(base) = b.info.get(&id).map(|i| i.geo.lo[2] as f32) else { return (Some(p), true) };
+    let dy = r.direction.y;
+    let s = (base - r.origin.y) / dy;
+    if dy < -1e-3 && s > 0.0 {
+        (Some(r.origin + *r.direction * s), true)
+    } else {
+        (Some(p), true)
+    }
+}
+
+/// Tips a flat camera down to [`BLOCK_PITCH`] around the point it looks at. True when it did.
+fn tilt_for_block(world: &mut World) -> bool {
+    if world.resource::<crate::CamCtl>().pitch < -BLOCK_MIN_PITCH.to_radians() {
+        return false;
+    }
+    let mut q = world.query_filtered::<&Transform, With<crate::MainCam>>();
+    let Ok(tf) = q.single(world).cloned() else { return false };
+    let (pos, fwd) = (tf.translation, *tf.forward());
+    let dist = editor::cast(world, pos, fwd, &HashSet::new(), false).map(|h| h.t).unwrap_or(800.0).clamp(256.0, 3000.0);
+    let target = pos + fwd * dist;
+    let mut ctl = *world.resource::<crate::CamCtl>();
+    ctl.pitch = -BLOCK_PITCH.to_radians();
+    ctl.vel = Vec3::ZERO;
+    let rot = Quat::from_euler(EulerRot::YXZ, ctl.yaw, ctl.pitch, 0.0);
+    let back = rot * Vec3::Z;
+    *world.resource_mut::<crate::CamCtl>() = ctl;
+    let mut q = world.query_filtered::<&mut Transform, With<crate::MainCam>>();
+    if let Ok(mut t) = q.single_mut(world) {
+        t.rotation = rot;
+        t.translation = target + back * dist;
+    }
+    true
+}
+
 /// An end of a cut line in Source units, snapped to the grid across the ground.
 pub fn clip_point(p: Vec3, grid: f32) -> [f64; 3] {
     let s = to_source(p);
@@ -1123,6 +1191,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
     let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
+    if tool != Tool::Block && world.resource::<UiState>().block_seen {
+        world.resource_mut::<UiState>().block_seen = false;
+    }
     let key = match (ray, over_ui) {
         (Some((p, r)), false) => {
             let v = world.resource::<ViewState>();
@@ -1337,18 +1408,30 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Block => {
             world.resource_mut::<UiState>().ghost_origin = None;
-            if buttons.just_pressed(MouseButton::Left) && !over_ui {
-                world.resource_mut::<UiState>().block = hit.map(|h| h.0);
+            let first = !std::mem::replace(&mut world.resource_mut::<UiState>().block_seen, true);
+            let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            // a press from a flat view tips it instead: the block would come out somewhere else than meant
+            if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
+                if press {
+                    world.resource_mut::<Actions>().last_ui = Some("Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз".into());
+                }
+                return;
+            }
+            if press {
+                let (at, level) = block_start(world, ray.map(|r| r.1), hit);
+                let mut u = world.resource_mut::<UiState>();
+                u.block = at;
+                u.block_level = level;
             }
             let grid = world.resource::<ViewState>().grid;
-            let (start, height) = {
+            let (start, height, on_brush) = {
                 let u = world.resource::<UiState>();
-                (u.block, u.block_height)
+                (u.block, u.block_height, u.block_level)
             };
             // past the edge of a wall top or a floor the pointer meets the ground beyond, and the block would
             // jump there: when what the pointer meets is far above or below the start, the far corner is
             // taken on the level of the start instead (on a slope it stays where the pointer is)
-            let level = start.is_some_and(|a| hit.is_none_or(|h| ((h.0.y - a.y) as f32).abs() > 2.0 * grid));
+            let level = start.is_some_and(|a| on_brush || hit.is_none_or(|h| ((h.0.y - a.y) as f32).abs() > 2.0 * grid));
             let far = start.filter(|_| level).and_then(|a| {
                 let r = ray?.1;
                 let d = r.direction.y;
@@ -2306,7 +2389,7 @@ fn ui_system(
                 ui.spinner();
                 ui.label(theme::dim(j));
             } else if explain.note.is_none() {
-                let (name, hint) = u.tool.hint();
+                let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
                 ui.label(egui::RichText::new(name).size(12.5));
                 let smart = extra::hint(u, sel.ids.len(), finder.active(), &settings);
                 ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
@@ -2965,6 +3048,9 @@ fn ui_system(
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
+        let cat_rows: Vec<serde_json::Value> =
+            u.browser.cat_rows.iter().zip(&u.browser.cat_labels).take(24).map(|(p, l)| serde_json::json!({"model": p, "title": l, "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone()), "kind": cat.map(|c| c.tags_of(p).into_iter().find(|t| t.starts_with("kind_"))), "noun": cat.and_then(|c| c.tags.get(p)).map(|a| a.noun.clone()), "pack": cat.and_then(|c| c.item(p)).map(|i| i.pack.clone())})).collect();
+        let brush_card = u.brush_card.take();
         actions.ui_report = serde_json::json!({
             "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
@@ -3012,8 +3098,10 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
+        actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
+        actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();

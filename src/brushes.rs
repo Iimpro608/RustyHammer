@@ -169,7 +169,24 @@ pub struct BrushSel {
     /// says so while they stay selected.
     pub released: Option<(BTreeSet<u64>, usize)>,
     last_click: Option<(Instant, u64)>,
+    /// The brush «Вычесть» cuts out of the others: the one picked last, or the one «Поменять» chose.
+    pub cutter: Option<u64>,
+    /// Walls «Сделать полым» just made and their thickness: the card says so while they stay selected.
+    pub hollowed: Option<(BTreeSet<u64>, f64)>,
     drag: Option<(Transform, Vec<(Entity, Transform)>)>,
+}
+
+impl BrushSel {
+    /// What «Вычесть» would cut out: the chosen brush, else the smallest one selected.
+    pub fn cutter(&self, b: &Brushes) -> Option<u64> {
+        if self.ids.len() < 2 {
+            return None;
+        }
+        self.cutter.filter(|c| self.ids.contains(c)).or_else(|| {
+            let vol = |id: &u64| b.info.get(id).map_or(f64::MAX, |i| (0..3).map(|k| i.geo.hi[k] - i.geo.lo[k]).product::<f64>());
+            self.ids.iter().copied().min_by(|x, y| vol(x).total_cmp(&vol(y)))
+        })
+    }
 }
 
 /// What the interface shows about brushes; rebuilt when they change.
@@ -200,6 +217,28 @@ pub struct BrushView {
     pub built: usize,
     /// Parts a hand edit just made plain, when the selection is still those brushes.
     pub released: usize,
+    /// What «Вычесть» would cut out, with two or more selected.
+    pub cutter: Option<u64>,
+    /// One brush with a level top: its height can be typed.
+    pub flat_top: bool,
+    /// The selection is the walls «Сделать полым» made, this thick.
+    pub hollowed: Option<f64>,
+    /// Classnames of the selected brushes' owners («мир» for the world), with counts.
+    pub kinds: Vec<(String, usize)>,
+}
+
+/// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
+#[derive(Resource)]
+pub struct HollowFlash {
+    pub at: Instant,
+    pub boxes: Vec<([f64; 3], [f64; 3])>,
+}
+
+impl HollowFlash {
+    pub const SECS: f32 = 3.0;
+    pub fn live(&self) -> bool {
+        self.at.elapsed().as_secs_f32() < Self::SECS
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1310,6 +1349,12 @@ fn refresh_view(world: &mut World) {
     });
     let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
     v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
+    v.cutter = s.cutter(b);
+    v.hollowed = s.hollowed.as_ref().filter(|(ids, _)| *ids == s.ids).map(|x| x.1);
+    if s.ids.len() == 1 {
+        let id = *s.ids.iter().next().unwrap();
+        v.flat_top = world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
+    }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
         v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
     }
@@ -1341,6 +1386,7 @@ fn refresh_view(world: &mut World) {
     mats.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     v.mats = mats;
     v.owners = owners.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.clone() }).collect::<Vec<_>>().join(", ");
+    v.kinds = owners.into_iter().collect();
     let hashes: HashSet<&str> = b.info.values().map(|i| i.key.hash.as_str()).collect();
     v.names = names.iter().map(|(n, l)| (n.clone(), l.iter().filter(|h| hashes.contains(h.as_str())).count(), l.len())).collect();
     for st in &b.stale {
@@ -1406,7 +1452,22 @@ fn refresh_view(world: &mut World) {
     world.insert_resource(v);
 }
 
-fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>) {
+fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>, flash: Option<Res<HollowFlash>>) {
+    if let Some(f) = flash.filter(|f| f.live()) {
+        // the hollow, through the walls, fading out
+        let a = 1.0 - f.at.elapsed().as_secs_f32() / HollowFlash::SECS;
+        let c = Color::srgba(0.45, 0.85, 1.0, a);
+        for (lo, hi) in &f.boxes {
+            let p = Vec3::from_array(to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
+            let q = Vec3::from_array(to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
+            let tf = Transform::from_translation((p + q) * 0.5).with_scale((q - p).abs().max(Vec3::splat(1.0)));
+            over.cube(tf, c);
+            // its floor crossed, so it reads as a room and not as one more outline
+            let y = p.y.min(q.y);
+            over.line(Vec3::new(p.x, y, p.z), Vec3::new(q.x, y, q.z), c);
+            over.line(Vec3::new(p.x, y, q.z), Vec3::new(q.x, y, p.z), c);
+        }
+    }
     let Some(v) = v else { return };
     // bright where it is in the open, dimmer where geometry covers it
     let ghost = Color::srgba(0.9, 0.55, 0.35, 0.95);
@@ -1420,10 +1481,19 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
     }
     if v.count > 0 && v.count <= 400 {
         let c = Color::srgba(0.886, 0.69, 0.36, 0.35);
-        for (lo, hi) in &v.boxes {
+        // what «Вычесть» would cut out stands red, through walls too: it is often inside the other
+        let cut = Color::srgba(0.95, 0.25, 0.2, 1.0);
+        let cut_hidden = Color::srgba(0.95, 0.25, 0.2, 0.45);
+        for ((lo, hi), id) in v.boxes.iter().zip(&v.ids) {
             let a = Vec3::from_array(to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
             let b = Vec3::from_array(to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
-            g.cube(Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0))), c);
+            let tf = Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0)));
+            if v.cutter == Some(*id) {
+                g.cube(tf.with_scale(tf.scale + Vec3::splat(1.0)), cut);
+                over.cube(tf, cut_hidden);
+            } else {
+                g.cube(tf, c);
+            }
         }
     }
 }
@@ -1587,6 +1657,7 @@ fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach:
     if !add {
         s.ids.clear();
         s.name = None;
+        s.cutter = None;
     }
     s.ids.extend(ids);
     s.seed = seed;
@@ -1673,7 +1744,21 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 select(world, ids, r.add, Some(id), Some(reach));
             } else {
                 select(world, vec![id], r.add, Some(id), None);
+                world.resource_mut::<BrushSel>().cutter = Some(id);
             }
+            info(world)
+        }
+        "cutter_swap" => {
+            // the next selected brush becomes the one cut out
+            let next = {
+                let s = world.resource::<BrushSel>();
+                let cur = s.cutter(world.resource::<Brushes>());
+                let ids: Vec<u64> = s.ids.iter().copied().collect();
+                r.brush.filter(|b| s.ids.contains(b)).or_else(|| cur.and_then(|c| ids.iter().position(|i| *i == c)).map(|k| ids[(k + 1) % ids.len()]))
+            };
+            let Some(next) = next else { return Err("Вычесть: выберите два браша".into()) };
+            world.resource_mut::<BrushSel>().cutter = Some(next);
+            world.resource_mut::<Brushes>().rev += 1;
             info(world)
         }
         "clear" => {
@@ -1903,8 +1988,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if solids.is_empty() {
                 return Err(format!("Не сделано полым: {}", why.map_or("нет браша", |e| e.text())));
             }
+            let cavities: Vec<([f64; 3], [f64; 3])> = {
+                let b = world.resource::<Brushes>();
+                ids.iter().filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo.map(|c| c + t), i.geo.hi.map(|c| c - t))).filter(|(lo, hi)| (0..3).all(|k| hi[k] > lo[k])).collect()
+            };
             let (all, parts) = apply_hand_edit(world, "Сделать полым", solids, &all)?;
             select(world, all.clone(), false, None, None);
+            world.resource_mut::<BrushSel>().hollowed = Some((all.iter().copied().collect(), t));
+            world.insert_resource(HollowFlash { at: Instant::now(), boxes: cavities });
+            world.resource_mut::<Brushes>().rev += 1;
             let mut v = info(world)?;
             v["walls"] = json!(all);
             Ok(with_release(v, parts))
@@ -1945,8 +2037,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         }
         "subtract" => {
             let sel: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
-            let last = world.resource::<BrushSel>().last_click.map(|c| c.1);
-            let Some(cutter) = r.brush.or(last).filter(|c| sel.contains(c)) else {
+            let chosen = world.resource::<BrushSel>().cutter(world.resource::<Brushes>());
+            let Some(cutter) = r.brush.or(chosen).filter(|c| sel.contains(c)) else {
                 return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
             };
             let targets: Vec<u64> = sel.iter().copied().filter(|id| *id != cutter).collect();
@@ -2348,6 +2440,9 @@ pub fn info(world: &mut World) -> ActionResult {
         "split_next": v.split_next,
         "built": v.built,
         "released": v.released,
+        "cutter": v.cutter,
+        "hollowed": v.hollowed,
+        "hollow_flash": world.get_resource::<HollowFlash>().filter(|f| f.live()).map(|f| f.boxes.len()),
     }))
 }
 
@@ -2505,11 +2600,28 @@ use crate::icons::{self, Icon, IconSet};
 use crate::ui::theme;
 use bevy_egui::egui;
 
-/// The card of a brush selection.
-pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
-    if crate::water::card(ui, set, actions, v.water.as_ref()) {
-        return;
+/// What a brush entity class is, in plain words for the simple mode, and what it means for the map.
+fn plain_kind(class: &str) -> (&str, &'static str) {
+    match class {
+        "мир" => ("основа", "основа карты: делит её на комнаты и держит закрытой"),
+        "func_detail" => ("деталь", "деталь: не делит карту на комнаты, на скорость игры не влияет"),
+        "func_door" | "func_door_rotating" => ("дверь", "открывается в игре"),
+        "func_brush" | "func_wall" => ("отдельный кусок", "можно включать и выключать в игре"),
+        "func_illusionary" => ("сквозной", "виден, но сквозь него проходят"),
+        "func_breakable" => ("ломается", "разбивается в игре"),
+        "func_physbox" => ("падает", "подчиняется физике в игре"),
+        "func_ladder" => ("лестница", "по нему лезут вверх"),
+        _ => (class, ""),
     }
+}
+
+/// The card of a brush selection. In the simple mode it speaks of blocks and of what they are, not of
+/// brushes and entity classes.
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
+    if crate::water::card(ui, set, actions, v.water.as_ref()) {
+        return serde_json::Value::Null;
+    }
+    let mut report = serde_json::Value::Null;
     let req = |op: &str| Action::Brush(BrushReq { op: op.into(), ..Default::default() });
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
@@ -2517,19 +2629,42 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             icons::paint(ui.painter(), r, Icon::Select, theme::ACCENT, set);
         }
         ui.vertical(|ui| {
+            let (one, many, w) = if simple { ("Блок", "Блоки", ["блок", "блока", "блоков"]) } else { ("Браш", "Браши", ["браш", "браша", "брашей"]) };
             let title = match (&v.name, v.structure, v.count) {
                 (Some(n), _, _) => n.clone(),
                 (None, true, _) => "Постройка".into(),
-                (None, false, 1) => "Браш".into(),
-                _ => "Браши".into(),
+                (None, false, 1) => one.into(),
+                _ => many.into(),
             };
-            ui.label(egui::RichText::new(title).size(17.0).strong());
+            let r = ui.label(egui::RichText::new(&title).size(17.0).strong());
+            theme::mark(ui.ctx(), "brush:title", r.rect);
+            report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed});
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
-            ui.label(theme::dim(format!("{} · {:.0}×{:.0}×{:.0} ед. · {}", crate::names::count(v.count, "браш", "браша", "брашей"), size[0], size[1], size[2], v.owners)));
+            let count = crate::names::count(v.count, w[0], w[1], w[2]);
+            if simple {
+                let kinds: Vec<String> = v.kinds.iter().map(|(k, n)| if *n > 1 && v.kinds.len() > 1 { format!("{} ×{n}", plain_kind(k).0) } else { plain_kind(k).0.to_string() }).collect();
+                let tip: Vec<&str> = v.kinds.iter().map(|(k, _)| plain_kind(k).1).filter(|t| !t.is_empty()).collect();
+                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], kinds.join(", "))));
+                theme::mark(ui.ctx(), "brush:kind", r.rect);
+                if !tip.is_empty() {
+                    r.on_hover_text(tip.join("\n"));
+                }
+            } else {
+                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], v.owners)));
+                theme::mark(ui.ctx(), "brush:kind", r.rect);
+            }
         });
     });
     if !v.mats.is_empty() {
-        ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", m.rsplit('/').next().unwrap_or(m))).collect::<Vec<_>>().join(" · ")));
+        let short = |m: &str| if simple { crate::paint::name_of(m) } else { m.rsplit('/').next().unwrap_or(m).to_string() };
+        let r = ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", short(m))).collect::<Vec<_>>().join(" · ")));
+        if simple {
+            r.on_hover_text(v.mats.iter().take(3).map(|(m, _)| m.as_str()).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    if let Some(t) = v.hollowed {
+        let r = ui.label(egui::RichText::new(format!("Внутри пусто: стены по {t:.0} ед. Снаружи блок выглядит как прежде; голубой контур сквозь стены показал пустоту внутри.")).color(egui::Color32::from_rgb(115, 215, 255)));
+        theme::mark(ui.ctx(), "brush:hollowed", r.rect);
     }
     if v.released > 0 {
         let r = ui.label(egui::RichText::new(format!("Постройка стала простыми брашами ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
@@ -2546,7 +2681,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.add_space(6.0);
     theme::section(ui, "Охват");
     ui.horizontal(|ui| {
-        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от щелчка", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| "отдельные браши".into());
+        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от щелчка", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| if simple { "отдельные блоки" } else { "отдельные браши" }.into());
         if ui.button("−").on_hover_text("Меньше ( [ )").clicked() {
             actions.push(req("shrink"));
         }
@@ -2596,6 +2731,32 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.add_space(6.0);
     theme::section(ui, "Форма");
+    if let ([id], true) = (v.ids.as_slice(), v.count == 1) {
+        ui.horizontal(|ui| {
+            if v.flat_top {
+                ui.label(theme::dim("Высота"));
+                // the typed or dragged number is held until it is let go, then the top moves once
+                let hid = egui::Id::new(("brush_height", *id));
+                let cur = v.hi[2] - v.lo[2];
+                let mut h: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(cur);
+                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх браша встанет на эту высоту от низа; то же делает квадратик на верхней грани");
+                theme::mark(ui.ctx(), "brush:height", r.rect);
+                if r.drag_stopped() || r.lost_focus() {
+                    ui.data_mut(|d| d.remove::<f64>(hid));
+                    if (h - cur).abs() >= 0.5 {
+                        actions.push(Action::Brush(BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() }));
+                    }
+                } else if r.changed() || r.dragged() || r.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(hid, h));
+                }
+            }
+            let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
+            theme::mark(ui.ctx(), "brush:slope", b.rect);
+            if b.clicked() {
+                actions.tool_req = Some(crate::actions::ToolReq::Slope);
+            }
+        });
+    }
     let tid = egui::Id::new("brush_hollow_t");
     let mut t: f64 = ui.data_mut(|d| d.get_temp(tid)).unwrap_or(HOLLOW_DEFAULT);
     ui.horizontal(|ui| {
@@ -2610,8 +2771,26 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.data_mut(|d| d.insert_temp(tid, t));
     let cid = egui::Id::new("brush_tie_class");
     let mut class: String = ui.data_mut(|d| d.get_temp(cid)).unwrap_or_else(|| TIE_CLASSES[0].to_string());
+    let in_world = v.owners == "мир" || v.owners.starts_with("мир ×");
+    if simple {
+        ui.horizontal(|ui| {
+            let w = ui.add_enabled(!in_world, egui::Button::new("Сделать основой")).on_hover_text(plain_kind("мир").1);
+            theme::mark(ui.ctx(), "brush:to_world", w.rect);
+            if w.clicked() {
+                actions.push(req("to_world"));
+            }
+            let detail = v.kinds.len() == 1 && v.kinds[0].0 == "func_detail";
+            let b = ui.add_enabled(!detail, egui::Button::new("Сделать деталью")).on_hover_text(plain_kind("func_detail").1);
+            theme::mark(ui.ctx(), "brush:tie", b.rect);
+            if b.clicked() {
+                actions.push(Action::Brush(BrushReq { op: "tie".into(), class: Some("func_detail".into()), ..Default::default() }));
+            }
+        });
+    }
     ui.horizontal(|ui| {
-        let in_world = v.owners == "мир" || v.owners.starts_with("мир ×");
+        if simple {
+            return;
+        }
         let w = ui.add_enabled(!in_world, egui::Button::new("В мир")).on_hover_text("Браши станут частью мира: режут видимость и держат карту закрытой");
         theme::mark(ui.ctx(), "brush:to_world", w.rect);
         if w.clicked() {
@@ -2635,11 +2814,20 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if b.clicked() {
             actions.push(req("merge"));
         }
-        let b = ui.button("Вычесть").on_hover_text("Браш, выбранный последним, вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
-        theme::mark(ui.ctx(), "brush:subtract", b.rect);
-        if b.clicked() {
-            actions.push(req("subtract"));
-        }
+        ui.horizontal(|ui| {
+            let b = ui.button("Вычесть").on_hover_text("Красный браш вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
+            theme::mark(ui.ctx(), "brush:subtract", b.rect);
+            if b.clicked() {
+                actions.push(req("subtract"));
+            }
+            let b = ui.button("Поменять").on_hover_text("Вырезать другой из выбранных брашей");
+            theme::mark(ui.ctx(), "brush:cutter_swap", b.rect);
+            if b.clicked() {
+                actions.push(req("cutter_swap"));
+            }
+        });
+        let r = ui.label(egui::RichText::new("красный вырежется из остальных").color(egui::Color32::from_rgb(232, 90, 70)));
+        theme::mark(ui.ctx(), "brush:cutter_note", r.rect);
     }
     ui.add_space(6.0);
     theme::section(ui, "Своё имя");
@@ -2656,7 +2844,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.data_mut(|d| d.insert_temp(id, name));
     names_list(ui, actions, v);
     ui.add_space(8.0);
-    ui.label(theme::faint("Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения."));
+    ui.label(theme::faint(if simple { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Землю здесь не выбрать: она правится в «Земля»." } else { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения." }));
+    report
 }
 
 fn names_list(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &BrushView) {

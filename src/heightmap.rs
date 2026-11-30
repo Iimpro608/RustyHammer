@@ -301,7 +301,13 @@ pub fn export(t: &crate::terrain::Terrain, a: &Area, path: &Path) -> Result<(usi
     let range = (range * 10.0).round() / 10.0;
     let png = png.into_inner();
     let bytes = with_text(&png, RANGE_KEY, &range.to_string()).unwrap_or(png);
-    std::fs::write(path, bytes).map_err(|e| format!("картинка не записалась: {e}"))?;
+    // a file beside it first: a failed write never leaves half a picture in place of the old one
+    let part = path.with_extension("png.rh_part");
+    let r = std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, path));
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("картинка не записалась: {e}"));
+    }
     Ok((nx, ny, range))
 }
 
@@ -422,6 +428,35 @@ pub struct HeightmapReq {
     /// sample: Source x, y.
     #[serde(default)]
     pub at: Option<Vec<[f64; 2]>>,
+    /// export: an existing file may be replaced (the save dialog has asked).
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// Where an export may write: a .png (added when the name has none), never the map or its project, and an
+/// existing file only when replacing it was agreed to.
+pub fn export_target(path: &Path, map: Option<&Path>, replace: bool) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        return Err("Это папка: выберите имя файла картинки.".into());
+    }
+    let p = match path.extension() {
+        None => path.with_extension("png"),
+        Some(e) if e.eq_ignore_ascii_case("png") => path.to_path_buf(),
+        Some(_) => return Err("Высоты сохраняются только в картинку PNG: выберите имя файла с окончанием .png.".into()),
+    };
+    if let Some(m) = map {
+        let same = |a: &Path, b: &Path| std::path::absolute(a).ok().zip(std::path::absolute(b).ok()).is_some_and(|(a, b)| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()));
+        if same(&p, m) || same(&p, &m.with_extension(crate::app::project::EXT)) {
+            return Err("Это файл самой карты: выберите для картинки другое имя.".into());
+        }
+    }
+    if p.is_dir() {
+        return Err("Это папка: выберите имя файла картинки.".into());
+    }
+    if p.exists() && !replace {
+        return Err(format!("Файл {} уже есть. Выберите другое имя или подтвердите замену в окне сохранения.", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    }
+    Ok(p)
 }
 
 pub fn state_json(st: &HeightmapState) -> Value {
@@ -521,6 +556,8 @@ pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
         }
         "export" => {
             let path = r.path.clone().ok_or("path")?;
+            let map = world.get_resource::<Editor>().map(|e| e.doc.path.clone());
+            let path = export_target(&path, map.as_deref(), r.replace)?;
             let a = match &world.resource::<HeightmapState>().area {
                 Some(Ok(a)) => a.clone(),
                 Some(Err(e)) => return Err(e.clone()),
@@ -545,7 +582,8 @@ pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
         "pick_result" => {
             let Some(path) = r.path.clone() else { return Ok(state_json(world.resource::<HeightmapState>())) };
             let res = if r.what.as_deref() == Some("export") {
-                op(world, HeightmapReq { op: "export".into(), path: Some(path), ..Default::default() })
+                // the system's save dialog asks before it returns an existing file
+                op(world, HeightmapReq { op: "export".into(), path: Some(path), replace: true, ..Default::default() })
             } else {
                 take_image(&mut world.resource_mut::<HeightmapState>(), path).map(|_| state_json(world.resource::<HeightmapState>()))
             };
@@ -562,6 +600,24 @@ pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_writes_only_a_png_it_may() {
+        let d = std::env::temp_dir().join(format!("hm_target_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let map = d.join("castle.vmf");
+        std::fs::write(&map, b"map").unwrap();
+        assert!(export_target(&map, Some(&map), true).is_err());
+        assert!(export_target(&d.join("castle.rhproj"), Some(&map), true).is_err());
+        assert!(export_target(&d, Some(&map), true).is_err());
+        assert_eq!(export_target(&d.join("h"), Some(&map), false).unwrap(), d.join("h.png"));
+        let old = d.join("h.png");
+        std::fs::write(&old, b"old").unwrap();
+        assert!(export_target(&old, Some(&map), false).unwrap_err().contains("уже есть"));
+        assert_eq!(export_target(&old, Some(&map), true).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use crate::app::newmap::{NewMapReq, Spec, vmf_text};
 
     fn ramp(w: usize, h: usize) -> Heights {

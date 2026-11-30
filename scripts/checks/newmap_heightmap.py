@@ -179,6 +179,24 @@ try:
     check(max(errs) < 1.5, f'saved picture holds the heights: worst {max(errs):.2f}')
     print(e.shot('export'))
 
+    # an export never lands where it must not: the map file, a file of another kind, an existing picture unasked
+    vmf = e.app()['map']
+    before = open(vmf, 'rb').read()
+    for bad, word in ((vmf, 'PNG'), (vmf[:-4] + '.rhproj', 'PNG')):
+        try:
+            hm(e, op='export', path=bad, replace=True)
+            check(False, f'export to {os.path.basename(bad)} refused')
+        except RuntimeError as x:
+            check(word in str(x), f'export to {os.path.basename(bad)} refused: {x}')
+    check(open(vmf, 'rb').read() == before, 'the map file is untouched by the refused exports')
+    keep = open(out, 'rb').read()
+    try:
+        hm(e, op='export', path=out)
+        check(False, 'an existing picture is not replaced without asking')
+    except RuntimeError as x:
+        check('уже есть' in str(x), f'an existing picture is not replaced without asking: {x}')
+    check(open(out, 'rb').read() == keep and not os.path.exists(out + '.rh_part') and not os.path.exists(out[:-4] + '.png.rh_part'), 'the existing picture is as it was')
+
     # the saved picture back: take the ground away, then build it from the export
     e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=20)
     check(all(abs(v or 0) < 0.01 for v in heights(e)), 'Ctrl+Z: flat again')

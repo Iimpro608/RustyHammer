@@ -168,9 +168,7 @@ try:
 
     # all undone: byte for byte
     left = [h.get('label') for h in (ed.call(cmd='history').get('undo') or [])]
-    copy = W + '/maps/undone_sounds.vmf'
-    ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == orig_bytes, f'after undoing every change the map saves byte for byte as it was (steps left: {left})')
+    check(saved_bytes(ed, 'undone_sounds.vmf') == orig_bytes, f'after undoing every change the map saves byte for byte as it was (steps left: {left})')
 
     # kept: one kind changed, one new zone, then Ctrl+S
     ed.call(cmd='camera', pos=[yard['at'][0], yard['at'][1], yard['at'][2] + 600], ang=[89, 90])

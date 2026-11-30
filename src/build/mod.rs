@@ -30,7 +30,7 @@ use parts::{Built, Part};
 
 pub const UNITS_PER_M: f64 = 52.4934;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Kind {
     #[default]
     Wall,
@@ -271,6 +271,59 @@ pub struct BuildUi {
     rmb_press: Option<Vec2>,
     ghost_key: String,
     last_release: Option<(std::time::Instant, Vec2)>,
+    /// Each kind with walls keeps its own numbers: a thick tower does not make the next wall thick.
+    shapes: HashMap<Kind, Shape>,
+    /// What the card held before «Править» loaded a picked part's values into it; back on leaving it.
+    before_edit: Option<Params>,
+}
+
+/// The numbers a wall-like kind keeps for itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub height: f64,
+    pub thick: f64,
+    pub sink: f64,
+    pub crenel: bool,
+    pub crenel_h: f64,
+    pub plinth: bool,
+    pub plinth_h: f64,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self { height: 144.0, thick: 12.0, sink: 16.0, crenel: false, crenel_h: 24.0, plinth: true, plinth_h: 16.0 }
+    }
+}
+
+/// Kinds whose card shows the wall numbers.
+pub fn has_shape(k: Kind) -> bool {
+    matches!(k, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch | Kind::Ceiling)
+}
+
+/// Everything `edit::select` writes into the card.
+#[derive(Clone)]
+struct Params {
+    shape: Shape,
+    mats: Mats,
+    fm: String,
+    cm: String,
+    mr: String,
+    mu: String,
+    stone: String,
+    stone_top: String,
+    tower_r: f64,
+    tower_shape: usize,
+    found_h: f64,
+    roof_shape: usize,
+    pitch: f64,
+    over: f64,
+    gables: bool,
+    stair_w: f64,
+    rise: f64,
+    fence_kind: usize,
+    fence_h: f64,
+    ramp_w: f64,
+    ramp_rise: f64,
 }
 
 impl Default for BuildUi {
@@ -354,6 +407,8 @@ impl Default for BuildUi {
             rmb_press: None,
             ghost_key: String::new(),
             last_release: None,
+            shapes: HashMap::new(),
+            before_edit: None,
         }
     }
 }
@@ -371,6 +426,80 @@ impl BuildUi {
     /// Battlement height for new walls, 0 when off.
     pub fn crenel_now(&self) -> f64 {
         if self.crenel { self.crenel_h } else { 0.0 }
+    }
+
+    pub fn shape(&self) -> Shape {
+        Shape { height: self.height, thick: self.thick, sink: self.sink, crenel: self.crenel, crenel_h: self.crenel_h, plinth: self.plinth, plinth_h: self.plinth_h }
+    }
+
+    fn set_shape(&mut self, s: Shape) {
+        (self.height, self.thick, self.sink, self.crenel, self.crenel_h, self.plinth, self.plinth_h) = (s.height, s.thick, s.sink, s.crenel, s.crenel_h, s.plinth, s.plinth_h);
+    }
+
+    fn params(&self) -> Params {
+        Params {
+            shape: self.shape(),
+            mats: self.mats.clone(),
+            fm: self.fm.clone(),
+            cm: self.cm.clone(),
+            mr: self.mr.clone(),
+            mu: self.mu.clone(),
+            stone: self.stone.clone(),
+            stone_top: self.stone_top.clone(),
+            tower_r: self.tower_r,
+            tower_shape: self.tower_shape,
+            found_h: self.found_h,
+            roof_shape: self.roof_shape,
+            pitch: self.pitch,
+            over: self.over,
+            gables: self.gables,
+            stair_w: self.stair_w,
+            rise: self.rise,
+            fence_kind: self.fence_kind,
+            fence_h: self.fence_h,
+            ramp_w: self.ramp_w,
+            ramp_rise: self.ramp_rise,
+        }
+    }
+
+    fn put_params(&mut self, p: Params) {
+        self.set_shape(p.shape);
+        self.mats = p.mats;
+        (self.fm, self.cm, self.mr, self.mu, self.stone, self.stone_top) = (p.fm, p.cm, p.mr, p.mu, p.stone, p.stone_top);
+        (self.tower_r, self.tower_shape, self.found_h) = (p.tower_r, p.tower_shape, p.found_h);
+        (self.roof_shape, self.pitch, self.over, self.gables) = (p.roof_shape, p.pitch, p.over, p.gables);
+        (self.stair_w, self.rise, self.fence_kind, self.fence_h, self.ramp_w, self.ramp_rise) = (p.stair_w, p.rise, p.fence_kind, p.fence_h, p.ramp_w, p.ramp_rise);
+    }
+
+    /// Another kind in hand: whatever was being drawn or picked goes, the kind's own numbers come back,
+    /// and the values «Править» loaded from a picked part stay with that part.
+    pub fn set_kind(&mut self, k: Kind) {
+        if self.kind == k {
+            return;
+        }
+        let old = self.kind;
+        if old == Kind::Edit {
+            if let Some(p) = self.before_edit.take() {
+                self.put_params(p);
+            }
+        } else if has_shape(old) {
+            let s = self.shape();
+            self.shapes.insert(old, s);
+        }
+        if k == Kind::Edit {
+            self.before_edit = Some(self.params());
+        } else if has_shape(k) {
+            let s = self.shapes.get(&k).copied().unwrap_or_default();
+            self.set_shape(s);
+        }
+        self.kind = k;
+        self.draw = None;
+        self.grab = None;
+        self.slide = None;
+        self.sel = None;
+        self.egrab = None;
+        self.plain = None;
+        self.copy = None;
     }
 
     /// What the card shows: the picked part's kind in «Править».
@@ -1160,6 +1289,11 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
         }
         "settings" => {
             let mut u = world.resource_mut::<BuildUi>();
+            // the kind first: its own numbers come in, and the values of this request go onto them
+            if let Some(k) = r.kind.as_deref() {
+                let k = Kind::from_code(k).ok_or_else(|| format!("{k}: no such kind"))?;
+                u.set_kind(k);
+            }
             if let Some(v) = r.height {
                 u.height = v.clamp(8.0, 2048.0);
             }
@@ -1195,16 +1329,6 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             if let Some(v) = r.plinth_h {
                 u.plinth_h = v.clamp(4.0, 64.0);
-            }
-            if let Some(k) = r.kind.as_deref() {
-                let k = Kind::from_code(k).ok_or_else(|| format!("{k}: no such kind"))?;
-                if u.kind != k {
-                    u.kind = k;
-                    u.draw = None;
-                    u.sel = None;
-                    u.egrab = None;
-                    u.plain = None;
-                }
             }
             Ok(json!({"kind": u.kind.code(), "height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h}))
         }

@@ -696,6 +696,8 @@ fn hotkeys(
     if jp(KeyCode::Escape) {
         if ui.extra.ctx.is_some() {
             ui.extra.ctx = None;
+        } else if ui.browser.big {
+            ui.browser.big = false;
         } else if ui.popup_open {
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
@@ -888,9 +890,10 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
 /// An open popup or context menu also keeps the press off the world: that click only closes it.
 fn fresh_over_ui(world: &mut World) {
     let pos = world.resource::<crate::input::Pointer>().pos;
+    // the large catalogue covers the whole view: nothing under it reaches the world
     let (zoom, view, menu) = {
         let u = world.resource::<UiState>();
-        (u.zoom.max(0.1), u.view_rect, u.extra.ctx.is_some())
+        (u.zoom.max(0.1), u.view_rect, u.extra.ctx.is_some() || u.browser.big)
     };
     let mut q = world.query_filtered::<&mut bevy_egui::EguiContext, With<bevy_egui::PrimaryEguiContext>>();
     let Some(mut c) = q.iter_mut(world).next() else { return };
@@ -2136,6 +2139,7 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
+    (lit, tview, ggrid): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -2181,6 +2185,7 @@ fn ui_system(
     let dirty = ed.as_ref().map(|e| e.needs_save()).unwrap_or(false);
     let unrecorded = ed.as_ref().is_some_and(|e| e.unrecorded.is_some());
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
+    let terrain_on = tview.as_ref().is_some_and(|t| t.on);
 
     // the tour opens by itself once, when the map is up
     if ready && !u.extra.tour_checked {
@@ -2238,29 +2243,14 @@ fn ui_system(
             let name = ed.as_ref().map(|e| e.doc.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
             let logo = ui.add(egui::Image::new((start::emblem(ui.ctx(), true, 22.0), egui::vec2(22.0, 22.0)))).on_hover_text(crate::app::NAME);
             theme::mark(ui.ctx(), "top:emblem", logo.rect);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
-            let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
-            // a narrow bar (large interface) keeps the note in the name's tooltip; the dot still shows unsaved work
-            let narrow = ui.ctx().content_rect().width() < 1100.0;
-            let nl = ui.label(egui::RichText::new(name).strong());
-            if narrow {
-                nl.on_hover_text(&note);
-            } else {
-                let (nr, _) = ui.allocate_exact_size(egui::vec2(150.0, 20.0), egui::Sense::hover());
-                ui.painter().text(nr.left_center(), egui::Align2::LEFT_CENTER, note, egui::FontId::proportional(12.0), theme::TEXT_FAINT);
-            }
-            ui.add_space(4.0);
-            let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
-            let sw = ui.scope(|ui| theme::segmented(ui, &u.icons, &modes, if simple { 0 } else { 1 }));
-            theme::mark(ui.ctx(), "mode", sw.response.rect);
-            if let Some(k) = sw.inner {
-                settings.simple = k == 0;
-            }
-            ui.add_space(10.0);
+            ui.add_space(2.0);
             // switches inside these menus are flipped several at a time: only a click outside or Esc closes them
             let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
+            // a menu bar takes all the width it is given: it gets what its menus took last frame
+            let menus_id = egui::Id::new("top_menus_w");
+            let menus_w = ui.ctx().data(|d| d.get_temp::<f32>(menus_id)).unwrap_or(260.0);
+            let menus_x = ui.cursor().min.x;
+            let menus = ui.allocate_ui_with_layout(egui::vec2(menus_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
             start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
                 for (key, _, _) in &places.0 {
@@ -2346,15 +2336,27 @@ fn ui_system(
                         u.toast = Some(("Небо карты включается — несколько секунд вид может идти рывками".into(), std::time::Instant::now()));
                     }
                 }
+                theme::section(ui, "На виде");
+                // the same states as the switches on the top bar; marks carry the state for the checks
+                let menu_flag = |ui: &mut egui::Ui, on: bool, text: &str, code: &str, cmd: Cmd, cmds_out: &mut Vec<Cmd>| {
+                    let mut v = on;
+                    let r = ui.checkbox(&mut v, text);
+                    theme::mark(ui.ctx(), format!("view:{code}:{}", if on { "on" } else { "off" }), r.rect);
+                    if r.changed() {
+                        cmds_out.push(cmd);
+                    }
+                };
+                let even = crate::daylight::even_now(&env, &lit);
+                menu_flag(ui, settings.ground_grid, "Сетка на земле", "grid", Cmd::GroundGrid, &mut u.extra.cmds);
+                menu_flag(ui, view.snap, "Привязка к сетке", "snap", Cmd::Snap, &mut u.extra.cmds);
+                menu_flag(ui, even, "Править при свете", "even", Cmd::Daylight, &mut u.extra.cmds);
+                menu_flag(ui, terrain_on, "Участки рельефа", "terrain", Cmd::TerrainView, &mut u.extra.cmds);
+                menu_flag(ui, settings.markers, "Значки сущностей", "markers", Cmd::Markers, &mut u.extra.cmds);
+                menu_flag(ui, u.extra.ortho.get(ortho::Axis::Top).on, "2D-вид сверху", "top", Cmd::ViewTop, &mut u.extra.cmds);
                 theme::section(ui, "Значки");
-                ui.checkbox(&mut settings.markers, "Значки сущностей");
                 ui.checkbox(&mut settings.legend, "Легенда значков");
                 ui.add(egui::Slider::new(&mut settings.marker_size, 0.5..=2.5).text("размер").custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
                 theme::section(ui, "Привязка");
-                let mut snap = view.snap;
-                if ui.checkbox(&mut snap, "К сетке").changed() {
-                    actions.push(Action::View { foliage: None, foliage_distance: None, snap: Some(snap), grid: None, angle_snap: None });
-                }
                 ui.horizontal(|ui| {
                     ui.label(kb("шаг"));
                     for g in [1.0, 4.0, 8.0, 16.0, 32.0, 64.0] {
@@ -2392,9 +2394,55 @@ fn ui_system(
             });
             theme::mark(ui.ctx(), "menu:2D", m.response.rect);
             }
-            });
+            ui.cursor().min.x
+            }));
+            let took = (menus.inner.inner - menus_x).ceil();
+            if (took - menus_w).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(menus_id, took));
+                ui.ctx().request_repaint();
+            }
+            theme::mark(ui.ctx(), "top:menus", menus.response.rect);
+            ui.add_space(10.0);
+            let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
+            // what fits decides what is shown: the row of window icons folds into «Ещё», then the view
+            // switches into one menu; the saved note keeps to its dot's tooltip when there is no room for it
+            let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
+            let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), theme::TEXT_FAINT).size().x;
+            let mode_w = theme::segmented_width(ui, &modes);
+            let step_text = crate::names::num(view.grid as f64, if view.grid < 1.0 { 2 } else { 0 });
+            let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
+            const B: f32 = 28.0;
+            let gap = 2.0;
+            let help_w = 2.0 * (B + gap);
+            let row_w = 7.0 * (B + gap) + 6.0;
+            let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
+            let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
+            let fold_w = B + gap + 12.0;
+            let base = ui.available_width() - mode_w - 10.0 - 14.0 - help_w - 8.0;
+            let icons_row = !simple && base >= toggles_w + row_w;
+            let windows_w = if simple { 0.0 } else if icons_row { row_w } else { more_w };
+            let fold = base < toggles_w + windows_w;
+            let used = windows_w + if fold { fold_w } else { toggles_w };
+            let show_note = base - used >= note_w + 10.0;
+            let sw = ui.scope(|ui| theme::segmented(ui, &u.icons, &modes, if simple { 0 } else { 1 }));
+            theme::mark(ui.ctx(), "mode", sw.response.rect);
+            if let Some(k) = sw.inner {
+                settings.simple = k == 0;
+            }
+            ui.add_space(8.0);
+            // unsaved work: the dot lights up; the file name is in the window title and here in the tooltip
+            let saved_tip = format!("{name}\n{note}");
+            let (dr, dresp) = ui.allocate_exact_size(egui::vec2(12.0, 20.0), egui::Sense::hover());
+            ui.painter().circle_filled(dr.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
+            let mut saved_r = dr;
+            dresp.on_hover_text(&saved_tip);
+            if show_note {
+                let nl = ui.add(egui::Label::new(egui::RichText::new(&note).size(12.0).color(theme::TEXT_FAINT)).selectable(false)).on_hover_text(&saved_tip);
+                saved_r = saved_r.union(nl.rect);
+            }
+            theme::mark(ui.ctx(), "top:saved", saved_r);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = gap;
                 let set = &u.icons;
                 let s = &*settings;
                 let mut c = None;
@@ -2409,13 +2457,8 @@ fn ui_system(
                     c = Some(Cmd::Settings);
                 }
                 if simple {
-                    if let Some(c) = c {
-                        u.extra.cmds.push(c);
-                    }
-                    return;
-                }
-                // not enough room for the row of icons: the same commands with their names under «Ещё»
-                if ui.available_width() < 7.0 * 30.0 + 12.0 {
+                } else if !icons_row {
+                    // not enough room for the row of icons: the same commands with their names under «Ещё»
                     let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind)).count();
                     let m = ui.menu_button("Ещё", |ui| {
                         ui.set_min_width(220.0);
@@ -2433,44 +2476,104 @@ fn ui_system(
                         }
                     });
                     theme::mark(ui.ctx(), "top:more", m.response.rect);
-                    if let Some(c) = c {
-                        u.extra.cmds.push(c);
+                } else {
+                    if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
+                        c = Some(Cmd::Legend);
                     }
-                    return;
+                    let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
+                    let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
+                    theme::mark(ui.ctx(), "tool:night", r.rect);
+                    if r.clicked() {
+                        c = Some(Cmd::Night);
+                    }
+                    if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
+                        mm.show = !mm.show;
+                    }
+                    ui.add_space(6.0);
+                    if theme::icon_button(ui, set, Icon::Stats, &cmds::tip(Cmd::Stats, s), u.extra.stats_open, ready).clicked() {
+                        c = Some(Cmd::Stats);
+                    }
+                    if theme::icon_button(ui, set, Icon::History, &cmds::tip(Cmd::History, s), u.extra.history_open, ready).clicked() {
+                        c = Some(Cmd::History);
+                    }
+                    let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
+                    let r = theme::icon_button(ui, set, Icon::Problems, &format!("{} — найдено {np}", cmds::tip(Cmd::Problems, s)), u.extra.problems_open, ready);
+                    if np > 0 {
+                        let at = r.rect.right_top() + egui::vec2(-4.0, 5.0);
+                        let txt = if np > 99 { "99+".to_string() } else { np.to_string() };
+                        let w = 8.0 + 5.5 * txt.len() as f32;
+                        ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(w, 12.0)), 6, theme::WARN);
+                        ui.painter().text(at, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(9.0), egui::Color32::BLACK);
+                    }
+                    if r.clicked() {
+                        c = Some(Cmd::Problems);
+                    }
+                    if theme::icon_button(ui, set, Icon::Palette, &cmds::tip(Cmd::Palette, s), u.extra.palette.is_some(), true).clicked() {
+                        c = Some(Cmd::Palette);
+                    }
                 }
-                if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
-                    c = Some(Cmd::Legend);
-                }
-                let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
-                let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
-                theme::mark(ui.ctx(), "tool:night", r.rect);
-                if r.clicked() {
-                    c = Some(Cmd::Night);
-                }
-                if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
-                    mm.show = !mm.show;
-                }
-                ui.add_space(6.0);
-                if theme::icon_button(ui, set, Icon::Stats, &cmds::tip(Cmd::Stats, s), u.extra.stats_open, ready).clicked() {
-                    c = Some(Cmd::Stats);
-                }
-                if theme::icon_button(ui, set, Icon::History, &cmds::tip(Cmd::History, s), u.extra.history_open, ready).clicked() {
-                    c = Some(Cmd::History);
-                }
-                let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
-                let r = theme::icon_button(ui, set, Icon::Problems, &format!("{} — найдено {np}", cmds::tip(Cmd::Problems, s)), u.extra.problems_open, ready);
-                if np > 0 {
-                    let at = r.rect.right_top() + egui::vec2(-4.0, 5.0);
-                    let txt = if np > 99 { "99+".to_string() } else { np.to_string() };
-                    let w = 8.0 + 5.5 * txt.len() as f32;
-                    ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(w, 12.0)), 6, theme::WARN);
-                    ui.painter().text(at, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(9.0), egui::Color32::BLACK);
-                }
-                if r.clicked() {
-                    c = Some(Cmd::Problems);
-                }
-                if theme::icon_button(ui, set, Icon::Palette, &cmds::tip(Cmd::Palette, s), u.extra.palette.is_some(), true).clicked() {
-                    c = Some(Cmd::Palette);
+                // the view switches, in sight: what is drawn over the map and how it is lit
+                ui.add_space(12.0);
+                let even = crate::daylight::even_now(&env, &lit);
+                let top2d = u.extra.ortho.get(ortho::Axis::Top).on;
+                let snap_tip = format!(
+                    "Привязка к сетке: {} — шаг {} ед. ({}). [ и ] — мельче и крупнее; Ctrl при перетаскивании — без привязки",
+                    if view.snap { "включена" } else { "выключена" },
+                    step_text,
+                    crate::names::num(view.grid as f64 / tools::UNITS_PER_M as f64, 2) + " м"
+                );
+                let flags: [(&str, Icon, bool, String, Cmd); 6] = [
+                    ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),
+                    ("markers", Icon::ViewMarkers, s.markers, "Значки сущностей над видом: свет, звук, точки появления".into(), Cmd::Markers),
+                    ("terrain", Icon::ViewTerrain, terrain_on, "Участки рельефа: границы кусков земли".into(), Cmd::TerrainView),
+                    ("even", Icon::GroupLight, even, if even { "Править при свете: карта освещена ровно, всё видно. Щелчок — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Щелчок — править при ровном свете, всё видно".into() }, Cmd::Daylight),
+                    ("snap", Icon::Snap, view.snap, snap_tip, Cmd::Snap),
+                    ("grid", Icon::ViewGrid, s.ground_grid, "Сетка на земле: линии через равные метры и край карты с её размером".into(), Cmd::GroundGrid),
+                ];
+                u.extra.viewbar = serde_json::json!({
+                    "folded": fold,
+                    "icons_row": icons_row,
+                    "note": show_note,
+                    "grid": s.ground_grid, "snap": view.snap, "step": view.grid, "angle": view.angle_snap, "even": even, "terrain": terrain_on, "markers": s.markers, "top": top2d,
+                });
+                if fold {
+                    let m = ui.menu_button(egui::RichText::new("Вид ▾"), |ui| {
+                        ui.set_min_width(220.0);
+                        for (code, _, on, tip, cmd) in &flags {
+                            let mut v = *on;
+                            let r = ui.checkbox(&mut v, cmds::def(*cmd).label).on_hover_text(tip);
+                            theme::mark(ui.ctx(), format!("vt:{code}"), r.rect);
+                            if r.changed() {
+                                c = Some(*cmd);
+                            }
+                        }
+                    });
+                    theme::mark(ui.ctx(), "vt:menu", m.response.rect);
+                } else {
+                    for (code, icon, on, tip, cmd) in &flags {
+                        let ok = ready || *cmd == Cmd::Markers;
+                        if *code == "snap" {
+                            // the step beside the switch: a click picks another
+                            let m = ui.menu_button(egui::RichText::new(&step_text).size(12.0), |ui| {
+                                ui.label(theme::dim("Шаг привязки, ед."));
+                                ui.horizontal(|ui| {
+                                    for g in [1.0, 4.0, 8.0, 16.0, 32.0, 64.0] {
+                                        if ui.selectable_label(view.grid == g, format!("{g}")).clicked() {
+                                            actions.push(Action::View { foliage: None, foliage_distance: None, snap: None, grid: Some(g), angle_snap: None });
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
+                            let m = m.response.on_hover_text("Шаг привязки к сетке");
+                            theme::mark(ui.ctx(), "vt:step", m.rect);
+                        }
+                        let r = theme::icon_button(ui, set, *icon, tip, *on, ok);
+                        theme::mark(ui.ctx(), format!("vt:{code}"), r.rect);
+                        if r.clicked() {
+                            c = Some(*cmd);
+                        }
+                    }
                 }
                 if let Some(c) = c {
                     u.extra.cmds.push(c);
@@ -2751,8 +2854,21 @@ fn ui_system(
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
 
+    // the large catalogue covers the view while the catalogue is the panel in front
+    if u.browser.big && !(ready && u.tab == Tab::Browser && u.browser.source == browser::Source::Catalog && !matches!(u.tool, Tool::Build | Tool::Faces)) {
+        u.browser.big = false;
+    }
+    if u.browser.big {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            u.browser.big = false;
+        } else {
+            browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect);
+        }
+    }
+    let big = u.browser.big;
+
     // markers, sprites and the ruler's label over the 3D view
-    if let (Ok((cam, gt)), Some(ed)) = (cam_q.single(), ed.as_ref()) {
+    if let (Ok((cam, gt)), Some(ed), false) = (cam_q.single(), ed.as_ref(), big) {
         overlay::draw_markers(&ctx, u, view_rect, cam, gt, ed, &ents, &view, &sel, &settings, lib.as_deref());
         hidden_ui::ghosts(&ctx, u, view_rect, cam, gt, &ents, &view, hide_steps);
         foreign::outlines(&ctx, u, view_rect, cam, gt, &view);
@@ -3254,10 +3370,17 @@ fn ui_system(
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
+        actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
+        // the numbers the «Свойства» card shows for the thing it is open on
+        actions.ui_report["card_num"] = serde_json::json!({"id": u.num.id, "origin": u.num.origin, "angles": u.num.angles});
+        actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});
+        actions.ui_report["viewbar"] = std::mem::take(&mut u.extra.viewbar);
+        actions.ui_report["build_kind"] = serde_json::json!(build_ui.kind.code());
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());
-    u.over_ui = ctx.egui_is_using_pointer()
+    u.over_ui = u.browser.big
+        || ctx.egui_is_using_pointer()
         || pos
             .map(|p| {
                 !view_rect.contains(p)

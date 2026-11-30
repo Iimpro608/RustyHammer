@@ -31,6 +31,7 @@ mod doc;
 mod editor;
 mod faces;
 mod ground;
+mod groundgrid;
 mod hidden;
 mod daylight;
 mod env;
@@ -499,6 +500,7 @@ fn main() {
     embedded_asset!(app, "wf_prepass.wgsl");
     lit::add(&mut app);
     daylight::add(&mut app);
+    groundgrid::add(&mut app);
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);

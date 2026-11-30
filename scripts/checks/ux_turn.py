@@ -258,6 +258,140 @@ e.call(cmd='select', clear=True)
 e.settle(6)
 e.shot('R_tilted')
 
+# ---------------------------------------------------------------- the card against the VMF, a group tilted
+def vmf_ent(path, i):
+    """origin and angles of entity i as the saved VMF writes them."""
+    t = open(path, encoding='utf-8', errors='replace').read()
+    for blk in re.findall(r'entity\s*\{(.*?)\n\}', t, re.S):
+        if re.search(r'"id"\s+"%d"' % i, blk) or ('"model"' in blk and re.search(r'"classname"\s+"prop_', blk)):
+            num = lambda k: [float(x) for x in re.search(r'"%s"\s+"([^"]+)"' % k, blk).group(1).split()] if re.search(r'"%s"' % k, blk) else [0.0, 0.0, 0.0]
+            return num('origin'), num('angles')
+    return None, None
+
+
+def card_vs_vmf(i, path):
+    """The «Свойства» card opened by a real click shows the numbers the VMF holds."""
+    global pid
+    pid = i
+    fresh()
+    if not e.check(pick() is not None, 'C the prop is picked by a click'):
+        return
+    c = until(lambda: (lambda n: n if n.get('id') == i else None)(e.ui().get('card_num') or {}), 4)
+    if c is None:
+        s = next((k for k in e.ui().get('rects', {}) if k.startswith('seg:Свойства')), None)
+        if s:
+            e.click(centre(e.mark(s)), frames=6)
+        c = until(lambda: (lambda n: n if n.get('id') == i else None)(e.ui().get('card_num') or {}), 4)
+    o, a = vmf_ent(path, i)
+    e.shot('C_card')
+    if e.check(c is not None and o is not None, f'C the card is open on the prop ({c}) and the VMF has it ({o}, {a})'):
+        same = lambda x, y: all(abs(round(x[k], 2) - y[k]) < 0.006 for k in range(3))
+        e.check(same(c['origin'], o), f'C the card\'s «Место» {c["origin"]} is the VMF origin {o}')
+        e.check(same(c['angles'], a), f'C the card\'s «Поворот» {c["angles"]} is the VMF angles {a}')
+    e.inp({'key': 'Escape'}, frames=4)
+    e.call(cmd='select', clear=True)
+
+
+def amat(a):
+    """Source AngleMatrix of [pitch, yaw, roll]: columns forward, left, up."""
+    p, y, r = (math.radians(v) for v in a)
+    sp, cp, sy, cy, sr, cr = math.sin(p), math.cos(p), math.sin(y), math.cos(y), math.sin(r), math.cos(r)
+    return [[cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy],
+            [cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy],
+            [-sp, sr * cp, cr * cp]]
+
+
+def mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def tr(a):
+    return [[a[j][i] for j in range(3)] for i in range(3)]
+
+
+def apply3(m, v):
+    return [sum(m[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def worst(a, b):
+    return max(abs(a[i][j] - b[i][j]) for i in range(3) for j in range(3))
+
+
+def group_tilt(a_id):
+    """Two props with different yaw and pitch turned together by a tilt ring +25°: each new orientation is
+    the one turn times the old one, the positions turn about the pivot, nothing flips past 90° of pitch,
+    and Ctrl+Z gives every one back exactly."""
+    global pid
+    model = e.ent(a_id).get('model')
+    e.call(cmd='set', ids=[a_id], kv={'angles': '70 30 0'})
+    o = e.ent(a_id)['origin']
+    r = e.call(cmd='place', model=model, pos=[o[0] + 90, o[1] + 50, o[2]], angles=[-20, 110, 0])
+    b_id = r['entity']['id']
+    e.call(cmd='set', ids=[b_id], kv={'angles': '-20 110 0'})
+    e.settle(6)
+    ids = [a_id, b_id]
+    before = {i: (e.ent(i)['origin'], e.ent(i)['angles']) for i in ids}
+    piv = [sum(before[i][0][k] for i in ids) / 2 for k in range(3)]
+    e.call(cmd='camera', pos=[piv[0] - 190, piv[1] - 190, piv[2] + 140], ang=[28, 45])
+    e.settle(10)
+    e.call(cmd='select', ids=ids)
+    e.settle(4)
+    e.key('e', frames=6)
+    vr = view()
+    e.inp({'move': [vr[0] + 40, vr[1] + 40]}, frames=4)
+    h = handles()
+    pts = h.get('ring_pitch') or []
+    others = [q for k in ('ring', 'ring_roll') for q in (h.get(k) or [])]
+    inside = lambda q: vr[0] + 30 < q[0] < vr[2] - 30 and vr[1] + 30 < q[1] < vr[3] - 30
+    best = None
+    for j in range(len(pts)):
+        if not inside(pts[j]):
+            continue
+        sep = min((dist(pts[j], q) for q in others), default=999)
+        if best is None or sep > best[0]:
+            best = (sep, j)
+    e.shot('G_rings')
+    if not e.check(best is not None and best[0] > 15, f'G two props show the tilt ring ({len(pts)} points, clear by {best and best[0]:.0f} px)'):
+        return
+    j, n, deg, ro = best[1], len(pts), 0, ''
+    a = pts[j]
+    e.inp({'move': a}, {'wait': 2}, {'press': 'left'}, {'wait': 1}, frames=3)
+    # along the chord to a neighbouring point of the ring, a little at a time, until the readout says +25°;
+    # the other neighbour when this way turns the other way
+    for q in (pts[(j + 1) % n], pts[(j - 1) % n]):
+        for s in range(1, 41):
+            e.inp({'drag': {'to': lerp(a, q, s / 40), 'frames': 2}}, {'wait': 2}, frames=2)
+            ro = handles().get('readout') or ''
+            m = re.search(r'наклон ([+-]?\d+)°', ro)
+            deg = int(m.group(1)) if m else 0
+            if deg >= 25 or deg <= -10:
+                break
+        if deg == 25:
+            break
+        e.inp({'drag': {'to': a, 'frames': 6}}, {'wait': 2}, frames=3)
+    e.shot('G_drag')
+    e.inp({'release': 'left'}, frames=8)
+    e.check(deg == 25, f'G the tilt ring reads «наклон +25°» before the release ({ro!r})')
+    after = {i: (e.ent(i)['origin'], e.ent(i)['angles']) for i in ids}
+    R = {i: mul(amat(after[i][1]), tr(amat(before[i][1]))) for i in ids}
+    ang = {i: math.degrees(math.acos(max(-1.0, min(1.0, (R[i][0][0] + R[i][1][1] + R[i][2][2] - 1) / 2)))) for i in ids}
+    print('  G before', before, '\n  G after ', after, '\n  G turn angles', ang)
+    e.check(all(abs(ang[i] - 25) < 0.3 for i in ids), f'G each prop turned by 25°: {ang}')
+    e.check(worst(R[a_id], R[b_id]) < 3e-3, f'G one turn for both: orientation_new = turn x orientation_old (differ by {worst(R[a_id], R[b_id]):.4f})')
+    for i in ids:
+        want = [piv[k] + apply3(R[a_id], [before[i][0][c] - piv[c] for c in range(3)])[k] for k in range(3)]
+        gap = math.dist(want, after[i][0])
+        e.check(gap < 0.6, f'G prop {i} moved about the pivot: {after[i][0]} vs {[round(x, 2) for x in want]} ({gap:.2f} units)')
+    crossed = [i for i in ids if abs(before[i][1][0]) < 90 and worst(amat(after[i][1]), mul(R[a_id], amat(before[i][1]))) < 3e-3]
+    e.check(len(crossed) == 2, f'G no flip: both orientations match the turn, one went to pitch {after[a_id][1][0]} past 90°')
+    e.shot('G_after')
+    e.inp({'move': [vr[0] + 40, vr[1] + 40]}, {'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
+    back = {i: (e.ent(i)['origin'], e.ent(i)['angles']) for i in ids}
+    e.check(all(math.dist(back[i][0], before[i][0]) < 1e-3 and math.dist(back[i][1], before[i][1]) < 1e-3 for i in ids), f'G Ctrl+Z gives both back exactly: {back}')
+    e.inp({'key': 'Escape'}, frames=4)
+    e.call(cmd='select', clear=True)
+
+
 # ---------------------------------------------------------------- save, the VMF, reopen
 e.inp({'move': [vr[0] + 300, vr[1] + 300]}, {'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=6)
 path = until(lambda: (lambda m: m if m and os.path.exists(m) else None)(e.call(cmd='app', op='state').get('map')), 20)
@@ -288,5 +422,8 @@ if path:
     e.call(cmd='camera', **CAM)
     e.settle(20)
     e.shot('V_reopened')
+    if ents:
+        card_vs_vmf(ents[0]['id'], path)
+        group_tilt(ents[0]['id'])
 
 sys.exit(1 if e.done() else 0)

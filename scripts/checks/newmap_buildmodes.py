@@ -72,7 +72,8 @@ try:
     e.wait_loaded()
     name = os.path.splitext(os.path.basename(e.app()['map']))[0]
     no_tour(e)
-    e.call(cmd='camera', pos=[300, -200, 200], ang=[20, 90])
+    # high over the flat ground (z 0): the box around the camera alone would not reach it
+    e.call(cmd='camera', pos=[300, -200, 1400], ang=[20, 90])
     e.settle(6)
 
     plan = dialog(e)
@@ -104,11 +105,14 @@ try:
     check(os.path.isfile(out) and open(out, 'rb').read() == open(inst, 'rb').read(), 'the copy is the built map')
     check((job.get('launched') or '').startswith('не запускалось (проверка)'), f'game start stopped at the dry run: {job.get("launched")}')
     a = job.get('area') or {}
-    check(a.get('spawn') and abs(a['spawn'][0] - 300) < 1 and abs(a['spawn'][1] + 200) < 1, f'spawn at the camera: {a.get("spawn")}')
+    sp = a.get('spawn') or [0, 0, 9999]
+    check(abs(sp[0] - 300) < 1 and abs(sp[1] + 200) < 1 and 0 <= sp[2] <= 40, f'spawn on the ground under the camera: {sp}')
+    check(a['box'][2] < 0, f'the box reaches down to the ground: {a["box"]}')
     check(0 < (a.get('brushes') or 0) < 64 + 6, f'only the squares in the box: {a.get("brushes")}')
     b = B.read(out)
     print('bsp:', {k: v for k, v in b.items() if k != 'classes'})
     check(b['classes'].count('info_player_start') == 1, 'one spawn')
+    check(all(abs(x - y) < 1 for x, y in zip(b['spawn_origin'], sp)), f'the spawn in the BSP stands there: {b["spawn_origin"]}')
     check(b['sky_faces'] >= 6 and b['dispinfo'] > 0 and b['lighting_ldr'] > 0, f'sealed with sky, ground, light: {b["sky_faces"]} {b["dispinfo"]} {b["lighting_ldr"]}')
     vlog = open(os.path.dirname(out) + '/vbsp.log', encoding='latin1').read()
     check('leaked' not in vlog.lower(), 'area: no leak')

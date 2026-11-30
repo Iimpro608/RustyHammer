@@ -67,6 +67,95 @@ pub struct Preset {
     pub spacing: f32,
     pub scale: [f32; 2],
     pub lean: bool,
+    /// Where the models came from, one line for the tile: the map, a catalogue pack, the game's own.
+    pub from: String,
+    /// The catalogue kind tag a fitting model carries, for the «show in the catalogue» button of an empty set.
+    pub kind: &'static str,
+}
+
+/// Where a set's models were found, in the order they are looked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Source {
+    Map,
+    Catalogue,
+    Stock,
+}
+
+/// What a set wants from the catalogue: a kind, names that fit and names that do not, the largest side of the
+/// model's box (no box known lets it through) and how many models.
+struct Want {
+    kind: &'static str,
+    cat: &'static str,
+    size: [f32; 2],
+    fits: fn(&str) -> bool,
+    skip: fn(&str) -> bool,
+    n: usize,
+}
+
+fn name_of(m: &str) -> &str {
+    m.rsplit('/').next().unwrap_or(m)
+}
+
+fn has(m: &str, keys: &[&str]) -> bool {
+    keys.iter().any(|k| name_of(m).contains(k))
+}
+
+const STUMP: &[&str] = &["stump", "log", "dead", "fallen"];
+/// Trees made to hang off a cliff edge stand oddly on flat ground.
+const CLIFF_TREE: &[&str] = &["cliff"];
+const BUSHY: &[&str] = &["bush", "shrub", "hedge", "fern"];
+const WET: &[&str] = &["grass", "reed", "bulrush", "fern", "weed", "cattail", "lily"];
+const HUGE: &[&str] = &["cliff", "mountain", "wall"];
+/// Lower-detail copies and grave or building stones a kind tag can still call a tree or a rock.
+const NOT_PLANT: &[&str] = &["_lod", "-lod", "lod1", "lod2", "grave", "tomb", "brick", "statue"];
+
+/// Models of this install's catalogue for a set the map has nothing for: the project's own folder first, then
+/// the installed pack with most fitting models (all from one pack, so a set keeps one look); the game's
+/// standard models come later, from `stock`. Returns the models and the pack's title.
+fn from_catalogue(c: &crate::catalog::Catalog, w: &Want) -> (Vec<String>, String) {
+    let fits: Vec<&crate::catalog::Item> = c
+        .items
+        .iter()
+        .filter(|i| i.static_prop && !i.banned && i.pack != crate::stock::PACK && natural(&i.path) && !has(&i.path, NOT_PLANT) && (w.fits)(&i.path) && !(w.skip)(&i.path))
+        .filter(|i| {
+            let d = (0..3).map(|k| i.hi[k] - i.lo[k]).fold(0.0f32, f32::max);
+            d <= 0.0 || (w.size[0]..=w.size[1]).contains(&d)
+        })
+        .filter(|i| i.cat == w.cat || c.tags_of(&i.path).iter().any(|t| t == w.kind))
+        .collect();
+    let mut packs: BTreeMap<&str, usize> = BTreeMap::new();
+    for i in &fits {
+        *packs.entry(i.pack.as_str()).or_default() += 1;
+    }
+    let pick = if packs.contains_key(crate::catalog::OWN_PACK) {
+        Some(crate::catalog::OWN_PACK)
+    } else {
+        packs.iter().max_by_key(|(p, k)| (**k, std::cmp::Reverse(*p))).map(|(p, _)| *p)
+    };
+    let Some(pack) = pick else { return (Vec::new(), String::new()) };
+    let title = fits.iter().find(|i| i.pack == pack).map(|i| i.pack_title.clone()).unwrap_or_default();
+    let of = |p: &str| -> Vec<String> {
+        let mut v: Vec<String> = fits.iter().filter(|i| i.pack == p).map(|i| crate::vfs::normalize(&i.path)).collect();
+        v.sort();
+        v.dedup();
+        // spread over the pack's list rather than its first few, which tend to be variants of one model
+        let step = (v.len() / w.n.max(1)).max(1);
+        v.into_iter().step_by(step).take(w.n).collect()
+    };
+    let mut v = of(pack);
+    // a pack with one or two fitting models would give a set of clones: the next packs fill it up
+    if v.len() < w.n.min(3) {
+        let mut rest: Vec<(&str, usize)> = packs.iter().filter(|(p, _)| **p != pack).map(|(p, k)| (*p, *k)).collect();
+        rest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        for (p, _) in rest {
+            for m in of(p) {
+                if v.len() < w.n && !v.contains(&m) {
+                    v.push(m);
+                }
+            }
+        }
+    }
+    (v, title)
 }
 
 /// Brush settings, kept in UiState so the card and the input see the same values.
@@ -123,7 +212,7 @@ pub struct StrokeTally {
 #[derive(Resource, Default)]
 pub struct Presets {
     pub list: Vec<Preset>,
-    rev: Option<(Option<std::time::Instant>, u64, bool)>,
+    rev: Option<(Option<std::time::Instant>, u64, bool, Option<u64>)>,
 }
 
 pub fn add(app: &mut App) {
@@ -143,7 +232,9 @@ pub fn natural(m: &str) -> bool {
 
 fn refresh_presets(world: &mut World) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
-    let key = (world.resource::<crate::Loaded>().at, ed.revision / 200, world.contains_resource::<crate::assets::Lib>());
+    // the catalogue counts once it is read and tagged; until then a set the map lacks takes the game's own
+    let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready() && c.tag_state != crate::catalog::TagState::Running);
+    let key = (world.resource::<crate::Loaded>().at, ed.revision / 200, world.contains_resource::<crate::assets::Lib>(), cat.map(|c| c.rev));
     if world.resource::<Presets>().rev == Some(key) {
         return;
     }
@@ -167,42 +258,51 @@ fn refresh_presets(world: &mut World) {
     };
     let any = |_: &str| true;
     let none = |_: &str| false;
-    let name_has = |keys: &'static [&'static str]| move |m: &str| keys.iter().any(|k| m.rsplit('/').next().unwrap_or(m).contains(k));
-    let stump = name_has(&["stump", "log", "dead", "fallen"]);
-    let bushy = name_has(&["bush", "shrub", "hedge", "fern"]);
-    let wet = name_has(&["grass", "reed", "bulrush", "fern", "weed", "cattail", "lily"]);
-    let huge = name_has(&["cliff", "mountain", "wall"]);
-    let trees = top(Layer::Trees, &any, &stump, 5);
-    let mut edge = top(Layer::Trees, &any, &stump, 2);
-    let bushes = {
-        let b = top(Layer::Plants, &bushy, &none, 4);
-        if b.is_empty() { top(Layer::Plants, &any, &wet, 4) } else { b }
-    };
-    edge.extend(bushes.iter().take(3).cloned());
-    let rocks = top(Layer::Rocks, &any, &huge, 4);
-    let grass = top(Layer::Plants, &wet, &none, 4);
-    // a map with none of its own (a new one) takes the game's standard plants, the ones the content really has
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
     let stock = |list: &[&str]| -> Vec<String> { list.iter().filter(|m| vfs.as_ref().is_some_and(|v| v.exists(m))).map(|m| m.to_string()).collect() };
-    let or_stock = |own: Vec<String>, list: &[&str]| if own.is_empty() { (stock(list), true) } else { (own, false) };
-    let (trees, t_stock) = or_stock(trees, crate::stock::FOREST);
-    let (edge, e_stock) = if edge.is_empty() {
-        let mut e = stock(&crate::stock::FOREST[..2]);
-        e.extend(stock(crate::stock::BUSHES).into_iter().take(3));
-        (e, true)
-    } else {
-        (edge, false)
+    // the map's own models, else this install's catalogue (the owner's packs), else the game's standard ones
+    let resolve = |own: Vec<String>, w: &Want, std: &[&str]| -> (Vec<String>, Source, String) {
+        if !own.is_empty() {
+            return (own, Source::Map, String::new());
+        }
+        if let Some(c) = cat {
+            let (v, pack) = from_catalogue(c, w);
+            if !v.is_empty() {
+                return (v, Source::Catalogue, pack);
+            }
+        }
+        (stock(std), Source::Stock, String::new())
     };
-    let (bushes, b_stock) = or_stock(bushes, crate::stock::BUSHES);
-    let (rocks, r_stock) = or_stock(rocks, crate::stock::ROCKS);
-    let (grass, g_stock) = or_stock(grass, crate::stock::GRASS);
-    let hint = |own: &'static str, std: &'static str, is_stock: bool| if is_stock { std } else { own };
+    let tree_want = Want { kind: "kind_tree", cat: "tree", size: [200.0, 3000.0], fits: |_| true, skip: |m| has(m, STUMP) || has(m, CLIFF_TREE), n: 5 };
+    let (trees, t_src, t_pack) = resolve(top(Layer::Trees, &any, &|m: &str| has(m, STUMP), 5), &tree_want, crate::stock::FOREST);
+    let (bushes, b_src, b_pack) = {
+        let b = top(Layer::Plants, &|m: &str| has(m, BUSHY), &none, 4);
+        let b = if b.is_empty() { top(Layer::Plants, &any, &|m: &str| has(m, WET), 4) } else { b };
+        let r = resolve(b, &Want { kind: "kind_plant", cat: "plant", size: [24.0, 300.0], fits: |m| has(m, BUSHY), skip: |_| false, n: 4 }, crate::stock::BUSHES);
+        if r.1 == Source::Stock && r.0.is_empty() {
+            resolve(Vec::new(), &Want { kind: "kind_plant", cat: "plant", size: [24.0, 300.0], fits: |_| true, skip: |m| has(m, WET), n: 4 }, crate::stock::BUSHES)
+        } else {
+            r
+        }
+    };
+    let mut edge: Vec<String> = trees.iter().take(2).cloned().collect();
+    edge.extend(bushes.iter().take(3).cloned());
+    let (rocks, r_src, r_pack) = resolve(top(Layer::Rocks, &any, &|m: &str| has(m, HUGE), 4), &Want { kind: "kind_rock", cat: "rock", size: [8.0, 300.0], fits: |_| true, skip: |m| has(m, HUGE), n: 4 }, crate::stock::ROCKS);
+    let (grass, g_src, g_pack) = resolve(top(Layer::Plants, &|m: &str| has(m, WET), &none, 4), &Want { kind: "kind_plant", cat: "plant", size: [4.0, 150.0], fits: |m| has(m, WET), skip: |_| false, n: 4 }, crate::stock::GRASS);
+    let from = |s: Source, pack: &str| match s {
+        Source::Map => "с этой карты".to_string(),
+        Source::Catalogue if pack.is_empty() => "из каталога".to_string(),
+        Source::Catalogue => format!("из каталога: «{pack}»"),
+        Source::Stock => "стандартные модели игры".to_string(),
+    };
+    let edge_from = if t_src == b_src && t_pack == b_pack { from(t_src, &t_pack) } else { format!("{}; кусты {}", from(t_src, &t_pack), from(b_src, &b_pack)) };
+    let hint = |own: &'static str, other: &'static str, s: Source| if s == Source::Map { own } else { other };
     let list = vec![
-        Preset { key: "forest", label: "Лес", hint: hint("Деревья, которые уже растут на карте, редко и вразнобой", "Стандартные деревья игры, редко и вразнобой: своих на карте пока нет", t_stock), models: trees, density: 0.05, spacing: 190.0, scale: [0.85, 1.25], lean: false },
-        Preset { key: "edge", label: "Опушка", hint: hint("Пара видов деревьев вперемешку с кустами", "Стандартные деревья и кусты игры вперемешку", e_stock), models: edge, density: 0.09, spacing: 130.0, scale: [0.8, 1.2], lean: false },
-        Preset { key: "bushes", label: "Кусты", hint: hint("Кусты и папоротник", "Стандартные кусты и папоротник игры", b_stock), models: bushes, density: 0.22, spacing: 70.0, scale: [0.7, 1.3], lean: true },
-        Preset { key: "rocks", label: "Камни", hint: hint("Камни и валуны, без скал", "Стандартные камни и валуны игры", r_stock), models: rocks, density: 0.1, spacing: 90.0, scale: [0.6, 1.4], lean: true },
-        Preset { key: "wet", label: "Трава у воды", hint: hint("Трава, камыш и папоротник густо", "Стандартные трава, камыш и папоротник игры", g_stock), models: grass, density: 0.6, spacing: 36.0, scale: [0.8, 1.3], lean: true },
+        Preset { key: "forest", label: "Лес", hint: hint("Деревья, которые уже растут на карте, редко и вразнобой", "Деревья редко и вразнобой: своих на карте пока нет", t_src), models: trees, density: 0.05, spacing: 190.0, scale: [0.85, 1.25], lean: false, from: from(t_src, &t_pack), kind: "kind_tree" },
+        Preset { key: "edge", label: "Опушка", hint: "Пара видов деревьев вперемешку с кустами", models: edge, density: 0.09, spacing: 130.0, scale: [0.8, 1.2], lean: false, from: edge_from, kind: "kind_tree" },
+        Preset { key: "bushes", label: "Кусты", hint: "Кусты и папоротник", models: bushes, density: 0.22, spacing: 70.0, scale: [0.7, 1.3], lean: true, from: from(b_src, &b_pack), kind: "kind_plant" },
+        Preset { key: "rocks", label: "Камни", hint: "Камни и валуны, без скал", models: rocks, density: 0.1, spacing: 90.0, scale: [0.6, 1.4], lean: true, from: from(r_src, &r_pack), kind: "kind_rock" },
+        Preset { key: "wet", label: "Трава у воды", hint: "Трава, камыш и папоротник густо", models: grass, density: 0.6, spacing: 36.0, scale: [0.8, 1.3], lean: true, from: from(g_src, &g_pack), kind: "kind_plant" },
     ];
     let mut p = world.resource_mut::<Presets>();
     p.list = list;
@@ -473,7 +573,7 @@ pub fn erase(world: &mut World, center: [f32; 3], radius: f32, models: &[String]
 pub fn status(world: &World) -> Value {
     let t = world.resource::<StrokeTally>();
     let have = world.get_resource::<Editor>().map(static_count).unwrap_or(0);
-    let presets: Vec<Value> = world.resource::<Presets>().list.iter().map(|p| json!({"key": p.key, "label": p.label, "models": p.models})).collect();
+    let presets: Vec<Value> = world.resource::<Presets>().list.iter().map(|p| json!({"key": p.key, "label": p.label, "models": p.models, "from": p.from})).collect();
     let brush = world.get_resource::<crate::ui::UiState>().map(|u| {
         let b = &u.foliage;
         json!({"on": u.tool == crate::ui::Tool::Foliage, "models": b.models, "radius": b.radius, "density": b.density, "spacing": b.spacing,

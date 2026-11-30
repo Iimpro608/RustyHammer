@@ -203,6 +203,8 @@ pub struct UiState {
     pub block: Option<Vec3>,
     /// What «Блок» draws: the shape, a cylinder's sides and the height.
     pub block_shape: &'static str,
+    /// The shape the drag makes now: a wedge rises the way the drag goes.
+    pub block_shape_now: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
     /// What the brush card showed this frame, for the `ui` command.
@@ -317,6 +319,7 @@ impl UiState {
             measure: (None, None),
             block: None,
             block_shape: "block",
+            block_shape_now: "block",
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
             block_seen: false,
@@ -979,14 +982,18 @@ struct HoverKey {
     brush_tool: bool,
 }
 
-/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): the base snapped
-/// outward to the grid, the bottom at the lower of the two ground heights. None for a base under one cell.
+/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): each side on the
+/// nearest grid line, so a drag from one line to the next is one cell and not three; a side that would
+/// close the base goes outward instead. The bottom at the lower of the two ground heights. None for a base
+/// under one cell.
 pub fn block_corners(a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<([f64; 3], [f64; 3])> {
     let (sa, sb) = (to_source(a), to_source(b));
     let g = grid.max(1.0) as f64;
-    let lo = |k: usize| ((sa[k].min(sb[k]) as f64) / g).floor() * g;
-    let hi = |k: usize| ((sa[k].max(sb[k]) as f64) / g).ceil() * g;
-    let (x0, x1, y0, y1) = (lo(0), hi(0), lo(1), hi(1));
+    let side = |k: usize| {
+        let (m, n) = ((sa[k].min(sb[k]) as f64) / g, (sa[k].max(sb[k]) as f64) / g);
+        if n.round() > m.round() { (m.round() * g, n.round() * g) } else { (m.floor() * g, n.ceil() * g) }
+    };
+    let ((x0, x1), (y0, y1)) = (side(0), side(1));
     if x1 - x0 < g || y1 - y0 < g {
         return None;
     }
@@ -1002,7 +1009,7 @@ fn stick_reach(grid: f32) -> f64 {
 
 /// The block of a drag from `a` to `b` with its sides laid on the faces of neighbouring brushes where
 /// they come within reach, so a beginner's block meets a wall flush instead of a grid step off. The
-/// rest goes outward by the grid as [`block_corners`]. Returns the box and which of −x, +x, −y, +y stuck.
+/// rest goes to the grid as [`block_corners`]. Returns the box and which of −x, +x, −y, +y stuck.
 fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<(([f64; 3], [f64; 3]), [bool; 4])> {
     let (mut lo, mut hi) = block_corners(a, b, grid, height)?;
     let (sa, sb) = (to_source(a), to_source(b));
@@ -1054,9 +1061,24 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     // what is lower under the rest of it, as a roof over a room does
     let start = [sa[0] as f64, sa[1] as f64, sa[2] as f64];
     // (the top itself: a start on a brush's side meets nothing just under it, or meets it at once)
-    if brushes.ray([start[0], start[1], start[2] + 2.0], [0.0, 0.0, -1.0], &none, false).is_some_and(|h| (1.0..=3.0).contains(&h.1)) {
+    if let Some((on, _)) = brushes.ray([start[0], start[1], start[2] + 2.0], [0.0, 0.0, -1.0], &none, false).filter(|h| (1.0..=3.0).contains(&h.1)) {
+        // on a sloped top (a chimney on a roof) the bottom goes to where that top is lowest under the block,
+        // so no gap shows on the downhill side; what is under the block beyond that brush does not count
+        let top = brushes.info.get(&on).map_or(start[2], |i| i.geo.hi[2]) + 2.0;
+        let mut z = start[2];
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let x = lo[0] + (hi[0] - lo[0]) * i as f64 / 4.0;
+                let y = lo[1] + (hi[1] - lo[1]) * j as f64 / 4.0;
+                if let Some((id, t)) = brushes.ray([x, y, top], [0.0, 0.0, -1.0], &none, false) {
+                    if id == on {
+                        z = z.min(top - t);
+                    }
+                }
+            }
+        }
         let h = hi[2] - lo[2];
-        lo[2] = start[2].round();
+        lo[2] = z.floor();
         hi[2] = lo[2] + h;
         return Some(((lo, hi), stuck));
     }
@@ -1088,6 +1110,21 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
 const BLOCK_MIN_PITCH: f32 = 30.0;
 const BLOCK_PITCH: f32 = 55.0;
 
+/// A wedge rises the way the drag went, along the axis it went further.
+fn shape_along(shape: &'static str, a: Vec3, b: Vec3) -> &'static str {
+    if shape != "wedge" {
+        return shape;
+    }
+    let (sa, sb) = (to_source(a), to_source(b));
+    let (dx, dy) = (sb[0] - sa[0], sb[1] - sa[1]);
+    match (dx.abs() > dy.abs(), dx > 0.0, dy >= 0.0) {
+        (true, true, _) => "wedge+x",
+        (true, false, _) => "wedge-x",
+        (false, _, true) => "wedge",
+        (false, _, false) => "wedge-y",
+    }
+}
+
 /// Where a block drag starts, and whether on a brush. On a brush's top it starts there; a press on a
 /// brush's side goes through it to the level that brush stands on, as a wall in front hides the floor
 /// behind it where the next wall begins.
@@ -1105,7 +1142,11 @@ fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> 
     if n.y.abs() >= 0.3 {
         return (Some(p), true);
     }
-    let Some(base) = b.info.get(&id).map(|i| i.geo.lo[2] as f32) else { return (Some(p), true) };
+    let Some((base, top)) = b.info.get(&id).map(|i| (i.geo.lo[2] as f32, i.geo.hi[2] as f32)) else { return (Some(p), true) };
+    // the side of something low, a floor's edge: the pointer is on the ground by it, not behind it
+    if top - base < 32.0 {
+        return (Some(p), false);
+    }
     let dy = r.direction.y;
     let s = (base - r.origin.y) / dy;
     if dy < -1e-3 && s > 0.0 {
@@ -1446,9 +1487,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 _ => None,
             };
             {
+                let end = far.or(hit.map(|h| h.0));
                 let mut u = world.resource_mut::<UiState>();
                 u.block_box = shaped.map(|s| s.0);
                 u.block_stuck = shaped.map_or([false; 4], |s| s.1);
+                u.block_shape_now = match (start, end) {
+                    (Some(a), Some(b)) => shape_along(u.block_shape, a, b),
+                    _ => u.block_shape,
+                };
             }
             if buttons.just_released(MouseButton::Left) {
                 let start = world.resource_mut::<UiState>().block.take();
@@ -1458,7 +1504,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
                 let (shape, sides, material) = {
                     let u = world.resource::<UiState>();
-                    (u.block_shape, u.block_sides, u.block_material.clone())
+                    (u.block_shape_now, u.block_sides, u.block_material.clone())
                 };
                 let Some(((lo, hi), _)) = shaped else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
@@ -1549,7 +1595,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     click_pick(world, p1, r, shift);
                 } else if tool == Tool::Select {
                     let ids = box_pick(world, p0, p1);
-                    world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
+                    let blocks = frame_blocks(world, p0, p1);
+                    if !ids.is_empty() || blocks.is_empty() {
+                        world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
+                    }
+                    if !blocks.is_empty() {
+                        world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(blocks), add: shift, ..Default::default() }));
+                    }
                 }
             }
         }
@@ -1614,6 +1666,30 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
     };
     drop(u);
     world.resource_mut::<Actions>().push(select_one(id, false));
+}
+
+/// Brushes lying wholly inside the screen rectangle, as a frame in Hammer takes them; the ground and
+/// brushes as big as the map are left out, so a frame over a house takes the house and not the land.
+fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
+    let Ok((cam, gt)) = q.single(world) else { return vec![] };
+    let (cam, gt) = (cam.clone(), *gt);
+    let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return vec![] };
+    let mut out: Vec<u64> = brushes
+        .info
+        .iter()
+        .filter(|(id, i)| !i.geo.disp && !i.geo.tools && !i.huge() && brushes.pickable(**id))
+        .filter(|(_, i)| {
+            (0..8).all(|c| {
+                let p = [0, 1, 2].map(|k| if c >> k & 1 == 1 { i.geo.hi[k] } else { i.geo.lo[k] });
+                cam.world_to_viewport(&gt, Vec3::from(scene::to_bevy(p))).is_ok_and(|s| s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y)
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    out.truncate(MAX_SEL_BOXES);
+    out
 }
 
 /// Visible point entities whose origin projects inside the screen rectangle and is not behind
@@ -1944,7 +2020,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             match ui.block_box {
                 Some((lo, hi)) => {
                     // the shape's own outline: its corners joined where they share two faces
-                    let pts = crate::reshape::shape_points(ui.block_shape, lo, hi, ui.block_sides).unwrap_or_default();
+                    let pts = crate::reshape::shape_points(ui.block_shape_now, lo, hi, ui.block_sides).unwrap_or_default();
                     let at = |p: [f64; 3]| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
                     for (i, j) in crate::reshape::point_edges(&pts) {
                         gizmos.line(at(pts[i]), at(pts[j]), c);

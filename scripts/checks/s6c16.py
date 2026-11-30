@@ -1,6 +1,6 @@
 """Stage 6c, the card of a drawn block in plain words and a hollow that shows, through real input on a new map:
 in «Простой» the card of the selected result says «Блок» and «деталь» (the class only in «Полный»), and the
-material by its Russian name; «Сделать полым» draws the emptiness through the walls for a moment and the
+material by its Russian name, so does the label under the pointer; «Сделать полым» draws the emptiness through the walls for a moment and the
 card says the inside is empty. Low side shots during the flash.
 usage: s6c16.py [scale]"""
 import os, sys, time
@@ -66,6 +66,11 @@ try:
     e.settle(8)
     c = card(e)
     check(c.get('title') == 'Блок' and c.get('kinds') == ['деталь'], f'«Простой»: the card says «Блок», «деталь»: {c}')
+    m = px(e, (0, 0, 64))[0]
+    e.inp({'move': m}, {'wait': 6}, frames=6)
+    e.settle(6)
+    s = (e.ui().get('surface') or {}).get('text')
+    check(s == 'Блок · камень', f'the label under the pointer names the material plainly: {s}')
     print(e.shot('card_simple'))
 
     # the class name is for «Полный»

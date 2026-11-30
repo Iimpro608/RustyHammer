@@ -860,6 +860,8 @@ pub enum ToolReq {
     Foliage,
     Block,
     Vertex,
+    /// «Вершины» for a slope: only the top edges, and they go up and down.
+    Slope,
     Clip,
 }
 
@@ -2367,6 +2369,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "foliage" => Some(ToolReq::Foliage),
                 "block" => Some(ToolReq::Block),
                 "vertex" => Some(ToolReq::Vertex),
+                "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 _ => None,
             };

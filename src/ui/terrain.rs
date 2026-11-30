@@ -65,8 +65,9 @@ pub struct SurfaceHover {
     key: Option<(Vec2, Vec3, u64, u64)>,
 }
 
+/// A material by its plain name («камень»); the file name is for the material window.
 fn short(material: &str) -> String {
-    material.rsplit('/').next().unwrap_or(material).to_ascii_lowercase()
+    crate::paint::name_of(material)
 }
 
 /// What a Bevy-space ray meets first among terrain, water and brushes; entities are not looked at.

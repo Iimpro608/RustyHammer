@@ -538,6 +538,20 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
     let editing = b.kind == Kind::Edit;
     let view = b.view_kind();
     let (has_found, under) = b.sel.as_ref().map(|s| (s.has_found, s.under)).unwrap_or((false, false));
+    if let (false, true, Some((_, d))) = (editing, matches!(view, Kind::House | Kind::Room | Kind::Tower), &b.steep) {
+        let m = format!("{:.1}", d / crate::build::UNITS_PER_M).replace('.', ",");
+        ui.add_space(8.0);
+        frame.show(ui, |ui| {
+            theme::section(ui, "Склон");
+            ui.label(theme::dim(format!("земля здесь падает на {m} м: снизу встанет высокий цоколь, к двери понадобится лестница")));
+            let label = if view == Kind::House { "Выровнять площадку под дом" } else { "Выровнять площадку" };
+            let r = ui.button(label).on_hover_text("Срезает склон сверху и подсыпает снизу, пока под постройкой не станет ровно. Ctrl+Z возвращает землю");
+            theme::mark(ui.ctx(), "build:level_site", r.rect);
+            if r.clicked() {
+                b.level_site = true;
+            }
+        });
+    }
     ui.add_space(8.0);
     if !editing {
     frame.show(ui, |ui| {
@@ -564,7 +578,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                     b.level = b.level.map(|z| z - b.height);
                     b.draw = None;
                 }
-                let ground = ui.button("По земле");
+                let ground = ui.button("На землю");
                 theme::mark(ui.ctx(), "build:level_ground", ground.rect);
                 if ground.clicked() {
                     b.level = None;
@@ -629,13 +643,35 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
 }
 
 /// The hint and the length next to the cursor, over the 3D view.
-pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, b: Res<BuildUi>) {
-    if u.tool != super::Tool::Build || u.over_ui {
+pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut b: ResMut<BuildUi>) {
+    if u.tool != super::Tool::Build {
+        return;
+    }
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    let zoom = u.zoom.max(0.1);
+    // a working level left on sends every new part up into the air away from the ground: it stays in sight
+    // in the corner of the view, with the way back down one click away
+    if let (Some(z), Some(v)) = (b.level, u.view_rect) {
+        let m = format!("{:.1}", z / crate::build::UNITS_PER_M).replace('.', ",");
+        let at = egui::pos2(v.left() / zoom + 12.0, v.bottom() / zoom - 52.0);
+        egui::Area::new(egui::Id::new("build_level_chip")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+            egui::Frame::new().fill(egui::Color32::from_black_alpha(190)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(format!("этаж на высоте {m} м")).color(theme::TEXT));
+                    let r = ui.button("На землю").on_hover_text("Новые стены и комнаты снова встают на землю");
+                    theme::mark(ui.ctx(), "build:level_chip_ground", r.rect);
+                    if r.clicked() {
+                        b.level = None;
+                        b.draw = None;
+                    }
+                });
+            });
+        });
+    }
+    if u.over_ui {
         return;
     }
     let Some(px) = b.cursor_px else { return };
-    let Ok(ctx) = contexts.ctx_mut() else { return };
-    let zoom = u.zoom.max(0.1);
     let at = egui::pos2(px.x / zoom + 18.0, px.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("build_hint")));
     let mut lines: Vec<(String, egui::Color32, f32)> = Vec::new();

@@ -14,7 +14,8 @@ nmlib.W = W = SB + '/sbassets/nms'
 nmlib.SHOTS = W + '/shots'
 nmlib.MAPS = W + '/maps'
 nmlib.EXE = W + '/bin/wfasr.exe'
-for d in (W + '/maps', W + '/lad', W + '/out'):
+# a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
+for d in (W + '/maps', W + '/lad', W + '/out', W + '/autosave'):
     shutil.rmtree(d, ignore_errors=True)
 for f in ('settings.json', 'prefs.json'):
     if os.path.exists(f'{W}/{f}'):

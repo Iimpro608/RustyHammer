@@ -241,7 +241,7 @@ fn counts_line(e: &recent::Entry) -> String {
         parts.push(format!("{} {}", time::count(e.points), time::plural(e.points, "объект", "объекта", "объектов")));
     }
     if e.brushes > 0 {
-        parts.push(format!("{} {}", time::count(e.brushes), time::plural(e.brushes, "браш", "браша", "брашей")));
+        parts.push(format!("{} {}", time::count(e.brushes), time::plural(e.brushes, "блок", "блока", "блоков")));
     }
     if e.bytes > 0 {
         parts.push(time::size(e.bytes));

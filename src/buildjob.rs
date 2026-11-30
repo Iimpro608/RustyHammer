@@ -846,7 +846,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         }
         if let Some(a) = &st.area {
             ui.label(theme::faint(format!(
-                "В области брашей {}, вещей {}",
+                "В области блоков {}, вещей {}",
                 a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
                 a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
             )));
@@ -905,7 +905,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                     }
                 }
                 if let Some(id) = e.get("brush").and_then(|x| x.as_u64()) {
-                    if ui.button(format!("Выбрать браш {id}")).clicked() {
+                    if ui.button(format!("Выбрать блок {id}")).clicked() {
                         jumps.push(json!({"cmd": "brush", "op": "select", "ids": [id]}));
                         if let Some(c) = ed.and_then(|e| e.doc.solid(id)).map(crate::limits::solid_stats).map(|s| s.2) {
                             jumps.push(json!({"cmd": "camera", "pos": [c[0], c[1] - 256.0, c[2] + 160.0]}));

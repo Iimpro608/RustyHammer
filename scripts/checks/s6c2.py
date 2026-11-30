@@ -53,7 +53,7 @@ try:
     print('top:', s0, '->', s1, hist[-1] if hist else None)
     grow = s1[2] - s0[2]
     check(grow > 0 and abs(grow / 16 - round(grow / 16)) < 1e-6 and s1[:2] == s0[:2] and abs(lo1[2] - lo0[2]) < 1e-6, f'the top went up by grid steps, nothing else moved: {s0} -> {s1}')
-    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Грань браша', f'one undo step «Грань браша»: {hist[-1:]}')
+    check(len(hist) == n0 + 1 and hist[-1].get('label') == 'Грань блока', f'one undo step «Грань блока»: {hist[-1:]}')
     check(sid in (e.call(cmd='brush', op='info').get('ids') or []), 'the block stays selected')
 
     # a side grip outward

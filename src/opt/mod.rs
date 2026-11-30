@@ -46,7 +46,7 @@ impl Measure {
         match self {
             Measure::Seams => "Швы",
             Measure::Faces => "Грани",
-            Measure::Brushes => "Браши",
+            Measure::Brushes => "Блоки",
             Measure::Planes => "Плоскости",
         }
     }
@@ -56,7 +56,7 @@ impl Measure {
         let w = match self {
             Measure::Seams => crate::names::plural(n, "шов", "шва", "швов"),
             Measure::Faces => crate::names::plural(n, "грань", "грани", "граней"),
-            Measure::Brushes => crate::names::plural(n, "браш", "браша", "брашей"),
+            Measure::Brushes => crate::names::plural(n, "блок", "блока", "блоков"),
             Measure::Planes => crate::names::plural(n, "плоскость", "плоскости", "плоскостей"),
         };
         format!("{} {w}", fmt_n(v))
@@ -68,10 +68,10 @@ impl Measure {
     }
     fn what(self) -> &'static str {
         match self {
-            Measure::Seams => "Где угол одного браша касается ребра другого, компилятор латает щель: всю грань режет на треугольники. Чем больше таких касаний на грани, тем дороже. Предел — 65 536; сверх него в игре видны щели.",
+            Measure::Seams => "Где угол одного блока касается ребра другого, компилятор латает щель: всю грань режет на треугольники. Чем больше таких касаний на грани, тем дороже. Предел — 65 536; сверх него в игре видны щели.",
             Measure::Faces => "Видимые грани после резки. Каждая грань — отдельный кусок освещения и отрисовки.",
-            Measure::Brushes => "Браши документа. Мировые (не func_detail) ещё и режут дерево видимости.",
-            Measure::Planes => "Разные плоскости сторон. Косые и повёрнутые браши дают новые.",
+            Measure::Brushes => "Блоки документа. Мировые (не func_detail) ещё и режут дерево видимости.",
+            Measure::Planes => "Разные плоскости сторон. Косые и повёрнутые блоки дают новые.",
         }
     }
     fn of(self, p: &Piece) -> f64 {
@@ -329,7 +329,7 @@ fn finish(world: &mut World) {
     match r {
         Ok(rep) => {
             crate::wlog!(
-                "что тяжёлое: {} граней, швы {} (без граней {}), прослежено до брашей {:.0}, кусков {}, за {:.1} с",
+                "что тяжёлое: {} граней, швы {} (без граней {}), прослежено до блоков {:.0}, кусков {}, за {:.1} с",
                 rep.faces,
                 rep.tj_lump,
                 rep.tj_orphan,
@@ -409,15 +409,15 @@ fn title(p: &Piece) -> String {
             words.push(w);
         }
     }
-    let what = if words.is_empty() { "служебные браши".to_string() } else { words.join(", ") };
+    let what = if words.is_empty() { "служебные блоки".to_string() } else { words.join(", ") };
     let head = if p.kind == "area" {
         "Часть большого"
     } else if p.world * 2 > p.cost.brushes {
-        "Мировые браши"
+        "Мировые блоки"
     } else if p.cost.brushes >= 8 {
         "Постройка"
     } else {
-        "Браши"
+        "Блоки"
     };
     format!("{head}: {what}")
 }
@@ -433,7 +433,7 @@ fn sub(p: &Piece, places: &[(String, [f32; 2])]) -> String {
         Some((n, d)) if d < 6000.0 => format!("у «{n}», {} м", (d * 0.01905).round()),
         _ => format!("x {} y {}", fmt_n(c[0]), fmt_n(c[1])),
     };
-    let mut s = format!("{} · {place}", crate::names::count(p.cost.brushes, "браш", "браша", "брашей"));
+    let mut s = format!("{} · {place}", crate::names::count(p.cost.brushes, "блок", "блока", "блоков"));
     if p.same > 0 {
         s += &format!(" · ещё {} таких же", p.same);
     }
@@ -577,12 +577,12 @@ fn run_fix(world: &mut World) {
         }
         Some(FixCmd::Apply) if f.checking().is_none() => match fix::ready(&f, world.resource::<Editor>().revision).and_then(|_| fix::apply(world, &f.ids)) {
             Ok(n) => {
-                crate::wlog!("отдельной моделью: {n} брашей");
+                crate::wlog!("отдельной моделью: {n} блоков");
                 let mut st = world.resource_mut::<OptState>();
                 st.done.push(f.piece);
                 st.note = Some(format!(
                     "Сделано: {} теперь отдельная модель. Отменить — Ctrl+Z. Новые цифры будут после сборки.",
-                    crate::names::count(n, "браш", "браша", "брашей")
+                    crate::names::count(n, "блок", "блока", "блоков")
                 ));
                 keep = false;
             }
@@ -1081,7 +1081,7 @@ pub fn verdict_text(rep: &Report) -> String {
         if m == Measure::Seams && p.world < p.solids.len() {
             s += " Кнопка «Облегчить» в его строке уберёт эти швы из предела.";
         } else if p.world * 2 > p.cost.brushes {
-            s += " Это мировые браши: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.";
+            s += " Это мировые блоки: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.";
         }
     }
     s
@@ -1161,7 +1161,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
         });
         ui.label(
             egui::RichText::new(
-                "Эти браши станут отдельной моделью из брашей. Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
+                "Эти блоки станут отдельной моделью из блоков. Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
                  Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Применить можно только после проверки сборкой.",
             )
             .size(12.5)
@@ -1173,7 +1173,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
             _ => format!("примерно −{} швов", fmt_n(f.est)),
         };
         ui.label(egui::RichText::new(format!("{seams}; +1 сущность; возможны тонкие искры на стыках внутри постройки — посмотрите в игре")).size(13.5).color(theme::ACCENT));
-        ui.label(theme::faint(format!("Переедет {}", crate::names::count(f.ids.len(), "браш", "браша", "брашей"))));
+        ui.label(theme::faint(format!("Переедет {}", crate::names::count(f.ids.len(), "блок", "блока", "блоков"))));
         let ready = fix::ready(f, rev);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1259,7 +1259,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
         ui.horizontal(|ui| {
-            for (on, name, code) in [(false, "Браши и швы", "brushes"), (true, "Модели", "models")] {
+            for (on, name, code) in [(false, "Блоки и швы", "brushes"), (true, "Модели", "models")] {
                 let r = ui.add(egui::Button::new(egui::RichText::new(name).size(14.5)).selected(st.models == on).min_size(egui::vec2(140.0, 32.0)));
                 theme::mark(ui.ctx(), format!("opt:part:{code}"), r.rect);
                 if r.clicked() {
@@ -1443,7 +1443,7 @@ pub struct OptReq {
     pub top: Option<usize>,
     #[serde(default)]
     pub heat: Option<bool>,
-    /// Switch to «Модели» (true) or «Браши и швы».
+    /// Switch to «Модели» (true) or «Блоки и швы».
     #[serde(default)]
     pub models: Option<bool>,
 }

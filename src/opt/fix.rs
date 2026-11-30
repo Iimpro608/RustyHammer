@@ -37,7 +37,7 @@ pub const SHOWN: [(&str, &str); 6] = [
     ("vertexes", "Вершины"),
     ("models", "Отдельные модели"),
     ("entities", "Сущности"),
-    ("brushes", "Браши"),
+    ("brushes", "Блоки"),
 ];
 
 #[derive(Clone, Debug)]
@@ -122,7 +122,7 @@ pub fn verdict(c: &Checked) -> (Vec<String>, Option<String>) {
     // The GMod engine takes 4096 brush models, but tools and addons built for the SDK's 1024 still meet these maps.
     if let Some(&m) = c.after.get("models") {
         if m >= MODELS_SAFE * NEAR {
-            refuse.get_or_insert(format!("браш-моделей станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
+            refuse.get_or_insert(format!("блок-моделей станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
         }
     }
     for d in crate::limits::DEFS {
@@ -159,9 +159,9 @@ pub fn to_model(doc: &mut Doc, ids: &[u64]) -> Result<Vec<(u64, Option<String>, 
     let mut out = Vec::with_capacity(ids.len() * 2);
     let mut made: HashMap<u64, (u64, Vec<(String, String)>, String)> = HashMap::new();
     for &id in ids {
-        let own = doc.solid_owner(id).cloned().ok_or_else(|| format!("браш {id} уже убран"))?;
-        let src = own.entity().ok_or_else(|| format!("браш {id} мировой"))?;
-        let text = doc.solid(id).ok_or_else(|| format!("браш {id} уже убран"))?.to_string();
+        let own = doc.solid_owner(id).cloned().ok_or_else(|| format!("блок {id} уже убран"))?;
+        let src = own.entity().ok_or_else(|| format!("блок {id} мировой"))?;
+        let text = doc.solid(id).ok_or_else(|| format!("блок {id} уже убран"))?.to_string();
         if !made.contains_key(&src) {
             let mut kv: Vec<(String, String)> = doc.owner_kv(&own).unwrap_or_default().into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("id") && !k.eq_ignore_ascii_case("classname")).collect();
             kv.insert(0, ("classname".into(), "func_brush".into()));

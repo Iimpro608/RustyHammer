@@ -78,7 +78,7 @@ try:
     e.inp({'move': [r[0] + (r[2] - r[0]) * 0.75, (r[1] + r[3]) / 2]}, {'wait': 3}, {'click': 'left'}, frames=10)
     e.settle(8)
     c = card(e)
-    check(c.get('title') == 'Браш' and c.get('kinds') == ['func_detail'], f'«Полный»: «Браш», func_detail: {c}')
+    check(c.get('title') == 'Блок' and c.get('kinds') == ['func_detail'], f'«Полный»: «Блок», func_detail: {c}')
     print(e.shot('card_full'))
     e.inp({'move': [r[0] + (r[2] - r[0]) * 0.25, (r[1] + r[3]) / 2]}, {'wait': 3}, {'click': 'left'}, frames=10)
     e.settle(8)

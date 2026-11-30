@@ -31,7 +31,7 @@ try:
     e.call(cmd='tool', name='move')
     e.settle(10)
 
-    # 3D: Ctrl+click on a wall with «Браши мира» off picks nothing; on again, it picks the structure
+    # 3D: Ctrl+click on a wall with «Блоки мира» off picks nothing; on again, it picks the structure
     e.call(cmd='layers', hide=['brushes'])
     e.settle(6)
     e.call(cmd='brush', op='clear')

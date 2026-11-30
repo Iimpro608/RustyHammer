@@ -56,7 +56,7 @@
     {
       "say": "«Блок» за «…», на карточке «Цилиндр»: протяните круглую башню на каждом углу стены.",
       "point": ["block:shape:cylinder", "tool:Блок", "group:more:build"],
-      "done": { "label": "Новый браш: цилиндр", "n": 2 },
+      "done": { "label": "Новый блок: цилиндр", "n": 2 },
       "show": [{ "cmd": "brush", "op": "box", "shape": "cylinder", "ground": true, "lo": [-300, -300, -16], "hi": [-180, -180, 320] }, { "cmd": "brush", "op": "box", "shape": "cylinder", "ground": true, "lo": [180, -300, -16], "hi": [300, -180, 320] }]
     },
     {

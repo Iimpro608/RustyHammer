@@ -474,7 +474,7 @@ pub struct SolidGeo {
     pub disp: bool,
     /// Every side a tool texture (clips, nodraw, skybox): not drawn, not pickable.
     pub tools: bool,
-    /// Some side is water: the brush belongs to the «Вода» layer, not «Браши мира».
+    /// Some side is water: the brush belongs to the «Вода» layer, not «Блоки мира».
     pub water: bool,
 }
 
@@ -573,7 +573,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let vmf = VmfFile::parse(&text).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
     st.vmf_parse_s = t.elapsed().as_secs_f32();
     st.entities = vmf.entities.len();
-    log(p, format!("VMF: {} сущностей, {} брашей мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
+    log(p, format!("VMF: {} сущностей, {} блоков мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
 
     let vfs = match vfs {
         Some(v) => v,
@@ -649,7 +649,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     }
 
     // brushes and displacements, merged per material and 4096-unit cell
-    set_stage(p, "Браши и дисплейсменты", solids.len());
+    set_stage(p, "Блоки и дисплейсменты", solids.len());
     let t = Instant::now();
     let mat_size = |name: &str| -> (u32, u32) {
         batch
@@ -743,7 +743,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let world_bvh = Arc::new(Bvh::new(world_tris));
     let water_bvh = Arc::new(Bvh::new(water_tris));
     st.brushes_s = t.elapsed().as_secs_f32();
-    log(p, format!("Браши: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
+    log(p, format!("Блоки: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
 
     let spawn = spawn.map(|(o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
     st.total_s = t0.elapsed().as_secs_f32();

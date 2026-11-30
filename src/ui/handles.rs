@@ -1065,8 +1065,9 @@ fn end(world: &mut World, commit: bool) {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
+            let mut notice = None;
             if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
-                surface_snap(world, &mut out);
+                notice = surface_snap(world, &mut out);
             }
             if d.copy {
                 // the originals go back; copies stand where the drag ended
@@ -1077,7 +1078,7 @@ fn end(world: &mut World, commit: bool) {
                 }
                 world.resource_mut::<Actions>().push(Action::CopyTo { items: out });
             } else {
-                world.resource_mut::<Actions>().push(Action::Transform { items: out });
+                world.resource_mut::<Actions>().push(Action::Transform { items: out, notice });
             }
         }
     }

@@ -475,7 +475,7 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
             let level = r.level.ok_or("level")?;
             let (snap, grid) = {
                 let v = world.resource::<ViewState>();
-                (v.snap, v.grid.max(1.0) as f64)
+                (v.snap, v.block_grid() as f64)
             };
             let st = if snap { grid } else { 1.0 };
             let q = |v: f64| (v / st).round() * st;
@@ -565,7 +565,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         // the rectangle as «create» snaps it, so the dug bank lies under the water's edge
         let st = {
             let v = world.resource::<ViewState>();
-            if v.snap { v.grid.max(1.0) as f64 } else { 1.0 }
+            if v.snap { v.block_grid() as f64 } else { 1.0 }
         };
         let q = |v: f64| (v / st).round() * st;
         let rect = [q(s[0].min(c[0])), q(s[1].min(c[1])), q(s[0].max(c[0])), q(s[1].max(c[1]))];
@@ -677,7 +677,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
     }
     let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 210.0, r.top() + 12.0));
     egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-        egui::Frame::new().fill(egui::Color32::from_rgba_unmultiplied(22, 23, 26, 240)).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+        egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(420.0);
             ui.label(egui::RichText::new("Создать воду").strong());
             ui.label(theme::dim("Протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама."));

@@ -769,7 +769,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
     let mut push: Vec<Action> = Vec::new();
     let set_ref = &*cx.settings;
     egui::Area::new(egui::Id::new("float_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
-        egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 230)).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
+        egui::Frame::new().fill(theme::OVER_VIEW).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let icons = &u.icons;
@@ -1887,7 +1887,7 @@ const TOUR_SIMPLE: &[(&str, &str, &str)] = &[
     ("view", "Осмотреться", "Зажмите правую кнопку мыши и двигайте мышью. С зажатой кнопкой W A S D — лететь, колесо — скорость."),
     ("side", "Поставить вещь", "Найдите вещь поиском или по виду и щёлкайте по земле — она встанет туда."),
     ("tools", "Двигать", "Щёлкните вещь и тяните её: она поедет по земле. Стрелки — точно по оси. Shift — по прямой, Alt — поднять."),
-    ("tools", "Повернуть и удалить", "«Повернуть» — тяните кольцо, с Ctrl шагами по 15°. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
+    ("tools", "Повернуть и удалить", "«Вращать» — тяните одно из трёх колец: повернуть, наклонить или завалить на бок; Ctrl — без шага. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
     ("more", "Остальное", "Свет, кисти, линейка и проверки — в «Ещё». Звёздочка закрепляет инструмент на панели. Ctrl+K — найти любую команду."),
 ];
 

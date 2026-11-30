@@ -45,11 +45,12 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
     let win = egui::Window::new("Настройки").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
         let h = crate::ui::theme::work_rect().height().min(ctx.content_rect().height()) - 150.0;
         ui.set_width(540.0);
-        egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
-            ui.set_width(524.0);
+        let sa = egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             head(ui, set, Icon::SetDisplay, "Экран и кадры");
             row(ui, "Скорость", |ui| {
-                ui.label(theme::dim(crate::perf::line()));
+                let r = ui.add(egui::Label::new(theme::dim(crate::perf::line())).wrap());
+                theme::mark(ui.ctx(), "settings:speed", r.rect);
             });
             row(ui, "Качество картинки", |ui| {
                 let on = s.preset_on();
@@ -200,6 +201,7 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             ui.add_space(6.0);
             ui.add(egui::Label::new(theme::faint(crate::settings::file().display().to_string())).wrap());
         });
+        theme::mark(ui.ctx(), "settings:scroll", sa.inner_rect);
         // outside the scroll, so it is found without scrolling past the key list
         ui.separator();
         let ask = egui::Id::new("settings_reset_ask");

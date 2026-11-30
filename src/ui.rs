@@ -6,7 +6,7 @@ mod browser;
 pub(crate) mod build;
 pub(crate) mod buildset;
 mod bounds;
-mod starter;
+pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod card;

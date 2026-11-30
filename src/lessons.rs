@@ -99,8 +99,101 @@ pub struct Done {
     /// The last build finished without error.
     #[serde(default)]
     pub built: Option<bool>,
+    /// At least `n` openings of this kind (door, window, arch, gate) in built walls.
+    #[serde(default)]
+    pub opening: Option<String>,
+    /// Only what stands where it belongs counts for `house`, `model` and `class`: a part's foot on the
+    /// ground under it, a roof on the tops of walls, a thing with its origin at the ground.
+    #[serde(default)]
+    pub ground: bool,
+    /// A stair counts only when its top end is at a door and its top step at the door's sill.
+    #[serde(default)]
+    pub to_door: bool,
     #[serde(default = "one")]
     pub n: usize,
+}
+
+/// Height of the ground (terrain) under a Source point, from straight above.
+fn ground_at(world: &World, x: f64, y: f64) -> Option<f64> {
+    const TOP: f64 = 32768.0;
+    crate::disp_make::pick(world, [x, y, TOP], [0.0, 0.0, -1.0]).map(|(_, _, d)| TOP - d)
+}
+
+/// Above this a foot is floating (a room's walls stand on its stone plinth, 16–32 high); walls and steps
+/// also sink up to `SINK` into the ground on purpose.
+const FLOAT: f64 = 40.0;
+const SINK: f64 = 128.0;
+
+fn rests(world: &World, z: f64, pts: &[[f64; 2]]) -> bool {
+    let gs: Vec<f64> = pts.iter().filter_map(|p| ground_at(world, p[0], p[1])).collect();
+    // no ground under it to measure against (a map without terrain): not judged
+    let Some(low) = gs.iter().copied().reduce(f64::min) else { return true };
+    z <= low + FLOAT && z >= low - SINK
+}
+
+fn v2(v: Option<&Value>) -> Option<[f64; 2]> {
+    v.and_then(|x| serde_json::from_value::<[f64; 2]>(x.clone()).ok())
+}
+
+/// Doors of the built walls: (centre on the wall line, sill height).
+fn doors(parts: &[Value]) -> Vec<([f64; 2], f64)> {
+    let mut out = Vec::new();
+    for w in parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")) {
+        let (Some(a), Some(b), Some(base)) = (v2(w.get("a")), v2(w.get("b")), w.get("base").and_then(|x| x.as_f64())) else { continue };
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6);
+        for o in w.get("ops").and_then(|o| o.as_array()).into_iter().flatten() {
+            if o.get("kind").and_then(|k| k.as_str()) != Some("door") {
+                continue;
+            }
+            let at = o.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let z0 = o.get("z0").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            out.push(([a[0] + (b[0] - a[0]) * at / len, a[1] + (b[1] - a[1]) * at / len], base + z0));
+        }
+    }
+    out
+}
+
+/// A stair whose top end stands at a door and whose top step is level with its sill: one can walk in.
+fn stair_to_door(p: &Value, parts: &[Value]) -> bool {
+    let (Some(b), Some(z1)) = (v2(p.get("b")), p.get("z").and_then(|z| z.get(2)).and_then(|x| x.as_f64())) else { return false };
+    doors(parts).iter().any(|(c, sill)| (b[0] - c[0]).hypot(b[1] - c[1]) < 72.0 && (z1 - sill).abs() <= 16.0)
+}
+
+/// Whether a built part (as the house info lists it) sits where it should.
+fn part_ok(world: &World, p: &Value, parts: &[Value]) -> bool {
+    let f = |k: &str| p.get(k).and_then(|x| x.as_f64());
+    let z = |i: usize| p.get("z").and_then(|x| x.get(i)).and_then(|x| x.as_f64());
+    let poly: Vec<[f64; 2]> = p.get("poly").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|q| v2(Some(q))).collect()).unwrap_or_default();
+    let centre = |pts: &[[f64; 2]]| [pts.iter().map(|q| q[0]).sum::<f64>() / pts.len().max(1) as f64, pts.iter().map(|q| q[1]).sum::<f64>() / pts.len().max(1) as f64];
+    match p.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
+        "wall" | "fence" | "stair" => {
+            let (Some(a), Some(b)) = (v2(p.get("a")), v2(p.get("b"))) else { return false };
+            let foot = f("bottom").or_else(|| z(0));
+            let Some(foot) = foot else { return false };
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            // a stair stands with its low end on the ground; its top end rests on what it climbs to
+            let pts = if p.get("kind").and_then(|k| k.as_str()) == Some("stair") { vec![a] } else { vec![a, mid, b] };
+            rests(world, foot, &pts)
+        }
+        "roof" => {
+            let Some(zb) = f("z") else { return false };
+            let lo = [poly.iter().map(|q| q[0]).fold(f64::MAX, f64::min) - 64.0, poly.iter().map(|q| q[1]).fold(f64::MAX, f64::min) - 64.0];
+            let hi = [poly.iter().map(|q| q[0]).fold(f64::MIN, f64::max) + 64.0, poly.iter().map(|q| q[1]).fold(f64::MIN, f64::max) + 64.0];
+            parts.iter().filter(|w| w.get("kind").and_then(|k| k.as_str()) == Some("wall")).any(|w| {
+                let (Some(a), Some(b), Some(top)) = (v2(w.get("a")), v2(w.get("b")), w.get("top").and_then(|x| x.as_f64())) else { return false };
+                let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                (top - zb).abs() < 2.0 && (lo[0]..=hi[0]).contains(&m[0]) && (lo[1]..=hi[1]).contains(&m[1])
+            })
+        }
+        // floors, ceilings and foundations: the lowest slab of a room is on the ground, upper ones are not judged
+        _ if !poly.is_empty() => {
+            let Some(z0) = z(0) else { return false };
+            let c = centre(&poly);
+            let lowest = parts.iter().filter(|q| q.get("group") == p.get("group") && q.get("poly").is_some()).filter_map(|q| q.get("z").and_then(|x| x.get(0)).and_then(|x| x.as_f64())).fold(f64::MAX, f64::min);
+            z0 > lowest + 1.0 || rests(world, z0, &[c])
+        }
+        _ => true,
+    }
 }
 
 fn one() -> usize {
@@ -128,6 +221,8 @@ pub struct Lessons {
     pub here: bool,
     /// «Показать» was pressed: the step's requests, resolved against the map before they run.
     show_req: Option<Vec<Value>>,
+    /// A ground stroke being shown: the request, when its phase began, the phase, how long its input runs (s).
+    stroke: Option<(Value, std::time::Instant, u8, f32)>,
 }
 
 impl Lessons {
@@ -142,6 +237,10 @@ pub struct Run {
     pub step: usize,
     /// The step's condition held last frame; it moves on when it holds again after a short pause.
     pub held: Option<std::time::Instant>,
+    /// The editor's last message when the step began: a newer refusal is shown on the card as the reason.
+    pub said: Option<Option<String>>,
+    /// What the step asks for is there, but not where it belongs (hanging above the ground).
+    pub wrong: Option<&'static str>,
 }
 
 pub fn load() -> Lessons {
@@ -203,21 +302,38 @@ fn holds(world: &mut World, d: &Done) -> bool {
             return false;
         }
     }
-    if let Some(k) = &d.house {
+    if d.house.is_some() || d.opening.is_some() {
         let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
-        let c = info.ok().and_then(|v| v.get("parts").and_then(|p| p.as_array()).map(|a| a.iter().filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some(k.as_str())).count())).unwrap_or(0);
-        if c < n {
-            return false;
+        let parts = info.ok().and_then(|v| v.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
+        if let Some(k) = &d.house {
+            let c = parts.iter().filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some(k.as_str())).filter(|p| !d.ground || part_ok(world, p, &parts)).filter(|p| !d.to_door || stair_to_door(p, &parts)).count();
+            if c < n {
+                return false;
+            }
+        }
+        if let Some(k) = &d.opening {
+            let c: usize = parts
+                .iter()
+                .filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some("wall"))
+                .filter(|p| !d.ground || part_ok(world, p, &parts))
+                .map(|p| p.get("ops").and_then(|o| o.as_array()).map_or(0, |o| o.iter().filter(|o| o.get("kind").and_then(|x| x.as_str()) == Some(k.as_str())).count()))
+                .sum();
+            if c < n {
+                return false;
+            }
         }
     }
     if d.model.is_some() || d.class.is_some() {
         let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return false };
-        let c = ed
+        let hits: Vec<[f64; 3]> = ed
             .doc
             .points()
             .filter(|(_, e)| d.class.as_ref().is_none_or(|c| e.class().eq_ignore_ascii_case(c)))
             .filter(|(_, e)| d.model.as_ref().is_none_or(|m| e.get("model").is_some_and(|x| { let x = x.to_lowercase(); m.split('|').any(|w| x.contains(&w.to_lowercase())) })))
-            .count();
+            .filter_map(|(_, e)| e.vec3("origin").map(|o| [o[0] as f64, o[1] as f64, o[2] as f64]))
+            .collect();
+        // a model's origin is at or a little under its foot: well above the ground it is hanging
+        let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).count();
         if c < n {
             return false;
         }
@@ -237,9 +353,144 @@ fn holds(world: &mut World, d: &Done) -> bool {
     true
 }
 
+fn stroke_pts(v: &Value) -> Vec<[f64; 2]> {
+    v.get("pts").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|q| v2(Some(q))).collect()).unwrap_or_default()
+}
+
+/// «Показать» for a ground brush, which has no one-call request: the view turns to the place, then the
+/// strokes are played as mouse input, so the brush does exactly what a hand would.
+/// `{"cmd":"stroke","brush":"ramp","pts":[[x,y],…],"taps":true,"stamp":"ditch","apply":true}`:
+/// `taps` clicks each point (ramp, stamp, path), otherwise one drag through them; `apply` lays the path.
+fn begin_stroke(world: &mut World, v: Value) {
+    let pts = stroke_pts(&v);
+    if pts.is_empty() {
+        return;
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &pts {
+        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+    }
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let r = ((hi[0] - lo[0]).hypot(hi[1] - lo[1]) / 2.0).max(320.0);
+    let gz = ground_at(world, c[0], c[1]).unwrap_or(0.0);
+    let water = v.get("water").and_then(|t| t.as_bool()).unwrap_or(false);
+    let mut a = world.resource_mut::<Actions>();
+    if !water {
+        a.push(Action::Tool { name: "terrain".into(), model: None });
+    }
+    // from the south, looking down at 55°: every point well inside the view and clear of the side panels
+    a.push(Action::Camera { pos: Some([c[0] as f32, (c[1] - r * 1.15) as f32, (gz + r * 1.65) as f32]), ang: Some([55.0, 90.0]) });
+    world.resource_mut::<Lessons>().stroke = Some((v, std::time::Instant::now(), 0, 0.0));
+}
+
+fn drive_stroke(world: &mut World) {
+    let Some((v, at, phase, dur)) = world.resource::<Lessons>().stroke.clone() else { return };
+    let el = at.elapsed().as_secs_f32();
+    if phase == 0 && el > 0.4 {
+        if v.get("water").and_then(|t| t.as_bool()).unwrap_or(false) {
+            let mut w = world.resource_mut::<crate::water::WaterDraw>();
+            w.armed = true;
+            w.start = None;
+        }
+        let brush = v.get("brush").and_then(|b| b.as_str()).and_then(crate::sculpt::Brush::from_code);
+        let stamp = v.get("stamp").and_then(|b| b.as_str()).and_then(|s| crate::shapes::Stamp::ALL.into_iter().find(|x| x.code() == s));
+        if let Some(mut u) = world.get_resource_mut::<UiState>() {
+            if let Some(b) = brush {
+                u.terrain.brush = b;
+            }
+            if let Some(s) = stamp {
+                u.terrain.stamp = s;
+            }
+            u.terrain.ramp_a = None;
+            u.terrain.path_pts.clear();
+        }
+        let ground: Vec<[f64; 3]> = stroke_pts(&v).into_iter().map(|p| [p[0], p[1], ground_at(world, p[0], p[1]).unwrap_or(0.0)]).collect();
+        let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
+        let screen: Option<Vec<[f32; 2]>> = q.single(world).ok().and_then(|(cam, gt)| ground.iter().map(|p| cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(*p))).ok().map(|s| [s.x, s.y])).collect());
+        let Some(screen) = screen else {
+            crate::wlog!("урок: место мазка не видно");
+            world.resource_mut::<Lessons>().stroke = None;
+            return;
+        };
+        use crate::input::Step;
+        let mut steps = Vec::new();
+        let mut ms = 0u32;
+        if v.get("taps").and_then(|t| t.as_bool()).unwrap_or(false) {
+            for s in &screen {
+                steps.extend([Step::Move(*s), Step::Sleep(150), Step::Click("left".into()), Step::Sleep(300)]);
+                ms += 450;
+            }
+        } else {
+            steps.extend([Step::Move(screen[0]), Step::Sleep(150), Step::Press("left".into())]);
+            for s in &screen[1..] {
+                steps.push(Step::Drag { to: *s, frames: 0, ms: 350 });
+                ms += 350;
+            }
+            steps.extend([Step::Sleep(150), Step::Release("left".into())]);
+            ms += 300;
+        }
+        world.resource_mut::<Actions>().push(Action::Input { steps });
+        world.resource_mut::<Lessons>().stroke = Some((v, std::time::Instant::now(), 1, ms as f32 / 1000.0 + 0.5));
+    } else if phase == 1 && el > dur {
+        if v.get("apply").and_then(|t| t.as_bool()).unwrap_or(false) {
+            if let Some(mut u) = world.get_resource_mut::<UiState>() {
+                u.terrain.path_apply = true;
+            }
+        }
+        world.resource_mut::<Lessons>().stroke = None;
+    }
+}
+
 /// A lesson file cannot know the ids the map will give its walls, so an opening is asked for by a point
 /// `near` the wall: the nearest built wall takes it, at the foot of that point along the wall.
 fn resolve(world: &mut World, mut v: Value) -> Value {
+    // a foliage stroke names the card's set (`preset`), so it plants what the beginner sees on that tile
+    if v.get("cmd").and_then(|c| c.as_str()) == Some("foliage") {
+        if let Some(key) = v.get("preset").and_then(|k| k.as_str()).map(str::to_string) {
+            let p = world.get_resource::<crate::foliage::Presets>().and_then(|ps| ps.list.iter().find(|p| p.key == key).cloned());
+            if let Some(o) = v.as_object_mut() {
+                o.remove("preset");
+                if let Some(p) = p {
+                    o.insert("models".into(), serde_json::json!(p.models));
+                    o.insert("density".into(), serde_json::json!(p.density));
+                    o.insert("spacing".into(), serde_json::json!(p.spacing));
+                    o.insert("scale".into(), serde_json::json!(p.scale));
+                }
+            }
+        }
+        return v;
+    }
+    // a block asked for `ground`: its box heights count from the ground under its middle (a hill, a plateau)
+    if v.get("cmd").and_then(|c| c.as_str()) == Some("brush") && v.get("ground").and_then(|g| g.as_bool()) == Some(true) {
+        let get = |k: &str| v.get(k).and_then(|x| serde_json::from_value::<[f64; 3]>(x.clone()).ok());
+        if let (Some(lo), Some(hi)) = (get("lo"), get("hi")) {
+            let z = ground_at(world, (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0).unwrap_or(0.0).round();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("lo".into(), serde_json::json!([lo[0], lo[1], lo[2] + z]));
+                o.insert("hi".into(), serde_json::json!([hi[0], hi[1], hi[2] + z]));
+            }
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("ground");
+        }
+        return v;
+    }
+    // a stair asked `door`: it rises from the ground to the sill of the door nearest its top end
+    if v.get("cmd").and_then(|c| c.as_str()) == Some("house") && v.get("op").and_then(|c| c.as_str()) == Some("stair") && v.get("door").is_some() {
+        let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
+        let parts = info.ok().and_then(|i| i.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
+        let (a, b) = (v2(v.get("a")), v2(v.get("b")));
+        let sill = b.and_then(|b| doors(&parts).into_iter().min_by(|x, y| (x.0[0] - b[0]).hypot(x.0[1] - b[1]).total_cmp(&(y.0[0] - b[0]).hypot(y.0[1] - b[1]))).map(|d| d.1));
+        let g = a.and_then(|a| ground_at(world, a[0], a[1]));
+        if let Some(o) = v.as_object_mut() {
+            o.remove("door");
+            if let (Some(s), Some(g)) = (sill, g) {
+                o.insert("h".into(), serde_json::json!((s - g).max(8.0)));
+            }
+        }
+        return v;
+    }
     let is_opening = v.get("cmd").and_then(|c| c.as_str()) == Some("house") && v.get("op").and_then(|c| c.as_str()) == Some("opening");
     let Some(near) = v.get("near").and_then(|n| serde_json::from_value::<[f64; 2]>(n.clone()).ok()).filter(|_| is_opening) else { return v };
     if let Some(o) = v.as_object_mut() {
@@ -279,8 +530,13 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
 
 /// Starts a pending lesson once its map is open, and moves a running one on when its step is done.
 pub fn check(world: &mut World) {
+    drive_stroke(world);
     if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
         for v in reqs {
+            if v.get("cmd").and_then(|c| c.as_str()) == Some("stroke") {
+                begin_stroke(world, v);
+                continue;
+            }
             let v = resolve(world, v);
             match serde_json::from_value::<Action>(v) {
                 Ok(a) => world.resource_mut::<Actions>().push(a),
@@ -297,7 +553,7 @@ pub fn check(world: &mut World) {
             if let Some(i) = l.list.iter().position(|x| x.id == id) {
                 let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
                 let step = world.resource::<crate::settings::Settings>().lessons.get(&id).filter(|p| p.map == map && !p.finished).map_or(0, |p| p.step);
-                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None });
+                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None });
                 save_progress(world);
             }
         }
@@ -313,8 +569,19 @@ pub fn check(world: &mut World) {
         return;
     };
     let ok = holds(world, &step.done);
+    // present but misplaced: the same condition without the place holds
+    let wrong = if ok {
+        None
+    } else if step.done.to_door && holds(world, &Done { to_door: false, ..step.done.clone() }) {
+        Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. Ctrl+Z и тяните от земли прямо к двери.")
+    } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
+        Some("Сделано, но не на земле — висит в воздухе. Ctrl+Z и повторите на земле.")
+    } else {
+        None
+    };
     let mut l = world.resource_mut::<Lessons>();
     let Some(r) = l.run.as_mut() else { return };
+    r.wrong = wrong;
     if !ok {
         r.held = None;
         return;
@@ -325,6 +592,7 @@ pub fn check(world: &mut World) {
         Some(t) if t.elapsed().as_secs_f32() > 0.6 => {
             r.step += 1;
             r.held = None;
+            r.said = None;
             save_progress(world);
         }
         _ => {}
@@ -390,7 +658,7 @@ fn chrono_free_stamp() -> String {
 }
 
 /// The picker window and the step card with its highlight.
-pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<UiState>>, settings: Res<crate::settings::Settings>, mut actions: ResMut<Actions>) -> Result {
+pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<UiState>>, settings: Res<crate::settings::Settings>, mut actions: ResMut<Actions>, presets: Res<crate::foliage::Presets>) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_lessons"))).unwrap_or(false) {
         l.picker = true;
@@ -414,6 +682,21 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         ctx.request_repaint();
     }
     let view = u.extra.marks.get("view").copied().unwrap_or(ctx.content_rect());
+    let empty_kit = step.point.iter().filter_map(|m| m.strip_prefix("foliage:preset:")).find_map(|k| presets.list.iter().find(|p| p.key == k && p.models.is_empty()).map(|p| p.label));
+    let now = actions.last_ui.clone();
+    let (wrong, refusal) = match l.run.as_mut() {
+        Some(r) => {
+            let base = r.said.get_or_insert_with(|| now.clone()).clone();
+            // only messages that refuse: confirmations go through the same line
+            let refuses = |m: &str| {
+                let m = m.to_lowercase();
+                ["сначала", "нельзя", "не вышл", "нет ", " не ", "не найден", "ошибка", "только"].iter().any(|w| m.contains(w)) || m.starts_with("не ")
+            };
+            let refusal = now.filter(|m| Some(m) != base.as_ref() && refuses(m)).map(|m| m.trim_end_matches('.').to_string());
+            (r.wrong, refusal)
+        }
+        None => (None, None),
+    };
     let mut skip = false;
     let mut back = false;
     let mut show = false;
@@ -428,6 +711,18 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
                 ui.set_max_width(380.0);
                 ui.label(theme::faint(format!("{} · шаг {} из {}", lesson.title, si + 1, lesson.steps.len())));
                 ui.label(egui::RichText::new(&step.say).size(15.5));
+                // why the step does not count yet, so a click that did nothing is never a dead end
+                let fix = if step.show.is_empty() { "" } else { " «Показать» сделает шаг за вас." };
+                if let Some(name) = empty_kit.as_ref() {
+                    let b = ui.colored_label(theme::WARN, format!("В наборе «{name}» пока пусто: на этой карте нет таких растений. Найдите дерево в каталоге справа и щёлкните по нему — оно ляжет в кисть."));
+                    theme::mark(ui.ctx(), "lesson:why", b.rect);
+                } else if let Some(w) = wrong {
+                    let b = ui.colored_label(theme::WARN, format!("{w}{fix}"));
+                    theme::mark(ui.ctx(), "lesson:why", b.rect);
+                } else if let Some(m) = refusal.as_ref() {
+                    let b = ui.colored_label(theme::WARN, format!("Не вышло: {m}.{fix}"));
+                    theme::mark(ui.ctx(), "lesson:why", b.rect);
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if !step.show.is_empty() {
@@ -457,10 +752,12 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         if skip {
             run.step += 1;
             run.held = None;
+            run.said = None;
         }
         if back {
             run.step = run.step.saturating_sub(1);
             run.held = None;
+            run.said = None;
         }
     }
     if stop {

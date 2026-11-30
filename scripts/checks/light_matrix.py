@@ -28,7 +28,8 @@ BUILD = '--no-build' not in sys.argv
 CAM = dict(pos=[-13350, -420, 260], ang=[25, 45])
 MODES = ['Ровный свет', 'Как в игре (быстро)', 'Как в игре (запечённый)']
 LAYER = 'trees'
-DEFAULT = dict(mode=0, night=False, sky=False, overlay=False, q=2, trees=True)
+# a map with its own light_environment or fog opens with them shown in the flat view too
+DEFAULT = dict(mode=0, night=True, sky=True, overlay=False, q=2, trees=True)
 
 
 def canon(s):
@@ -160,7 +161,7 @@ class Run:
         """Until the light is read, laid out and the exposure has stopped adapting."""
         self.e.settle(6)
         t0 = time.time()
-        last = None
+        last, same = None, 0
         while time.time() - t0 < timeout:
             l = self.light()
             if 'exposure' not in l:
@@ -168,11 +169,15 @@ class Run:
                 time.sleep(4)
                 break
             exp = round(l.get('exposure') or 0, 3)
-            if not l.get('busy') and exp == last:
+            # one equal pair can fall inside a redraw that has not reached the exposure yet: wait for 1.5 s
+            # of the same value with nothing busy
+            same = same + 1 if not l.get('busy') and exp == last else 0
+            if same >= 3 and time.time() - t0 >= 1.0:
                 break
             last = exp
             time.sleep(0.5)
         self.e.settle(10)
+        time.sleep(0.5)
 
     def frame(self, name):
         # the pointer left on the light bar keeps its tooltip over the compared area
@@ -263,9 +268,9 @@ def path_to(r, s):
     if s['trees'] != r.s['trees']:
         r.layer()
     if s['mode'] == 0:
-        if s['night']:
+        if s['night'] != r.s['night']:
             r.night()
-        if s['sky']:
+        if s['sky'] != r.s['sky']:
             r.sky()
         return
     r.mode(s['mode'])
@@ -453,7 +458,8 @@ def main():
         r.mode(0)
         r.settle()
         env = r.env()
-        check(not env.get('night'), f'plain VMF back to flat: night {env.get("night")}')
+        # it has its own light and fog, so the flat view keeps them on
+        check(env.get('night'), f'plain VMF back to flat: night {env.get("night")}')
         r.e.inp({'key_down': 'Control'}, {'key': 'w'}, {'key_up': 'Control'}, frames=10)
         t0 = time.time()
         while not r.e.rect('start:wf') and time.time() - t0 < 60:

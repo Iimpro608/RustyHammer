@@ -1,6 +1,19 @@
 # Integration state, 2026-11-30 night
 
-## Batch 8 — published 20261130-120803-696fa5e (2026-11-30 12:08), current
+## Batch 10 — published 20261130-124329-13f4c2a (2026-11-30 12:43), current
+On batch 9: world 1b788a2, house 1790d64, main f87759c, light b09e2e2. Clean merges. ux c60ae2d and app not handed in time.
+- Build ok, cargo test 164; gate 8 min at 1.0, 0 fails: round trip (4/20/14/18), h11_door_stair 9, world_reopen 14,
+  s6c13, s6c14, ux_lesson_house 44 (-Start; step 10 fixed by house's sill), h9_ground 160, foliage_workshop 7.
+- Batch 9 full set at 1.0 before it was stopped: rt_paint 4, s6c1–12, h8_face 16, h8_house 20, h8_castle 27, t1 8,
+  t2 23, t5p 19, t7s 27, t9r 15, tnm 37 — all green.
+- Running: full.ps1 1.0 then 1.5 on batch 10 (logs res/b10_full10.log, b10_full15.log; repeats in keep_repeat).
+- Open with owners: q16 Ctrl+click on a wall selects 0, hd «alt lifts» (both older, sent to wf-ux).
+## Batch 9 — published 20261130-121809-bf16929 (2026-11-30 12:18)
+On batch 8: house 34bf84d, light 197a3f3, newmap 9375aef, opt afebf78. Clean merges.
+- Build ok, cargo test 164; review1 4, brush_rt 20, carry 14, rt 18, h9_ground 160, h10_lroof 16, plants_to_place 5.
+- Running: full.ps1 1.0 then 1.5 (whole area set incl. ux_lesson_house -Start, opt_build_words with the Duskfall copy
+  in sbmerge/sbopt), plus t5p and world_newmap 3x at 1.0 with every log kept in sbmerge/keep_repeat.
+## Batch 8 — published 20261130-120803-696fa5e (2026-11-30 12:08)
 On batch 7: house e9f7add (5d05946 build on the ground), ux 1976b68, newmap abd8c82, world c344bdc. Clean merges.
 - Build ok, cargo test 163; round trip review1 4, brush_rt 20, carry 14, rt 18; h9_ground 1.0 160/0.
 - ux_lesson_house 1.0 (ux_run.ps1 -Start): 43 ok, 2 fails on step 10 (stair to the door sill, top 16 = sill 16) → wf-ux.
@@ -9,7 +22,6 @@ On batch 7: house e9f7add (5d05946 build on the ground), ux 1976b68, newmap abd8
   results of assets_newmap / opt_plain / world_newmap ran branch exes and are not verified.
 - Crash: t5p on batch 6 died with wgpu DeviceLost 2 s after open (evidence keep_crash_b6/, sent to wf-app).
 - Gate limit: 15 minutes wall clock, then publish with the open item named.
-- Queued for batch 9: light 197a3f3, newmap 9375aef, opt afebf78, house 34bf84d.
 ## Batch 7 — published 20261130-113838-2267432 (2026-11-30 11:38)
 On top of batch 6, all merges clean: terrain 0223733, world 93c934e, assets 50e6540, opt d928cf7, light edc074b.
 - Build ok, cargo test 158; review1 4, brush_rt 20, carry 14, rt 18, 0 fails; smoke open via current.txt ok.
@@ -38,8 +50,10 @@ The rig (sbmerge *.ps1/*.py) and tracked paths were fixed in 4fdb494. Worktree w
 - Held: save-safety (CODEX_REVIEW_3). Known fail: t1 «rock model» (pre-existing, wf-assets).
 
 ## Published dev folders (`C:/Users/user/Desktop/RustyHammer/builds/dev`)
-- `20261130-120803-696fa5e`: batch 8. **current**.
-- `20261130-113838-2267432`: batch 7. prev.
+- `20261130-124329-13f4c2a`: batch 10. **current**.
+- `20261130-121809-bf16929`: batch 9. prev.
+- `20261130-120803-696fa5e`: batch 8.
+- `20261130-113838-2267432`: batch 7.
 - `20261130-104252-8e9cbcb`: batch 6.
 - `20261130-042523-767b513`: batch 5.
 - `20261130-034442-114f1cf`: batch 4.

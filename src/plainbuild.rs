@@ -532,6 +532,13 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         }
     }
     let own = crate::content::pack_files(world);
+    let workshop = match crate::content::workshop_files(world) {
+        Ok(w) => w,
+        Err(e) => {
+            close_work(&work, &setup.out, &setup.name);
+            return Err(e);
+        }
+    };
     // this map's last times of the mode, or the guess by size before its first build
     let estimate: std::collections::HashMap<String, f64> =
         plan(world).get(&mode).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
@@ -540,7 +547,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         let mut s = state.lock().unwrap();
         s.estimate = estimate;
         s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-        if !own.is_empty() {
+        if !own.is_empty() || !workshop.is_empty() {
             s.stages.push("pack".into());
         }
         if install {
@@ -562,7 +569,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     let spawned = std::thread::Builder::new()
         .name("plain-build".into())
         .spawn(move || {
-            let code = build(&st, &setup, &work, &base, &m, gentle, &own, target.as_deref(), game_root.as_deref());
+            let code = build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
             close_work(&work, &setup.out, &setup.name);
             st.lock().unwrap().exit = Some(code);
         })
@@ -577,7 +584,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
         if st.lock().unwrap().cancelled {
@@ -614,7 +621,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         }
     }
     let bsp = base.with_extension("bsp");
-    if !own.is_empty() {
+    if !own.is_empty() || !workshop.is_empty() {
         {
             let mut s = st.lock().unwrap();
             s.current = Some("pack".into());
@@ -622,12 +629,28 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         }
         let t = Instant::now();
         let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
-        let r = files.and_then(|f| crate::content::pak::add(&bsp, &f));
+        let ws_bytes: u64 = workshop.iter().map(|(_, b)| b.len() as u64).sum();
+        let mut own_bytes = 0;
+        let r = files.and_then(|mut f| {
+            own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum();
+            f.extend(workshop.iter().cloned());
+            crate::content::pak::add(&bsp, &f)
+        });
         let mut s = st.lock().unwrap();
         match r {
-            Ok(bytes) => {
-                s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(bytes)));
-                s.pak = Some(json!({"own_files": own.len(), "own_bytes": bytes}));
+            Ok(_) => {
+                let mut pak = json!({});
+                if !own.is_empty() {
+                    s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(own_bytes)));
+                    pak["own_files"] = json!(own.len());
+                    pak["own_bytes"] = json!(own_bytes);
+                }
+                if !workshop.is_empty() {
+                    s.lines.push(format!("в карту вложены модели мастерской: {} файлов, {}", workshop.len(), crate::content::mb(ws_bytes)));
+                    pak["workshop_files"] = json!(workshop.len());
+                    pak["workshop_bytes"] = json!(ws_bytes);
+                }
+                s.pak = Some(pak);
                 s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             }
             Err(e) => {

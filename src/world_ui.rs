@@ -245,7 +245,13 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
         }
     }
     kinds.sort_by(|a, b| b.1.cmp(&a.1));
-    ui.label(theme::dim(format!("Фон по местам: ветер, река, склеп. На карте {} зон, {} видов", zs.len(), kinds.len())));
+    let pl = crate::names::plural;
+    let count = if zs.is_empty() {
+        "Зон на карте пока нет".to_string()
+    } else {
+        format!("На карте {} {}, разных звуков: {}", zs.len(), pl(zs.len(), "зона", "зоны", "зон"), kinds.len())
+    };
+    ui.label(theme::dim(format!("Фон по местам: ветер, река, склеп. {count}")));
     let listening = cx.listen.and_then(|l| l.previewing()).map(str::to_string);
 
     let mut on = w.zones_on;
@@ -258,13 +264,14 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
     let mut h = holes;
     let r = ui.checkbox(&mut h, "Дыры: где тихо и где спорят");
     theme::mark(ui.ctx(), "world:holes", r.rect);
-    if r.on_hover_text("По местам, куда может дойти игрок: красное — ни одна зона не берёт, жёлтое — спорят несколько").changed() {
+    if r.on_hover_text("По местам, куда может дойти игрок: зелёное и синее — слышна одна зона, красное — ни одна не берёт, жёлтое — спорят несколько").changed() {
         reqs.push(WorldReq { op: "holes".into(), on: Some(h), ..Default::default() });
     }
     if holes {
         let line = match cx.listen.and_then(|l| l.holes()) {
             _ if cx.listen.is_some_and(|l| l.holes_busy()) => "считаю, где тихо…".to_string(),
-            Some((g, c)) => format!("Тихих мест: {} клеток, спорных: {} (клетка 10×10 м)", g.len(), c.len()),
+            Some((g, c)) if g.is_empty() && c.is_empty() => "Везде слышна ровно одна зона: ни тихих мест, ни спорных".to_string(),
+            Some((g, c)) => format!("Тихих мест (красное): {}, спорных (жёлтое): {} — клетки по 10×10 м", g.len(), c.len()),
             None => "считаю, где тихо…".to_string(),
         };
         let r = ui.label(theme::faint(line));

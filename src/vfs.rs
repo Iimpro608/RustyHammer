@@ -262,7 +262,11 @@ impl Vfs {
         }
         let folders: Vec<Vec<(String, PathBuf)>> = roots.par_iter().map(|r| index_root(r)).collect();
         let vpks_opened: Vec<Option<source_vpk::Vpk>> = vpk_paths.par_iter().map(|p| source_vpk::Vpk::open(p).ok()).collect();
+        let t = std::time::Instant::now();
         let gmas_read: Vec<Option<(String, Vec<(String, u64, u64)>)>> = gma_paths.par_iter().map(|p| gma_header(p).ok()).collect();
+        if !gma_paths.is_empty() {
+            crate::wlog!("пакеты GMA: {} заголовков за {:.2} с", gma_paths.len(), t.elapsed().as_secs_f32());
+        }
         let (mut folders, mut vpks_opened, mut gmas_read) = (folders.into_iter(), vpks_opened.into_iter(), gmas_read.into_iter());
 
         let mut map: HashMap<String, Src> = HashMap::new();
@@ -410,6 +414,21 @@ impl Vfs {
     pub fn in_package(&self, rel: &str) -> bool {
         let key = normalize(rel);
         !self.project.read().unwrap().files.contains_key(&key) && matches!(self.map.get(&key), Some(Src::Gma(..)))
+    }
+
+    /// The title of the addon package a file is read from, and the file's size in it.
+    pub fn package_of(&self, rel: &str) -> Option<(String, u64)> {
+        let key = normalize(rel);
+        if self.project.read().unwrap().files.contains_key(&key) {
+            return None;
+        }
+        match self.map.get(&key)? {
+            Src::Gma(i, _, len) => {
+                let t = self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty());
+                Some((t.unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), *len))
+            }
+            _ => None,
+        }
     }
 
     pub fn origin(&self, rel: &str) -> Option<String> {

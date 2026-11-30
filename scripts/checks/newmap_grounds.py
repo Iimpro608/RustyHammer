@@ -76,6 +76,9 @@ def reflectivity(texture):
     return struct.unpack_from('<3f', d, 32) if d else None
 
 
+# the game has no snow blend whose textures all exist (ground/blenddirtsnow01 needs ground/snow01.vtf, which is not shipped)
+UNPAINTABLE = {'snow'}
+
 LOOKS = {
     'grass': lambda r, g, b: g > r * 1.05 and g > b * 2,
     'dirt': lambda r, g, b: g <= r * 1.02 and r > b,
@@ -172,10 +175,17 @@ try:
         shown = keys.get('$basetexture2') if shader == 'worldvertextransition' and a >= 128 else keys.get('$basetexture')
         refl = reflectivity(shown) if shown else None
         check(refl is not None and LOOKS[key](*refl), f'{key}: {mat} at alpha {a} shows {shown}, colour {refl and [round(x, 3) for x in refl]}')
+        # «Тропа» and the brush paint by the blend alpha: both textures have to be in the game
+        both = [keys.get('$basetexture'), keys.get('$basetexture2')]
+        paintable = shader == 'worldvertextransition' and all(t and reflectivity(t) is not None for t in both)
+        if key in UNPAINTABLE:
+            check(not paintable, f'{key}: {mat} is still a single texture ({shader}), painting says why')
+        else:
+            check(paintable, f'{key}: {mat} is a blend of two textures the game has: {both}')
 
     # 2) the editor: grass and dirt through the card, the same low side view
-    seen = {}
-    for key in ('grass', 'dirt'):
+    seen, seen_shot = {}, {}
+    for key in ('grass', 'dirt', 'rock'):
         e.call(cmd='app', op='close', force=True) if e.app().get('map') else None
         e.wait_rect('start:new')
         e.click('start:new', frames=6)
@@ -203,9 +213,19 @@ try:
         w, h = struct.unpack_from('>II', open(shot, 'rb').read(), 16)
         box = [w * 0.25, h * 0.74, w * 0.55, h * 0.9]
         seen[key] = mean_rgb(shot, box)
+        seen_shot[key] = shot
         print(key, 'ground in the shot', [round(c) for c in seen[key]], shot, flush=True)
     r, g, b = seen['grass']
     check(g > r * 1.05 and g > b * 1.3, f'grass is green on screen: {[round(c) for c in seen["grass"]]}')
+    # rock that is not a blend was drawn as horizontal stripes: rows of the ground differ far more than columns
+    # mean brightness of each pixel row and each pixel column over the ground; stripes make neighbouring rows jump
+    w, h, ch, px = png_rgb(seen_shot['rock'])
+    xs, ys = range(int(w * 0.2), int(w * 0.7), 2), range(int(h * 0.5), int(h * 0.95))
+    row = [sum(px[y][x * ch] + px[y][x * ch + 1] + px[y][x * ch + 2] for x in xs) / len(xs) for y in ys]
+    col = [sum(px[y][x * ch] + px[y][x * ch + 1] + px[y][x * ch + 2] for y in ys) / len(ys) for x in xs]
+    jumps = lambda v: sum(abs(a - b) for a, b in zip(v, v[1:])) / (len(v) - 1)
+    # measured: striped rock 9.1 / 2.0, dirt 3.1 / 2.2, grass 3.8 / 2.0
+    check(jumps(row) < jumps(col) * 3, f'rock without horizontal stripes: row-to-row {jumps(row):.1f}, column-to-column {jumps(col):.1f}')
     share = lambda c: c[1] / max(sum(c), 1)
     check(share(seen['grass']) > share(seen['dirt']) + 0.02, f'grass greener than dirt: {share(seen["grass"]):.3f} vs {share(seen["dirt"]):.3f}')
 finally:

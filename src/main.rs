@@ -958,6 +958,7 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
                 *files_for = Some(key);
                 let models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
                 let mut c = world.resource_mut::<Catalog>();
+                c.set_installed(&vfs);
                 c.refresh_on_map(&models);
                 c.drop_missing(&vfs);
             }

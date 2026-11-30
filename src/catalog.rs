@@ -130,6 +130,10 @@ pub struct Catalog {
     own: Vec<Item>,
     /// Exported models the current content has no file for.
     no_file: Vec<Item>,
+    /// Models of installed addons and workshop packages the export does not list.
+    installed: Vec<Item>,
+    /// The content `installed` was taken from, so it is listed once per mount.
+    installed_from: usize,
     /// Goes up each time the export is read, so the missing-file pass runs again.
     pub loads: u64,
     /// Why the export failed when only the game's own models are shown.
@@ -191,6 +195,44 @@ pub const THUMB: u32 = 96;
 pub const THUMB_KEEP: usize = 1200;
 /// Pack name of models from the project's own folder.
 pub const OWN_PACK: &str = "project";
+/// Pack name of models from installed addons and workshop packages.
+pub const ADDON_PACK: &str = "addons";
+
+/// A palette category for an addon model, from words in its path.
+fn guess_cat(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    let has = |w: &[&str]| w.iter().any(|w| p.contains(w));
+    if has(&["stump", "log", "driftwood", "branch"]) {
+        "stump"
+    } else if has(&["tree", "pine", "oak", "birch", "spruce", "fir", "willow", "palm"]) {
+        "tree"
+    } else if has(&["bush", "shrub", "fern", "grass", "plant", "flower", "reed", "ivy", "hedge", "foliage"]) {
+        "plant"
+    } else if has(&["rock", "cliff", "stone", "boulder"]) {
+        "rock"
+    } else if has(&["lamp", "lantern", "torch", "candle", "light", "fire", "brazier"]) {
+        "light"
+    } else if has(&["chair", "table", "bed", "shelf", "cabinet", "bench", "desk", "stool", "wardrobe", "furniture", "chest"]) {
+        "furn"
+    } else if has(&["barrel", "crate", "box", "sack", "bottle", "pot", "bucket", "basket", "cart"]) {
+        "ware"
+    } else if has(&["fence", "wall", "door", "house", "roof", "beam", "plank", "window", "gate", "stair", "pillar", "bridge"]) {
+        "build"
+    } else {
+        "misc"
+    }
+}
+
+/// Models that are not set on a map as scenery: characters, weapons, view models, gibs.
+fn not_scenery(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let name = p.rsplit('/').next().unwrap_or("");
+    ["models/player", "models/weapons", "models/humans", "models/characters", "models/npc", "models/arms", "/gibs/", "models/gibs"].iter().any(|w| p.contains(w))
+        || name.starts_with("v_")
+        || name.starts_with("w_")
+        || name.starts_with("c_")
+        || name.contains("_gib")
+}
 const SLOTS: usize = 8;
 /// A thumbnail that failed is asked for again after this long.
 const THUMB_RETRY: Duration = Duration::from_secs(120);
@@ -306,6 +348,8 @@ impl Catalog {
             rev: 0,
             own: Vec::new(),
             no_file: Vec::new(),
+            installed: Vec::new(),
+            installed_from: 0,
             loads: 0,
             export_error: None,
         };
@@ -412,8 +456,54 @@ impl Catalog {
         n
     }
 
+    /// Models of the installed addons and workshop packages, offered beside the packs' ones without importing.
+    /// Player models, weapons and gibs go under «Скрытые».
+    pub fn set_installed(&mut self, vfs: &crate::vfs::Vfs) {
+        let key = vfs as *const _ as usize;
+        if self.installed_from == key {
+            return;
+        }
+        self.installed_from = key;
+        self.installed = vfs
+            .addon_models()
+            .into_iter()
+            .map(|(path, from)| Item {
+                cat: guess_cat(&path).into(),
+                cat_label: String::new(),
+                banned: not_scenery(&path),
+                pack: ADDON_PACK.into(),
+                pack_title: format!("Аддон «{from}»"),
+                path,
+                static_prop: true,
+                on_map: false,
+                lo: [0.0; 3],
+                hi: [0.0; 3],
+            })
+            .collect();
+        crate::wlog!("каталог: моделей из аддонов и мастерской {} (пакетов GMA {})", self.installed.len(), vfs.gma_paths.len());
+        self.merge_own();
+        if self.tag_state != TagState::Running {
+            self.tag_state = TagState::Idle;
+        }
+    }
+
+    /// How many offered models come from where, for the line over the catalogue.
+    pub fn sources(&self) -> Vec<(&'static str, usize)> {
+        let mut n = [0usize; 4];
+        for i in &self.items {
+            n[match i.pack.as_str() {
+                OWN_PACK => 3,
+                ADDON_PACK => 1,
+                p if p == crate::stock::PACK => 2,
+                _ => 0,
+            }] += 1;
+        }
+        [("пакеты проекта", n[0]), ("аддоны и мастерская", n[1]), ("стандартные игры", n[2]), ("свои", n[3])].into_iter().filter(|(_, k)| *k > 0).collect()
+    }
+
     fn merge_own(&mut self) {
-        self.items.retain(|i| i.pack != OWN_PACK);
+        let placed: HashSet<String> = self.items.iter().filter(|i| i.on_map && i.pack == ADDON_PACK).map(|i| i.path.clone()).collect();
+        self.items.retain(|i| i.pack != OWN_PACK && i.pack != ADDON_PACK);
         let have: HashSet<String> = self.items.iter().chain(self.no_file.iter()).map(|i| i.path.clone()).collect();
         for (path, _, cat) in crate::stock::MODELS.iter().filter(|m| !have.contains(m.0)) {
             let cat_label = self.cats.iter().find(|c| c.code == *cat).map(|c| c.label.clone()).or_else(|| STOCK_CATS.iter().find(|c| c.0 == *cat).map(|c| c.1.to_string())).unwrap_or_default();
@@ -429,6 +519,12 @@ impl Catalog {
                 lo: [0.0; 3],
                 hi: [0.0; 3],
             });
+        }
+        let have: HashSet<String> = self.items.iter().chain(self.no_file.iter()).map(|i| i.path.clone()).collect();
+        let cats = self.cats.clone();
+        for it in self.installed.iter().filter(|i| !have.contains(&i.path)) {
+            let label = cats.iter().find(|c| c.code == it.cat).map(|c| c.label.clone()).or_else(|| STOCK_CATS.iter().find(|c| c.0 == it.cat).map(|c| c.1.to_string())).unwrap_or_else(|| "Разное".into());
+            self.items.push(Item { cat_label: label, on_map: placed.contains(&it.path), ..it.clone() });
         }
         for it in &self.own {
             match self.items.iter_mut().find(|i| i.path == it.path) {

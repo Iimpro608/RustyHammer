@@ -266,7 +266,10 @@ pub fn copy_plan(world: &World, ents: &[u64], to: V2, turn: usize) -> Result<Pla
             if let Some(first) = (0..r.rect.len()).min_by(|&i, &j| (r.rect[i][1], r.rect[i][0]).partial_cmp(&(r.rect[j][1], r.rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)) {
                 let k = r.rect.len();
                 r.rect.rotate_left(first);
-                r.side = (r.side + k - first % k) % k;
+                // an L's side picks a wing, not an edge
+                if k == 4 {
+                    r.side = (r.side + k - first % k) % k;
+                }
                 r.stop = r.stop.iter().map(|s| (s + k - first % k) % k).collect();
             }
         }

@@ -1596,11 +1596,44 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let loops = room::loops_at(&walls, at);
             let (lp, ws) = loops.first().ok_or("вокруг точки нет замкнутых стен")?;
             let mut rect = room::simplify(lp);
-            if rect.len() != 4 {
-                return Err("крыша встаёт только на прямоугольную комнату".into());
+            let mut ws: Vec<usize> = ws.clone();
+            let roofed = |poly: &[V2], z: f64| {
+                parts.iter().any(|f| matches!(&f.built.part, Part::Roof(o) if (o.zb - z).abs() < 1.0 && (room::inside(poly, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(poly)))))
+            };
+            if rect.len() == 4 {
+                // two rooms of the same height making an L get one roof over both
+                let top = |ws: &[usize]| ws.iter().map(|i| walls[*i].top).fold(f64::MAX, f64::min);
+                let z0 = top(&ws);
+                let reach = ws.iter().map(|i| walls[*i].t).fold(8.0, f64::max);
+                'find: for i in 0..4 {
+                    let (a, b) = (rect[i], rect[(i + 1) % 4]);
+                    let d = sub2(b, a);
+                    let out = unit2([d[1], -d[0]]);
+                    for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                        let q = add2(add2(a, mul2(d, t)), mul2(out, reach));
+                        let Some((lp2, ws2)) = room::loops_at(&walls, q).into_iter().next() else { continue };
+                        let r2 = room::simplify(&lp2);
+                        if r2.len() != 4 || (top(&ws2) - z0).abs() >= 1.0 || roofed(&rect, z0) || roofed(&r2, z0) {
+                            continue;
+                        }
+                        if let Some(l) = room::l_union(&rect, &r2) {
+                            rect = l;
+                            for k in ws2 {
+                                if !ws.contains(&k) {
+                                    ws.push(k);
+                                }
+                            }
+                            break 'find;
+                        }
+                    }
+                }
             }
+            if rect.len() != 4 && rect.len() != 6 {
+                return Err(roof::NOT_RECT.into());
+            }
+            let n = rect.len();
             // from the lowest corner, so a stored side means the same edge every time
-            let first = (0..4).min_by(|&i, &j| (rect[i][1], rect[i][0]).partial_cmp(&(rect[j][1], rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+            let first = (0..n).min_by(|&i, &j| (rect[i][1], rect[i][0]).partial_cmp(&(rect[j][1], rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
             rect.rotate_left(first);
             let wl: Vec<&Wall> = ws.iter().map(|i| &walls[*i]).collect();
             let zb = wl.iter().map(|w| w.top).fold(f64::MAX, f64::min);
@@ -1609,6 +1642,8 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let shape = roof::SHAPES[shape_i.min(roof::SHAPES.len() - 1)].0.to_string();
             let side = match r.idx {
                 Some(s) => s,
+                // an L with equal wings: which one runs through
+                None if n == 6 => u.roof_turn,
                 None if shape == "shed" => {
                     // the low eave on the side nearest the cursor
                     (0..4).min_by(|&i, &j| seg_dist(at, rect[i], rect[(i + 1) % 4]).0.total_cmp(&seg_dist(at, rect[j], rect[(j + 1) % 4]).0)).unwrap_or(0) + u.roof_turn
@@ -1618,13 +1653,8 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     long + u.roof_turn
                 }
             } % 4;
-            for f in parts {
-                if let Part::Roof(o) = &f.built.part {
-                    let c = mul2(o.rect.iter().fold([0.0, 0.0], |a, q| add2(a, *q)), 0.25);
-                    if (o.zb - zb).abs() < 1.0 && room::inside(&rect, c) {
-                        return Err("здесь уже есть крыша".into());
-                    }
-                }
+            if roofed(&rect, zb) {
+                return Err("здесь уже есть крыша".into());
             }
             let all = walls_of(parts);
             // a room next to another shares a wall of that room's group: the roof goes with the most walls
@@ -1643,7 +1673,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let mut nb: Vec<(u64, Built)> = Vec::new();
             for f in parts {
                 if let Part::Roof(o) = &f.built.part {
-                    if (o.zb - zb).abs() >= 1.0 || o.rect.len() != 4 {
+                    if (o.zb - zb).abs() >= 1.0 || o.rect.len() != 4 || n != 4 {
                         continue;
                     }
                     let mut o2 = o.clone();
@@ -2607,7 +2637,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         u.hint = if ok {
             "щелчок — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
         } else {
-            "наведите на прямоугольную комнату из стен · Esc — выйти".into()
+            "наведите на комнату из стен: прямоугольную или две буквой Г · Esc — выйти".into()
         };
     }
     if f.left_down {

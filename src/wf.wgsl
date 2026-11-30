@@ -10,7 +10,8 @@ struct WfParams {
     xf1b: vec4<f32>,
     xf2a: vec4<f32>,
     xf2b: vec4<f32>,
-    // x: alpha-test cutoff (0 = off), y: 1 = textured, z: 1 = two-texture blend, w: 1 = unlit material
+    // x: alpha-test cutoff (0 = off, -0.5 blended, -2 additive), y: 1 = textured, z: 1 = two-texture blend,
+    // 2 = multiplied, w: 1 = unlit material, 2 = unlit and $nofog, -1 = lit and $nofog
     flags: vec4<f32>,
 };
 
@@ -321,5 +322,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         out = bevy_pbr::fog::linear_fog(fog, out, distance(in.world_position.xyz, view.world_position), vec3<f32>(0.0));
     }
 #endif
+    if (p.flags.x < -1.5) {
+        // additive: the pipeline blends premultiplied, so a zero alpha keeps what is behind
+        out = vec4<f32>(out.rgb, 0.0);
+    }
     return out;
 }

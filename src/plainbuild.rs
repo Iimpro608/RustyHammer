@@ -366,7 +366,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     let install = req.install.unwrap_or(false);
     let launch = install && req.launch.unwrap_or(false);
     let Some((_, s)) = current(world) else { return Err("the map is not loaded".into()) };
-    let setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
+    let mut setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
     std::fs::create_dir_all(&setup.out).map_err(|e| format!("не создать папку сборки {}: {e}", setup.out.display()))?;
     let base = setup.out.join(&setup.name);
     let mut text = world.resource::<Editor>().doc.render();
@@ -382,11 +382,18 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
     let _ = std::fs::remove_file(base.with_extension("bsp"));
     let _ = std::fs::remove_file(base.with_extension("lin"));
+    let unpacked = unpack_addon_models(world, &setup.out.join("addon_models"))?;
+    if unpacked > 0 {
+        setup.search.push(setup.out.join("addon_models"));
+    }
     let own = crate::content::pack_files(world);
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
         s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
+        if !own.is_empty() {
+            s.stages.push("pack".into());
+        }
         if install {
             s.stages.push("install".into());
         }
@@ -447,6 +454,12 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
             }
             let bsp = base.with_extension("bsp");
             if !own.is_empty() {
+                {
+                    let mut s = st.lock().unwrap();
+                    s.current = Some("pack".into());
+                    s.stage_started = Some(Instant::now());
+                }
+                let t = Instant::now();
                 let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
                 let r = files.and_then(|f| crate::content::pak::add(&bsp, &f));
                 let mut s = st.lock().unwrap();
@@ -454,6 +467,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                     Ok(bytes) => {
                         s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(bytes)));
                         s.pak = Some(json!({"own_files": own.len(), "own_bytes": bytes}));
+                        s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
                     }
                     Err(e) => {
                         s.error = Some(json!({"stage": "pack", "ru": format!("Свои ресурсы не упаковались в карту: {e}"), "line": e}));
@@ -492,6 +506,29 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     b.dialog = false;
     b.show_job = true;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
+}
+
+/// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's
+/// such models are written out beside the build and that folder goes on the compilers' search path.
+fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
+    let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(dir);
+    let mut n = 0;
+    for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
+        let stem = m.trim_end_matches(".mdl");
+        for ext in [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"] {
+            let rel = format!("{stem}{ext}");
+            let Some(b) = lib.vfs.read(&rel) else { continue };
+            let f = dir.join(&rel);
+            if let Some(p) = f.parent() {
+                std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            std::fs::write(&f, b).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Seconds of each stage of the last good build per mode, beside the map's output.

@@ -761,6 +761,11 @@ fn chip_cell() -> &'static Mutex<Chip> {
     C.get_or_init(|| Mutex::new(Chip::default()))
 }
 
+/// Titles of the limits the map is over now.
+pub fn over() -> Vec<String> {
+    chip_cell().lock().unwrap().over.clone()
+}
+
 /// Status bar indicator: the fullest limit; a click opens the window.
 pub fn status_chip(ui: &mut egui::Ui) {
     let c = chip_cell().lock().unwrap().clone();

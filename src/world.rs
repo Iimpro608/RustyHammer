@@ -31,7 +31,7 @@ pub const GAME_ONLY: &str = "в окне не видно, в игре — сра
 pub static PARTS: &[Part] = &[
     Part { code: "moon", class: "light_environment", title: "Луна", about: "Светит на всю карту с одной стороны и кладёт тени; рассеянный свет подсвечивает тень", in_game: AFTER_LIGHT },
     Part { code: "fog", class: "env_fog_controller", title: "Туман", about: "Скрывает даль, делает ночь гуще", in_game: AT_ONCE },
-    Part { code: "disc", class: "env_sun", title: "Диск луны", about: "Рисует саму луну и её ореол на небе", in_game: GAME_ONLY },
+    Part { code: "disc", class: "env_sun", title: "Диск луны", about: "Рисует саму луну и её ореол на небе", in_game: AT_ONCE },
     Part { code: "shadow", class: "shadow_control", title: "Тени от людей и вещей", about: "Куда падают и какого цвета мягкие тени под героями и подвижными вещами", in_game: AT_ONCE },
     Part { code: "eye", class: "env_tonemap_controller", title: "Глаз и свечение", about: "Как глаз привыкает к темноте и как светятся яркие места", in_game: AT_ONCE },
     Part { code: "tint", class: "color_correction", title: "Цветокоррекция", about: "Подкрашивает всю картинку, например в холод или в желтизну", in_game: GAME_ONLY },
@@ -59,15 +59,28 @@ pub struct Preset {
     pub disc: &'static str,
     pub glow: &'static str,
     pub shadow: &'static str,
+    /// A sky every install of the game has; it replaces only another such sky, never the map's own.
+    pub sky: &'static str,
 }
 
 pub static PRESETS: &[Preset] = &[
-    Preset { code: "dead_night", title: "Глухая ночь", about: "Почти ничего не видно: низкая тусклая луна, густой тёмный туман", moon: "90 100 130 70", ambient: "40 46 62 22", height: 24.0, fog: [14, 16, 22], fog_start: 300.0, fog_end: 3200.0, fog_density: 0.97, disc: "170 180 200", glow: "30 34 44", shadow: "20 22 30" },
-    Preset { code: "moon_night", title: "Лунная ночь", about: "Ясная холодная луна, туман только вдали", moon: "170 185 215 200", ambient: "105 120 150 55", height: 40.0, fog: [33, 38, 48], fog_start: 900.0, fog_end: 6000.0, fog_density: 0.85, disc: "235 240 250", glow: "70 82 104", shadow: "40 45 60" },
-    Preset { code: "misty_morning", title: "Туманное утро", about: "Низкое солнце сквозь белёсый туман", moon: "220 210 190 260", ambient: "150 155 165 90", height: 14.0, fog: [150, 155, 160], fog_start: 200.0, fog_end: 3400.0, fog_density: 0.95, disc: "255 240 215", glow: "120 115 100", shadow: "70 70 75" },
-    Preset { code: "dusk", title: "Сумерки", about: "Солнце у края земли, рыжий свет и лиловая тень", moon: "230 140 90 220", ambient: "90 80 110 60", height: 8.0, fog: [70, 55, 65], fog_start: 500.0, fog_end: 4600.0, fog_density: 0.85, disc: "255 170 110", glow: "120 70 50", shadow: "50 40 50" },
-    Preset { code: "grey_day", title: "Пасмурный день", about: "Ровный серый свет, тени слабые, даль в дымке", moon: "200 205 210 300", ambient: "160 165 175 140", height: 60.0, fog: [120, 125, 130], fog_start: 1000.0, fog_end: 7000.0, fog_density: 0.7, disc: "220 220 220", glow: "90 90 90", shadow: "80 80 85" },
+    Preset { code: "day", title: "День", about: "Ясное небо, высокое солнце, даль чуть в дымке", moon: "255 244 225 420", ambient: "150 170 205 130", height: 58.0, fog: [170, 188, 205], fog_start: 2500.0, fog_end: 16000.0, fog_density: 0.45, disc: "255 250 235", glow: "150 135 110", shadow: "90 95 110", sky: "sky_day01_01" },
+    Preset { code: "dusk", title: "Сумерки", about: "Солнце у края земли, рыжий свет и лиловая тень", moon: "230 140 90 220", ambient: "90 80 110 60", height: 8.0, fog: [70, 55, 65], fog_start: 500.0, fog_end: 4600.0, fog_density: 0.85, disc: "255 170 110", glow: "120 70 50", shadow: "50 40 50", sky: "sky_day02_09" },
+    Preset { code: "moon_night", title: "Ночь", about: "Ясная холодная луна, туман только вдали", moon: "170 185 215 200", ambient: "105 120 150 55", height: 40.0, fog: [33, 38, 48], fog_start: 900.0, fog_end: 6000.0, fog_density: 0.85, disc: "235 240 250", glow: "70 82 104", shadow: "40 45 60", sky: "sky_borealis01" },
+    Preset { code: "misty_morning", title: "Туман", about: "Низкое солнце сквозь белёсый туман, дальше сотни шагов ничего не видно", moon: "220 210 190 260", ambient: "150 155 165 90", height: 14.0, fog: [150, 155, 160], fog_start: 200.0, fog_end: 3400.0, fog_density: 0.95, disc: "255 240 215", glow: "120 115 100", shadow: "70 70 75", sky: "sky_day01_05" },
+    Preset { code: "storm", title: "Гроза", about: "Тяжёлые тучи, тусклый холодный свет, темно почти как вечером", moon: "125 135 150 150", ambient: "70 78 92 70", height: 35.0, fog: [58, 64, 72], fog_start: 400.0, fog_end: 3800.0, fog_density: 0.9, disc: "200 205 215", glow: "40 44 52", shadow: "35 38 45", sky: "sky_day02_05" },
+    Preset { code: "dead_night", title: "Глухая ночь", about: "Почти ничего не видно: низкая тусклая луна, густой тёмный туман", moon: "90 100 130 70", ambient: "40 46 62 22", height: 24.0, fog: [14, 16, 22], fog_start: 300.0, fog_end: 3200.0, fog_density: 0.97, disc: "170 180 200", glow: "30 34 44", shadow: "20 22 30", sky: "sky_borealis01" },
+    Preset { code: "grey_day", title: "Пасмурный день", about: "Ровный серый свет, тени слабые, даль в дымке", moon: "200 205 210 300", ambient: "160 165 175 140", height: 60.0, fog: [120, 125, 130], fog_start: 1000.0, fog_end: 7000.0, fog_density: 0.7, disc: "220 220 220", glow: "90 90 90", shadow: "80 80 85", sky: "sky_day01_05" },
 ];
+
+/// The weather tiles of the panel, in order; the other presets stay for «Новая карта».
+pub const TILES: [&str; 5] = ["day", "dusk", "moon_night", "misty_morning", "storm"];
+
+/// A sky that comes with the game rather than with the map.
+pub fn stock_sky(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.is_empty() || n.starts_with("sky_") || n == "painted"
+}
 
 /// «Как сейчас на карте»: back to what the map file holds.
 pub const FROM_FILE: &str = "from_file";
@@ -222,7 +235,7 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
         return res;
     }
     match r.op.as_str() {
-        "info" => info(world),
+        "info" => info_shown(world),
         "set" => {
             let code = r.part.as_deref().ok_or("part")?;
             let p = part(code).ok_or_else(|| format!("{code}: нет такой части"))?;
@@ -258,9 +271,27 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
         "preset" => {
             let code = r.preset.as_deref().ok_or("preset")?;
             let states = preset_states(world.resource::<Editor>(), code)?;
-            let title = if code == FROM_FILE { "как на карте" } else { PRESETS.iter().find(|p| p.code == code).map(|p| p.title).unwrap_or(code) };
+            let preset = PRESETS.iter().find(|p| p.code == code);
+            let title = if code == FROM_FILE { "как на карте" } else { preset.map(|p| p.title).unwrap_or(code) };
+            let label = format!("Мир: {}", title.to_lowercase());
+            let list = skies(world);
+            let sky = {
+                let ed = world.resource::<Editor>();
+                let now = ed.doc.world_key("skyname").unwrap_or_default();
+                match preset {
+                    None => (ed.doc.world_key_file("skyname") != Some(now.clone())).then(|| ed.doc.world_key_file("skyname")),
+                    // the map's own sky stays; a sky missing from this install is not written
+                    Some(p) => (stock_sky(&now) && now != p.sky && list.iter().any(|s| s == p.sky)).then(|| Some(p.sky.to_string())),
+                }
+            };
             let states = alloc_new(world, states);
-            apply(world, &format!("Мир: {}", title.to_lowercase()), states, None)
+            let stroke = Some(world.resource_mut::<WorldUi>().fresh_stroke());
+            editor::apply_stroke(world, &label, states, stroke)?;
+            if let Some(v) = sky {
+                editor::apply_world_key_stroke(world, &label, "skyname", v, stroke)?;
+            }
+            crate::env::sync(world);
+            info(world)
         }
         "overview" => overview(world, r.on),
         "sky_fog" => {
@@ -364,6 +395,16 @@ fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, Str
             out.push((0, Some(e)));
         }
     }
+    // a map without the disc gets one, so the sun or the moon of the weather stands in the sky
+    if find(ed, "env_sun").is_none() && find(ed, "light_environment").is_some() {
+        let mut e = fresh(ed, "disc")?;
+        let yaw = fmt_num(light_yaw(bearing));
+        e.set("angles", format!("0 {yaw} 0"));
+        e.set("pitch", fmt_num(-p.height));
+        e.set("rendercolor", p.disc);
+        e.set("overlaycolor", p.glow);
+        out.push((0, Some(e)));
+    }
     Ok(out)
 }
 
@@ -404,6 +445,19 @@ pub fn info_of(ed: &Editor, ov: bool, open: bool) -> Value {
         "overview": ov,
         "open": open,
     })
+}
+
+/// [`info`] with what the 3D view draws beyond the world (sky room, disc).
+fn info_shown(world: &mut World) -> ActionResult {
+    let mut v = info(world)?;
+    v["shown"] = crate::sky3d::info(world);
+    let w = world.resource::<WorldUi>();
+    v["tiles"] = TILES
+        .iter()
+        .filter_map(|c| PRESETS.iter().find(|p| p.code == *c))
+        .map(|p| json!({"code": p.code, "title": p.title, "sky": p.sky, "picture": w.thumbs.get(p.sky).is_some_and(|t| t.is_some())}))
+        .collect();
+    Ok(v)
 }
 
 /// Skies the game content has: every name with all six faces under materials/skybox.
@@ -510,12 +564,21 @@ pub struct WorldUi {
     pub zone_kind: Option<String>,
     pub listening: Option<String>,
     pub scape_names: Option<Vec<String>>,
+    /// The open map is not the generator's working copy: its zones come from the game's own soundscapes.
+    pub plain: bool,
     pub luts: Option<Vec<String>>,
     pub skies: Option<Vec<String>>,
     pub thumbs: std::collections::HashMap<String, Option<bevy_egui::egui::TextureHandle>>,
 }
 
 impl WorldUi {
+    /// An undo stroke of its own, for a change made of several edits.
+    pub fn fresh_stroke(&mut self) -> u64 {
+        self.next_stroke += 1;
+        self.stroke = None;
+        (1u64 << 62) + self.next_stroke
+    }
+
     /// Stroke for a change of control `what`: the same while it keeps changing, fresh after a pause.
     pub fn stroke_for(&mut self, what: &str, fresh: bool) -> u64 {
         let now = std::time::Instant::now();
@@ -538,6 +601,10 @@ impl WorldUi {
 
 /// Leaving the «Мир» tab brings the camera and the fog back from «Весь мир».
 fn leave_overview(world: &mut World) {
+    let plain = crate::app::is_plain(world);
+    if world.resource::<WorldUi>().plain != plain {
+        world.resource_mut::<WorldUi>().plain = plain;
+    }
     let w = world.resource::<WorldUi>();
     if !w.open && w.overview.is_some() {
         let _ = overview(world, Some(false));

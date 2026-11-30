@@ -31,6 +31,9 @@ mod windows;
 
 pub use extra::ui_command;
 
+/// A «Поставить» click that came before the model's ghost could show: the model and when.
+static PLACE_WAIT: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
 use std::collections::{HashMap, HashSet};
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -202,6 +205,12 @@ pub struct UiState {
     pub block_shape: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
+    /// The block the drag would make, Source units, and which of its sides lie on a neighbour's face.
+    pub block_box: Option<([f64; 3], [f64; 3])>,
+    pub block_stuck: [bool; 4],
+    /// Material of a new block's every side, and whether the material window is choosing it.
+    pub block_material: String,
+    pub block_pick: bool,
     /// A cut line being drawn: the press (ray and screen point) and the ends so far, Source units.
     pub clip: Option<(Ray3d, Vec2)>,
     pub clip_line: Option<([f64; 3], [f64; 3])>,
@@ -304,6 +313,10 @@ impl UiState {
             block_shape: "block",
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
+            block_box: None,
+            block_stuck: [false; 4],
+            block_material: crate::brushes::BOX_MATERIAL.to_string(),
+            block_pick: false,
             clip: None,
             clip_line: None,
             grips: Default::default(),
@@ -609,6 +622,16 @@ pub(crate) fn cam_control(
             } else {
                 t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
             }
+            let said = if shift {
+                format!("{} {:.0}", if t.brush == crate::sculpt::Brush::Stamp { "Высота" } else { "Сила" }, t.strength)
+            } else if t.brush == crate::sculpt::Brush::Ramp {
+                format!("Ширина {:.0}", t.ramp_width)
+            } else if t.brush == crate::sculpt::Brush::Trail {
+                format!("Ширина {:.0}", t.path_width)
+            } else {
+                format!("{} {:.0}", if t.brush == crate::sculpt::Brush::Stamp { "Размер" } else { "Радиус" }, t.radius)
+            };
+            t.wheel_said = Some((said, std::time::Instant::now()));
         } else if ui.tool.is_brush() && ctrl && !looking {
             // Ctrl+wheel sizes the brush
             let k = 1.15f32.powf(notches);
@@ -662,6 +685,7 @@ fn hotkeys(
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
     drawing: Option<Res<crate::disp_new::TerrainDraw>>,
+    mut world_ui: ResMut<crate::world::WorldUi>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -696,12 +720,26 @@ fn hotkeys(
             ui.browser.replace_for = false;
         } else if ui.settings_open {
             ui.settings_open = false;
+        } else if ui.tab == Tab::World {
+            // the open choice of sky or colour table first, then a zone being placed, then the tab
+            if world_ui.sky_pick || world_ui.lut_pick {
+                world_ui.sky_pick = false;
+                world_ui.lut_pick = false;
+            } else if world_ui.zone_add {
+                actions.push(Action::World(crate::world::WorldReq { op: "zone_arm".into(), on: Some(false), ..Default::default() }));
+            } else {
+                ui.tab = Tab::Props;
+            }
         } else if ui.tool == Tool::Build {
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if drawing.as_ref().is_some_and(|d| d.armed) {
             // the «Новый рельеф» card answers Esc itself: its question, else the drawing's «Отмена»
+        } else if ui.tool == Tool::Terrain && ui.terrain.erode_busy.is_some() {
+            ui.terrain.erode_cancel = true;
+        } else if ui.tool == Tool::Terrain && ui.terrain.level_pick {
+            ui.terrain.level_pick = false;
         } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
             ui.terrain.ramp_a = None;
         } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {
@@ -947,6 +985,84 @@ pub fn block_corners(a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<([f64; 
     Some(([x0, y0, z], [x1, y1, z + height.max(1.0).round() as f64]))
 }
 
+/// How near a side of a new block must come to a neighbour's face to lie on it, Source units.
+fn stick_reach(grid: f32) -> f64 {
+    (grid as f64 * 0.5).clamp(4.0, 32.0)
+}
+
+/// The block of a drag from `a` to `b` with its sides laid on the faces of neighbouring brushes where
+/// they come within reach, so a beginner's block meets a wall flush instead of a grid step off. The
+/// rest goes outward by the grid as [`block_corners`]. Returns the box and which of −x, +x, −y, +y stuck.
+fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<(([f64; 3], [f64; 3]), [bool; 4])> {
+    let (mut lo, mut hi) = block_corners(a, b, grid, height)?;
+    let (sa, sb) = (to_source(a), to_source(b));
+    let raw_lo = [sa[0].min(sb[0]) as f64, sa[1].min(sb[1]) as f64];
+    let raw_hi = [sa[0].max(sb[0]) as f64, sa[1].max(sb[1]) as f64];
+    let reach = stick_reach(grid);
+    let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return Some(((lo, hi), [false; 4])) };
+    // best[k][0]: a plane for the low side of axis k, best[k][1]: for the high side, with its distance
+    let mut best = [[None::<(f64, f64)>; 2]; 2];
+    for (id, i) in &brushes.info {
+        let g = &i.geo;
+        if g.disp || g.tools || i.huge() || !brushes.pickable(*id) {
+            continue;
+        }
+        if g.hi[2] < lo[2] - reach || g.lo[2] > hi[2] + reach {
+            continue;
+        }
+        for k in 0..2 {
+            let o = 1 - k;
+            if g.hi[o] < raw_lo[o] - reach || g.lo[o] > raw_hi[o] + reach {
+                continue;
+            }
+            for (side, at) in [(0, raw_lo[k]), (1, raw_hi[k])] {
+                for plane in [g.lo[k], g.hi[k]] {
+                    let d = (plane - at).abs();
+                    if d <= reach && best[k][side].is_none_or(|(_, bd)| d < bd) {
+                        best[k][side] = Some((plane, d));
+                    }
+                }
+            }
+        }
+    }
+    let mut stuck = [false; 4];
+    for k in 0..2 {
+        if let Some((p, _)) = best[k][0] {
+            lo[k] = p.round();
+            stuck[k * 2] = true;
+        }
+        if let Some((p, _)) = best[k][1] {
+            hi[k] = p.round();
+            stuck[k * 2 + 1] = true;
+        }
+        if hi[k] - lo[k] < 1.0 {
+            return None;
+        }
+    }
+    // the two picked points say nothing of the ground under the other corners: on a slope, or with one end
+    // on a block and the other beside it, the bottom goes down to the lowest ground under the footprint
+    let from = sa[2].max(sb[2]) as f64 + 64.0;
+    let step = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 16.0).max(16.0);
+    let (nx, ny) = (((hi[0] - lo[0]) / step).ceil() as usize, ((hi[1] - lo[1]) / step).ceil() as usize);
+    let none = std::collections::HashSet::new();
+    let mut floor: Option<f64> = None;
+    for i in 0..=nx {
+        for j in 0..=ny {
+            let x = lo[0] + (hi[0] - lo[0]) * i as f64 / nx.max(1) as f64;
+            let y = lo[1] + (hi[1] - lo[1]) * j as f64 / ny.max(1) as f64;
+            if let Some(z) = brushes.ground_z(x, y, from, 128.0, &none) {
+                floor = Some(floor.map_or(z, |f: f64| f.min(z)));
+            }
+        }
+    }
+    if let Some(f) = floor {
+        let h = hi[2] - lo[2];
+        lo[2] = f.floor();
+        hi[2] = lo[2] + h;
+    }
+    Some(((lo, hi), stuck))
+}
+
 /// An end of a cut line in Source units, snapped to the grid across the ground.
 pub fn clip_point(p: Vec3, grid: f32) -> [f64; 3] {
     let s = to_source(p);
@@ -1079,7 +1195,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     // a kit piece lands flush against the pieces around it; Ctrl puts it down freely
                     let rot = scene::angles_to_quat(0.0, yaw, 0.0);
                     let (lo, hi) = crate::pick::transform_aabb(&Mat4::from_scale_rotation_translation(Vec3::splat(js), rot, o), info.min, info.max);
-                    let kit = (!ctrl).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
+                    let kit = (!ctrl && kitbar::building()).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
                     if let Some(h) = &kit {
                         o += h.by;
                     }
@@ -1098,7 +1214,21 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
             }
             world.resource_mut::<UiState>().ghost_origin = ghost_origin;
-            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+            let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            // a model just taken from the catalogue loads for a few frames: a click before its ghost shows is
+            // kept and goes in once it does, instead of being lost
+            let waited = {
+                let mut w = PLACE_WAIT.lock().unwrap();
+                if clicked && ghost_origin.is_none() && origin.is_some() {
+                    *w = place_model.clone().map(|m| (m, std::time::Instant::now()));
+                }
+                let due = !clicked && ghost_origin.is_some() && w.as_ref().is_some_and(|(m, at)| Some(m) == place_model.as_ref() && at.elapsed().as_secs_f32() < 2.0);
+                if ghost_origin.is_some() || w.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() >= 2.0) {
+                    *w = None;
+                }
+                due
+            };
+            if (clicked || waited) && !over_ui {
                 if let Some(o) = ghost_origin {
                     let pos = Some(to_source(o));
                     let scale_kv = (vary && (js - 1.0).abs() > 1e-3).then(|| {
@@ -1211,19 +1341,35 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             if buttons.just_pressed(MouseButton::Left) && !over_ui {
                 world.resource_mut::<UiState>().block = hit.map(|h| h.0);
             }
+            let grid = world.resource::<ViewState>().grid;
+            let (start, height) = {
+                let u = world.resource::<UiState>();
+                (u.block, u.block_height)
+            };
+            let shaped = match (start, hit) {
+                (Some(a), Some((b, _))) => block_box(world, a, b, grid, height),
+                _ => None,
+            };
+            {
+                let mut u = world.resource_mut::<UiState>();
+                u.block_box = shaped.map(|s| s.0);
+                u.block_stuck = shaped.map_or([false; 4], |s| s.1);
+            }
             if buttons.just_released(MouseButton::Left) {
                 let start = world.resource_mut::<UiState>().block.take();
-                let (Some(a), Some((b, _))) = (start, hit) else { return };
-                let grid = world.resource::<ViewState>().grid;
-                let (shape, sides, height) = {
+                world.resource_mut::<UiState>().block_box = None;
+                if start.is_none() || hit.is_none() {
+                    return;
+                }
+                let (shape, sides, material) = {
                     let u = world.resource::<UiState>();
-                    (u.block_shape, u.block_sides, u.block_height)
+                    (u.block_shape, u.block_sides, u.block_material.clone())
                 };
-                let Some((lo, hi)) = block_corners(a, b, grid, height) else {
+                let Some(((lo, hi), _)) = shaped else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
                     return;
                 };
-                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), ..Default::default() }));
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), material: Some(material), ..Default::default() }));
             }
         }
         Tool::Clip => {
@@ -1278,7 +1424,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex => {
             world.resource_mut::<UiState>().ghost_origin = None;
-            if tool != Tool::Rotate && !gizmo_busy && grips::viewport(world, tool == Tool::Vertex, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
+            if tool != Tool::Rotate && !world.resource::<UiState>().hd.dragging() && grips::viewport(world, tool == Tool::Vertex, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
                 return;
             }
             if buttons.just_pressed(MouseButton::Left) && !over_ui && !gizmo_busy {
@@ -1560,8 +1706,7 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Res<ViewState>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
-    let view_grid = view.grid;
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
     // heights of the selected brushes, for the cut sheet
     let brush_box = match (bsel, bview) {
         (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
@@ -1695,13 +1840,37 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     if ui.tool == Tool::Block {
         if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
             let c = Color::srgb(0.55, 0.85, 1.0);
-            match block_corners(a, b, view_grid, ui.block_height) {
+            match ui.block_box {
                 Some((lo, hi)) => {
                     // the shape's own outline: its corners joined where they share two faces
                     let pts = crate::reshape::shape_points(ui.block_shape, lo, hi, ui.block_sides).unwrap_or_default();
                     let at = |p: [f64; 3]| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
                     for (i, j) in crate::reshape::point_edges(&pts) {
                         gizmos.line(at(pts[i]), at(pts[j]), c);
+                    }
+                    // a side laid on a neighbour's face shows as a bright upright edge pair
+                    let stick = Color::srgb(1.0, 0.85, 0.3);
+                    for (n, on) in ui.block_stuck.iter().enumerate() {
+                        if !on {
+                            continue;
+                        }
+                        let (k, v) = (n / 2, if n % 2 == 0 { lo[n / 2] } else { hi[n / 2] });
+                        let o = 1 - k;
+                        let mut p0 = lo;
+                        let mut p1 = lo;
+                        p0[k] = v;
+                        p1[k] = v;
+                        p1[o] = hi[o];
+                        for z in [lo[2], hi[2]] {
+                            p0[2] = z;
+                            p1[2] = z;
+                            gizmos.line(at(p0), at(p1), stick);
+                        }
+                        let (mut q0, mut q1) = (p0, p1);
+                        q0[2] = lo[2];
+                        q1[2] = hi[2];
+                        gizmos.line(at(q0), at([q0[0], q0[1], hi[2]]), stick);
+                        gizmos.line(at([q1[0], q1[1], lo[2]]), at(q1), stick);
                     }
                 }
                 None => {
@@ -2298,6 +2467,9 @@ fn ui_system(
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
+        if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
+            block_material(ui, u, &mut face_ui, &lib.vfs);
+        }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
             egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
@@ -2382,6 +2554,24 @@ fn ui_system(
                 }
             }
         }
+        if let (Tool::Block, Some((lo, hi))) = (&u.tool, u.block_box) {
+            let top = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, hi[2] as f32]));
+            if let Ok(sp) = cam.world_to_viewport(gt, top) {
+                let n = |x: f64| crate::names::num(x, 0);
+                let m = |x: f64| crate::names::num(x / tools::UNITS_PER_M as f64, 1);
+                let (w, d, h) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+                let mut txt = format!("{} × {} × {} ед.\n{} × {} × {} м", n(w), n(d), n(h), m(w), m(d), m(h));
+                if u.block_stuck.iter().any(|s| *s) {
+                    txt.push_str("\nприжат к соседнему брашу");
+                }
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "block_size".into()));
+                let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(190, 230, 255));
+                let rr = egui::Rect::from_center_size(egui::pos2(sp.x / zoom, sp.y / zoom - 30.0), g.size() + egui::vec2(12.0, 8.0));
+                painter.rect_filled(rr, 4.0, egui::Color32::from_black_alpha(170));
+                painter.galley(rr.min + egui::vec2(6.0, 4.0), g, egui::Color32::WHITE);
+                theme::mark(&ctx, "block:size", rr);
+            }
+        }
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
             if view_rect.contains(cp) {
@@ -2416,7 +2606,7 @@ fn ui_system(
             brush: brush_view,
         };
         handles::paint(&ctx, &mut u.hd, zoom, view_rect);
-        if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.busy() {
+        if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.dragging() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
@@ -2695,6 +2885,14 @@ fn ui_system(
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
             crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+            if u.block_pick {
+                if let Some(n) = face_ui.picked.take() {
+                    u.block_material = n;
+                    u.block_pick = false;
+                } else if !face_ui.browser {
+                    u.block_pick = false;
+                }
+            }
             build::take_pick(&mut build_ui, &mut face_ui);
         }
         extra::history_window(&ctx, u, &mut cx);
@@ -2757,7 +2955,7 @@ fn ui_system(
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>();
         actions.ui_report = serde_json::json!({
-            "tab": if u.tab == Tab::Browser { "browser" } else { "props" },
+            "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
             "source": if u.browser.source == browser::Source::Catalog { "catalog" } else { "map" },
             "view": u.browser.view.code(),
@@ -2805,7 +3003,10 @@ fn ui_system(
         });
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
+        actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material});
+        actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
+        actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 
@@ -2851,6 +3052,29 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
 }
 
 /// Settings of the brush, ruler and figure tools above the panel.
+/// «Блок»: the material every side of a new block gets, chosen by its picture.
+fn block_material(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &std::sync::Arc<crate::vfs::Vfs>) {
+    ui.add_space(4.0);
+    theme::section(ui, "Материал");
+    ui.horizontal(|ui| {
+        let tex = f.thumb(ui.ctx(), vfs, &u.block_material);
+        let r = crate::faces::swatch(ui, tex, 56.0).on_hover_text("Выбрать по картинке");
+        theme::mark(ui.ctx(), "block:material", r.rect);
+        ui.vertical(|ui| {
+            let short = u.block_material.rsplit('/').next().unwrap_or(&u.block_material).to_lowercase();
+            ui.add(egui::Label::new(egui::RichText::new(short).strong()).truncate());
+            ui.label(theme::faint("у всех сторон нового блока"));
+            let b = ui.button("Сменить…").on_hover_text("Каталог материалов с картинками");
+            theme::mark(ui.ctx(), "block:material_browse", b.rect);
+            if r.clicked() || b.clicked() {
+                f.browser = true;
+                f.target = true;
+                u.block_pick = true;
+            }
+        });
+    });
+}
+
 fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
     match u.tool {
@@ -2908,7 +3132,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| terrain::options(ui, u));
         }
         Tool::Foliage => {
-            frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex));
+            // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.42).max(160.0) };
+            egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
         }
         Tool::Block => {
             frame.show(ui, |ui| {

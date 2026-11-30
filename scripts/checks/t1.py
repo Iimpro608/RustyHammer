@@ -7,6 +7,9 @@ import terrain_h as T
 
 tag = sys.argv[1] if len(sys.argv) > 1 else 't1'
 VMF = W + '/edit/rp_widowsfield_a1.vmf'
+PRI = W + '/pristine'
+for f in ('rp_widowsfield_a1.vmf', '.snapshot.vmf', '.snapshot.json'):
+    shutil.copy2(f'{PRI}/{f}', f'{W}/edit/{f}')
 tr = T.Terrain(VMF)
 text = open(VMF, encoding='utf-8', errors='replace').read()
 water = None

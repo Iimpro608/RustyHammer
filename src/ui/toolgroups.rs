@@ -273,7 +273,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         (all.clone(), Vec::new())
     };
     let h = tile.height().clamp(30.0, 50.0);
-    let w = if h < 44.0 { 40.0 } else { 70.0 };
+    let w: f32 = if h < 44.0 { 40.0 } else { 70.0 };
     let r = egui::Area::new(egui::Id::new("tool_group_row"))
         .order(egui::Order::Middle)
         .fixed_pos(egui::pos2(strip.right() + 4.0, tile.top()))
@@ -287,7 +287,10 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                     for d in shown {
                         let on = held == Some(d.id);
                         let tip = format!("{}\n{}", cmds::tip(d.cmd, st), d.hint);
-                        let clicked = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
+                        // a long caption («Новый рельеф») widens its tile instead of running into the next one
+                        let px = if h < 44.0 { 10.5 } else { 11.5 };
+                        let text_w = if h < 38.0 { 0.0 } else { ui.painter().layout_no_wrap(d.label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x + 14.0 };
+                        let clicked = ui.allocate_ui(egui::vec2(w.max(text_w), h),|ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
                         if clicked {
                             run.push(d.cmd);
                             g.mode_req = d.mode;

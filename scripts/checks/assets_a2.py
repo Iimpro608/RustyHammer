@@ -13,6 +13,8 @@ install_copy()
 vmf = make_map()
 root = os.path.dirname(vmf) + '/content'
 shutil.rmtree(W + '/out', ignore_errors=True)
+# a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
+shutil.rmtree(W + '/autosave', ignore_errors=True)
 brick_png = png(f'{FILES}/Старый кирпич.png', 300, 200, brick)
 grass_png = png(f'{FILES}/трава.png', 128, 128, grass)
 dirt_png = png(f'{FILES}/земля.png', 128, 128, dirt)

@@ -379,7 +379,14 @@ fn bar(
     let zoom = ctx.zoom_factor();
     let room = uis.as_ref().and_then(|u| u.view_rect).map_or_else(crate::ui::theme::work_rect, |r| egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()));
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
-    egui::Area::new(egui::Id::new("light_bar"))
+    // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
+    // instead of pushed back over it
+    let bar_id = egui::Id::new("light_bar");
+    let at = match ctx.memory(|m| m.area_rect(bar_id)) {
+        Some(prev) if at.x + prev.width() > room.max.x => egui::pos2(room.min.x + 4.0, at.y + prev.height().min(80.0) + 4.0),
+        _ => at,
+    };
+    egui::Area::new(bar_id)
         .order(egui::Order::Middle)
         .fixed_pos(at)
         .constrain_to(room)
@@ -1212,8 +1219,11 @@ fn shadow_cap(world: &mut World, n: usize) -> usize {
             }
             l.cap_held = (held, Some(now));
         } else if now.duration_since(at) > Duration::from_secs(10) {
+            // never measured (saving, building, a frame limit): undo, and wait as after a failed try
             l.cap_probe = None;
             l.shadow_cap = prev;
+            l.cap_cool = Some(now + Duration::from_secs(30));
+            l.cap_held = (held, Some(now));
         }
     } else if let Some(c) = l.shadow_cap.filter(|_| measured && median < SLOW_MS * 0.5 && l.cap_raise.is_some_and(|t| now > t)) {
         // the machine may have been busy with something else when the cut was made: give one lamp back
@@ -1352,7 +1362,8 @@ pub fn status(l: &Lit) -> String {
         Mode::Flat => String::new(),
         Mode::Fast => {
             let mut s = format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников"));
-            if let Some(c) = l.shadow_cap.filter(|c| *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
+            // a cut still on trial may be undone within a second: say nothing until it is kept
+            if let Some(c) = l.shadow_cap.filter(|c| l.cap_probe.is_none() && *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
                 s += &format!(" · тени у ламп: {c} из {}, больше эта карта не тянет", QUALITY[l.quality.min(QUALITY.len() - 1)].1);
             }
             s

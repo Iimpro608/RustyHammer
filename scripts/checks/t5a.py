@@ -149,7 +149,7 @@ try:
     names = dict(tt['swatches'])
     roles = tt['auto_roles']
     print('roles:', [names.get(r) for r in roles], 'radius', round(tt['radius']))
-    check(all(roles) and 'камень' in names[roles[0]] and 'зелён' in names[roles[1]] and 'тёмн' in names[roles[2]], 'roles from the palette: rock, green, dark earth')
+    check(all(roles[:3]) and roles[3] is None and 'камень' in names[roles[0]] and 'зелён' in names[roles[1]] and 'тёмн' in names[roles[2]], 'roles from the palette: rock, green, dark earth; «Вершины» off')
     rects = e.ui()['rects']
     check(all(f'auto:role:{i}' in rects for i in range(3)) and 'auto:selection' in rects, 'role rows and the selection button on the card')
 

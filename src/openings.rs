@@ -37,8 +37,16 @@ fn is_box(text: &str, lo: [f64; 3], hi: [f64; 3]) -> bool {
     cs.len() == 8 && cs.iter().all(|c| (0..3).all(|k| (c[k] - lo[k]).abs() < EPS || (c[k] - hi[k]).abs() < EPS))
 }
 
+/// A door or a window: closed at both ends of the wall along `axis` and under its top. What is open at an end
+/// or at the top is the room beside something laid against the wall, not a hole in it.
+fn is_opening(h: &Aabb, lo: [f64; 3], hi: [f64; 3], axis: usize) -> bool {
+    h.0[axis] > lo[axis] + EPS && h.1[axis] < hi[axis] - EPS && h.1[2] < hi[2] - EPS
+}
+
 /// The boxes of `id`'s entity that make one wall with it: same thickness across on the same line, joined
-/// face to face. A floor or another wall tied into the same entity is not part of it.
+/// face to face. A floor or another wall tied into the same entity is not part of it, and neither is a step
+/// or a platform of the same thickness laid against it: a wall cut by «Вычесть» or moved openings is split
+/// only on the planes of its openings, so a joint on any other plane is where two things meet.
 fn pieces_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Vec<(u64, Aabb)>> {
     let ent = b.info.get(&id)?.owner.entity()?;
     let boxed = |i: &u64| -> Option<Aabb> {
@@ -57,19 +65,46 @@ fn pieces_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Vec<(u64, Aabb)>> {
             continue;
         }
         let slab: Vec<&(u64, Aabb)> = all.iter().filter(|(_, x)| (x.0[across] - me.0[across]).abs() < EPS && (x.1[across] - me.1[across]).abs() < EPS).collect();
-        let mut group: Vec<(u64, Aabb)> = vec![(id, me)];
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for c in &slab {
-                if !group.iter().any(|g| g.0 == c.0) && group.iter().any(|g| touch(&g.1, &c.1)) {
-                    group.push(**c);
-                    grew = true;
+        let grow = |joins: &dyn Fn(&Aabb, &Aabb) -> bool| -> Option<Vec<(u64, Aabb)>> {
+            let mut group: Vec<(u64, Aabb)> = vec![(id, me)];
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for c in &slab {
+                    if !group.iter().any(|g| g.0 == c.0) && group.iter().any(|g| touch(&g.1, &c.1) && joins(&g.1, &c.1)) {
+                        group.push(**c);
+                        grew = true;
+                    }
+                }
+                if group.len() > MAX_PIECES {
+                    return None;
                 }
             }
-            if group.len() > MAX_PIECES {
-                return None;
-            }
+            Some(group)
+        };
+        let mut group = grow(&|_, _| true)?;
+        let boxes: Vec<Aabb> = group.iter().map(|g| g.1).collect();
+        let lo = [0, 1, 2].map(|k| boxes.iter().map(|b| b.0[k]).fold(f64::MAX, f64::min));
+        let hi = [0, 1, 2].map(|k| boxes.iter().map(|b| b.1[k]).fold(f64::MIN, f64::max));
+        let k = 1 - across;
+        let (hs, open): (Vec<Aabb>, Vec<Aabb>) = holes(&boxes, lo, hi).unwrap_or_default().into_iter().partition(|h| is_opening(h, lo, hi, k));
+        if !hs.is_empty() {
+            // the plane two boxes meet on, as (axis, coordinate)
+            let joint = |p: &Aabb, q: &Aabb| {
+                (0..3).find_map(|k| {
+                    if (p.1[k] - q.0[k]).abs() < EPS {
+                        Some((k, p.1[k]))
+                    } else if (q.1[k] - p.0[k]).abs() < EPS {
+                        Some((k, q.1[k]))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let on = |set: &[Aabb], k: usize, c: f64| set.iter().any(|h| (h.0[k] - c).abs() < EPS || (h.1[k] - c).abs() < EPS);
+            // a joint on the plane of an opening, and not on the plane of the room beside a longer platform
+            let on_opening = |p: &Aabb, q: &Aabb| joint(p, q).is_some_and(|(k, c)| on(&hs, k, c) && !on(&open, k, c));
+            group = grow(&on_opening)?;
         }
         let along = |g: &[(u64, Aabb)]| {
             let k = 1 - across;
@@ -100,7 +135,7 @@ pub fn wall_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Wall> {
         return None;
     }
     let holes = holes(&boxes, lo, hi)?;
-    if holes.is_empty() || holes.iter().any(|h| (h.0[across] - lo[across]).abs() > EPS || (h.1[across] - hi[across]).abs() > EPS) {
+    if holes.is_empty() || holes.iter().any(|h| !is_opening(h, lo, hi, axis) || (h.0[across] - lo[across]).abs() > EPS || (h.1[across] - hi[across]).abs() > EPS) {
         return None;
     }
     let material = b.info.get(&ids[0])?.key.mats.iter().find(|m| !m.starts_with("TOOLS/")).cloned()?;
@@ -211,7 +246,7 @@ pub fn rebuild(ed: &mut Editor, w: &Wall, holes: &[Aabb]) -> Result<(Vec<SolidCh
     let mut made = Vec::new();
     for s in cur {
         // the wall's own finish (brick outside, plaster inside, tuned texture shifts) goes onto the new pieces
-        let s = crate::reshape::dressed_like(&s, &old, w.lo, w.hi).ok_or("Отделка стены не переносится на новые части — проём не тронут")?;
+        let s = crate::reshape::dressed_like(&s, &old, w.lo, w.hi)?;
         let nid = ed.doc.alloc_id();
         changes.push((nid, Some(crate::reshape::with_new_ids(&s, nid, || ed.doc.alloc_id())), w.owner.clone()));
         made.push(nid);

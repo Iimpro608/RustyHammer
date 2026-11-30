@@ -468,9 +468,12 @@ fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
 /// `text` with every side wearing the look (material, texture axes) of the side of `sources` that lies the
 /// same way: on the same plane over the same spot first, then on the same plane, then the same kind of side
 /// (on the outline `lo`..`hi` or inside it, as an opening's reveal), then any facing that way. Texture axes
-/// carry their shift in world terms, so a side on the same plane keeps its pattern where it was. None when a
-/// side has nothing facing its way to take the look from.
-pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Option<String> {
+/// carry their shift in world terms, so a side on the same plane keeps its pattern where it was. Err with a
+/// plain reason when a side has nothing facing its way to take the look from, or when a side on the outline
+/// covers old sides that look different (brick on one half, plaster on the other): one look would paint over
+/// the other.
+pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Result<String, String> {
+    let lost = || "Отделку стены не перенести на новые части — проём не тронут".to_string();
     struct Src {
         n: V3,
         d: f64,
@@ -499,7 +502,7 @@ pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Option<St
     let mut src: Vec<Src> = Vec::new();
     for t in sources {
         let kvs = brushedit::side_kvs(t);
-        for (n, d, c, l, h, i) in polys(t)? {
+        for (n, d, c, l, h, i) in polys(t).ok_or_else(lost)? {
             if let Some(kv) = kvs.get(i) {
                 src.push(Src { n, d, c, lo: l, hi: h, kv: kv.clone() });
             }
@@ -510,7 +513,22 @@ pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Option<St
         c[a] > lo[a] + EPS && c[a] < hi[a] - EPS
     };
     let mut sides = brushedit::side_kvs(text);
-    for (n, d, c, _, _, i) in polys(text)? {
+    for (n, d, c, flo, fhi, i) in polys(text).ok_or_else(lost)? {
+        if !inner(n, c) {
+            let a = (0..3).max_by(|x, y| n[*x].abs().total_cmp(&n[*y].abs())).unwrap();
+            let looks: std::collections::BTreeSet<(String, String, String)> = src
+                .iter()
+                .filter(|s| dot(s.n, n) > 0.999 && (s.d - d).abs() < EPS)
+                .filter(|s| (0..3).filter(|k| *k != a).all(|k| s.hi[k].min(fhi[k]) - s.lo[k].max(flo[k]) > EPS))
+                .map(|s| {
+                    let get = |k: &str| s.kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                    (get("material").to_ascii_uppercase(), get("uaxis"), get("vaxis"))
+                })
+                .collect();
+            if looks.len() > 1 {
+                return Err("С одной стороны у стены разная отделка — после сдвига одна закрасила бы другую. Проём не тронут".into());
+            }
+        }
         let tier = |s: &Src| {
             let plane = (s.d - d).abs() < EPS;
             if plane && (0..3).all(|a| c[a] > s.lo[a] - EPS && c[a] < s.hi[a] + EPS) {
@@ -525,7 +543,7 @@ pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Option<St
         };
         let best = src.iter().filter(|s| dot(s.n, n) > 0.999).min_by(|p, q| {
             tier(p).cmp(&tier(q)).then((p.d - d).abs().total_cmp(&(q.d - d).abs())).then(len(sub(p.c, c)).total_cmp(&len(sub(q.c, c))))
-        })?;
+        }).ok_or_else(lost)?;
         let Some(side) = sides.get_mut(i) else { continue };
         for key in ["material", "uaxis", "vaxis", "rotation", "lightmapscale", "smoothing_groups"] {
             let Some(v) = best.kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()) else { continue };
@@ -535,7 +553,7 @@ pub fn dressed_like(text: &str, sources: &[String], lo: V3, hi: V3) -> Option<St
             }
         }
     }
-    Some(with_sides(text, &sides))
+    Ok(with_sides(text, &sides))
 }
 
 /// The solid under a new id, with new side ids.

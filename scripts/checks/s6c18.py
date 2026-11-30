@@ -344,6 +344,89 @@ try:
     except RuntimeError as x:
         check(False, f'the wall with openings: stopped at {x}')
 
+    # ---- a platform of the wall's own thickness under it, in the same func_detail: a door cut through the wall
+    # down into the platform leaves the platform whole (one as long as the wall, one longer)
+    tool(e, 'select')
+    for x0, reach in ((-2000, 0), (-3200, 64)):
+        e.call(cmd='brush', op='clear')
+        wl = e.call(cmd='brush', op='box', lo=[x0 - 256, 300, 16], hi=[x0 + 256, 316, 144]).get('created')
+        pl = e.call(cmd='brush', op='box', lo=[x0 - 256 - reach, 300, 0], hi=[x0 + 256 + reach, 316, 16]).get('created')
+        e.call(cmd='brush', op='tie', ids=[wl, pl], **{'class': 'func_detail'})
+        e.settle(4)
+        tied = info(e).get('ids') or []
+        boxes = {t: box_of(e, t) for t in tied}
+        wl = next((t for t, b in boxes.items() if b and b[0][2] == 16), None)
+        pl = next((t for t, b in boxes.items() if b and b[0][2] == 0), None)
+        cw = e.call(cmd='brush', op='box', lo=[x0 + 96, 290, 64], hi=[x0 + 160, 326, 112]).get('created')
+        e.call(cmd='brush', op='subtract', ids=[wl, cw], brush=cw)
+        e.settle(4)
+        plat = box_of(e, pl)
+        cd = e.call(cmd='brush', op='box', lo=[x0 - 160, 290, 8], hi=[x0 - 112, 326, 104]).get('created')
+        e.call(cmd='brush', op='clear')
+        cam(e, [x0 + 0.37, -120.41, 230.73], [14.3, 90.2])
+        click_at(e, (x0 + 60, 300, 130))
+        click_at(e, (x0 - 136, 290, 60), shift=True)
+        i = info(e)
+        if i.get('cutter') != cd and cd in (i.get('ids') or []):
+            e.click('brush:cutter_swap', frames=8)
+        n0 = undo_n(e)
+        e.click('brush:subtract', frames=10)
+        e.settle(6)
+        check(undo_n(e) == n0 + 1, f'platform {reach}: the door is cut')
+        check(box_of(e, pl) == plat, f'platform {reach}: the platform under the wall is not cut: {plat} -> {box_of(e, pl)}')
+        e.call(cmd='brush', op='clear')
+        click_at(e, (x0 + 60, 300, 130))
+        i = info(e)
+        hs = i.get('holes') or []
+        print(f'platform {reach}: holes', hs, i.get('hole_kinds'), 'wall from', bounds(i)[0][2])
+        if reach:
+            check(i.get('hole_kinds') == ['дверь', 'окно'], f'platform {reach}: the door is still called a door: {i.get("hole_kinds")}')
+        else:
+            # a platform as long as the wall under a door reads the same as a sill strip under a window: once the
+            # door is cut, the card takes the platform for part of the wall
+            print('NOTE platform as long as the wall, after the door is cut:', i.get('hole_kinds'))
+        check(len(hs) == 2 and hs[0][0][2] == 16, f'platform {reach}: the card lists the door down to the wall bottom and the window: {hs}')
+        print(e.shot(f'platform{reach}'))
+
+    # ---- one side of a wall in two finishes: a step that would paint one over the other is refused
+    x0 = -4400
+    e.call(cmd='brush', op='clear')
+    wl = e.call(cmd='brush', op='box', lo=[x0 - 256, 300, 16], hi=[x0 + 256, 316, 144]).get('created')
+    cw = e.call(cmd='brush', op='box', lo=[x0 - 32, 290, 64], hi=[x0 + 32, 326, 112]).get('created')
+    e.call(cmd='brush', op='subtract', ids=[wl, cw], brush=cw)
+    e.settle(4)
+    piers = [t for t in (info(e).get('ids') or []) if (box_of(e, t) or [[0, 0, 0]])[0][2] == 64]
+    piers.sort(key=lambda t: box_of(e, t)[0][0])
+    looks = []
+    for t, mats in zip(piers, (['BRICK/BRICKWALL001A', 'DEV/DEV_MEASUREWALL01A'], ['PLASTER/PLASTERWALL003A', 'DEV/DEV_MEASUREWALL01D'])):
+        b = box_of(e, t)
+        looks.append(set_look(e, [(b[0][0] + b[1][0]) / 2, 0, 88, 0, 1, 0], mats, (0, 0)))
+    check(len(piers) == 2 and len(set(looks)) == 2, f'the piers left and right of the window have two finishes outside: {looks}')
+    e.call(cmd='brush', op='clear')
+    cam(e, [x0 + 0.37, -120.41, 230.73], [14.3, 90.2])
+    click_at(e, (x0 + 100, 300, 130))
+    before = info(e).get('holes') or []
+    n0 = undo_n(e)
+    click_when(e, 'hole:0:up', frames=6)
+    e.settle(4)
+    said = say(e)
+    after = info(e).get('holes') or []
+    print('two finishes, up:', before, after, said[-160:])
+    check(undo_n(e) == n0 and after == before and 'разная отделка' in said, f'a step that would paint brick over plaster is refused and says why: {after} {said[-120:]}')
+    vmf = save(e)
+    mats = re.findall(r'"material" "([^"]+)"', vmf)
+    check(all(any(m.upper() == l for m in mats) for l in looks if l), f'the saved map keeps both finishes: {looks}')
+    print(e.shot('two_finishes'))
+
+    # ---- a block drawn on the grass from a camera off whole units stands on it, not a unit in it
+    tool(e, 'block')
+    cam(e, [-1650.37, -1300.41, 300.73], [35.3, 90.2])
+    i = drag_block(e, (-1700, -900, gz), (-1600, -800, gz))
+    lo, hi = bounds(i)
+    check(lo[2] == gz, f'a block on the grass starts at the grass: {lo[2]}')
+    tool(e, 'select')
+    e.call(cmd='brush', op='clear')
+
     # ---- a wall made with «Строить» and a drawn block beside it, framed and stretched
     e.call(cmd='brush', op='clear')
     tool(e, 'select')

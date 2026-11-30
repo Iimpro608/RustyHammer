@@ -2,13 +2,15 @@
 under scratchpad/sbnew, driven through the control port and real input events, stopped by its own PID."""
 import glob, json, os, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB = 'C:/rh_sandbox'
 W = SB + '/sbnew'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
 BUILT = SB + '/newtarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfnew.exe'
-# each runner keeps to its own range: WF_CHECK_PORTS=27980-27999
+# each runner checks on its own range, e.g. WF_CHECK_PORTS=27980-27999
 _lo, _hi = (int(x) for x in os.environ.get('WF_CHECK_PORTS', '27940-27959').split('-'))
 PORTS = range(_lo, _hi + 1)
 
@@ -41,7 +43,7 @@ def free_port():
             continue
         finally:
             s.close()
-    raise RuntimeError(f'no free port in {PORTS.start}-{PORTS.stop - 1}')
+    raise RuntimeError('no free port in 27940-27959')
 
 
 def log_text():
@@ -54,7 +56,6 @@ def log_text():
 class Ed:
     def __init__(self, tag, extra_env=None, args=('--start',), scale=None, size=None):
         self.tag = tag
-        self.port = free_port()
         if scale is not None:
             s = {}
             p = W + '/settings.json'
@@ -65,34 +66,15 @@ class Ed:
         ex = dict(extra_env or {})
         if size:
             ex['WF_WINDOW'] = size
+        err = f'{W}/{tag}.err'
+
+        def spawn(port):
+            log = open(f'{W}/{tag}.log', 'w'), open(err, 'w')
+            return subprocess.Popen([EXE, '--control', str(port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
+                                    creationflags=0x4000)
+
+        self.proc, self.port = ownport.launch(spawn, free_port, err)
         self.n = 0
-        # another runner's editor may take the port between free_port() and our bind: then ours logs «не открыт» and
-        # a connection would reach the other editor, so the port is trusted only after our own log says we hold it
-        for attempt in range(4):
-            mark = len(log_text())
-            log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
-            self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
-                                         creationflags=0x4000)
-            held = None
-            t0 = time.time()
-            while held is None and time.time() - t0 < 120:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f'editor exited {self.proc.returncode}')
-                for line in log_text()[mark:].splitlines():
-                    if f'[{self.proc.pid}] порт управления 127.0.0.1:{self.port}' in line:
-                        held = 'не открыт' not in line
-                time.sleep(0.25)
-            if held:
-                break
-            self.proc.kill()
-            self.proc.wait(60)
-            if held is None:
-                raise RuntimeError('no control port line in the log')
-            print(f'[{tag}] port {self.port} taken by another editor, trying another', flush=True)
-            time.sleep(1)
-            self.port = free_port()
-        else:
-            raise RuntimeError('no free control port')
         self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
         self.f = self.sock.makefile('rwb')
         print(f'[{tag}] pid {self.proc.pid} port {self.port}', flush=True)

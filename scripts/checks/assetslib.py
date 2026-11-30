@@ -3,6 +3,8 @@ under scratchpad/sbassets, a small test map with its own project, driven through
 events, stopped by its own PID."""
 import glob, json, os, shutil, socket, struct, subprocess, sys, time, zlib
 
+import ownport
+
 # python -I ignores PYTHONIOENCODING; the checks print Russian names
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
@@ -201,7 +203,6 @@ def model_copy(src, dst_dir, stem, internal, cdmat, parts=('mdl', 'vvd', 'dx90.v
 class Ed:
     def __init__(self, tag, args=(), extra_env=None, scale=None, size=None):
         self.tag = tag
-        self.port = free_port()
         s = {}
         p = W + '/settings.json'
         if os.path.exists(p):
@@ -212,29 +213,17 @@ class Ed:
         ex = dict(extra_env or {})
         if size:
             ex['WF_WINDOW'] = size
-        mark = len(log_text())
-        log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
-                                     creationflags=0x4000)
+        err = f'{W}/{tag}.err'
+
+        def spawn(port):
+            log = open(f'{W}/{tag}.log', 'w'), open(err, 'w')
+            return subprocess.Popen([EXE, '--control', str(port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
+                                    creationflags=0x4000)
+
+        self.proc, self.port = ownport.launch(spawn, free_port, err)
         self.n = 0
-        t0 = time.time()
-        while True:
-            try:
-                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
-                break
-            except OSError:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f'editor exited {self.proc.returncode}')
-                if time.time() - t0 > 120:
-                    raise RuntimeError('no control port')
-                time.sleep(0.3)
+        self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
         self.f = self.sock.makefile('rwb')
-        for _ in range(40):
-            if f'127.0.0.1:{self.port}' in log_text()[mark:]:
-                break
-            time.sleep(0.25)
-        else:
-            raise RuntimeError(f'port {self.port}: not in this editor log')
         print(f'[{tag}] pid {self.proc.pid} port {self.port}', flush=True)
         self.zoom = scale or 1.0
 

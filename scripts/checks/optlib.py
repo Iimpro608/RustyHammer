@@ -2,6 +2,8 @@
 control port in 27960–27979 that its own log confirms, stopped by its own PID only."""
 import json, os, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB = 'C:/rh_sandbox'
 W = SB + '/sbopt'
 SHOTS = W + '/shots'
@@ -54,28 +56,19 @@ def free_port():
 class Ed:
     def __init__(self, tag, scale=1.0, extra_env=None, args=()):
         self.tag = tag
-        self.port = free_port()
         logf = W + '/lad/RustyHammer/rusty-hammer.log'
         if os.path.exists(logf):
             os.remove(logf)
         ex = {'WF_SCALE': str(scale)}
         ex.update(extra_env or {})
-        out = open(f'{W}/{tag}.out', 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=out[0], stderr=out[1], creationflags=BELOW_NORMAL)
+        err = f'{W}/{tag}.err'
+
+        def spawn(port):
+            out = open(f'{W}/{tag}.out', 'w'), open(err, 'w')
+            return subprocess.Popen([EXE, '--control', str(port), '--hidden', *args], env=env(ex), stdout=out[0], stderr=out[1], creationflags=BELOW_NORMAL)
+
+        self.proc, self.port = ownport.launch(spawn, free_port, err)
         self.n = 0
-        t0 = time.time()
-        want = f'127.0.0.1:{self.port}'
-        while True:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f'editor exited {self.proc.returncode}')
-            if time.time() - t0 > 180:
-                raise RuntimeError('control port not confirmed in the log')
-            try:
-                if want in open(logf, encoding='utf-8', errors='replace').read():
-                    break
-            except OSError:
-                pass
-            time.sleep(0.5)
         self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=900)
         self.f = self.sock.makefile('rwb')
         print(f'editor pid {self.proc.pid} port {self.port}', flush=True)

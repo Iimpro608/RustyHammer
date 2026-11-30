@@ -50,6 +50,17 @@ impl Measure {
             Measure::Planes => "Плоскости",
         }
     }
+    /// `v` with its word: «24 шва», «1 200 граней».
+    fn amount(self, v: f64) -> String {
+        let n = v.max(0.0).round() as usize;
+        let w = match self {
+            Measure::Seams => crate::names::plural(n, "шов", "шва", "швов"),
+            Measure::Faces => crate::names::plural(n, "грань", "грани", "граней"),
+            Measure::Brushes => crate::names::plural(n, "браш", "браша", "брашей"),
+            Measure::Planes => crate::names::plural(n, "плоскость", "плоскости", "плоскостей"),
+        };
+        format!("{} {w}", fmt_n(v))
+    }
     fn limit(self) -> f64 {
         match self {
             Measure::Seams | Measure::Faces | Measure::Brushes | Measure::Planes => 65_536.0,
@@ -214,9 +225,11 @@ fn bsp_path(world: &World) -> std::path::PathBuf {
         .unwrap_or_else(|| all[0].clone())
 }
 
+const NO_BUILD: &str = "собранной карты нет";
+
 fn read_error_ru(e: &str) -> String {
     if e.contains("os error 2") || e.contains("os error 3") {
-        "собранной карты нет".into()
+        NO_BUILD.into()
     } else if e.contains("os error 32") || e.contains("os error 33") {
         "файл карты занят сборкой".into()
     } else {
@@ -616,9 +629,12 @@ fn heat(world: &mut World) {
             mark[f as usize] = true;
         }
     }
+    // colours are relative to the busiest face: on a light map that paints harmless faces (the sky box) hot,
+    // so there only what was asked for with «Показать» is drawn
+    let light = (rep.tj_lump as f64).max(rep.faces as f64) / Measure::Seams.limit() < 0.5;
     let mut cells: std::collections::HashMap<(i32, i32), crate::scene::Acc> = std::collections::HashMap::new();
     for (fi, f) in rep.bsp.faces.iter().enumerate() {
-        if f.tj == 0 || f.pts.len() < 3 {
+        if f.tj == 0 || f.pts.len() < 3 || (light && !mark[fi]) {
             continue;
         }
         let p0 = [f.pts[0][0] as f64, f.pts[0][1] as f64, f.pts[0][2] as f64];
@@ -719,7 +735,7 @@ fn model_name(path: &str) -> String {
 
 /// «Модели»: the fixes for all copies at once, then the models that draw the most triangles.
 fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions::Actions) {
-    ui.label(egui::RichText::new("Модели не входят в пределы BSP, но их треугольники рисуются каждый кадр. Ниже — что можно облегчить для всех копий разом, затем самые тяжёлые модели.").size(12.5).color(theme::TEXT_DIM));
+    ui.label(egui::RichText::new("Модели не считаются в пределах карты, но каждый их треугольник рисуется в кадре. Ниже — что можно облегчить для всех копий разом, затем самые тяжёлые модели.").size(12.5).color(theme::TEXT_DIM));
     if let Some(n) = &st.pnote {
         ui.label(egui::RichText::new(n).size(13.0).color(theme::AXIS[1]));
     }
@@ -736,8 +752,18 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
     let mut lod_cmd: Option<Option<FixCmd>> = None;
     let lod_st = &st.lod;
     let lod_tex = &mut st.lod_tex;
+    let has_models = st.props.iter().any(|r| r.tris > 0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (kind, ids, tris) in &st.pfix {
+        if !has_models {
+            let r = ui.label(egui::RichText::new("На карте пока нет моделей — облегчать нечего.").size(13.0).color(theme::TEXT_DIM));
+            theme::mark(ui.ctx(), "opt:models:none", r.rect);
+            return;
+        }
+        if st.pfix.iter().all(|(_, ids, _)| ids.is_empty()) {
+            ui.label(egui::RichText::new("Для всех копий разом менять нечего: дальность исчезания, тени и неподвижность уже в порядке.").size(13.0).color(theme::TEXT_DIM));
+        }
+        // a card with nothing to change is only noise
+        for (kind, ids, tris) in st.pfix.iter().filter(|(_, ids, _)| !ids.is_empty()) {
             let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -776,29 +802,38 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
             }
             let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                // name, numbers and buttons on lines of their own: long model names must not run into the buttons
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(format!("{}.", k + 1)).size(14.0).color(theme::TEXT_FAINT));
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(model_name(&r.model)).size(14.0).color(theme::TEXT));
-                        let lod = if r.facts.lods > 1 { format!("LOD: {}", r.facts.lods - 1) } else { "без LOD — вдали рисуется целиком".to_string() };
-                        ui.label(egui::RichText::new(format!("{} × {} треуг. · {lod}", crate::names::count(r.ids.len(), "копия", "копии", "копий"), fmt_n(r.facts.tris as f64))).size(12.0).color(if r.facts.lods > 1 { theme::TEXT_DIM } else { theme::WARN }));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
-                        theme::mark(ui.ctx(), format!("opt:model:{k}:show"), b.rect);
-                        if b.on_hover_text("Выделить все копии").clicked() {
-                            sel = Some(r.ids.clone());
+                    ui.label(egui::RichText::new(model_name(&r.model)).size(14.0).color(theme::TEXT));
+                });
+                let lod = if r.facts.lods > 1 {
+                    format!("упрощённых копий вдали (LOD): {}", r.facts.lods - 1)
+                } else {
+                    "без LOD — вдали рисуется целиком".to_string()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("{} треуг. в кадре", fmt_n(r.tris as f64))).size(13.0).color(theme::ACCENT));
+                    ui.label(
+                        egui::RichText::new(format!("= {} × {} · {lod}", crate::names::count(r.ids.len(), "копия", "копии", "копий"), fmt_n(r.facts.tris as f64)))
+                            .size(12.0)
+                            .color(if r.facts.lods > 1 { theme::TEXT_DIM } else { theme::WARN }),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 28.0)));
+                    theme::mark(ui.ctx(), format!("opt:model:{k}:show"), b.rect);
+                    if b.on_hover_text("Выделить все копии").clicked() {
+                        sel = Some(r.ids.clone());
+                    }
+                    if lod_can(&r.facts) {
+                        let on = lod_st.as_ref().is_some_and(|l| l.src == r.model);
+                        let b = ui.add(egui::Button::new(egui::RichText::new("Сделать LOD").size(13.5)).selected(on).min_size(egui::vec2(110.0, 28.0)));
+                        theme::mark(ui.ctx(), format!("opt:model:{k}:lod"), b.rect);
+                        if b.on_hover_text("Упрощённые копии модели для дальних расстояний").clicked() {
+                            lod_open = Some((r.model.clone(), !on));
                         }
-                        if lod_can(&r.facts) {
-                            let on = lod_st.as_ref().is_some_and(|l| l.src == r.model);
-                            let b = ui.add(egui::Button::new(egui::RichText::new("Сделать LOD").size(13.5)).selected(on).min_size(egui::vec2(110.0, 30.0)));
-                            theme::mark(ui.ctx(), format!("opt:model:{k}:lod"), b.rect);
-                            if b.on_hover_text("Упрощённые копии модели для дальних расстояний").clicked() {
-                                lod_open = Some((r.model.clone(), !on));
-                            }
-                        }
-                        ui.label(egui::RichText::new(fmt_n(r.tris as f64)).size(14.0).color(theme::ACCENT));
-                    });
+                    }
                 });
                 if let Some(l) = lod_st.as_ref().filter(|l| l.src == r.model) {
                     lod_panel(ui, l, lod_tex, &mut lod_cmd);
@@ -956,6 +991,11 @@ fn lod_panel(ui: &mut egui::Ui, l: &lod::Lod, tex: &mut std::collections::HashMa
 }
 
 /// The heaviest thing in one plain sentence, and the fix that needs no build to offer.
+/// A share in Russian style: «3,4 %», and «меньше 0,1 %» instead of a bare zero.
+fn pct_ru(p: f64) -> String {
+    if p < 0.1 { "меньше 0,1 %".into() } else { format!("{p:.1} %").replace('.', ",") }
+}
+
 pub fn verdict_text(rep: &Report) -> String {
     let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
     let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -1054,7 +1094,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
         });
         ui.label(
             egui::RichText::new(
-                "Эти браши станут отдельной моделью (func_brush). Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
+                "Эти браши станут отдельной моделью из брашей. Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
                  Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Применить можно только после проверки сборкой.",
             )
             .size(12.5)
@@ -1180,7 +1220,13 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
             }
         });
         if let Some(e) = &st.error {
-            ui.colored_label(theme::WARN, format!("Не прочитать сборку: {}. Собери карту («Собрать»), потом «Обновить».", read_error_ru(&e.to_string())));
+            let why = read_error_ru(&e.to_string());
+            if why == NO_BUILD {
+                // an unbuilt map is the normal start, not an error
+                ui.label(egui::RichText::new("Здесь появится, что в карте тяжелее всего, когда её соберёте: «Собрать» слева, потом «Обновить».").size(13.0).color(theme::TEXT_DIM));
+            } else {
+                ui.colored_label(theme::WARN, format!("Не прочитать сборку: {why}. Соберите карту ещё раз («Собрать»), потом «Обновить»."));
+            }
         }
         main_ui(ui, st, brushes);
         let Some(rep) = st.report.clone() else { return };
@@ -1245,14 +1291,18 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                 let shown = st.shown == Some((mats, r.piece));
                 let fr = egui::Frame::new().fill(if shown { theme::ACCENT_BG } else { theme::SURFACE }).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    // title, numbers and buttons on lines of their own: nothing runs into anything at any scale
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(format!("{}.", k + 1)).size(14.0).color(theme::TEXT_FAINT));
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&r.title).size(14.5).color(theme::TEXT));
-                            ui.label(egui::RichText::new(&r.sub).size(12.0).color(theme::TEXT_DIM));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
+                        ui.label(egui::RichText::new(&r.title).size(14.5).color(theme::TEXT));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{} · {} предела", m.amount(v), pct_ru(v / m.limit() * 100.0))).size(13.5).color(theme::ACCENT));
+                        ui.label(egui::RichText::new(&r.sub).size(12.0).color(theme::TEXT_DIM));
+                    });
+                    {
+                        ui.horizontal(|ui| {
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 28.0)));
                             theme::mark(ui.ctx(), format!("opt:show:{k}"), b.rect);
                             if b.on_hover_text("Перелететь туда и выделить").clicked() {
                                 click = Some(r.piece);
@@ -1261,7 +1311,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                             let can = !mats && m == Measure::Seams && p.world < p.solids.len() && !st.done.contains(&r.piece);
                             if can {
                                 let on = st.fix.as_ref().is_some_and(|f| f.piece == r.piece);
-                                let b = ui.add(egui::Button::new(egui::RichText::new("Облегчить").size(13.5)).selected(on).min_size(egui::vec2(100.0, 30.0)));
+                                let b = ui.add(egui::Button::new(egui::RichText::new("Облегчить").size(13.5)).selected(on).min_size(egui::vec2(100.0, 28.0)));
                                 theme::mark(ui.ctx(), format!("opt:fix:{k}"), b.rect);
                                 if b.on_hover_text("Как убрать эти швы из предела").clicked() {
                                     fix_open = Some((r.piece, !on));
@@ -1269,9 +1319,8 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                             } else if st.done.contains(&r.piece) {
                                 ui.label(egui::RichText::new("сделано").size(13.0).color(theme::AXIS[1]));
                             }
-                            ui.label(egui::RichText::new(format!("{} · {:.1} %", fmt_n(v), v / m.limit() * 100.0)).size(14.0).color(theme::ACCENT));
                         });
-                    });
+                    }
                     if let Some(f) = st.fix.as_ref().filter(|f| f.piece == r.piece && !mats) {
                         fix_panel(ui, f, rev, &mut fix_cmd);
                     }

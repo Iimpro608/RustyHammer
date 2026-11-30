@@ -391,6 +391,8 @@ pub struct Stroke {
     /// a still cursor slides that point along the ray, which would read as a move and lift the hold cap.
     ray: Option<Ray3d>,
     cursor_still: Option<bool>,
+    /// The cursor's ray at the last dab.
+    prev_ray: Option<Ray3d>,
     /// Shift held: the stroke smooths whatever brush is chosen.
     pub smoothing: bool,
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
@@ -508,6 +510,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.dabs = 0;
         s.hold = None;
         s.prev = None;
+        s.prev_ray = None;
         s.still = 0.0;
         world.resource_mut::<Terrain>().busy = true;
         let _s = info_span!("sculpt_start").entered();
@@ -564,21 +567,37 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
         let still_cursor = st.cursor_still.take();
-        let ds = if still_cursor == Some(true) { 0.0 } else { st.prev.map_or(0.0, |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt()) };
+        // The hand's travel is read where the cursor's ray crosses the level plane through the hold's anchor, not
+        // from the ground under it: from a low camera the ground the brush raises or sinks slides that point
+        // along the ray while the hand stays put, which would count as travel (more height for the same move)
+        // and as leaving the anchor. A ray almost level with the plane falls back to the ground point.
+        let (ray, prev_ray) = (st.ray, st.prev_ray);
+        let on_plane = |ray: Option<Ray3d>, z: f64| {
+            ray.and_then(|ray| {
+                let d = *ray.direction;
+                let t = (z as f32 - ray.origin.y) / d.y;
+                (d.y.abs() > 0.05 && t > 0.0).then(|| to_source(ray.origin + d * t)).map(|q| [q[0] as f64, q[1] as f64])
+            })
+        };
+        let flat = |a: [f64; 2], b: [f64; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+        let plane_z = st.hold.map_or(c[2], |(at, _)| at[2]);
+        let ds = if still_cursor == Some(true) {
+            0.0
+        } else {
+            match (on_plane(prev_ray, plane_z), on_plane(ray, plane_z)) {
+                (Some(a), Some(b)) if st.prev.is_some() => flat(a, b),
+                _ => st.prev.map_or(0.0, |p| flat([p[0], p[1]], [c[0], c[1]])),
+            }
+        };
         st.prev = Some(c);
+        st.prev_ray = ray;
         // the cursor reports a move every few frames: frames between moves are not rest
         st.still = if ds > 0.5 { 0.0 } else { st.still + dt };
         let resting = st.still > 0.2;
         let amount = s * if resting { RATE * dt } else { PASS * ds / r };
         // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
         let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
-        // how far the cursor is from the anchor: measured off the cursor's ray, not between ground points, since
-        // the ground the brush raises slides the hit point toward a low camera while the hand stays near
-        let ray = st.ray;
-        let off = |at: V3| match ray {
-            Some(ray) => (Vec3::from_array(to_bevy(at)) - ray.origin).cross(*ray.direction).length() as f64,
-            None => ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt(),
-        };
+        let off = |at: V3| flat([at[0], at[1]], on_plane(ray, at[2]).unwrap_or([c[0], c[1]]));
         let moved = st.hold.is_none_or(|(at, _)| still_cursor != Some(true) && off(at) > r * 0.25);
         if moved {
             st.hold = Some((c, 0.0));

@@ -138,7 +138,7 @@ try:
     check(mats[0].upper() == 'WIDOWSFIELD/RIVER_WATER' and all(m.upper() == 'TOOLS/TOOLSNODRAW' for m in mats[1:]) and len(mats) == 6,
           f'water material on top, nodraw on the other five: {mats}')
     check(hi[2] - lo[2] >= 128 - 0.01, f'at least 128 deep: {hi[2] - lo[2]}')
-    check(abs(hi[2] - round(rim)) < 0.01, f'level is the lowest point of the edge: {hi[2]} vs {rim:.1f}')
+    check(abs(hi[2] - round(rim - 4)) < 0.01, f'level 4 under the lowest point of the edge: {hi[2]} vs {rim:.1f}')
     check(not any('висит' in t for t in w['water']['warnings']), f'so no edge hangs: {w["water"]["warnings"]}')
     floor = min(h for h in (T.Terrain(VMF).height(lo[0] + (hi[0] - lo[0]) * i / 8, lo[1] + (hi[1] - lo[1]) * j / 8) for i in range(9) for j in range(9)) if h is not None)
     check(lo[2] < floor - 8, f'the bottom is under the deepest ground inside: {lo[2]} < {floor:.1f}')

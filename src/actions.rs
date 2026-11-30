@@ -691,6 +691,13 @@ pub enum Action {
     Bounds(crate::bounds::BoundsReq),
     /// «Рельеф из карты высот»: a picture laid over the ground squares, or the ground saved as one (see heightmap).
     Heightmap(crate::heightmap::HeightmapReq),
+    /// Hammer visgroups in «Слои»: op list, hide / show / only (ids), all.
+    Visgroups(crate::visgroups::VisReq),
+    /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
+    Foreign {
+        #[serde(default)]
+        close: bool,
+    },
     Quit,
 }
 
@@ -798,6 +805,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
+        "visgroups", "foreign",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1188,7 +1196,7 @@ fn status(world: &mut World) -> Value {
         }
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
@@ -1520,6 +1528,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Explain { at } => crate::ui::explain::cmd(world, at),
         Action::Bounds(r) => crate::bounds::op(world, r),
         Action::Heightmap(r) => crate::heightmap::op(world, r),
+        Action::Visgroups(r) => crate::visgroups::action(world, r),
+        Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -2029,6 +2039,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 if let Some(r) = world.resource::<Ents>().roots.get(id).copied() {
                     world.entity_mut(r).insert(Visibility::Inherited);
                 }
+            }
+            if all {
+                crate::visgroups::all_on(world);
             }
             let brushes = if all && world.contains_resource::<crate::brushes::Brushes>() {
                 crate::brushes::op(world, crate::brushes::BrushReq { op: "show_all".into(), ..Default::default() }).ok().and_then(|v| v["shown"].as_u64()).unwrap_or(0)

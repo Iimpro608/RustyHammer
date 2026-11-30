@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::vfs::Vfs;
 
 /// Bump when the rules change so cached tags are recomputed.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Auto {
@@ -288,7 +288,7 @@ fn noun_mat(noun: &str) -> Option<&'static str> {
     Some(match noun {
         "бочка" | "ящик" | "сундук" | "корыто" | "ведро" | "корзина" | "стол" | "стул" | "скамья" | "кровать" | "полка" | "шкаф" | "дверь" | "окно" | "забор"
         | "доски" | "балка" | "лодка" | "телега" | "колесо" | "приставная лестница" | "лук" | "стрела" | "посох" | "стойка" | "виселица" | "факел" | "ель" | "дуб"
-        | "берёза" | "осина" | "лиственное дерево" | "дерево" | "пень" | "бревно" | "гроб" => "mat_wood",
+        | "берёза" | "осина" | "яблоня" | "лиственное дерево" | "дерево" | "пень" | "бревно" | "гроб" => "mat_wood",
         "меч" | "топор" | "булава" | "копьё" | "щит" | "шлем" | "доспех" | "инструмент" | "ключ" | "кольцо" | "амулет" | "котёл" | "наковальня" | "фонарь" | "лампа"
         | "жаровня" | "клетка" | "ценность" | "оружие" => "mat_metal",
         "стена" | "башня" | "колонна" | "арка" | "руины" | "колодец" | "статуя" | "алтарь" | "могила" | "очаг" | "горн" | "скала" | "камень" | "резьба" | "лестница"
@@ -323,9 +323,17 @@ fn noun_where(path: &str) -> Option<(&'static str, &'static str, bool)> {
     // Gothic item codes (itmw, itar, itmi…) only say what an item roughly is: real words go first
     let code = |k: &str| k.len() == 4 && k.starts_with("it");
     for (g, toks) in groups.into_iter().enumerate() {
+        // "apple" is food, but an apple tree is a tree (ac_appletree01, ah_apple_tree_single001, appleorchard02)
+        let treeish = toks.iter().any(|t| t.ends_with("tree") || t.ends_with("trees") || t.contains("orchard"));
+        if treeish && toks.iter().any(|t| t.starts_with("apple")) {
+            return Some(("яблоня", "kind_tree", g == 0));
+        }
         for codes in [false, true] {
             // the earliest dictionary entry wins over later ones, so specific nouns sit above generic ones
             for (keys, noun, kind) in NOUNS {
+                if treeish && *noun == "еда" {
+                    continue;
+                }
                 if toks.iter().any(|t| keys.iter().any(|k| code(k) == codes && key_hits(t, k))) {
                     return Some((noun, kind, g == 0));
                 }
@@ -565,6 +573,10 @@ mod tests {
         assert_eq!(noun_where("models/x/ow_misc_burned_wall_01.mdl").map(|n| (n.1, n.2)), Some(("kind_building", true)));
         assert_eq!(noun_mat("инструмент"), Some("mat_metal"));
         assert_eq!(noun_of("models/batrexus/gothic/g2/static/addon_plants_wallfern_03_468p.mdl").unwrap().1, "kind_plant");
+        for p in ["models/props_foliage/ac_appletree01.mdl", "models/props_foliage/ah_apple_tree_single001.mdl", "models/props_foliage/appleorchard02.mdl"] {
+            assert_eq!(noun_of(p), Some(("яблоня", "kind_tree")), "{p}");
+        }
+        assert_eq!(noun_of("models/x/apple01.mdl").unwrap().0, "еда");
     }
 
     #[test]

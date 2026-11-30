@@ -8,8 +8,9 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
     slab1 k=floor|ceiling p=x,y;... z=z0,z1 mt= mb= mr= [g=]
     roof1 k=gable|hip|shed|flat p=x,y;x,y;x,y;x,y s=SIDE z=ZB a=PITCH ov=OVER th=8 wt=WALL f=0|1 mr= mu= me= mo= mi= [g=]
     stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=]
-    fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [g=]
-    (a foundation is slab1 with k=found)
+    fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=at,w|...] [g=]
+    ramp1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TOP ms=SIDE [g=]
+    (a foundation is slab1 with k=found; a wall with battlements has bt=HEIGHT)
 
 - The brushes are always made again from that line (`src/build/geom.rs`). An edit removes the old entity and adds a new one in one `apply_mixed` step, because edits.py does not record changed keys of an existing brush entity.
 - edits.py writes `add_solid` with `entity` = all keyvalues, and owner_edits.py replays it as a new brush entity with the same keys. No Python change was needed.
@@ -209,6 +210,33 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - A wall end moved alone (field or handle) takes along the walls that meet it on the same level, so a corner moves as one. A neighbour left shorter than 8 is refused.
   - `info.card.ends` and `info.card.expert`; check `scripts/checks/h7_exact.py [1.0|1.5]`.
 
+**Item 8, lessons «Дом с комнатами, улица и дорога» and «Мини-замок»** (stock materials only):
+- Recipes added (all changed by «Править», all one undo step):
+  - **Зубцы** (`wall1 … bt=H`): a wall field, merlons 24 wide with 16 gaps, recessed 0.5. A wall up to 20 thick gets full-thickness merlons; a thicker one gets an outer parapet (35 % of the thickness, 8–16), so a walkway is left behind it. Checkbox with 16/24/32 on «Стена», «Комната», «Башня», «Арка», and in «Править» for a wall or a room. Thickness chip «с ходом» = 64.
+  - **«Башня»**: press at the centre, drag the radius. Круглая (12 sides), Восьмигранная, Квадратная; «Пол», «Площадка наверху». It is a group of ordinary walls and slabs (`tower.rs`, `ring_of` reads radius and sides back), so doors, battlements, stairwells and arrows work as on a room. «Править» → «Вся комната» on a tower: shape chips and «Радиус»; openings move to the nearest new wall.
+  - **«Арка»**: a free-standing wall with one round-top opening between two piers (chips 16–48).
+  - **«Клин»** (`ramp1 a= b= w= z=bottom,z0,z1 mt= ms=`): drag from the low end; rise chips 16/32/48/96/«на этаж», width 16–128. The readout gives the slope; past 45° it warns that a player slides. One brush on a floor, 5–6 sides.
+  - **Калитка** in a fence (`fence1 … o=at,w|…`): «Калитка» on the «Ограда» card, a click on a fence cuts a 48 gap, a click on a gap fills it. The fence is picked by the cursor ray at its mid height. A fence moved by its ends keeps its gates in proportion.
+  - **Ограда round a yard**: clicks chain fences post to post; a click on the first post closes and ends the chain. Each fence follows the ground.
+- **«Дом целиком»** (`house.rs`): size from three plan tiles (Маленький 4,9×3,7 м, Средний 7,3×4,9, Большой 9,8×6,1) and 1–4 rooms from tiles; roof shape; «Двери и ставни». The ghost follows the cursor, R turns the front, a click puts down rooms, the doors between them, the front door, windows on outside walls of 112+ and a roof per room, as one undo step. The normal ops are staged on a copy of the parts, so everything is an ordinary recipe for «Править».
+- **«Копия дома»** («Править», on any part of a house): the whole house (groups joined by shared walls or plinths, plus loose stairs, wedges, walls, roofs and slabs inside its box) follows the cursor; R turns it by 90°; a click puts it down with fresh groups. Ctrl+D / brush copy of a room now also gets fresh groups (`follow.rs`), so a copy is edited apart from the original.
+- Fixed on the way: a roof on the second of two rooms sharing a wall took a group of its own (the shared wall belongs to the first room); it now takes the group of most of its walls.
+- The four new kinds are on the card, not in the tool strip: with them the strip ran past the viewport over the card.
+- Checks: `scripts/checks/h8_castle.py [1.0|1.5]` (26 checks) and `h8_house.py [1.0|1.5]` (19 checks) pass at both scales; vbsp++ on all four maps: exit 0, 0 problems. h1–h7, h_follow, h_plinth rerun at 1.0: all pass. Unit tests in `build::` pass (24).
+- Not done: one roof over an L-shaped house (it stays two roofs stopping on the shared wall); a round tower is 12 flat walls, not a true cylinder; no spiral stair in a tower (a straight stair cuts its hatch in the deck).
+
+**Storage when parts switch between func_detail and world geometry** (decision for the lead, not built):
+
+| Option | How | Cost |
+|---|---|---|
+| A. Recipe only on the func_detail entity (today) | «В мир» on a built part releases it: plain world brushes, recipe gone, notice on the card | Nothing new. The part can no longer be changed by «Править». |
+| B. Keep built parts func_detail; «В мир» not offered for them | The 6c button is disabled on a built part with the reason | One check in the 6c tool. Measured: the same house as world brushes costs +546 primindices instead of −111, faces +608, so world brushes are worse for Widows Field anyway. |
+| C. Editor-only point entity next to the brushes | `info_null`-like entity holds `rh_part` and the ids of its world solids | New entity kind, ids must follow every renumber (copy, replay by owner_edits), vbsp must drop it; a lost link turns the brushes plain without notice. About 2–3 days with checks. |
+| D. Solid-level editor data (visgroup per part or the solid's `editor` block) | The recipe rides in the VMF solid | Hammer++ shows a visgroup per part; edits.py and owner_edits must carry the `editor` block through add_solid; unclear whether vbsp++ keeps quiet. About 2 days plus Python changes on wf-rust's side. |
+| E. Sidecar file `map.vmf.rh.json` keyed by solid id | Recipes outside the map | Breaks on any replay or rename; has to travel with the map. Not recommended. |
+
+Recommendation: B, with A as what «В мир» does if the owner still wants it for a single part.
+
 ## Checks
 
 - `scripts/checks/h1_wall.py [1.0|1.5]`: all real input, on a sealed test map under `scratchpad/sbhouse`. 19 checks pass at WF_SCALE 1.0 and 1.5: drag, chain, closing, right click, Esc, a T, Ctrl+Z, Ctrl free ends, a slope, browser pick, save, reopen. Shots in `sbhouse/shots/h1_10_*`, `h1_15_*`.
@@ -224,7 +252,15 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - `scripts/checks/h_stats.py [1.0|1.5]`: statistics list built parts by kind and their brushes; the limits estimate names their parts, brushes and sides, which are already inside the brush and side counts; the leaf counts as a static prop; clicking the limits line selects exactly the built brushes.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are in the counts; it also returns `built` (parts, brushes, sides), shown as a line in «Лимиты движка». «Статистика карты» → «Мои правки» lists built parts by kind with their brushes. Parts are found by `rh_part`, so they show after reopening too.
 
-## Where it stands (2026-11-30, 03:20)
+## Where it stands (2026-11-30, later)
+
+- Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.
+- Integration (with main 335f209, `release_parts`) merged into house.
+- **Face grips on a built wall go through the recipe** (`build::edit::face_set`, called first in the brush op `face_move`): the top grip changes the height, an outer or inner face the thickness with the other face kept in place, a square free end the length. Each is one undo step «Править»; the part stays a part, its new brushes stay selected. Any other face (reveal, sill, mitre, foot) and every other hand edit still release the part as before.
+- **Card notices** (brush card in «Свойства»): on a built part, a faint line says which grips change its measurements and what turns it into plain brushes (`brush:built`); right after a release, a warning line says it became plain brushes and that Ctrl+Z brings it back (`brush:released`, `BrushSel.released`). `brush info` reports `built` and `released`.
+- Check `scripts/checks/h8_face.py [1.0|1.5]` (15 checks) passes at both scales: pick by click, the built notice, top/front/end grips by drag, one undo step, a corner drag in «Вершины» releases with the notice, Ctrl+Z, save and reopen.
+
+## Earlier (2026-11-30, 03:20)
 
 - Done:
   - items 1–5, seams, Review 2, plinth;

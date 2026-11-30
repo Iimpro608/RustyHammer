@@ -18,7 +18,7 @@ Without -BuildDir the exe is taken from $env:CARGO_TARGET_DIR\release, else <sou
 param(
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
     [string]$BuildDir = "",
-    [string]$TargetDir = "C:\Users\user\Desktop\gmod-server\tools\map-editor\RustyHammer",
+    [string]$TargetDir = "C:\Users\user\Desktop\RustyHammer\builds",
     [string]$DesktopDir = [Environment]::GetFolderPath("Desktop"),
     [string]$StartMenuDir = [Environment]::GetFolderPath("Programs"),
     [switch]$Build,

@@ -99,6 +99,10 @@ impl Handles {
         self.hover.is_some() || self.drag.is_some()
     }
 
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     /// Where the handles are on screen, points; the bar beside the selection keeps out of it.
     pub fn screen_box(&self, zoom: f32) -> Option<egui::Rect> {
         let s = self.shape.as_ref()?;
@@ -736,7 +740,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     }
     let yaw = shown_yaw(&d, angle_snap);
     d.against = false;
-    let kit = if carried && !ctrl { kit_snap(world, &d, yaw) } else { None };
+    let kit = if carried && !ctrl && super::kitbar::building() { kit_snap(world, &d, yaw) } else { None };
     if let Some(h) = &kit {
         d.t += h.by;
         d.against = h.against;

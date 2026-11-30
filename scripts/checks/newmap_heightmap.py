@@ -182,8 +182,11 @@ try:
     # the saved picture back: take the ground away, then build it from the export
     e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=20)
     check(all(abs(v or 0) < 0.01 for v in heights(e)), 'Ctrl+Z: flat again')
+    hm(e, op='set', preset='low')
     hm(e, op='pick_result', what='image', path=out)
-    hm(e, op='set', height=rng)
+    got = hm(e)['height']
+    check(abs(got - rng) < 0.05, f'«Высота гор» filled from the saved picture: {got} (white = {rng})')
+    print(e.shot('reload_height'))
     e.click('hm:create', frames=20)
     z2 = heights(e)
     diff = max(abs(a - b) for a, b in zip(z, z2))

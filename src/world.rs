@@ -36,7 +36,7 @@ pub static PARTS: &[Part] = &[
     Part { code: "eye", class: "env_tonemap_controller", title: "Глаз и свечение", about: "Как глаз привыкает к темноте и как светятся яркие места", in_game: AT_ONCE },
     Part { code: "tint", class: "color_correction", title: "Цветокоррекция", about: "Подкрашивает всю картинку, например в холод или в желтизну", in_game: GAME_ONLY },
     Part { code: "sky3d", class: "sky_camera", title: "Дальний вид", about: "Комнатка с облаками под картой; игра рисует её за краем мира, увеличив во много раз", in_game: "видно в игре после сборки карты" },
-    Part { code: "sound", class: "env_soundscape", title: "Звуки местности", about: "Фон по местам: ветер, река, кладбище, подземелье", in_game: AT_ONCE },
+    Part { code: "sound", class: "env_soundscape", title: "Звуки места", about: "Фон по местам: ветер, река, кладбище, подземелье", in_game: AT_ONCE },
 ];
 
 pub fn part(code: &str) -> Option<&'static Part> {

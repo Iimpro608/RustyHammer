@@ -70,6 +70,7 @@ mod paint;
 mod autopaint;
 mod shapes;
 mod sky3d;
+mod erosion;
 mod trail;
 mod texture;
 mod idle;
@@ -536,6 +537,7 @@ fn main() {
     paint::add(&mut app);
     autopaint::add(&mut app);
     shapes::add(&mut app);
+    erosion::add(&mut app);
     trail::add(&mut app);
     input::add(&mut app);
     perf::add(&mut app);

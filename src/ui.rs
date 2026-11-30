@@ -622,6 +622,16 @@ pub(crate) fn cam_control(
             } else {
                 t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
             }
+            let said = if shift {
+                format!("{} {:.0}", if t.brush == crate::sculpt::Brush::Stamp { "Высота" } else { "Сила" }, t.strength)
+            } else if t.brush == crate::sculpt::Brush::Ramp {
+                format!("Ширина {:.0}", t.ramp_width)
+            } else if t.brush == crate::sculpt::Brush::Trail {
+                format!("Ширина {:.0}", t.path_width)
+            } else {
+                format!("{} {:.0}", if t.brush == crate::sculpt::Brush::Stamp { "Размер" } else { "Радиус" }, t.radius)
+            };
+            t.wheel_said = Some((said, std::time::Instant::now()));
         } else if ui.tool.is_brush() && ctrl && !looking {
             // Ctrl+wheel sizes the brush
             let k = 1.15f32.powf(notches);
@@ -726,6 +736,10 @@ fn hotkeys(
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
         } else if drawing.as_ref().is_some_and(|d| d.armed) {
             // the «Новый рельеф» card answers Esc itself: its question, else the drawing's «Отмена»
+        } else if ui.tool == Tool::Terrain && ui.terrain.erode_busy.is_some() {
+            ui.terrain.erode_cancel = true;
+        } else if ui.tool == Tool::Terrain && ui.terrain.level_pick {
+            ui.terrain.level_pick = false;
         } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
             ui.terrain.ramp_a = None;
         } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {

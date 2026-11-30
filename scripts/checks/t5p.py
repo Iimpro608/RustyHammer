@@ -157,7 +157,11 @@ try:
     look(DIRT)
     d = stroke()
     tt = e.ui()['terrain_tool']
-    check(d == 0 and tt['note'] and 'нет смеси' in tt['note'], f'no such blend: {tt["note"]} ({d} steps)')
+    # the palette also knows the blends in the folders of the ground's materials: when one pairs these two the
+    # stroke paints; otherwise the card says there is no such blend
+    check((d == 0 and tt['note'] and 'нет смеси' in tt['note']) or (d == 1 and not tt['note']), f'no such blend, or one that pairs them: {tt["note"]} ({d} steps)')
+    if d == 1:
+        e.call(cmd='undo')
     print(e.shot('note'))
 
     # 4. Alt+click picks the texture under the cursor

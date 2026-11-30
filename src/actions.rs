@@ -869,6 +869,8 @@ pub enum ToolReq {
     /// «Вершины» for a slope: only the top edges, and they go up and down.
     Slope,
     Clip,
+    /// «Проём»: a hole of a chosen shape dragged on a wall.
+    Cutout,
 }
 
 #[derive(Resource)]
@@ -2455,6 +2457,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "vertex" => Some(ToolReq::Vertex),
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
+                "cutout" | "opening" => Some(ToolReq::Cutout),
                 _ => None,
             };
             match t {

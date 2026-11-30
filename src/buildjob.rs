@@ -85,6 +85,17 @@ pub struct JobState {
     pub exit: Option<i32>,
     pub cancelled: bool,
     pub stage_started: Option<Instant>,
+    /// A line about the map itself shown on the window, not only in the details; true when it warns.
+    pub note: Option<(String, bool)>,
+}
+
+/// The area line of the window, as shown.
+fn area_words(a: &Value) -> String {
+    format!(
+        "В области блоков {}, вещей {}",
+        a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
+        a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
+    )
 }
 
 pub struct Job {
@@ -457,6 +468,18 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     }
     let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
     let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
+    // ground or water dug under the map's floor is lost in the game; this flow cannot lower the floor
+    {
+        let (text, st) = (world.resource::<Editor>().doc.render(), state.clone());
+        crate::bg::spawn(move || {
+            if let Some(line) = crate::plainbuild::seal_under(&edit_vmf, text).ok().and_then(|(_, u)| u.say_generated()) {
+                crate::wlog!("сборка: {line}");
+                let mut s = st.lock().unwrap();
+                s.lines.push(line.to_string());
+                s.note = Some((line.to_string(), true));
+            }
+        });
+    }
     let mut b = world.resource_mut::<BuildUi>();
     b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;
@@ -576,6 +599,8 @@ fn status_json(b: &BuildUi) -> Value {
             "shown": {
                 "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
                 "running": s.current.as_ref().filter(|_| s.exit.is_none()).map(|c| running_words(&s, c).0),
+                "area": s.area.as_ref().map(area_words),
+                "note": s.note.as_ref().map(|n| &n.0),
             },
         })
     });
@@ -874,11 +899,12 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             ui.label(theme::faint(format!("· {r}")));
         }
         if let Some(a) = &st.area {
-            ui.label(theme::faint(format!(
-                "В области блоков {}, вещей {}",
-                a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
-                a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
-            )));
+            let r = ui.label(theme::faint(area_words(a)));
+            theme::mark(ui.ctx(), "job:area", r.rect);
+        }
+        if let Some((n, warn)) = &st.note {
+            let r = ui.label(if *warn { egui::RichText::new(n).size(12.5).color(theme::WARN) } else { theme::dim(n) });
+            theme::mark(ui.ctx(), "job:note", r.rect);
         }
         for s in &st.stages {
             // the compiler's own step name («ComputeLeafAmbientGPU») only on hover, the line says it plainly

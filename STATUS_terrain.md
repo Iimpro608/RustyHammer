@@ -537,3 +537,30 @@ Each was reproduced first; each check fails on the code before the fix.
     (t7s and the castle lesson click the ditch, which still sets one piece). cargo test 196.
   - Not run: ux_lesson_castle (taps the ditch; same click path as t7s), rt_paint/vbsp cut of a led ditch
     (it writes through the same `write_as` as the stamp).
+
+### Follow-up: interrupted ditch drags; hold cap with the view moving (2026-12-01)
+
+- `shapes::guard_lead` (PreUpdate, after input): right button or Esc during a drag drops it (nothing written,
+  preview gone, «Канава отменена — ничего не выкопано» by the cursor) and is consumed, so Esc does not close the
+  tool and the right press does not open the menu. Leaving the tool or the ditch, the window losing focus,
+  another map (Terrain re-added) or a release the tool did not see drop it too: a path is never dug later than the
+  release that ended it. While drawing, a label by the cursor: «Отпустите — выкопать · ПКМ или Esc — отмена»;
+  the card says it too. Report `ditch_dropped`.
+- Release over the panel: what was drawn over the map is dug at that release. The user drew it and let go on
+  purpose; the panel only happened to be under the hand.
+- Hold cap: what a shaping brush adds near its anchor (within r/4) now counts whether the brush rests or moves,
+  so a cursor or a view jiggled in place cannot pass the cap; strokes re-anchor every r/4 (≤ 18 units at 35),
+  so ordinary strokes are not capped. Moving the view far moves the brush to new ground: a new allowance there.
+- Checks: `t10d` adds Esc, right button, tool switch (Q) mid-drag + click elsewhere, release over the panel:
+  26/26 at 1.0 and 1.5. `t2h.py` (new): left held, cursor still, right held with W/S tapped for 4 s: +46.4
+  (1.0) / +46.5 (1.5), cap 48; base build be981c0 +69.4. t2 (+45.2), t7s, tsn new, tpa, t8p ALL OK at 1.0 and 1.5.
+
+### Hold cap: the total stops at the cap; a slow rub (2026-12-01)
+
+- The dab that reaches the cap applies only the allowance left, so the total is never more than 48.
+- A slow rub in place (cursor ±30 units, 12 s) rose 84.6 even with that clamp: raised ground under an oblique
+  camera slid the hit point toward the camera, past r/4 from the anchor, and each reset gave a new allowance. The
+  distance to the anchor is now taken off the cursor's ray (point-to-ray), so the raised ground does not count as
+  the hand moving away; moving away still resets (along the view after about r/4 / sin(pitch)).
+- `t2h.py` adds the slow rub; t2 and t2h now ask for ≤ 48.05. t2h 1.0: still +45.80, rub +45.44; 1.5: +45.8,
+  +45.44. t2 +44.97 / +44.99. t2, t7s, tsn new ALL OK at 1.0 and 1.5.

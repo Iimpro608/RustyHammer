@@ -229,7 +229,7 @@ try:
     save(e)
     z3h = T.Terrain(VMF).height(*C3)
     print(f'held {held:.1f} s in one place: ground {z3:.1f} -> {z3h:.1f}')
-    check(30 < z3h - z3 <= 49, f'a long stationary press is capped near 48 units: +{z3h - z3:.1f} in {held:.1f} s')
+    check(30 < z3h - z3 <= 48.05, f'a long stationary press stops at 48 units: +{z3h - z3:.2f} in {held:.1f} s')
     e.call(cmd='camera', pos=[C3[0] - 560, C3[1] - 200, z3 + 70], ang=[6, 20])
     e.settle(20)
     print(e.shot('hold_low'))

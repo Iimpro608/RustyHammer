@@ -26,14 +26,21 @@ pub struct ThingUi {
     list: Option<(usize, Arc<Vec<String>>)>,
     /// Whether a sound file repeats in the game, by `message`.
     pub loops: HashMap<String, Option<bool>>,
-    /// The selected spawn's check: id, revision, result.
-    pub spawn: Option<(u64, u64, Option<SpawnTrouble>)>,
+    /// The selected spawn's check: id, what it was made on (map revision, blocks revision, ground ready), result.
+    pub spawn: Option<(u64, (u64, u64, bool), Option<SpawnTrouble>)>,
     /// Whether a model has a collision shape (a .phy beside it).
     pub phy: HashMap<String, bool>,
     /// The picker of sounds is open on the card of this thing.
     pub picking: Option<u64>,
     /// Where the next click puts the thing, and its angles.
     pub ghost: Option<(Vec3, [f32; 3], Vec3)>,
+    /// Why the thing cannot go where the mouse is, shown by the cursor.
+    pub refuse: Option<&'static str>,
+    /// The map the spawn check was made on: its collision tree, replaced when another map is opened. A weak
+    /// handle keeps the address from being reused without keeping the tree.
+    made_for: std::sync::Weak<crate::pick::Bvh>,
+    /// The content the sound and model notes were read from.
+    read_from: std::sync::Weak<Vfs>,
 }
 
 impl Default for ThingUi {
@@ -48,6 +55,9 @@ impl Default for ThingUi {
             phy: HashMap::new(),
             picking: None,
             ghost: None,
+            refuse: None,
+            made_for: std::sync::Weak::new(),
+            read_from: std::sync::Weak::new(),
         }
     }
 }
@@ -153,6 +163,15 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
     }
 }
 
+/// A word by the cursor when the thing cannot go where it points.
+pub fn cursor_hint(ctx: &egui::Context, u: &UiState) {
+    let (Tool::Thing, Some(text), Some(p)) = (&u.tool, u.thing.refuse, ctx.pointer_hover_pos()) else { return };
+    let r = egui::Area::new(egui::Id::new("thing_refuse")).fixed_pos(p + vec2(16.0, 14.0)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(egui::RichText::new(text).color(WARN)));
+    });
+    theme::mark(ctx, "thing:refuse", r.response.rect);
+}
+
 /// Search and a list of sounds; a click on a row returns that sound (as written in `message`).
 fn sound_picker(ui: &mut egui::Ui, t: &mut ThingUi, set: &IconSet, actions: &mut Actions, vfs: &Arc<Vfs>, playing: Option<&str>, salt: &str) -> Option<String> {
     let all = t.sounds(vfs);
@@ -221,6 +240,7 @@ pub fn spot(world: &World, k: &Kind, hit: (Vec3, Vec3), yaw: f32) -> Option<(Vec
         q
     };
     match k.mount {
+        Mount::Floor => flat.then(|| (snap(p), [0.0, yaw, 0.0], Vec3::Y)),
         Mount::Feet => {
             if !flat {
                 return None;
@@ -243,15 +263,18 @@ pub fn spot(world: &World, k: &Kind, hit: (Vec3, Vec3), yaw: f32) -> Option<(Vec
 pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw: f32) {
     let k = world.resource::<UiState>().thing.kind();
     let g = hit.and_then(|h| spot(world, k, h, yaw));
-    world.resource_mut::<UiState>().thing.ghost = g;
-    world.resource_mut::<UiState>().ghost_origin = g.map(|g| g.0);
-    if !clicked {
-        return;
+    let refuse = match (hit, g) {
+        (Some(_), None) if k.mount == Mount::Feet => Some("Точку появления — на землю или пол"),
+        (Some(_), None) => Some("Огонь горит только на земле или полу"),
+        _ => None,
+    };
+    {
+        let mut u = world.resource_mut::<UiState>();
+        u.thing.ghost = g;
+        u.thing.refuse = refuse;
+        u.ghost_origin = g.map(|g| g.0);
     }
-    let Some((o, angles, _)) = g else {
-        if hit.is_some() && k.mount == Mount::Feet {
-            world.resource_mut::<Actions>().last_ui = Some("Точку появления ставьте на землю или пол".into());
-        }
+    let Some((o, angles, _)) = g.filter(|_| clicked) else {
         return;
     };
     let sound = world.resource::<UiState>().thing.sound.clone();
@@ -513,10 +536,14 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
         p.galley(egui::pos2(r.left() + 28.0, r.top() + 22.0), g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("card:kind:{i}"), r);
         if resp.clicked() && enabled && !on {
-            let mut kv = serde_json::Map::new();
-            // flag bits mean different things for each kind (8 stops a physics prop, for one)
-            kv.insert("spawnflags".into(), serde_json::Value::String("0".into()));
-            actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(cls.to_string()), kv: Some(kv) });
+            let f = things::flags(e);
+            let nf = things::prop_flags_after(f, &class, cls);
+            let kv = (nf != f).then(|| {
+                let mut kv = serde_json::Map::new();
+                kv.insert("spawnflags".into(), serde_json::Value::String(nf.to_string()));
+                kv
+            });
+            actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(cls.to_string()), kv });
         }
     }
     if let Some(w) = [no_static.filter(|_| now == 0), no_phys.filter(|_| now == 1)].into_iter().flatten().next() {
@@ -534,6 +561,26 @@ pub fn refresh(world: &mut World) {
     let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return };
     let vfs = lib.vfs.clone();
     let rev = world.resource::<editor::Editor>().revision;
+    // the ground's collision is built in the background after opening: a check made before it knows no ground
+    let made_on = world.get_resource::<crate::brushes::Brushes>().map_or((rev, 0, false), |b| (rev, b.rev, b.terrain().is_some()));
+    // a map opened afresh starts at revision 0 again, with ids that may repeat
+    {
+        let bvh = world.resource::<editor::Editor>().world_bvh.clone();
+        let mut u = world.resource_mut::<UiState>();
+        if !std::ptr::eq(u.thing.made_for.as_ptr(), Arc::as_ptr(&bvh)) {
+            u.thing.made_for = Arc::downgrade(&bvh);
+            u.thing.spawn = None;
+            u.thing.picking = None;
+            // the card's number fields are kept by id and revision too
+            u.num.id = u64::MAX;
+        }
+        if !std::ptr::eq(u.thing.read_from.as_ptr(), Arc::as_ptr(&vfs)) {
+            u.thing.read_from = Arc::downgrade(&vfs);
+            u.thing.loops.clear();
+            u.thing.phy.clear();
+            u.thing.list = None;
+        }
+    }
     let one = {
         let sel = world.resource::<Selection>();
         (sel.ids.len() == 1).then(|| *sel.ids.iter().next().unwrap())
@@ -552,7 +599,7 @@ pub fn refresh(world: &mut World) {
         if c == "ambient_generic" {
             want_sounds.push(e.get("message").unwrap_or("").to_string());
         } else if things::is_spawn(&c) {
-            let fresh = world.resource::<UiState>().thing.spawn.is_some_and(|s| s.0 == id && s.1 == rev);
+            let fresh = world.resource::<UiState>().thing.spawn.is_some_and(|s| s.0 == id && s.1 == made_on);
             if !fresh {
                 spawn = Some((id, things::spawn_trouble(world, e.vec3("origin").unwrap_or([0.0; 3]))));
             }
@@ -562,7 +609,7 @@ pub fn refresh(world: &mut World) {
     }
     let mut u = world.resource_mut::<UiState>();
     if let Some((id, t)) = spawn {
-        u.thing.spawn = Some((id, rev, t));
+        u.thing.spawn = Some((id, made_on, t));
     }
     for s in want_sounds {
         if s.trim().is_empty() || u.thing.loops.contains_key(&s) {

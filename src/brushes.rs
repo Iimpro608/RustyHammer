@@ -307,6 +307,103 @@ pub struct BrushReq {
 pub const BOX_MATERIAL: &str = "DEV/DEV_MEASUREGENERIC01B";
 /// Smallest side of a new block, Source units: thinner blocks make vbsp drop faces.
 pub const BOX_MIN: f64 = 1.0;
+type SolidChange = (u64, Option<String>, SolidOwner);
+
+/// A hand edit (grips, «Вершины», «Резать», «Сделать полым», a move between entities) on a part made by
+/// «Строить»: the build tool would redo the part's brushes from its recipe and lose the edit, so the part
+/// gives up the recipe. All its brushes move, under new ids, into a plain entity with the same keys but
+/// `rh_part`, in the same undo step. The door, window and gate props of a released wall stay where they
+/// are but lose `rh_leaf`, or the next wall built on the same line would take them for its own. Returns
+/// the brush changes, the prop changes, old id → new id, and how many parts.
+fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChange>, Vec<(u64, Option<Ent>)>, HashMap<u64, u64>, usize) {
+    use crate::build::{leaf, parts};
+    let key = parts::KEY;
+    let mut ed = world.resource_mut::<Editor>();
+    // a part built in this session is still a `New` owner until the next save: key parts by entity id
+    let managed = |ed: &Editor, o: &SolidOwner| o.entity().filter(|_| ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == key)));
+    let parts: BTreeMap<u64, SolidOwner> = solids.iter().filter_map(|(_, _, o)| managed(&ed, o).map(|e| (e, o.clone()))).collect();
+    if parts.is_empty() {
+        return (solids, Vec::new(), HashMap::new(), 0);
+    }
+    let mut tags: HashSet<String> = HashSet::new();
+    let mut plain: HashMap<u64, SolidOwner> = HashMap::new();
+    for (e, o) in &parts {
+        let kv_all = ed.doc.owner_kv(o).unwrap_or_default();
+        let recipe = kv_all.iter().find(|(k, _)| k == key).and_then(|(_, v)| parts::parse(v));
+        if let Some(parts::Part::Wall(w)) = recipe.map(|b| b.part) {
+            tags.extend(w.openings.iter().filter(|o| o.leaf).flat_map(|o| [leaf::tag(&w, o), leaf::legacy_tag(&w, o)]));
+        }
+        let kv: Vec<(String, String)> = kv_all.into_iter().filter(|(k, _)| k != key && k != "id").collect();
+        let conn = ed.doc.owner_conn(o);
+        let id = ed.doc.alloc_id();
+        plain.insert(*e, SolidOwner::New { id, kv, conn });
+    }
+    let mut out = Vec::new();
+    let mut renames = HashMap::new();
+    let mut touched = HashSet::new();
+    let rehome = |ed: &mut Editor, out: &mut Vec<SolidChange>, renames: &mut HashMap<u64, u64>, id: u64, text: Option<String>, e: u64| {
+        if ed.doc.solid(id).is_some() {
+            out.push((id, None, parts[&e].clone()));
+        }
+        if let Some(t) = text {
+            let nid = ed.doc.alloc_id();
+            let t = crate::reshape::with_new_ids(&t, nid, || ed.doc.alloc_id());
+            out.push((nid, Some(t), plain[&e].clone()));
+            renames.insert(id, nid);
+        }
+    };
+    for (id, text, o) in solids {
+        match o.entity() {
+            Some(e) if parts.contains_key(&e) => {
+                touched.insert(id);
+                rehome(&mut ed, &mut out, &mut renames, id, text, e);
+            }
+            _ => out.push((id, text, o)),
+        }
+    }
+    let rest: Vec<(u64, u64, String)> = ed
+        .doc
+        .solids()
+        .filter_map(|(id, o)| o.entity().filter(|e| parts.contains_key(e) && !touched.contains(&id)).map(|e| (id, e)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|(id, e)| ed.doc.solid(id).map(|t| (id, e, t.to_string())))
+        .collect();
+    for (id, e, t) in rest {
+        rehome(&mut ed, &mut out, &mut renames, id, Some(t), e);
+    }
+    let leaves: Vec<(u64, Option<Ent>)> = ed
+        .doc
+        .points()
+        .filter(|(_, e)| e.get(leaf::KEY).is_some_and(|t| tags.contains(t)))
+        .map(|(id, e)| {
+            let mut e = e.clone();
+            e.remove(leaf::KEY);
+            (id, Some(e))
+        })
+        .collect();
+    (out, leaves, renames, parts.len())
+}
+
+/// `apply_mixed` for a hand edit of brushes, with [`release_parts`]; the ids it returns are the brushes'
+/// ids after the step.
+fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
+    let (solids, leaves, renames, parts) = release_parts(world, solids);
+    editor::apply_mixed(world, label, leaves, solids)?;
+    if parts > 0 {
+        crate::build::refresh(world);
+    }
+    Ok((ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect(), parts))
+}
+
+/// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
+fn with_release(mut v: Value, parts: usize) -> Value {
+    if parts > 0 {
+        v["notice"] = json!(format!("Постройка стала обычными брашами ({parts}): «Строить» её больше не правит"));
+    }
+    v
+}
+
 /// Wall thickness of «Сделать полым» when none is given.
 pub const HOLLOW_DEFAULT: f64 = 16.0;
 /// Classes a brush can be tied to from the card.
@@ -881,28 +978,38 @@ pub fn changed(world: &mut World, ids: &[u64]) {
     };
     let mut renames: Vec<(String, String)> = Vec::new();
     {
-        let mut b = world.resource_mut::<Brushes>();
-        let ctx = b.ctx.clone();
-        for (id, text, owner) in &states {
-            let old = b.info.get(id).map(|i| i.key.hash.clone());
-            match (text, owner) {
+        let ctx = world.resource::<Brushes>().ctx.clone();
+        // parse, mesh and key are per brush: thousands of them after a big move or undo
+        use rayon::prelude::*;
+        let built: Vec<(u64, Option<Option<Info>>)> = states
+            .par_iter()
+            .map(|(id, text, owner)| match (text, owner) {
                 (Some(t), Some(o)) => {
-                    let Some(solid) = brushedit::parse(t) else { continue };
+                    let Some(solid) = brushedit::parse(t) else { return (*id, None) };
                     let geo = scene::solid_geo(&solid);
                     let mut map = HashMap::new();
                     scene::mesh_solid(&solid, &ctx, &mut map, &mut scene::MeshCount::default());
                     let mut v: Vec<(ChunkKey, Acc)> = map.into_iter().collect();
                     v.sort_by(|a, b| a.0.cmp(&b.0));
-                    let key = brushedit::key(t);
-                    if let Some(o) = &old {
-                        if *o != key.hash {
-                            renames.push((o.clone(), key.hash.clone()));
+                    (*id, Some(Some(Info { geo, owner: o.clone(), key: brushedit::key(t), cur: Some(v) })))
+                }
+                _ => (*id, Some(None)),
+            })
+            .collect();
+        let mut b = world.resource_mut::<Brushes>();
+        for (id, info) in built {
+            match info {
+                None => {}
+                Some(Some(info)) => {
+                    if let Some(o) = b.info.get(&id).map(|i| i.key.hash.clone()) {
+                        if o != info.key.hash {
+                            renames.push((o, info.key.hash.clone()));
                         }
                     }
-                    b.info.insert(*id, Info { geo, owner: o.clone(), key, cur: Some(v) });
+                    b.info.insert(id, info);
                 }
-                _ => {
-                    b.info.remove(id);
+                Some(None) => {
+                    b.info.remove(&id);
                 }
             }
         }
@@ -1270,14 +1377,15 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
     let ed = world.resource::<Editor>();
-    let mut solids = Vec::new();
-    for id in &s.ids {
-        let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { continue };
-        if brushedit::has_disp(t) {
-            continue;
-        }
-        solids.push((*id, Some(brushedit::transform(t, m)), o.clone()));
-    }
+    use rayon::prelude::*;
+    let ids: Vec<u64> = s.ids.iter().copied().collect();
+    let solids: Vec<(u64, Option<String>, SolidOwner)> = ids
+        .par_iter()
+        .filter_map(|id| {
+            let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { return None };
+            (!brushedit::has_disp(t)).then(|| (*id, Some(brushedit::transform(t, m)), o.clone()))
+        })
+        .collect();
     let q = src_m3_to_bevy_quat(&m.r);
     let mut ents = Vec::new();
     let hidden = &world.resource::<crate::editor::ViewState>().hidden;
@@ -1332,7 +1440,8 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     }
     {
         let mut b = world.resource_mut::<Brushes>();
-        b.moved.retain(|g| !g.iter().any(|id| ids.contains(id)));
+        let set: HashSet<u64> = ids.iter().copied().collect();
+        b.moved.retain(|g| !g.iter().any(|id| set.contains(id)));
         b.moved.push(ids.clone());
         b.rev += 1;
     }
@@ -1632,12 +1741,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(format!("Не разрезано: {}", why.map_or("нет браша", |e| e.text())));
             }
             let cut = pieces.len() / 2;
-            editor::apply_mixed(world, "Разрезать браш", Vec::new(), solids)?;
+            let (pieces, parts) = apply_hand_edit(world, "Разрезать браш", solids, &pieces)?;
             select(world, pieces.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(pieces);
             v["cut"] = json!(cut);
-            Ok(v)
+            Ok(with_release(v, parts))
         }
         "hollow" => {
             let t = r.dist.unwrap_or(HOLLOW_DEFAULT);
@@ -1667,11 +1776,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if solids.is_empty() {
                 return Err(format!("Не сделано полым: {}", why.map_or("нет браша", |e| e.text())));
             }
-            editor::apply_mixed(world, "Сделать полым", Vec::new(), solids)?;
+            let (all, parts) = apply_hand_edit(world, "Сделать полым", solids, &all)?;
             select(world, all.clone(), false, None, None);
             let mut v = info(world)?;
             v["walls"] = json!(all);
-            Ok(v)
+            Ok(with_release(v, parts))
         }
         "to_world" | "tie" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
@@ -1708,11 +1817,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(if r.op == "tie" { "нечего привязывать".into() } else { "выбранное уже в мире".into() });
             }
             let label = if r.op == "tie" { format!("Браши в {class}") } else { "Браши в мир".to_string() };
-            editor::apply_mixed(world, &label, Vec::new(), solids)?;
+            let (moved, parts) = apply_hand_edit(world, &label, solids, &moved)?;
             select(world, moved.clone(), false, None, None);
             let mut v = info(world)?;
             v["moved"] = json!(moved);
-            Ok(v)
+            Ok(with_release(v, parts))
         }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
@@ -1729,9 +1838,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
             };
             let out = out.map_err(|e| format!("Вершину так не сдвинуть: {}", e.text()))?;
-            editor::apply_mixed(world, "Вершины браша", Vec::new(), vec![(id, Some(out), owner)])?;
-            select(world, vec![id], false, Some(id), None);
-            info(world)
+            let (ids, parts) = apply_hand_edit(world, "Вершины браша", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
         }
         "face_move" => {
             let (Some(id), Some(side), Some(dist)) = (r.brush, r.side, r.dist) else { return Err("face_move: give brush, side and dist".into()) };
@@ -1749,9 +1858,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let Some(out) = brushedit::move_face(&text, side, dist) else {
                 return Err("Грань так не встанет: браш вывернется или потеряет другую грань".into());
             };
-            editor::apply_mixed(world, "Грань браша", Vec::new(), vec![(id, Some(out), owner)])?;
-            select(world, vec![id], false, Some(id), None);
-            info(world)
+            let (ids, parts) = apply_hand_edit(world, "Грань браша", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
         }
         "duplicate" => {
             let d = match r.delta {

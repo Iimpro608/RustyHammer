@@ -356,7 +356,17 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
-        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.");
+        // an areaportal leak is not a hole to the void: the portal does not close its doorway, the map is sealed
+        let portal = lines.iter().any(|l| l.to_ascii_lowercase().contains("areaportal leak"));
+        let brush = lines.iter().find_map(|l| l.split("Brush ").nth(1).and_then(|r| r.split(':').next()).filter(|_| l.contains("areaportal")).map(str::to_string));
+        e["ru"] = json!(if portal {
+            format!(
+                "Заслонка видимости (func_areaportal{}) не закрывает свой проём целиком: в обход неё есть щель между двумя частями карты. Дорожка утечки ведёт к щели — закройте её блоком или растяните заслонку на весь проём.",
+                brush.map(|b| format!(", блок №{b}")).unwrap_or_default()
+            )
+        } else {
+            "Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.".into()
+        });
         if let Ok(t) = std::fs::read_to_string(base.with_extension("lin")) {
             let pts: Vec<Vec<f64>> = t.lines().map(|l| l.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|p| p.len() == 3).collect();
             if let Some(h) = pts.get(1).or(pts.first()) {
@@ -1158,6 +1168,15 @@ mod tests {
     fn proj(output: &str) -> Located {
         let proj = Project { output: output.into(), ..Default::default() };
         Located { file: PathBuf::from("C:/maps/castle/castle.rhproj"), kind: Kind::Found, exists: false, proj }
+    }
+
+    #[test]
+    fn areaportal_leak_is_not_a_hole() {
+        let lines: Vec<String> = ["Processing areas...Brush 9873: areaportal brush doesn't touch two areas", "Areaportal leak ! File: x.lin", "--- AREAPORTAL LEAKED ---"].iter().map(|s| s.to_string()).collect();
+        let e = explain("vbsp", &lines, Path::new("nowhere/x"));
+        let ru = e["ru"].as_str().unwrap();
+        assert!(ru.contains("func_areaportal, блок №9873"), "{ru}");
+        assert!(!ru.contains("пустоту"), "{ru}");
     }
 
     #[test]

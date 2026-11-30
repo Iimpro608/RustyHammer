@@ -104,6 +104,8 @@ def build(ed):
     check(job.get('exit') == 0 and not job.get('error'), f'draft build finished: exit {job.get("exit")}, error {job.get("error")}')
     said = [l for l in nmlib.log_text().splitlines() if 'дно карты для сборки' in l]
     check(any('Lowered' in l for l in said), f'the build lowered the floor in its copy: {said[-1:]}')
+    note = (job.get('shown') or {}).get('note') or ''
+    check('дно опущено' in note and ed.rect('job:note'), f'the finished window says the floor was lowered, outside «Подробности»: {note!r}')
     return ((job.get('finished') or {}).get('out') or '').replace('\\', '/')
 
 
@@ -120,7 +122,12 @@ def area_build(ed, box):
             break
         time.sleep(1)
     a = job.get('area') or {}
-    check(job.get('exit') == 0 and a.get('brushes', 0) > 0, f'area build finished: exit {job.get("exit")}, cut {a}, error {job.get("error")}')
+    check(job.get('exit') == 0 and a.get('solids', 0) > 0, f'area build finished: exit {job.get("exit")}, cut {a}, error {job.get("error")}')
+    ed.settle(6)
+    ed.shot('area_built')
+    shown = (job.get('shown') or {}).get('area')
+    want = f'В области блоков {a.get("solids")}, вещей {a.get("entities")}'
+    check(shown == want and a.get('solids', 0) > 0 and ed.rect('job:area'), f'the window shows the cut: {shown!r}')
     said = [l for l in nmlib.log_text().splitlines() if 'дно карты для сборки' in l][n:]
     check(any('Lowered' in l for l in said), f'the area build lowered the floor too: {said}')
     return ((job.get('finished') or {}).get('out') or '').replace('\\', '/')

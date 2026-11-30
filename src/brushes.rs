@@ -165,6 +165,9 @@ pub struct BrushSel {
     carried_key: Option<(Vec<u64>, bool)>,
     pub name: Option<String>,
     pub split_next: bool,
+    /// Brushes a hand edit just turned from built parts into plain ones, and how many parts: the card
+    /// says so while they stay selected.
+    pub released: Option<(BTreeSet<u64>, usize)>,
     last_click: Option<(Instant, u64)>,
     drag: Option<(Transform, Vec<(Entity, Transform)>)>,
 }
@@ -193,6 +196,10 @@ pub struct BrushView {
     pub hidden: usize,
     pub split_next: bool,
     pub forget: usize,
+    /// Selected brushes that belong to parts of «Строить», and how many parts.
+    pub built: usize,
+    /// Parts a hand edit just made plain, when the selection is still those brushes.
+    pub released: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -395,10 +402,12 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
 fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
     let (solids, leaves, renames, parts) = release_parts(world, solids);
     editor::apply_mixed(world, label, leaves, solids)?;
+    let ids: Vec<u64> = ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect();
     if parts > 0 {
         crate::build::refresh(world);
+        world.resource_mut::<BrushSel>().released = Some((ids.iter().copied().collect(), parts));
     }
-    Ok((ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect(), parts))
+    Ok((ids, parts))
 }
 
 /// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
@@ -1191,6 +1200,10 @@ fn refresh_view(world: &mut World) {
         (!mine.is_empty()).then(|| names.iter().find(|(_, hs)| hs.len() == mine.len() && hs.iter().all(|h| mine.contains(h.as_str()))).map(|(n, _)| n.clone())).flatten()
     });
     let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
+    v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
+    if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
+        v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
+    }
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
         v.hi = hi;
@@ -1954,6 +1967,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if brushedit::has_disp(&text) {
                 return Err(format!("{id}: ground patches are shaped with «Рельеф»"));
             }
+            // a wall's top, faces and free ends are its measurements: the recipe takes them and the part stays
+            if let Some((ent, set)) = crate::build::edit::face_set(world, id, side, dist) {
+                let v = crate::build::op(world, crate::build::HouseReq { op: "edit".into(), ent: Some(ent), set: Some(set), ..Default::default() })?;
+                let new = v.get("ent").and_then(|x| x.as_u64()).unwrap_or(ent);
+                let ids: Vec<u64> = world.resource::<crate::build::BuiltCache>().parts.iter().find(|f| f.ent == new).map(|f| f.solids.clone()).unwrap_or_default();
+                if !ids.is_empty() {
+                    select(world, ids.clone(), false, Some(ids[0]), None);
+                }
+                let mut v = info(world)?;
+                v["part"] = json!(new);
+                return Ok(v);
+            }
             let Some(out) = brushedit::move_face(&text, side, dist) else {
                 return Err("Грань так не встанет: браш вывернется или потеряет другую грань".into());
             };
@@ -2212,6 +2237,8 @@ pub fn info(world: &mut World) -> ActionResult {
         "detached": b.detached.len(),
         "brushes": b.info.len(),
         "split_next": v.split_next,
+        "built": v.built,
+        "released": v.released,
     }))
 }
 
@@ -2394,6 +2421,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     });
     if !v.mats.is_empty() {
         ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", m.rsplit('/').next().unwrap_or(m))).collect::<Vec<_>>().join(" · ")));
+    }
+    if v.released > 0 {
+        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми брашами ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
+        theme::mark(ui.ctx(), "brush:released", r.rect);
+    } else if v.built > 0 {
+        let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми брашами."));
+        theme::mark(ui.ctx(), "brush:built", r.rect);
     }
     let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным брашам или по одной грани");
     theme::mark(ui.ctx(), "brush:faces", b.rect);

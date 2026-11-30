@@ -83,7 +83,7 @@ pub fn class_ru(class: &str) -> String {
         "path_track" | "path_corner" => "Точка пути",
         "worldspawn" => "Мир",
         "func_detail" => "Деталь из блоков",
-        "func_brush" => "Блок-сущность",
+        "func_brush" => "Часть из блоков",
         "func_door" | "func_door_rotating" | "prop_door_rotating" => "Дверь",
         "func_ladder" => "Лестница (блок)",
         "func_areaportal" => "Портал видимости",

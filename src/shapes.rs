@@ -192,8 +192,9 @@ pub(crate) fn reshape_as(world: &mut World, under: usize, c: V3, reach: f64, ban
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let surf = t.surface(under, c, reach);
         let mut changed = BTreeSet::new();
-        for &pi in &surf {
-            let hidden: Vec<bool> = t.patches[pi].pos.iter().map(|v| crate::sculpt::covered(&t, &surf, pi, *v, c[2])).collect();
+        // decided before anything moves: a square already moved would hide its neighbour's border from the shape
+        let hidden: Vec<Vec<bool>> = surf.iter().map(|&pi| t.patches[pi].pos.iter().map(|v| crate::sculpt::covered(&t, &surf, pi, *v, c[2])).collect()).collect();
+        for (&pi, hidden) in surf.iter().zip(&hidden) {
             let p = &mut t.patches[pi];
             let old = p.pos.clone();
             for k in 0..p.pos.len() {

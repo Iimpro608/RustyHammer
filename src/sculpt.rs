@@ -608,19 +608,23 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             centres.iter().map(|(_, cc)| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
         };
         let fall = |d: f64| ui.falloff.w(d / r);
-        for &pi in &surf {
-            // which vertices the brush reaches: inside the circle, near its height, and not under another
-            // floor of the same surface (a hill over a cave mouth hides the ground below it)
-            let reach: Vec<bool> = {
-                let p = &t.patches[pi];
-                p.pos
+        // which vertices the brush reaches: inside the circle, near its height, and not under another floor of the
+        // same surface (a hill over a cave mouth hides the ground below it). Decided before anything moves: a
+        // square already moved would hide its neighbour's border.
+        let reaches: Vec<Vec<bool>> = surf
+            .iter()
+            .map(|&pi| {
+                t.patches[pi]
+                    .pos
                     .iter()
                     .map(|v| {
                         let (d, cc) = near(v);
                         d < r && (v[2] - cc[2]).abs() <= band && !covered(&t, &surf, pi, *v, cc[2])
                     })
                     .collect()
-            };
+            })
+            .collect();
+        for (&pi, reach) in surf.iter().zip(&reaches) {
             let p = &mut t.patches[pi];
             let old: Vec<f64> = p.pos.iter().map(|v| v[2]).collect();
             let mut any = false;

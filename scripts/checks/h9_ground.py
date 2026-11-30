@@ -177,6 +177,19 @@ def on_ground(label, ps, gap_op=True):
         check(under and abs(r['z'] - min(under)) <= 1.0, f'{label}: roof at {r["z"]} on wall tops {sorted(set(under))}')
 
 
+def posts_stand(label, fences):
+    """Every post or stake of a fence goes into the ground under it and stands up out of it."""
+    bad, n = [], 0
+    for f in fences:
+        posts = f.get('posts') or [[x, y, f['z'][0], f['z'][1] + f['h']] for x, y in along(f['a'], f['b'], 64)]
+        for x, y, lo, hi in posts:
+            n += 1
+            g = G(x, y)
+            if lo > g + 0.5 or hi < g + 0.75 * f['h']:
+                bad.append(f'({x:.0f},{y:.0f}) from {lo:.0f} to {hi:.0f}, ground {g:.0f}')
+    check(fences and not bad, f'{label}: {n} posts of {len(fences)} fences stand in the ground and out of it' + ('' if not bad else f': {len(bad)} not, ' + '; '.join(bad[:5])))
+
+
 def floor_out_of_slope(label, ps):
     """Rooms and towers: the floor is not under the ground anywhere inside."""
     by = {}
@@ -381,7 +394,20 @@ try:
         mine = kit(x0, y0, label)
         on_ground(label, mine)
         floor_out_of_slope(label, mine)
+        posts_stand(label, of('fence', mine))
         low_shot(label.replace(' ', '_'), x0 + 256, y0 + 200)
+    # a long fence dragged from the low end straight up a slope rising 128 over 512, seen from the side
+    ed.call(cmd='camera', pos=[-1000, 765, EYE + 60], ang=[6, 0])
+    ed.settle(8)
+    tool('Ограда')
+    n0 = len(parts())
+    drag((-400, 530), (-400, 1000))
+    grew('B uphill fence', n0)
+    uphill = [f for f in of('fence') if abs(f['a'][0] + 400) < 8 and abs(f['b'][0] + 400) < 8]
+    posts_stand('B uphill fence', uphill)
+    ed.call(cmd='camera', pos=[-850, 765, 40], ang=[-4, 0])
+    ed.settle(10)
+    ed.shot('B_uphill_fence_side')
     # a whole house on a slope rising 128 over 512
     eye(0, 768, back=760, pitch=6)
     tool('Дом целиком')

@@ -6,6 +6,7 @@ usage: h2_room.py [scale]   (WF_SCALE, 1.0 or 1.5); leaves maps/h2_<scale>.vmf f
 import shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h2_' + scale.replace('.', '')
@@ -166,6 +167,7 @@ try:
 
     # 7. save and reopen: all parts known again
     before = sorted((x['kind'], str(x.get('a', x.get('poly')))) for x in parts())
+    stands(ed, check, 'before saving')
     ctrl('s')
     time.sleep(1)
     ed.stop()

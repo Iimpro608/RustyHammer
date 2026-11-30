@@ -1,5 +1,5 @@
 """Build modes of a map of one's own, through real input: «Собрать» offers «Черновик», «Область» and «Полная»;
-«Положить в игру» and «Открыть в игре» are off until ticked and say «не проверено в игре». «Область» around the
+«Положить в игру» and «Открыть в игре» are off until ticked. «Область» around the
 camera with both ticked: the map is cut to a box sealed with sky, built, copied into the install folder (a sandbox
 folder here, WF_INSTALL_DIR) and the game start stops at the dry run (WF_LAUNCH_DRY). «Полная» ticked into the game
 only, then the «Открыть в игре» button of the finished build. Nothing reaches the real game folder.

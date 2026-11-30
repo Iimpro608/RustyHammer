@@ -18,6 +18,8 @@ nmlib.EXE = W + '/bin/wfaad.exe'
 shutil.rmtree(MAPS, ignore_errors=True)
 shutil.rmtree(W + '/lad', ignore_errors=True)
 shutil.rmtree(W + '/out', ignore_errors=True)
+# a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
+shutil.rmtree(W + '/autosave', ignore_errors=True)
 for f in ('settings.json', 'prefs.json'):
     if os.path.exists(f'{W}/{f}'):
         os.remove(f'{W}/{f}')
@@ -42,7 +44,7 @@ def tile_point(ed):
     r = ed.rect('model:0')
     u = ed.ui()
     z = u.get('zoom') or 1
-    bottom = u['view_rect'][3] * z
+    bottom = u['view_rect'][3]
     for _ in range(12):
         if r[1] + 30 * z < bottom:
             break
@@ -136,7 +138,7 @@ try:
         u = ed.ui()
         v = u['view_rect']
         z = u.get('zoom') or 1
-        ed.inp({'move': [(v[0] + v[2]) / 2 * z, (v[1] + v[3]) / 2 * z]}, {'wait': 6}, frames=4)
+        ed.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 6}, frames=4)
         ed.inp({'click': 'left'}, frames=10)
         t0 = time.time()
         while time.time() - t0 < 5 and not [p for p in props(ed) if p['model'] == model]:

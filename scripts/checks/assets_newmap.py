@@ -20,6 +20,8 @@ nmlib.MAPS = MAPS = W + '/maps'
 nmlib.EXE = W + '/bin/wfanm.exe'
 shutil.rmtree(MAPS, ignore_errors=True)
 shutil.rmtree(W + '/lad', ignore_errors=True)
+# a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
+shutil.rmtree(W + '/autosave', ignore_errors=True)
 for f in ('settings.json', 'prefs.json'):
     if os.path.exists(f'{W}/{f}'):
         os.remove(f'{W}/{f}')
@@ -53,7 +55,7 @@ def tile_point(ed):
     r = ed.rect('model:0')
     u = ed.ui()
     z = u.get('zoom') or 1
-    bottom = u['view_rect'][3] * z
+    bottom = u['view_rect'][3]
     for _ in range(12):
         if r[1] + 30 * z < bottom:
             break
@@ -127,7 +129,7 @@ try:
         check(isinstance(t, str) and ('drum' in t or 'barrel' in t), f'the barrel is in hand: {t}')
         v = ed.ui()['view_rect']
         z = ed.ui().get('zoom') or 1
-        at = [(v[0] + v[2]) / 2 * z, (v[1] + v[3]) / 2 * z]
+        at = [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]
         ed.inp({'move': at}, {'wait': 6}, frames=4)
         ed.shot('1b_before_click')
         ed.inp({'click': 'left'}, frames=10)
@@ -157,7 +159,8 @@ try:
     before = len(props(ed, 'prop_static'))
     v = u['view_rect']
     z = u.get('zoom') or 1
-    a, b = [v[0] * z + (v[2] - v[0]) * z * 0.3, v[1] * z + (v[3] - v[1]) * z * 0.45], [v[0] * z + (v[2] - v[0]) * z * 0.7, v[1] * z + (v[3] - v[1]) * z * 0.45]
+    # view_rect is in window pixels already
+    a, b = [v[0] + (v[2] - v[0]) * 0.3, v[1] + (v[3] - v[1]) * 0.45], [v[0] + (v[2] - v[0]) * 0.7, v[1] + (v[3] - v[1]) * 0.45]
     ed.inp({'move': a}, {'wait': 4}, {'press': 'left'}, *[{'move': [a[0] + (b[0] - a[0]) * k / 24, a[1] + (b[1] - a[1]) * k / 24]} for k in range(25)], {'wait': 4}, {'release': 'left'}, frames=12)
     planted = [p for p in props(ed, 'prop_static') if 'props_foliage' in p['model']]
     check(len(planted) > before and len(planted) >= 2, f'a stroke plants standard trees: {len(planted)}')

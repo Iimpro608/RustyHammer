@@ -1,6 +1,6 @@
 //! «С чего начать»: five big tiles over a map that has nothing but what «Новая карта» put in it. Each opens
-//! the tool for that first step; they step aside while a tool is at work and are gone once the map has
-//! anything of its own.
+//! the tool for that first step; they step aside while a tool is at work or any window is open, and are
+//! gone once the map has anything of its own.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -45,6 +45,13 @@ fn is_empty(doc: &Doc) -> bool {
         }
     }
     true
+}
+
+/// A window is on screen, wherever it stands. egui keeps a fold state under `<id>/collapsing` for every
+/// window it has drawn and for nothing else, which tells windows from the floating bars and chips.
+fn window_shown(ctx: &egui::Context) -> bool {
+    let shown = ctx.memory(|m| m.areas().visible_layer_ids());
+    shown.into_iter().any(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground) && egui::collapsing_header::CollapsingState::load(ctx, l.id.with("collapsing")).is_some())
 }
 
 struct TileDef {
@@ -99,6 +106,9 @@ pub fn system(
     }
     let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };
     let ctx = contexts.ctx_mut()?.clone();
+    if window_shown(&ctx) {
+        return Ok(());
+    }
     let gap = 10.0;
     let tw = ((view.width() - 72.0 - gap * 4.0) / 5.0).clamp(96.0, 156.0);
     // the tallest title decides the tiles' height; on narrow tiles the second line stays out

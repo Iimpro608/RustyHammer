@@ -11,6 +11,7 @@ usage: python opt_fix.py [scale]"""
 import json, os, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import optnav
 import optlib as L
 from optlib import check, done
 
@@ -64,8 +65,7 @@ try:
     check(f'127.0.0.1:{e.port}' in log, f'editor pid {e.proc.pid} answers on its own port {e.port}')
     e.key('Escape', frames=6)
     t0 = snap('t0')
-    e.click('tool:Ещё', frames=6)
-    e.click('more:view.heavy', frames=8)
+    optnav.open_heavy(e)
     h = heavy()
     for _ in range(300):
         if h.get('rows') and not h['busy']:

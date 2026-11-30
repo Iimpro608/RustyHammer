@@ -131,7 +131,7 @@ fn line_id(line: &str) -> Option<u64> {
     }
 }
 
-/// The `connections { вЂ¦ }` child block of an entity's child text, as written.
+/// The `connections { … }` child block of an entity's child text, as written.
 fn connections_block(subs: &str) -> String {
     let mut out = String::new();
     let mut depth = 0i32;
@@ -200,7 +200,7 @@ impl Doc {
         let Some(was) = self.disk else { return Ok(()) };
         match stamp(&self.path) {
             Some(now) if now != was => Err(format!(
-                "{} РёР·РјРµРЅРёР»Рё СЃРЅР°СЂСѓР¶Рё (Hammer РёР»Рё РґСЂСѓРіРѕР№ СЂРµРґР°РєС‚РѕСЂ) РїРѕСЃР»Рµ С‚РѕРіРѕ, РєР°Рє РѕРЅ РѕС‚РєСЂС‹С‚ Р·РґРµСЃСЊ. РЎРѕС…СЂР°РЅРµРЅРёРµ РѕС‚РјРµРЅРµРЅРѕ, С‡С‚РѕР±С‹ РЅРµ СЃС‚РµСЂРµС‚СЊ С‚Рµ РїСЂР°РІРєРё: РѕС‚РєСЂРѕР№С‚Рµ С„Р°Р№Р» Р·Р°РЅРѕРІРѕ РёР»Рё СЃРѕС…СЂР°РЅРёС‚Рµ РєРѕРїРёСЋ РІ РЅРѕРІС‹Р№ С„Р°Р№Р»",
+                "{} изменили снаружи (Hammer или другой редактор) после того, как он открыт здесь. Сохранение отменено, чтобы не стереть те правки: откройте файл заново или сохраните копию в новый файл",
                 self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
             )),
             _ => Ok(()),
@@ -380,7 +380,7 @@ impl Doc {
         let mut pos = 0;
         let max_id = text.lines().filter_map(line_id).max().unwrap_or(0);
         if max_id == u64::MAX {
-            return Err("РІ РєР°СЂС‚Рµ id = 18446744073709551615, РЅРѕРІС‹Рј РІРµС‰Р°Рј РЅРµ РѕСЃС‚Р°РЅРµС‚СЃСЏ РЅРѕРјРµСЂРѕРІ".into());
+            return Err("в карте id = 18446744073709551615, новым вещам не останется номеров".into());
         }
         let mut solids = BTreeMap::new();
         let mut world_close = None;
@@ -476,10 +476,10 @@ impl Doc {
     /// Sets a keyvalue of the world block. The file's own value, or `None`, takes the change back.
     pub fn set_world_key(&mut self, key: &str, value: Option<String>) -> Result<(), String> {
         if self.world_head.is_none() {
-            return Err("РІ РєР°СЂС‚Рµ РЅРµС‚ Р±Р»РѕРєР° world".into());
+            return Err("в карте нет блока world".into());
         }
         if [key, value.as_deref().unwrap_or("")].iter().any(|s| s.contains(['"', '\n', '\r'])) {
-            return Err(format!("В«{key}В»: РєР°РІС‹С‡РєРё Рё РїРµСЂРµРЅРѕСЃС‹ СЃС‚СЂРѕРє РІ РєР»СЋС‡Р°С… Рё Р·РЅР°С‡РµРЅРёСЏС… VMF РЅРµ РґРѕРїСѓСЃРєР°СЋС‚СЃСЏ"));
+            return Err(format!("«{key}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
         }
         let file = self.world_key_file(key);
         let name = self.world_set.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned().unwrap_or_else(|| key.to_string());
@@ -492,6 +492,11 @@ impl Doc {
             }
         }
         Ok(())
+    }
+
+    /// World keyvalues that differ from the file: key and the editor's value.
+    pub fn world_changes(&self) -> Vec<(String, String)> {
+        self.world_set.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
     pub fn world_key_file(&self, key: &str) -> Option<String> {
@@ -548,7 +553,7 @@ impl Doc {
         // a VMF string has no escapes: a quote or a line break would end it early and break the file
         if let Some(e) = &ent {
             if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
-                return Err(format!("В«{k}В»: РєР°РІС‹С‡РєРё Рё РїРµСЂРµРЅРѕСЃС‹ СЃС‚СЂРѕРє РІ РєР»СЋС‡Р°С… Рё Р·РЅР°С‡РµРЅРёСЏС… VMF РЅРµ РґРѕРїСѓСЃРєР°СЋС‚СЃСЏ"));
+                return Err(format!("«{k}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
             }
         }
         match self.slots.get_mut(&id) {

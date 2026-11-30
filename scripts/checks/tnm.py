@@ -124,17 +124,28 @@ def look_down(e, x, y, up=2600):
     v = view(e)
     cx, cy = (v[0] + v[2]) / 2, (v[1] + v[3]) / 2
 
-    def at(sx, sy):
-        for k in range(5):
+    def at(sx, sy, tries=5):
+        for k in range(tries):
             e.inp({'move': [sx + 1, sy]}, {'sleep': 60}, {'move': [sx, sy]}, {'sleep': 120}, frames=4)
             p = tt(e).get('at')
             if p is not None:
                 return p
             e.settle(4)
+        return None
+
+    def first(pts):
+        """The first of the screen points with ground under it, and its offset; the view's centre is not the
+        camera's axis, so a point 200 px off it can land in a hole the camera looks down at."""
+        for (dx, dy) in pts:
+            p = at(cx + dx, cy + dy, 3)
+            if p is not None:
+                return p, dx or dy
         print(e.shot('no_ground'))
-        raise RuntimeError(f'no ground under {sx:.0f},{sy:.0f}: at {tt(e).get("at")}')
-    a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy + 200)
-    m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / 200], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / 200]]
+        raise RuntimeError(f'no ground round {cx:.0f},{cy:.0f}: at {tt(e).get("at")}')
+    a0, _ = first([(0, 0)])
+    ax, sx = first([(200, 0), (-200, 0)])
+    ay, sy = first([(0, 200), (0, -200)])
+    m = [[(ax[0] - a0[0]) / sx, (ay[0] - a0[0]) / sy], [(ax[1] - a0[1]) / sx, (ay[1] - a0[1]) / sy]]
     det = m[0][0] * m[1][1] - m[0][1] * m[1][0]
 
     def scr(p):

@@ -10,7 +10,7 @@ SHOTS = W + '/shots'
 MAPS = W + '/maps'
 BUILT = SB + '/newtarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfnew.exe'
-# each runner keeps to its own range: WF_CHECK_PORTS=27980-27999
+# each runner checks on its own range, e.g. WF_CHECK_PORTS=27980-27999
 _lo, _hi = (int(x) for x in os.environ.get('WF_CHECK_PORTS', '27940-27959').split('-'))
 PORTS = range(_lo, _hi + 1)
 
@@ -46,7 +46,7 @@ def free_port():
             continue
         finally:
             s.close()
-    raise RuntimeError(f'no free port in {PORTS.start}-{PORTS.stop - 1}')
+    raise RuntimeError('no free port in 27940-27959')
 
 
 def log_text():

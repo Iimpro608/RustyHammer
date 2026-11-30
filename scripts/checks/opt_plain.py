@@ -14,6 +14,7 @@ import json, os, shutil, struct, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import assetslib as A
+import optnav
 from assetslib import check
 
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
@@ -40,8 +41,7 @@ def opt(e, **kw):
 
 
 def open_heavy(e):
-    e.click('tool:Ещё', frames=6)
-    e.click('more:view.heavy', frames=8)
+    optnav.open_heavy(e)
     e.settle(6)
 
 

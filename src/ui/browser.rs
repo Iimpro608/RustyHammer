@@ -85,6 +85,8 @@ pub struct BrowserUi {
     pub name_buf: String,
     cat_key: Option<(String, String, bool, Vec<String>, u64)>,
     pub(crate) cat_rows: Vec<String>,
+    /// Tile labels beside `cat_rows`: like labels are numbered, «Стол из дерева 2».
+    pub(crate) cat_labels: Vec<String>,
     counts: HashMap<String, usize>,
     map_key: Option<(u64, usize, u64)>,
     map_groups: Vec<MapGroup>,
@@ -118,6 +120,7 @@ impl Default for BrowserUi {
             name_buf: String::new(),
             cat_key: None,
             cat_rows: Vec::new(),
+            cat_labels: Vec::new(),
             counts: HashMap::new(),
             map_key: None,
             map_groups: Vec::new(),
@@ -240,7 +243,7 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
         }
     }
     if let Some(l) = label {
-        // «бочка · barrel_1_oc»: the kind on the first line, the file name that tells copies apart under it
+        // «Бочка · из дерева»: the kind on the first line, what tells like things apart under it
         let (top, under) = match l.split_once(" · ") {
             Some((a, b)) => (a, Some(b)),
             None => (l, None),
@@ -528,6 +531,9 @@ pub fn panel(
     }
 
     let tags_ready = !cat.tags.is_empty();
+    if ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_filters"))).unwrap_or(false) {
+        u.browser.show_filters = true;
+    }
     if !u.simple && u.browser.show_filters {
         if !tags_ready {
             ui.horizontal(|ui| {
@@ -644,6 +650,9 @@ fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
                     }
                     let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), Some(n), on);
                     let r = r.on_hover_text(Icon::from_id(t).map(|i| i.meaning()).unwrap_or(t));
+                    if t.starts_with("kind_") {
+                        theme::mark(ui.ctx(), format!("kind:{t}"), r.rect);
+                    }
                     if r.clicked() {
                         if on {
                             u.browser.filter.on.remove(t);
@@ -680,6 +689,16 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                 rows.push(p.clone());
             }
         }
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        u.browser.cat_labels = rows
+            .iter()
+            .map(|p| {
+                let l = cat.display(p);
+                let n = seen.entry(l.clone()).or_default();
+                *n += 1;
+                if *n > 1 { format!("{l} {n}") } else { l }
+            })
+            .collect();
         u.browser.cat_rows = rows;
         u.browser.counts = counts;
         u.browser.cat_key = Some(key);
@@ -724,7 +743,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                     }
                     let selected = matches!(&u.tool, Tool::Place(m) if m == path) || (scatter && u.scatter.models.contains(path)) || (foliage && u.foliage.models.contains(path));
                     let fav = cat.favorites.contains(path);
-                    let name = cat.display(path);
+                    let name = u.browser.cat_labels.get(k).cloned().unwrap_or_else(|| cat.display(path));
                     let resp = if u.browser.view == View::Rows {
                         row(ui, thumb, None, &name, path, None, selected, fav, set, &cat.tags_of(path))
                     } else {

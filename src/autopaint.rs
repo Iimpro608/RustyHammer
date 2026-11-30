@@ -43,6 +43,8 @@ const SHORE_Z: f64 = 64.0;
 const LIFT: f64 = 2.0;
 /// Alpha changes below this (of 255) do not show: a face that would change no more is left as it is.
 const SAME: f64 = 3.0;
+/// An alpha this close to an end shows that texture alone.
+const PURE: f64 = 8.0;
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -130,7 +132,9 @@ fn vertex_normals(p: &Patch) -> Vec<V3> {
     nrm.into_iter().map(crate::brush::normalize3).collect()
 }
 
-/// The alpha a vertex of blend `from` keeps under blend `to`, or None when what it shows is not in `to`.
+/// The alpha a vertex of blend `from` keeps under blend `to`, or None when what it shows is not in `to`. A vertex
+/// showing both textures of `from` keeps its look only under the same pair: under another it would turn to one of
+/// them, and the whole face would change up to its square border.
 fn remap(from: &Pair, a: f64, to: &Pair) -> Option<f64> {
     if from.a == to.a && from.b == to.b {
         return Some(a);
@@ -138,7 +142,13 @@ fn remap(from: &Pair, a: f64, to: &Pair) -> Option<f64> {
     if from.a == to.b && from.b == to.a {
         return Some(255.0 - a);
     }
-    let shown = if a < 127.5 { &from.a } else { &from.b };
+    let shown = if a <= PURE {
+        &from.a
+    } else if a >= 255.0 - PURE {
+        &from.b
+    } else {
+        return None;
+    };
     if *shown == to.a {
         Some(0.0)
     } else if *shown == to.b {
@@ -689,7 +699,8 @@ mod tests {
     #[test]
     fn remaps_keep_what_shows() {
         let ps = pairs();
-        assert_eq!(remap(&ps[1], 200.0, &ps[0]), Some(255.0));
+        assert_eq!(remap(&ps[1], 250.0, &ps[0]), Some(255.0));
+        assert_eq!(remap(&ps[1], 200.0, &ps[0]), None);
         assert_eq!(remap(&ps[1], 10.0, &ps[0]), None);
         assert_eq!(remap(&ps[0], 30.0, &ps[0]), Some(30.0));
     }
@@ -705,5 +716,14 @@ mod tests {
         let p2 = Patch { alpha: vec![0.0, 0.0, 255.0, 255.0], ..p };
         let c = plan_face(&ps, &p2, &[0.0, 0.0, 1.0, 1.0], &want);
         assert!(c.is_none_or(|c| c.mat == "FIELD_G"));
+    }
+
+    #[test]
+    fn a_mixed_vertex_outside_the_circle_keeps_the_face_on_its_blend() {
+        let ps = pairs();
+        let p = Patch { material: "FIELD_G".into(), alpha: vec![140.0, 200.0, 255.0, 255.0], pos: vec![[0.0; 3]; 4], ..Default::default() };
+        let want: Vec<HashMap<String, f64>> = (0..4).map(|_| HashMap::from([("rock".to_string(), 1.0)])).collect();
+        let c = plan_face(&ps, &p, &[0.0, 0.0, 1.0, 1.0], &want);
+        assert!(c.as_ref().is_none_or(|c| c.mat == "FIELD_G" && c.alpha[..2] == [140.0, 200.0]), "{:?}", c.map(|c| (c.mat, c.alpha)));
     }
 }

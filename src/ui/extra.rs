@@ -497,8 +497,8 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     let title = match (&v.name, v.structure, v.count) {
                         (Some(n), _, _) => n.clone(),
                         (None, true, _) => "Постройка".into(),
-                        (None, false, 1) => "Браш".into(),
-                        _ => format!("Браши: {}", v.count),
+                        (None, false, 1) => "Блок".into(),
+                        _ => format!("Блоки: {}", v.count),
                     };
                     ui.label(egui::RichText::new(title).strong().size(13.0));
                     ui.add_space(4.0);
@@ -1298,7 +1298,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             });
         }
         ui.collapsing("Как проверяется", |ui| {
-            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи: генератор закапывает камни и руины нарочно. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от брашей карты."));
+            ui.label(theme::faint("Висит — низ выше земли под серединой больше чем на 12 ед. и под ним ничего нет; лампы, флаги, верёвки и подобное висеть могут. Утонула — в земле больше 60 % высоты (камни, пни и корни — больше 95 %); проверяются только ваши вещи: генератор закапывает камни и руины нарочно. Двойник — та же модель ближе 2 ед. За краем — дальше 512 ед. от блоков карты."));
         });
     });
     if hover.is_some() {
@@ -1449,7 +1449,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
                 if !st.built.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(theme::dim("Постройки «Строить» (браши, в «вещи» не входят)"));
+                    ui.label(theme::dim("Постройки «Строить» (блоки, в «вещи» не входят)"));
                     for (k, n, b) in &st.built {
                         row(ui, k, *n, Some(format!("{b} бр.")));
                     }
@@ -1680,7 +1680,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         }
         if let Some(cat) = cx.cat {
             for n in cat.structures.keys() {
-                if let Some(s) = score(&q, n, "постройка браши здание имя") {
+                if let Some(s) = score(&q, n, "постройка блоки здание имя") {
                     items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
                 }
             }

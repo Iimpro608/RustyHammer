@@ -127,36 +127,56 @@ pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui
             }
             Some(a) => {
                 world.resource_mut::<UiState>().terrain.ramp_a = None;
-                if ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() < 8.0 {
-                    return;
-                }
-                let w = t.ramp_width as f64;
-                let mid = [(a[0] + c[0]) / 2.0, (a[1] + c[1]) / 2.0, (a[2] + c[2]) / 2.0];
-                let reach = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() / 2.0 + w;
-                let band = (a[2] - c[2]).abs() / 2.0 + w + 64.0;
-                let n = reshape(world, under, mid, reach, band, "Склон", |v| ramp_at(a, c, w, v[0], v[1]).map(|(z, f)| v[2] + (z - v[2]) * f));
-                let mut s = world.resource_mut::<Shapes>();
-                s.ramps += 1;
-                s.moved = n;
-                if n == 0 {
-                    world.resource_mut::<UiState>().terrain.ramp_said = Some("Земля между точками уже такая — склону нечего менять. Поставьте концы на разной высоте".into());
-                }
+                lay_ramp(world, under, a, c, t.ramp_width as f64);
             }
         },
         Brush::Stamp => {
-            let r = t.radius as f64;
-            let h = stamp_height(r, t.strength as f64);
-            let (shape, yaw) = (t.stamp, t.stamp_yaw as f64);
-            let n = reshape(world, under, c, r, r + h + 64.0, "Штамп", |v| {
-                let dz = stamp_dz(shape, yaw, r, h, v[0] - c[0], v[1] - c[1]);
-                (dz.abs() > 1e-6).then_some(v[2] + dz)
-            });
-            let mut s = world.resource_mut::<Shapes>();
-            s.stamps += 1;
-            s.moved = n;
+            lay_stamp(world, under, c, t.stamp, t.stamp_yaw as f64, t.radius as f64, t.strength as f64);
         }
         _ => {}
     }
+}
+
+/// «Склон» from `a` to `c` over the surface of patch `under` (the one under `c`): one undo step. Points closer
+/// than 8 units are a double click and do nothing.
+pub fn lay_ramp(world: &mut World, under: usize, a: V3, c: V3, w: f64) -> usize {
+    if ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() < 8.0 {
+        return 0;
+    }
+    let mid = [(a[0] + c[0]) / 2.0, (a[1] + c[1]) / 2.0, (a[2] + c[2]) / 2.0];
+    let reach = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() / 2.0 + w;
+    let band = (a[2] - c[2]).abs() / 2.0 + w + 64.0;
+    let n = reshape(world, under, mid, reach, band, "Склон", |v| ramp_at(a, c, w, v[0], v[1]).map(|(z, f)| v[2] + (z - v[2]) * f));
+    let mut s = world.resource_mut::<Shapes>();
+    s.ramps += 1;
+    s.moved = n;
+    if n == 0 {
+        world.resource_mut::<UiState>().terrain.ramp_said = Some("Земля между точками уже такая — склону нечего менять. Поставьте концы на разной высоте".into());
+    }
+    n
+}
+
+/// «Штамп» `shape` at `c`, turned `yaw` degrees, radius `r`, height from `strength` as on the card.
+pub fn lay_stamp(world: &mut World, under: usize, c: V3, shape: Stamp, yaw: f64, r: f64, strength: f64) -> usize {
+    let h = stamp_height(r, strength);
+    let n = reshape(world, under, c, r, r + h + 64.0, "Штамп", |v| {
+        let dz = stamp_dz(shape, yaw, r, h, v[0] - c[0], v[1] - c[1]);
+        (dz.abs() > 1e-6).then_some(v[2] + dz)
+    });
+    let mut s = world.resource_mut::<Shapes>();
+    s.stamps += 1;
+    s.moved = n;
+    n
+}
+
+/// The ground a click straight down at (x, y) lands on: the topmost terrain there. (patch, point)
+pub fn ground_at(world: &World, x: f64, y: f64) -> Option<(usize, V3)> {
+    let t = world.get_resource::<Terrain>()?;
+    let top = 65536.0;
+    let o = Vec3::from_array(to_bevy([x, y, top]));
+    let d = Vec3::from_array(to_bevy([0.0, 0.0, -1.0]));
+    let (i, dist) = t.pick(o, d)?;
+    Some((i, [x, y, top - dist as f64]))
 }
 
 /// Moves the vertices of the surface under `c` (within `reach` across and `band` in height) to `to(v)`, closes the
@@ -172,8 +192,9 @@ pub(crate) fn reshape_as(world: &mut World, under: usize, c: V3, reach: f64, ban
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let surf = t.surface(under, c, reach);
         let mut changed = BTreeSet::new();
-        for &pi in &surf {
-            let hidden: Vec<bool> = t.patches[pi].pos.iter().map(|v| crate::sculpt::covered(&t, &surf, pi, *v, c[2])).collect();
+        // decided before anything moves: a square already moved would hide its neighbour's border from the shape
+        let hidden: Vec<Vec<bool>> = surf.iter().map(|&pi| t.patches[pi].pos.iter().map(|v| crate::sculpt::covered(&t, &surf, pi, *v, c[2])).collect()).collect();
+        for (&pi, hidden) in surf.iter().zip(&hidden) {
             let p = &mut t.patches[pi];
             let old = p.pos.clone();
             for k in 0..p.pos.len() {

@@ -1,6 +1,6 @@
 """A build never deletes what it did not write: files someone keeps in <output>/addon_models survive a draft build
-without addon models and one with them; without addon models the build writes no unpack folder at all; with one, the
-model still reaches the BSP. Everything is done by input. Usage: assets_addon_out.py [scale]"""
+without addon models and one with them; no new file appears there, no build work folder is left, and the addon model
+still reaches the BSP. Everything is done by input. Usage: assets_addon_out.py [scale]"""
 import glob, os, shutil, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -14,7 +14,8 @@ nmlib.W = W = SB + '/sbassets/nmo'
 nmlib.SHOTS = W + '/shots'
 nmlib.MAPS = W + '/maps'
 nmlib.EXE = W + '/bin/wfaao.exe'
-for d in (W + '/maps', W + '/lad', W + '/out'):
+# a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
+for d in (W + '/maps', W + '/lad', W + '/out', W + '/autosave'):
     shutil.rmtree(d, ignore_errors=True)
 for f in ('settings.json', 'prefs.json'):
     if os.path.exists(f'{W}/{f}'):
@@ -125,7 +126,7 @@ try:
         check(model in str(ed.ui().get('tool')).lower(), f'in hand: {ed.ui().get("tool")}')
         u = ed.ui()
         v, z = u['view_rect'], u.get('zoom') or 1
-        ed.inp({'move': [(v[0] + v[2]) / 2 * z, (v[1] + v[3]) / 2 * z]}, {'wait': 6}, frames=4)
+        ed.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 6}, frames=4)
         ed.inp({'click': 'left'}, frames=10)
         t0 = time.time()
         while time.time() - t0 < 5 and not [e for e in ed.call(cmd='list').get('entities', []) if e.get('model') == model]:
@@ -139,11 +140,13 @@ try:
         check(job.get('exit') == 0, f'built with the addon model: {job.get("exit")}')
         check(not survived(files), f'the owner files survive a build with addon models: lost {survived(files)}')
         check(bsp_has(model), f'{model} is in the BSP')
-        theirs = [p for p in tree() if p.endswith(model[len('models/'):]) or p.endswith(model)]
         job = build(ed)
         check(job.get('exit') == 0 and not survived(files) and bsp_has(model), f'a second build clears only its own unpacked files and builds again: {job.get("exit")}, lost {survived(files)}')
-        check(any('/.rh_' in p for p in theirs) and not any(p.startswith(out + '/addon_models/') for p in theirs),
-              f'the unpacked model is in the build\'s own folder, not in addon_models: {theirs[:3]}')
+        # the unpacked copy lives in the build's own work folder, which goes away with the build
+        in_owner = sorted(p for p in tree() if p.startswith(out + '/addon_models/'))
+        check(in_owner == sorted(files), f'addon_models holds only what the owner put there: {[p for p in in_owner if p not in files][:3]}')
+        left = [p for p in tree() if '/.rh_build/' in p]
+        check(not left, f'no build work folder is left behind: {left[:3]}')
 finally:
     ed.stop()
 finish()

@@ -7,6 +7,7 @@ import json, os, shutil, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import assetslib as A
+import optnav
 from assetslib import check
 
 src = sys.argv[1]
@@ -48,8 +49,7 @@ try:
     check(j.get('exit') == 0 and not j.get('error'), f'draft build: exit {j.get("exit")} {j.get("error")} in {time.time() - t0:.0f} s, stages {j.get("done")}')
     e.key('Escape', frames=6)
 
-    e.click('tool:Ещё', frames=6)
-    e.click('more:view.heavy', frames=8)
+    optnav.open_heavy(e)
     w = {}
     for _ in range(600):
         w = e.call(cmd='opt', op='wait', top=8)

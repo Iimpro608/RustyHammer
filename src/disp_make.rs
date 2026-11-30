@@ -39,6 +39,24 @@ pub struct DispReq {
     pub at: Option<f64>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// `path_apply`: the points clicked, [x, y] each; `ramp_apply`: its two ends. Heights are the ground's.
+    #[serde(default)]
+    pub points: Option<Vec<[f64; 2]>>,
+    /// Path or ramp width; the card's when left out.
+    #[serde(default)]
+    pub width: Option<f64>,
+    /// `stamp_apply`: hill, mound, pit, crater or ditch, at `pos`, radius `size`, turned `turn` degrees,
+    /// height from `strength`; the card's for whatever is left out.
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub pos: Option<[f64; 2]>,
+    #[serde(default)]
+    pub size: Option<f64>,
+    #[serde(default)]
+    pub turn: Option<f64>,
+    #[serde(default)]
+    pub strength: Option<f64>,
 }
 
 /// What the «Рельеф» block of the faces card shows.
@@ -199,6 +217,60 @@ fn dispinfo(start: V3, normal: V3, power: u32, depth: usize, nl: &str, dist: Opt
     s
 }
 
+/// The power of side `side`'s displacement as written.
+pub(crate) fn side_power(text: &str, side: usize) -> Option<u32> {
+    let lines: Vec<&str> = text.split(nl_of(text)).collect();
+    side_spans(&lines).into_iter().nth(side)?.power?.trim().parse().ok()
+}
+
+/// The text with side `p.side`'s dispinfo written whole from the patch, for a patch whose power changed. The start
+/// corner, flags and subdivision stay; the elevation is folded into the offsets.
+pub(crate) fn rewrite_disp(text: &str, p: &crate::terrain::Patch) -> Option<String> {
+    let nl = nl_of(text);
+    let lines: Vec<&str> = text.split(nl).collect();
+    let (a, b) = side_spans(&lines).into_iter().nth(p.side)?.disp?;
+    let old = |k: &str| lines[a..=b].iter().find_map(|l| kv(l).filter(|(x, _)| *x == k).map(|(_, v)| v.to_string()));
+    let start = old("startposition")?;
+    let t = &lines[a][..lines[a].len() - lines[a].trim_start().len()];
+    let n = p.n;
+    let v3 = |v: V3| format!("{} {} {}", num(v[0]), num(v[1]), num(v[2]));
+    let mut s = vec![format!("{t}dispinfo"), format!("{t}{{")];
+    for (k, v) in [
+        ("power", p.power.to_string()),
+        ("startposition", start),
+        ("flags", old("flags").unwrap_or_else(|| "0".into())),
+        ("elevation", "0".into()),
+        ("subdiv", old("subdiv").unwrap_or_else(|| "0".into())),
+    ] {
+        s.push(format!("{t}\t\"{k}\" \"{v}\""));
+    }
+    let mut block = |name: &str, rows: Vec<String>| {
+        s.push(format!("{t}\t{name}"));
+        s.push(format!("{t}\t{{"));
+        for (r, row) in rows.iter().enumerate() {
+            s.push(format!("{t}\t\t\"row{r}\" \"{row}\""));
+        }
+        s.push(format!("{t}\t}}"));
+    };
+    let per = |f: &dyn Fn(usize) -> String| (0..n).map(|r| (0..n).map(|c| f(r * n + c)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    block("normals", per(&|i| v3(p.nrm[i])));
+    block("distances", per(&|i| num(p.dist[i])));
+    block("offsets", per(&|i| v3([p.base[i][0] - p.flat[i][0], p.base[i][1] - p.flat[i][1], p.base[i][2] - p.flat[i][2]])));
+    block("offset_normals", per(&|_| v3(p.normal)));
+    block("alphas", per(&|i| num(p.alpha[i].clamp(0.0, 255.0))));
+    let tag = if p.normal[2] >= 0.7 { "9" } else { "1" };
+    block("triangle_tags", vec![vec![tag; 2 * (n - 1)].join(" "); n - 1]);
+    s.push(format!("{t}\tallowed_verts"));
+    s.push(format!("{t}\t{{"));
+    s.push(format!("{t}\t\t\"10\" \"{}\"", vec!["-1"; 10].join(" ")));
+    s.push(format!("{t}\t}}"));
+    s.push(format!("{t}}}"));
+    let mut out: Vec<String> = lines[..a].iter().map(|l| l.to_string()).collect();
+    out.extend(s);
+    out.extend(lines[b + 1..].iter().map(|l| l.to_string()));
+    Some(out.join(nl))
+}
+
 /// The `alphas` rows of the solid's displacement replaced by `rows` (0 shows $basetexture, 255 $basetexture2).
 pub(crate) fn set_alpha_rows(text: &str, rows: &[Vec<f64>]) -> String {
     let nl = nl_of(text);
@@ -311,7 +383,7 @@ fn without_disp(text: &str, side: usize) -> Option<String> {
 /// Why this face cannot be made into terrain, in the owner's words; None when it can.
 fn refusal(world: &World, id: u64, side: usize) -> Option<String> {
     let ed = world.resource::<Editor>();
-    let Some(text) = ed.doc.solid(id) else { return Some("браша больше нет".into()) };
+    let Some(text) = ed.doc.solid(id) else { return Some("блока больше нет".into()) };
     match ed.doc.solid_owner(id) {
         Some(SolidOwner::World) => {}
         Some(o) => {
@@ -320,9 +392,9 @@ fn refusal(world: &World, id: u64, side: usize) -> Option<String> {
                 SolidOwner::Entity(e) => ed.doc.owner_kv(&SolidOwner::Entity(*e)).and_then(|kv| kv.iter().find(|(k, _)| k == "classname").map(|(_, c)| c.clone())),
                 SolidOwner::World => None,
             };
-            return Some(format!("браш входит в «{}»: рельеф бывает только у брашей мира, такой карта не соберёт", class.unwrap_or_else(|| "сущность".into())));
+            return Some(format!("блок входит в «{}»: рельеф бывает только у блоков мира, такой карта не соберёт", class.unwrap_or_else(|| "сущность".into())));
         }
-        None => return Some("браша больше нет".into()),
+        None => return Some("блока больше нет".into()),
     }
     let lines: Vec<&str> = text.split(nl_of(text)).collect();
     let spans = side_spans(&lines);
@@ -397,6 +469,63 @@ pub fn pick(world: &World, o: V3, d: V3) -> Option<(u64, usize, f64)> {
 
 // ------------------------------------------------------------------------------------------ operations
 
+/// «Тропа», «Склон» and «Штамп» as the clicks lay them, for lessons' «Показать»: the same functions, label and
+/// single undo step; values given here are set on the card first, as the owner would before clicking.
+fn lay_shape(world: &mut World, r: &DispReq) -> ActionResult {
+    use crate::shapes::{ground_at, Stamp};
+    use crate::ui::UiState;
+    let on_ground = |world: &World, p: [f64; 2]| ground_at(world, p[0], p[1]).ok_or_else(|| format!("нет земли под точкой {:.0}, {:.0}", p[0], p[1]));
+    let undo0 = world.resource::<crate::editor::History>().undo.len();
+    let mut out = json!({});
+    match r.op.as_str() {
+        "path_apply" => {
+            let pts = r.points.as_ref().filter(|p| p.len() >= 2).ok_or("points: две точки или больше")?;
+            let pts: Vec<V3> = pts.iter().map(|p| on_ground(world, *p).map(|g| g.1)).collect::<Result<_, _>>()?;
+            let (moved, painted) = crate::trail::lay_points(world, pts, r.width);
+            out = json!({"moved": moved, "painted": painted, "refined": world.resource::<crate::trail::Trails>().refined, "note": world.resource::<crate::trail::Trails>().note});
+        }
+        "ramp_apply" => {
+            let p = r.points.as_ref().filter(|p| p.len() == 2).ok_or("points: два конца склона")?;
+            let a = on_ground(world, p[0])?.1;
+            let (under, c) = on_ground(world, p[1])?;
+            let w = {
+                let t = &mut world.resource_mut::<UiState>().terrain;
+                if let Some(w) = r.width {
+                    t.ramp_width = (w as f32).clamp(*crate::shapes::WIDTH.start(), *crate::shapes::WIDTH.end());
+                }
+                t.ramp_a = None;
+                t.ramp_width as f64
+            };
+            let moved = crate::shapes::lay_ramp(world, under, a, c, w);
+            out = json!({"moved": moved, "note": world.resource::<UiState>().terrain.ramp_said});
+        }
+        _ => {
+            let (under, c) = on_ground(world, r.pos.ok_or("pos")?)?;
+            let (shape, yaw, rad, strength) = {
+                let t = &mut world.resource_mut::<UiState>().terrain;
+                if let Some(k) = &r.kind {
+                    t.stamp = *Stamp::ALL.iter().find(|s| s.code() == k).ok_or_else(|| format!("kind: hill, mound, pit, crater или ditch, не {k}"))?;
+                }
+                if let Some(y) = r.turn {
+                    t.stamp_yaw = y.rem_euclid(360.0) as f32;
+                }
+                if let Some(s) = r.size {
+                    t.radius = (s as f32).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
+                }
+                if let Some(s) = r.strength {
+                    t.strength = (s as f32).clamp(*crate::sculpt::STRENGTH.start(), *crate::sculpt::STRENGTH.end());
+                }
+                (t.stamp, t.stamp_yaw as f64, t.radius as f64, t.strength as f64)
+            };
+            let moved = crate::shapes::lay_stamp(world, under, c, shape, yaw, rad, strength);
+            out = json!({"moved": moved});
+        }
+    }
+    let undo = world.resource::<crate::editor::History>().undo.len();
+    out["steps"] = json!(undo - undo0);
+    Ok(out)
+}
+
 pub fn op(world: &mut World, r: DispReq) -> ActionResult {
     match r.op.as_str() {
         "info" => Ok(info(world, &r)),
@@ -405,6 +534,7 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
         "auto" => Ok(crate::autopaint::report(world)),
         "shapes" => Ok(crate::shapes::report(world)),
         "path" => Ok(crate::trail::report(world)),
+        "path_apply" | "ramp_apply" | "stamp_apply" => lay_shape(world, &r),
         "seams" => Ok(crate::brushes::seams(world, r.rect.ok_or("rect")?)),
         "make" => make(world, &r),
         "remove" => remove(world, &r),
@@ -701,7 +831,7 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
             }
         });
         let label = if v.tiles > v.ready { format!("Сделать рельефом ({} квадрата по ≤{} ед.)", v.tiles, TILE as i64) } else { "Сделать рельефом".to_string() };
-        let b = ui.button(label).on_hover_text("Грань станет ровной землёй, которую можно лепить кистью «Рельеф». Остальные грани этого браша в игре не видны.");
+        let b = ui.button(label).on_hover_text("Грань станет ровной землёй, которую можно лепить кистью «Рельеф». Остальные грани этого блока в игре не видны.");
         theme::mark(ui.ctx(), "disp:make", b.rect);
         if b.clicked() {
             actions.push(Action::Disp(DispReq { op: "make".into(), ..Default::default() }));
@@ -714,7 +844,7 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
             if s.clicked() {
                 actions.push(Action::Disp(DispReq { op: "sew".into(), ..Default::default() }));
             }
-            let r = ui.button("Убрать рельеф").on_hover_text("Грань снова станет плоской стороной браша; вылепленное на ней пропадёт (Ctrl+Z вернёт)");
+            let r = ui.button("Убрать рельеф").on_hover_text("Грань снова станет плоской стороной блока; вылепленное на ней пропадёт (Ctrl+Z вернёт)");
             theme::mark(ui.ctx(), "disp:remove", r.rect);
             if r.clicked() {
                 actions.push(Action::Disp(DispReq { op: "remove".into(), ..Default::default() }));

@@ -8,7 +8,7 @@ AUTO = W + '/autosave'
 
 
 def autos():
-    return sorted(glob.glob(AUTO + '/*.autosave.vmf'))
+    return sorted(glob.glob(AUTO + '/*.crash.vmf'))
 
 
 def start(tag):

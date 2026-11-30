@@ -68,7 +68,7 @@ pub struct TimePreset {
 pub const TIMES: [TimePreset; 3] = [
     TimePreset { key: "night", label: "Ночь", sky: "sky_borealis01", weather: "moon_night", rgb: [34, 40, 70] },
     TimePreset { key: "dusk", label: "Сумерки", sky: "sky_day02_09", weather: "dusk", rgb: [168, 96, 70] },
-    TimePreset { key: "day", label: "День", sky: "sky_day01_01", weather: "grey_day", rgb: [140, 176, 210] },
+    TimePreset { key: "day", label: "День", sky: "sky_day01_01", weather: "day", rgb: [140, 176, 210] },
 ];
 
 impl TimePreset {
@@ -417,7 +417,10 @@ mod tests {
             let spec = Spec::of(&NewMapReq { time: Some(time.key.into()), ..Default::default() }).unwrap();
             let d = crate::doc::Doc::from_text(PathBuf::from("x.vmf"), vmf_text(&spec).unwrap()).unwrap();
             let w = time.weather();
-            let of = |c: &str| d.points().find(|(_, e)| e.get("classname") == Some(c)).map(|(_, e)| e.clone()).unwrap();
+            if !w.sky.is_empty() {
+                assert_eq!(time.sky, w.sky, "{}", time.key);
+            }
+            let of =|c: &str| d.points().find(|(_, e)| e.get("classname") == Some(c)).map(|(_, e)| e.clone()).unwrap();
             let sun = of("light_environment");
             assert_eq!(sun.get("_light"), Some(w.moon));
             assert_eq!(sun.get("_ambient"), Some(w.ambient));

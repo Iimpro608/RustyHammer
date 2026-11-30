@@ -98,7 +98,7 @@ try:
     e.settle(6)
     m = say(e)
     hist = e.call(cmd='history').get('undo') or []
-    check(len(sel) == 2 and len(hist) == n0 and 'Не слито' in m and 'щель' in m, f'a pair with a gap is refused, plainly: {sel}; {m}')
+    check(len(sel) == 2 and len(hist) == n0 and 'Не вышло' in m and 'щель' in m, f'a pair with a gap is refused, plainly: {sel}; {m}')
     print(e.shot('gap_refused'))
 
     # 3. texture lock: turning by the card's button carries the texture along

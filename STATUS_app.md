@@ -70,3 +70,7 @@ Taskbar, Alt+Tab and Explorer view of the icon (hidden window; the owner sees it
 
 ## Not merged into main
 Merge needs the regression scripts in `wfedit/scripts/checks/` run afterwards. Inconsistency left from batch 3: with «Браши мира»/«Вода» off, brushes are invisible but still selectable (brushes.rs, wf-rust's area).
+
+## Save safety: on hold (2026-11-30)
+
+Branch save-safety (fff928f, 11651f1, 020621e) and its two edits.py patches stay unmerged. The independent review `tools/map-editor/CODEX_REVIEW_3.md` found nine P1 (R01–R09), P2 R10–R20 and P3 R21–R23. First task next session: go through R01–R09 one by one. For each, write a failing check first, then give a verdict: confirmed, or not reproducible with proof. Then R18 (fixtures can pass while reporting failures). No fixes before that.

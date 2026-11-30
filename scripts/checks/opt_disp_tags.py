@@ -97,15 +97,9 @@ def info(text):
 
 
 def heavy(e):
-    e.click('tool:Ещё', frames=6)
-    r = e.wait_rect('more:view.heavy')
-    check(r is not None, '«Что тяжёлое» in the «Ещё» list')
-    e.click('more:view.heavy', frames=8)
+    import optnav
+    check(optnav.open_heavy(e), '«Ещё» → «Что тяжёлое» opens')
     e.settle(8)
-    for _ in range(40):
-        if e.rect('opt:win'):
-            break
-        time.sleep(0.25)
 
 
 def side_shot(e, name, x, y, z):

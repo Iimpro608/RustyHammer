@@ -4,6 +4,7 @@ usage: opt_heavy_area.py [scale]"""
 import os, shutil, sys
 sys.path.insert(0, __file__.rsplit('\\', 1)[0].rsplit('/', 1)[0])
 from optlib import Ed, W, prepare, check, done
+import optnav
 
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 prepare()
@@ -20,8 +21,7 @@ ed = Ed(f'heavyarea{int(scale * 10)}', scale)
 try:
     ed.wait_loaded()
     ed.settle(10)
-    ed.click('tool:Ещё', frames=6)
-    ed.click('more:view.heavy', frames=8)
+    optnav.open_heavy(ed)
     r = {}
     for _ in range(240):
         r = ed.call(cmd='opt', op='wait', top=3)

@@ -9,12 +9,14 @@
 //!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
 //!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
 //!   stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=GROUP]
-//!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [g=GROUP]
+//!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=AT,W|...] [g=GROUP]  (o: gates)
+//!   ramp1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TOP ms=SIDE [g=GROUP]
+//! A wall's bt=H puts battlements H high on its top.
 //! A slab of kind `found` is a foundation.
 
 use super::geom::{Mats, Opening, V2, Wall, fmt};
 use super::roof::Roof;
-use super::site::{Fence, Stair};
+use super::site::{Fence, Ramp, Stair};
 
 pub const KEY: &str = "rh_part";
 
@@ -39,6 +41,7 @@ pub enum Part {
     Roof(Roof),
     Stair(Stair),
     Fence(Fence),
+    Ramp(Ramp),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +91,9 @@ pub fn format(b: &Built) -> String {
                     .collect();
                 t.push_str(&format!(" o={}", o.join("|")));
             }
+            if w.crenel >= 1.0 {
+                t.push_str(&format!(" bt={}", fmt(w.crenel)));
+            }
             t
         }
         Part::Slab(s) => {
@@ -112,17 +118,36 @@ pub fn format(b: &Built) -> String {
             clean(&s.tread),
             clean(&s.side)
         ),
-        Part::Fence(f) => format!(
-            "fence1 k={} a={},{} b={},{} z={},{} h={} m={}",
-            clean(&f.kind),
-            fmt(f.a[0]),
-            fmt(f.a[1]),
-            fmt(f.b[0]),
-            fmt(f.b[1]),
-            fmt(f.bottom),
-            fmt(f.base),
-            fmt(f.h),
-            clean(&f.mat)
+        Part::Fence(f) => {
+            let mut t = format!(
+                "fence1 k={} a={},{} b={},{} z={},{} h={} m={}",
+                clean(&f.kind),
+                fmt(f.a[0]),
+                fmt(f.a[1]),
+                fmt(f.b[0]),
+                fmt(f.b[1]),
+                fmt(f.bottom),
+                fmt(f.base),
+                fmt(f.h),
+                clean(&f.mat)
+            );
+            if !f.gates.is_empty() {
+                t.push_str(&format!(" o={}", f.gates.iter().map(|(at, w)| format!("{},{}", fmt(*at), fmt(*w))).collect::<Vec<_>>().join("|")));
+            }
+            t
+        }
+        Part::Ramp(r) => format!(
+            "ramp1 a={},{} b={},{} w={} z={},{},{} mt={} ms={}",
+            fmt(r.a[0]),
+            fmt(r.a[1]),
+            fmt(r.b[0]),
+            fmt(r.b[1]),
+            fmt(r.w),
+            fmt(r.bottom),
+            fmt(r.z0),
+            fmt(r.z1),
+            clean(&r.top),
+            clean(&r.side)
         ),
         Part::Roof(r) => {
             let p: Vec<String> = r.rect.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect();
@@ -183,6 +208,10 @@ pub fn parse(s: &str) -> Option<Built> {
                 t: get("t")?.parse().ok()?,
                 mats: Mats { out: get("mo")?.into(), inn: get("mi")?.into(), edge: get("me")?.into() },
                 openings,
+                crenel: match get("bt") {
+                    Some(v) => v.parse().ok()?,
+                    None => 0.0,
+                },
             })
         }
         "slab1" => {
@@ -209,7 +238,18 @@ pub fn parse(s: &str) -> Option<Built> {
             if z.len() != 2 {
                 return None;
             }
-            Part::Fence(Fence { kind: get("k")?.into(), a: v2(get("a")?)?, b: v2(get("b")?)?, bottom: z[0], base: z[1], h: get("h")?.parse().ok()?, mat: get("m")?.into() })
+            let gates = match get("o") {
+                Some(o) => o.split('|').map(|g| v2(g).map(|v| (v[0], v[1]))).collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            Part::Fence(Fence { kind: get("k")?.into(), a: v2(get("a")?)?, b: v2(get("b")?)?, bottom: z[0], base: z[1], h: get("h")?.parse().ok()?, mat: get("m")?.into(), gates })
+        }
+        "ramp1" => {
+            let z = nums(get("z")?)?;
+            if z.len() != 3 {
+                return None;
+            }
+            Part::Ramp(Ramp { a: v2(get("a")?)?, b: v2(get("b")?)?, w: get("w")?.parse().ok()?, bottom: z[0], z0: z[1], z1: z[2], top: get("mt")?.into(), side: get("ms")?.into() })
         }
         "roof1" => {
             let n = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok());
@@ -258,6 +298,7 @@ mod tests {
                 Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: true, leaf: false },
                 Opening { kind: "window".into(), at: 160.0, w: 40.0, z0: 48.0, h: 48.0, arch: false, leaf: true },
             ],
+            crenel: 24.0,
         };
         let b = Built { part: Part::Wall(w), group: Some("r3".into()) };
         let t = format(&b);
@@ -295,9 +336,11 @@ mod tests {
         };
         assert_eq!(parse(&format(&s)), Some(s));
         let f = Built {
-            part: Part::Fence(Fence { kind: "stake".into(), a: [0.0, 0.0], b: [96.0, 32.0], bottom: -16.0, base: 0.0, h: 56.0, mat: "M".into() }),
+            part: Part::Fence(Fence { kind: "stake".into(), a: [0.0, 0.0], b: [96.0, 32.0], bottom: -16.0, base: 0.0, h: 56.0, mat: "M".into(), gates: vec![(40.0, 48.0)] }),
             group: Some("r1".into()),
         };
         assert_eq!(parse(&format(&f)), Some(f));
+        let r = Built { part: Part::Ramp(Ramp { a: [0.0, 0.0], b: [64.0, 0.0], w: 48.0, bottom: 0.0, z0: 0.0, z1: 32.0, top: "T".into(), side: "S".into() }), group: None };
+        assert_eq!(parse(&format(&r)), Some(r));
     }
 }

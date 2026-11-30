@@ -6,7 +6,7 @@ mod browser;
 pub(crate) mod build;
 pub(crate) mod buildset;
 mod bounds;
-mod starter;
+pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod card;
@@ -2531,6 +2531,7 @@ fn ui_system(
     if let (Ok((cam, gt)), Some(ed)) = (cam_q.single(), ed.as_ref()) {
         overlay::draw_markers(&ctx, u, view_rect, cam, gt, ed, &ents, &view, &sel, &settings, lib.as_deref());
         hidden_ui::ghosts(&ctx, u, view_rect, cam, gt, &ents, &view, hide_steps);
+        foreign::outlines(&ctx, u, view_rect, cam, gt, &view);
         if u.tool == Tool::Measure {
             if let Some(a) = u.measure.0 {
                 if let Some(b) = u.measure.1.or(u.hit.map(|h| h.0)) {
@@ -3056,7 +3057,8 @@ fn block_material(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::Face
         theme::mark(ui.ctx(), "block:material", r.rect);
         ui.vertical(|ui| {
             let short = u.block_material.rsplit('/').next().unwrap_or(&u.block_material).to_lowercase();
-            ui.add(egui::Label::new(egui::RichText::new(short).strong()).truncate());
+            let name = crate::paint::name_of(&u.block_material);
+            ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate()).on_hover_text(format!("файл: {short}"));
             ui.label(theme::faint("у всех сторон нового блока"));
             let b = ui.button("Сменить…").on_hover_text("Каталог материалов с картинками");
             theme::mark(ui.ctx(), "block:material_browse", b.rect);
@@ -3137,7 +3139,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Новый браш");
+                theme::section(ui, "Новый блок");
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

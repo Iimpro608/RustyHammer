@@ -555,7 +555,7 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 }
 
 impl Brushes {
-    fn pickable(&self, id: u64) -> bool {
+    pub(crate) fn pickable(&self, id: u64) -> bool {
         self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id) && self.shown(i))
     }
 

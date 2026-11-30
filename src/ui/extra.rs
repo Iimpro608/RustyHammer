@@ -148,6 +148,9 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 u.tool = Tool::Scatter;
             } else if c == Cmd::ToolFoliage {
                 u.tool = Tool::Foliage;
+            } else if !matches!(u.tool, Tool::Place(_)) {
+                // the next catalogue click picks the model to place; a brush left on would take it instead
+                u.tool = Tool::Place(String::new());
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;

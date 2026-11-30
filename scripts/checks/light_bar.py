@@ -44,13 +44,16 @@ try:
         ed.click_at(q[0] + w * (k + 0.5), (q[1] + q[3]) / 2, frames=10)
         time.sleep(1)
         ed.settle(6)
-        rs = ed.rects()
+        u = ed.ui()
+        view = u['view_rect']
+        rs = u.get('rects') or {}
         bar = rs.get('light:bar')
         row = rs.get('group:row:light')
         tiles = {n: r for n, r in rs.items() if n.startswith('tool:') and row and meets(r, row)}
         hit = [n for n, r in tiles.items() if bar and meets(bar, r)]
         check(bar is not None and row is not None, f'[{name}] bar and row on screen: {bar} {row}')
         check(bar and row and not meets(bar, row) and not hit, f'[{name}] bar {bar} clear of the row {row} and its tiles {sorted(tiles)}: over {hit}')
+        check(bar and bar[0] >= view[0] - 1 and bar[2] <= view[2] + 1 and bar[3] <= view[3] + 1, f'[{name}] bar {bar} inside the view {view}')
         print(ed.shot(f'bar_{name}'))
 finally:
     ed.stop()

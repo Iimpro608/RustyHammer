@@ -572,18 +572,28 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let amount = s * if resting { RATE * dt } else { PASS * ds / r };
         // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
         let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
-        let moved = st.hold.is_none_or(|(at, _)| still_cursor != Some(true) && ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
+        // how far the cursor is from the anchor: measured off the cursor's ray, not between ground points, since
+        // the ground the brush raises slides the hit point toward a low camera while the hand stays near
+        let ray = st.ray;
+        let off = |at: V3| match ray {
+            Some(ray) => (Vec3::from_array(to_bevy(at)) - ray.origin).cross(*ray.direction).length() as f64,
+            None => ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt(),
+        };
+        let moved = st.hold.is_none_or(|(at, _)| still_cursor != Some(true) && off(at) > r * 0.25);
         if moved {
             st.hold = Some((c, 0.0));
         }
         let (at, done) = st.hold.unwrap();
         // what the brush adds while it stays near the anchor counts, moving or not: a cursor or camera jiggled in
         // place adds by distance and would otherwise slip past the cap
-        let step = if shaping { amount } else { 0.0 };
-        if done >= HOLD_CAP {
+        if !shaping {
+            (false, amount, tint)
+        } else if done >= HOLD_CAP {
             (true, amount, tint)
         } else {
-            st.hold = Some((at, done + step));
+            // the last dab takes only what is left, so the total lands on the cap and not a dab past it
+            let amount = amount.min(HOLD_CAP - done);
+            st.hold = Some((at, done + amount));
             (false, amount, tint)
         }
     };

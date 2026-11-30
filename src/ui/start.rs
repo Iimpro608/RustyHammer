@@ -503,6 +503,12 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
         y += 96.0;
     }
     p.text(egui::pos2(area.left(), y + 4.0), egui::Align2::LEFT_TOP, "Начните с кнопки слева — выделенная подходит для первого раза.", egui::FontId::proportional(13.0), TEXT_FAINT);
+    let r = egui::Rect::from_min_size(egui::pos2(area.left(), y + 30.0), egui::vec2(320.0, 28.0));
+    let b = ui.put(r, egui::Button::new("Или пройдите «Обучение» — дом по шагам"));
+    theme::mark(ui.ctx(), "start:first:lessons", b.rect);
+    if b.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
+    }
 }
 
 /// The whole window while no map is open.
@@ -558,6 +564,11 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if action_button(ui, set, r, Icon::KindTerrain, "Новая карта…", "Земля, небо и свет — с нуля", "", false, "start:new").clicked() && !busy {
         s.new_map = true;
         s.new_map_error = None;
+    }
+    y += bh + 12.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
+    if action_button(ui, set, r, Icon::Help, "Обучение", "Построить дом, замок или поляну по шагам", "", false, "start:lessons").clicked() && !busy {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
     y += bh + 12.0;
     if wf {
@@ -732,13 +743,23 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
 
 fn drop_overlay(ctx: &egui::Context, s: &Session) {
     let Some(p) = &s.drop_hover else { return };
-    let ok = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
+    let vmf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
+    let res = crate::content::accepting() && crate::content::import::is_resource(p) && !vmf;
+    let ok = res || vmf;
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "drop".into()));
     let r = ctx.viewport_rect();
     painter.rect_filled(r, 0.0, egui::Color32::from_black_alpha(170));
     painter.rect_stroke(r.shrink(16.0), 12.0, egui::Stroke::new(2.0, if ok { ACCENT } else { theme::ERROR }), egui::StrokeKind::Inside);
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let (t1, t2) = if ok { ("Отпустите, чтобы открыть".to_string(), name) } else { (format!("{name} — не карта"), "Открываются только файлы .vmf".to_string()) };
+    let (t1, t2) = if res {
+        ("Отпустите — добавить в ресурсы проекта".to_string(), name)
+    } else if ok {
+        ("Отпустите, чтобы открыть".to_string(), name)
+    } else if crate::content::accepting() {
+        (format!("{name} — такой файл карте не нужен"), "Подходят картинки, модели (.mdl), материалы (.vmt, .vtf), звуки и карты .vmf".to_string())
+    } else {
+        (format!("{name} — не карта"), "Открываются только файлы .vmf".to_string())
+    };
     painter.text(r.center() - egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, t1, egui::FontId::proportional(22.0), TEXT);
     painter.text(r.center() + egui::vec2(0.0, 16.0), egui::Align2::CENTER_CENTER, t2, egui::FontId::proportional(14.0), TEXT_DIM);
 }

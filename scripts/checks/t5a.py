@@ -116,7 +116,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    ww, wh = max(r[2] for r in rects.values()), max(r[3] for r in rects.values())
+    ww, wh = e.window()
     cx, cy = ww / 2, wh / 2
     tr = T.Terrain(VMF)
     pal = {m.upper(): (x, y) for m, x, y in e.call(cmd='disp', op='palette')['pairs']}

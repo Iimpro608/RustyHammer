@@ -123,21 +123,26 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 super::toolgroups::apply_mode(&mut u, m);
             }
         }
-        Cmd::ToolBuild => u.tool = Tool::Build,
-        c if super::toolgroups::build_kind(c).is_some() => {
+        Cmd::ToolBuild => {
             u.tool = Tool::Build;
+            let kind = u.tg.mode_req.take().and_then(crate::build::Kind::from_code);
             drop(u);
-            let kind = super::toolgroups::build_kind(c).unwrap_or_default();
-            let mut b = world.resource_mut::<crate::build::BuildUi>();
-            if b.kind != kind {
-                b.kind = kind;
-                b.draw = None;
-                b.grab = None;
-                b.slide = None;
-                b.sel = None;
-                b.egrab = None;
+            if let Some(kind) = kind {
+                let mut b = world.resource_mut::<crate::build::BuildUi>();
+                if b.kind != kind {
+                    b.kind = kind;
+                    b.draw = None;
+                    b.grab = None;
+                    b.slide = None;
+                    b.sel = None;
+                    b.egrab = None;
+                    b.plain = None;
+                }
             }
         }
+        Cmd::ToolBlock => u.tool = Tool::Block,
+        Cmd::ToolVertex => u.tool = Tool::Vertex,
+        Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -183,13 +188,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
         Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
         Cmd::WorldPanel => {
+            let open = u.tab != super::Tab::World;
+            u.tab = if open { super::Tab::World } else { super::Tab::Props };
             drop(u);
-            let open = {
-                let mut w = world.resource_mut::<crate::world::WorldUi>();
-                w.open = !w.open;
-                w.open
-            };
-            // the panel is about the night: in the flat view it brings the moon, the fog and the sky in
+            // the tab is about the night: in the flat view it brings the moon, the fog and the sky in
             if open && !world.resource::<crate::env::EnvState>().game {
                 world.resource_mut::<Actions>().push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
             }

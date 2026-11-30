@@ -17,22 +17,26 @@ use crate::editor::{self, Editor};
 
 pub const LABEL: &str = "Отдельной моделью";
 
-/// Keys a func_brush needs to stand, block and cast lightmap shadows like the func_detail it was.
-const BRUSH_KEYS: [(&str, &str); 6] = [
+/// Keys a func_brush needs to block and cast lightmap shadows like the func_detail it was; nothing that would let it
+/// move, hide or switch off. Lightmap scales stay on the sides.
+const BRUSH_KEYS: [(&str, &str); 4] = [
     ("spawnflags", "2"),
     ("Solidity", "2"),
     ("solidbsp", "0"),
     ("vrad_brush_cast_shadows", "1"),
-    ("rendermode", "0"),
-    ("renderamt", "255"),
 ];
 
+/// A limit past this share after the change is named in the panel.
+const NEAR: f64 = 0.9;
+const MODELS_SAFE: f64 = 1024.0;
+
 /// Lumps the result shows, in this order: (lump, words).
-pub const SHOWN: [(&str, &str); 5] = [
+pub const SHOWN: [(&str, &str); 6] = [
     ("primindices", "Швы"),
     ("faces", "Грани"),
     ("vertexes", "Вершины"),
     ("models", "Отдельные модели"),
+    ("entities", "Сущности"),
     ("brushes", "Браши"),
 ];
 
@@ -54,11 +58,13 @@ pub struct Fix {
     pub est: f64,
     job: Option<(Slot, Instant)>,
     pub checked: Option<Result<Checked, String>>,
+    /// Document revision the check was made on: a later edit needs a new check.
+    pub rev: Option<u64>,
 }
 
 impl Fix {
     pub fn new(piece: usize, ids: Vec<u64>, est: f64) -> Fix {
-        Fix { piece, ids, est, job: None, checked: None }
+        Fix { piece, ids, est, job: None, checked: None, rev: None }
     }
     pub fn checking(&self) -> Option<f32> {
         self.job.as_ref().map(|(_, t)| t.elapsed().as_secs_f32())
@@ -79,9 +85,72 @@ impl Fix {
     }
 }
 
-/// The piece's brushes that can move: those of brush entities. World brushes stay, they may seal the map.
+/// The piece's brushes that can move: those of func_detail entities, and none touching an areaportal brush.
+/// World brushes stay, they may seal the map.
 pub fn movable(doc: &Doc, solids: &[u64]) -> Vec<u64> {
-    solids.iter().copied().filter(|id| matches!(doc.solid_owner(*id), Some(o) if o.entity().is_some())).collect()
+    let class = |o: &SolidOwner| doc.owner_kv(o).and_then(|kv| kv.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.to_ascii_lowercase()));
+    let bounds = |id: u64, o: &SolidOwner| {
+        let text = doc.solid(id)?.to_string();
+        super::heavy::parse_solid(&super::heavy::SolidIn { id, owner: o.entity().unwrap_or(0), class: String::new(), text }).map(|g| (g.lo, g.hi))
+    };
+    let portals: Vec<_> = doc
+        .solids()
+        .filter(|(_, o)| class(o).is_some_and(|c| c.starts_with("func_areaportal")))
+        .filter_map(|(id, o)| bounds(id, o))
+        .collect();
+    solids
+        .iter()
+        .copied()
+        .filter(|&id| {
+            let Some(o) = doc.solid_owner(id) else { return false };
+            if class(o).as_deref() != Some("func_detail") {
+                return false;
+            }
+            let Some((lo, hi)) = bounds(id, o) else { return false };
+            !portals.iter().any(|(a, b)| (0..3).all(|k| lo[k] <= b[k] + 1.0 && a[k] <= hi[k] + 1.0))
+        })
+        .collect()
+}
+
+/// What the check says about applying: (limits the change brings near their end, why it must not be applied).
+pub fn verdict(c: &Checked) -> (Vec<String>, Option<String>) {
+    let mut near = Vec::new();
+    let mut refuse = None;
+    if c.leaked {
+        refuse = Some("с этой правкой карта протекает наружу".to_string());
+    }
+    // The GMod engine takes 4096 brush models, but tools and addons built for the SDK's 1024 still meet these maps.
+    if let Some(&m) = c.after.get("models") {
+        if m >= MODELS_SAFE * NEAR {
+            refuse.get_or_insert(format!("браш-моделей станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
+        }
+    }
+    for d in crate::limits::DEFS {
+        let (Some(lim), Some(&b), Some(&a)) = (d.limit, c.before.get(d.id), c.after.get(d.id)) else { continue };
+        let lim = lim as f64;
+        if a > lim && a > b {
+            refuse.get_or_insert(format!("{}: станет {} из {}", d.title, crate::limits::fmt_n(a), crate::limits::fmt_n(lim)));
+        } else if a >= lim * NEAR && a > b {
+            near.push(format!("{}: станет {:.0} % предела ({} из {})", d.title, a / lim * 100.0, crate::limits::fmt_n(a), crate::limits::fmt_n(lim)));
+        }
+    }
+    (near, refuse)
+}
+
+/// Whether «Применить» may go: a check of this very document, finished, with nothing that refuses it.
+pub fn ready(f: &Fix, rev: u64) -> Result<(), String> {
+    if f.checking().is_some() {
+        return Err("идёт проверка".into());
+    }
+    match &f.checked {
+        Some(Ok(c)) if f.rev == Some(rev) => match verdict(c).1 {
+            Some(why) => Err(why),
+            None => Ok(()),
+        },
+        Some(Ok(_)) => Err("карта изменилась после проверки — проверьте снова".into()),
+        Some(Err(e)) => Err(e.clone()),
+        None => Err("сначала «Проверить сборкой»".into()),
+    }
 }
 
 /// Brush changes for one undo step: each brush leaves its entity and comes back under a new id in a
@@ -146,6 +215,7 @@ pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
     let (python, script) = (paths.python.clone(), paths.edits_py.clone());
     let dir: PathBuf = crate::limits::out_dir(paths).join("check");
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
+    let rev = ed.revision;
     let text = ed.doc.render();
     let path = ed.doc.path.clone();
     let ids = fix.ids.clone();
@@ -180,6 +250,7 @@ pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     fix.job = Some((slot, Instant::now()));
     fix.checked = None;
+    fix.rev = Some(rev);
     Ok(())
 }
 
@@ -211,8 +282,7 @@ mod tests {
     #[test]
     fn brushes_move_into_a_func_brush_and_back() {
         let mut d = Doc::from_text(PathBuf::from("t.vmf"), MAP.into()).unwrap();
-        let ids = movable(&d, &[2, 10]);
-        assert_eq!(ids, vec![10], "world brushes stay");
+        let ids = vec![10];
         let ch = to_model(&mut d, &ids).unwrap();
         assert_eq!(ch.len(), 2);
         for (id, t, o) in ch.clone() {
@@ -239,5 +309,54 @@ mod tests {
         assert_eq!(d.render(), MAP, "undo gives the file back byte for byte");
     }
 
-    const MAP_SOLID: &str = "\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"11\"\n\t\t}\n\t}\n";
+    fn cube(id: u64, lo: [f64; 3], hi: [f64; 3], mat: &str) -> String {
+        let (a, b) = (lo, hi);
+        let planes = [
+            format!("({} {} {}) ({} {} {}) ({} {} {})", a[0], b[1], b[2], b[0], b[1], b[2], b[0], a[1], b[2]),
+            format!("({} {} {}) ({} {} {}) ({} {} {})", a[0], a[1], a[2], b[0], a[1], a[2], b[0], b[1], a[2]),
+            format!("({} {} {}) ({} {} {}) ({} {} {})", a[0], b[1], b[2], a[0], a[1], b[2], a[0], a[1], a[2]),
+            format!("({} {} {}) ({} {} {}) ({} {} {})", b[0], b[1], a[2], b[0], a[1], a[2], b[0], a[1], b[2]),
+            format!("({} {} {}) ({} {} {}) ({} {} {})", b[0], b[1], b[2], a[0], b[1], b[2], a[0], b[1], a[2]),
+            format!("({} {} {}) ({} {} {}) ({} {} {})", b[0], a[1], a[2], a[0], a[1], a[2], a[0], a[1], b[2]),
+        ];
+        let mut s = format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n");
+        for (k, p) in planes.iter().enumerate() {
+            s += &format!("\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"{p}\"\n\t\t\t\"material\" \"{mat}\"\n\t\t}}\n", id * 10 + k as u64);
+        }
+        s + "\t}\n"
+    }
+
+    #[test]
+    fn only_func_detail_away_from_areaportals_moves() {
+        let ent = |id: u64, class: &str, solids: String| format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n{solids}}}\n");
+        let text = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\n{}{}{}",
+            cube(2, [0.0, -512.0, 0.0], [64.0, -448.0, 64.0], "WOOD/A"),
+            ent(100, "func_detail", cube(101, [0.0; 3], [64.0; 3], "WOOD/A") + &cube(102, [512.0, 0.0, 0.0], [576.0, 64.0, 64.0], "WOOD/A")),
+            ent(200, "func_areaportal", cube(201, [576.0, 0.0, 0.0], [584.0, 64.0, 64.0], "TOOLS/TOOLSAREAPORTAL")),
+            ent(300, "func_door", cube(301, [0.0, 512.0, 0.0], [64.0, 576.0, 64.0], "WOOD/A")),
+        );
+        let d = Doc::from_text(PathBuf::from("t.vmf"), text).unwrap();
+        assert_eq!(movable(&d, &[2, 101, 102, 301]), vec![101], "the world, the brush at the areaportal and the door stay");
+    }
+
+    #[test]
+    fn apply_waits_for_a_check_of_this_revision() {
+        let mut f = Fix::new(0, vec![1], 10.0);
+        assert!(ready(&f, 5).is_err(), "no check yet");
+        let vals = |seams: f64, verts: f64| HashMap::from([("primindices", seams), ("vertexes", verts)]);
+        f.checked = Some(Ok(Checked { before: vals(64_000.0, 52_000.0), after: vals(59_000.0, 53_000.0), leaked: false, sec: 1.0 }));
+        f.rev = Some(5);
+        assert!(ready(&f, 5).is_ok());
+        assert!(ready(&f, 6).is_err(), "an edit after the check needs a new one");
+        f.checked = Some(Ok(Checked { before: vals(64_000.0, 58_000.0), after: vals(59_000.0, 60_000.0), leaked: false, sec: 1.0 }));
+        let (near, refuse) = verdict(f.checked.as_ref().unwrap().as_ref().unwrap());
+        assert!(refuse.is_none() && near.len() == 1 && near[0].starts_with("Вершины"), "{near:?}");
+        f.checked = Some(Ok(Checked { before: vals(64_000.0, 65_000.0), after: vals(59_000.0, 66_000.0), leaked: false, sec: 1.0 }));
+        assert!(ready(&f, 5).is_err(), "past a limit");
+        f.checked = Some(Ok(Checked { before: vals(64_000.0, 52_000.0), after: vals(59_000.0, 53_000.0), leaked: true, sec: 1.0 }));
+        assert!(ready(&f, 5).is_err(), "a leak");
+    }
+
+    const MAP_SOLID: &str ="\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"11\"\n\t\t}\n\t}\n";
 }

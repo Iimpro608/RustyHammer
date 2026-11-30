@@ -16,6 +16,7 @@ pub struct SubMesh {
 pub struct ModelData {
     pub meshes: Vec<SubMesh>,
     pub static_prop: bool,
+    pub physics_only: bool,
     pub skins: usize,
     pub lods: usize,
     pub tris: usize,
@@ -24,6 +25,24 @@ pub struct ModelData {
 pub enum ModelError {
     Missing(&'static str),
     Parse(String),
+}
+
+/// A model whose $keyvalues hold a prop_data block without "allowstatic" "1" (barrels, crates, furniture):
+/// vbsp deletes it as a prop_static («must be used on a dynamic entity»).
+pub fn physics_only(mdl: &[u8]) -> bool {
+    let at = |o: usize| mdl.get(o..o + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));
+    // studiohdr_t keyvalueindex, keyvaluesize
+    let (Some(ki), Some(ks)) = (at(312), at(316)) else { return false };
+    if ki <= 0 || ks <= 0 {
+        return false;
+    }
+    let Some(text) = mdl.get(ki as usize..(ki as usize).saturating_add(ks as usize)) else { return false };
+    let text = String::from_utf8_lossy(text).to_ascii_lowercase();
+    let Some(p) = text.find("prop_data") else { return false };
+    let block = &text[p..];
+    let block = &block[..block.find('}').unwrap_or(block.len())];
+    let allow = block.split('"').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    !allow.windows(2).any(|w| w[0] == "allowstatic" && (w[1] == "1" || w[1] == "true"))
 }
 
 pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
@@ -78,6 +97,7 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
     Ok(ModelData {
         meshes,
         static_prop: sm.mdl().header.flags.contains(source_mdl::mdl::ModelFlags::STATIC_PROP),
+        physics_only: physics_only(&mdl),
         skins,
         lods: sm.vtx().lod_count,
         tris,

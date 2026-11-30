@@ -57,28 +57,56 @@ same state reached by the shortest path in a fresh editor, moon shadows by a lit
   fixed 4–14 s, not each soundscape's own `time` range.
 - «Глазами игрока» does not collide sideways: walls are passed through, only the height follows.
 
-## Нужно от владельца
-Night frames of the current generator build at ten points from `maps_src/widows_field/build/shots.json`.
-With the game and the local server closed:
+## Сверка с игрой, 2026-11-30
+`scripts/checks/light_capture.py game|editor|compare`: the local client (one run with the owner's
+go-ahead, test map name `wf_light_1129`, nothing overwritten, all removed afterwards) and the editor's
+«Как в игре (запечённый)» at the same ten points of `build/shots.json`, same build
+`build/out/rp_widowsfield_a1.bsp`. Brightness per screen cell (8×5), median editor / game:
 
-    WF_SHOTS=b_field,camp_b_fire,wood_0,hamlet_street,hamlet_house_in,fort_yard,crypt_hall_mid,cave_hall1,ruins_hall,mill_inside python maps_src/widows_field/gen/capture.py light_1129
+| point | exposure 1.2 | exposure 1 | + LDR lightmap byte |
+|---|---|---|---|
+| b_field | 1.18 | 1.08 | 1.13 |
+| camp_b_fire | 1.14 | 1.06 | 1.08 |
+| wood_0 | 1.11 | 1.03 | 1.06 |
+| hamlet_street | 1.07 | 0.99 | 1.04 |
+| hamlet_house_in | 0.55 | 0.52 | 1.05 |
+| fort_yard | 1.08 | 0.99 | 1.09 |
+| crypt_hall_mid | 1.00 | 0.91 | 1.01 |
+| cave_hall1 | 1.00 | 0.91 | 0.98 |
+| ruins_hall | 1.08 | 0.99 | 1.01 |
+| mill_inside | 0.81 | 0.80 | 1.23 (1.7 vs 1.1 of 255) |
 
-The script installs `build/out/rp_widowsfield_a1.bsp` (the generator's build, not the editor's
-`rp_wf_edit.bsp`) and writes `maps_src/widows_field/shots/light_1129/night/*.png`. The same points by hand
-(console, `sv_cheats 1`):
+Mean |log ratio| 0.126 → 0.067.
 
-| name | setpos | setang |
-|---|---|---|
-| b_field | -11264 -4608 -85.8 | -1 23 0 |
-| camp_b_fire | -11434 -4528 -89.8 | 4.9 -20.7 0 |
-| wood_0 | -8384 4416 263.3 | 2 45 0 |
-| hamlet_street | -1494.2 -10732.3 -36.5 | -1.2 2.4 0 |
-| hamlet_house_in | -770 -10776 -29.8 | 1.6 -148.7 0 |
-| fort_yard | -8404 11988 650 | -8.5 142.1 0 |
-| crypt_hall_mid | 1898 -8252 -564.9 | -8.7 41.6 0 |
-| cave_hall1 | 300 4534 -314.3 | 3 167.8 0 |
-| ruins_hall | 11344 -1116 -554.1 | -4.4 169.7 0 |
-| mill_inside | 9537 9190 -85 | -3.2 98.1 0 |
+- The owner's client runs `mat_hdr_level 0`: it draws the LDR lightmaps with no auto exposure, so the
+  map's env_tonemap_controller (0.8–1.2) does nothing there. The editor drew the LDR set ×1.2; now ×1
+  (`LDR_VIEW` in lit.rs). Players with HDR on see the HDR set with exposure, which the editor does not show.
+- Near-black rooms: the LDR lightmap is a byte of 127.5·L^(1/2.2) (mathlib `lineartolightmap`,
+  overbright 2) read back through an sRGB sampler, whose linear toe below byte 10 lifts it.
+  `ldr_lightmap()` in wf.wgsl does the same for baked light in the game view. Four candidates were
+  captured against the same game frames (`<WF_SB>/cap_v*`): the plain sRGB multiply (0.126), a 2.2 output
+  (rooms fixed, outdoors +11–25 %), texture byte × gamma lightmap (the same), and this one (0.067).
+- Left: outdoors 4–13 % brighter (the game draws detail grass and fog particles over the ground), one
+  prop in hamlet_house_in black in the game and lit in the editor (static prop lighting in LDR).
+- Not light: the game draws the fire particles and detail grass, the editor does not.
+- Sheets: `<WF_SB>/capture_1129/cmp_*.jpg`, numbers in `report.json` (`report_srgb.json` before).
 
-## Where to resume
-Compare the editor's baked view at these ten points with the owner's frames; until then the label stays.
+## «Заселить», 2026-11-30
+`src/populate.rs`, card in `ui/foliage.rs`, check `scripts/checks/populate.py` (input at 1.0 and 1.5).
+- Recipes Лес с опушкой / Редколесье / Каменистый склон / Берег / Луг / свой рецепт (rows: set, layout
+  группами / по краю / вразброс, density, rule chips). Area: dragged rectangle, selected ground, whole map.
+- Plan on its own thread from a ground snapshot, deterministic by seed; keeps off things, water, buildings
+  and painted paths (path side of a blend read from `$surfaceprop`/`$surfaceprop2`, then texture names).
+- Preview rings by row, count line against 16 384, «Другой вариант», density 0.25–3×.
+- «Применить» lays in portions (96 a frame, 8 ms) joined into one undo step by a shared stroke id; a map
+  change meanwhile stops it with the count laid. Over the limit: refused with the reason.
+- Measured: whole map 6 292 things, planner 0.1–0.25 s, laid in 2.2 s with frames as idle; undo byte-exact;
+  owner_edits replay 0 differences; vbsp++ cut with all props in sprp.
+
+## Status at 03:20, 2026-11-30
+- Done and handed to wf-merge: «Заселить» (09e9d6a, efc1e1a), dark rooms (e39b47b), merges of main.
+- In progress: nothing open.
+- Next step: static props in LDR. In hamlet_house_in one box is black in the game and lit in the editor.
+  Static props get per-vertex light through `lineartovertex` (pow 1/2.2 × 0.5, mathlib
+  color_conversion.cpp); compare `prop_light` in wf.wgsl against that with the same four-variant capture
+  (`<WF_SB>/lit2/variants.ps1` pattern, game frames in `capture_1129/game`, no new game run needed).

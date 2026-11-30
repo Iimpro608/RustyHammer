@@ -91,6 +91,9 @@ pub struct Catalog {
     pub favorites: BTreeSet<String>,
     pub recent: Vec<String>,
     pub thumbs: HashMap<String, ThumbState>,
+    /// The driver tick each ready thumbnail was last asked for, for [`THUMB_KEEP`].
+    thumb_used: HashMap<String, u64>,
+    thumb_tick: u64,
     queue: VecDeque<String>,
     loading: HashSet<String>,
     attempts: HashMap<String, u32>,
@@ -100,6 +103,13 @@ pub struct Catalog {
     pub dir: PathBuf,
     cache_json: PathBuf,
     pub rendered: usize,
+    /// Cached PNGs are decoded on a worker: requests out, images back (None for a file that would not decode).
+    png_tx: mpsc::Sender<(String, PathBuf)>,
+    png_rx: Mutex<mpsc::Receiver<(String, Option<Image>)>>,
+    decoding: usize,
+    /// Thumbnails whose cached file was bad and are drawn again once; when each failed, so it can be tried later.
+    redraw: HashSet<String>,
+    failed_at: HashMap<String, Instant>,
     pub tags: HashMap<String, tagger::Auto>,
     pub tag_fix: HashMap<String, tagger::Fix>,
     /// The owner's Russian names for models.
@@ -116,6 +126,8 @@ pub struct Catalog {
     tools: PathBuf,
     /// No catalogue on disk yet: the first build takes longer, so the browser says so.
     pub first_build: bool,
+    /// Models of the project's own resources folder, kept apart from the export.
+    own: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,7 +169,12 @@ struct Slot {
 }
 
 pub const THUMB: u32 = 96;
+pub const THUMB_KEEP: usize = 1200;
+/// Pack name of models from the project's own folder.
+pub const OWN_PACK: &str = "project";
 const SLOTS: usize = 8;
+/// A thumbnail that failed is asked for again after this long.
+const THUMB_RETRY: Duration = Duration::from_secs(120);
 
 /// Name for per-copy cache files: the map name plus a hash of the file's full path, so a test copy
 /// and the working copy never share an autosave or a picture.
@@ -219,6 +236,19 @@ impl Catalog {
         let _ = std::fs::create_dir_all(dir.join("thumbs"));
         let cache_json = dir.join("catalog.json");
         let (tx, rx) = mpsc::channel();
+        let (png_tx, jobs) = mpsc::channel::<(String, PathBuf)>();
+        let (done, png_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (key, file) in jobs {
+                let img = load_png(&file);
+                if img.is_none() {
+                    let _ = std::fs::remove_file(&file);
+                }
+                if done.send((key, img)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut c = Catalog {
             state: LoadState::Failed(String::new()),
             items: Vec::new(),
@@ -228,6 +258,8 @@ impl Catalog {
             favorites: BTreeSet::new(),
             recent: Vec::new(),
             thumbs: HashMap::new(),
+            thumb_used: HashMap::new(),
+            thumb_tick: 0,
             queue: VecDeque::new(),
             loading: HashSet::new(),
             attempts: HashMap::new(),
@@ -240,6 +272,11 @@ impl Catalog {
             first_build: false,
             cache_json,
             rendered: 0,
+            png_tx,
+            png_rx: Mutex::new(png_rx),
+            decoding: 0,
+            redraw: HashSet::new(),
+            failed_at: HashMap::new(),
             tags: HashMap::new(),
             tag_fix: HashMap::new(),
             names: HashMap::new(),
@@ -248,6 +285,7 @@ impl Catalog {
             tag_rx: None,
             tag_state: TagState::Idle,
             rev: 0,
+            own: Vec::new(),
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -308,11 +346,34 @@ impl Catalog {
                 items.push(it);
             }
         }
-        self.index = items.iter().enumerate().map(|(k, i)| (i.path.clone(), k)).collect();
         self.items = items;
+        self.merge_own();
         self.cats = f.cats;
         self.bans = f.bans;
         Ok(())
+    }
+
+    fn merge_own(&mut self) {
+        self.items.retain(|i| i.pack != OWN_PACK);
+        for it in &self.own {
+            match self.items.iter_mut().find(|i| i.path == it.path) {
+                // the project's file is the one the editor and the build use
+                Some(i) => *i = Item { on_map: i.on_map, ..it.clone() },
+                None => self.items.push(it.clone()),
+            }
+        }
+        self.index = self.items.iter().enumerate().map(|(k, i)| (i.path.clone(), k)).collect();
+        self.rev += 1;
+    }
+
+    /// The project's own models, shown with the rest and marked «свой».
+    pub fn set_own(&mut self, items: Vec<Item>) {
+        self.own = items;
+        self.merge_own();
+    }
+
+    pub fn is_own(&self, path: &str) -> bool {
+        self.item(path).is_some_and(|i| i.pack == OWN_PACK)
     }
 
     /// The export process has ended and waits to be read.
@@ -546,7 +607,24 @@ impl Catalog {
     /// Asks for a thumbnail; returns it when it is ready.
     pub fn thumb(&mut self, path: &str) -> Option<Handle<Image>> {
         match self.thumbs.get(path) {
-            Some(ThumbState::Ready(h)) => Some(h.clone()),
+            Some(ThumbState::Ready(h)) => {
+                match self.thumb_used.get_mut(path) {
+                    Some(t) => *t = self.thumb_tick,
+                    None => {
+                        self.thumb_used.insert(path.to_string(), self.thumb_tick);
+                    }
+                }
+                Some(h.clone())
+            }
+            // a model that would not draw may draw later (pipelines, a pack mounted since): try it again
+            Some(ThumbState::Failed) if self.failed_at.get(path).is_some_and(|t| t.elapsed() > THUMB_RETRY) => {
+                self.failed_at.remove(path);
+                self.attempts.remove(path);
+                self.redraw.remove(path);
+                self.thumbs.insert(path.to_string(), ThumbState::Waiting);
+                self.queue.push_back(path.to_string());
+                None
+            }
             Some(_) => None,
             None => {
                 self.thumbs.insert(path.to_string(), ThumbState::Waiting);
@@ -556,12 +634,46 @@ impl Catalog {
         }
     }
 
+    /// Over [`THUMB_KEEP`] ready thumbnails the ones not asked for longest are let go (36 KB each on the
+    /// GPU, and the browser registers every ready one with egui each frame); they come back from the disk
+    /// cache when shown again.
+    fn forget_thumbs(&mut self) {
+        self.thumb_tick += 1;
+        if self.thumb_tick % 120 != 0 {
+            return;
+        }
+        // one that just arrived counts as asked for now
+        let tick = self.thumb_tick;
+        for (p, s) in &self.thumbs {
+            if matches!(s, ThumbState::Ready(_)) && !self.thumb_used.contains_key(p) {
+                self.thumb_used.insert(p.clone(), tick);
+            }
+        }
+        let ready: Vec<(&String, u64)> = self.thumbs.iter().filter(|(_, s)| matches!(s, ThumbState::Ready(_))).map(|(p, _)| (p, self.thumb_used[p])).collect();
+        if ready.len() <= THUMB_KEEP {
+            return;
+        }
+        let recent = self.thumb_tick.saturating_sub(120);
+        let mut old: Vec<(String, u64)> = ready.iter().filter(|(_, t)| *t < recent).map(|(p, t)| ((*p).clone(), *t)).collect();
+        old.sort_by_key(|x| x.1);
+        let n = (ready.len() - THUMB_KEEP * 3 / 4).min(old.len());
+        for (p, _) in old.into_iter().take(n) {
+            self.thumbs.remove(&p);
+            self.thumb_used.remove(&p);
+        }
+    }
+
     pub fn thumb_file(&self, path: &str) -> PathBuf {
         self.dir.join("thumbs").join(thumb_name(path))
     }
 
     pub fn pending_thumbs(&self) -> usize {
-        self.queue.len() + self.slots.iter().filter(|s| s.is_some()).count()
+        self.queue.len() + self.decoding + self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn fail_thumb(&mut self, path: String) {
+        self.failed_at.insert(path.clone(), Instant::now());
+        self.thumbs.insert(path, ThumbState::Failed);
     }
 }
 
@@ -588,6 +700,10 @@ pub fn thumb_driver(world: &mut World) {
     if !world.contains_resource::<Catalog>() || !world.contains_resource::<Lib>() {
         return;
     }
+    world.resource_mut::<Catalog>().forget_thumbs();
+    if world.resource::<Catalog>().thumb_tick % 120 == 60 {
+        world.resource_mut::<Lib>().drop_loose();
+    }
     // finished background loads
     let batches: Vec<(Vec<String>, AssetBatch)> = {
         let cat = world.resource::<Catalog>();
@@ -598,13 +714,30 @@ pub fn thumb_driver(world: &mut World) {
             world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
                 world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                     let mut mats = world.resource_mut::<Assets<WfMaterial>>();
-                    lib.upload(batch, &mut images, &mut meshes, &mut mats);
+                    lib.upload_loose(batch, &mut images, &mut meshes, &mut mats);
                 })
             })
         });
         let mut cat = world.resource_mut::<Catalog>();
         for p in paths {
             cat.loading.remove(&p);
+        }
+    }
+    let decoded: Vec<(String, Option<Image>)> = {
+        let cat = world.resource::<Catalog>();
+        cat.png_rx.lock().unwrap().try_iter().collect()
+    };
+    for (path, img) in decoded {
+        let h = img.map(|i| world.resource_mut::<Assets<Image>>().add(i));
+        let mut cat = world.resource_mut::<Catalog>();
+        cat.decoding = cat.decoding.saturating_sub(1);
+        match h {
+            Some(h) => {
+                cat.thumbs.insert(path, ThumbState::Ready(h));
+            }
+            // the worker removed the bad file: draw the model again, once
+            None if cat.redraw.insert(path.clone()) => cat.queue.push_back(path),
+            None => cat.fail_thumb(path),
         }
     }
 
@@ -643,6 +776,8 @@ pub fn thumb_driver(world: &mut World) {
                     }
                 }
                 let done = got.is_some();
+                // still blank after the retries: no picture rather than an empty one, asked for again later
+                let blank = got == Some(true);
                 if done || s.frames > 600 {
                     world.entity_mut(s.cam).despawn();
                     world.entity_mut(s.root).despawn();
@@ -651,10 +786,16 @@ pub fn thumb_driver(world: &mut World) {
                     if !busy {
                         world.resource_mut::<Lib>().models.remove(&model);
                     }
+                    if blank {
+                        let _ = std::fs::remove_file(&s.file);
+                    }
                     let mut cat = world.resource_mut::<Catalog>();
-                    cat.rendered += done as usize;
-                    let st = if done { ThumbState::Ready(s.image.clone()) } else { ThumbState::Failed };
-                    cat.thumbs.insert(s.path.clone(), st);
+                    if done && !blank {
+                        cat.rendered += 1;
+                        cat.thumbs.insert(s.path.clone(), ThumbState::Ready(s.image.clone()));
+                    } else {
+                        cat.fail_thumb(s.path.clone());
+                    }
                 } else {
                     world.resource_mut::<Catalog>().slots[k] = Some(s);
                 }
@@ -694,11 +835,12 @@ fn start_slot(world: &mut World, k: usize) {
     };
     let Some((path, file, cached)) = next else { return };
     if cached {
-        let st = match load_png(&file) {
-            Some(img) => ThumbState::Ready(world.resource_mut::<Assets<Image>>().add(img)),
-            None => ThumbState::Failed,
-        };
-        world.resource_mut::<Catalog>().thumbs.insert(path, st);
+        let mut cat = world.resource_mut::<Catalog>();
+        if cat.png_tx.send((path.clone(), file)).is_ok() {
+            cat.decoding += 1;
+        } else {
+            cat.fail_thumb(path);
+        }
         return;
     }
     let model = thumb_key(&path).0.to_string();

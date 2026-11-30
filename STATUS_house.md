@@ -189,6 +189,25 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - «Убрать» or Delete removes the part, or the room.
 - Ops: `house` `select` (ent, room), `edit` (ent, room, set = {a, b, height, thick, mats by card slot, shape, pitch, over, gables, width, rise, fence, fence_h, found_h}), `delete` takes `room`; `settings` takes `kind` by code; `info` gives `sel`, `ehandles`, `egrab`, `card`.
 - Check: `scripts/checks/h6_edit.py [1.0|1.5]`.
+- Holes in floors and ceilings (slab key `h=`, convex polygons; the brushes are the slab minus its holes, cut into convex pieces, slivers under a unit dropped):
+  - a stair that rises through a floor or ceiling cuts a stairwell in it, in the same undo step: from where the head (80 clear) would hit its underside to the stair's top, 2 wider than the stair on each side;
+  - «Проём» over a floor or ceiling cuts a hatch of the card's «Ширина» (across) and «Высота» (along), square to the slab; over a hole Delete fills it in. Whichever of wall and slab is nearer along the ray wins, so a hole can be picked while a wall shows through it;
+  - ops `hole` (ent, at, w, h) and `remove_hole` (ent, idx); `info` lists each slab's holes;
+  - check `scripts/checks/h6b_hole.py [1.0|1.5]`; vbsp++ on its map: exit 0, no problems, the ceiling with the stairwell is 4 brushes.
+- «Считать стеной»: in «Править» a click on a plain world brush puts «Простой брусок» on the card.
+  - A brush is adopted if it is a box with six faces, a level top and bottom, an upright rectangular plan, at most 128 thick, and taller than it is thick.
+  - a–b run through the middle of the long side. Its long faces give the outer material (right of a→b) and the inner one; its top gives the edge.
+  - Its foot stays where it was; its base is the ground at its middle when that lies between foot and top − 16.
+  - The brush is removed in the same undo step (`Plan.drop_solids`), and the new wall is picked.
+  - Ground, floors and anything lower than it is thick are not picked at all. Other refusals show the reason under a disabled button.
+  - op `adopt` (ent = solid id); `info.plain` = {solid, refused}; check `scripts/checks/h6c_adopt.py [1.0|1.5]`.
+- «Крыша» picks the room by marching along the ray: the first room it enters below its walls' tops (roofs are passed through, so a ray can go over a roofed room to the next one). The ground point looks through built walls and used to roof the room behind. Covered by the last case in h4_roof.
+- Checks enter «Строить» via `group:build` + `tool:Стена` (integration's tool row); the kinds are `seg:<name>` on the card.
+- Item 7 (expert mode), first piece — exact ends:
+  - In «Полный» (`BuildUi.expert` = !simple, set by ui.rs before the card), «Править» on a single wall, stair or fence shows «Точно»: x and y of A and B (`build:end:<a|b>:<x|y>`).
+  - The value goes out like the other card fields: once the field lets go and the mouse is up (`Vals.ends` → `EditSet.a/b`).
+  - A wall end moved alone (field or handle) takes along the walls that meet it on the same level, so a corner moves as one. A neighbour left shorter than 8 is refused.
+  - `info.card.ends` and `info.card.expert`; check `scripts/checks/h7_exact.py [1.0|1.5]`.
 
 ## Checks
 
@@ -205,9 +224,29 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 - `scripts/checks/h_stats.py [1.0|1.5]`: statistics list built parts by kind and their brushes; the limits estimate names their parts, brushes and sides, which are already inside the brush and side counts; the leaf counts as a static prop; clicking the limits line selects exactly the built brushes.
 - Engine limits: `limits::scan` counts `doc.solids()`, so built brushes are in the counts; it also returns `built` (parts, brushes, sides), shown as a line in «Лимиты движка». «Статистика карты» → «Мои правки» lists built parts by kind with their brushes. Parts are found by `rh_part`, so they show after reopening too.
 
+## Where it stands (2026-11-30, 03:20)
+
+- Done:
+  - items 1–5, seams, Review 2, plinth;
+  - item 6, «Править»: stage A (pick, handles, card), B (holes in floors and ceilings), C («Считать стеной»);
+  - roof room pick (wf-ux finding); integration merged into house;
+  - item 7, first piece: exact ends in «Полный» (6a69e4b), and a corner moves as one.
+- In progress: item 7, expert mode.
+  - Block, face grips, «Вершины», «Резать», «Сделать полым» and «В мир»/«В сущность» already exist as wf-rust's stage 6c, in integration since batch 3. Do not build them again.
+  - My part is to make these tools coexist with recipe-managed parts, and to add only what is missing.
+- Exact next step:
+  1. Find where stage 6c's tools act on a solid (integration: `src/brushedit.rs` and the 6c files). For a solid owned by a built part (`BuiltCache` lookup by solid id), either:
+     - route the change through the recipe: a move or resize of a wall's face → `EditSet` a/b/height/thick, like the «Править» handles; or
+     - when it cannot be expressed (a vertex move, a clip, hollow), turn the part into plain brushes first, with a notice on the card: «станет простыми брашами: маркеры и стыки пропадут», and one undo step.
+  2. Then only the missing primitives as recipes: cylinder (n sides), wedge, arch (n pieces), drawn like «Фундамент», stored as an `rh_part` kind of their own so «Править» can change them.
+  3. The func_detail switch for built parts needs the storage decided first: the recipe lives on the func_detail entity.
+- Default materials:
+  - Any map gets a set from the game's own archives (hl2_misc, garrysmod): stonewall006a, plasterwall003a, woodbeam001a, woodfloor008a, milbeams001, woodwall003a (roof), concretewall001a, concretefloor001a.
+  - Only a map whose file name contains `widowsfield` gets the Widows Field set (cs_italy walls, shingles004, milbeams003, stonefloor002), because it ships that content.
+  - Applied when the open map changes (`BuildUi.preset_for`, `default_materials` in build/mod.rs). content_cstrike_dir / content_hl2_dir are not relied on.
+
 ## Not yet / known limits
 
-- A stair up a storey inside a room goes through the ceiling: there is no opening in a floor or ceiling yet (planned with item 6, editing).
 - Stairs are straight runs only (no landings or turns); the fence is one straight run per drag.
 - Roofs only go on rectangular rooms; an L-shaped house needs two rooms, each with its own roof, and the valley between them is not joined. Deleting one of two roofs over a shared wall leaves the other without its overhang there (undo restores both).
 - The sandbox checks pick a free control port and connect only once their own editor's log says it holds that port (another sandbox once held 27880).

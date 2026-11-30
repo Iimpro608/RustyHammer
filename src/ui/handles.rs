@@ -167,6 +167,12 @@ pub struct Drag {
     facing: Option<Vec3>,
     phi: f32,
     yaw: f32,
+    /// A kit piece stands flush against a neighbour on its floor: not dropped onto the surface at the end.
+    against: bool,
+    /// Alt was down when the drag began: copies go where it ends, the originals stay.
+    copy: bool,
+    /// Alt still held from that press: it lifts only once let go and pressed again.
+    alt_from_press: bool,
 }
 
 enum Target {
@@ -407,8 +413,8 @@ fn snap(v: f32, step: f32) -> f32 {
 }
 
 pub fn update(world: &mut World) {
-    // drawing new water takes the mouse: a press on a thing must not grab it
-    if world.resource::<crate::water::WaterDraw>().armed {
+    // drawing new water or new ground takes the mouse: a press on a thing must not grab it
+    if world.resource::<crate::water::WaterDraw>().armed || world.get_resource::<crate::disp_new::TerrainDraw>().is_some_and(|d| d.armed) {
         return;
     }
     let tool = world.resource::<UiState>().tool.clone();
@@ -493,6 +499,10 @@ pub fn update(world: &mut World) {
             }
         }
     }
+    let on_grip = matches!(tool, Tool::Select | Tool::Move) && pointer.is_some_and(|p| world.resource::<UiState>().grips.near(p));
+    if on_grip {
+        hover = None;
+    }
     {
         let mut u = world.resource_mut::<UiState>();
         u.hd.shape = s;
@@ -515,7 +525,7 @@ pub fn update(world: &mut World) {
             start(world, part, r, None, pointer);
             world.resource_mut::<UiState>().press = None;
             return;
-        } else if matches!(tool, Tool::Select | Tool::Move) {
+        } else if matches!(tool, Tool::Select | Tool::Move) && !on_grip {
             if let (Some(p), Some(r)) = (pointer, ray) {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
                 world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));
@@ -568,7 +578,12 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
     let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
-    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0 };
+    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false, copy: false, alt_from_press: false };
+    if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
+        let k = world.resource::<ButtonInput<KeyCode>>();
+        d.copy = k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight);
+        d.alt_from_press = d.copy;
+    }
     match part {
         Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
@@ -644,7 +659,10 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             }
         }
         Part::Centre | Part::Body => {
-            if alt {
+            if !alt {
+                d.alt_from_press = false;
+            }
+            if alt && !d.alt_from_press {
                 if !d.lifting {
                     d.lifting = true;
                     d.lifted = true;
@@ -708,7 +726,19 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             }
         }
     }
+    let carried = matches!(d.part, Part::Centre | Part::Body) && !d.lifting;
+    // R turns a carried thing a quarter, Shift+R an eighth
+    if carried && keys.just_pressed(KeyCode::KeyR) {
+        d.yaw += if shift { TAU / 8.0 } else { TAU / 4.0 };
+    }
     let yaw = shown_yaw(&d, angle_snap);
+    d.against = false;
+    let kit = if carried && !ctrl { kit_snap(world, &d, yaw) } else { None };
+    if let Some(h) = &kit {
+        d.t += h.by;
+        d.against = h.against;
+    }
+    crate::kit::set_last(kit);
     apply(world, &d, yaw);
     let readout = if d.part == Part::Ring {
         format!("поворот {:+.0}°", yaw.to_degrees())
@@ -716,11 +746,34 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         // rounded before printing, so a hair below zero does not show as "-0"
         let s = to_source(d.t).map(|v| v.round() + 0.0);
         let len = d.t.length();
-        format!("сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
+        format!("{}сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", if d.copy { "копия · " } else { "" }, s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
     };
     let mut u = world.resource_mut::<UiState>();
     u.hd.readout = Some((p, readout));
     u.hd.drag = Some(d);
+}
+
+/// Kit pieces carried by their body: the whole group's box after this move, pulled against the pieces around it.
+/// None when no carried model is a kit piece.
+fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
+    let Target::Ents(items) = &d.target else { return None };
+    let rot = Quat::from_rotation_y(yaw);
+    let ents = world.resource::<Ents>();
+    let (mut lo, mut hi, mut step) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), None::<f32>);
+    for (id, _, st) in items {
+        let p = ents.pick.get(id).filter(|p| p.model.is_some())?;
+        let tf = Transform { translation: rot * (st.translation - d.pivot) + d.pivot + d.t, rotation: rot * st.rotation, scale: st.scale };
+        let (a, b) = crate::pick::transform_aabb(&tf.to_matrix(), p.local_min, p.local_max);
+        lo = lo.min(a);
+        hi = hi.max(b);
+        if let Some(g) = crate::kit::step_of(a, b) {
+            step = Some(step.map_or(g, |s: f32| s.max(g)));
+        }
+    }
+    let g = step?;
+    let skip = items.iter().map(|x| x.0).collect();
+    let around = crate::kit::around(world, lo, hi, &skip);
+    Some(crate::kit::snap(lo, hi, g, &around))
 }
 
 fn shown_yaw(d: &Drag, step_deg: f32) -> f32 {
@@ -786,10 +839,20 @@ fn end(world: &mut World, commit: bool) {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
-            if world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted) {
+            if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
                 surface_snap(world, &mut out);
             }
-            world.resource_mut::<Actions>().push(Action::Transform { items: out });
+            if d.copy {
+                // the originals go back; copies stand where the drag ended
+                for (_, e, st) in &items {
+                    if let Some(mut tf) = world.get_mut::<Transform>(*e) {
+                        *tf = *st;
+                    }
+                }
+                world.resource_mut::<Actions>().push(Action::CopyTo { items: out });
+            } else {
+                world.resource_mut::<Actions>().push(Action::Transform { items: out });
+            }
         }
     }
 }
@@ -810,7 +873,7 @@ fn part_hint(p: Part) -> &'static str {
         Part::XY => "двигать по земле",
         Part::XZ => "двигать в стене X–Z",
         Part::YZ => "двигать в стене Y–Z",
-        Part::Centre | Part::Body => "двигать по земле за мышью · Alt — выше/ниже",
+        Part::Centre | Part::Body => "двигать по земле за мышью · Alt при нажатии — копия, Alt в пути — выше/ниже",
         Part::Ring => "повернуть",
     }
 }

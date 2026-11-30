@@ -12,11 +12,14 @@ mod foreign;
 mod card;
 mod extra;
 pub(crate) mod foliage;
+mod grips;
 mod handles;
 mod more;
 mod newmap;
 mod ortho;
 pub(crate) mod overlay;
+pub(crate) mod resources;
+pub(crate) mod kitbar;
 mod hidden_ui;
 pub(crate) mod explain;
 mod files_win;
@@ -70,7 +73,13 @@ pub enum Tool {
     Faces,
     Terrain,
     Build,
+    Block,
+    Vertex,
+    Clip,
 }
+
+/// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
+pub const BLOCK_HEIGHT: f32 = 128.0;
 
 impl Tool {
     /// Name and the one thing to know, for the status line.
@@ -89,6 +98,9 @@ impl Tool {
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
+            Tool::Vertex => ("Вершины", "выберите браш и тяните угол или точку ребра; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "выберите браш и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
         }
     }
 
@@ -101,6 +113,7 @@ impl Tool {
 enum Tab {
     Browser,
     Props,
+    World,
 }
 
 #[derive(Component)]
@@ -146,7 +159,7 @@ pub struct UiState {
     /// A refusal or an error shown over the view for a few seconds, and the status text it came from.
     toast: Option<(String, std::time::Instant)>,
     toast_src: Option<String>,
-    view_rect: Option<egui::Rect>,
+    pub(crate) view_rect: Option<egui::Rect>,
     tab: Tab,
     /// Simple layout this frame, from the settings.
     pub simple: bool,
@@ -175,12 +188,24 @@ pub struct UiState {
     /// Why nothing can be put under the brush where it stands, and where that was looked up.
     pub foliage_block: Option<&'static str>,
     pub foliage_kit_name: Option<String>,
+    pub populate: Option<foliage::PopUi>,
+    pub populate_view: serde_json::Value,
     foliage_probe_at: Option<(Vec3, f32, Option<&'static str>)>,
     erase_layers: HashSet<Layer>,
     erase_radius: f32,
     pub terrain: crate::sculpt::SculptUi,
     stroke: Option<(u64, Vec3)>,
     pub measure: (Option<Vec3>, Option<Vec3>),
+    /// Where the base of a new block was pressed (Bevy).
+    pub block: Option<Vec3>,
+    /// What «Блок» draws: the shape, a cylinder's sides and the height.
+    pub block_shape: &'static str,
+    pub block_sides: u32,
+    pub block_height: f32,
+    /// A cut line being drawn: the press (ray and screen point) and the ends so far, Source units.
+    pub clip: Option<(Ray3d, Vec2)>,
+    pub clip_line: Option<([f64; 3], [f64; 3])>,
+    pub grips: grips::Grips,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -194,7 +219,7 @@ pub struct UiState {
     occl_cursor: usize,
     sel_radius: f32,
     rand_scale: [f32; 2],
-    extra: extra::ExtraUi,
+    pub(crate) extra: extra::ExtraUi,
 }
 
 fn help_flag() -> std::path::PathBuf {
@@ -214,6 +239,11 @@ fn help_first_time() -> bool {
 }
 
 impl UiState {
+    /// Something is being carried by its handles.
+    pub fn carrying(&self) -> bool {
+        self.hd.drag.is_some()
+    }
+
     /// The 3D view between the panels as of the last frame, in interface points.
     pub fn view_area(&self) -> Option<egui::Rect> {
         self.extra.marks.get("view").copied()
@@ -262,12 +292,21 @@ impl UiState {
             foliage_erasing: false,
             foliage_block: None,
             foliage_kit_name: None,
+            populate: None,
+            populate_view: serde_json::Value::Null,
             foliage_probe_at: None,
             erase_layers: [Layer::Trees, Layer::Plants, Layer::Rocks].into_iter().collect(),
             erase_radius: 192.0,
             terrain: Default::default(),
             stroke: None,
             measure: (None, None),
+            block: None,
+            block_shape: "block",
+            block_sides: 8,
+            block_height: BLOCK_HEIGHT,
+            clip: None,
+            clip_line: None,
+            grips: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -298,7 +337,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -351,6 +390,9 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 ui.browser.source = browser::Source::Catalog;
                 Tool::Foliage
             }
+            ToolReq::Block => Tool::Block,
+            ToolReq::Vertex => Tool::Vertex,
+            ToolReq::Clip => Tool::Clip,
         };
     }
 }
@@ -560,6 +602,10 @@ pub(crate) fn cam_control(
             let t = &mut ui.terrain;
             if shift {
                 t.strength = (t.strength + notches * 5.0).clamp(*crate::sculpt::STRENGTH.start(), *crate::sculpt::STRENGTH.end()).round();
+            } else if t.brush == crate::sculpt::Brush::Ramp {
+                t.ramp_width = (t.ramp_width * 1.15f32.powf(notches)).clamp(*crate::shapes::WIDTH.start(), *crate::shapes::WIDTH.end());
+            } else if t.brush == crate::sculpt::Brush::Trail {
+                t.path_width = (t.path_width * 1.15f32.powf(notches)).clamp(*crate::trail::WIDTH.start(), *crate::trail::WIDTH.end());
             } else {
                 t.radius = (t.radius * 1.15f32.powf(notches)).clamp(*crate::sculpt::RADIUS.start(), *crate::sculpt::RADIUS.end());
             }
@@ -615,6 +661,7 @@ fn hotkeys(
     bsel: Option<Res<crate::brushes::BrushSel>>,
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
+    drawing: Option<Res<crate::disp_new::TerrainDraw>>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -653,6 +700,12 @@ fn hotkeys(
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
+        } else if drawing.as_ref().is_some_and(|d| d.armed) {
+            // the «Новый рельеф» card answers Esc itself: its question, else the drawing's «Отмена»
+        } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
+            ui.terrain.ramp_a = None;
+        } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {
+            ui.terrain.path_clear = true;
         } else if !matches!(ui.tool, Tool::Select) {
             ui.tool = Tool::Select;
         } else if finder.active() {
@@ -699,9 +752,37 @@ fn hotkeys(
             ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
             return;
         }
+        if jp(KeyCode::KeyR) {
+            ui.place_yaw = (ui.place_yaw + if shift { 45.0 } else { 90.0 }).rem_euclid(360.0);
+            return;
+        }
+    }
+    // a carried thing takes R to turn (handles)
+    if ui.hd.drag.is_some() && jp(KeyCode::KeyR) {
+        return;
+    }
+    // the build strip takes 1–9 while it is open
+    if kitbar::takes_digits() && !ctrl && !alt && [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].into_iter().any(jp) {
+        return;
     }
     // the build tool turns what it is about to put down (a roof's ridge) with R
     if ui.tool == Tool::Build && !ctrl && !alt && jp(KeyCode::KeyR) {
+        return;
+    }
+    // the path being drawn takes Enter (lay it) and Backspace (take the last point back)
+    if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() && !ctrl && !alt {
+        if jp(KeyCode::Enter) || jp(KeyCode::NumpadEnter) {
+            ui.terrain.path_apply = true;
+            return;
+        }
+        if jp(KeyCode::Backspace) {
+            ui.terrain.path_pop = true;
+            return;
+        }
+    }
+    // R turns the stamp in hand instead of opening the ruler
+    if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Stamp && !ctrl && !alt && jp(KeyCode::KeyR) {
+        ui.terrain.stamp_yaw = (ui.terrain.stamp_yaw + if shift { -45.0 } else { 45.0 }).rem_euclid(360.0);
         return;
     }
     for code in keys.get_just_pressed() {
@@ -850,6 +931,54 @@ struct HoverKey {
     brush_tool: bool,
 }
 
+/// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): the base snapped
+/// outward to the grid, the bottom at the lower of the two ground heights. None for a base under one cell.
+pub fn block_corners(a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<([f64; 3], [f64; 3])> {
+    let (sa, sb) = (to_source(a), to_source(b));
+    let g = grid.max(1.0) as f64;
+    let lo = |k: usize| ((sa[k].min(sb[k]) as f64) / g).floor() * g;
+    let hi = |k: usize| ((sa[k].max(sb[k]) as f64) / g).ceil() * g;
+    let (x0, x1, y0, y1) = (lo(0), hi(0), lo(1), hi(1));
+    if x1 - x0 < g || y1 - y0 < g {
+        return None;
+    }
+    // whole units keep the planes integer, as vbsp likes them; the block sits a little into the ground
+    let z = (sa[2].min(sb[2]) as f64).floor();
+    Some(([x0, y0, z], [x1, y1, z + height.max(1.0).round() as f64]))
+}
+
+/// An end of a cut line in Source units, snapped to the grid across the ground.
+pub fn clip_point(p: Vec3, grid: f32) -> [f64; 3] {
+    let s = to_source(p);
+    let g = grid.max(1.0) as f64;
+    [((s[0] as f64) / g).round() * g, ((s[1] as f64) / g).round() * g, (s[2] as f64).round()]
+}
+
+/// The ends of a cut line drawn from ray `r0` to ray `r1`. They are taken where the rays cross a level plane
+/// over the selected brushes, so the cut runs where the line is seen on them, not on the ground behind: their
+/// top seen from above, their middle seen from below it. With nothing selected, or a ray along that plane,
+/// the ground under the cursor.
+fn clip_line(world: &World, r0: Ray3d, r1: Ray3d, ground: Option<Vec3>) -> Option<([f64; 3], [f64; 3])> {
+    let grid = world.resource::<ViewState>().grid;
+    let sel = !world.resource::<crate::brushes::BrushSel>().ids.is_empty();
+    let level = sel.then(|| {
+        let v = world.resource::<crate::brushes::BrushView>();
+        if (r0.origin.y as f64) > v.hi[2] { v.hi[2] as f32 } else { ((v.lo[2] + v.hi[2]) / 2.0) as f32 }
+    });
+    let on_level = |r: Ray3d| -> Option<Vec3> {
+        let y = level?;
+        let d = r.direction.y;
+        if d.abs() < 1e-3 {
+            return None;
+        }
+        let t = (y - r.origin.y) / d;
+        (t > 0.0 && t < 60000.0).then(|| r.origin + *r.direction * t)
+    };
+    let a = on_level(r0).or_else(|| level.is_none().then_some(ground).flatten())?;
+    let b = on_level(r1).or(ground)?;
+    Some((clip_point(a, grid), clip_point(b, grid)))
+}
+
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
@@ -869,7 +998,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && !gizmo_busy && !buttons.pressed(MouseButton::Right);
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     let key = match (ray, over_ui) {
         (Some((p, r)), false) => {
             let v = world.resource::<ViewState>();
@@ -921,6 +1050,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if crate::disp_new::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
         return;
     }
+    let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
+    if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
+        return;
+    }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
@@ -942,7 +1075,15 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             if let (Some(p), Some(m)) = (origin, &place_model) {
                 let info = world.resource::<Lib>().models.get(m).map(|r| r.info.clone());
                 if let Some(info) = info {
-                    let o = Vec3::new(p.x, p.y - info.min.y * js, p.z);
+                    let mut o = Vec3::new(p.x, p.y - info.min.y * js, p.z);
+                    // a kit piece lands flush against the pieces around it; Ctrl puts it down freely
+                    let rot = scene::angles_to_quat(0.0, yaw, 0.0);
+                    let (lo, hi) = crate::pick::transform_aabb(&Mat4::from_scale_rotation_translation(Vec3::splat(js), rot, o), info.min, info.max);
+                    let kit = (!ctrl).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
+                    if let Some(h) = &kit {
+                        o += h.by;
+                    }
+                    crate::kit::set_last(kit);
                     ghost_origin = Some(o);
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -1065,6 +1206,54 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Faces => {
             crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
+        Tool::Block => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+                world.resource_mut::<UiState>().block = hit.map(|h| h.0);
+            }
+            if buttons.just_released(MouseButton::Left) {
+                let start = world.resource_mut::<UiState>().block.take();
+                let (Some(a), Some((b, _))) = (start, hit) else { return };
+                let grid = world.resource::<ViewState>().grid;
+                let (shape, sides, height) = {
+                    let u = world.resource::<UiState>();
+                    (u.block_shape, u.block_sides, u.block_height)
+                };
+                let Some((lo, hi)) = block_corners(a, b, grid, height) else {
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
+                    return;
+                };
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), ..Default::default() }));
+            }
+        }
+        Tool::Clip => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+                world.resource_mut::<UiState>().clip = ray.map(|(p, r)| (r, p));
+            }
+            let line = match (world.resource::<UiState>().clip, ray) {
+                (Some((r0, _)), Some((_, r1))) => clip_line(world, r0, r1, hit.map(|h| h.0)),
+                _ => None,
+            };
+            world.resource_mut::<UiState>().clip_line = line;
+            if buttons.just_released(MouseButton::Left) {
+                let start = world.resource_mut::<UiState>().clip.take();
+                world.resource_mut::<UiState>().clip_line = None;
+                let (Some((_, p0)), Some((p1, r))) = (start, ray) else { return };
+                // a click picks what to cut
+                if p0.distance(p1) < 5.0 {
+                    click_pick(world, p1, r, shift);
+                    return;
+                }
+                let Some((a, b)) = line else { return };
+                let grid = world.resource::<ViewState>().grid;
+                if (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0 {
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Резать: линия короче клетки сетки ({grid} ед.)"));
+                    return;
+                }
+                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clip".into(), lo: Some(a), hi: Some(b), ..Default::default() }));
+            }
+        }
         Tool::Measure | Tool::Figure => {
             if buttons.just_pressed(MouseButton::Left) && !over_ui {
                 world.resource_mut::<UiState>().press = ray.map(|r| r.0);
@@ -1087,8 +1276,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
             }
         }
-        Tool::Select | Tool::Move | Tool::Rotate => {
+        Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex => {
             world.resource_mut::<UiState>().ghost_origin = None;
+            if tool != Tool::Rotate && !gizmo_busy && grips::viewport(world, tool == Tool::Vertex, ray, over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left)) {
+                return;
+            }
             if buttons.just_pressed(MouseButton::Left) && !over_ui && !gizmo_busy {
                 world.resource_mut::<UiState>().press = ray.map(|r| r.0);
             }
@@ -1368,7 +1560,13 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Res<ViewState>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
+    let view_grid = view.grid;
+    // heights of the selected brushes, for the cut sheet
+    let brush_box = match (bsel, bview) {
+        (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
+        _ => None,
+    };
     // models up to the outline limit have an outline; their box only hints the bounds
     let outlined = sel.ids.len() <= crate::outline::MAX_OUTLINED;
     let gold = if outlined { Color::srgba(1.0, 0.82, 0.2, 0.35) } else { Color::srgb(1.0, 0.82, 0.2) };
@@ -1449,7 +1647,15 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     }
     if ui.tool.is_brush() {
         if let Some((p, n)) = ui.hit {
-            if ui.tool == Tool::Foliage {
+            if ui.tool == Tool::Foliage && ui.populate.is_some() {
+                // «Заселить»: the rectangle being dragged
+                if let Some((a, b)) = ui.populate.as_ref().and_then(|x| x.drag) {
+                    let y = a.y.max(b.y) + 12.0;
+                    let c = Color::srgb(0.95, 0.85, 0.35);
+                    let pts = [Vec3::new(a.x, y, a.z), Vec3::new(b.x, y, a.z), Vec3::new(b.x, y, b.z), Vec3::new(a.x, y, b.z), Vec3::new(a.x, y, a.z)];
+                    gizmos.linestrip(pts, c);
+                }
+            } else if ui.tool == Tool::Foliage {
                 // the same look as the terrain brush: a ring on the ground, a fainter one at half, a tick up
                 let c = if ui.foliage_erasing || ui.foliage_block.is_some() { Color::srgb(1.0, 0.45, 0.4) } else { Color::srgb(0.5, 0.95, 0.5) };
                 for (ring, a) in [(&ui.foliage_ring.0, 1.0), (&ui.foliage_ring.1, 0.45)] {
@@ -1464,6 +1670,43 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
                 let n = if n.y < 0.0 { -n } else { n };
                 gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r, c);
                 gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), r * 0.6, c.with_alpha(0.35));
+            }
+        }
+    }
+    if matches!(ui.tool, Tool::Select | Tool::Move | Tool::Vertex) {
+        grips::draw(&mut gizmos, &ui.grips);
+    }
+    if ui.tool == Tool::Clip {
+        if let Some((sa, sb)) = ui.clip_line {
+            // the cut as an upright sheet between the two snapped ends
+            let (lo, hi) = match brush_box {
+                Some((l, h)) => (l - 16.0, h + 16.0),
+                None => (sa[2].min(sb[2]) - 64.0, sa[2].max(sb[2]) + 64.0),
+            };
+            let at = |p: [f64; 3], z: f64| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, z as f32]));
+            let c = Color::srgb(1.0, 0.45, 0.35);
+            gizmos.line(at(sa, lo), at(sb, lo), c);
+            gizmos.line(at(sa, hi), at(sb, hi), c.with_alpha(0.5));
+            gizmos.line(at(sa, lo), at(sa, hi), c.with_alpha(0.5));
+            gizmos.line(at(sb, lo), at(sb, hi), c.with_alpha(0.5));
+            gizmos.line(at(sa, sa[2]), at(sb, sb[2]), c);
+        }
+    }
+    if ui.tool == Tool::Block {
+        if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
+            let c = Color::srgb(0.55, 0.85, 1.0);
+            match block_corners(a, b, view_grid, ui.block_height) {
+                Some((lo, hi)) => {
+                    // the shape's own outline: its corners joined where they share two faces
+                    let pts = crate::reshape::shape_points(ui.block_shape, lo, hi, ui.block_sides).unwrap_or_default();
+                    let at = |p: [f64; 3]| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
+                    for (i, j) in crate::reshape::point_edges(&pts) {
+                        gizmos.line(at(pts[i]), at(pts[j]), c);
+                    }
+                }
+                None => {
+                    gizmos.line(a, b, c.with_alpha(0.5));
+                }
             }
         }
     }
@@ -1520,7 +1763,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths, explain): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>),
+    (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -1591,7 +1834,9 @@ fn ui_system(
     u.was_placing = placing;
     if sel_vec != u.last_sel {
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !u.browser.replace_for {
+        // zones picked in the «Мир» tab are edited right there
+        let zones = u.tab == Tab::World && world_ui.zones_on;
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -2033,14 +2278,28 @@ fn ui_system(
 
     // right panel
     let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
-        let cur = if u.tab == Tab::Browser { 0 } else { 1 };
+        let cur = match u.tab {
+            Tab::Browser => 0,
+            Tab::Props => 1,
+            Tab::World => 2,
+        };
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
-        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного")], cur) {
-            u.tab = if k == 0 { Tab::Browser } else { Tab::Props };
+        let was = u.tab;
+        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
+            u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
         }
+        let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
+        if let Some(r) = seg {
+            theme::mark(ui.ctx(), "tab:world", r);
+        }
+        if u.tab == Tab::World && was != Tab::World && !env.game {
+            actions.push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
+        }
+        world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
         if u.tool == Tool::Build {
+            build_ui.expert = !u.simple;
             egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
             return;
         }
@@ -2058,6 +2317,7 @@ fn ui_system(
                 &mut actions,
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
+            Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
         }
     });
 
@@ -2155,6 +2415,9 @@ fn ui_system(
             brush: brush_view,
         };
         handles::paint(&ctx, &mut u.hd, zoom, view_rect);
+        if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.busy() {
+            grips::paint(&ctx, &u.grips, zoom, view_rect);
+        }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;
@@ -2424,7 +2687,8 @@ fn ui_system(
             groups: &groups,
             brush: brush_view,
         };
-        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| b.0.as_slice()).unwrap_or(&[]), view_rect);
+        let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
+        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| b.0.as_slice()).unwrap_or(&[]), view_rect, top.as_mut());
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);
@@ -2506,6 +2770,7 @@ fn ui_system(
             "pointer": u.cursor.map(|p| [p.x, p.y]),
             "over_ui": u.over_ui,
             "handles": u.hd.json(),
+            "kit_snap": crate::kit::last_json(),
             "popup_open": egui::Popup::is_any_open(&ctx),
             "replace_mode": u.browser.replace_for,
             "view_rect": u.view_rect.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]),
@@ -2643,6 +2908,33 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Foliage => {
             frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex));
         }
+        Tool::Block => {
+            frame.show(ui, |ui| {
+                theme::section(ui, "Новый браш");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for (code, label) in crate::reshape::SHAPES {
+                        let r = theme::chip(ui, &u.icons, None, label, None, u.block_shape == code);
+                        theme::mark(ui.ctx(), format!("block:shape:{code}"), r.rect);
+                        if r.clicked() {
+                            u.block_shape = code;
+                        }
+                    }
+                });
+                egui::Grid::new("block_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(kb("Высота"));
+                    let r = ui.add(egui::DragValue::new(&mut u.block_height).range(1.0..=4096.0).speed(1.0).suffix(" ед."));
+                    theme::mark(ui.ctx(), "block:height", r.rect);
+                    ui.end_row();
+                    if u.block_shape == "cylinder" {
+                        ui.label(kb("Сторон"));
+                        let r = ui.add(egui::DragValue::new(&mut u.block_sides).range(3..=64).speed(0.2));
+                        theme::mark(ui.ctx(), "block:sides", r.rect);
+                        ui.end_row();
+                    }
+                });
+            });
+        }
         Tool::Erase => {
             frame.show(ui, |ui| {
                 theme::section(ui, "Кисть «Стереть»");
@@ -2714,15 +3006,49 @@ pub fn hidden_tip() -> &'static str {
 }
 
 /// «Растения»: paint while the button is held, Shift erases, Alt+click takes the model under the cursor.
+/// «Заселить» with the rectangle area: press on the ground, drag, release.
+fn populate_input(world: &mut World, hit: Option<(Vec3, Vec3)>, over_ui: bool, buttons: &ButtonInput<MouseButton>) {
+    {
+        let mut u = world.resource_mut::<UiState>();
+        u.foliage_ring = Default::default();
+        u.foliage_block = None;
+    }
+    let mut u = world.resource_mut::<UiState>();
+    let Some(p) = u.populate.as_mut() else { return };
+    if p.area != crate::populate::AreaKind::Rect {
+        p.drag = None;
+        return;
+    }
+    match (p.drag, hit) {
+        (None, Some((at, _))) if buttons.just_pressed(MouseButton::Left) && !over_ui => p.drag = Some((at, at)),
+        (Some((a, _)), Some((at, _))) if buttons.pressed(MouseButton::Left) => p.drag = Some((a, at)),
+        _ => {}
+    }
+    if buttons.just_released(MouseButton::Left) {
+        if let Some((a, b)) = p.drag.take() {
+            let (sa, sb) = (to_source(a), to_source(b));
+            if (sa[0] - sb[0]).abs() >= 64.0 && (sa[1] - sb[1]).abs() >= 64.0 {
+                p.rect = Some([sa[0].min(sb[0]).round(), sa[1].min(sb[1]).round(), sa[0].max(sb[0]).round(), sa[1].max(sb[1]).round()]);
+            }
+        }
+    }
+}
+
 fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, shift: bool, alt: bool) {
     {
         let presets = world.resource::<crate::foliage::Presets>().list.clone();
         let tally = world.resource::<crate::foliage::StrokeTally>().clone();
         let have = crate::foliage::static_count(world.resource::<editor::Editor>());
+        let pv = crate::populate::summary(world, false);
         let mut u = world.resource_mut::<UiState>();
+        u.populate_view = pv;
         u.foliage_presets = presets;
         u.foliage_live = (tally, have);
         u.foliage_erasing = shift;
+    }
+    if world.resource::<UiState>().populate.is_some() {
+        populate_input(world, hit, over_ui, buttons);
+        return;
     }
     let ring = hit.map(|(p, _)| {
         let r = world.resource::<UiState>().foliage.radius;

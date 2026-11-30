@@ -5,6 +5,7 @@ usage: h1_wall.py [scale]   (WF_SCALE, 1.0 or 1.5)"""
 import json, os, shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h1_' + scale.replace('.', '')
@@ -153,6 +154,7 @@ try:
     time.sleep(1)
     after = sorted((tuple(x['a']), tuple(x['b'])) for x in parts())
     check(after == before, f'after reopening the same walls are known: {len(after)}')
+    stands(ed, check, 'at the end')
 finally:
     ed.stop()
 print('FAILS', len(FAILS))

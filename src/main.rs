@@ -9,6 +9,7 @@ mod brush;
 mod bsp;
 mod litbsp;
 mod lightcheck;
+mod lamp;
 mod lit;
 mod litbake;
 mod litcheck;
@@ -677,6 +678,7 @@ impl Loader {
 /// Starts loading another file (or the same one again); the current map stays on screen until it is ready.
 /// Another file than the one open is a fresh start: its own camera place and autosave.
 pub fn start_reload(world: &mut World, vmf: PathBuf) {
+    actions::drop_picture(world);
     let (content, vfs) = app::project::prepare(world, &vmf);
     let first = !world.get_resource::<editor::Editor>().is_some_and(|e| app::recent::same_path(&e.doc.path, &vmf));
     if first {
@@ -775,7 +777,7 @@ fn poll_loader(world: &mut World) {
         }
     }
     let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
-    world.insert_resource(work::BrushBoxes(brush_boxes));
+    world.insert_resource(work::BrushBoxes(brush_boxes, Vec::new()));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
         let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
@@ -968,6 +970,7 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
                 *files_for = Some(key);
                 let models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
                 let mut c = world.resource_mut::<Catalog>();
+                c.set_installed(&vfs);
                 c.refresh_on_map(&models);
                 c.drop_missing(&vfs);
             }

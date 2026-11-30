@@ -161,7 +161,7 @@ class Run:
         """Until the light is read, laid out and the exposure has stopped adapting."""
         self.e.settle(6)
         t0 = time.time()
-        last = None
+        last, same = None, 0
         while time.time() - t0 < timeout:
             l = self.light()
             if 'exposure' not in l:
@@ -169,11 +169,15 @@ class Run:
                 time.sleep(4)
                 break
             exp = round(l.get('exposure') or 0, 3)
-            if not l.get('busy') and exp == last:
+            # one equal pair can fall inside a redraw that has not reached the exposure yet: wait for 1.5 s
+            # of the same value with nothing busy
+            same = same + 1 if not l.get('busy') and exp == last else 0
+            if same >= 3 and time.time() - t0 >= 1.0:
                 break
             last = exp
             time.sleep(0.5)
         self.e.settle(10)
+        time.sleep(0.5)
 
     def frame(self, name):
         # the pointer left on the light bar keeps its tooltip over the compared area

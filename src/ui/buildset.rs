@@ -106,7 +106,7 @@ pub fn system(mut contexts: EguiContexts, st: Res<ProjectState>, ed: Option<Res<
             let game_note = if l.proj.game.trim().is_empty() { "найдена через Steam" } else { "указана в проекте" };
             line(ui, &mut actions, "Garry's Mod", game.as_ref().map(|g| g.display().to_string()), if game.is_some() { game_note } else { "" }, problem("game").as_deref(), "game", "buildset:game");
             for (k, title) in [("vbsp", "Геометрия (vbsp)"), ("vvis", "Видимость (vvis)"), ("vrad", "Свет (vrad)")] {
-                let p = crate::plainbuild::tool_path(&l, k, game.as_deref());
+                let p = crate::plainbuild::tool_path(&l, k);
                 let set = l.proj.tools.get(k).is_some_and(|s| !s.trim().is_empty());
                 let note = match (&p, set) {
                     (_, true) => "указана в проекте",

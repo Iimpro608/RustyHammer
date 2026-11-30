@@ -221,7 +221,7 @@ try:
     e.settle(10)
     e.inp({'move': [cx, cy]}, {'move': [cx + 1, cy]}, frames=4)
     t0 = time.time()
-    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'sleep': 4000}, {'release': 'left'}])
+    e.call(cmd='input', steps=[{'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'sleep': 10000}, {'release': 'left'}])
     while e.call(cmd='status')['input_pending']:
         time.sleep(0.05)
     held = time.time() - t0

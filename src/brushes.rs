@@ -294,6 +294,8 @@ pub struct BrushView {
     pub wall_axis: usize,
     /// The bottom of the wall the openings are in: an opening down to it is a door.
     pub wall_floor: f64,
+    /// The openings as the card lists them: those of `holes`, or those of a wall with round ones.
+    pub cuts: Vec<crate::cutout::HoleRow>,
 }
 
 /// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
@@ -421,6 +423,9 @@ pub struct BrushReq {
     /// «tie»: the class of the new brush entity.
     #[serde(default)]
     pub class: Option<String>,
+    /// «cut_size», «hole_size»: an opening's width, height and height above the wall's bottom.
+    #[serde(default)]
+    pub size: Option<[f64; 3]>,
 }
 
 /// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
@@ -1453,7 +1458,34 @@ fn refresh_view(world: &mut World) {
                 v.wall_axis = w.axis;
                 v.wall_floor = w.lo[2];
             }
+        } else if let Some(w) = crate::cutout::wall_of(b, world.resource::<Editor>(), first) {
+            if s.ids.iter().all(|id| w.ids.contains(id)) {
+                v.cuts = crate::cutout::rows(&w);
+            }
         }
+    }
+    if v.cuts.is_empty() {
+        let mut along = [0.0; 3];
+        along[v.wall_axis] = 1.0;
+        v.cuts = v
+            .holes
+            .iter()
+            .map(|(lo, hi)| crate::cutout::HoleRow {
+                shape: "rect",
+                name: v.hole_kind(lo),
+                w: hi[v.wall_axis] - lo[v.wall_axis],
+                h: hi[2] - lo[2],
+                z0: lo[2] - v.wall_floor,
+                sides: 0,
+                at: [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0],
+                along,
+                boxed: true,
+            })
+            .collect();
+    }
+    // pieces of one wall with openings are not a block and its cutter
+    if !v.cuts.is_empty() {
+        v.cutter = None;
     }
     if s.ids.len() == 1 {
         let id = *s.ids.iter().next().unwrap();
@@ -2270,6 +2302,65 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, made.clone(), false, None, None);
             Ok(with_release(info(world)?, parts))
         }
+        "hole_size" => {
+            let (Some(id), Some(k), Some(sz)) = (r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()), r.side, r.size) else { return Err("hole_size: give brush, side (the opening's number) and size [width, height, above the bottom]".into()) };
+            let w = crate::openings::wall_of(world.resource::<Brushes>(), world.resource::<Editor>(), id).ok_or("У этой стены нет проёмов")?;
+            let mut holes = w.holes.clone();
+            let h = holes.get_mut(k).ok_or(format!("hole_size: no opening {k}"))?;
+            let a = w.axis;
+            let mid = ((h.0[a] + h.1[a]) / 2.0).round();
+            let width = sz[0].round().max(crate::cutout::MIN_SIZE);
+            h.0[a] = mid - (width / 2.0).floor();
+            h.1[a] = h.0[a] + width;
+            h.0[2] = (w.lo[2] + sz[2]).round();
+            h.1[2] = h.0[2] + sz[1].round().max(crate::cutout::MIN_SIZE);
+            let (changes, made) = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::openings::rebuild(&mut ed, &w, &holes)?
+            };
+            let (made, parts) = apply_hand_edit(world, "Размер проёма", changes, &made)?;
+            select(world, made.clone(), false, None, None);
+            Ok(with_release(info(world)?, parts))
+        }
+        "cut_add" | "cut_move" | "cut_fill" | "cut_size" => {
+            let plan = {
+                let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+                let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or(format!("{}: give brush", r.op))?;
+                if r.op == "cut_add" {
+                    let (Some(n), Some(lo), Some(hi)) = (r.normal, r.lo, r.hi) else { return Err("cut_add: give brush, normal (the face's outward normal), lo and hi (two corners of the opening's box on that face)".into()) };
+                    let shape = crate::cutout::Shape::from_code(r.shape.as_deref().unwrap_or("rect")).ok_or("cut_add: shape is rect, arch, circle or oval")?;
+                    crate::cutout::plan_add(b, ed, id, n, lo, hi, shape, r.sides.unwrap_or(0))?
+                } else {
+                    let k = r.side.ok_or(format!("{}: give side (the opening's number)", r.op))?;
+                    let edit = match r.op.as_str() {
+                        "cut_move" => {
+                            let d = r.delta.ok_or("cut_move: give delta [along, up, 0]")?;
+                            crate::cutout::Edit::Move([d[0], d[1]])
+                        }
+                        "cut_fill" => crate::cutout::Edit::Fill,
+                        _ => crate::cutout::Edit::Size(r.size.ok_or("cut_size: give size [width, height, above the bottom]")?, r.sides.unwrap_or(0)),
+                    };
+                    crate::cutout::plan_edit(b, ed, id, k, edit)?
+                }
+            };
+            let (changes, mut keep) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let mut changes: Vec<SolidChange> = plan.remove.iter().map(|(id, o)| (*id, None, o.clone())).collect();
+                let mut made = plan.keep.clone();
+                for (t, o) in &plan.add {
+                    let nid = ed.doc.alloc_id();
+                    changes.push((nid, Some(crate::reshape::with_new_ids(t, nid, || ed.doc.alloc_id())), o.clone()));
+                    made.push(nid);
+                }
+                (changes, made)
+            };
+            keep.sort_unstable();
+            let (made, parts) = apply_hand_edit(world, plan.label, changes, &keep)?;
+            select(world, made.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(made);
+            Ok(with_release(v, parts))
+        }
         "stretch" => {
             let (Some(side), Some(dist)) = (r.side, r.dist) else { return Err("stretch: give side (0..5: −x +x −y +y −z +z) and dist".into()) };
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
@@ -2628,6 +2719,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "cutter": v.cutter,
         "holes": v.holes,
         "hole_kinds": v.holes.iter().map(|h| v.hole_kind(&h.0)).collect::<Vec<_>>(),
+        "cuts": v.cuts,
         "hollowed": v.hollowed,
         "hollow_flash": world.get_resource::<HollowFlash>().filter(|f| f.live()).map(|f| f.boxes.len()),
     }))
@@ -2860,39 +2952,97 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми блоками."));
         theme::mark(ui.ctx(), "brush:built", r.rect);
     }
-    let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным блокам или по одной грани");
-    theme::mark(ui.ctx(), "brush:faces", b.rect);
-    if b.clicked() {
-        actions.tool_req = Some(crate::actions::ToolReq::Faces);
-    }
-    if !v.holes.is_empty() {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным блокам или по одной грани");
+        theme::mark(ui.ctx(), "brush:faces", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(crate::actions::ToolReq::Faces);
+        }
+        let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
+            .on_hover_text("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму и протяните по стене — где и какого размера.
+Своей формой: поставьте блок там, где нужна дыра, выберите его вместе со стеной и нажмите «Вычесть».");
+        theme::mark(ui.ctx(), "brush:cut", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(crate::actions::ToolReq::Cutout);
+        }
+    });
+    if !v.cuts.is_empty() {
         ui.add_space(6.0);
         theme::section(ui, "Проёмы");
         // along the wall and up or down, a grid cell at a press
         const STEP: f64 = 16.0;
-        let along = |s: f64| {
-            let mut t = [0.0; 3];
-            t[v.wall_axis] = s;
-            t
-        };
-        for (k, (lo, hi)) in v.holes.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let (w, h) = (hi[v.wall_axis] - lo[v.wall_axis], hi[2] - lo[2]);
-                let r = ui.label(theme::dim(format!("{} · {w:.0}×{h:.0}", v.hole_kind(lo))));
-                theme::mark(ui.ctx(), format!("hole:{k}"), r.rect);
-                for (code, text, tip, t) in [("left", "◀", "Сдвинуть вдоль стены", along(-STEP)), ("right", "▶", "Сдвинуть вдоль стены", along(STEP)), ("down", "▼", "Ниже", [0.0, 0.0, -STEP]), ("up", "▲", "Выше", [0.0, 0.0, STEP])] {
+        let m = |u: f64| format!("{:.2}", u / crate::tools::UNITS_PER_M as f64).replace('.', ",");
+        for (k, c) in v.cuts.iter().enumerate() {
+            let (mv, fill, size) = if c.boxed { ("hole_move", "hole_fill", "hole_size") } else { ("cut_move", "cut_fill", "cut_size") };
+            let r = ui.label(egui::RichText::new(format!("{} · {} × {} м", c.name, m(c.w), m(c.h))).color(theme::TEXT)).on_hover_text(format!("{:.0} × {:.0} ед., низ на {:.0} ед. выше низа стены", c.w, c.h, c.z0));
+            theme::mark(ui.ctx(), format!("hole:{k}"), r.rect);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                let along = |s: f64| [c.along[0] * s, c.along[1] * s, 0.0];
+                for (code, text, tip, t, d) in [
+                    ("left", "◀", "Сдвинуть вдоль стены", along(-STEP), [-STEP, 0.0, 0.0]),
+                    ("right", "▶", "Сдвинуть вдоль стены", along(STEP), [STEP, 0.0, 0.0]),
+                    ("down", "ниже", "Опустить", [0.0, 0.0, -STEP], [0.0, -STEP, 0.0]),
+                    ("up", "выше", "Поднять", [0.0, 0.0, STEP], [0.0, STEP, 0.0]),
+                ] {
                     let b = ui.small_button(text).on_hover_text(tip);
                     theme::mark(ui.ctx(), format!("hole:{k}:{code}"), b.rect);
                     if b.clicked() {
-                        actions.push(Action::Brush(BrushReq { op: "hole_move".into(), side: Some(k), t: Some(t), ..Default::default() }));
+                        let req = if c.boxed { BrushReq { op: mv.into(), side: Some(k), t: Some(t), ..Default::default() } } else { BrushReq { op: mv.into(), side: Some(k), delta: Some(d), ..Default::default() } };
+                        actions.push(Action::Brush(req));
                     }
                 }
                 let b = ui.small_button("Заделать").on_hover_text("Проём закроется, стена станет целой");
                 theme::mark(ui.ctx(), format!("hole:{k}:fill"), b.rect);
                 if b.clicked() {
-                    actions.push(Action::Brush(BrushReq { op: "hole_fill".into(), side: Some(k), ..Default::default() }));
+                    actions.push(Action::Brush(BrushReq { op: fill.into(), side: Some(k), ..Default::default() }));
                 }
             });
+            // a typed or dragged number is held until it is let go, then the opening changes once
+            let mut sz = [c.w, c.h, c.z0];
+            let mut sides = c.sides;
+            let mut changed = false;
+            egui::Grid::new(("hole_size", k)).num_columns(4).spacing([6.0, 4.0]).show(ui, |ui| {
+                for (j, (name, tip)) in [("ширина", "Ширина проёма; середина остаётся на месте"), ("высота", "Высота проёма; низ остаётся на месте"), ("от пола", "Низ проёма над низом стены; 0 — проём до самого низа, как дверь")].into_iter().enumerate() {
+                    ui.label(theme::dim(name));
+                    let hid = egui::Id::new(("hole_size", k, j, c.w.to_bits(), c.h.to_bits(), c.z0.to_bits()));
+                    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(sz[j]);
+                    let lo = if j == 2 { 0.0 } else { crate::cutout::MIN_SIZE };
+                    let r = ui.add(egui::DragValue::new(&mut x).range(lo..=4096.0).speed(1.0).suffix(" ед.")).on_hover_text(tip);
+                    theme::mark(ui.ctx(), format!("hole:{k}:size{j}"), r.rect);
+                    if r.drag_stopped() || r.lost_focus() {
+                        ui.data_mut(|d| d.remove::<f64>(hid));
+                        if (x - sz[j]).abs() >= 0.5 {
+                            sz[j] = x.round();
+                            changed = true;
+                        }
+                    } else if r.changed() || r.dragged() || r.has_focus() {
+                        ui.data_mut(|d| d.insert_temp(hid, x));
+                    }
+                    if j == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            if c.sides > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    ui.label(theme::dim("сторон")).on_hover_text("На сколько ровных граней разбита кривая. Больше — круглее, но больше блоков");
+                    for n in [8u32, 12, 16, 24] {
+                        let r = ui.selectable_label(c.sides == n, n.to_string());
+                        theme::mark(ui.ctx(), format!("hole:{k}:sides:{n}"), r.rect);
+                        if r.clicked() && c.sides != n {
+                            sides = n;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            if changed {
+                actions.push(Action::Brush(BrushReq { op: size.into(), side: Some(k), size: Some(sz), sides: (sides != c.sides).then_some(sides), ..Default::default() }));
+            }
+            ui.add_space(4.0);
         }
     }
     ui.add_space(6.0);
@@ -3033,6 +3183,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if b.clicked() {
             actions.push(req("merge"));
         }
+    }
+    if v.count >= 2 && v.cutter.is_some() {
         ui.horizontal(|ui| {
             let b = ui.button("Вычесть").on_hover_text("Красный блок вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
             theme::mark(ui.ctx(), "brush:subtract", b.rect);

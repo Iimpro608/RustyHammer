@@ -134,7 +134,7 @@ fn plane_points(pl: &Pl, pts: &[V3]) -> Option<[V3; 3]> {
     Some([a, b, c])
 }
 
-fn num(v: f64) -> String {
+pub(crate) fn num(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     if r == r.trunc() { format!("{}", r as i64) } else { format!("{r}") }
 }
@@ -153,7 +153,7 @@ pub enum Refusal {
 }
 
 /// Volume of a solid, cubic units.
-fn volume(text: &str) -> Option<f64> {
+pub(crate) fn volume(text: &str) -> Option<f64> {
     let solid = brushedit::parse(text)?;
     let (faces, _) = brush::solid_faces(&solid);
     let mut v = 0.0;
@@ -233,7 +233,7 @@ pub fn subtract(text: &str, cutter: &str, mut new_id: impl FnMut() -> u64) -> Re
 }
 
 /// The smallest distance between a face of the solid and its farthest corner.
-fn thickness(text: &str) -> f64 {
+pub(crate) fn thickness(text: &str) -> f64 {
     let Some(solid) = brushedit::parse(text) else { return 0.0 };
     let (_, planes) = brush::solid_faces(&solid);
     let c = corners(text);
@@ -383,7 +383,7 @@ pub fn move_corners(text: &str, from: &[V3], to: &[V3], mut fresh: impl FnMut() 
 }
 
 /// The solid text with its side blocks replaced; everything else (id, editor block) is kept.
-fn with_sides(text: &str, sides: &[Vec<(String, String)>]) -> String {
+pub(crate) fn with_sides(text: &str, sides: &[Vec<(String, String)>]) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut depth = 0i32;
@@ -438,7 +438,7 @@ fn with_sides(text: &str, sides: &[Vec<(String, String)>]) -> String {
 }
 
 /// Texture axes lined up with the world for a face facing `n`, at the scale of `like` ("[x y z shift] scale").
-fn world_axes(n: V3, like_u: &str, like_v: &str) -> (String, String) {
+pub(crate) fn world_axes(n: V3, like_u: &str, like_v: &str) -> (String, String) {
     let scale = |s: &str| s.rsplit(' ').next().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.25);
     let (su, sv) = (scale(like_u), scale(like_v));
     let (u, v) = if n[2].abs() >= n[0].abs().max(n[1].abs()) {
@@ -452,7 +452,7 @@ fn world_axes(n: V3, like_u: &str, like_v: &str) -> (String, String) {
 }
 
 /// The solid with one more side, sides left without a face dropped. None when less than a solid is left.
-fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
+pub(crate) fn with_extra_side(text: &str, extra: Vec<(String, String)>) -> Option<String> {
     let mut sides = brushedit::side_kvs(text);
     sides.push(extra);
     let t = with_sides(text, &sides);

@@ -103,6 +103,16 @@ try:
         if ed.reveal(name):
             shot(ed, 'panel_' + name.split(':')[1])
 
+    # the sky by its plain name; the HDR twins are not listed twice
+    info = ed.call(cmd='world', op='info')
+    check(info.get('sky_title') == 'Северное сияние', f'the night sky has a plain name: {info.get("sky_title")} ({info.get("sky")})')
+    ed.click('world:sky_pick', frames=10)
+    ed.settle(20)
+    tiles = [n[10:] for n in ed.rects() if n.startswith('world:sky:')]
+    skies = ed.call(cmd='world', op='skies')
+    check(tiles and 'sky_day01_01' in skies and 'sky_day01_01_hdr' not in skies and 'militia_hdr' in skies, f'HDR twins are listed once, an HDR-only sky stays: {len(skies)} skies')
+    shot(ed, 'sky_list')
+    ed.click('world:sky_pick', frames=8)
     # «Звуки места»
     ed.click('world:zones', frames=8)
     shot(ed, 'zones_on')

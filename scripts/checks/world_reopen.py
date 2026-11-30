@@ -39,11 +39,15 @@ try:
     ed.click('tab:world', frames=10)
     ed.click('world:preset:storm', frames=12)
     ed.settle(10)
+    # the card picture is taken from where the view stands at the save
+    ed.call(cmd='camera', **SPOT)
+    ed.settle(10)
     ed.key('s', ctrl=True, frames=20)
     t0 = time.time()
     while ed.call(cmd='status').get('unsaved') and time.time() - t0 < 30:
         time.sleep(0.3)
     check(not ed.call(cmd='status').get('unsaved'), 'Ctrl+S saved the storm')
+    dark = frame(ed, 'storm_at_save').mean()
     storm = env_of(ed)
     check(storm['fog'] and storm['fog']['color'] == STORM_FOG, f'the storm is in the view before closing: {storm["fog"]}')
 finally:
@@ -60,6 +64,14 @@ try:
     k = next((i for i, r in enumerate(rec) if os.path.exists(r['path']) and os.path.samefile(r['path'], EDIT)), None)
     check(k is not None and ed.rect(f'recent:{k}') is not None, f'the start screen shows the map among recent ones: card {k}')
     ed.shot('start')
+    # the card's picture is taken in the even editor light, so a night map is still recognisable
+    card = None
+    thumbs = [os.path.join(dp, f) for dp, _, fs in os.walk(W) if os.path.basename(dp) == 'map_thumbs' for f in fs if f.endswith('.png')]
+    check(bool(thumbs), f'the saved map has a picture for the start screen: {len(thumbs)}')
+    if thumbs:
+        t = np.asarray(Image.open(max(thumbs, key=os.path.getmtime)).convert('RGB')).astype(float)
+        card = t.mean()
+    check(card is not None and card > dark * 1.5, f'the card picture of the storm map is in even light, lighter than the storm view: {card} / {dark:.1f}')
     ed.click(f'recent:{k}', frames=10)
     ed.wait_loaded()
     check(os.path.samefile(ed.call(cmd='recent')[0]['path'], EDIT), 'the recent card opened the saved map')

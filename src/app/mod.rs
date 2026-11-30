@@ -483,7 +483,7 @@ fn thumb_shot(world: &mut World, path: &Path) -> Option<Action> {
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    Some(Action::Shot { path: f, pos: None, ang: None, width: Some(960), height: Some(540) })
+    Some(Action::Shot { path: f, pos: None, ang: None, width: Some(960), height: Some(540), even: true })
 }
 
 /// The last view goes into the recent list as a picture, then the map closes.

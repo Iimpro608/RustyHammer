@@ -1101,7 +1101,32 @@ pub fn seams(world: &World, rect: [f64; 4]) -> serde_json::Value {
             }
         }
     }
-    serde_json::json!({"shared": shared, "max_dz": dz, "max_deg": ang, "worst": worst})
+    // a finer square's point inside a coarser square's edge: on that edge in height, and shaded alike
+    let meshes: Vec<&Acc> = b
+        .info
+        .iter()
+        .filter(|(_, i)| i.geo.disp && !(i.geo.hi[0] < rect[0] || i.geo.lo[0] > rect[2] || i.geo.hi[1] < rect[1] || i.geo.lo[1] > rect[3]))
+        .flat_map(|(id, _)| b.faces(*id).into_iter().flatten().filter(|(k, _)| k.3).map(|(_, a)| a))
+        .collect();
+    let mut tjoins = 0usize;
+    for (mi, v, mj, a, e, t) in scene::disp_tjoins(&meshes) {
+        let (p, n) = (meshes[mi].pos[v], meshes[mi].nrm[v]);
+        let s = scene::to_source(Vec3::from_array(p)).map(f64::from);
+        if s[0] < rect[0] || s[0] > rect[2] || s[1] < rect[1] || s[1] > rect[3] || n[1] < 0.5 {
+            continue;
+        }
+        tjoins += 1;
+        let (pa, pb) = (meshes[mj].pos[a], meshes[mj].pos[e]);
+        let d = (p[1] - (pa[1] + (pb[1] - pa[1]) * t)).abs();
+        let m = scene::edge_normal(meshes[mj], a, e, t);
+        let g = (n[0] * m[0] + n[1] * m[1] + n[2] * m[2]).clamp(-1.0, 1.0).acos().to_degrees();
+        if d > dz || g > ang {
+            worst = Some(serde_json::json!({"at": [s[0], s[1]], "tjoin": true, "dz": d, "deg": g}));
+        }
+        dz = dz.max(d);
+        ang = ang.max(g);
+    }
+    serde_json::json!({"shared": shared, "tjoins": tjoins, "max_dz": dz, "max_deg": ang, "worst": worst})
 }
 
 /// After the document's brushes changed: their index, their drawing, the picking mesh and names.

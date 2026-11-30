@@ -94,10 +94,20 @@ fn nearest(samples: &[V3], x: f64, y: f64) -> (f64, usize) {
 }
 
 /// The level and paint weights of a vertex `d` units from the path's middle: the ground is levelled over the
-/// width and eased into the slope beside it; the texture covers the inner part with a soft edge.
-pub fn weights(d: f64, width: f64) -> (f64, f64) {
+/// width and eased into the slope beside it; the texture covers the inner part with a soft edge. Alpha lives on
+/// vertices `step` apart and is blended linearly between them, so the edge spans at least one step around the
+/// path's border: a narrower one paints whole vertices on or off and the border comes out in steps.
+pub fn weights(d: f64, width: f64, step: f64) -> (f64, f64) {
     let half = width / 2.0;
-    (1.0 - smooth(half, half + half.max(64.0), d), 1.0 - smooth(half * 0.6, half, d))
+    let soft = (step / 2.0).max(half * 0.2);
+    (1.0 - smooth(half, half + half.max(64.0), d), 1.0 - smooth(half - soft, half + soft, d))
+}
+
+/// Horizontal distance between neighbouring vertices of a face.
+fn spacing(p: &crate::terrain::Patch) -> f64 {
+    let n = p.n.max(2);
+    let (a, b) = (p.pos[0], p.pos[n - 1]);
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / (n - 1) as f64
 }
 
 /// Called by the «Рельеф» tool's viewport while «Тропа» is the brush: a press near a point grabs it, elsewhere
@@ -186,6 +196,22 @@ pub fn default_swatch(pal: &Palette, under: &[(String, Vec<f64>, Vec<f64>)]) -> 
     pal.swatches.iter().max_by(|a, b| score(a).total_cmp(&score(b)).then(green(b).total_cmp(&green(a)))).map(|s| s.tex.clone())
 }
 
+/// What clicking `pts` on the ground with «Тропа» and pressing «Проложить тропу» does, with the card's width set to
+/// `width` first when given. Returns how many vertices were moved and painted.
+pub fn lay_points(world: &mut World, pts: Vec<V3>, width: Option<f64>) -> (usize, usize) {
+    {
+        let t = &mut world.resource_mut::<UiState>().terrain;
+        if let Some(w) = width {
+            t.path_width = (w as f32).clamp(*WIDTH.start(), *WIDTH.end());
+        }
+        t.path_pts = pts;
+        t.path_drag = None;
+    }
+    lay(world);
+    let tr = world.resource::<Trails>();
+    (tr.moved, tr.painted)
+}
+
 /// Levels and paints the path and writes it as one undo step; the points are then cleared.
 fn lay(world: &mut World) {
     crate::paint::build(world);
@@ -225,16 +251,21 @@ fn lay(world: &mut World) {
                 .iter()
                 .map(|&i| {
                     let p = &t.patches[i];
-                    let on = p.pos.iter().zip(&p.alpha).filter(|(v, _)| weights(nearest(&samples, v[0], v[1]).0, width).1 > 0.5).map(|(_, a)| *a).collect();
+                    let on = p.pos.iter().zip(&p.alpha).filter(|(v, _)| weights(nearest(&samples, v[0], v[1]).0, width, spacing(p)).1 > 0.5).map(|(_, a)| *a).collect();
                     (p.material.clone(), p.alpha.clone(), on)
                 })
                 .collect();
             default_swatch(world.resource::<Palette>(), &under)
         })
     };
+    let bare = (swatch.is_none() && !surf.is_empty()).then(|| {
+        let t = world.resource::<Terrain>();
+        let mats: BTreeSet<&str> = surf.iter().map(|&i| t.patches[i].material.as_str()).collect();
+        format!("Тропу на этой земле не покрасить: её материал ({}) — не смесь двух текстур. Землю тропа выровняла, если было что", mats.into_iter().collect::<Vec<_>>().join(", "))
+    });
     let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
     let (mut moved, mut painted) = (0, 0);
-    let mut note: Option<String> = None;
+    let mut note: Option<String> = bare;
     let mut replaced: Vec<String> = Vec::new();
     let band = width / 2.0 + 128.0;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
@@ -254,10 +285,11 @@ fn lay(world: &mut World) {
                 continue;
             }
             let p = &mut t.patches[pi];
+            let step = spacing(p);
             let old = p.pos.clone();
             for (k, n) in near_v.iter().enumerate() {
                 let Some((d, i)) = *n else { continue };
-                let (wl, _) = weights(d, width);
+                let (wl, _) = weights(d, width, step);
                 let z = p.pos[k][2];
                 let nz = z + (goal[i] - z) * wl;
                 if (nz - z).abs() > 1e-6 {
@@ -268,7 +300,7 @@ fn lay(world: &mut World) {
                 }
             }
             let Some(sw) = swatch.as_deref() else { continue };
-            if !near_v.iter().any(|n| n.is_some_and(|(d, _)| weights(d, width).1 > 0.0)) {
+            if !near_v.iter().any(|n| n.is_some_and(|(d, _)| weights(d, width, step).1 > 0.0)) {
                 continue;
             }
             let mut plan = crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &[]);
@@ -299,7 +331,7 @@ fn lay(world: &mut World) {
             };
             for (k, n) in near_v.iter().enumerate() {
                 let Some((d, _)) = *n else { continue };
-                let wp = weights(d, width).1;
+                let wp = weights(d, width, step).1;
                 let a = p.alpha[k];
                 let na = a + (to - a) * wp;
                 if (na - a).abs() > 1e-6 {
@@ -522,10 +554,15 @@ mod tests {
 
     #[test]
     fn weights_level_wider_than_paint() {
-        let (l, p) = weights(0.0, 160.0);
+        let (l, p) = weights(0.0, 160.0, 64.0);
         assert_eq!((l, p), (1.0, 1.0));
-        let (l, p) = weights(80.0, 160.0);
-        assert!(l == 1.0 && p == 0.0);
-        assert_eq!(weights(80.0 + 80.0 + 1.0, 160.0).0, 0.0);
+        let (l, p) = weights(80.0, 160.0, 64.0);
+        assert!(l == 1.0 && (p - 0.5).abs() < 1e-9, "half painted at the border: {p}");
+        assert_eq!(weights(80.0 + 32.0, 160.0, 64.0).1, 0.0);
+        assert_eq!(weights(80.0 + 80.0 + 1.0, 160.0, 64.0).0, 0.0);
+        // a vertex one step inside the border is painted, one step outside is not, whatever the grid
+        for step in [16.0, 32.0, 64.0] {
+            assert!(weights(80.0 - step, 160.0, step).1 > 0.99 && weights(80.0 + step, 160.0, step).1 < 0.01);
+        }
     }
 }

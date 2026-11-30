@@ -188,7 +188,7 @@ fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
     }
     job.launched = Some(match launch_game(&gmod, &map) {
         Ok(how) => how,
-        Err(e) => format!("не вышло открыть игру: {e}"),
+        Err(e) => format!("не вышло открыть игру ({e}). Запустите Garry's Mod сами и введите в консоли: map {map}"),
     });
 }
 

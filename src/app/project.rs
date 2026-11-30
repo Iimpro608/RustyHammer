@@ -472,8 +472,9 @@ pub fn detect_gmod() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
+            // empty: as on a machine without Steam
             if let Some(p) = std::env::var_os("WF_GMOD") {
-                return Some(PathBuf::from(p));
+                return (!p.is_empty()).then(|| PathBuf::from(p));
             }
             steam_libraries().into_iter().map(|l| l.join("steamapps/common/GarrysMod")).find(|g| g.join("garrysmod").is_dir())
         })
@@ -813,7 +814,10 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
                     l.proj.name = n;
                 }
                 if let Some(g) = game {
-                    l.proj.game = if g.trim().is_empty() { String::new() } else { l.rel(Path::new(g.trim())) };
+                    // the inner garrysmod folder chosen instead of GarrysMod: the game is the one above it
+                    let p = Path::new(g.trim());
+                    let p = if p.join("gameinfo.txt").is_file() && !p.join("garrysmod").is_dir() { p.parent().unwrap_or(p) } else { p };
+                    l.proj.game = if g.trim().is_empty() { String::new() } else { l.rel(p) };
                 }
                 if let Some(g) = game_content {
                     l.proj.game_content = g;

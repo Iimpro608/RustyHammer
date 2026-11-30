@@ -192,11 +192,12 @@ try:
     check(inside_changed > 0, f'inside the circle the paint changed ({inside_changed} vertices)')
     check(worst < 3, f'outside the circle every vertex shows what it did (worst {worst:.1f}/255 at {where})')
 
-    # and on screen: away from the circle the picture is the same (shots and input share the window's pixels)
+    # and on screen: away from the circle the picture is the same. The view rect and shots are in the window's
+    # pixels, input and the circle in its points
     from PIL import Image
     i0, i1 = Image.open(shot0).convert('RGB'), Image.open(shot1).convert('RGB')
-    cs = scr(C)
-    rs = math.dist(scr((C[0] + r, C[1])), cs)
+    cs = [x * zm for x in scr(C)]
+    rs = math.dist(scr((C[0] + r, C[1])), scr(C)) * zm
     bad = []
     for gx in range(int(v[0]) + 20, int(v[2]) - 44, 24):
         for gy in range(int(v[1]) + 20, int(v[3]) - 44, 24):

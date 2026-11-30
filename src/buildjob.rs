@@ -30,9 +30,9 @@ fn mode_label(m: &str) -> &'static str {
 
 fn stage_label(s: &str) -> &'static str {
     match s {
-        "vbsp" => "Геометрия (vbsp)",
-        "vvis" => "Видимость (vvis)",
-        "vrad" => "Свет (vrad)",
+        "vbsp" => "Геометрия",
+        "vvis" => "Видимость",
+        "vrad" => "Свет",
         "pack" => "Упаковка файлов",
         "install" => "В игру",
         _ => "Шаг",
@@ -460,6 +460,39 @@ fn plan(world: &mut World) -> Result<Value, String> {
     Ok(json!({"planning": true}))
 }
 
+/// A stage's own time swings by a second or two between runs, so only a clear overrun counts.
+fn stage_late(took: f64, estimate: f64) -> bool {
+    took > estimate * 1.5 + 2.0
+}
+
+/// After the elapsed time in the header: the expected total, or «дольше обычного» once it is well past it.
+fn header_tail(st: &JobState, el: f64, running: bool) -> String {
+    let total_est: f64 = st.stages.iter().map(|s| st.done.get(s).copied().or_else(|| st.estimate.get(s).copied()).unwrap_or(0.0)).sum();
+    // once a stage has run late the whole build has, even though the total then counts that stage's real time
+    let late_stage = st.stages.iter().any(|s| {
+        let took = st.done.get(s).copied().or_else(|| (st.current.as_deref() == Some(s.as_str())).then(|| st.stage_started.map_or(0.0, |t| t.elapsed().as_secs_f64())));
+        matches!((took, st.estimate.get(s)), (Some(t), Some(e)) if stage_late(t, *e))
+    });
+    if !running || total_est <= 0.0 {
+        String::new()
+    } else if late_stage || el > total_est * 1.2 + 2.0 {
+        " · дольше обычного".to_string()
+    } else {
+        format!(" из ≈ {}", secs(total_est.max(1.0)))
+    }
+}
+
+/// The running stage's line in plain words, and the compiler's own step name for the hover.
+fn running_words(st: &JobState, s: &str) -> (String, Option<String>) {
+    let since = st.stage_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let slow = st.estimate.get(s).is_some_and(|e| stage_late(since, *e));
+    let time = if slow { "дольше обычного".to_string() } else { secs(since) };
+    match st.step.get(s) {
+        Some((step, pct)) => (format!("считаю… {pct} % · {time}"), Some(step.clone())),
+        None => (format!("идёт · {time}"), None),
+    }
+}
+
 fn status_json(b: &BuildUi) -> Value {
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone()).map(|r| match r {
         Ok(v) => v,
@@ -474,6 +507,10 @@ fn status_json(b: &BuildUi) -> Value {
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
             "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
+            "shown": {
+                "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
+                "running": s.current.as_ref().filter(|_| s.exit.is_none()).map(|c| running_words(&s, c).0),
+            },
         })
     });
     json!({"dialog": b.dialog, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
@@ -716,12 +753,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
-        let total_est: f64 = st.stages.iter().map(|s| st.done.get(s).copied().or_else(|| st.estimate.get(s).copied()).unwrap_or(0.0)).sum();
         ui.horizontal(|ui| {
             if running {
                 ui.spinner();
             }
-            let tail = if running && total_est > 0.0 { format!(" из ≈ {}", secs(total_est)) } else { String::new() };
+            let tail = header_tail(&st, el, running);
             ui.label(format!("{} · {}{tail}", mode_label(&job.mode), secs(if running { el } else { st.done.values().sum::<f64>().max(0.0).max(if st.finished.is_some() { 0.0 } else { el }) })));
         });
         if !st.why.is_empty() {
@@ -738,15 +774,15 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             )));
         }
         for s in &st.stages {
+            // the compiler's own step name («ComputeLeafAmbientGPU») only on hover, the line says it plainly
+            let mut raw_step = None;
             ui.horizontal(|ui| {
                 let (txt, col) = if let Some(d) = st.done.get(s) {
                     (format!("готово, {}", secs(*d)), theme::AXIS[1])
                 } else if st.current.as_deref() == Some(s.as_str()) && running {
-                    let since = st.stage_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-                    match st.step.get(s) {
-                        Some((step, pct)) => (format!("{step} {pct}% · {}", secs(since)), theme::ACCENT),
-                        None => (format!("идёт · {}", secs(since)), theme::ACCENT),
-                    }
+                    let (words, raw) = running_words(&st, s);
+                    raw_step = raw;
+                    (words, theme::ACCENT)
                 } else if st.current.as_deref() == Some(s.as_str()) {
                     ("остановлено".to_string(), theme::ERROR)
                 } else {
@@ -754,7 +790,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 };
                 ui.label(egui::RichText::new(stage_label(s)).size(13.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(txt).size(12.5).color(col));
+                    let r = ui.label(egui::RichText::new(txt).size(12.5).color(col));
+                    if let Some(step) = &raw_step {
+                        r.on_hover_text(format!("Шаг программы {s}: {step}"));
+                    }
                 });
             });
             if st.current.as_deref() == Some(s.as_str()) && running {
@@ -857,7 +896,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         if !running && !ok && st.error.is_none() && !st.cancelled {
             ui.colored_label(theme::ERROR, "Сборка оборвалась без объяснения — последние строки журнала ниже.");
         }
-        egui::CollapsingHeader::new(theme::dim("Журнал")).default_open(!running && !ok && st.error.is_none()).show(ui, |ui| {
+        egui::CollapsingHeader::new(theme::dim("Подробности")).id_salt("build_log").default_open(!running && !ok && st.error.is_none()).show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
                 for l in st.lines.iter().rev().take(200).rev() {
                     ui.label(egui::RichText::new(l).size(12.0).color(theme::TEXT_DIM));

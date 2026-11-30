@@ -387,9 +387,13 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         setup.search.push(setup.out.join("addon_models"));
     }
     let own = crate::content::pack_files(world);
+    // this map's last times of the mode, or the guess by size before its first build
+    let estimate: std::collections::HashMap<String, f64> =
+        plan(world).get(&mode).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
+        s.estimate = estimate;
         s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
         if !own.is_empty() {
             s.stages.push("pack".into());

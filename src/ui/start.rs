@@ -1071,7 +1071,7 @@ pub fn saved_note(dirty: bool, ready: bool, s: &Session) -> String {
     } else {
         match s.saved_at {
             Some(t) => format!("сохранено {}", time::ago(t)),
-            None => "сохранено".into(),
+            None => "без изменений".into(),
         }
     }
 }

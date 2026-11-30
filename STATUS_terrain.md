@@ -423,3 +423,22 @@ Each was reproduced first; each check fails on the code before the fix.
   shared points, both the generator's known ~15-unit gaps at (-768, 4224) and (-1408, 4352).
 - Rerun after the change: tnm, t2, t2t, t3n, t5p, t7s, t8p, t9r ALL OK. t7s once ran past the 10 s shutdown
   wait of terlib (checks all passed); the same timeout was seen before this change.
+## «Тропа» on a new map, port requests for lessons (2026-11-30)
+
+- Path edge: the paint fades over at least one vertex step centred on the path's border (`trail::weights` takes
+  the face's vertex spacing). Before, the fade was 32 units on a 64-unit grid, so vertices went fully on or off.
+  The look stays as coarse as the ground's grid: a 160-wide path covers 2–3 vertices of a power-3 512 square,
+  and the game blends vertex alpha the same way. Finer paths need finer squares under them (not done).
+- When the ground has no texture to paint the path with, the card now says so; before, «Проложить» did nothing
+  silently. New-map grounds «Камень» (BLENDROCKDIRT008A, not in the game content; drawn as stripes) and «Снег»
+  (SNOWFLOOR001A, not a blend) cannot be painted: materials passed to wf-newmap.
+- Port, same functions as the clicks, one undo step with the clicks' label; values given are set on the card:
+  `disp op:path_apply points:[[x,y],...] width?` («Тропа», 2+ points),
+  `disp op:ramp_apply points:[[x0,y0],[x1,y1]] width?` («Склон»),
+  `disp op:stamp_apply kind:hill|mound|pit|crater|ditch pos:[x,y] size? turn? strength?` («Штамп»).
+  Heights are the topmost ground under each point. Returns `moved` (and `painted`, `note`), `steps`.
+- Checks: `tpn.py [ground...]` lays a path by input on each new-map ground: inside painted, outside looks as it
+  did, the path differs in colour from the ground beside it on a top shot, or the card says why. Grass, dirt,
+  mud, sand pass at 1.0; grass, sand, rock at 1.5; rock and snow give the note. `tpa.py`: each request against
+  the same clicks — 0 vertices differ, same label, one step, undo gives the file back; 1.0 and 1.5 ALL OK.
+  Rerun: t7s, t8p, tsn new ALL OK; cargo test 155.

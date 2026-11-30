@@ -61,7 +61,7 @@ impl Group {
 
     fn about(self) -> &'static str {
         match self {
-            Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, линейка",
+            Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, игровые вещи, линейка",
             Group::Build => "Стены, комнаты, грани и материалы",
             Group::Ground => "Рельеф и вода",
             Group::Light => "Источники света и как карта выглядит в игре",
@@ -120,6 +120,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.move", Group::Things, Cmd::ToolMove, Icon::Move, "Стрелки", "Только стрелки, без рамки", false, true),
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольца вокруг вещи: повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
+    t("tool.thing", Group::Things, Cmd::ToolThing, Icon::EntSpawn, "Игровые", "Точка появления, звук, огонь, дым, пар, искры, свечение — щелчком по месту", true, false),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
     t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),

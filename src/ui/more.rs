@@ -13,6 +13,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
         "Инструменты",
         &[
             (Cmd::ToolLight, "Свет", "Источник света — щелчком по месту"),
+            (Cmd::ToolThing, "Игровые", "Точка появления, звук, огонь, дым, пар, искры — щелчком по месту"),
             (Cmd::ToolScatter, "Рассыпать", "Кисть раскладывает деревья, траву, камни"),
             (Cmd::ToolErase, "Стереть", "Кисть убирает вещи выбранных видов"),
             (Cmd::ToolFaces, "Грани", "Материал и текстура граней построек, пипетка"),
@@ -72,6 +73,7 @@ pub fn short(c: Cmd) -> Option<&'static str> {
 pub fn tool_of(c: Cmd) -> Option<Tool> {
     Some(match c {
         Cmd::ToolLight => Tool::Light,
+        Cmd::ToolThing => Tool::Thing,
         Cmd::ToolScatter => Tool::Scatter,
         Cmd::ToolFoliage => Tool::Foliage,
         Cmd::ToolErase => Tool::Erase,

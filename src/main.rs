@@ -65,6 +65,7 @@ mod sound;
 mod stock;
 mod tagger;
 mod terrain;
+mod things;
 mod sculpt;
 mod water;
 mod disp_stale;

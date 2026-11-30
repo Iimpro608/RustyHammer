@@ -71,7 +71,7 @@ fn down(world: &World, o: Vec3, skip: &HashSet<u64>) -> Option<pick::Hit> {
 /// `o` is inside a hill: the first surface above it within `reach` is the top of a displacement that faces up and
 /// whose brush reaches down to `o`. A cave ceiling (a displacement facing down, or one whose brush lies wholly
 /// above `o`) is not ground. Distance up and the surface normal there.
-fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<(f32, Vec3)> {
+pub(crate) fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<(f32, Vec3)> {
     let b = world.get_resource::<crate::brushes::Brushes>()?;
     let terrain = b.terrain()?;
     let t = terrain.ray(o, Vec3::Y, reach)?;

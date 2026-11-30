@@ -368,7 +368,10 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
             let info = &lib.models[path].info;
             (Some(path.clone()), info.min, info.max)
         }
-        Kind::Marker(_) => (None, Vec3::splat(-8.0), Vec3::splat(8.0)),
+        Kind::Marker(_) => {
+            let (lo, hi) = world.resource::<Editor>().doc.get(id).map_or((Vec3::splat(-8.0), Vec3::splat(8.0)), |e| crate::things::marker_bounds(e.class()));
+            (None, lo, hi)
+        }
     };
     let m = tf.to_matrix();
     let (lo, hi) = pick::transform_aabb(&m, lmin, lmax);

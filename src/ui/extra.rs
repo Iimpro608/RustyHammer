@@ -113,6 +113,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolMove => u.tool = Tool::Move,
         Cmd::ToolRotate => u.tool = Tool::Rotate,
         Cmd::ToolLight => u.tool = Tool::Light,
+        Cmd::ToolThing => u.tool = Tool::Thing,
         Cmd::ToolErase => u.tool = Tool::Erase,
         Cmd::ToolMeasure => u.tool = Tool::Measure,
         Cmd::ToolFigure => u.tool = Tool::Figure,
@@ -264,6 +265,7 @@ pub fn run_cmds(world: &mut World) {
     if let Some(p) = world.resource_mut::<UiState>().extra.ctx_req.take() {
         open_ctx(world, p);
     }
+    super::things::refresh(world);
     let rev = world.resource::<Editor>().revision;
     // bookmarks and variants, a few frames after something may have changed them
     let r = world.resource::<UiState>().extra.refresh_in;
@@ -965,6 +967,7 @@ fn fix_sentence(p: &work::Problem) -> String {
         (Trouble::Twin, _) => "Удалит эту копию; вторая, такая же, останется на месте.".into(),
         (Trouble::Outside, _) => "Удалит вещь.".into(),
         (Trouble::NotStatic, _) => "Сменит класс на prop_dynamic; модель и место не меняются.".into(),
+        (Trouble::NoSpawn, _) => "Возьмёт «Игровые» с точкой появления: щёлкните по земле, где игрок должен появиться.".into(),
         _ => match p.kind.fix() {
             Some(f) => format!("Кнопка: {f}."),
             None => "Одной кнопкой не исправить.".into(),
@@ -1240,13 +1243,14 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 for p in list.iter().take(200) {
                     let row = ui.horizontal(|ui| {
                         ui.add_space(22.0);
-                        let name = super::overlay::title(cx.ed, cx.cat, p.id);
+                        let name = if p.id == 0 { "Вся карта".to_string() } else { super::overlay::title(cx.ed, cx.cat, p.id) };
                         let name = name.strip_prefix("Вещь: ").unwrap_or(&name).to_string();
                         // the buttons on the right keep their room; the name is cut before them, not under them
                         let sp = ui.spacing().item_spacing.x;
                         let fix_w = p.kind.fix_short().map_or(0.0, |f| ui.painter().layout_no_wrap(f.to_string(), egui::TextStyle::Small.resolve(ui.style()), TEXT).size().x + 2.0 * ui.spacing().button_padding.x + sp);
                         let w = (ui.available_width() - fix_w - 2.0 * (18.0 + sp) - 4.0).max(40.0);
                         let resp = ui.add_sized([w, 18.0], egui::Label::new(format!("{name} — {}", p.detail)).truncate().halign(egui::Align::LEFT).sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
+                        theme::mark(ui.ctx(), format!("problem:row:{}", p.id), resp.rect);
                         if resp.clicked() {
                             focus = Some(p.id);
                         }
@@ -1327,6 +1331,13 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     }
     if rescan {
         cx.actions.push(Action::Problems { fix: None, kind: None });
+    }
+    // a map without a spawn has nothing to show: the click takes the tool that places one
+    if focus == Some(0) || fix.as_ref().is_some_and(|f| f.1 == Some(Trouble::NoSpawn)) {
+        super::things::take(u, "spawn", None);
+        u.tab = super::Tab::Props;
+        focus = None;
+        fix = None;
     }
     if let Some(id) = focus {
         cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });

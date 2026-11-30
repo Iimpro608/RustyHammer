@@ -481,5 +481,11 @@ fn stamp_card(ui: &mut egui::Ui, u: &mut UiState) {
             }
         }
     });
-    ui.label(egui::RichText::new("Щелчок — поставить · R — повернуть · колесо — размер").small().color(theme::TEXT_DIM));
+    let tip = if u.terrain.stamp == Stamp::Ditch {
+        "Зажмите кнопку и ведите мышь — канава пройдёт по следу, длинная и с поворотами. Просто щелчок — короткий кусок, R — повернуть его · колесо — ширина"
+    } else {
+        "Щелчок — поставить · R — повернуть · колесо — размер"
+    };
+    let r = ui.label(egui::RichText::new(tip).small().color(theme::TEXT_DIM));
+    theme::mark(ui.ctx(), "terrain:stamp:tip", r.rect);
 }

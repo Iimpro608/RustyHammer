@@ -168,8 +168,7 @@ pub struct UiState {
     pub(crate) tg: toolgroups::Groups,
     help: bool,
     confirm_exit: bool,
-    light_color: [u8; 3],
-    light_brightness: f32,
+    pub lamp: crate::lamp::Lamp,
     num: NumEdit,
     drag: Option<bool>,
     hd: handles::Handles,
@@ -275,8 +274,7 @@ impl UiState {
             tg: Default::default(),
             help: help_first_time(),
             confirm_exit: false,
-            light_color: [255, 200, 140],
-            light_brightness: 200.0,
+            lamp: Default::default(),
             num: NumEdit::default(),
             drag: None,
             hd: handles::Handles::default(),
@@ -1062,8 +1060,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
                 }
-            } else if let Some(p) = origin {
-                ghost_origin = Some(p + Vec3::Y * 32.0);
+            } else if let (Some(p), Some((_, n))) = (origin, hit) {
+                ghost_origin = Some(world.resource::<UiState>().lamp.origin(p, n));
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1096,18 +1094,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             kv: scale_kv,
                         },
                         None => {
-                            let u = world.resource::<UiState>();
-                            Action::Place {
-                                model: None,
-                                class: Some("light".into()),
-                                pos,
-                                angles: None,
-                                skin: None,
-                                ground: false,
-                                color: Some(u.light_color),
-                                brightness: Some(u.light_brightness),
-                                kv: None,
-                            }
+                            let (p, n) = hit.unwrap_or((o, Vec3::Y));
+                            crate::lamp::show_light(world);
+                            world.resource::<UiState>().lamp.place(origin.unwrap_or(p), n)
                         }
                     };
                     world.resource_mut::<Actions>().push(a);
@@ -1613,9 +1602,15 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     let Some(ui) = ui else { return };
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
-            let c = Color::srgb_u8(ui.light_color[0], ui.light_color[1], ui.light_color[2]);
+            let lc = ui.lamp.color();
+            let c = Color::srgb_u8(lc[0], lc[1], lc[2]);
             gizmos.sphere(Isometry3d::from_translation(o), 10.0, c);
-            gizmos.line(o, o - Vec3::Y * 32.0, c);
+            if let Some((p, n)) = ui.hit {
+                gizmos.line(o, p, c);
+                // where the light stops («Дальность»), as a ring on what was clicked
+                let n = if n.y < 0.0 { -n } else { n };
+                gizmos.circle(Isometry3d::new(p + n * 2.0, Quat::from_rotation_arc(Vec3::Z, n)), ui.lamp.reach_m * crate::tools::UNITS_PER_M, c.with_alpha(0.5));
+            }
         }
     }
     if ui.tool.is_brush() {
@@ -2880,6 +2875,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Foliage => {
             frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex));
+        }
+        Tool::Light => {
+            frame.show(ui, |ui| card::new_light(ui, u));
         }
         Tool::Block => {
             frame.show(ui, |ui| {

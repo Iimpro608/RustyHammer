@@ -200,3 +200,80 @@ def done():
     for f in FAILS:
         print('  -', f)
     sys.exit(1 if FAILS else 0)
+
+
+def wait(e, get, pred, what, timeout=600, step=1.0):
+    """Polls `get(e)` by the clock until `pred` holds."""
+    t = time.time()
+    while time.time() - t < timeout:
+        v = get(e)
+        if pred(v):
+            return v
+        time.sleep(step)
+    raise RuntimeError(f'timed out: {what}')
+
+
+def into_view(e, mark):
+    """Wheels the «Что тяжёлое» list until `mark` lies inside the window, under its fixed head."""
+    for _ in range(80):
+        w, r = e.rect('opt:win'), e.rect(mark)
+        if r is None or w is None:
+            return None
+        heat = e.rect('opt:heat')
+        top, bot = max(w[1] + 150, heat[3] + 6 if heat else 0), w[3] - 8
+        if r[1] >= top and r[3] <= bot:
+            # the wheel scrolls smoothly: the row counts only once it has stopped
+            e.settle(8)
+            if e.rect(mark) == r:
+                return r
+            continue
+        e.inp({'move': [(w[0] + w[2]) / 2, (top + bot) / 2]}, {'wheel': 2 if r[1] < top else -2}, frames=4)
+    return e.rect(mark)
+
+
+def click_seen(e, mark, frames=8):
+    r = into_view(e, mark)
+    if r is None:
+        raise RuntimeError(f'no rect {mark}')
+    e.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames)
+
+
+def _lump(data, i):
+    import struct
+    ofs, ln, _ver, cc = struct.unpack_from('<iii4s', data, 8 + 16 * i)
+    if cc != b'\0\0\0\0':
+        raise ValueError(f'lump {i} is compressed')
+    return data[ofs:ofs + ln]
+
+
+def static_props(bsp):
+    """{model: copies} of the static prop game lump of a BSP whose lumps are not compressed."""
+    import struct
+    data = open(bsp, 'rb').read()
+    game = _lump(data, 35)
+    for k in range(struct.unpack_from('<i', game, 0)[0]):
+        ident, flags, _ver, fo, fl = struct.unpack_from('<4sHHii', game, 4 + 16 * k)
+        if ident[::-1] != b'sprp':
+            continue
+        if flags & 1:
+            raise ValueError('static props are compressed')
+        d = data[fo:fo + fl]
+        n = struct.unpack_from('<i', d, 0)[0]
+        names = [d[4 + 128 * i:4 + 128 * (i + 1)].split(b'\0')[0].decode('latin1').lower().replace('\\', '/') for i in range(n)]
+        p = 4 + 128 * n
+        p += 4 + 2 * struct.unpack_from('<i', d, p)[0]
+        count = struct.unpack_from('<i', d, p)[0]
+        p += 4
+        out = dict.fromkeys(names, 0)
+        stride = (len(d) - p) // count if count else 0
+        for i in range(count):
+            # origin, angles, then the model's index in the names
+            out[names[struct.unpack_from('<H', d, p + i * stride + 24)[0]]] += 1
+        return out
+    return {}
+
+
+def pak_names(bsp):
+    """Lower-case names of the files packed into a BSP."""
+    import io, zipfile
+    return {n.lower() for n in zipfile.ZipFile(io.BytesIO(_lump(open(bsp, 'rb').read(), 40))).namelist()}

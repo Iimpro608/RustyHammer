@@ -46,6 +46,8 @@ try:
            {'drag': {'to': far, 'frames': 12}}, {'wait': 4}, frames=3)
     ro = readout(ed)
     check('копия' in ro, f'the readout says it is a copy: {ro!r}')
+    stays = ed.call(cmd='ui').get('copy_stays')
+    check(stays == 1, f'a ghost marks the place the piece stays at: {stays}')
     ed.shot('1_copying')
     ed.inp({'release': 'left'}, {'wait': 2}, {'key_up': 'Alt'}, frames=8)
     ws = walls(ed)

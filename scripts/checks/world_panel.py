@@ -134,6 +134,8 @@ try:
 
     # a colour table for the whole picture
     ed.click('world:lut_pick', frames=10)
+    ed.reveal('world:lut_none')
+    ed.shot('lut_pick')
     lut = next((n for n in ed.rects() if n.startswith('world:lut:')), None)
     check(lut is not None or ed.rect('world:lut_none') is not None, f'colour tables listed, or plainly said there are none: {lut}')
     if lut:

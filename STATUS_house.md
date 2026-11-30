@@ -238,6 +238,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   1. Find where stage 6c's tools act on a solid (integration: `src/brushedit.rs` and the 6c files). For a solid owned by a built part (`BuiltCache` lookup by solid id), either:
      - route the change through the recipe: a move or resize of a wall's face → `EditSet` a/b/height/thick, like the «Править» handles; or
      - when it cannot be expressed (a vertex move, a clip, hollow), turn the part into plain brushes first, with a notice on the card: «станет простыми брашами: маркеры и стыки пропадут», and one undo step.
+     - Releasing is done on wf-rust's side (wfedit main fd13fa6, `brushes::release_parts` / `apply_hand_edit`). Any hand edit, including a face or corner move, releases the part into a plain func_detail in one undo step. Their leaf props stay where they are; I asked wf-rust to strip their `rh_leaf` in the same step. What is left for me: routing a face move on a wall through the recipe instead of releasing it, plus a notice on the card.
   2. Then only the missing primitives as recipes: cylinder (n sides), wedge, arch (n pieces), drawn like «Фундамент», stored as an `rh_part` kind of their own so «Править» can change them.
   3. The func_detail switch for built parts needs the storage decided first: the recipe lives on the func_detail entity.
 - Default materials:

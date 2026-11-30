@@ -80,6 +80,21 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 - tools++ is found again at RustyHammer/toolsplusplus (copied there after the move): proven without any override from the published builds/dev/20261130-113838-2267432 and from the worktree exe, vbsp.log starts «Breadworks - vbsp++». Without tools++ and without a compiler set in «Настройки сборки» the build window now says that toolsplusplus is missing; the game's own vbsp is used only when chosen there (it refuses several stock skies). `WF_TOOLSPP` can name another tools++ folder; the checks no longer set it.
 - Opening «Собрать карту» closes the window of the last finished build (buildmodes asserts it).
 
+### Grounds the game has no blend for: the map's own blend (2026-11-30)
+
+- «Камень» is NATURE/BLENDROCKDIRT008C at 255 (cliffface002a); BLENDROCKDIRT008A is LightmappedGeneric cliffface001a and drew as stripes.
+- «Снег» and «Песок» get their own WorldVertexTransition file in the project content, `content/materials/rh_<slug>/ground_<key>.vmt`, stock textures only. Snow is dirtfloor012a | snowfloor001a. Sand is dirtfloor004a | sandfloor009a; BLENDSANDSAND008A's second texture is grass-like, so its path showed nothing (B6-14). The squares are at alpha 255, and «Тропа» or the brush paints toward 0. The file is titled with the ground's label in `content/names.json`, and the surface label shows «Рельеф · снег».
+- The pack stage packs the file into the BSP. No vtf of ours goes in.
+- `GroundPreset.own` is the general way: any ground without a usable stock blend names two stock textures there.
+
+| check | 1.0 | 1.5 |
+|---|---|---|
+| newmap_grounds | ok (25): own blends, a single file plus names.json, both textures in the game | ok (25) |
+| newmap_ownblend (new) | ok (18): new map by input, «Рельеф · снег/песок» under the cursor, «Черновик» exit 0, the vmt in the BSP pakfile byte for byte, still named after save/close/reopen | ok (18), sand15 card/built/reopen looked at |
+| wf-terrain tpn.py sand snow (my exe, own port) | ok: 23/23 inside, 0 stray, colour diff sand 50, snow 224 | ok with pixel scaling in a copy (sand 48, snow 220); their tpn.py samples logical coords on a physical-pixel shot, reported to wf-terrain |
+
+- nmlib port guard: a port answers only when the editor's log shows its own pid with that port; otherwise the run stops and kills its editor.
+
 ### Foreign maps (newmap_foreign.py, 17 files)
 
 | file | from | MB | opens | s | untouched save = file | edit touches only its blocks | visgroups | note lists |

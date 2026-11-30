@@ -72,6 +72,7 @@ pub fn moved(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let mut x = x.clone();
             (x.a, x.b) = (f(x.a), f(x.b));
             (x.bottom, x.base) = (z(x.bottom), z(x.base));
+            x.ground = x.ground.iter().map(|g| z(*g)).collect();
             Part::Fence(x)
         }
         Part::Ramp(r) => {

@@ -18,6 +18,26 @@ pub fn even_now(env: &EnvState, lit: &Lit) -> bool {
     lit.mode == Mode::Flat && lit.want.is_none_or(|m| m == Mode::Flat) && !env.night
 }
 
+/// The map's own light leaves the scene dark: the sun or moon of light_environment is weak (night, dusk,
+/// a storm), or without it the fog is dark. The weather tiles score 397 for day and 211 for fog, 149 and
+/// below for night, dusk and storm.
+fn dark(ed: &Editor) -> bool {
+    let nums = |v: Option<&str>| v.unwrap_or_default().split_whitespace().filter_map(|x| x.parse::<f32>().ok()).collect::<Vec<_>>();
+    let find = |cls: &str| ed.doc.points().find(|(_, e)| e.class().eq_ignore_ascii_case(cls)).map(|(_, e)| e.clone());
+    if let Some(le) = find("light_environment") {
+        let l = nums(le.get("_light"));
+        let score = l.iter().take(3).sum::<f32>() / 3.0 * l.get(3).copied().unwrap_or(200.0) / 255.0;
+        return score < 170.0;
+    }
+    find("env_fog_controller").is_some_and(|f| {
+        let c = nums(f.get("fogcolor"));
+        c.len() >= 3 && (c[0] + c[1] + c[2]) / 3.0 < 100.0
+    })
+}
+
+/// Areas over the bottom of the view the switch steps above: the «С чего начать» tiles of an empty map.
+const BELOW: [&str; 1] = ["starter_tiles"];
+
 fn switch(
     mut contexts: bevy_egui::EguiContexts,
     ed: Option<Res<Editor>>,
@@ -41,13 +61,26 @@ fn switch(
     let view = egui::Rect::from_min_max((view.min.to_vec2() / zoom).to_pos2(), (view.max.to_vec2() / zoom).to_pos2());
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     let even = even_now(&env, &lit);
+    let hint = !settings.daylight_hint_seen && !even && dark(&ed);
     let mut pick = None;
     let mut read = false;
-    egui::Area::new(egui::Id::new("daylight"))
+    // the bottom corner: the top of the view holds the notices about the map
+    let id = egui::Id::new("daylight");
+    let mut bottom = view.bottom() - 10.0;
+    let mine = ctx.memory(|m| m.area_rect(id));
+    for other in BELOW {
+        let oid = egui::Id::new(other);
+        let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, oid)), m.area_rect(oid)));
+        if let (true, Some(r), Some(me)) = (shown, r, mine) {
+            if r.max.x > view.right() - 10.0 - me.width() {
+                bottom = bottom.min(r.top() - 8.0);
+            }
+        }
+    }
+    egui::Area::new(id)
         .order(egui::Order::Middle)
-        // the bottom corner: the top of the view holds the notices about the map
         .pivot(egui::Align2::RIGHT_BOTTOM)
-        .fixed_pos(view.right_bottom() + egui::vec2(-10.0, -10.0))
+        .fixed_pos(egui::pos2(view.right() - 10.0, bottom))
         .constrain_to(view)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
@@ -58,7 +91,7 @@ fn switch(
                 let r = ui.scope(|ui| theme::segmented(ui, set, &items, if even { 0 } else { 1 }));
                 theme::mark(ui.ctx(), "daylight:switch", r.response.rect);
                 pick = r.inner;
-                if !settings.daylight_hint_seen && !even {
+                if hint {
                     ui.add_space(4.0);
                     ui.set_max_width(r.response.rect.width().max(260.0));
                     ui.label("Карта открыта тёмной, как в игре. Строить удобнее при ровном свете — переключатель выше. Карта от этого не меняется.");

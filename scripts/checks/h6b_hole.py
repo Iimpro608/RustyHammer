@@ -43,7 +43,7 @@ def holes(kind):
 try:
     ed.wait_loaded()
     time.sleep(2)
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.house(op='settings', plinth=False)
     ed.house(op='room', a=[-256, -256], b=[256, 128])
     c0 = parts('ceiling')[0]

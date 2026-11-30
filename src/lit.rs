@@ -1352,7 +1352,7 @@ pub fn status(l: &Lit) -> String {
             let age = b.built.and_then(|t| SystemTime::now().duration_since(t).ok()).map(ago).unwrap_or_else(|| "неизвестно когда".into());
             let changed = l.stats.props_changed + l.stats.lights_changed;
             let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            let mut s = format!("сверено с игрой 30.11: улица ±8 %, подземелья −9 %, тёмные комнаты темнее · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
+            let mut s = format!("сверено с игрой 30.11: улица до +13 %, подземелья ±2 %, тёмные комнаты ±5 % · свет от сборки {file} {age}, {changed} {} изменено", things(changed));
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }

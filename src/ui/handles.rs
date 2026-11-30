@@ -413,8 +413,8 @@ fn snap(v: f32, step: f32) -> f32 {
 }
 
 pub fn update(world: &mut World) {
-    // drawing new water takes the mouse: a press on a thing must not grab it
-    if world.resource::<crate::water::WaterDraw>().armed {
+    // drawing new water or new ground takes the mouse: a press on a thing must not grab it
+    if world.resource::<crate::water::WaterDraw>().armed || world.get_resource::<crate::disp_new::TerrainDraw>().is_some_and(|d| d.armed) {
         return;
     }
     let tool = world.resource::<UiState>().tool.clone();

@@ -129,6 +129,10 @@ try:
     tt = e.ui()['terrain_tool']
     rects = e.ui()['rects']
     check(tt['brush'] == 'path' and all(k in rects for k in ('path:width', 'path:swatch', 'path:apply')) and 'terrain:radius' not in rects, 'path card: width, texture, «Проложить тропу»')
+    # a barrel on the line of the path follows the levelled ground, in the same undo step
+    barrel = e.call(cmd='place', model='models/props_c17/oildrum001.mdl', pos=[B2[0] + 150, B2[1], tr.height(B2[0] + 150, B2[1]) + 60], ground=True)['id']
+    bz0 = e.call(cmd='list', expr=f'id={barrel}')['entities'][0]['origin'][2]
+    save(e)
     u0 = e.call(cmd='status')['undo']
     for p in (A, B, D):
         click(p)
@@ -158,7 +162,10 @@ try:
     e.key('Enter')
     e.settle(10)
     rep = e.call(cmd='disp', op='path')
-    check(e.call(cmd='status')['undo'] == u0 + 1 and rep['laid'] == 1 and rep['moved'] > 20 and rep['painted'] > 20 and pts() == [], f'Enter lays it: one undo step, {rep}')
+    check(e.call(cmd='status')['undo'] == u0 + 1 and rep['laid'] == 1 and rep['moved'] > 20 and rep['painted'] > 20 and pts() == [], f'Enter lays it: one undo step, the barrel on it included, {rep}')
+    bz1 = e.call(cmd='list', expr=f'id={barrel}')['entities'][0]['origin'][2]
+    print(f'barrel on the path: {bz0:.1f} -> {bz1:.1f}')
+    check(abs(bz1 - bz0) > 0.5, f'the barrel moved with the ground under it: {bz0:.1f} -> {bz1:.1f}')
     save(e)
     g1 = faces(VMF)
     e.call(cmd='camera', pos=[B2[0], B2[1], tr.height(*B2) + 1400], ang=[89.9, 90])
@@ -167,7 +174,7 @@ try:
     from PIL import Image, ImageChops
     ia, ib = Image.open(shot_before).convert('RGB'), Image.open(shot_after).convert('RGB')
     diff = ImageChops.difference(ia, ib).convert('L')
-    sx = ia.width / max(r[2] for r in e.ui()['rects'].values())
+    sx = ia.width / e.window()[0]
     vx0, vy0, vx1, vy1 = [q * sx for q in v]
     cyp = (vy0 + vy1) / 2
     band = diff.crop((int(vx0 + 200 * sx), int(cyp - 15 * sx), int(vx1 - 200 * sx), int(cyp + 15 * sx)))

@@ -2,8 +2,11 @@
 //! density, each a world brush whose top is a displacement and whose other sides are nodraw. The border takes the
 //! height of the ground just outside it, the inside is blended from the border (a Coons patch), so the new land
 //! starts out level with what is around it and is then shaped with the «Рельеф» brush.
+//!
+//! Over ground that is already there it asks first and then gives that ground the same new shape: the vertices inside
+//! the rectangle move to the blend of its border, nothing is added, the paint stays.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -36,6 +39,16 @@ pub struct TerrainDraw {
     pub patches: usize,
     /// Parts of the rectangle that already have terrain at the drag height, shown red.
     pub overlap: Vec<[f64; 4]>,
+    /// Released over ground: the question whether to give it the new shape.
+    pub ask: Option<Ask>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Ask {
+    pub rect: [f64; 4],
+    pub at: f64,
+    /// Some of the rectangle has no ground under it: nothing appears there.
+    pub partly_empty: bool,
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -83,7 +96,7 @@ pub fn overlap(world: &World, r: [f64; 4], at: f64) -> Vec<[f64; 4]> {
     out
 }
 
-pub const OVERLAP: &str = "здесь уже есть земля — лепите её кистью";
+pub const OVERLAP: &str = "здесь уже есть земля";
 
 /// New terrain surfaces on top of `have` must stay within GMod's limit; shared by every tool that makes terrain.
 pub fn budget(have: usize, adding: usize) -> Result<(), String> {
@@ -140,13 +153,134 @@ fn ground_material(world: &World, r: [f64; 4], z: f64) -> String {
     n.into_iter().max_by_key(|(_, k)| *k).map_or_else(|| "NATURE/BLENDGRASSGRAVEL001A".to_string(), |(m, _)| m)
 }
 
-fn create(world: &mut World, rect: [f64; 4], at: f64) -> ActionResult {
+/// Ground height on the rectangle's border at (x, y): the terrain on the line itself, else just outside it on the
+/// side (ox, oy), else the drag height.
+fn border_fn(world: &World, at: f64) -> impl Fn(f64, f64, f64, f64) -> f64 + '_ {
+    let b = world.resource::<Brushes>();
+    let t = world.get_resource::<crate::terrain::Terrain>();
+    let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
+    move |x: f64, y: f64, ox: f64, oy: f64| -> f64 {
+        // terrain on the border line itself: exact, so the new edge lies on the neighbour's edge
+        if let Some(z) = t.and_then(|t| t.height_at(x, y, at)).filter(|z| (z - at).abs() <= REACH) {
+            return z;
+        }
+        // else just outside the border (a brush, or no terrain there)
+        for (dx, dy) in [(ox, oy), (-ox, -oy)] {
+            if let Some(z) = crate::water::ground_top(b, x + dx, y + dy, at + REACH, &skip).filter(|z| (z - at).abs() <= REACH) {
+                return z;
+            }
+        }
+        at
+    }
+}
+
+/// Linear in a sampled profile.
+fn along_profile(xs: &[f64], v: &[f64], x: f64) -> f64 {
+    let k = xs.partition_point(|&a| a <= x).clamp(1, xs.len() - 1);
+    let (a, b) = (xs[k - 1], xs[k]);
+    let f = if b > a { ((x - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+    v[k - 1] + (v[k] - v[k - 1]) * f
+}
+
+/// The Coons patch of the rectangle's border, for any point inside: what new land there would start as.
+fn coons(world: &World, r: [f64; 4], at: f64) -> impl Fn(f64, f64) -> f64 + use<> {
+    let [x0, y0, x1, y1] = r;
+    let ground = border_fn(world, at);
+    let fine = |lo: f64, hi: f64| -> Vec<f64> {
+        let n = ((hi - lo) / 8.0).ceil().max(1.0) as usize;
+        (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect()
+    };
+    let (xs, ys) = (fine(x0, x1), fine(y0, y1));
+    let e = 0.25;
+    let south: Vec<f64> = xs.iter().map(|&x| ground(x, y0, 0.0, -e)).collect();
+    let north: Vec<f64> = xs.iter().map(|&x| ground(x, y1, 0.0, e)).collect();
+    let west: Vec<f64> = ys.iter().map(|&y| ground(x0, y, -e, 0.0)).collect();
+    let east: Vec<f64> = ys.iter().map(|&y| ground(x1, y, e, 0.0)).collect();
+    let (s0, s1, n0, n1) = (south[0], *south.last().unwrap(), north[0], *north.last().unwrap());
+    move |x: f64, y: f64| {
+        let (u, v) = (((x - x0) / (x1 - x0)).clamp(0.0, 1.0), ((y - y0) / (y1 - y0)).clamp(0.0, 1.0));
+        (1.0 - v) * along_profile(&xs, &south, x) + v * along_profile(&xs, &north, x) + (1.0 - u) * along_profile(&ys, &west, y) + u * along_profile(&ys, &east, y)
+            - ((1.0 - u) * (1.0 - v) * s0 + u * (1.0 - v) * s1 + (1.0 - u) * v * n0 + u * v * n1)
+    }
+}
+
+/// Whether some of the rectangle has no ground near the drag height under it.
+fn partly_empty(world: &World, r: [f64; 4], at: f64) -> bool {
+    let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return true };
+    (0..9).flat_map(|i| (0..9).map(move |j| (i, j))).any(|(i, j)| {
+        let (x, y) = (r[0] + (r[2] - r[0]) * (0.05 + 0.1125 * i as f64), r[1] + (r[3] - r[1]) * (0.05 + 0.1125 * j as f64));
+        t.height_at(x, y, at).is_none_or(|z| (z - at).abs() > REACH)
+    })
+}
+
+/// The ground already inside `r` takes the shape new land would have there. Vertices on the border stay, so the
+/// edge meets the ground around it; only the uppermost ground near the drag height moves. One undo step.
+fn refit(world: &mut World, r: [f64; 4], at: f64) -> ActionResult {
+    let h = coons(world, r, at);
+    let mut before: HashMap<usize, Vec<crate::brush::V3>> = HashMap::new();
+    let mut moved = 0usize;
+    let inside = |v: &crate::brush::V3| v[0] > r[0] + 0.5 && v[0] < r[2] - 0.5 && v[1] > r[1] + 0.5 && v[1] < r[3] - 0.5;
+    let touched = world.resource_scope(|_, mut t: Mut<crate::terrain::Terrain>| {
+        let list: Vec<usize> = (0..t.patches.len())
+            .filter(|&i| {
+                let p = &t.patches[i];
+                p.normal[2] >= 0.5 && p.hi[0] > r[0] && p.lo[0] < r[2] && p.hi[1] > r[1] && p.lo[1] < r[3] && p.hi[2] >= at - REACH && p.lo[2] <= at + REACH
+            })
+            .collect();
+        // every goal from the ground as it is: a vertex moved first would cover its twin on the next patch
+        let mut all: Vec<(usize, Vec<(usize, f64)>)> = Vec::new();
+        for &pi in &list {
+            let goals: Vec<(usize, f64)> = t.patches[pi]
+                .pos
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| inside(v) && (v[2] - at).abs() <= REACH)
+                // a cave floor under a hole in the ground is not this ground
+                .filter(|(_, v)| t.height_at(v[0], v[1], at + REACH).is_none_or(|top| top <= v[2] + 0.5))
+                .filter_map(|(k, v)| {
+                    let z = h(v[0], v[1]);
+                    ((z - v[2]).abs() > 1e-6).then_some((k, z))
+                })
+                .collect();
+            if !goals.is_empty() {
+                all.push((pi, goals));
+            }
+        }
+        let mut changed = BTreeSet::new();
+        for (pi, goals) in all {
+            before.insert(pi, t.patches[pi].pos.clone());
+            for (k, z) in goals {
+                t.patches[pi].set_z(k, z);
+                moved += 1;
+            }
+            changed.insert(pi);
+        }
+        if changed.is_empty() {
+            return changed;
+        }
+        t.close_seams(&changed)
+    });
+    if touched.is_empty() {
+        return Err("здесь земля и так такой формы".into());
+    }
+    let id = Some(crate::tools::seed_now());
+    crate::sculpt::write_as(world, &touched, id, "Новый рельеф");
+    if world.resource::<crate::ui::UiState>().terrain.follow {
+        crate::sculpt::follow_ground(world, &before, id, "Новый рельеф");
+    }
+    Ok(json!({"replaced": moved, "patches": touched.len(), "rect": r}))
+}
+
+fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool) -> ActionResult {
     let [x0, y0, x1, y1] = snapped(world, rect);
     if x1 - x0 < MIN_SIDE || y1 - y0 < MIN_SIDE {
         return Err(format!("слишком маленький прямоугольник: нужно хотя бы {MIN_SIDE}×{MIN_SIDE} ед."));
     }
     if !overlap(world, [x0, y0, x1, y1], at).is_empty() {
-        return Err(OVERLAP.into());
+        if !replace {
+            return Err(OVERLAP.into());
+        }
+        return refit(world, [x0, y0, x1, y1], at);
     }
     let power = world.resource::<DispUi>().power;
     let seg = 1usize << power;
@@ -165,29 +299,13 @@ fn create(world: &mut World, rect: [f64; 4], at: f64) -> ActionResult {
         v
     };
     let (xs, ys) = (along(&cx), along(&cy));
-    let ground = {
-        let b = world.resource::<Brushes>();
-        let t = world.get_resource::<crate::terrain::Terrain>();
-        let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
-        move |x: f64, y: f64, ox: f64, oy: f64| -> f64 {
-            // terrain on the border line itself: exact, so the new edge lies on the neighbour's edge
-            if let Some(z) = t.and_then(|t| t.height_at(x, y, at)).filter(|z| (z - at).abs() <= REACH) {
-                return z;
-            }
-            // else just outside the border (a brush, or no terrain there)
-            for (dx, dy) in [(ox, oy), (-ox, -oy)] {
-                if let Some(z) = crate::water::ground_top(b, x + dx, y + dy, at + REACH, &skip).filter(|z| (z - at).abs() <= REACH) {
-                    return z;
-                }
-            }
-            at
-        }
-    };
+    let ground = border_fn(world, at);
     let e = 0.25;
     let south: Vec<f64> = xs.iter().map(|&x| ground(x, y0, 0.0, -e)).collect();
     let north: Vec<f64> = xs.iter().map(|&x| ground(x, y1, 0.0, e)).collect();
     let west: Vec<f64> = ys.iter().map(|&y| ground(x0, y, -e, 0.0)).collect();
     let east: Vec<f64> = ys.iter().map(|&y| ground(x1, y, e, 0.0)).collect();
+    drop(ground);
     let h = |i: usize, j: usize| -> f64 {
         let (u, v) = ((xs[i] - x0) / (x1 - x0), (ys[j] - y0) / (y1 - y0));
         (1.0 - v) * south[i] + v * north[i] + (1.0 - u) * west[j] + u * east[j]
@@ -235,23 +353,39 @@ pub fn op(world: &mut World, r: &DispReq) -> ActionResult {
             d.cur = None;
             d.rect = None;
             d.overlap.clear();
+            d.ask = None;
             d.patches = n;
             if on {
                 d.last = None;
             }
             Ok(state(&d))
         }
-        "new" => {
+        "new" | "replace" => {
             let rect = r.rect.ok_or("rect")?;
             let at = r.at.ok_or("at: the height the drag started on")?;
-            create(world, rect, at)
+            let res = create(world, rect, at, r.op == "replace");
+            if r.op == "replace" {
+                let mut d = world.resource_mut::<TerrainDraw>();
+                d.ask = None;
+                match &res {
+                    Ok(_) => {
+                        d.armed = false;
+                        d.rect = None;
+                        d.overlap.clear();
+                        d.last = Some("заменено".into());
+                    }
+                    Err(e) => d.last = Some(e.clone()),
+                }
+            }
+            res
         }
         o => Err(format!("unknown disp op {o}")),
     }
 }
 
-fn state(d: &TerrainDraw) -> Value {
-    json!({"drawing": d.armed, "start": d.start, "cur": d.cur, "last": d.last, "rect": d.rect, "overlap": d.overlap})
+pub fn state(d: &TerrainDraw) -> Value {
+    json!({"drawing": d.armed, "start": d.start, "cur": d.cur, "last": d.last, "rect": d.rect, "overlap": d.overlap,
+           "ask": d.ask.map(|a| json!({"rect": a.rect, "at": a.at, "partly_empty": a.partly_empty}))})
 }
 
 pub fn report(world: &World) -> Value {
@@ -272,6 +406,11 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         let mut d = world.resource_mut::<TerrainDraw>();
         d.cur = at;
         if just_pressed && !over_ui {
+            // a new drag answers the question with «no»
+            if d.ask.take().is_some() {
+                d.rect = None;
+                d.overlap.clear();
+            }
             d.start = at;
         }
         return true;
@@ -298,8 +437,19 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         (d.start.take(), d.cur)
     };
     if let (Some(s), Some(c)) = (s, c) {
-        match create(world, [s[0], s[1], c[0], c[1]], s[2]) {
+        match create(world, [s[0], s[1], c[0], c[1]], s[2], false) {
             Ok(_) => world.resource_mut::<TerrainDraw>().armed = false,
+            Err(e) if e == OVERLAP => {
+                // the rectangle and its red part stay drawn while the question is up
+                let r = snapped(world, [s[0], s[1], c[0], c[1]]);
+                let o = overlap(world, r, s[2]);
+                let empty = partly_empty(world, r, s[2]);
+                let mut d = world.resource_mut::<TerrainDraw>();
+                d.rect = Some(r);
+                d.overlap = o;
+                d.ask = Some(Ask { rect: r, at: s[2], partly_empty: empty });
+                d.last = None;
+            }
             Err(e) => world.resource_mut::<TerrainDraw>().last = Some(e),
         }
     }
@@ -310,15 +460,20 @@ fn preview(d: Res<TerrainDraw>, mut g: Gizmos<DrawGizmo>) {
     if !d.armed {
         return;
     }
-    let Some(c) = d.cur else { return };
     let col = Color::srgba(0.85, 0.7, 0.42, 0.95);
     let p = |x: f64, y: f64, z: f64| Vec3::from_array(to_bevy32([x as f32, y as f32, z as f32]));
-    let Some(s) = d.start else {
-        g.circle(Isometry3d::new(p(c[0], c[1], c[2] + 2.0), Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), 24.0, col);
-        return;
+    let base = match (d.start, d.ask) {
+        (Some(s), _) => s[2],
+        (None, Some(a)) => a.at,
+        (None, None) => {
+            if let Some(c) = d.cur {
+                g.circle(Isometry3d::new(p(c[0], c[1], c[2] + 2.0), Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), 24.0, col);
+            }
+            return;
+        }
     };
     let Some([x0, y0, x1, y1]) = d.rect else { return };
-    let z = s[2] + 4.0;
+    let z = base + 4.0;
     g.linestrip([p(x0, y0, z), p(x1, y0, z), p(x1, y1, z), p(x0, y1, z), p(x0, y0, z)], col);
     // where the squares will be cut
     for x in &cuts(x0, x1)[1..] {
@@ -364,11 +519,35 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
                     }
                 }
             });
-            if !d.overlap.is_empty() {
-                let r = ui.label(egui::RichText::new(format!("{OVERLAP} (красное)")).color(theme::WARN));
+            if let Some(a) = d.ask {
+                let r = ui.label(egui::RichText::new("Здесь уже есть земля (красное). Заменить её?").color(theme::WARN).strong());
+                theme::mark(ui.ctx(), "terrain_new:ask", r.rect);
+                ui.label(theme::dim("Земля в прямоугольнике станет новой: края — вровень с землёй вокруг, середина — плавно между ними. Краска и вещи на земле останутся. Вернуть — Ctrl+Z."));
+                if a.partly_empty {
+                    let r = ui.label(theme::dim("Где земли нет, ничего не появится: там протяните прямоугольник отдельно."));
+                    theme::mark(ui.ctx(), "terrain_new:partly_empty", r.rect);
+                }
+                ui.horizontal(|ui| {
+                    let yes = ui.button(egui::RichText::new("Заменить землю").strong());
+                    theme::mark(ui.ctx(), "terrain_new:replace", yes.rect);
+                    if yes.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        actions.push(Action::Disp(DispReq { op: "replace".into(), rect: Some(a.rect), at: Some(a.at), ..Default::default() }));
+                    }
+                    let no = ui.button("Не надо");
+                    theme::mark(ui.ctx(), "terrain_new:keep", no.rect);
+                    if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        d.ask = None;
+                        d.rect = None;
+                        d.overlap.clear();
+                    }
+                });
+                // while the question is up it is all the card shows; Esc answers it and does not close the tool
+                return;
+            } else if !d.overlap.is_empty() {
+                let r = ui.label(egui::RichText::new("здесь уже есть земля (красное) — отпустите, и я спрошу, заменить ли её").color(theme::WARN));
                 theme::mark(ui.ctx(), "terrain_new:overlap", r.rect);
             }
-            if let Some(r) = d.rect {
+            if let Some(r) = d.rect.filter(|_| d.ask.is_none()) {
                 let n = count(r);
                 let side = (1usize << power) + 1;
                 let after = d.patches + n;

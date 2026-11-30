@@ -105,11 +105,11 @@ try:
         return e.call(cmd='status')['undo'] - u0
 
     def stroke(pts, hold=2):
-        steps = [{'move': scr(pts[0])}, {'wait': 2}, {'press': 'left'}, {'wait': hold}]
+        steps = [{'move': scr(pts[0])}, {'wait': 2}, {'press': 'left'}, {'sleep': hold * 1000 // 60}]
         for a, b in zip(pts, pts[1:]):
             for k in range(1, 13):
                 f = k / 12
-                steps += [{'move': scr((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f))}, {'wait': hold}]
+                steps += [{'move': scr((a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f))}, {'sleep': hold * 1000 // 60}]
         steps += [{'release': 'left'}]
         u0 = e.call(cmd='status')['undo']
         e.call(cmd='input', steps=steps)
@@ -139,7 +139,12 @@ try:
     print(e.shot('stamp_ghost'))
     r, h = tt['radius'], tt['radius'] * 0.35 * tt['strength'] / 35
     z1 = tr.height(*P1)
-    check(click(P1) == 1, 'hill: one undo step')
+    # a barrel on the hill's flank rides up with it, in the same undo step
+    barrel = e.call(cmd='place', model='models/props_c17/oildrum001.mdl', pos=[P1[0] + 60, P1[1], z1 + 60], ground=True)['id']
+    bz0 = e.call(cmd='list', expr=f'id={barrel}')['entities'][0]['origin'][2]
+    check(click(P1) == 1, 'hill: one undo step, the barrel on it included')
+    bz1 = e.call(cmd='list', expr=f'id={barrel}')['entities'][0]['origin'][2]
+    check(bz1 > bz0 + 10, f'the barrel rode up with the hill: {bz0:.1f} -> {bz1:.1f}')
     sh = e.call(cmd='disp', op='shapes')
     check(sh['stamps'] == 1 and sh['moved'] > 20, f'hill moved {sh["moved"]} vertices')
 
@@ -207,7 +212,8 @@ try:
     def wear(p, brush):
         top, r0 = rough_hill(p)
         e.click(f'terrain:brush:{brush}')
-        n = stroke([(p[0] - 40, p[1]), (p[0] + 40, p[1]), (p[0] - 40, p[1])], hold=5)
+        # 24 steps of 200 ms: a stroke of about five seconds, whatever the frame rate
+        n = stroke([(p[0] - 40, p[1]), (p[0] + 40, p[1]), (p[0] - 40, p[1])], hold=12)
         save(e)
         g = verts(VMF)
         return n, r0, rough(g, *p, 150), top, sum(v[2] for v in near(g, *p, 64)) / len(near(g, *p, 64))

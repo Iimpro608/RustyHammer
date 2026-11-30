@@ -249,7 +249,7 @@ impl PopUi {
 
 fn set_name(key: &str, presets: &[crate::foliage::Preset]) -> String {
     match key.strip_prefix("kit:") {
-        Some(k) => k.to_string(),
+        Some(k) => crate::names::capital(k),
         None => presets.iter().find(|p| p.key == key).map(|p| p.label.to_string()).unwrap_or_else(|| key.to_string()),
     }
 }
@@ -423,6 +423,11 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("idle");
     let fits = v.get("fits").and_then(|f| f.as_bool()).unwrap_or(true);
     match state {
+        "laying" => {
+            let (d, t) = v.get("laid").and_then(|x| x.as_array()).map(|a| (a[0].as_u64().unwrap_or(0), a[1].as_u64().unwrap_or(1).max(1))).unwrap_or((0, 1));
+            let r = ui.add(egui::ProgressBar::new(d as f32 / t as f32).text(format!("кладу… {} из {}", crate::names::thousands(d as usize), crate::names::thousands(t as usize))).desired_width(260.0));
+            theme::mark(ui.ctx(), "populate:progress", r.rect);
+        }
         "planning" => {
             let f = v.get("progress").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
             let r = ui.add(egui::ProgressBar::new(f).text("считаю…").desired_width(260.0));

@@ -22,7 +22,7 @@ for sc in 1.0 1.5; do
     cp "$SB/owner_edits.orig.json" "$SB/owner_edits.json"
     cp "$SB/set_full.json" "$SB/settings_run.json"
     WF_SCALE=$sc LOCALAPPDATA=$SB/lad WF_EDIT_BASE=$SB/base WF_AUTOSAVE_DIR=$SB/autosave WF_EDIT_DIR=$SB/edit \
-      WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json \
+      WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json WF_MAPS_DIR=$SB/maps \
       "$EXE" --control $PORT --hidden > "$SB/$tag.log" 2>&1 &
     pid=$!
     # the owner works on this machine: the editor under test yields the CPU
@@ -34,6 +34,17 @@ for sc in 1.0 1.5; do
     sleep 3
     kill $pid 2>/dev/null
     wait $pid 2>/dev/null
+    # an editor still closing would answer the next check on the same port
+    $PY -c "
+import socket, time
+t = time.time()
+while time.time() - t < 60:
+    try:
+        socket.create_connection(('127.0.0.1', $PORT), timeout=1).close()
+        time.sleep(1)
+    except OSError:
+        break
+"
   done
 done
 exit $fails

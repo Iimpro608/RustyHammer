@@ -220,6 +220,12 @@ pub struct BuildUi {
     /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
     pub plain: Option<(u64, Option<String>)>,
     pub adopt: bool,
+    /// The map the card's materials were last set for.
+    pub preset_for: Option<std::path::PathBuf>,
+    /// The picked line part's ends in map units, for the exact fields of «Полный».
+    pub ends: Option<[V2; 2]>,
+    /// «Полный» mode: the card shows exact numbers.
+    pub expert: bool,
     sel_press: Option<Vec2>,
     rmb_press: Option<Vec2>,
     ghost_key: String,
@@ -235,7 +241,7 @@ impl Default for BuildUi {
             sink: 16.0,
             mats: Mats { out: "CS_ITALY/STONEWALL02".into(), inn: "CS_ITALY/MARKETWALL03B".into(), edge: "WOOD/MILBEAMS002".into() },
             fm: "WOOD/WOODFLOOR007A".into(),
-            cm: "WOOD/MILBEAMS003".into(),
+            cm: "WOOD/MILBEAMS002".into(),
             room_floor: true,
             room_ceiling: true,
             grab: None,
@@ -259,7 +265,7 @@ impl Default for BuildUi {
             gables: true,
             roof_turn: 0,
             mr: "WOOD/SHINGLES004".into(),
-            mu: "WOOD/MILBEAMS003".into(),
+            mu: "WOOD/MILBEAMS002".into(),
             rise: 144.0,
             stair_w: 48.0,
             fence_kind: 0,
@@ -268,7 +274,8 @@ impl Default for BuildUi {
             plinth: true,
             plinth_h: 16.0,
             stone: "STONE/STONEWALL013".into(),
-            stone_top: "STONE/STONEFLOOR002".into(),
+            stone_top: "CONCRETE/CONCRETEFLOOR001A".into(),
+            preset_for: None,
             level: None,
             draw: None,
             snap: None,
@@ -284,6 +291,8 @@ impl Default for BuildUi {
             ehandles: Vec::new(),
             plain: None,
             adopt: false,
+            ends: None,
+            expert: false,
             sel_press: None,
             rmb_press: None,
             ghost_key: String::new(),
@@ -869,6 +878,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
         "info" => {
             let c = world.resource::<BuiltCache>();
             let u = world.resource::<BuildUi>();
+            let card = json!({"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h, "ends": u.ends, "expert": u.expert});
             Ok(json!({
                 "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
                 "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink, "plinth": u.plinth, "plinth_h": u.plinth_h,
@@ -887,7 +897,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
-                "card": {"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h},
+                "card": card,
             }))
         }
         "settings" => {
@@ -1654,6 +1664,13 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     if !world.contains_resource::<crate::brushes::Brushes>() {
         return;
     }
+    let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+    if path != world.resource::<BuildUi>().preset_for {
+        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
+        let mut u = world.resource_mut::<BuildUi>();
+        u.preset_for = path;
+        default_materials(&mut u, widows);
+    }
     refresh(world);
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
@@ -2144,6 +2161,51 @@ fn show_ghost_lines(world: &mut World, p: &Plan) {
 }
 
 /// The roof tool: the room under the cursor gets the card's roof on a click; R turns the ridge.
+/// The card's materials for a new map. Any map gets materials from the game's own archives (hl2_misc,
+/// garrysmod), which every install has; Widows Field ships its content, so it gets its own set.
+fn default_materials(u: &mut BuildUi, widows: bool) {
+    let m = if widows {
+        ["CS_ITALY/STONEWALL02", "CS_ITALY/MARKETWALL03B", "WOOD/MILBEAMS002", "WOOD/WOODFLOOR007A", "WOOD/MILBEAMS003", "WOOD/SHINGLES004", "WOOD/MILBEAMS003", "STONE/STONEWALL013", "STONE/STONEFLOOR002"]
+    } else {
+        ["STONE/STONEWALL006A", "PLASTER/PLASTERWALL003A", "WOOD/WOODBEAM001A", "WOOD/WOODFLOOR008A", "WOOD/MILBEAMS001", "WOOD/WOODWALL003A", "WOOD/MILBEAMS001", "CONCRETE/CONCRETEWALL001A", "CONCRETE/CONCRETEFLOOR001A"]
+    };
+    let [out, inn, edge, fm, cm, mr, mu, stone, stone_top] = m.map(String::from);
+    u.mats = Mats { out, inn, edge };
+    (u.fm, u.cm, u.mr, u.mu, u.stone, u.stone_top) = (fm, cm, mr, mu, stone, stone_top);
+}
+
+/// Where the roof tool points: the first room the ray enters below the top of its walls. The ground
+/// point (`Frame::raw`) looks through built walls and would find the room behind the one under the
+/// cursor; roofs are passed through, so one can aim over a roofed room at the next.
+fn roof_point(world: &World, f: &Frame) -> Option<V2> {
+    let (_, ray) = f.ray.filter(|_| !f.over_ui)?;
+    let (o, d) = ray_src(&ray);
+    let cache = world.resource::<BuiltCache>();
+    let walls: Vec<Wall> = walls_of(&cache.parts).into_iter().map(|x| x.1).collect();
+    if walls.is_empty() {
+        return None;
+    }
+    let zlo = walls.iter().map(|w| w.bottom).fold(f64::MAX, f64::min);
+    let zhi = walls.iter().map(|w| w.top).fold(f64::MIN, f64::max);
+    let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let end = f.raw.map_or(20000.0, |p| len2(sub2(p, [o[0], o[1]])) / (d[0].hypot(d[1]) / dl).max(1e-6) + 64.0);
+    let mut s = 0.0;
+    while s < end.min(20000.0) {
+        let q = [o[0] + d[0] / dl * s, o[1] + d[1] / dl * s, o[2] + d[2] / dl * s];
+        s += 4.0;
+        if q[2] < zlo || q[2] > zhi + 1.0 {
+            continue;
+        }
+        let Some((_, ws)) = room::loops_at(&walls, [q[0], q[1]]).into_iter().next() else { continue };
+        let zb = ws.iter().map(|i| walls[*i].top).fold(f64::MAX, f64::min);
+        if q[2] > zb + 1.0 {
+            continue;
+        }
+        return Some([q[0], q[1]]);
+    }
+    None
+}
+
 fn roof_frame(world: &mut World, f: Frame, typing: bool) {
     world.resource_mut::<GhostLines>().handles.clear();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
@@ -2151,11 +2213,12 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         let mut u = world.resource_mut::<BuildUi>();
         u.roof_turn = (u.roof_turn + 1) % 4;
     }
-    let req = f.raw.map(|p| HouseReq { op: "roof".into(), at: Some(p), ..Default::default() });
+    let at = roof_point(world, &f).or(f.raw);
+    let req = at.map(|p| HouseReq { op: "roof".into(), at: Some(p), ..Default::default() });
     let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
-    let room_key = f.raw.map(|p| room::loops_at(&walls, p).first().map(|l| l.0.clone()));
+    let room_key = at.map(|p| room::loops_at(&walls, p).first().map(|l| l.0.clone()));
     // a single-pitch roof also depends on the side the cursor is nearest
-    let side_key = f.raw.map(|p| (p[0] / 64.0).round() as i64 * 1000 + (p[1] / 64.0).round() as i64);
+    let side_key = at.map(|p| (p[0] / 64.0).round() as i64 * 1000 + (p[1] / 64.0).round() as i64);
     let key = {
         let u = world.resource::<BuildUi>();
         format!("roof|{room_key:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}", u.roof_shape, u.pitch, u.over, u.gables, u.roof_turn, u.mr, u.mu, u.mats, if u.roof_shape == 2 { side_key.unwrap_or(0) } else { 0 }, world.resource::<BuiltCache>().rev)
@@ -2182,7 +2245,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         }
         let mut u = world.resource_mut::<BuildUi>();
         u.error = error;
-        u.fill_ok = if ok { f.raw } else { None };
+        u.fill_ok = if ok { at } else { None };
     }
     {
         let mut u = world.resource_mut::<BuildUi>();
@@ -2194,7 +2257,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         };
     }
     if f.left_down {
-        world.resource_mut::<BuildUi>().fill_at = if ok { f.raw } else { None };
+        world.resource_mut::<BuildUi>().fill_at = if ok { at } else { None };
     }
     if f.left_up {
         let at = world.resource_mut::<BuildUi>().fill_at.take();

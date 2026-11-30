@@ -218,7 +218,7 @@ pub struct UiState {
     occl_cursor: usize,
     sel_radius: f32,
     rand_scale: [f32; 2],
-    extra: extra::ExtraUi,
+    pub(crate) extra: extra::ExtraUi,
 }
 
 fn help_flag() -> std::path::PathBuf {
@@ -336,7 +336,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -660,6 +660,7 @@ fn hotkeys(
     bsel: Option<Res<crate::brushes::BrushSel>>,
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
+    drawing: Option<Res<crate::disp_new::TerrainDraw>>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -698,6 +699,8 @@ fn hotkeys(
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
             actions.push(Action::Minimap { show: Some(false), refresh: false, path: None });
+        } else if drawing.as_ref().is_some_and(|d| d.armed) {
+            // the «Новый рельеф» card answers Esc itself: its question, else the drawing's «Отмена»
         } else if ui.tool == Tool::Terrain && ui.terrain.ramp_a.is_some() {
             ui.terrain.ramp_a = None;
         } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {
@@ -2269,6 +2272,7 @@ fn ui_system(
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
         if u.tool == Tool::Build {
+            build_ui.expert = !u.simple;
             egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
             return;
         }

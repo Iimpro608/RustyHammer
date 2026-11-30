@@ -72,8 +72,17 @@ fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key
 
 fn chip(ui: &mut egui::Ui, u: &UiState, mark: &str, label: &str, on: bool, tip: &str) -> bool {
     let r = theme::chip(ui, &u.icons, None, label, None, on);
-    theme::mark(ui.ctx(), format!("mech:{mark}"), r.rect);
+    named(ui, &format!("mech:{mark}"), &r);
     r.on_hover_text(tip).clicked()
+}
+
+/// Names a widget for the port and the lessons; one a lesson step points at scrolls itself into view, the
+/// card is longer than the window and a beginner would not look below.
+fn named(ui: &egui::Ui, name: &str, r: &egui::Response) {
+    theme::mark(ui.ctx(), name.to_string(), r.rect);
+    if crate::lessons::points_at(ui.ctx(), name) {
+        r.scroll_to_me(None);
+    }
 }
 
 fn with_flag(h: &Head, flag: u32, on: bool) -> String {
@@ -516,7 +525,7 @@ fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edito
         });
     }
     let r = ui.button(format!("Добавить действие: {}…", moments[u.mech.moment].0.to_lowercase()));
-    theme::mark(ui.ctx(), "mech:add", r.rect);
+    named(ui, "mech:add", &r);
     if r.clicked() {
         u.mech.pick = Some((id, moments[u.mech.moment].1.to_string()));
         u.mech.chosen = None;

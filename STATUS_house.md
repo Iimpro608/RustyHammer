@@ -353,6 +353,22 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - Unit test `holes_in_turned_walls_stand_on_whole_unit_planes`: 45°, 30° (26:15), 17° (245:75) and both axes, four shapes each. It asserts whole-unit planes, valid pieces, volume, sampled union, and read-back.
   - Check `cut_shapes.py` adds twelve blocks turned 45°, 30° and 17° with brush `rotate`, one per shape, then drags on each through real input. It asserts: one undo step; the card lists the shape at the dragged size; every added plane on whole-unit points; valid convex pieces; sampled union; outside finish unchanged; Ctrl+Z exact (17° oval); ▶ moves the 30° circle 16 along its wall; save → reopen lists all; vbsp++ quiet.
   - Results: cut_shapes.py 172 passed, 0 failed at 1.0 and at 1.5 (frames looked at: 17° drag, 45° arch, 30° circle moved, 17° reopened at 1.5); vbsp++ 0 problems; 205 unit tests pass. The refusal for a shape that would dent is not reached by these sizes and was not driven through the editor.
+- **Square through thick walls** (2026-12-01, evening):
+  - The through direction `d` is now the exact whole-number direction of the wall's normal when it has one with components up to 1024. The search runs over every denominator to 1024 and keeps the smallest exact pair. Otherwise it takes the nearest such direction.
+  - `Frame::shift()` is how far the hole at the back face lies from the hole at the front: thickness × tan of the angle between `d` and the normal. `plan_add` and `plan_edit` refuse at half a unit or more: «Стена стоит под таким углом, что проём в ней вышел бы косым — поверните стену на ровный угол (например, кратный 5°) или сделайте её тоньше».
+  - With the old 64 limit, a 256-thick wall with normal (128, 1) went through along (64, 1), 2 units off at the back. Now it goes along (128, 1), with no shift.
+  - Twelve random turned walls 16, 64 and 256 thick, written with thousandths as a free turn writes them, come out at 5e-7 to 2.4e-4.
+  - A wall exactly 256 thick plus rounding is no longer refused (`MAX_THICK + EPS`).
+  - Unit test `a_hole_runs_square_through_turned_walls_of_any_thickness`. It measures the shift at the back face from the planes the cut wrote, against the prediction, and checks the old (64, 1) case comes out at 2 units.
+  - `cut_shapes.py`: one 256-thick block turned 23° with a circle; every turned block's added planes are checked for the shift between the front face and the back face; Ctrl+Z on the thick one.
+  - Results: cut_shapes.py 193 passed, 0 failed at 1.0 and at 1.5 (largest shift 0.0001 across 256, 0.0000 on the 16-thick blocks; frame of the 23° thick block looked at); vbsp++ 0 problems; 206 unit tests pass.
+- **Blocks turned with «Повернуть» keep fractional sides.** `brushedit::transform` (src/brushedit.rs, free turns: `free_turn`, `corner_points`, `tf_points` with 4 decimals) writes each side through three of its face corners, turned and rounded to 4 decimals. gen/owner_edits.py (`transform_solid_text`, `corner_points`) replays the same moves and must give the same text, because later edits find brushes by hash.
+  - Snapping those corners to whole units is not a small or safe change there.
+    - Each side is defined by only three of its corners; rounded on their own they tilt the sides by up to about 1/256. Opposite faces stop being parallel, a thin block can lose a face, and a wall stops being one slab for «Проём».
+    - It changes the text the Python replay must produce, so recorded owner edits after a turn would no longer match.
+  - The safe fix: snap the turn, not the corners.
+    - Turn to the nearest whole-number direction (a, b) and write each upright side through whole-unit points along it, as the cut does. Opposite sides then stay exactly parallel and every plane is whole-unit; only the corners stay fractional.
+    - Change both brushedit.rs and owner_edits.py together (anchored patch with a copy before), and offer it as the default turn with Ctrl for the exact angle.
 - **Not yet:**
   - a block without a parallel back face, or thicker than 256 units, is refused («Этот блок толще 256 ед. или это не простой блок»);
   - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;

@@ -95,6 +95,8 @@ for n, lid in enumerate(IDS):
             else:
                 stuck.append(k + 1)
                 e.shot(f'{lid}_show_stuck_{k + 1}')
+                tt = (e.ui() or {}).get('terrain_tool') or {}
+                print(f'  stuck {k + 1}: lesson {lesson()}, brush {tt.get("brush")}, swatch {tt.get("swatch")}, pair {tt.get("pair")}, note {tt.get("note")}, at {tt.get("at")}')
                 click('lesson:skip', frames=8)
             e.check(ok, f'{lid}: step {k + 1} counts itself after «Показать»')
         else:

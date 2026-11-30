@@ -92,9 +92,6 @@ pub fn sprite_texture(ctx: &egui::Context, cache: &mut HashMap<String, Option<(e
 }
 
 pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardCtx) {
-    if u.tool == super::Tool::Light {
-        new_light(ui, u);
-    }
     let Some(ed) = c.ed else { return };
     let sel = c.sel;
     // the block above is about the next light; another thing's card under it reads as its settings
@@ -140,13 +137,55 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
     });
 }
 
-fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
+/// The light tool's settings over the side panel: kind, brightness, warmth, reach.
+pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
+    use crate::lamp::{info, warmth_color, KINDS};
     theme::section(ui, "Новый источник света");
-    ui.horizontal(|ui| {
-        ui.color_edit_button_srgb(&mut u.light_color).on_hover_text("Цвет");
-        ui.add(egui::Slider::new(&mut u.light_brightness, 1.0..=3000.0).logarithmic(true).text("яркость"));
+    // two by two, so the longest name fits on one line at any panel width
+    let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
+    egui::Grid::new("lamp_kinds").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
+        for (i, k) in KINDS.iter().enumerate() {
+            if i == 2 {
+                ui.end_row();
+            }
+            let on = u.lamp.kind == k.kind;
+            let (r, resp) = ui.allocate_exact_size(vec2(tile_w, 70.0), Sense::click());
+            let col = warmth_color(k.warmth);
+            let glow = Color32::from_rgba_unmultiplied(col[0], col[1], col[2], if on { 70 } else { 34 });
+            let p = ui.painter();
+            p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else { theme::SURFACE });
+            p.circle_filled(r.center_top() + vec2(0.0, 24.0), 22.0, glow);
+            p.rect_stroke(r, theme::RADIUS, egui::Stroke::new(1.0, if on { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+            let ir = egui::Rect::from_center_size(r.center_top() + vec2(0.0, 24.0), vec2(28.0, 28.0));
+            icons::paint(p, ir, k.icon, Color32::from_rgb(col[0], col[1], col[2]), &u.icons);
+            p.text(r.center_bottom() - vec2(0.0, 6.0), egui::Align2::CENTER_BOTTOM, k.label, egui::FontId::proportional(12.0), if on { theme::TEXT } else { TEXT_DIM });
+            let resp = resp.on_hover_text(k.hint);
+            theme::mark(ui.ctx(), format!("lamp:kind:{}", k.key), resp.rect);
+            if resp.clicked() {
+                u.lamp.pick(k.kind);
+            }
+        }
     });
-    theme::rule(ui);
+    ui.label(theme::faint(info(u.lamp.kind).hint));
+    let mut pct = (u.lamp.power * 100.0).round();
+    let r = ui.add(egui::Slider::new(&mut pct, 10.0..=300.0).step_by(5.0).suffix(" %").text("Яркость"));
+    theme::mark(ui.ctx(), "lamp:power", r.rect);
+    u.lamp.power = pct / 100.0;
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false).text("Теплота"));
+        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
+        let c = u.lamp.color();
+        let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
+        ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
+        ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+    });
+    let r = ui.add(egui::Slider::new(&mut u.lamp.reach_m, 2.0..=30.0).step_by(0.5).suffix(" м").text("Дальность"));
+    theme::mark(ui.ctx(), "lamp:reach", r.rect);
+    ui.label(theme::faint(if u.lamp.kind == crate::lamp::Kind::Window {
+        "Щелчок по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
+    } else {
+        "Щелчок по земле или полу ставит источник. Шар у курсора — докуда достанет свет"
+    }));
 }
 
 /// Action buttons for any selection; rare ones sit under «Ещё».

@@ -9,6 +9,7 @@ mod brush;
 mod bsp;
 mod litbsp;
 mod lightcheck;
+mod lamp;
 mod lit;
 mod litbake;
 mod litcheck;

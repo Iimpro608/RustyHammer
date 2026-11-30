@@ -1093,6 +1093,13 @@ fn perf_report(world: &mut World) -> Value {
     if !gpu.is_empty() {
         r["gpu_ms"] = json!(gpu);
     }
+    let win = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().map(|w| (w.focused, w.visible, w.resolution.physical_width(), w.resolution.physical_height()));
+    r["window"] = json!({
+        "occluded": world.resource::<crate::perf::WinState>().occluded,
+        "focused": win.map(|w| w.0),
+        "visible": win.map(|w| w.1),
+        "size": win.map(|w| [w.2, w.3]),
+    });
     r
 }
 

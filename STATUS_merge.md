@@ -1,5 +1,15 @@
 # Integration state, 2026-11-30 night
 
+## Batch 7 — published 20261130-113838-2267432 (2026-11-30 11:38), current
+On top of batch 6, all merges clean: terrain 0223733, world 93c934e, assets 50e6540, opt d928cf7, light edc074b.
+- Build ok, cargo test 158; review1 4, brush_rt 20, carry 14, rt 18, 0 fails; smoke open via current.txt ok.
+- Open time of the WF gen VMF (sandbox): batch 6 2.9/1.5 s, batch 7 1.7/1.8 s; 94 GMA indexed in 0.0 s, +12 750 models.
+- Running: batch7.ps1 at 1.0, then 1.5 (s6c1–12, h8_*, t1/t2/t5p/t7s/t9r/tnm/tsn, assets_*, opt_*, newmap_*, world_*,
+  ux_handles, ux_groups; rt_paint at 1.0). Not in the set: light_bar / foliage_* / lamp_newmap (they use wf-light's
+  fixed sandboxes), ux_lesson_house (ux_run.ps1 opens the working copy, the lesson needs the start screen).
+- Batch 6 at 1.0 (8e9cbcb): s6c1–12 ok, h8_face 15, t2/t7s/t9r/tnm ok, assets_phys/a2/newmap, opt_plain/heavy,
+  newmap_flow/buildmodes, world_panel, ux_groups ok. Fails: world_sounds 2 (reach drag undo, byte-identical after
+  undo; wf-world), ux_handles case 7 Z tip (wf-ux), t5p and world_newmap lost the editor connection.
 ## Batch 6 — published 20261130-104252-8e9cbcb (2026-11-30 10:42)
 Project root moved to `C:/Users/user/Desktop/RustyHammer` (builds in `builds/dev`, docs in `docs/`, `py_history/`, `qa_1129/`).
 The rig (sbmerge *.ps1/*.py) and tracked paths were fixed in 4fdb494. Worktree wfedit-merge is on `batch`;
@@ -18,8 +28,9 @@ The rig (sbmerge *.ps1/*.py) and tracked paths were fixed in 4fdb494. Worktree w
 - Held: save-safety (CODEX_REVIEW_3). Known fail: t1 «rock model» (pre-existing, wf-assets).
 
 ## Published dev folders (`C:/Users/user/Desktop/RustyHammer/builds/dev`)
-- `20261130-104252-8e9cbcb`: batch 6. **current**.
-- `20261130-042523-767b513`: batch 5. prev.
+- `20261130-113838-2267432`: batch 7. **current**.
+- `20261130-104252-8e9cbcb`: batch 6. prev.
+- `20261130-042523-767b513`: batch 5.
 - `20261130-034442-114f1cf`: batch 4.
 - `20261130-031809-d0e3ac2`: batch 3.
 - `20261130-022608-312eeea`: batch 2.

@@ -1,20 +1,21 @@
-# Branch light: status on 2026-11-30 (paused for the folder move)
+# Branch light: status on 2026-11-30
 
-## Done and committed (327c074, b4ac5c7)
-- Baked view: static props without VHV lit as plain per-vertex float light (no LDR lightmap toe). Against
-  the 11-29 game frames: hamlet_house_in worst cell 5.9 -> 3.0, mill 1.23 -> 1.18, other points within 0.98–1.10.
-  The house box is still faintly lit in the editor and near black in the game: cause not found.
-- Lamp-shadow auto-cut (lit.rs): note hidden while a cut is on trial; a timed-out trial waits 30 s like a failed one.
-- Light tool for new maps: 4 kinds with pictures (lamp.rs), brightness/warmth/reach sliders, one click puts the
-  lamp and switches to «Как в игре (быстро)»; window light is a spot into the room. «Проверка света» says why each
-  dark place is dark, «Осветить» puts a lamp there. Check `scripts/checks/lamp_newmap.py` passes at 1.0 and 1.5.
+## Plants on a new map (ad4bd92)
+A set takes the map's models, else this install's catalogue by kind tag (project folder, then the pack with
+most fitting models, topped up from the next), else `stock.rs` (wf-assets). The card says where the models
+came from; an empty set says why and opens the catalogue on its kind. `scripts/checks/foliage_newmap.py`
+passes at 1.0 and 1.5 (no grey tile, stroke on the ground by box bottom, Ctrl+Z byte-exact, «Лес с опушкой»
+175 laid on the ground, reopen) except the draft build: vbsp exits 1 on every new map, «Skybox vtf files for
+skybox/sky_borealis01 (sky_day02_09) weren't compiled with the same size texture» — newmap/build side.
+The grey-tile path (reason + «Выбрать в каталоге») was never reached in a run: catalogue or stock filled all.
 
-## Not committed: foliage fallback (stash «foliage fallback», copy in scratchpad lit2/foliage_fallback.patch)
-`foliage::refresh_presets`: a set with nothing on the map takes models from the catalogue (kind tag, static, not
-banned, natural, size by largest box side, one pack per set). NOT COMPILED. Team-lead's newer order: map ->
-catalogue -> stock HL2/GMod foliage, never a grey preset without a reason line and a fix button; check
-`scripts/checks/foliage_newmap.py` (not run yet), plus undo byte-exact and draft build exit 0.
+## Baked view against the game (327c074, aa4e56d)
+Models: plain per-vertex float light (no lightmap toe), lit at origin + illumposition, black when that is in
+solid. The black table in hamlet_house_in (oc_table_v1, angles 0 180 90) stays faintly lit in the editor: its
+lighting origin is in an open leaf (7292, cluster 3270), its material is plain VertexLitGeneric. Cause open.
+mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued further.
 
+## Light tool for new maps (b4ac5c7): `scripts/checks/lamp_newmap.py`, 1.0 and 1.5.
 ## Perf, fast light «высокое» (measured, window visible, focused, not occluded; scripts/checks/perf_light.py)
 - Places with 3 shadowed lamps (auto-cut 12 -> 3): 45–56 fps, p50 18–21 ms; same places «без теней» 195–223 fps.
 - GPU main opaque pass 0.2–2.75 ms; shadow passes are not in Bevy's GPU timings. CPU summed over cores

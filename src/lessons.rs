@@ -75,6 +75,9 @@ pub struct Done {
     /// The tool row in hand, as `tool_row` in the ui report (build.room, terrain.paint…).
     #[serde(default)]
     pub row: Option<String>,
+    /// The «Рельеф» brush in hand, by its code (path, ramp, stamp, plateau…).
+    #[serde(default)]
+    pub brush: Option<String>,
     /// At least `n` undo steps with this label.
     #[serde(default)]
     pub label: Option<String>,
@@ -121,6 +124,17 @@ pub struct Lessons {
     pub run: Option<Run>,
     /// A lesson waiting for its map to open.
     pub pending: Option<String>,
+    /// The picker was opened from «С чего начать» on an empty map: the lesson runs on that map.
+    pub here: bool,
+    /// «Показать» was pressed: the step's requests, resolved against the map before they run.
+    show_req: Option<Vec<Value>>,
+}
+
+impl Lessons {
+    /// A lesson is on screen or about to start.
+    pub fn active(&self) -> bool {
+        self.run.is_some() || self.pending.is_some() || self.picker
+    }
 }
 
 pub struct Run {
@@ -172,6 +186,12 @@ fn holds(world: &mut World, d: &Done) -> bool {
             return false;
         }
     }
+    if let Some(b) = &d.brush {
+        let u = world.resource::<UiState>();
+        if !matches!(u.tool, crate::ui::Tool::Terrain) || u.terrain.brush.code() != b.as_str() {
+            return false;
+        }
+    }
     if let Some(m) = &d.mark {
         if !world.resource::<UiState>().extra.rects.iter().any(|(k, _)| k == m) {
             return false;
@@ -217,8 +237,57 @@ fn holds(world: &mut World, d: &Done) -> bool {
     true
 }
 
+/// A lesson file cannot know the ids the map will give its walls, so an opening is asked for by a point
+/// `near` the wall: the nearest built wall takes it, at the foot of that point along the wall.
+fn resolve(world: &mut World, mut v: Value) -> Value {
+    let is_opening = v.get("cmd").and_then(|c| c.as_str()) == Some("house") && v.get("op").and_then(|c| c.as_str()) == Some("opening");
+    let Some(near) = v.get("near").and_then(|n| serde_json::from_value::<[f64; 2]>(n.clone()).ok()).filter(|_| is_opening) else { return v };
+    if let Some(o) = v.as_object_mut() {
+        o.remove("near");
+    }
+    let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
+    let parts = info.ok().and_then(|i| i.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
+    let mut best: Option<(f64, u64, f64)> = None;
+    for p in parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")) {
+        let (Some(e), Some(a), Some(b)) = (
+            p.get("ent").and_then(|x| x.as_u64()),
+            p.get("a").and_then(|x| serde_json::from_value::<[f64; 2]>(x.clone()).ok()),
+            p.get("b").and_then(|x| serde_json::from_value::<[f64; 2]>(x.clone()).ok()),
+        ) else {
+            continue;
+        };
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let len = d[0].hypot(d[1]);
+        if len < 1.0 {
+            continue;
+        }
+        let u = (((near[0] - a[0]) * d[0] + (near[1] - a[1]) * d[1]) / len).clamp(0.0, len);
+        let foot = [a[0] + d[0] * u / len, a[1] + d[1] * u / len];
+        let dist = (near[0] - foot[0]).hypot(near[1] - foot[1]);
+        // a point off the wall's end would put the opening into the corner: the middle of the wall then
+        let u = if u <= 0.0 || u >= len { len / 2.0 } else { u };
+        if best.is_none_or(|x| dist < x.0) {
+            best = Some((dist, e, u));
+        }
+    }
+    if let (Some((_, e, u)), Some(o)) = (best, v.as_object_mut()) {
+        o.insert("ent".into(), serde_json::json!(e));
+        o.insert("u".into(), serde_json::json!(u.round()));
+    }
+    v
+}
+
 /// Starts a pending lesson once its map is open, and moves a running one on when its step is done.
 pub fn check(world: &mut World) {
+    if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
+        for v in reqs {
+            let v = resolve(world, v);
+            match serde_json::from_value::<Action>(v) {
+                Ok(a) => world.resource_mut::<Actions>().push(a),
+                Err(e) => crate::wlog!("урок: шаг не показать: {e}"),
+            }
+        }
+    }
     let open = crate::app::has_map(world) && !world.resource::<Session>().start;
     let pending = world.resource::<Lessons>().pending.clone();
     if let Some(id) = pending {
@@ -294,6 +363,10 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
     let Some(x) = l.list.get(i) else { return };
     l.picker = false;
     l.pending = Some(x.id.clone());
+    // the empty map that is open already is the lesson's map
+    if std::mem::take(&mut l.here) {
+        return;
+    }
     if let Some(p) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0) {
         if let Some(m) = p.map.as_ref().filter(|m| m.exists()) {
             actions.push(Action::Open { path: Some(m.clone()), fresh: false, force: false });
@@ -378,12 +451,7 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         });
     theme::mark(&ctx, "lesson:card", r.response.rect);
     if show {
-        for v in &step.show {
-            match serde_json::from_value::<Action>(v.clone()) {
-                Ok(a) => actions.push(a),
-                Err(e) => crate::wlog!("урок: шаг не показать: {e}"),
-            }
-        }
+        l.show_req = Some(step.show.clone());
     }
     if let Some(run) = l.run.as_mut() {
         if skip {
@@ -405,7 +473,8 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
     let mut open = true;
     let mut pick = None;
     let r = egui::Window::new("Обучение").open(&mut open).collapsible(false).resizable(false).default_width(640.0).order(egui::Order::Foreground).constrain_to(ctx.content_rect()).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
-        ui.label(theme::dim("Выберите, что построить. Урок идёт на новой карте; шаг засчитывается сам, когда вы его сделали."));
+        let on = if l.here { "на этой карте" } else { "на новой карте" };
+        ui.label(theme::dim(format!("Выберите, что построить. Урок идёт {on}; шаг засчитывается сам, когда вы его сделали.")));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
@@ -418,16 +487,27 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
                     Some(p) if p.step > 0 => format!("шаг {} из {}", p.step + 1, x.steps.len()),
                     _ => format!("около {} мин", x.minutes.max(1)),
                 };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(300.0, 116.0), if ready { egui::Sense::click() } else { egui::Sense::hover() });
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(300.0, 132.0), if ready { egui::Sense::click() } else { egui::Sense::hover() });
                 let hov = resp.hovered() && ready;
                 let pa = ui.painter();
                 pa.rect(rect, 8, if hov { theme::SURFACE } else { theme::PANEL }, egui::Stroke::new(1.0, if hov { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
                 let col = if ready { theme::TEXT } else { theme::TEXT_DIM };
-                let title = ui.painter().layout(x.title.clone(), egui::FontId::proportional(15.5), col, rect.width() - 28.0);
+                // the picture sits in a square on the left; the text starts after it
+                let left = match crate::icons::Icon::from_id(&x.picture) {
+                    Some(icon) => {
+                        let sq = egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 12.0), egui::vec2(48.0, 48.0));
+                        pa.rect_filled(sq, 8, theme::SURFACE);
+                        crate::icons::paint_vector(pa, sq.shrink(10.0), icon, if hov { theme::ACCENT } else { col });
+                        theme::mark(ui.ctx(), format!("lesson:picture:{}", x.id), sq);
+                        70.0
+                    }
+                    None => 14.0,
+                };
+                let title = ui.painter().layout(x.title.clone(), egui::FontId::proportional(15.5), col, rect.width() - left - 14.0);
                 let th = title.size().y;
-                pa.galley(rect.min + egui::vec2(14.0, 10.0), title, col);
-                let about = ui.painter().layout(x.about.clone(), egui::FontId::proportional(12.5), theme::TEXT_DIM, rect.width() - 28.0);
-                pa.galley(rect.min + egui::vec2(14.0, 14.0 + th), about, theme::TEXT_DIM);
+                pa.galley(rect.min + egui::vec2(left, 10.0), title, col);
+                let about = ui.painter().layout(x.about.clone(), egui::FontId::proportional(12.5), theme::TEXT_DIM, rect.width() - left - 14.0);
+                pa.galley(rect.min + egui::vec2(left, 14.0 + th), about, theme::TEXT_DIM);
                 pa.text(rect.right_bottom() - egui::vec2(12.0, 10.0), egui::Align2::RIGHT_BOTTOM, &state, egui::FontId::proportional(12.0), if ready { theme::ACCENT } else { theme::TEXT_FAINT });
                 theme::mark(ui.ctx(), format!("lesson:pick:{}", x.id), rect);
                 if resp.clicked() && ready {
@@ -444,6 +524,7 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
     }
     if !open {
         l.picker = false;
+        l.here = false;
     }
     if let Some(i) = pick {
         start(l, i, settings, actions);

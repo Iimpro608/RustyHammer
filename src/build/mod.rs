@@ -5,12 +5,14 @@
 pub mod geom;
 pub mod edit;
 pub mod follow;
+pub mod house;
 pub mod leaf;
 pub mod plinth;
 pub mod parts;
 pub mod roof;
 pub mod site;
 pub mod room;
+pub mod tower;
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,12 +42,17 @@ pub enum Kind {
     Stairs,
     Fence,
     Found,
+    Tower,
+    Ramp,
+    Arch,
+    /// A whole house at once, from ready sizes.
+    House,
     /// Picks a built part and changes it.
     Edit,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening, Kind::Roof, Kind::Stairs, Kind::Fence, Kind::Found, Kind::Edit];
+    pub const ALL: [Kind; 14] = [Kind::House, Kind::Wall, Kind::Room, Kind::Floor, Kind::Ceiling, Kind::Opening, Kind::Roof, Kind::Stairs, Kind::Fence, Kind::Found, Kind::Tower, Kind::Ramp, Kind::Arch, Kind::Edit];
 
     pub fn name(&self) -> &'static str {
         match self {
@@ -58,6 +65,10 @@ impl Kind {
             Kind::Stairs => "Лестница",
             Kind::Fence => "Ограда",
             Kind::Found => "Фундамент",
+            Kind::Tower => "Башня",
+            Kind::Ramp => "Клин",
+            Kind::Arch => "Арка",
+            Kind::House => "Дом целиком",
             Kind::Edit => "Править",
         }
     }
@@ -74,6 +85,10 @@ impl Kind {
             Kind::Stairs => "stairs",
             Kind::Fence => "fence",
             Kind::Found => "found",
+            Kind::Tower => "tower",
+            Kind::Ramp => "ramp",
+            Kind::Arch => "arch",
+            Kind::House => "house",
             Kind::Edit => "edit",
         }
     }
@@ -193,7 +208,29 @@ pub struct BuildUi {
     pub fence_kind: usize,
     pub fence_h: f64,
     pub found_h: f64,
-    /// Rooms and walls on bare ground stand on a stone plinth this high over the ground.
+    /// Battlements on new walls, rooms and towers, and their height.
+    pub crenel: bool,
+    pub crenel_h: f64,
+    /// Tower: shape (index into tower::TOWERS), floor and deck inside. `tower_r` is the radius the card
+    /// shows for a picked tower.
+    pub tower_shape: usize,
+    pub tower_r: f64,
+    pub tower_floor: bool,
+    pub tower_deck: bool,
+    /// Wedge: rise and width.
+    pub ramp_rise: f64,
+    pub ramp_w: f64,
+    /// Free-standing arch: width of the piers beside its opening.
+    pub arch_pier: f64,
+    /// Fence: a click on a built fence puts a gate in it.
+    pub fence_gate: bool,
+    /// «Дом целиком»: size (index into house::SIZES), rooms, quarter turns, door and window leaves.
+    pub house_size: usize,
+    pub house_rooms: usize,
+    pub house_turn: usize,
+    pub house_leaf: bool,
+    /// A copy of a whole house following the cursor: its parts and quarter turns.
+    pub copy: Option<(Vec<u64>, usize)>,    /// Rooms and walls on bare ground stand on a stone plinth this high over the ground.
     pub plinth: bool,
     pub plinth_h: f64,
     pub stone: String,
@@ -271,7 +308,21 @@ impl Default for BuildUi {
             fence_kind: 0,
             fence_h: 48.0,
             found_h: 16.0,
-            plinth: true,
+            crenel: false,
+            crenel_h: 24.0,
+            tower_shape: 0,
+            tower_r: 96.0,
+            tower_floor: true,
+            tower_deck: true,
+            ramp_rise: 48.0,
+            ramp_w: 64.0,
+            arch_pier: 24.0,
+            fence_gate: false,
+            house_size: 1,
+            house_rooms: 2,
+            house_turn: 0,
+            house_leaf: false,
+            copy: None,            plinth: true,
             plinth_h: 16.0,
             stone: "STONE/STONEWALL013".into(),
             stone_top: "CONCRETE/CONCRETEFLOOR001A".into(),
@@ -304,11 +355,16 @@ impl Default for BuildUi {
 impl BuildUi {
     /// Esc: drops the chain being drawn. False when there was nothing to drop.
     pub fn back(&mut self) -> bool {
-        if self.picking.take().is_some() || self.grab.take().is_some() || self.slide.take().is_some() || self.egrab.take().is_some() {
+        if self.picking.take().is_some() || self.grab.take().is_some() || self.slide.take().is_some() || self.egrab.take().is_some() || self.copy.take().is_some() {
             self.ghost_key.clear();
             return true;
         }
         self.draw.take().is_some() || self.sel.take().is_some() || self.plain.take().is_some()
+    }
+
+    /// Battlement height for new walls, 0 when off.
+    pub fn crenel_now(&self) -> f64 {
+        if self.crenel { self.crenel_h } else { 0.0 }
     }
 
     /// What the card shows: the picked part's kind in «Править».
@@ -570,6 +626,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
             Part::Roof(r) => roof::roof_brushes(r)?,
             Part::Stair(s) => site::stair_brushes(s)?,
             Part::Fence(f) => site::fence_brushes(f)?,
+            Part::Ramp(r) => site::ramp_brushes(r)?,
         };
         out.push((b, sides));
     }
@@ -628,7 +685,7 @@ pub fn seam_cost(p: &Part) -> usize {
         Part::Slab(s) if s.kind == "found" => 0,
         Part::Slab(_) => SEAM_WALL,
         Part::Roof(_) => SEAM_ROOF,
-        Part::Stair(_) | Part::Fence(_) => 0,
+        Part::Stair(_) | Part::Fence(_) | Part::Ramp(_) => 0,
     }
 }
 
@@ -684,6 +741,7 @@ pub fn built_summary(world: &World) -> Vec<(String, usize, usize)> {
             Part::Roof(_) => "Крыши",
             Part::Stair(_) => "Лестницы",
             Part::Fence(_) => "Ограды",
+            Part::Ramp(_) => "Клинья",
         };
         match by.iter_mut().find(|x| x.0 == k) {
             Some(x) => {
@@ -843,7 +901,15 @@ pub struct HouseReq {
     /// What to change (edit).
     #[serde(default)]
     pub set: Option<edit::EditSet>,
-}
+    #[serde(default)]
+    pub crenel: Option<f64>,
+    /// «Дом целиком»: size code, rooms, quarter turns (also for copy_house).
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub rooms: Option<usize>,
+    #[serde(default)]
+    pub turn: Option<usize>,}
 
 fn part_json(f: &Found) -> Value {
     let mut v = part_json_of(f);
@@ -854,10 +920,11 @@ fn part_json(f: &Found) -> Value {
 fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
-            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge]}),
+            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
             "brushes": f.solids.len(), "group": f.built.group}),
     }
@@ -869,16 +936,34 @@ fn sides_count(p: &Plan) -> (usize, usize) {
     (b, s)
 }
 
+/// The card's materials follow the open map; the first frame of the tool or the first request sets them.
+fn presets(world: &mut World) {
+    let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+    if path != world.resource::<BuildUi>().preset_for {
+        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
+        let mut u = world.resource_mut::<BuildUi>();
+        u.preset_for = path;
+        default_materials(&mut u, widows);
+    }
+}
+
 pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
     if !world.contains_resource::<crate::brushes::Brushes>() {
         return Err("the map is not loaded".into());
+    }
+    // a request may build before the tool was ever opened: brushes whose materials are not loaded are not drawn
+    if !matches!(r.op.as_str(), "info" | "screen") {
+        presets(world);
+        ensure_mats(world);
     }
     refresh(world);
     match r.op.as_str() {
         "info" => {
             let c = world.resource::<BuiltCache>();
             let u = world.resource::<BuildUi>();
-            let card = json!({"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h, "ends": u.ends, "expert": u.expert});
+            let card = json!({"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h, "ends": u.ends, "expert": u.expert,
+                "crenel": u.crenel_now(), "tower_shape": u.tower_shape, "tower_r": u.tower_r, "ramp_rise": u.ramp_rise, "ramp_w": u.ramp_w, "arch_pier": u.arch_pier, "fence_gate": u.fence_gate,
+                "house_size": u.house_size, "house_rooms": u.house_rooms, "house_turn": u.house_turn, "copy": u.copy.as_ref().map(|c| json!({"parts": c.0.len(), "turn": c.1}))});
             Ok(json!({
                 "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
                 "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink, "plinth": u.plinth, "plinth_h": u.plinth_h,
@@ -950,62 +1035,18 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             Ok(json!({"kind": u.kind.code(), "height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h}))
         }
-        "wall" => {
-            let a = r.a.ok_or("a")?;
-            let b = r.b.ok_or("b")?;
-            if len2(sub2(b, a)) < 8.0 {
-                return Err("стена короче 8 единиц".into());
-            }
-            let (height, thick, sink, mut mats) = {
-                let u = world.resource::<BuildUi>();
-                (r.height.unwrap_or(u.height), r.thick.unwrap_or(u.thick), r.sink.unwrap_or(u.sink), u.mats.clone())
-            };
-            if let Some(m) = r.out {
-                mats.out = m;
-            }
-            if let Some(m) = r.inn {
-                mats.inn = m;
-            }
-            if let Some(m) = r.edge {
-                mats.edge = m;
-            }
-            let base = match r.base {
-                Some(z) => z,
-                None => ground(world, a, 1e5).ok_or("no ground at a")?.round(),
-            };
-            let top = r.top.unwrap_or(base + height);
-            let upper = r.upper.unwrap_or(world.resource::<BuildUi>().level.is_some());
-            let plinth = {
-                let u = world.resource::<BuildUi>();
-                (!upper && r.plinth.unwrap_or(u.plinth)).then(|| (r.plinth_h.unwrap_or(u.plinth_h), u.stone_top.clone(), u.stone.clone()))
-            };
-            let p = match plinth {
-                Some((ph, st, ss)) => {
-                    let c = world.resource::<BuiltCache>();
-                    let pl = plinth::under_wall(world, &c.parts, a, b, thick, ph, sink, &st, &ss)?;
-                    let top = pl.top + (top - base);
-                    let w = Wall { a, b, bottom: pl.top, base: pl.top, top, t: thick, mats, openings: vec![] };
-                    let mut add = pl.add;
-                    add.push(Built { part: Part::Wall(w), group: None });
-                    plan(&c.parts, &pl.remove, add)?
-                }
-                None => {
-                    let bottom = if upper { base } else { bottom_for(world, a, b, thick, base, top, sink) };
-                    let w = Wall { a, b, bottom, base, top, t: thick, mats, openings: vec![] };
-                    let c = world.resource::<BuiltCache>();
-                    plan(&c.parts, &[], vec![Built { part: Part::Wall(w), group: None }])?
-                }
-            };
+        "wall" | "arch" => {
+            let p = wall_plan(world, &r)?;
             let (bottom, base, top) = p.add.iter().find_map(|(x, _)| match &x.part {
                 Part::Wall(w) => Some((w.bottom, w.base, w.top)),
                 _ => None,
-            }).unwrap_or((base, base, top));
+            }).unwrap_or_default();
             let (nb, ns) = sides_count(&p);
             let neighbours = p.neighbours;
             if r.dry {
                 return Ok(json!({"brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}));
             }
-            let ents = commit(world, "Стена", p)?;
+            let ents = commit(world, if r.op == "arch" { "Арка" } else { "Стена" }, p)?;
             {
                 let mut u = world.resource_mut::<BuildUi>();
                 u.last_base = Some(base);
@@ -1013,7 +1054,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" | "tower" | "ramp" | "gate" | "remove_gate" | "copy_house" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -1026,6 +1067,11 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 ("roof", _) => "Крыша",
                 ("stair", _) => "Лестница",
                 ("fence", _) => "Ограда",
+                ("tower", _) => "Башня",
+                ("ramp", _) => "Клин",
+                ("gate", _) => "Калитка",
+                ("remove_gate", _) => "Заделать калитку",
+                ("copy_house", _) => "Копия дома",
                 (_, Some("found")) => "Фундамент",
                 ("move_opening", _) => "Сдвинуть проём",
                 ("remove_opening", _) => "Заделать проём",
@@ -1052,11 +1098,37 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             if let Some(z) = found_top {
                 world.resource_mut::<BuildUi>().level = Some(z);
             }
-            if r.op == "room" {
+            if r.op == "room" || r.op == "tower" {
                 let mut u = world.resource_mut::<BuildUi>();
                 u.last_top = room_top.or(r.top).or(u.last_top);
             }
             Ok(json!({"ents": ents, "brushes": nb, "sides": ns, "parts": parts, "neighbours": neighbours}))
+        }
+        "house" => {
+            let spec = {
+                let u = world.resource::<BuildUi>();
+                house::Spec {
+                    c: r.a.ok_or("a")?,
+                    size: r.size.as_deref().and_then(|s| house::SIZES.iter().position(|x| x.0 == s)).unwrap_or(u.house_size),
+                    rooms: r.rooms.unwrap_or(u.house_rooms),
+                    turn: r.turn.unwrap_or(u.house_turn),
+                    leaf: r.leaf.unwrap_or(u.house_leaf),
+                    roof: r.kind.clone().unwrap_or_else(|| roof::SHAPES[u.roof_shape.min(roof::SHAPES.len() - 1)].0.to_string()),
+                }
+            };
+            let p = house::starter_plan(world, &spec)?;
+            let (nb, ns) = sides_count(&p);
+            if r.dry {
+                return Ok(json!({"brushes": nb, "sides": ns, "parts": p.add.len()}));
+            }
+            let top = p.add.iter().filter_map(|(b, _)| if let Part::Wall(w) = &b.part { Some((w.base, w.top)) } else { None }).next();
+            let ents = commit(world, "Дом целиком", p)?;
+            if let Some((b, t)) = top {
+                let mut u = world.resource_mut::<BuildUi>();
+                u.last_base = Some(b);
+                u.last_top = Some(t);
+            }
+            Ok(json!({"ents": ents, "brushes": nb, "sides": ns, "parts": ents.len()}))
         }
         "delete" => {
             let e = r.ent.ok_or("ent")?;
@@ -1140,6 +1212,63 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
     }
 }
 
+/// A wall, or a free-standing arch, from `r` and the card: on a plinth when it is on, else dug into the
+/// ground.
+fn wall_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
+    let a = r.a.ok_or("a")?;
+    let b = r.b.ok_or("b")?;
+    if len2(sub2(b, a)) < 8.0 {
+        return Err("стена короче 8 единиц".into());
+    }
+    let (height, thick, sink, mut mats, crenel) = {
+        let u = world.resource::<BuildUi>();
+        (r.height.unwrap_or(u.height), r.thick.unwrap_or(u.thick), r.sink.unwrap_or(u.sink), u.mats.clone(), r.crenel.unwrap_or(u.crenel_now()))
+    };
+    let pier = r.w.unwrap_or(world.resource::<BuildUi>().arch_pier);
+    if let Some(m) = r.out.clone() {
+        mats.out = m;
+    }
+    if let Some(m) = r.inn.clone() {
+        mats.inn = m;
+    }
+    if let Some(m) = r.edge.clone() {
+        mats.edge = m;
+    }
+    let base = match r.base {
+        Some(z) => z,
+        None => ground(world, a, 1e5).ok_or("no ground at a")?.round(),
+    };
+    let top = r.top.unwrap_or(base + height);
+    let upper = r.upper.unwrap_or(world.resource::<BuildUi>().level.is_some());
+    let plinth = {
+        let u = world.resource::<BuildUi>();
+        (!upper && r.plinth.unwrap_or(u.plinth)).then(|| (r.plinth_h.unwrap_or(u.plinth_h), u.stone_top.clone(), u.stone.clone()))
+    };
+    match plinth {
+        Some((ph, st, ss)) => {
+            let c = world.resource::<BuiltCache>();
+            let pl = plinth::under_wall(world, &c.parts, a, b, thick, ph, sink, &st, &ss)?;
+            let top = pl.top + (top - base);
+            let mut w = Wall { a, b, bottom: pl.top, base: pl.top, top, t: thick, mats, openings: vec![], crenel };
+            if r.op == "arch" {
+                put_arch(&mut w, pier)?;
+            }
+            let mut add = pl.add;
+            add.push(Built { part: Part::Wall(w), group: None });
+            plan(&c.parts, &pl.remove, add)
+        }
+        None => {
+            let bottom = if upper { base } else { bottom_for(world, a, b, thick, base, top, sink) };
+            let mut w = Wall { a, b, bottom, base, top, t: thick, mats, openings: vec![], crenel };
+            if r.op == "arch" {
+                put_arch(&mut w, pier)?;
+            }
+            let c = world.resource::<BuiltCache>();
+            plan(&c.parts, &[], vec![Built { part: Part::Wall(w), group: None }])
+        }
+    }
+}
+
 /// The plan of a room, floor, ceiling or wall move asked for by `r`, from the card's settings where the
 /// request leaves them out.
 fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
@@ -1153,6 +1282,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
         }
     };
     match r.op.as_str() {
+        "wall" | "arch" => wall_plan(world, r),
         "room" => {
             let a = r.a.ok_or("a")?;
             let b = r.b.ok_or("b")?;
@@ -1183,6 +1313,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 floor: r.floor.unwrap_or(u.room_floor),
                 ceiling: r.ceiling.unwrap_or(u.room_ceiling),
                 upper,
+                crenel: r.crenel.unwrap_or(u.crenel_now()),
             };
             let mut bs = room::room(&spec, &walls, &group)?;
             let sink = r.sink.unwrap_or(u.sink);
@@ -1273,7 +1404,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let h = r.h.unwrap_or(u.fence_h);
             let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
             let bottom = if u.level.is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
-            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone() };
+            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![] };
             plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
         "slab" => {
@@ -1425,9 +1556,15 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             }
             let all = walls_of(parts);
-            let groups: HashSet<Option<String>> = ws.iter().map(|i| all.get(*i).and_then(|(e, _)| parts.iter().find(|f| f.ent == *e)).and_then(|f| f.built.group.clone())).collect();
-            let group = match groups.into_iter().collect::<Vec<_>>().as_slice() {
-                [Some(g)] => g.clone(),
+            // a room next to another shares a wall of that room's group: the roof goes with the most walls
+            let mut count: HashMap<String, usize> = HashMap::new();
+            for g in ws.iter().filter_map(|i| all.get(*i).and_then(|(e, _)| parts.iter().find(|f| f.ent == *e)).and_then(|f| f.built.group.clone())) {
+                *count.entry(g).or_default() += 1;
+            }
+            let mut ranked: Vec<(String, usize)> = count.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let group = match ranked.as_slice() {
+                [(g, n), rest @ ..] if rest.first().is_none_or(|x| x.1 < *n) => g.clone(),
                 _ => room::next_group(parts),
             };
             // a roof already on the next room over a shared wall: neither overhangs the other
@@ -1479,6 +1616,90 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let mut add = vec![Built { part: Part::Roof(roof), group: Some(group) }];
             add.extend(nb.into_iter().map(|(_, b)| b));
             plan(parts, &gone, add)
+        }
+        "tower" => {
+            let c = r.a.ok_or("a")?;
+            let rr = r.w.ok_or("w")?;
+            let shape = r.kind.clone().unwrap_or_else(|| tower::TOWERS[u.tower_shape.min(tower::TOWERS.len() - 1)].0.to_string());
+            let n = tower::sides_of(&shape).ok_or_else(|| format!("{shape}: round, oct или square"))?;
+            let t = r.thick.unwrap_or(u.thick);
+            tower::check(rr, t)?;
+            let base = level_at(c)?;
+            let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
+            let upper = r.upper.unwrap_or(u.level.is_some());
+            let group = room::next_group(parts);
+            let sink = r.sink.unwrap_or(u.sink);
+            let half = rr - t / 2.0;
+            let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
+                Some(plinth::under_room(world, parts, sub2(c, [half, half]), add2(c, [half, half]), t, r.plinth_h.unwrap_or(u.plinth_h), sink, &u.stone_top, &u.stone, &group)?)
+            } else {
+                None
+            };
+            let (base, top, upper) = match &pl {
+                Some(p) => (p.top, p.top + (top - base), true),
+                None => (base, top, upper),
+            };
+            let verts = tower::ring(c, rr, t, n, -std::f64::consts::FRAC_PI_2);
+            let crenel = r.crenel.unwrap_or(u.crenel_now());
+            let mut add: Vec<Built> = Vec::new();
+            for k in 0..n {
+                let (a, b) = (verts[k], verts[(k + 1) % n]);
+                let bottom = if upper { base } else { bottom_for(world, a, b, t, base, top, sink) };
+                add.push(Built { part: Part::Wall(Wall { a, b, bottom, base, top, t, mats: u.mats.clone(), openings: vec![], crenel }), group: Some(group.clone()) });
+            }
+            let inner = tower::inside(&verts, t)?;
+            if r.floor.unwrap_or(u.tower_floor) {
+                add.push(room::slab("floor", inner.clone(), base, top, upper, &u.fm, &u.mats.edge, &u.cm, &group));
+            }
+            if r.ceiling.unwrap_or(u.tower_deck) {
+                add.push(room::slab("ceiling", inner, base, top, upper, &u.fm, &u.mats.edge, &u.cm, &group));
+            }
+            match pl {
+                Some(p) => {
+                    let mut all = p.add;
+                    all.extend(add);
+                    plan(parts, &p.remove, all)
+                }
+                None => plan(parts, &[], add),
+            }
+        }
+        "ramp" => {
+            let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
+            let base = level_at(a)?;
+            // like a stair: one started on a floor or foundation starts on its top
+            let on = parts.iter().filter_map(|f| match &f.built.part {
+                Part::Slab(s) if s.kind != "ceiling" && room::inside(&s.poly, a) && s.z1 >= base - 1.0 && s.z1 <= base + 24.0 => Some(s.z1),
+                _ => None,
+            }).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
+            let z0 = on.unwrap_or(base);
+            let w = r.w.unwrap_or(u.ramp_w);
+            let z1 = z0 + r.h.unwrap_or(u.ramp_rise);
+            let bottom = if on.is_some() || u.level.is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
+            let rp = site::Ramp { a, b, w, bottom, z0, z1, top: u.fm.clone(), side: u.mats.edge.clone() };
+            plan(parts, &[], vec![Built { part: Part::Ramp(rp), group: None }])
+        }
+        "gate" | "remove_gate" => {
+            let e = r.ent.ok_or("ent")?;
+            let f = parts.iter().find(|f| f.ent == e).ok_or("нет такой ограды")?;
+            let Part::Fence(fe) = &f.built.part else { return Err("это не ограда".into()) };
+            let mut fe = fe.clone();
+            if r.op == "gate" {
+                fe.gates.push((r.u.ok_or("u")?, r.w.unwrap_or(site::GATE_W)));
+            } else {
+                let i = r.idx.ok_or("idx")?;
+                if i >= fe.gates.len() {
+                    return Err("нет такой калитки".into());
+                }
+                fe.gates.remove(i);
+            }
+            fe.gates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            fe.check_gates()?;
+            plan(parts, &[e], vec![Built { part: Part::Fence(fe), group: f.built.group.clone() }])
+        }
+        "copy_house" => {
+            let e = r.ent.ok_or("ent")?;
+            let ents = house::house_of(parts, e);
+            house::copy_plan(world, &ents, r.a.ok_or("a")?, r.turn.unwrap_or(0))
         }
         other => Err(format!("no plan for {other}")),
     }
@@ -1664,13 +1885,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     if !world.contains_resource::<crate::brushes::Brushes>() {
         return;
     }
-    let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
-    if path != world.resource::<BuildUi>().preset_for {
-        let widows = path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy().to_lowercase().contains("widowsfield"));
-        let mut u = world.resource_mut::<BuildUi>();
-        u.preset_for = path;
-        default_materials(&mut u, widows);
-    }
+    presets(world);
     refresh(world);
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
@@ -1747,7 +1962,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
             }
         }
     }
-    let chain = if matches!(kind, Kind::Wall | Kind::Stairs | Kind::Fence) { draw.as_ref() } else { None };
+    let chain = if matches!(kind, Kind::Wall | Kind::Stairs | Kind::Fence | Kind::Ramp | Kind::Arch) { draw.as_ref() } else { None };
     let sn = hit.map(|(p, _)| snap(&walls, p, ctrl || !use_grid, chain, grid, reach));
     {
         let mut u = world.resource_mut::<BuildUi>();
@@ -1778,14 +1993,26 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         grid,
         free: ctrl || !use_grid,
     };
-    if kind == Kind::Wall {
+    if world.resource::<BuildUi>().copy.is_some() {
+        world.resource_mut::<GhostLines>().handles.clear();
+        copy_frame(world, f, typing);
+    } else if kind == Kind::Wall {
         world.resource_mut::<GhostLines>().handles.clear();
         wall_frame(world, f, draw);
     } else if kind == Kind::Opening {
         opening_frame(world, f);
     } else if kind == Kind::Roof {
         roof_frame(world, f, typing);
-    } else if matches!(kind, Kind::Stairs | Kind::Fence) {
+    } else if kind == Kind::House {
+        world.resource_mut::<GhostLines>().handles.clear();
+        house_frame(world, f, typing);
+    } else if kind == Kind::Tower {
+        world.resource_mut::<GhostLines>().handles.clear();
+        tower_frame(world, f, draw);
+    } else if kind == Kind::Fence && world.resource::<BuildUi>().fence_gate {
+        world.resource_mut::<GhostLines>().handles.clear();
+        gate_frame(world, f);
+    } else if matches!(kind, Kind::Stairs | Kind::Fence | Kind::Ramp | Kind::Arch) {
         world.resource_mut::<GhostLines>().handles.clear();
         line_frame(world, f, kind, draw);
     } else if kind == Kind::Edit {
@@ -1804,6 +2031,24 @@ pub const OPENINGS: [(&str, &str, f64, f64, f64, bool); 4] = [
     ("arch", "Арка", 64.0, 120.0, 0.0, true),
     ("gate", "Ворота", 128.0, 128.0, 0.0, true),
 ];
+
+/// Stone over the crown of a free-standing arch.
+pub const ARCH_KEY: f64 = 16.0;
+
+/// A free-standing arch: the wall becomes two piers `pier` wide with a round-topped opening between.
+fn put_arch(w: &mut Wall, pier: f64) -> Result<(), String> {
+    let l = w.len();
+    let span = l - 2.0 * pier;
+    if span < 32.0 {
+        return Err("арка узкая: между опорами меньше 32 единиц — тяните шире".into());
+    }
+    let h = w.top - w.base - ARCH_KEY;
+    if h < 24.0 {
+        return Err("арке нужна высота хотя бы 40 единиц".into());
+    }
+    w.openings = vec![geom::Opening { kind: "arch".into(), at: l / 2.0, w: span, z0: 0.0, h, arch: true, leaf: false }];
+    Ok(())
+}
 
 /// The built wall under the cursor: the nearest wall whose centre plane the ray crosses inside the wall,
 /// openings included, as (entity, wall, distance along it from a, height). A wall with all its brushes
@@ -2269,20 +2514,29 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
     }
 }
 
-/// Stairs and fences: press and drag, or two clicks, from one end to the other.
+/// Stairs, fences, wedges and arches: press and drag, or two clicks, from one end to the other. A fence
+/// carries on from where the last one ended, so a yard is a chain of clicks closed on its first post.
 fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
     let sn = f.sn;
-    let stairs = kind == Kind::Stairs;
-    let op = if stairs { "stair" } else { "fence" };
+    let op = match kind {
+        Kind::Stairs => "stair",
+        Kind::Ramp => "ramp",
+        Kind::Arch => "arch",
+        _ => "fence",
+    };
     let pending = match (&draw, sn) {
-        (Some(d), Some(s)) if len2(sub2(s.p, d.start)) >= 8.0 => Some(HouseReq { op: op.into(), a: Some(d.start), b: Some(s.p), base: Some(d.base), ..Default::default() }),
+        (Some(d), Some(s)) if len2(sub2(s.p, d.start)) >= 8.0 => {
+            // a fence round a yard follows the ground from post to post
+            let base = (op != "fence").then_some(d.base);
+            Some(HouseReq { op: op.into(), a: Some(d.start), b: Some(s.p), base, top: (op == "arch").then_some(d.top), upper: (op == "arch").then_some(d.upper), ..Default::default() })
+        }
         _ => None,
     };
     let key = {
         let u = world.resource::<BuildUi>();
         format!(
-            "{op}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}",
-            pending.as_ref().map(|p| (p.a, p.b, p.base)),
+            "{op}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}",
+            pending.as_ref().map(|p| (p.a, p.b, p.base, p.top)),
             u.level,
             u.rise,
             u.stair_w,
@@ -2291,6 +2545,12 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             u.sink,
             u.fm,
             u.mats,
+            u.ramp_rise,
+            u.ramp_w,
+            u.arch_pier,
+            u.thick,
+            u.crenel_now(),
+            u.plinth,
             world.resource::<BuiltCache>().rev
         )
     };
@@ -2313,23 +2573,190 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = pending.as_ref().and_then(|p| {
             let l = len2(sub2(p.b?, p.a?));
-            Some(if stairs {
-                let n = ((u.rise / site::RISER).ceil() as usize).max(1);
-                format!("{n} ступ. по {} · проступь {} · длина {}", fmt_len(u.rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
-            } else {
-                format!("длина {}", fmt_len(l))
+            Some(match kind {
+                Kind::Stairs => {
+                    let n = ((u.rise / site::RISER).ceil() as usize).max(1);
+                    format!("{n} ступ. по {} · проступь {} · длина {}", fmt_len(u.rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
+                }
+                Kind::Ramp => {
+                    let deg = u.ramp_rise.atan2(l).to_degrees();
+                    let warn = if deg > site::WALK_SLOPE_DEG { " — круче 45°, игрок съедет" } else { "" };
+                    format!("длина {} · подъём {} · уклон {deg:.0}°{warn}", fmt_len(l), fmt_len(u.ramp_rise))
+                }
+                Kind::Arch => format!("ширина {} · проход {}", fmt_len(l), fmt_len((l - 2.0 * u.arch_pier).max(0.0))),
+                _ => format!("длина {}", fmt_len(l)),
             })
         });
         u.hint = match &draw {
             Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена".into(),
+            Some(d) if kind == Kind::Fence && d.segs > 0 => "щелчок — следующий столб · щелчок по первому — замкнуть · Enter или Esc — хватит".into(),
             Some(_) => "щелчок — второй конец · Esc — отмена".into(),
-            None if stairs => format!(
-                "тяните от низа к верху — лестница на {} · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
-                fmt_len(u.rise),
-                site::RISER,
-                site::ENGINE_STEP
-            ),
-            None => "тяните по земле — ограда · Esc — выйти".into(),
+            None => match kind {
+                Kind::Stairs => format!(
+                    "тяните от низа к верху — лестница на {} · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
+                    fmt_len(u.rise),
+                    site::RISER,
+                    site::ENGINE_STEP
+                ),
+                Kind::Ramp => "тяните от низа к верху — клин: пандус, откос, подпорка · Esc — выйти".into(),
+                Kind::Arch => "тяните поперёк прохода — арка на двух опорах · Esc — выйти".into(),
+                _ => "тяните по земле — ограда; щелчками — ограда вокруг двора · Esc — выйти".into(),
+            },
+        };
+    }
+    if f.left_down {
+        if let (Some(s), Some((px, _))) = (sn, f.ray) {
+            let (base, top, upper) = start_level(world, &f, &s);
+            let mut u = world.resource_mut::<BuildUi>();
+            match u.draw.as_mut() {
+                Some(d) => d.press = Some(px),
+                None => u.draw = Some(Draw { start: s.p, first: s.p, base, top, upper, press: Some(px), press_at: None, segs: 0 }),
+            }
+        }
+    }
+    if f.left_up {
+        let Some(mut d) = world.resource::<BuildUi>().draw.clone() else { return };
+        let Some(press) = d.press.take() else { return };
+        let moved = f.ray.is_some_and(|r| r.0.distance(press) >= 5.0);
+        let blocked = world.resource::<BuildUi>().error.is_some();
+        match pending {
+            Some(p) if !blocked && (moved || d.segs >= 1) => {
+                let end = p.b;
+                world.resource_mut::<Actions>().push(Action::House(p));
+                // a fence goes on from its end until it closes on its first post
+                let next = match (kind, end) {
+                    (Kind::Fence, Some(b)) if len2(sub2(b, d.first)) >= geom::JOIN_EPS => Some(Draw { start: b, segs: d.segs.max(1) + 1, press: None, ..d }),
+                    _ => None,
+                };
+                world.resource_mut::<BuildUi>().draw = next;
+            }
+            _ => {
+                if !moved {
+                    d.segs = d.segs.max(1);
+                }
+                world.resource_mut::<BuildUi>().draw = Some(d);
+            }
+        }
+    }
+}
+
+/// «Калитка» on the fence card: a click on a built fence puts a gate there, a click on a gate fills it.
+fn gate_frame(world: &mut World, f: Frame) {
+    // the cursor ray at the fence's mid height: the ground behind a fence seen from above lies well past it
+    let ray = f.ray.map(|(_, r)| {
+        let o = to_source(r.origin);
+        let e = to_source(r.origin + *r.direction);
+        ([o[0] as f64, o[1] as f64, o[2] as f64], [(e[0] - o[0]) as f64, (e[1] - o[1]) as f64, (e[2] - o[2]) as f64])
+    });
+    let at_z = |z: f64| -> Option<V2> {
+        let (o, d) = ray?;
+        let t = (z - o[2]) / d[2];
+        (d[2].abs() > 1e-6 && t > 0.0).then(|| [o[0] + d[0] * t, o[1] + d[1] * t])
+    };
+    let hit: Option<(u64, site::Fence, f64)> = {
+        world
+            .resource::<BuiltCache>()
+            .parts
+            .iter()
+            .filter_map(|x| match &x.built.part {
+                Part::Fence(fe) => {
+                    let p = at_z(fe.base + fe.h / 2.0).or(f.raw)?;
+                    let (dd, t) = seg_dist(p, fe.a, fe.b);
+                    (dd < 24.0).then(|| (dd, x.ent, fe.clone(), t * len2(sub2(fe.b, fe.a))))
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| (x.1, x.2, x.3))
+    };
+    let grid = if f.free { 1.0 } else { (f.grid / 2.0).max(1.0) };
+    let req = hit.as_ref().map(|(e, fe, u)| match fe.gates.iter().position(|(at, w)| (u - at).abs() <= w / 2.0) {
+        Some(i) => HouseReq { op: "remove_gate".into(), ent: Some(*e), idx: Some(i), ..Default::default() },
+        None => HouseReq { op: "gate".into(), ent: Some(*e), u: Some((u / grid).round() * grid), ..Default::default() },
+    });
+    let key = format!("gate|{:?}|{}", req.as_ref().map(|r| (r.op.clone(), r.ent, r.u, r.idx)), world.resource::<BuiltCache>().rev);
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        match &req {
+            Some(r) => match op_plan(world, r) {
+                Ok(p) => show_ghost_lines(world, &p),
+                Err(e) => {
+                    clear_ghost(world);
+                    error = Some(e);
+                }
+            },
+            None => clear_ghost(world),
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = None;
+        u.hint = match &req {
+            Some(r) if r.op == "gate" => "щелчок — калитка здесь · Ctrl — без сетки".into(),
+            Some(_) => "щелчок — заделать калитку".into(),
+            None => "наведите на ограду — калитка в ней · выключите «Калитку», чтобы ставить ограду".into(),
+        };
+    }
+    if f.left_up && !f.over_ui && world.resource::<BuildUi>().error.is_none() {
+        if let Some(r) = req {
+            world.resource_mut::<Actions>().push(Action::House(r));
+        }
+    }
+}
+
+/// «Башня»: press on the centre and drag out the radius, or two clicks.
+fn tower_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
+    let sn = f.sn;
+    let pending = match (&draw, sn) {
+        (Some(d), Some(s)) => {
+            let raw = len2(sub2(s.p, d.start));
+            let step = if f.free { 1.0 } else { f.grid.max(1.0) };
+            let r = (raw / step).round() * step;
+            (r >= 16.0).then(|| HouseReq { op: "tower".into(), a: Some(d.start), w: Some(r), base: Some(d.base), upper: Some(d.upper), ..Default::default() })
+        }
+        _ => None,
+    };
+    let key = {
+        let u = world.resource::<BuildUi>();
+        format!(
+            "tower|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}",
+            pending.as_ref().map(|p| (p.a, p.w, p.base)),
+            u.tower_shape,
+            u.height,
+            u.thick,
+            u.crenel_now(),
+            u.tower_floor,
+            u.tower_deck,
+            u.mats,
+            u.plinth,
+            u.sink,
+            world.resource::<BuiltCache>().rev
+        )
+    };
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        match &pending {
+            Some(r) => match op_plan(world, r) {
+                Ok(p) => show_ghost(world, &p),
+                Err(e) => {
+                    clear_ghost(world);
+                    error = Some(e);
+                }
+            },
+            None => clear_ghost(world),
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = pending.as_ref().and_then(|p| p.w).map(|r| format!("радиус {} · поперёк {}", fmt_len(r), fmt_len(2.0 * r)));
+        u.hint = match &draw {
+            Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена".into(),
+            Some(_) => "щелчок — край башни · Esc — отмена".into(),
+            None => "нажмите в середине и тяните к краю — башня · Esc — выйти".into(),
         };
     }
     if f.left_down {
@@ -2350,7 +2777,10 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         match pending {
             Some(p) if !blocked && (moved || d.segs == 1) => {
                 world.resource_mut::<Actions>().push(Action::House(p));
-                world.resource_mut::<BuildUi>().draw = None;
+                let mut u = world.resource_mut::<BuildUi>();
+                u.last_base = Some(d.base);
+                u.last_top = Some(d.top);
+                u.draw = None;
             }
             _ => {
                 if !moved {
@@ -2362,7 +2792,114 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
     }
 }
 
+/// Where a house put down by the cursor stands: its middle on the grid.
+fn house_spot(f: &Frame) -> Option<V2> {
+    let s = f.sn?;
+    let g = if f.free { 1.0 } else { f.grid.max(8.0) };
+    Some([(s.p[0] / g).round() * g, (s.p[1] / g).round() * g])
+}
 
+/// «Дом целиком»: the house follows the cursor as a ghost, R turns it, a click puts it down.
+fn house_frame(world: &mut World, f: Frame, typing: bool) {
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    if !typing && keys.just_pressed(KeyCode::KeyR) {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.house_turn = (u.house_turn + 1) % 4;
+    }
+    let at = house_spot(&f);
+    let req = at.map(|c| HouseReq { op: "house".into(), a: Some(c), ..Default::default() });
+    let key = {
+        let u = world.resource::<BuildUi>();
+        format!(
+            "house|{at:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{:?}|{}",
+            u.house_size,
+            u.house_rooms,
+            u.house_turn,
+            u.house_leaf,
+            u.roof_shape,
+            u.height,
+            u.thick,
+            u.mats,
+            u.plinth,
+            u.pitch,
+            u.over,
+            u.level,
+            world.resource::<BuiltCache>().rev
+        )
+    };
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let spec = req.as_ref().map(|r| {
+            let u = world.resource::<BuildUi>();
+            house::Spec { c: r.a.unwrap_or_default(), size: u.house_size, rooms: u.house_rooms, turn: u.house_turn, leaf: u.house_leaf, roof: roof::SHAPES[u.roof_shape.min(roof::SHAPES.len() - 1)].0.to_string() }
+        });
+        let mut error = None;
+        match spec {
+            Some(s) => match house::starter_plan(world, &s) {
+                Ok(p) => show_ghost(world, &p),
+                Err(e) => {
+                    clear_ghost(world);
+                    error = Some(e);
+                }
+            },
+            None => clear_ghost(world),
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        let (_, name, l, d) = house::SIZES[u.house_size.min(house::SIZES.len() - 1)];
+        u.readout = at.map(|_| format!("{name} · {} × {} м", format!("{:.1}", l / UNITS_PER_M).replace('.', ","), format!("{:.1}", d / UNITS_PER_M).replace('.', ",")));
+        u.hint = "щелчок — поставить дом · R — повернуть дверью в другую сторону · Esc — выйти".into();
+    }
+    if f.left_up && !f.over_ui && world.resource::<BuildUi>().error.is_none() {
+        if let Some(r) = req {
+            world.resource_mut::<Actions>().push(Action::House(r));
+        }
+    }
+}
+
+/// A copy of a whole house follows the cursor; R turns it by a quarter, a click puts it down.
+fn copy_frame(world: &mut World, f: Frame, typing: bool) {
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    if !typing && keys.just_pressed(KeyCode::KeyR) {
+        if let Some(c) = world.resource_mut::<BuildUi>().copy.as_mut() {
+            c.1 = (c.1 + 1) % 4;
+        }
+    }
+    let Some((ents, turn)) = world.resource::<BuildUi>().copy.clone() else { return };
+    let src = ents.first().copied();
+    let at = house_spot(&f);
+    let key = format!("copy|{ents:?}|{turn}|{at:?}|{}", world.resource::<BuiltCache>().rev);
+    if key != world.resource::<BuildUi>().ghost_key {
+        world.resource_mut::<BuildUi>().ghost_key = key;
+        let mut error = None;
+        match at {
+            Some(c) => match house::copy_plan(world, &ents, c, turn) {
+                Ok(p) => show_ghost(world, &p),
+                Err(e) => {
+                    clear_ghost(world);
+                    error = Some(e);
+                }
+            },
+            None => clear_ghost(world),
+        }
+        world.resource_mut::<BuildUi>().error = error;
+    }
+    {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.readout = Some(format!("копия дома · поворот {}°", turn * 90));
+        u.hint = "щелчок — поставить копию · R — повернуть на 90° · Esc — отмена".into();
+    }
+    if f.left_up && !f.over_ui && world.resource::<BuildUi>().error.is_none() {
+        if let (Some(c), Some(e)) = (at, src) {
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "copy_house".into(), ent: Some(e), a: Some(c), turn: Some(turn), ..Default::default() }));
+            let mut u = world.resource_mut::<BuildUi>();
+            u.copy = None;
+            u.ghost_key.clear();
+        }
+    }
+}
 /// Base and top of what a press starts: the working level, the wall snapped to, or the ground.
 fn start_level(world: &World, f: &Frame, s: &Snap) -> (f64, f64, bool) {
     let height = world.resource::<BuildUi>().height;
@@ -2386,18 +2923,18 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
         (Some(d), Some(s)) if len2(sub2(s.p, d.start)) >= 8.0 => Some((d.start, s.p, d.base, d.top, d.upper)),
         _ => None,
     };
-    let (thick, sink, mats) = {
+    let (thick, sink, mats, crenel) = {
         let u = world.resource::<BuildUi>();
-        (u.thick, u.sink, u.mats.clone())
+        (u.thick, u.sink, u.mats.clone(), u.crenel_now())
     };
-    let key = format!("{pending:?}|{thick}|{sink}|{mats:?}|{}", world.resource::<BuiltCache>().rev);
+    let key = format!("{pending:?}|{thick}|{sink}|{mats:?}|{crenel}|{}", world.resource::<BuiltCache>().rev);
     if key != world.resource::<BuildUi>().ghost_key {
         world.resource_mut::<BuildUi>().ghost_key = key;
         let mut error = None;
         match pending {
             Some((a, b, base, top, upper)) => {
                 let bottom = if upper { base } else { bottom_for(world, a, b, thick, base, top, sink) };
-                let w = Wall { a, b, bottom, base, top, t: thick, mats: mats.clone(), openings: vec![] };
+                let w = Wall { a, b, bottom, base, top, t: thick, mats: mats.clone(), openings: vec![], crenel };
                 match plan(&world.resource::<BuiltCache>().parts, &[], vec![Built { part: Part::Wall(w), group: None }]) {
                     Ok(p) => show_ghost(world, &p),
                     Err(e) => {
@@ -2606,7 +3143,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
     };
     let key = {
         let u = world.resource::<BuildUi>();
-        format!("{kind:?}|{key_p}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}", u.height, u.thick, u.sink, u.mats, u.fm, u.cm, u.room_floor, u.room_ceiling, world.resource::<BuiltCache>().rev)
+        format!("{kind:?}|{key_p}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}", u.height, u.thick, u.sink, u.mats, u.fm, u.cm, u.room_floor, u.room_ceiling, u.crenel_now(), world.resource::<BuiltCache>().rev)
     };
     if key != world.resource::<BuildUi>().ghost_key {
         world.resource_mut::<BuildUi>().ghost_key = key;

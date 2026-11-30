@@ -286,7 +286,7 @@ fn row_handles(
     let Ok(ctx) = ctxs.ctx_mut() else { return };
     let Some(ui) = ui else { return };
     let Ok((cam, gt)) = cams.single() else { return };
-    let tool_ok = matches!(ui.tool, crate::ui::Tool::Select | crate::ui::Tool::Move);
+    let tool_ok = matches!(ui.tool, crate::ui::Tool::Select | crate::ui::Tool::Move) && crate::ui::kitbar::building();
     let Some((id, centre, dir, len, lo, hi)) = piece(&ents, &sel).filter(|_| tool_ok && !ui.carrying()) else {
         *pull = None;
         return;

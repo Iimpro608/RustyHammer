@@ -85,9 +85,11 @@ try:
     a = np.asarray(Image.open(ed.shot('sky_up')).convert('RGB')).astype(float)
     a = a[int(v[1]):int(v[3]), int(v[0]):int(v[2])]
     h, w, _ = a.shape
-    a = a[int(h * 0.05):int(h * 0.25), int(w * 0.3):int(w * 0.7)]
+    # the lower part of the view: the light bar and the startup notice lie over the top at 1.5
+    a = a[int(h * 0.65):int(h * 0.95), int(w * 0.1):int(w * 0.6)]
     m, sd = a.mean((0, 1)), a[..., 2].std()
-    check(m[2] >= 20 and sd >= 1.5, f'the sky overhead is the sky with clouds, not black: mean {m.round(1).tolist()}, spread {sd:.1f}')
+    # the flat night preview dims the 2D sky: with the clouds blue is near 19 here, covered near 3-8
+    check(m[2] >= 12 and sd >= 1.5, f'the sky overhead is the sky with clouds, not black: mean {m.round(1).tolist()}, spread {sd:.1f}')
 
     # preset tile
     ed.click('world:preset:storm', frames=10)

@@ -141,7 +141,17 @@ step_done(8, 'second roof')
 e.shot('lesson_roofs')
 click('tool:Лестница')
 drag(px([-176, -300, Z]), px([-176, -175, Z]))
-step_done(9, 'a stair')
+# the card's rises (48, 96, a floor) do not match a ground-floor sill: a hand-drawn stair runs past the door,
+# the step must not count it and must say why, and «Показать» must give one that leads in
+e.settle(30)
+ls = lesson() or {}
+if ls.get('step') == 9:
+    e.check(wait_mark('lesson:why', tries=10) is not None, 'a stair past the door: the card says why')
+    e.shot('lesson_stair_why')
+    e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=10)
+    click('lesson:show', frames=20)
+    NOTES.append('the stair by hand cannot reach a ground-floor sill (rise chips 48/96/floor): «Показать» used')
+step_done(9, 'a stair to the door')
 if not rects().get('tool:Ограда'):
     click('group:more:build', frames=6)
 click('tool:Ограда')
@@ -213,6 +223,47 @@ e.inp({'move': a}, {'wait': 3}, {'press': 'left'}, *[{'move': [a[0] + (b[0] - a[
 step_done(16, 'trees behind the house')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
 e.shot('lesson_foliage')
+
+
+def ground(x, y):
+    h = e.call(cmd='raycast', ground=True, **{'from': [x, y, 30000], 'dir': [0, 0, -1]}) or {}
+    return h['point'][2] if h.get('hit') else None
+
+
+# the result, not the clicks: every part's foot on the ground under it, roofs on wall tops, things not hanging
+parts = (e.call(cmd='house', op='info') or {}).get('parts', [])
+walls = [p for p in parts if p.get('kind') == 'wall']
+for p in parts:
+    k = p.get('kind')
+    if k in ('wall', 'fence', 'stair'):
+        a, b = p['a'], p['b']
+        foot = p['bottom'] if k == 'wall' else p['z'][0]
+        pts = [a] if k == 'stair' else [a, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], b]
+        gs = [g for g in (ground(*q) for q in pts) if g is not None]
+        low = min(gs) if gs else None
+        e.check(low is not None and low - 128 <= foot <= low + 40, f'{k} {p.get("ent")} stands on the ground (foot {foot:.0f}, ground {low})')
+        if k == 'stair':
+            sills = [(w['a'][0] + (w['b'][0] - w['a'][0]) * o['at'] / max(1e-6, ((w['b'][0] - w['a'][0]) ** 2 + (w['b'][1] - w['a'][1]) ** 2) ** 0.5),
+                      w['a'][1] + (w['b'][1] - w['a'][1]) * o['at'] / max(1e-6, ((w['b'][0] - w['a'][0]) ** 2 + (w['b'][1] - w['a'][1]) ** 2) ** 0.5),
+                      w['base'] + o['z0']) for w in parts if w.get('kind') == 'wall' for o in w.get('ops', []) if o.get('kind') == 'door']
+            top = p['z'][2]
+            e.check(any(((b[0] - s[0]) ** 2 + (b[1] - s[1]) ** 2) ** 0.5 < 72 and abs(top - s[2]) <= 16 for s in sills),
+                    f'stair {p.get("ent")} leads to a door sill (top {top:.0f}, sills {[round(s[2]) for s in sills]})')
+    elif k == 'roof':
+        e.check(any(abs(w['top'] - p['z']) < 2 for w in walls), f'roof {p.get("ent")} sits on wall tops (z {p["z"]:.0f}, tops {sorted({round(w["top"]) for w in walls})})')
+for kind, n in (('door', 1), ('window', 2)):
+    c = sum(1 for w in walls for o in w.get('ops', []) if o.get('kind') == kind)
+    e.check(c >= n, f'{n} {kind} in the walls ({c})')
+st = e.call(cmd='list', limit=500) or {}
+for t in st.get('entities', st.get('items', [])):
+    m, o = (t.get('model') or '').lower(), t.get('origin')
+    if o and any(w in m for w in ('oildrum', 'barrel', 'table')):
+        g = ground(o[0], o[1])
+        e.check(g is not None and abs(o[2] - g) < 24, f'{m.rsplit("/", 1)[-1]} on the ground (z {o[2]:.0f}, ground {g})')
+# a low look from the yard at the horizon, where a floating house shows at once
+e.call(cmd='camera', pos=[-60, -1400, 70], ang=[2, 90])
+e.settle(20)
+e.shot('lesson_side_low')
 e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=10)
 step_done(17, 'saved', wait=80)
 click('tool:Собрать', frames=10)

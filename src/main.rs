@@ -676,6 +676,7 @@ impl Loader {
 /// Starts loading another file (or the same one again); the current map stays on screen until it is ready.
 /// Another file than the one open is a fresh start: its own camera place and autosave.
 pub fn start_reload(world: &mut World, vmf: PathBuf) {
+    actions::drop_picture(world);
     let (content, vfs) = app::project::prepare(world, &vmf);
     let first = !world.get_resource::<editor::Editor>().is_some_and(|e| app::recent::same_path(&e.doc.path, &vmf));
     if first {

@@ -468,24 +468,34 @@ fn entry_now(world: &mut World, path: &Path, mode: MapMode) -> recent::Entry {
 }
 
 /// A small picture of the current view for the start screen.
+/// Taken beside the command queue, except when closing: then it has to come before the map goes.
 fn queue_thumb(world: &mut World, path: &Path) {
+    if let Some(shot) = thumb_shot(world, path) {
+        world.resource_mut::<Actions>().picture(shot);
+    }
+}
+
+fn thumb_shot(world: &mut World, path: &Path) -> Option<Action> {
     if world.resource::<crate::Cli>().offscreen && world.resource::<crate::Cli>().control_port.is_none() {
-        return;
+        return None;
     }
     let f = recent::thumb_file(path);
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    world.resource_mut::<Actions>().push_quiet(Action::Shot { path: f, pos: None, ang: None, width: Some(960), height: Some(540) });
+    Some(Action::Shot { path: f, pos: None, ang: None, width: Some(960), height: Some(540) })
 }
 
 /// The last view goes into the recent list as a picture, then the map closes.
 fn close_after_shot(world: &mut World) -> AppOut {
     let path = world.get_resource::<Editor>().map(|e| e.doc.path.clone());
     let shot_done = std::mem::take(&mut world.resource_mut::<Session>().closing_shot);
-    if let Some(p) = path.filter(|_| !shot_done && crate::actions::main_cam_pub(world).is_some()) {
+    // a map closed before its scene warmed up keeps the picture from its last save
+    let warm = world.resource::<crate::Loaded>().at.is_some_and(|a| a.elapsed() >= world.resource::<Actions>().warmup);
+    let shot = path.filter(|_| !shot_done && warm && crate::actions::main_cam_pub(world).is_some()).and_then(|p| thumb_shot(world, &p));
+    if let Some(shot) = shot {
         world.resource_mut::<Session>().closing_shot = true;
-        queue_thumb(world, &p);
+        world.resource_mut::<Actions>().push_quiet(shot);
         world.resource_mut::<Actions>().push(Action::App(AppReq::Close { force: true }));
         return AppOut::Done(Ok(json!({"closing": true})));
     }
@@ -495,6 +505,7 @@ fn close_after_shot(world: &mut World) -> AppOut {
 
 /// Back to the start screen: the map's things leave the scene and the editor forgets the document.
 pub fn close_map(world: &mut World) {
+    crate::actions::drop_picture(world);
     project::closed(world);
     if let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
         if let Some(view) = camera_view(world) {

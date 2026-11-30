@@ -6,7 +6,7 @@ mod browser;
 pub(crate) mod build;
 pub(crate) mod buildset;
 mod bounds;
-mod starter;
+pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod card;
@@ -2531,6 +2531,7 @@ fn ui_system(
     if let (Ok((cam, gt)), Some(ed)) = (cam_q.single(), ed.as_ref()) {
         overlay::draw_markers(&ctx, u, view_rect, cam, gt, ed, &ents, &view, &sel, &settings, lib.as_deref());
         hidden_ui::ghosts(&ctx, u, view_rect, cam, gt, &ents, &view, hide_steps);
+        foreign::outlines(&ctx, u, view_rect, cam, gt, &view);
         if u.tool == Tool::Measure {
             if let Some(a) = u.measure.0 {
                 if let Some(b) = u.measure.1.or(u.hit.map(|h| h.0)) {

@@ -349,12 +349,45 @@ fn area_box(world: &mut World, req: &CompileReq) -> Result<([f32; 6], [f32; 3]),
             return Err("ничего не выбрано — область строится вокруг выбранного".into());
         }
         let pad = 512.0;
-        let b = [lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad * 2.0];
-        let spawn = req.spawn.or(cam).unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2] + 64.0]);
+        let mut b = [lo[0] - pad, lo[1] - pad, lo[2] - pad, hi[0] + pad, hi[1] + pad, hi[2] + pad * 2.0];
+        let spawn = match req.spawn {
+            Some(s) => s,
+            None => {
+                let s = spawn_on_ground(world, cam.unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, hi[2] + 64.0]), &b);
+                b[2] = b[2].min(s[2] - 256.0);
+                s
+            }
+        };
         return Ok((b, spawn));
     }
     let c = cam.ok_or("нет камеры")?;
-    Ok(([c[0] - r, c[1] - r, c[2] - r * 0.6, c[0] + r, c[1] + r, c[2] + r * 0.6], req.spawn.unwrap_or(c)))
+    let mut b = [c[0] - r, c[1] - r, c[2] - r * 0.6, c[0] + r, c[1] + r, c[2] + r * 0.6];
+    let spawn = match req.spawn {
+        Some(s) => s,
+        None => {
+            let s = spawn_on_ground(world, c, &b);
+            // a camera high over the ground: the box reaches down to the floor the player stands on
+            b[2] = b[2].min(s[2] - 256.0);
+            s
+        }
+    };
+    Ok((b, spawn))
+}
+
+/// Above this, the spawn's feet are on the surface; Hammer's own info_player_start sits the same way.
+const SPAWN_LIFT: f32 = 8.0;
+
+/// The surface straight under `p` (Source units), else under the middle of the box from its top; `p` when the
+/// box has nothing to stand on.
+fn spawn_on_ground(world: &World, p: [f32; 3], b: &[f32; 6]) -> [f32; 3] {
+    let skip = std::collections::HashSet::new();
+    let inside = p[0] > b[0] && p[0] < b[3] && p[1] > b[1] && p[1] < b[4] && p[2] < b[5];
+    let from = if inside { p } else { [(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, b[5]] };
+    let o = crate::scene::to_bevy32(from);
+    match crate::ground::surface_at(world, o[0], o[2], o[1], 64.0, &skip) {
+        Some(g) => [from[0], from[1], g.y + SPAWN_LIFT],
+        None => p,
+    }
 }
 
 fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {

@@ -17,6 +17,7 @@ def env(extra=None):
         'WF_EDIT_BASE': W + '/base', 'WF_AUTOSAVE_DIR': W + '/autosave', 'WF_EDIT_DIR': W + '/edit', 'WF_OUT_DIR': W + '/out',
         'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
         'LOCALAPPDATA': W + '/lad', 'WF_MAPS_DIR': MAPS, 'PYTHONIOENCODING': 'utf-8',
+        'WF_TOOLSPP': 'C:/Users/user/Desktop/gmod-server/tools/map-editor/toolsplusplus/tools++_windows',
     })
     if extra:
         e.update(extra)
@@ -171,6 +172,21 @@ class Ed:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(60)
+
+
+def ground_alphas(path):
+    """{material: set of blend alphas} over the displacement sides of a saved VMF."""
+    import re
+    out = {}
+    t = open(path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+    for block in t.split('\t\tside\n')[1:]:
+        if 'dispinfo' not in block:
+            continue
+        mat = re.search(r'"material" "([^"]+)"', block).group(1).upper()
+        al = re.search(r'alphas\s*\{(.*?)\}', block, re.S)
+        if al:
+            out.setdefault(mat, set()).update(round(float(v)) for row in re.findall(r'"row\d+" "([^"]*)"', al.group(1)) for v in row.split())
+    return out
 
 
 FAILS = []

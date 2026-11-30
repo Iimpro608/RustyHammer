@@ -33,9 +33,14 @@ def install_copy(src=BUILT):
 
 
 class Ed:
-    def __init__(self, tag, extra_env=None, args=(), fresh_exe=True):
+    def __init__(self, tag, extra_env=None, args=(), fresh_exe=True, keep_autosave=False):
         if fresh_exe:
             install_copy()
+        # an autosave left by an earlier run opens the recovery window over the map and takes the clicks
+        if not keep_autosave and os.path.isdir(W + '/autosave'):
+            for f in os.listdir(W + '/autosave'):
+                if f.endswith('.autosave.vmf'):
+                    os.remove(W + '/autosave/' + f)
         self.tag = tag
         log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
         self.proc = subprocess.Popen([EXE, '--control', str(PORT), '--hidden', *args], env=env(extra_env), stdout=log[0], stderr=log[1])
@@ -107,6 +112,23 @@ class Ed:
 
     def key(self, k, frames=4):
         self.inp({'key': k}, frames=frames)
+
+    def window(self):
+        """Window size in logical pixels. Not from the ui rects: a clipped scroll area reports rects below the window."""
+        if not hasattr(self, '_win'):
+            import struct
+            p = f'{SHOTS}/{self.tag}__size.png'
+            self.call(cmd='window_shot', path=p)
+            with open(p, 'rb') as f:
+                w, h = struct.unpack('>II', f.read(24)[16:24])
+            os.remove(p)
+            k = float(os.environ.get('TER_SCALE') or 1)
+            self._win = (w / k, h / k)
+        return self._win
+
+    def centre(self):
+        w, h = self.window()
+        return w / 2, h / 2
 
     def shot(self, name):
         p = f'{SHOTS}/{self.tag}_{name}.png'

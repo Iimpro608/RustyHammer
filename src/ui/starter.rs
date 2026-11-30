@@ -160,7 +160,10 @@ pub fn system(
         Some("terrain") => u.extra.cmds.push(Cmd::ToolTerrain),
         Some("water") => u.extra.cmds.push(Cmd::WaterCreate),
         Some("forest") => u.extra.cmds.push(Cmd::ToolFoliage),
-        Some("house") => u.extra.cmds.push(Cmd::BuildRoom),
+        Some("house") => {
+            u.tg.mode_req = Some("room");
+            u.extra.cmds.push(Cmd::ToolBuild);
+        }
         // the tiles are hidden while «Мир» is open, so this always opens it
         Some("sky") => u.extra.cmds.push(Cmd::WorldPanel),
         _ => {}

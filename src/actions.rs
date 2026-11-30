@@ -189,6 +189,17 @@ pub enum Action {
         #[serde(default)]
         offset: Option<[f32; 3]>,
     },
+    /// Copies of the things set where the items say (Source), as one undo step; the originals stay.
+    CopyTo {
+        items: Vec<TfItem>,
+    },
+    /// A row: `count` copies of the things, each `step` (Source units) further on, as one undo step.
+    Row {
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+        step: [f32; 3],
+        count: u32,
+    },
     Delete {
         #[serde(default)]
         ids: Option<Vec<u64>>,
@@ -311,6 +322,23 @@ pub enum Action {
         seed: Option<u64>,
         #[serde(default)]
         stroke: Option<u64>,
+    },
+    /// «Заселить»: `plan` an area by a recipe (or `rows`), `apply` the ready plan as one step, `cancel`.
+    Populate {
+        op: String,
+        #[serde(default)]
+        area: Option<crate::populate::AreaKind>,
+        /// Source x0, y0, x1, y1 for a rectangle.
+        #[serde(default)]
+        rect: Option<[f32; 4]>,
+        #[serde(default)]
+        recipe: Option<String>,
+        #[serde(default)]
+        rows: Option<Vec<crate::populate::Row>>,
+        #[serde(default)]
+        density: Option<f32>,
+        #[serde(default)]
+        seed: Option<u64>,
     },
     /// Random turn (`yaw` = up to that many degrees either way, 180 = any) and tilt, optional size range.
     Randomize {
@@ -633,6 +661,9 @@ pub enum Action {
     Recent(crate::app::RecentReq),
     /// Game, content, tools and per-map settings of the open map's project (see app::project::ProjectReq).
     Project(crate::app::project::ProjectReq),
+    /// «Ресурсы проекта»: op state, import (paths), card (title, usage, surface, second_image, second_texture),
+    /// create, cancel, remove (rel), reveal (rel), pick, pick_result (paths). See content::AssetsReq.
+    Assets(crate::content::AssetsReq),
     /// A numbered copy beside the map: name_v012.vmf.
     SaveVersion(crate::app::history::VersionReq),
     /// Backups, autosaves and saved variants of the open map: list, compare, restore.
@@ -769,8 +800,9 @@ impl Action {
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
-        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "visgroups", "foreign",
+        "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
+        "visgroups", "foreign",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -823,6 +855,9 @@ pub enum ToolReq {
     Terrain,
     Build,
     Foliage,
+    Block,
+    Vertex,
+    Clip,
 }
 
 #[derive(Resource)]
@@ -1125,7 +1160,8 @@ fn status(world: &mut World) -> Value {
         v["changed_brushes"] = json!(ed.doc.changed_solid_count());
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
-        v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
+        v["undo_mb"] = json!(((h.undo.iter().chain(h.redo.iter()).map(crate::editor::Group::bytes).sum::<usize>() as f64) / 1048576.0 * 10.0).round() / 10.0);
+        v["selection"] =json!(sel.ids.iter().take(500).collect::<Vec<_>>());
         v["selection_count"] = json!(sel.ids.len());
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
@@ -1142,7 +1178,7 @@ fn status(world: &mut World) -> Value {
         });
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
@@ -1157,11 +1193,12 @@ fn status(world: &mut World) -> Value {
     v["eyes"] = world.resource::<crate::eyes::Eyes>().json();
     v["listen"] = world.resource::<crate::listen::Listen>().json();
     v["foliage"] = crate::foliage::status(world);
+    v["populate"] = crate::populate::status(world);
     if let Some(c) = world.get_resource::<crate::litcheck::Check>() {
         v["light_check"] = c.json();
     }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "glows": glows});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "changes": r.count(), "brushes": r.solids.len()});
@@ -1269,22 +1306,28 @@ fn val_str(v: &Value) -> String {
     }
 }
 
-fn model_static(world: &mut World, model: &str) -> Result<bool, String> {
+/// Whether the model may be a prop_static, and whether it may only be a physics prop.
+fn model_static(world: &mut World, model: &str) -> Result<(bool, bool), String> {
     let info = editor::model_info(world, model).ok_or_else(|| format!("{model}: not found"))?;
     if !info.ok {
         return Err(format!("{model}: {}", info.error.unwrap_or_else(|| "cannot be loaded".into())));
     }
-    Ok(info.static_prop)
+    Ok((info.static_prop, info.physics_only))
 }
 
-/// The class a prop of this model may use; asking for prop_static on a model without $staticprop is refused.
+/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
+/// vbsp keeps for physics only, is refused.
 pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
-    let st = model_static(world, model)?;
+    let (st, phys) = model_static(world, model)?;
     match wanted {
         Some("prop_static") if !st => Err(format!(
             "{model} has no $staticprop: as prop_static it would stand in its bind pose in game; use prop_dynamic"
         )),
+        Some("prop_static") if phys => Err(format!(
+            "{model} is a physics model (prop_data): vbsp deletes it as prop_static; use prop_physics"
+        )),
         Some(c) => Ok(c.to_string()),
+        None if phys => Ok("prop_physics".to_string()),
         None => Ok(if st { "prop_static" } else { "prop_dynamic" }.to_string()),
     }
 }
@@ -1459,6 +1502,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
         Action::Project(r) => crate::app::project::execute(world, r),
+        Action::Assets(r) => crate::content::execute(world, r),
         Action::SaveVersion(r) => crate::app::history::save_version(world, r),
         Action::Backups(r) => crate::app::history::backups(world, r),
         Action::ExportVmf(r) => crate::app::history::export(world, r),
@@ -1875,6 +1919,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
             Ok(r)
         })(),
+        Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
+        Action::CopyTo { items } => crate::kit::copy_to(world, &items),
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();
@@ -2063,6 +2109,24 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             ),
             "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
             o => Err(format!("op must be paint or erase, not {o}")),
+        },
+        Action::Populate { op, area, rect, recipe, rows, density, seed } => match op.as_str() {
+            "plan" => (|| {
+                let key = recipe.clone().unwrap_or_else(|| if rows.is_some() { "own".into() } else { "forest_edge".into() });
+                let rows = match rows {
+                    Some(r) => r,
+                    None => crate::populate::recipe(&key).ok_or_else(|| format!("no recipe {key}"))?.rows,
+                };
+                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
+                crate::populate::start(world, spec)
+            })(),
+            "apply" => crate::populate::apply(world),
+            "items" => Ok(crate::populate::summary(world, true)),
+            "cancel" => {
+                crate::populate::cancel(world);
+                Ok(json!({"cancelled": true}))
+            }
+            o => Err(format!("op must be plan, apply, items or cancel, not {o}")),
         },
         Action::Randomize { ids, yaw, tilt, scale, seed } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -2256,6 +2320,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "terrain" => Some(ToolReq::Terrain),
                 "build" | "wall" => Some(ToolReq::Build),
                 "foliage" => Some(ToolReq::Foliage),
+                "block" => Some(ToolReq::Block),
+                "vertex" => Some(ToolReq::Vertex),
+                "clip" => Some(ToolReq::Clip),
                 _ => None,
             };
             match t {
@@ -2531,10 +2598,12 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
     if crate::buildjob::running(world) {
         return Err("идёт сборка: сохранить можно, когда она закончится".into());
     }
+    ed.doc.check_disk()?;
     let backup = doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
     let bytes = text.len();
     {
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }
@@ -2572,9 +2641,11 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     }
     // the script records the edits itself before compiling, so the file just has to be current
     if ed.doc.is_dirty() {
+        ed.doc.check_disk()?;
         let text = ed.doc.render();
         doc::write_atomic_keep(&edit_vmf, &text, Some(&backups), crate::app::project::backups_keep(world))?;
         let mut ed = world.resource_mut::<Editor>();
+        ed.doc.disk = doc::stamp(&edit_vmf);
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
     }

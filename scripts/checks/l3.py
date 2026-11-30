@@ -72,7 +72,7 @@ try:
         e.click('light:overlay', frames=10)
         check(light().get('overlay') is False, f'{name}: overlay off')
     if 'baked' in res:
-        check('не сверено' in (light().get('status') or ''), f'baked view says it is not checked against the game: {light().get("status")}')
+        check('сверено с игрой' in (light().get('status') or ''), f'baked view says how it compares with the game: {light().get("status")}')
     # the light check window (probe, darkest places): opens and the editor keeps answering
     e.click('light:check', frames=10)
     time.sleep(5)

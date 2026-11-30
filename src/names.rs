@@ -22,6 +22,19 @@ pub fn num(v: f64, places: usize) -> String {
     s.replace('.', ",")
 }
 
+/// A whole number with a no-break space between thousands: «16 384».
+pub fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{A0}');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A number with its noun: `count(3, "модель", "модели", "моделей")` is «3 модели».
 pub fn count(n: usize, one: &str, few: &str, many: &str) -> String {
     format!("{n} {}", plural(n, one, few, many))
@@ -111,6 +124,12 @@ pub fn icon_of(class: &str, has_model: bool) -> Icon {
         _ if has_model => Icon::EntProp,
         _ => Icon::EntGeneric,
     }
+}
+
+/// The first letter up, for names the owner typed in lower case shown next to ready-made ones.
+pub fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 /// Last path element without folders and extension.

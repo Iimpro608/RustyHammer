@@ -12,9 +12,13 @@ ends in some way, and the next start must answer for the work.
   changed  another program changes the map after the copy was made: the copy is not laid over the map, the two
            choices are shown, «Открыть как отдельную карту» gives a second file and leaves the map byte for byte;
   saved    after Ctrl+S and a clean exit, and after Ctrl+S and a kill, nothing is offered;
-  world    a change of the sky alone (a world setting, no thing touched) comes back too.
+  world    a change of the sky alone (a world setting, no thing touched) comes back too;
+  kill5wf  kill5 on a big map (not run unless named): a copy of the Widows Field working copy, given with --big.
+           The copy must be on disk within 3 s of the click with no frame over 50 ms meanwhile.
 
-usage: python crash_copy.py <exe> [--scale 1.5] [case ...]"""
+The sandbox is deleted when every case passed; shots and logs stay.
+
+usage: python crash_copy.py <exe> [--scale 1.5] [--big <map.vmf>] [case ...]"""
 import glob, hashlib, json, os, shutil, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -27,6 +31,11 @@ A.EXE = A.W + '/bin/wfcrash.exe'
 ALL = ['panic', 'timed', 'hang', 'gpu', 'kill5', 'two', 'changed', 'saved', 'world']
 argv = sys.argv[1:]
 SCALE = 1.0
+BIG = A.SB + '/qa/edit0/rp_widowsfield_a1.vmf'
+if '--big' in argv:
+    i = argv.index('--big')
+    BIG = argv[i + 1]
+    del argv[i:i + 2]
 if '--scale' in argv:
     i = argv.index('--scale')
     SCALE = float(argv[i + 1])
@@ -36,7 +45,7 @@ if not argv:
 SRC = argv[0]
 CASES = argv[1:] or ALL
 for c in CASES:
-    if c not in ALL:
+    if c not in ALL + ['kill5wf']:
         raise SystemExit(f'unknown case {c}')
 AUTO = A.W + '/autosave'
 ADDED = 3
@@ -44,8 +53,17 @@ SC = f's{int(SCALE * 10)}'
 
 
 def copies():
-    """Copies of unsaved work on disk: one per editor now, one per map in older builds."""
-    return sorted(glob.glob(AUTO + '/*.crash.vmf') + glob.glob(AUTO + '/*.autosave.vmf'))
+    """Copies of unsaved work on disk: the changes and the whole map per editor now, one file per map in older builds."""
+    return sorted(glob.glob(AUTO + '/*.crash.delta') + glob.glob(AUTO + '/*.crash.vmf') + glob.glob(AUTO + '/*.autosave.vmf'))
+
+
+def both_files():
+    """The whole map follows the changes a moment later."""
+    t0 = time.time()
+    while time.time() - t0 < 15 and not glob.glob(AUTO + '/*.crash.vmf'):
+        time.sleep(0.25)
+    time.sleep(0.5)
+    return copies()
 
 
 def fresh():
@@ -87,6 +105,12 @@ def start(tag, *args):
 
 def said(path):
     """How many changes a copy says it holds; None for a copy of a build that did not say."""
+    if path.endswith('.delta'):
+        try:
+            d = json.load(open(path, encoding='utf-8'))
+        except (OSError, ValueError):
+            return 0
+        return len(d['changes']) + len(d['solids']) + len(d['world'])
     try:
         tail = open(path, 'rb').read()[-4096:].decode('utf-8', 'replace')
     except OSError:
@@ -260,6 +284,92 @@ def kill5():
         e.stop()
 
 
+def kill5wf():
+    """The house on a big map: the copy follows the click within seconds and no frame waits for it."""
+    fresh()
+    d = A.MAPS + '/big'
+    os.makedirs(d)
+    m = d + '/' + os.path.basename(BIG)
+    shutil.copy2(BIG, m)
+    try:
+        e = A.Ed(f'kill5wf_a_{SC}', args=[m], scale=SCALE, extra_env={'WF_CONTINUOUS': '1'})
+        try:
+            e.wait_loaded()
+            t0 = time.time()
+            while time.time() - t0 < 300:
+                c = e.call(cmd='status').get('catalog') or {}
+                if c.get('ready') and not c.get('thumbs_pending'):
+                    break
+                time.sleep(0.5)
+            # the catalogue goes on tagging models for a while after the map is usable
+            time.sleep(45)
+            e.settle(10)
+            e.key('Escape', frames=6)
+            st = e.call(cmd='status')
+            print(f'  {os.path.getsize(m) / 1e6:.0f} MB, {st.get("counts")}')
+            check(not st.get('unsaved'), 'the big map opens with nothing unsaved')
+            one = e.call(cmd='list', expr='class=prop_static', limit=1)['entities'][0]
+            o = one['origin']
+            # the first copy of a session is written at once and reads the map's file for its hash: an edit
+            # before the house, so that the house is timed as any later edit is
+            e.call(cmd='move', ids=[one['id']], delta=[0, 0, 8])
+            wait_copy(time.time(), 30, 1)
+            both_files()
+            CAM.update(pos=[o[0] - 500, o[1] - 500, o[2] + 450], ang=[30, 45])
+            ground = look(e, 'ground')
+            if e.rect('seg:Дом целиком') is None:
+                if e.rect('tool:Стена') is None:
+                    e.click('group:build')
+                e.click('tool:Стена')
+            e.click('seg:Дом целиком')
+            e.click('build:house_size:s')
+            v = e.view()
+            n0 = house_parts(e)
+            e.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2 + 40]}, {'wait': 6}, frames=6)
+            e.call(cmd='perf', reset=True)
+            time.sleep(4)
+            quiet = e.call(cmd='perf', reset=True)
+            e.inp({'click': 'left'}, frames=12)
+            placed = time.time()
+            n = house_parts(e)
+            check(n > n0, f'«Дом целиком» placed by a click: {n - n0} pieces')
+            # the click itself (new brushes, redraw) is not the copy's doing
+            time.sleep(1.0)
+            e.call(cmd='perf', reset=True)
+            while time.time() - placed < 30 and not any(c.endswith('.delta') and said(c) >= n - n0 for c in copies()):
+                time.sleep(0.05)
+            took = time.time() - placed
+            both_files()
+            busy = e.call(cmd='perf', reset=True)
+            check(took <= 3.0, f'the copy with the house is on disk {took:.1f} s after the click')
+            check(busy['ms_max'] <= 50, f'no frame over 50 ms while the copy was written: longest {busy["ms_max"]:.1f} ms (quiet before: {quiet["ms_max"]:.1f} ms), {busy["hitches_50ms"]} over 50')
+            e.key('Escape', frames=4)
+            house = look(e, 'house')
+            check(differ(house, ground) > 3, f'the house is in the picture: differs from the ground by {differ(house, ground):.1f}')
+            time.sleep(max(0.0, placed + 5.0 - time.time()))
+            e.proc.kill()
+            e.proc.wait(60)
+            print(f'  killed {time.time() - placed:.1f} s after the click')
+        finally:
+            e.stop()
+        log_lines()
+        print('  on disk:', *[f'{os.path.basename(c)} {os.path.getsize(c) / 1e3:.0f} KB' for c in copies()], sep='\n    ')
+        e = start('kill5wf_b', m)
+        try:
+            check(house_parts(e) == n0, f'the map file itself has no house: {house_parts(e) - n0} pieces more')
+            if take_back(e, n, house_parts):
+                back = look(e, 'house_back')
+                d_house, d_ground = differ(back, house), differ(back, ground)
+                check(d_house < 0.3 * d_ground, f'the house is drawn again as it was: differs from the house by {d_house:.1f}, from the ground by {d_ground:.1f}')
+        finally:
+            e.stop()
+    finally:
+        # one copy of the big map at a time
+        shutil.rmtree(d, ignore_errors=True)
+        for c in copies():
+            os.remove(c)
+
+
 def two():
     m = fresh()
     a = start('two_a', m)
@@ -267,7 +377,7 @@ def two():
     try:
         t0 = add_things(a)
         s = wait_copy(t0, 150)
-        mine = copies()
+        mine = both_files()
         check(bool(mine), f"A's copy is on disk after {s:.1f} s: {[os.path.basename(c) for c in mine]}")
         b = start('two_b', m)
         check(not offer(b), f"B is not offered the work of A, which is still running: {offer(b)}")
@@ -303,6 +413,7 @@ def changed():
         t0 = add_things(e)
         s = wait_copy(t0, 150)
         check(bool(copies()), f'a copy is on disk after {s:.1f} s')
+        check(any(c.endswith('.vmf') for c in both_files()), 'the whole map with the work is on disk too')
     finally:
         e.stop()
     # another program saves the map: one thing more, a newer time
@@ -414,5 +525,10 @@ def world():
 
 for c in CASES:
     print(f'== {c} (scale {SCALE})', flush=True)
-    {'kill5': kill5, 'two': two, 'changed': changed, 'saved': saved, 'world': world}.get(c, lambda: die(c))()
+    {'kill5': kill5, 'kill5wf': kill5wf, 'two': two, 'changed': changed, 'saved': saved, 'world': world}.get(c, lambda: die(c))()
+if not A.FAILS:
+    for d in os.listdir(A.W):
+        p = f'{A.W}/{d}'
+        if os.path.isdir(p) and d != 'shots':
+            shutil.rmtree(p, ignore_errors=True)
 A.finish()

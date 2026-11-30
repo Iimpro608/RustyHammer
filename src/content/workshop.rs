@@ -1,5 +1,5 @@
-//! Models the map takes from workshop and addon packages (.gma). A player who has not subscribed to those addons
-//! sees an error model in their place, so the build says so and can put the files into the map instead.
+//! Models the map takes from workshop and addon packages (.gma) or from folders the project does not name. A player
+//! without them sees an error model in their place, so the build says so and can put the files into the map instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,9 +35,9 @@ impl Report {
     pub fn line(&self) -> Option<String> {
         (self.things > 0).then(|| {
             format!(
-                "На карте {} из мастерской ({}). У игроков без этих аддонов они будут ошибкой",
+                "{} из мастерской и чужих пакетов ({}): у игроков без них — ошибка",
                 crate::names::count(self.things, "модель", "модели", "моделей"),
-                crate::names::count(self.addons.len(), "аддон", "аддона", "аддонов")
+                crate::names::count(self.addons.len(), "пакет", "пакета", "пакетов")
             )
         })
     }

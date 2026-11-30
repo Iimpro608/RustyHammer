@@ -880,28 +880,27 @@ pub fn check_autosave(world: &mut World) {
         return;
     }
     let map_time = std::fs::metadata(&doc_path).and_then(|m| m.modified()).ok();
-    let (base_size, base_hash) = (ed.doc.source().len() as u64, ed.doc.base_hash());
     let mut other: Option<Restore> = None;
     for f in found {
         let age_min = f.modified.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
-        let Ok(text) = std::fs::read_to_string(&f.file) else { continue };
-        let (body, ident) = crashcopy::split(&text);
-        let Some(id) = ident.filter(|i| i.base_size == base_size && i.base_hash == base_hash) else {
-            // an unmarked copy older than the map is what the map was before it was saved
-            if f.legacy && map_time.is_none_or(|m| f.modified <= m) {
+        let ed = world.resource::<editor::Editor>();
+        let (auto, id) = match crashcopy::load(&f.file, &ed.doc) {
+            crashcopy::Kept::Same(auto, id) => (auto, id),
+            crashcopy::Kept::Other { said, marked } => {
+                // an unmarked copy older than the map is what the map was before it was saved
+                if !marked && f.legacy && map_time.is_none_or(|m| f.modified <= m) {
+                    continue;
+                }
+                if other.is_none() {
+                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), said });
+                }
                 continue;
             }
-            if other.is_none() {
-                let said = crashcopy::split(&text).1.map(|i| i.changes).unwrap_or(0);
-                other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), said });
+            crashcopy::Kept::Unreadable => {
+                wlog!("копия несохранённой работы {} не читается — пропускаю", f.file.display());
+                continue;
             }
-            continue;
         };
-        let Ok(auto) = doc::Doc::from_text(f.file.clone(), body.to_string()) else {
-            wlog!("копия несохранённой работы {} не читается — пропускаю", f.file.display());
-            continue;
-        };
-        let ed = world.resource::<editor::Editor>();
         let mut states = Vec::new();
         let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
         for (id, e) in auto.points() {
@@ -939,7 +938,7 @@ pub fn check_autosave(world: &mut World) {
         }
         let world_keys: Vec<(String, String)> = id.world.into_iter().filter(|(k, v)| ed.doc.world_key(k).as_deref() != Some(v.as_str())).collect();
         if states.is_empty() && solids.is_empty() && world_keys.is_empty() {
-            let _ = std::fs::remove_file(&f.file);
+            crashcopy::remove(&f.file);
             continue;
         }
         wlog!("найдена копия несохранённой работы над этой картой: {} ({} вещей, {} брашей, {} настроек мира)", f.file.display(), states.len(), solids.len(), world_keys.len());

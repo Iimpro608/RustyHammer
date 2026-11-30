@@ -935,8 +935,15 @@ impl Catalog {
             .filter(|i| pack.is_empty() || i.pack == pack)
             .filter(|i| tf.on.is_empty() || tf.passes(&self.tags_of(&i.path)))
             .collect();
-        // the project's and the game's models before those of installed addons; recent picks keep their order
-        let addon = |i: &Item| i.pack == ADDON_PACK;
+        // what every player has comes first: the map's own files, then the game's, then packs, then installed addons;
+        // recent picks keep their order
+        let addon = |i: &Item| match i.pack.as_str() {
+            OWN_PACK => 0u8,
+            // an export pack may list a stock model under its own name
+            p if p == crate::stock::PACK || crate::stock::name(&i.path).is_some() => 1,
+            ADDON_PACK => 3,
+            _ => 2,
+        };
         if q.is_empty() {
             if !(cat == "recent" || cat.starts_with("kit:")) {
                 found.sort_by_key(|i| addon(i));

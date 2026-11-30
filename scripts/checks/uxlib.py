@@ -140,3 +140,32 @@ def lerp(a, b, t):
 
 def dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def new_map(e, name):
+    """A small empty map of its own beside the shots, made from the start screen; returns its folder."""
+    d = os.path.join(os.path.dirname(os.path.abspath(SHOTS)), 'maps', f'{name}_{TAG}').replace('\\', '/')
+    e.call(cmd='new_map', name=name, size='small', ground='grass', time='day', dir=d, force=True)
+    end = time.time() + 300
+    while time.time() < end:
+        s = e.call(cmd='status')
+        if s.get('loaded') or s.get('state') == 'ready':
+            return d
+        time.sleep(0.5)
+    raise RuntimeError('the new map did not load')
+
+
+def until(f, secs=8.0):
+    """Polls f by the clock; its last value."""
+    end = time.time() + secs
+    while True:
+        v = f()
+        if v or time.time() > end:
+            return v
+        time.sleep(0.1)
+
+
+def png_size(path):
+    import struct
+    with open(path, 'rb') as f:
+        return struct.unpack_from('>II', f.read(24), 16)

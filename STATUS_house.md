@@ -342,9 +342,19 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - save → reopen lists the same openings;
   - vbsp++ quiet.
   - Results: 78 passed, 0 failed at 1.0 and at 1.5; at 1.25 the tool card, the drag label and the card fit (shots looked at). s6c18 passes at 1.0 and 1.5 (49), s6c17 at 1.0 (29), 199 unit tests pass.
+- **Walls at an angle** (2026-12-01, later):
+  - A hole goes through along `d`, the whole-unit level direction nearest the wall's normal (components up to 64; on a wall along an axis, the normal itself). `t`, along the wall, is square to `d`.
+  - Every plane the cut adds goes through whole-unit points: a hole corner's (x, y) on the line along `d` at its u, its z, and that point plus `d`. Corners are moved along the wall to the nearest u such a point has (`Frame::snap_u`, `fit`). At 45° that is within 0.36 unit, at 30° and 17° within a few hundredths.
+  - The block's own sides are kept exactly as they were. A rotated block keeps its rotated, fractional planes; the corners of the pieces are fractional there, because they are where those planes meet.
+  - Where a shape cannot keep its corners on such points without denting, the cut is refused: «На косой стене проём такой формы ровно не вырезать — сделайте его побольше или выберите меньше сторон». The same guard sits in `cut_piece` before any plane is made.
+  - The volume check uses the length through the wall along `d` (`Frame::through`).
+  - Fixed on the way: `hull2` now drops repeated corners before sorting. On a 45° wall, the same corner from two faces could differ in the last digits and collapse a section.
+  - Card size fields show whole units.
+  - Unit test `holes_in_turned_walls_stand_on_whole_unit_planes`: 45°, 30° (26:15), 17° (245:75) and both axes, four shapes each. It asserts whole-unit planes, valid pieces, volume, sampled union, and read-back.
+  - Check `cut_shapes.py` adds twelve blocks turned 45°, 30° and 17° with brush `rotate`, one per shape, then drags on each through real input. It asserts: one undo step; the card lists the shape at the dragged size; every added plane on whole-unit points; valid convex pieces; sampled union; outside finish unchanged; Ctrl+Z exact (17° oval); ▶ moves the 30° circle 16 along its wall; save → reopen lists all; vbsp++ quiet.
+  - Results: cut_shapes.py 172 passed, 0 failed at 1.0 and at 1.5 (frames looked at: 17° drag, 45° arch, 30° circle moved, 17° reopened at 1.5); vbsp++ 0 problems; 205 unit tests pass. The refusal for a shape that would dent is not reached by these sizes and was not driven through the editor.
 - **Not yet:**
   - a block without a parallel back face, or thicker than 256 units, is refused («Этот блок толще 256 ед. или это не простой блок»);
-  - a wall not along x or y has not been tried: its corners may fall off whole units;
   - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;
   - a round hole on a «Строить» wall turns it into plain blocks, so its card no longer edits it as a wall.
 

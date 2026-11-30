@@ -10,6 +10,10 @@
   it in (the block is whole again);
 - a right press during a drag cancels it; a drag off the wall stays on the wall;
 - save → reopen keeps the holes and the card lists them; vbsp++ on the saved map reports nothing.
+Then the same four shapes on blocks turned 45°, 30° and 17°: each new plane of the pieces goes through whole-unit
+points (the block's own sides are kept as they are), the pieces are valid, the union is the block minus the
+shape, the finish outside stays, the card lists each, ▶ moves one, Ctrl+Z gives one back exactly, and save → reopen
+→ vbsp++ is quiet about them.
 usage: cut_shapes.py [scale] [look]   (look: open the card and the tool, take shots, stop)"""
 import glob, os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
@@ -287,6 +291,112 @@ def set_look(e, ray, mats, shift):
     return got
 
 
+def plane_texts(vmf):
+    """{solid id: [plane text of each side]}."""
+    out = {}
+    for m in re.finditer(r'\n\t*solid\s*\{\s*"id" "(\d+)"(.*?)\n\t*editor', vmf.replace('\r\n', '\n'), re.S):
+        out[int(m.group(1))] = re.findall(r'"plane" "([^"]*)"', m.group(2))
+    return out
+
+
+ANGLES = [45, 30, 17]
+ROWS = {45: 900, 30: 1700, 17: 2500}
+
+
+class Turned:
+    """A W×T×H block at (x0, y0) turned by `deg` round its middle: local (x, y, z) in the block's own box."""
+
+    def __init__(self, x0, y0, deg):
+        import math
+        self.c = (x0 + W / 2, y0 + T / 2)
+        self.deg = deg
+        self.cs, self.sn = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+
+    def world(self, p):
+        x, y = p[0] - W / 2, p[1] - T / 2
+        return (self.c[0] + self.cs * x - self.sn * y, self.c[1] + self.sn * x + self.cs * y, p[2])
+
+    def local(self, p):
+        x, y = p[0] - self.c[0], p[1] - self.c[1]
+        return (self.cs * x + self.sn * y + W / 2, -self.sn * x + self.cs * y + T / 2, p[2])
+
+    def normal(self, n):
+        return [self.cs * n[0] - self.sn * n[1], self.sn * n[0] + self.cs * n[1], n[2]]
+
+    def view(self, e):
+        p = self.world((W / 2 + 0.37, -430.41, H / 2 + 40.73))
+        cam(e, list(p), [6.3, 90.2 + self.deg])
+
+    def solids(self, sol):
+        out = {}
+        for sid, sides in sol.items():
+            pts, _ = corners(sides)
+            if pts:
+                loc = [self.local(q) for q in pts]
+                if all(-0.6 <= q[0] <= W + 0.6 and -0.6 <= q[1] <= T + 0.6 and -0.01 <= q[2] <= H + 0.01 for q in loc):
+                    out[sid] = sides
+        return out
+
+
+def judge_turned(label, tw, ws, planes, own, shape, lo, hi, look_out):
+    bad = []
+    for sid, sides in ws.items():
+        pts, on = corners(sides)
+        if len(pts) < 4 or min(on) < 3:
+            bad.append(f'{sid}: a side without a face ({on})')
+        thick = min(max(d - sum(n[k] * p[k] for k in range(3)) for p in pts) for n, d, *_ in sides) if pts else 0
+        if thick < 1 - 1e-6:
+            bad.append(f'{sid}: {thick:.2f} thick')
+    check(ws and not bad, f'{label}: {len(ws)} pieces, all valid convex brushes, none under a unit: {bad[:4]}')
+    frac = []
+    for sid in ws:
+        for (n, d, *_), pl in zip(ws[sid], planes.get(sid, [])):
+            if any(sum(n[k] * o[0][k] for k in range(3)) > 0.99999 and abs(d - o[1]) < 0.01 for o in own):
+                continue
+            if any(abs(float(x) - round(float(x))) > 1e-9 for x in re.findall(r'-?[\d.]+(?:e-?\d+)?', pl)):
+                frac.append(pl)
+    check(not frac, f'{label}: every plane the cut added goes through whole-unit points: {frac[:3]}')
+    wrong, n_in, n_out = [], 0, 0
+    for i in range(64):
+        for j in range(48):
+            q = ((i + 0.37) * W / 64, (j + 0.53) * H / 48)
+            if shape is not None and shape_has(shape, lo, hi, q, 2.5) and not shape_has(shape, lo, hi, q, -2.5):
+                continue
+            # off the ends: the turned block's own ends are kept as they were
+            if q[0] < 1.5 or q[0] > W - 1.5:
+                continue
+            p = tw.world((q[0], T / 2, q[1]))
+            k = sum(1 for sd in ws.values() if inside(sd, p))
+            want = 0 if shape is not None and shape_has(shape, lo, hi, q, 0) else 1
+            n_in += want == 0
+            n_out += want == 1
+            if k != want:
+                wrong.append((round(q[0]), round(q[1]), k))
+    check(not wrong and n_out > 1400 and (shape is None or n_in > 20), f'{label}: points in the hole are in no brush ({n_in}), round it in one ({n_out}): wrong {wrong[:6]}')
+    nout = tw.normal([0, -1, 0])
+    face = tw.world((W / 2, 0, 0))
+    got = faces_on(ws, nout, sum(nout[k] * face[k] for k in range(3)))
+    check(got == look_out, f'{label}: the outside keeps its material and texture axes: {look_out} -> {got}')
+
+
+def hole_box(tw, c):
+    """The hole's (x, z) box in the block's own coordinates, from the card."""
+    m = tw.local(c['at'])
+    return (m[0] - c['w'] / 2, c['z0']), (m[0] + c['w'] / 2, c['z0'] + c['h'])
+
+
+def open_tool(e):
+    """«Проём…» on the card; the card is laid out again a frame after a new pick, so a press can miss."""
+    for _ in range(3):
+        e.settle(4)
+        e.click('brush:cut', frames=8)
+        t0 = time.time()
+        while time.time() - t0 < 3:
+            if e.rect('cut:shape:rect') is not None:
+                return
+            e.settle(2)
+
+
 def tool_now(e):
     return (e.ui().get('cut') or {})
 
@@ -298,6 +408,7 @@ def view_at(e, x0):
 e = nmlib.Ed(tag, scale=scale)
 vmf_path = None
 holes_before_reopen = None
+turned = {}
 try:
     e.settle(10)
     click_when(e, 'start:new', frames=6)
@@ -470,6 +581,102 @@ try:
         view_at(e, x0)
         click_at(e, (x0 + 10, 0, 30) if shape != 'rect' else (x0 + 20, 0, 100))
         holes_before_reopen[shape] = [(c['name'], round(c['w']), round(c['h']), round(c['z0'])) for c in info(e).get('cuts') or []]
+
+    # blocks turned 45°, 30° and 17°
+    turned = {}
+    for deg in ANGLES:
+        for shape, x0, a, b in SHAPES:
+            tw = Turned(x0, ROWS[deg], deg)
+            made = e.call(cmd='brush', op='box', lo=[x0, ROWS[deg], 0], hi=[x0 + W, ROWS[deg] + T, H], material=EDGE).get('created')
+            set_look(e, [x0 + 30, ROWS[deg] - 300, 150, 0, 1, 0], OUT_MATS, (37, 11))
+            set_look(e, [x0 + 30, ROWS[deg] + 300, 150, 0, -1, 0], IN_MATS, (5, 3))
+            e.call(cmd='brush', op='select', brush=made)
+            e.call(cmd='brush', op='rotate', deg=deg, pivot=[tw.c[0], tw.c[1], 0])
+            turned[(deg, shape)] = (tw, made)
+    e.call(cmd='brush', op='clear')
+    p = save(e)
+    sol0 = solids(open(p, encoding='utf-8', errors='replace').read())
+    own, looks_t, orig_t = {}, {}, {}
+    for (deg, shape), (tw, made) in turned.items():
+        ws = tw.solids(sol0)
+        if len(ws) != 1:
+            # the other way round
+            tw.__init__(SHAPES[[s[0] for s in SHAPES].index(shape)][1], ROWS[deg], -deg)
+            ws = tw.solids(sol0)
+        own[(deg, shape)] = [(n, d) for n, d, *_ in next(iter(ws.values()))] if ws else []
+        orig_t[(deg, shape)] = sorted(map(repr, ws.values()))
+        nout = tw.normal([0, -1, 0])
+        face = tw.world((W / 2, 0, 0))
+        looks_t[(deg, shape)] = faces_on(ws, nout, sum(nout[k] * face[k] for k in range(3)))
+        check(len(ws) == 1 and len(looks_t[(deg, shape)]) == 1, f'{deg}° {shape}: one turned block with one look outside: {len(ws)} {looks_t[(deg, shape)]}')
+    for (deg, shape), (tw, made) in turned.items():
+        a, b = SHAPES[[s[0] for s in SHAPES].index(shape)][2:]
+        tw.view(e)
+        click_at(e, tw.world((20, 0, 100)))
+        i = info(e)
+        check(i.get('selected') == 1 and made in (i.get('ids') or []), f'{deg}° {shape}: the turned block picked by a click: {i.get("ids")}')
+        open_tool(e)
+        click_when(e, f'cut:shape:{shape}', frames=6)
+        n0 = undo_n(e)
+        pa, pb = px(e, tw.world((a[0], -0.5, max(a[1], 3))), tw.world((b[0], -0.5, b[1])))
+        e.inp({'move': pa}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': pb, 'frames': 16}}, {'wait': 6}, frames=8)
+        mid = tool_now(e)
+        if (deg, shape) in ((17, 'circle'), (45, 'arch')):
+            print(e.shot(f'a{deg}_{shape}_drag'))
+        e.inp({'release': 'left'}, frames=10)
+        e.settle(10)
+        cuts = info(e).get('cuts') or []
+        r = mid.get('rect')
+        print(deg, shape, 'drag', r, '| cuts', [(c['name'], c['w'], c['h'], c['z0'], c['sides']) for c in cuts], '|', say(e)[-140:])
+        want = {'rect': 'окно', 'arch': 'арка', 'circle': 'круг', 'oval': 'овал'}[shape]
+        check(undo_n(e) == n0 + 1 and len(cuts) == 1 and cuts[0]['name'] == want and r and abs(cuts[0]['w'] - (r[1][0] - r[0][0])) < 1 and abs(cuts[0]['h'] - (r[1][1] - r[0][1])) < 0.5,
+              f'{deg}° {shape}: one undo step, the card lists one {want} the size dragged: {r} -> {[(c["name"], round(c["w"], 2), c["h"]) for c in cuts]}')
+        if (deg, shape) in ((17, 'circle'), (45, 'arch'), (30, 'oval')):
+            print(e.shot(f'a{deg}_{shape}_cut'))
+        click_when(e, 'cut:done', frames=6)
+        turned[(deg, shape)] = (tw, made, cuts[0] if cuts else None)
+    p = save(e)
+    txt = open(p, encoding='utf-8', errors='replace').read()
+    sol, planes = solids(txt), plane_texts(txt)
+    for (deg, shape), (tw, made, c) in turned.items():
+        if c is None:
+            continue
+        lo, hi = hole_box(tw, c)
+        judge_turned(f'{deg}° {shape} saved', tw, tw.solids(sol), planes, own[(deg, shape)], shape, lo, hi, looks_t[(deg, shape)])
+
+    # Ctrl+Z gives the last turned block back exactly
+    keys(e, 'Control', 'z')
+    p = save(e)
+    tw = turned[(ANGLES[-1], 'oval')][0]
+    ws = tw.solids(solids(open(p, encoding='utf-8', errors='replace').read()))
+    check(sorted(map(repr, ws.values())) == orig_t[(ANGLES[-1], 'oval')], f'{ANGLES[-1]}° oval: Ctrl+Z gives back the turned block exactly: {len(ws)} solids')
+    keys(e, 'Control', 'y')
+
+    # ▶ on the card moves the 30° circle along its wall
+    tw, made, c = turned[(30, 'circle')]
+    tw.view(e)
+    click_at(e, tw.world((10, 0, 30)))
+    before_mv = (info(e).get('cuts') or [None])[0]
+    n0 = undo_n(e)
+    click_when(e, 'hole:0:right', frames=8)
+    e.settle(6)
+    after_mv = (info(e).get('cuts') or [None])[0]
+    moved = None
+    if before_mv and after_mv:
+        moved = sum((after_mv['at'][k] - before_mv['at'][k]) ** 2 for k in range(3)) ** 0.5
+    print('30° circle moved', before_mv and before_mv['at'], after_mv and after_mv['at'], say(e)[-120:])
+    check(undo_n(e) == n0 + 1 and moved is not None and abs(moved - 16) < 1, f'30° circle: ▶ moves it 16 along the wall: {moved}')
+    print(e.shot('a30_circle_moved'))
+    p = save(e)
+    txt = open(p, encoding='utf-8', errors='replace').read()
+    if after_mv:
+        lo, hi = hole_box(tw, after_mv)
+        judge_turned('30° circle moved', tw, tw.solids(solids(txt)), plane_texts(txt), own[(30, 'circle')], 'circle', lo, hi, looks_t[(30, 'circle')])
+    vmf_path = p
+    for (deg, shape), (tw, made, c) in turned.items():
+        tw.view(e)
+        click_at(e, tw.world((10, 0, 30)))
+        holes_before_reopen[f'{deg}_{shape}'] = [(c['name'], round(c['w']), round(c['h']), round(c['z0'])) for c in info(e).get('cuts') or []]
     print('before reopen', holes_before_reopen)
 except (RuntimeError, SystemExit) as x:
     if not isinstance(x, SystemExit):
@@ -493,6 +700,12 @@ if not look and vmf_path:
             view_at(e, x0)
             click_at(e, (x0 + 10, 0, 30) if shape != 'rect' else (x0 + 20, 0, 100))
             again[shape] = [(c['name'], round(c['w']), round(c['h']), round(c['z0'])) for c in info(e).get('cuts') or []]
+        for (deg, shape), (tw, *_) in turned.items():
+            tw.view(e)
+            click_at(e, tw.world((10, 0, 30)))
+            again[f'{deg}_{shape}'] = [(c['name'], round(c['w']), round(c['h']), round(c['z0'])) for c in info(e).get('cuts') or []]
+            if (deg, shape) == (17, 'circle'):
+                print(e.shot('a17_reopened'))
         print('after reopen', again)
         check(again == holes_before_reopen and all(again.values()), f'save → reopen: the card lists the same openings: {again}')
         print(e.shot('reopened'))

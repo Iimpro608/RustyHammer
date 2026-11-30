@@ -209,26 +209,54 @@ pub fn classify(p: &[V2]) -> (Shape, u32) {
     (if (w - h).abs() <= 1.0 { Shape::Circle } else { Shape::Oval }, n as u32)
 }
 
-/// The wall's own coordinates. `n` is the outward normal of the face the hole is drawn on (level), `t`
-/// runs along the wall (+x or +y on a wall along an axis, so u is a world coordinate), v is the height.
-/// Between `back` and `front` (along `n`) lies the wall's thickness.
+/// The wall's own coordinates. `n` is the outward normal of the face the hole is drawn on (level). A hole
+/// goes through along `d`, a whole-unit direction as close to `n` as small numbers get (`n` itself on a
+/// wall along an axis), so that its sides are planes through whole-unit points on a wall at any angle.
+/// `t` runs along the wall square to `d` (+x or +y on a wall along an axis, so u is a world coordinate),
+/// v is the height. Between `back` and `front` (along `n`) lies the wall's thickness.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub n: V3,
     pub t: V3,
+    pub d: V3,
     pub front: f64,
     pub back: f64,
+}
+
+/// The whole-unit level direction closest to `n`, components up to 64.
+fn whole_dir(n: V3) -> V3 {
+    let mut best = ([0.0; 3], -2.0, f64::MAX);
+    for a in -64i32..=64 {
+        for b in -64i32..=64 {
+            if a == 0 && b == 0 {
+                continue;
+            }
+            let l = ((a * a + b * b) as f64).sqrt();
+            let c = (a as f64 * n[0] + b as f64 * n[1]) / l;
+            if c > best.1 + 1e-12 || (c > best.1 - 1e-12 && l < best.2) {
+                best = ([a as f64, b as f64, 0.0], c, l);
+            }
+        }
+    }
+    best.0
 }
 
 impl Frame {
     pub fn new(n: V3, front: f64, back: f64) -> Frame {
         let l = (n[0] * n[0] + n[1] * n[1]).sqrt().max(1e-12);
         let n = [n[0] / l, n[1] / l, 0.0];
-        let mut t = [-n[1], n[0], 0.0];
+        let d = whole_dir(n);
+        let dl = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let mut t = [-d[1] / dl, d[0] / dl, 0.0];
         if t[0] < -1e-9 || (t[0].abs() <= 1e-9 && t[1] < 0.0) {
             t = [-t[0], -t[1], 0.0];
         }
-        Frame { n, t, front, back }
+        Frame { n, t, d, front, back }
+    }
+
+    fn dh(&self) -> V3 {
+        let l = (self.d[0] * self.d[0] + self.d[1] * self.d[1]).sqrt();
+        [self.d[0] / l, self.d[1] / l, 0.0]
     }
 
     pub fn uv(&self, p: V3) -> V2 {
@@ -237,13 +265,60 @@ impl Frame {
 
     /// The point at `q` in the wall, `w` along the normal.
     pub fn at(&self, q: V2, w: f64) -> V3 {
-        [q[0] * self.t[0] + w * self.n[0], q[0] * self.t[1] + w * self.n[1], q[1]]
+        let dh = self.dh();
+        let s = (w - q[0] * dot(self.n, self.t)) / dot(self.n, dh);
+        [q[0] * self.t[0] + s * dh[0], q[0] * self.t[1] + s * dh[1], q[1]]
     }
 
     pub fn thick(&self) -> f64 {
         self.front - self.back
     }
+
+    /// How far a hole runs through the wall: a little more than the thickness when `d` is not quite `n`.
+    pub fn through(&self) -> f64 {
+        self.thick() / dot(self.n, self.dh())
+    }
+
+    /// Whole-unit points (x, y) round where `u` meets the middle of the wall, with their u.
+    fn near(&self, u: f64, r: i64) -> impl Iterator<Item = (V3, f64)> + '_ {
+        let c = self.at([u, 0.0], (self.front + self.back) / 2.0);
+        let (cx, cy) = (c[0].round() as i64, c[1].round() as i64);
+        (cx - r..=cx + r).flat_map(move |x| (cy - r..=cy + r).map(move |y| [x as f64, y as f64, 0.0])).map(move |p| (p, self.uv(p)[0]))
+    }
+
+    /// The u nearest `u` that a whole-unit point has: where a side of a hole can stand.
+    pub fn snap_u(&self, u: f64) -> f64 {
+        self.near(u, 8).min_by(|a, b| (a.1 - u).abs().total_cmp(&(b.1 - u).abs())).map_or(u, |x| x.1)
+    }
+
+    /// A whole-unit point at `q`: (x, y) on the line through the wall at u, z the height. None when there is none.
+    pub fn lift(&self, q: V2) -> Option<V3> {
+        if (q[1] - q[1].round()).abs() > 1e-6 {
+            return None;
+        }
+        let c = self.at([q[0], 0.0], (self.front + self.back) / 2.0);
+        let dist = |p: V3| (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2);
+        let p = self
+            .near(q[0], 10)
+            .filter(|x| (x.1 - q[0]).abs() < 2e-3)
+            .min_by(|a, b| (a.1 - q[0]).abs().total_cmp(&(b.1 - q[0]).abs()).then(dist(a.0).total_cmp(&dist(b.0))))?
+            .0;
+        Some([p[0], p[1], q[1].round()])
+    }
+
+    /// `hole` with every corner moved along the wall to where a whole-unit point is; None when that dents it
+    /// or makes it too small.
+    pub fn fit(&self, hole: &[V2]) -> Option<Vec<V2>> {
+        let p = tidy(&hole.iter().map(|q| [self.snap_u(q[0]), q[1].round()]).collect::<Vec<_>>());
+        if p.len() < 3 || !geom::is_convex_ccw(&p) || !strictly_convex(&p) {
+            return None;
+        }
+        let (lo, hi) = bbox2(&p);
+        (hi[0] - lo[0] >= MIN_SIZE - 0.5 && hi[1] - lo[1] >= MIN_SIZE - 0.5 && p.iter().all(|q| self.lift(*q).is_some())).then_some(p)
+    }
 }
+
+const ANGLED: &str = "На косой стене проём такой формы ровно не вырезать — сделайте его побольше или выберите меньше сторон";
 
 fn faces(text: &str) -> Option<(Vec<brush::Face>, Vec<Option<brush::Plane>>)> {
     let s = brushedit::parse(text)?;
@@ -297,8 +372,15 @@ fn hull2(mut pts: Vec<V2>) -> Vec<V2> {
     for p in pts.iter_mut() {
         *p = [snap(p[0]), snap(p[1])];
     }
+    // the same corner reached from several faces differs in the last digits: one of them, before sorting
+    let mut one: Vec<V2> = Vec::new();
+    for p in pts {
+        if !one.iter().any(|q| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6) {
+            one.push(p);
+        }
+    }
+    let mut pts = one;
     pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
     if pts.len() < 3 {
         return pts;
     }
@@ -553,7 +635,7 @@ fn read_wall(b: &Brushes, ed: &Editor, ids: Vec<u64>, f: Frame) -> Option<CutWal
     holes.sort_by(|p, q| bbox2(p).0[0].total_cmp(&bbox2(q).0[0]).then(bbox2(p).0[1].total_cmp(&bbox2(q).0[1])));
     let hull = hull_of(&texts)?;
     let vol: f64 = texts.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
-    let gap: f64 = holes.iter().map(|h| area2(h)).sum::<f64>() * f.thick();
+    let gap: f64 = holes.iter().map(|h| area2(h)).sum::<f64>() * f.through();
     let whole = crate::reshape::volume(&hull)?;
     if (whole - vol - gap).abs() > 2.0_f64.max(whole * 1e-5) {
         return None;
@@ -601,11 +683,12 @@ fn hull_of(texts: &[String]) -> Option<String> {
     (fs.len() == kvs.len()).then_some(text)
 }
 
-/// A side through the line `p1`–`p2` of the wall, facing `out` in (u, v), with the look `kv`.
-fn side_on(f: &Frame, p1: V2, p2: V2, out: V2, kv: &Kv, id: u64) -> Kv {
-    let a = f.at(p1, f.front);
-    let mut b = f.at(p2, f.front);
-    let mut c = [a[0] + f.n[0] * 16.0, a[1] + f.n[1] * 16.0, a[2]];
+/// A side through the line `p1`–`p2` of the wall and along `d`, facing `out` in (u, v), with the look `kv`.
+/// Its plane goes through whole-unit points; None when `p1` or `p2` has none.
+fn side_on(f: &Frame, p1: V2, p2: V2, out: V2, kv: &Kv, id: u64) -> Option<Kv> {
+    let a = f.lift(p1)?;
+    let mut b = f.lift(p2)?;
+    let mut c = [a[0] + f.d[0], a[1] + f.d[1], a[2]];
     let normal = [out[0] * f.t[0], out[0] * f.t[1], out[1]];
     // Source's outward normal is (c - a) x (b - a)
     if dot(cross(sub(c, a), sub(b, a)), normal) < 0.0 {
@@ -624,7 +707,7 @@ fn side_on(f: &Frame, p1: V2, p2: V2, out: V2, kv: &Kv, id: u64) -> Kv {
     if !kv.iter().any(|(k, _)| k == "plane") {
         kv.push(("plane".into(), plane));
     }
-    kv
+    Some(kv)
 }
 
 /// The look a reveal or a joint inside the wall takes: the material of the reveals the wall has already,
@@ -694,10 +777,14 @@ fn cut_piece(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fresh: &mut dyn Fn
         return Ok(None);
     }
     let (lo, hi) = bbox2(hole);
+    // every plane below goes through these corners' whole-unit points; without them a piece would go missing
+    if hole.iter().any(|q| f.lift(*q).is_none() || f.lift([q[0], 0.0]).is_none() || f.lift([q[0], 64.0]).is_none()) {
+        return Err(ANGLED.into());
+    }
     let side = |t: &str, p1: V2, p2: V2, out: V2, fresh: &mut dyn FnMut() -> u64| -> Option<String> {
         let n3 = [out[0] * f.t[0], out[0] * f.t[1], out[1]];
         let l = dot(n3, n3).sqrt();
-        let kv = side_on(f, p1, p2, out, &edge.kv([n3[0] / l, n3[1] / l, n3[2] / l]), fresh());
+        let kv = side_on(f, p1, p2, out, &edge.kv([n3[0] / l, n3[1] / l, n3[2] / l]), fresh())?;
         crate::reshape::with_extra_side(t, kv)
     };
     let upright = |t: &str, u: f64, keep_left: bool, fresh: &mut dyn FnMut() -> u64| side(t, [u, 0.0], [u, 64.0], if keep_left { [1.0, 0.0] } else { [-1.0, 0.0] }, fresh);
@@ -762,6 +849,7 @@ pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape:
     let (a, c) = (f.uv(lo), f.uv(hi));
     let r = |x: f64| x.round();
     let hole = outline(shape, [r(a[0].min(c[0])), r(a[1].min(c[1]))], [r(a[0].max(c[0])), r(a[1].max(c[1]))], sides).ok_or(format!("Проём меньше {MIN_SIZE:.0} единиц — тяните дальше"))?;
+    let hole = f.fit(&hole).ok_or(ANGLED)?;
     let texts: Vec<(u64, String, SolidOwner)> = ids.iter().filter_map(|i| Some((*i, ed.doc.solid(*i)?.to_string(), ed.doc.solid_owner(*i)?.clone()))).collect();
     let secs: Vec<Vec<V2>> = texts.iter().map(|t| section(&t.1, &f)).collect();
     // the hole must lie on the wall, not past its edge or over another hole
@@ -820,6 +908,9 @@ pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Res
             "Размер проёма"
         }
     };
+    if !matches!(edit, Edit::Fill) {
+        holes[k] = w.frame.fit(&holes[k]).ok_or(ANGLED)?;
+    }
     if let Some(h) = holes.get(k).filter(|_| !matches!(edit, Edit::Fill)) {
         fits(&w.outline, w.bottom, h)?;
         for (j, g) in holes.iter().enumerate() {
@@ -1060,7 +1151,7 @@ mod tests {
         }
         let vol: f64 = pieces.iter().map(|p| crate::reshape::volume(p).unwrap()).sum();
         let full: f64 = (0..3).map(|k| wall.1[k] - wall.0[k]).product();
-        assert!((vol - (full - area2(hole) * f.thick())).abs() < 1e-3, "volume {vol} vs {}", full - area2(hole) * f.thick());
+        assert!((vol - (full - area2(hole) * f.through())).abs() < 1e-3, "volume {vol} vs {}", full - area2(hole) * f.through());
         // points inside the hole are in no piece, points of the wall elsewhere in exactly one
         let (lo, hi) = bbox2(hole);
         let mut k = 0;
@@ -1181,5 +1272,111 @@ mod tests {
         let holes = uncovered(&o, &secs).unwrap();
         assert_eq!(holes.len(), 1);
         assert_eq!(classify(&holes[0]).0, Shape::Arch);
+    }
+
+    /// A wall `dir` turned, 192 high, about 16 thick, its four upright sides on whole-unit points.
+    fn turned(dir: [i64; 2], m: i64, n: &mut u64) -> (String, V3) {
+        let base = boxed([0.0, 0.0, 0.0], [64.0, 64.0, 192.0], "BRICK/BRICKWALL001A", n);
+        let d = [dir[0] as f64, dir[1] as f64];
+        let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let out = [d[1] / l, -d[0] / l];
+        let o = [(-out[0] * 16.0).round(), (-out[1] * 16.0).round()];
+        let end = [d[0] * m as f64, d[1] * m as f64];
+        let plane = |a: V2, b: V2, o2: V2| {
+            let (pa, mut pb, mut pc) = ([a[0], a[1], 0.0], [b[0], b[1], 0.0], [a[0], a[1], 64.0]);
+            if dot(cross(sub(pc, pa), sub(pb, pa)), [o2[0], o2[1], 0.0]) < 0.0 {
+                std::mem::swap(&mut pb, &mut pc);
+            }
+            [pa, pb, pc].iter().map(|p| format!("({} {} {})", p[0], p[1], p[2])).collect::<Vec<_>>().join(" ")
+        };
+        let planes = [
+            plane([0.0, 0.0], end, out),
+            plane(o, [o[0] + end[0], o[1] + end[1]], [-out[0], -out[1]]),
+            plane([0.0, 0.0], o, [-d[0], -d[1]]),
+            plane(end, [end[0] + o[0], end[1] + o[1]], d),
+        ];
+        let mut sides = brushedit::side_kvs(&base);
+        for (k, pl) in planes.iter().enumerate() {
+            for kv in sides[k + 2].iter_mut() {
+                if kv.0 == "plane" {
+                    kv.1 = pl.clone();
+                }
+            }
+        }
+        (crate::reshape::with_sides(&base, &sides), [out[0], out[1], 0.0])
+    }
+
+    #[test]
+    fn holes_in_turned_walls_stand_on_whole_unit_planes() {
+        let mut n = 100;
+        for (dir, m) in [([1, 1], 181), ([26, 15], 8), ([245, 75], 1), ([1, 0], 256), ([0, 1], 256)] {
+            let (text, nf) = turned(dir, m, &mut n);
+            let full = crate::reshape::volume(&text).unwrap();
+            let f = frame_of(&text, nf).unwrap_or_else(|| panic!("{dir:?}: no frame"));
+            let sec = section(&text, &f);
+            let (wlo, whi) = bbox2(&sec);
+            let mid = (f.front + f.back) / 2.0;
+            for shape in Shape::ALL {
+                let c = ((wlo[0] + whi[0]) / 2.0).round();
+                let (lo, hi) = match shape {
+                    Shape::Arch => ([c - 40.0, 0.0], [c + 40.0, 128.0]),
+                    Shape::Oval => ([c - 88.0, 64.0], [c + 88.0, 128.0]),
+                    _ => ([c - 48.0, 32.0], [c + 48.0, 128.0]),
+                };
+                let hole = outline(shape, lo, hi, 0).unwrap();
+                let hole = f.fit(&hole).unwrap_or_else(|| panic!("{dir:?} {shape:?}: does not fit"));
+                assert_eq!(classify(&hole).0, shape, "{dir:?} {hole:?}");
+                let edge = Edge::of(&[text.clone()], &f, &sec);
+                let mut fresh = temp_ids();
+                let pieces = cut_piece(&text, &f, &hole, &edge, &mut fresh).unwrap().unwrap();
+                for p in &pieces {
+                    let (fs, planes) = faces(p).unwrap();
+                    assert_eq!(fs.len(), planes.iter().flatten().count(), "{dir:?} {shape:?}: every side has a face");
+                    assert!(crate::reshape::thickness(p) >= 1.0 - 1e-6);
+                    for kv in brushedit::side_kvs(p) {
+                        let pl = &kv.iter().find(|x| x.0 == "plane").unwrap().1;
+                        for x in pl.split(|c: char| c == '(' || c == ')' || c == ' ').filter(|x| !x.is_empty()) {
+                            assert!(!x.contains('.'), "{dir:?} {shape:?}: plane off whole units: {pl}");
+                        }
+                    }
+                }
+                let vol: f64 = pieces.iter().map(|p| crate::reshape::volume(p).unwrap()).sum();
+                assert!((vol - (full - area2(&hole) * f.through())).abs() < 0.05, "{dir:?} {shape:?}: volume {vol} vs {}", full - area2(&hole) * f.through());
+                let mut k = 0;
+                for i in 0..60 {
+                    for j in 0..40 {
+                        let q = [wlo[0] + (whi[0] - wlo[0]) * (i as f64 + 0.37) / 60.0, 192.0 * (j as f64 + 0.53) / 40.0];
+                        let m = hole.len();
+                        let mut inh = true;
+                        let mut near = false;
+                        for a in 0..m {
+                            let (s, e) = (hole[a], hole[(a + 1) % m]);
+                            let e2 = sub2(e, s);
+                            let c = cross2(e2, sub2(q, s)) / (e2[0] * e2[0] + e2[1] * e2[1]).sqrt();
+                            inh &= c > 0.0;
+                            near |= c.abs() < 0.01;
+                        }
+                        let p = f.at(q, mid);
+                        if near || !inside(&text, p, 0.01) {
+                            continue;
+                        }
+                        let got = pieces.iter().filter(|s| inside(s, p, 1e-6)).count();
+                        assert_eq!(got, if inh { 0 } else { 1 }, "{dir:?} {shape:?}: point {q:?}");
+                        k += 1;
+                    }
+                }
+                assert!(k > 1000, "{dir:?}: {k} points");
+                // read back from the pieces
+                let secs: Vec<Vec<V2>> = pieces.iter().map(|p| section(p, &f)).collect();
+                let o = hull2(secs.iter().flatten().copied().collect());
+                let back = uncovered(&o, &secs).unwrap();
+                assert_eq!(back.len(), 1, "{dir:?} {shape:?}");
+                assert_eq!(classify(&back[0]).0, shape);
+                assert!(back[0].iter().all(|q| f.lift(*q).is_some()), "{dir:?} {shape:?}: holes read back stand on whole-unit points");
+                let (a, b) = (bbox2(&back[0]), bbox2(&hole));
+                assert!((0..2).all(|x| (a.0[x] - b.0[x]).abs() < 1e-3 && (a.1[x] - b.1[x]).abs() < 1e-3), "{dir:?} {shape:?}: {a:?} vs {b:?}");
+                println!("{dir:?} {shape:?}: {} pieces, width {:.3}", pieces.len(), b.1[0] - b.0[0]);
+            }
+        }
     }
 }

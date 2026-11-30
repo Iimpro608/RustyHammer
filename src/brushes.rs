@@ -3009,7 +3009,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
                     let hid = egui::Id::new(("hole_size", k, j, c.w.to_bits(), c.h.to_bits(), c.z0.to_bits()));
                     let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(sz[j]);
                     let lo = if j == 2 { 0.0 } else { crate::cutout::MIN_SIZE };
-                    let r = ui.add(egui::DragValue::new(&mut x).range(lo..=4096.0).speed(1.0).suffix(" ед.")).on_hover_text(tip);
+                    let r = ui.add(egui::DragValue::new(&mut x).range(lo..=4096.0).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text(tip);
                     theme::mark(ui.ctx(), format!("hole:{k}:size{j}"), r.rect);
                     if r.drag_stopped() || r.lost_focus() {
                         ui.data_mut(|d| d.remove::<f64>(hid));

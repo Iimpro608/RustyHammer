@@ -457,6 +457,16 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     }
     let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
     let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
+    // ground or water dug under the map's floor is lost in the game; this flow cannot lower the floor
+    {
+        let (text, st) = (world.resource::<Editor>().doc.render(), state.clone());
+        crate::bg::spawn(move || {
+            if let Some(line) = crate::plainbuild::seal_under(&edit_vmf, text).ok().and_then(|(_, u)| u.say_generated()) {
+                crate::wlog!("сборка: {line}");
+                st.lock().unwrap().lines.push(line.to_string());
+            }
+        });
+    }
     let mut b = world.resource_mut::<BuildUi>();
     b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;

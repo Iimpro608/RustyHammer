@@ -210,6 +210,80 @@ try:
     save(e)
     g2 = verts(VMF)
     check(all(abs(a[2] - b[2]) < 1e-3 for a, b in zip(g1, g2)), 'redo brings the ditch back')
+
+    # interrupted drags: Esc and the right button cancel, leaving the tool drops; nothing is dug later
+    Q = [(7300.0, -4700.0), (7700.0, -4700.0), (7700.0, -4450.0)]
+
+    def lead(pts, n=12):
+        st = [{'move': scr(pts[0])}, {'sleep': 60}, {'press': 'left'}, {'sleep': 40}]
+        for a_, b_ in zip(pts, pts[1:]):
+            for k in range(1, n + 1):
+                st += [{'move': scr((a_[0] + (b_[0] - a_[0]) * k / n, a_[1] + (b_[1] - a_[1]) * k / n))}, {'sleep': 25}]
+        e.call(cmd='input', steps=st)
+        drained(e)
+
+    def unchanged(what):
+        save(e)
+        g = verts(VMF)
+        worst = max(abs(a_[2] - b_[2]) for a_, b_ in zip(g2, g))
+        check(worst < 1e-3, f'{what}: every height as it was (worst {worst:.4f})')
+
+    for how, step in (('Esc', {'key': 'Escape'}), ('the right button', None)):
+        u0 = e.call(cmd='status')['undo']
+        d0 = e.call(cmd='disp', op='shapes')['ditch_dropped']
+        lead(Q)
+        hint = 'terrain:ditch_hint' in (e.ui().get('rects') or {})
+        if step:
+            print(e.shot('drag_hint'))
+        if step:
+            e.inp(step, frames=4)
+        else:
+            e.inp({'press': 'right'}, {'sleep': 60}, {'release': 'right'}, frames=4)
+        u = e.ui()
+        sh = e.call(cmd='disp', op='shapes')
+        said = (u.get('terrain_tool') or {}).get('wheel_said')
+        check(hint and not sh.get('leading') and sh['ditch_dropped'] == d0 + 1 and u.get('tool') == 'Terrain' and said and 'отмен' in said,
+              f'{how} mid-drag: the drag is dropped, the tool stays, it says so ({said!r}; hint shown while drawing: {hint})')
+        e.call(cmd='input', steps=[{'move': scr((7750.0, -4400.0))}, {'sleep': 40}, {'release': 'left'}])
+        drained(e)
+        check(e.call(cmd='status')['undo'] == u0 and not (e.ui().get('rects') or {}).get('ctx:menu'), f'{how}: no undo step after the release')
+        unchanged(how)
+        if e.ui().get('rects', {}).get('report:ok'):
+            e.click('report:ok')
+
+    # another tool mid-drag (Q), back to the ditch, a click elsewhere: only the click's piece is dug
+    u0 = e.call(cmd='status')['undo']
+    lead(Q)
+    e.inp({'key': 'q'}, frames=4)
+    tool_mid = e.ui().get('tool')
+    e.call(cmd='input', steps=[{'release': 'left'}])
+    drained(e)
+    check(tool_mid != 'Terrain' and not e.call(cmd='disp', op='shapes').get('leading') and e.call(cmd='status')['undo'] == u0,
+          f'another tool mid-drag ({tool_mid}): the drag is dropped, nothing written')
+    open_tool(e)
+    e.click('terrain:brush:stamp')
+    e.click('terrain:stamp:ditch')
+    P = (8000.0, -4200.0)
+    e.call(cmd='input', steps=[{'move': scr(P)}, {'sleep': 60}, {'press': 'left'}, {'sleep': 60}, {'release': 'left'}])
+    drained(e)
+    check(e.call(cmd='status')['undo'] == u0 + 1, 'back on the ditch, a click: one undo step')
+    save(e)
+    g3 = verts(VMF)
+    far = [abs(a_[2] - b_[2]) for a_, b_ in zip(g2, g3) if math.hypot(a_[0] - P[0], a_[1] - P[1]) > r * 1.05]
+    near_p = [a_[2] - b_[2] for a_, b_ in zip(g2, g3) if math.hypot(a_[0] - P[0], a_[1] - P[1]) < r * 0.3]
+    check(max(far) < 1e-3 and max(near_p) > 0.3 * depth, f'only the clicked piece was dug, not the dropped path (worst elsewhere {max(far):.4f}, dug at the click {max(near_p):.1f})')
+
+    # a release over the panel lays what was drawn over the map, at that release
+    u0 = e.call(cmd='status')['undo']
+    n0 = e.call(cmd='disp', op='shapes')['ditches']
+    R2 = [(7300.0, -4100.0), (7700.0, -4100.0)]
+    lead(R2)
+    ww_, _ = e.window()
+    e.call(cmd='input', steps=[{'move': [ww_ - 120, scr(R2[1])[1]]}, {'sleep': 60}, {'release': 'left'}])
+    drained(e)
+    sh = e.call(cmd='disp', op='shapes')
+    check(e.call(cmd='status')['undo'] == u0 + 1 and sh['ditches'] == n0 + 1 and abs(sh['ditch_len'] - 400) < 40,
+          f'released over the panel: the drawn ditch is dug then ({sh["ditch_len"]:.0f} units)')
 finally:
     e.stop()
 

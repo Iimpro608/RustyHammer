@@ -138,6 +138,8 @@ pub struct Catalog {
     pub loads: u64,
     /// Why the export failed when only the game's own models are shown.
     pub export_error: Option<String>,
+    /// Search words of every model, for (rev, loads, item count).
+    words: Mutex<Option<((u64, u64, usize), HashMap<String, Words>)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +195,10 @@ const STOCK_CATS: &[(&str, &str)] = &[
 
 pub const THUMB: u32 = 96;
 pub const THUMB_KEEP: usize = 1200;
+/// Folder of cached thumbnails; a new name when their look changes, so old pictures are not reused.
+const THUMBS: &str = "thumbs2";
+/// Mid grey: dark bark and iron read against it, and so do pale stone and cloth.
+const THUMB_BACK: Color = Color::srgb(0.36, 0.37, 0.39);
 /// Pack name of models from the project's own folder.
 pub const OWN_PACK: &str = "project";
 /// Pack name of models from installed addons and workshop packages.
@@ -291,10 +297,145 @@ fn thumb_name(path: &str) -> String {
     format!("{stem}_{h:016x}.png")
 }
 
+fn first_upper(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The kind tag of a palette category, for models without tags yet.
+fn kind_of_code(cat: &str) -> &'static str {
+    match cat {
+        "tree" => "kind_tree",
+        "stump" => "kind_stump",
+        "plant" => "kind_plant",
+        "rock" => "kind_rock",
+        "build" => "kind_building",
+        "furn" => "kind_furniture",
+        "ware" => "kind_ware",
+        "light" => "kind_light",
+        "camp" => "kind_camp",
+        _ => "kind_other",
+    }
+}
+
+/// A Russian word for one thing of a kind, when the name gives no noun.
+fn kind_noun(kind: &str) -> &'static str {
+    match kind {
+        "kind_tree" => "дерево",
+        "kind_stump" => "коряга",
+        "kind_plant" => "растение",
+        "kind_rock" => "камень",
+        "kind_building" => "постройка",
+        "kind_furniture" => "мебель",
+        "kind_ware" => "утварь",
+        "kind_gear" => "снаряжение",
+        "kind_light" => "светильник",
+        "kind_grave" => "надгробие",
+        "kind_camp" => "вещь лагеря",
+        "kind_paper" => "бумаги",
+        _ => "вещь",
+    }
+}
+
+fn made_of(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "mat_wood" => "из дерева",
+        "mat_metal" => "из металла",
+        "mat_stone" => "из камня",
+        "mat_cloth" => "из ткани",
+        "mat_leather" => "из кожи",
+        "mat_bone" => "из кости",
+        "mat_glass" => "из стекла",
+        "mat_ceramic" => "из глины",
+        "mat_paper" => "из бумаги",
+        "mat_wax" => "из воска",
+        _ => return None,
+    })
+}
+
+/// A lower-detail copy of another model, kept beside it in packs: never set on a map by hand.
+pub fn is_lod(path: &str) -> bool {
+    let stem = path.rsplit('/').next().unwrap_or("").trim_end_matches(".mdl").to_ascii_lowercase();
+    let t = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    t.ends_with("-lod") || t.ends_with("_lod")
+}
+
+/// The words a model is searched by, kept per catalogue revision: building them for every model on each keystroke
+/// cost about 150 ms with the addons listed.
+#[derive(Default)]
+struct Words {
+    /// What the thing is called: the owner's name, the game model's Russian name, its noun.
+    name: String,
+    names: Vec<String>,
+    cat: Vec<String>,
+    tags: Vec<String>,
+}
+
+impl Words {
+    /// How well a model answers a query, lower is better, `None` when it does not match. The name beats the
+    /// category and tags, and a tag counts only as a whole word: «стол» is not «столкновения».
+    fn rank(&self, path: &str, q: &str) -> Option<u8> {
+        if self.names.iter().any(|w| word_form(w, q)) {
+            Some(0)
+        } else if self.names.iter().any(|w| w.starts_with(q)) {
+            Some(1)
+        } else if self.cat.iter().chain(&self.tags).any(|w| word_form(w, q)) {
+            Some(2)
+        } else if self.cat.iter().any(|w| w.starts_with(q)) {
+            Some(3)
+        } else if self.name.contains(q) {
+            // «тумбочка» for «бочка»
+            Some(4)
+        } else {
+            path.contains(q).then_some(5)
+        }
+    }
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+/// The same Russian word with another ending: «бочка» is «бочки», «стол» is «столы», «столб» is another word.
+fn word_form(w: &str, q: &str) -> bool {
+    const VOWELS: &str = "аеёиоуыэюяйь";
+    if w == q {
+        return true;
+    }
+    let n = q.chars().count();
+    let stem: String = if n >= 4 && q.chars().last().is_some_and(|c| VOWELS.contains(c)) { q.chars().take(n - 1).collect() } else { q.to_string() };
+    let sn = stem.chars().count();
+    w.starts_with(stem.as_str()) && w.chars().count() <= sn + 2 && w.chars().skip(sn).all(|c| VOWELS.contains(c))
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::word_form;
+
+    #[test]
+    fn endings_but_not_other_words() {
+        assert!(word_form("столы", "стол"));
+        assert!(word_form("бочки", "бочка"));
+        assert!(word_form("дерево", "дерево"));
+        assert!(!word_form("столб", "стол"));
+        assert!(!word_form("столешница", "стол"));
+        assert!(!word_form("тумбочка", "бочка"));
+        assert!(!word_form("заборчик", "забор"));
+    }
+
+    #[test]
+    fn lod_copies() {
+        assert!(super::is_lod("models/props_foliage/tree_deciduous_01a-lod.mdl"));
+        assert!(super::is_lod("models/x/rock_lod1.mdl"));
+        assert!(!super::is_lod("models/x/lodge.mdl"));
+        assert!(!super::is_lod("models/x/tree01.mdl"));
+    }
+}
+
 impl Catalog {
     pub fn new(python: &std::path::Path, tools: &std::path::Path, map_models: &HashSet<String>) -> Catalog {
         let dir = cache_dir();
-        let _ = std::fs::create_dir_all(dir.join("thumbs"));
+        let _ = std::fs::create_dir_all(dir.join(THUMBS));
         let cache_json = dir.join("catalog.json");
         let (tx, rx) = mpsc::channel();
         let (png_tx, jobs) = mpsc::channel::<(String, PathBuf)>();
@@ -352,6 +493,7 @@ impl Catalog {
             installed_from: 0,
             loads: 0,
             export_error: None,
+            words: Mutex::new(None),
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -649,13 +791,24 @@ impl Catalog {
         if let Some(n) = crate::stock::name(path) {
             return n.to_string();
         }
-        let short = crate::names::short(path);
         // a model on the map that the catalogue does not list still gets its noun from the words of its path
-        let noun = self.tags.get(path).map(|a| a.noun.as_str()).filter(|n| !n.is_empty()).or_else(|| tagger::noun_of(path).map(|(n, _)| n));
-        match noun {
-            Some(n) => format!("{n} · {short}"),
-            None => short,
+        let noun = self.tags.get(path).map(|a| a.noun.clone()).filter(|n| !n.is_empty()).or_else(|| tagger::noun_of(path).map(|(n, _)| n.to_string()));
+        let tags = self.tags_of(path);
+        let kind = tags.iter().find(|t| t.starts_with("kind_")).map(String::as_str).or_else(|| self.item(path).map(|i| kind_of_code(&i.cat)));
+        let noun = noun.unwrap_or_else(|| kind_noun(kind.unwrap_or("")).to_string());
+        let mut label = first_upper(&noun);
+        // the second word tells like things apart: height for what grows or lies about, what it is made of for the rest
+        let natural = matches!(kind, Some("kind_tree" | "kind_stump" | "kind_plant" | "kind_rock"));
+        let made = tags.iter().find_map(|t| made_of(t)).filter(|_| !natural);
+        let tall = self.item(path).map(|i| i.hi[2] - i.lo[2]).filter(|h| *h > 1.0);
+        // « · » puts it on the tile's second line
+        if let Some(m) = made {
+            label.push_str(" · ");
+            label.push_str(m);
+        } else if let Some(h) = tall {
+            label.push_str(&format!(" · {} м", crate::opt::lod::metres(h as f64)));
         }
+        label
     }
 
     pub fn own_name(&self, path: &str) -> Option<String> {
@@ -771,7 +924,7 @@ impl Catalog {
         };
         let mut found: Vec<&Item> = base
             .into_iter()
-            .filter(|i| show_hidden || cat.starts_with("ban") || cat.starts_with("kit:") || !(i.banned || i.cat == "sky"))
+            .filter(|i| show_hidden || cat.starts_with("ban") || cat.starts_with("kit:") || !(i.banned || i.cat == "sky" || is_lod(&i.path)))
             .filter(|i| match cat {
                 "" | "recent" => true,
                 k if k.starts_with("kit:") => true,
@@ -780,14 +933,43 @@ impl Catalog {
                 c => i.cat == c,
             })
             .filter(|i| pack.is_empty() || i.pack == pack)
-            .filter(|i| q.is_empty() || i.path.contains(&q) || self.haystack(&i.path).contains(&q))
             .filter(|i| tf.on.is_empty() || tf.passes(&self.tags_of(&i.path)))
             .collect();
-        // a word that starts with the query first: «бочка» puts barrels before «тумбочка»
-        if !q.is_empty() {
-            found.sort_by_key(|i| !self.haystack(&i.path).split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)));
+        // the project's and the game's models before those of installed addons; recent picks keep their order
+        let addon = |i: &Item| i.pack == ADDON_PACK;
+        if q.is_empty() {
+            if !(cat == "recent" || cat.starts_with("kit:")) {
+                found.sort_by_key(|i| addon(i));
+            }
+            return found;
         }
-        found
+        let mut idx = self.words.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.rev, self.loads, self.items.len());
+        if idx.as_ref().is_none_or(|(k, _)| *k != key) {
+            *idx = Some((key, self.items.iter().map(|i| (i.path.clone(), self.words_of(&i.path))).collect()));
+        }
+        let words = &idx.as_ref().unwrap().1;
+        let mut ranked: Vec<(u8, &Item)> = found.drain(..).filter_map(|i| words.get(&i.path).and_then(|w| w.rank(&i.path, &q)).map(|r| (r, i))).collect();
+        ranked.sort_by_key(|(r, i)| (*r, addon(i)));
+        ranked.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn words_of(&self, path: &str) -> Words {
+        let mut w = Words::default();
+        let mut name = String::new();
+        for n in [self.own_name(path), crate::stock::name(path).map(String::from), self.tags.get(path).map(|a| a.noun.clone())].into_iter().flatten() {
+            name.push(' ');
+            name.push_str(&n.to_lowercase());
+        }
+        w.names = split_words(&name);
+        w.name = name;
+        if let Some(i) = self.item(path) {
+            w.cat = split_words(&i.cat_label.to_lowercase());
+        }
+        for t in self.tags_of(path) {
+            w.tags.extend(split_words(&tagger::label(&t).to_lowercase()));
+        }
+        w
     }
 
     /// Asks for a thumbnail; returns it when it is ready.
@@ -850,7 +1032,7 @@ impl Catalog {
     }
 
     pub fn thumb_file(&self, path: &str) -> PathBuf {
-        self.dir.join("thumbs").join(thumb_name(path))
+        self.dir.join(THUMBS).join(thumb_name(path))
     }
 
     pub fn pending_thumbs(&self) -> usize {
@@ -1082,7 +1264,7 @@ fn start_slot(world: &mut World, k: usize) {
     let cam = world
         .spawn((
             Camera3d::default(),
-            Camera { order: -10 - k as isize, clear_color: ClearColorConfig::Custom(Color::srgb(0.11, 0.12, 0.13)), ..default() },
+            Camera { order: -10 - k as isize, clear_color: ClearColorConfig::Custom(THUMB_BACK), ..default() },
             Projection::Perspective(PerspectiveProjection { fov, near: (dist - r).max(0.5) * 0.5, far: dist + r * 2.0, ..default() }),
             Tonemapping::None,
             Transform::from_translation(eye).looking_at(c, Vec3::Y),

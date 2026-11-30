@@ -39,23 +39,42 @@ try:
     ed.click('tab:world', frames=10)
     ed.click('world:preset:storm', frames=12)
     ed.settle(10)
+    # the card picture is taken from where the view stands at the save
+    ed.call(cmd='camera', **SPOT)
+    ed.settle(10)
     ed.key('s', ctrl=True, frames=20)
     t0 = time.time()
     while ed.call(cmd='status').get('unsaved') and time.time() - t0 < 30:
         time.sleep(0.3)
     check(not ed.call(cmd='status').get('unsaved'), 'Ctrl+S saved the storm')
+    dark = frame(ed, 'storm_at_save').mean()
     storm = env_of(ed)
     check(storm['fog'] and storm['fog']['color'] == STORM_FOG, f'the storm is in the view before closing: {storm["fog"]}')
 finally:
     ed.stop()
 
 saved = open(EDIT, 'rb').read()
-# a fresh start without a map on the command line: the editor opens the working copy by itself
-ed = Ed(tag + 'b', None, scale)
+# a fresh start on the start screen, as a person starts the editor; the map from «Недавние»
+ed = Ed(tag + 'b', '--start', scale)
 try:
-    ed.wait_loaded()
+    t0 = time.time()
+    while time.time() - t0 < 120 and not any(k.startswith('recent:') for k in ed.rects()):
+        time.sleep(0.5)
     rec = ed.call(cmd='recent')
-    check(bool(rec) and os.path.samefile(rec[0]['path'], EDIT), f'the restarted editor has the saved map open: {rec and rec[0]["path"]}')
+    k = next((i for i, r in enumerate(rec) if os.path.exists(r['path']) and os.path.samefile(r['path'], EDIT)), None)
+    check(k is not None and ed.rect(f'recent:{k}') is not None, f'the start screen shows the map among recent ones: card {k}')
+    ed.shot('start')
+    # the card's picture is taken in the even editor light, so a night map is still recognisable
+    card = None
+    thumbs = [os.path.join(dp, f) for dp, _, fs in os.walk(W) if os.path.basename(dp) == 'map_thumbs' for f in fs if f.endswith('.png')]
+    check(bool(thumbs), f'the saved map has a picture for the start screen: {len(thumbs)}')
+    if thumbs:
+        t = np.asarray(Image.open(max(thumbs, key=os.path.getmtime)).convert('RGB')).astype(float)
+        card = t.mean()
+    check(card is not None and card > dark * 1.5, f'the card picture of the storm map is in even light, lighter than the storm view: {card} / {dark:.1f}')
+    ed.click(f'recent:{k}', frames=10)
+    ed.wait_loaded()
+    check(os.path.samefile(ed.call(cmd='recent')[0]['path'], EDIT), 'the recent card opened the saved map')
     ed.settle(20)
     st = ed.call(cmd='status')
     check(not st.get('unsaved'), 'the reopened map is not marked changed')
@@ -85,9 +104,7 @@ try:
     check(d < 3, f'leaving «Мир» leaves the picture as it was: mean difference {d:.2f}')
     st = ed.call(cmd='status')
     check(not st.get('unsaved') and st.get('undo', 0) == 0, f'the visit does not touch the map: unsaved {st.get("unsaved")}, undo {st.get("undo")}')
-    copy = W + '/maps/after_visit.vmf'
-    ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == saved, 'after the visit the map saves byte for byte as it was')
+    check(saved_bytes(ed, 'after_visit.vmf') == saved, 'after the visit the map saves byte for byte as it was')
 finally:
     ed.stop()
 done()

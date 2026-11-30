@@ -1,6 +1,51 @@
 # Integration state, 2026-11-30 night
 
-## Batch 10 — published 20261130-124329-13f4c2a (2026-11-30 12:43), current
+## STOPPED 2026-11-30 ~14:50 (token limit) — exact state
+- integration = 9e67dde (batch 12 exe e47f885 + scripts-only GPU slots). Published current: 20261130-133614-e47f885 (batch 12),
+  prev 20261130-131313-e2a624b (batch 11).
+- 9e67dde: ownport.py GPU slots — max 3 editors machine-wide (scratchpad/gpu_slots/slot1..3.lock, pid + creation time,
+  dead/reused pid reclaimed, «waiting for a GPU slot»); ownport.start/launch/gpu(), CLI `ownport.py start … -- exe`;
+  sb8lib/terlib/perf/ux_run.sh use it. Proof: scratchpad/sbmerge/slots_test.py (11 ok), ownport_test.py, port_taken.py.
+- Batch 12 full set at 1.0 DONE (res/b12_full10.log): green everywhere except h8_face (check, fix comes with wf-house's
+  next handover: 24 px drag), tnm (no ground under 862,456 → wf-terrain), assets_newmap 18/5 (→ wf-assets + wf-light),
+  opt_plain/opt_heavy 0 rows (wf-opt: checks fixed in its branch, recheck on 13), assets_addon_out 12/1 (assert to
+  reword, wf-assets), ux_handles case 7 (old, wf-ux; ran in the disk-full window 14:20–14:35, rerun).
+  opt_build_words 19 ok; repeats t5p/world_newmap 3x: 0 editor faults.
+- 1.5 pass stopped after t2 (s6c1–15 ok, h8_face 15/1, h8_house 20, h8_castle 27, t1 8, t2 23); rest of 1.5 NOT RUN.
+- Batch 13 queue (merge in this order onto batch, then setup_checks.py, build, gate ≤15 min, publish):
+  main 84295f1 (s6c16), newmap a794213 (on 9e67dde; build refusal reason, Esc, start layout at 1.5; supersedes 5bd30e0/ef92037/86bd23f; also newmap_builddialog, newmap_startlayout; gate: newmap_nogame, newmap_install,
+  newmap_reopenbuild), world 0d8a2e4 (incl. 6eba61e, 8b1665e; tidy() deletes passed sandboxes — check a second run),
+  assets c44da18 (+ any newer: addon_out reword), terrain d64ea6c (gate: tpa, tpn), opt ea77a31 (on 9e67dde; model.rs/scene.rs card_share, opt_wf_use.py; incl. 60974dc: optnav,
+  opt_lod_tree needs uv numpy+pillow; recheck opt_plain/opt_heavy). Expected later: house (h8_face 24 px, steep site),
+  wf-crash (crash-copy P1 for app — may interrupt a full set).
+- Before batch 13 gate: switch my rig ux_run.ps1 to `python checks\ownport.py start --err … --out … -- exe …` (GPU slot;
+  pre-slot backup ux_run.ps1.b10). setup_checks.py: newmap() now patches WF_CHECK_PORTS default; private() re-points
+  sandbox subfolders.
+- Then: full set on batch 13 to the END at 1.0 and 1.5 (lead's order), prune sbmerge per the disk rule (passed checks'
+  out/ and exe copies go, shots/logs/keep_crash stay).
+- Python patches outside git: pipeline_project_content.patch is now P1 (wf-opt: WF «Поставить на карту» models not found by vbsp, 366 props dropped); apply it first with proof, then `opt_wf_use.py after 1.0` on sbwfuse must go green. Others still pending, unchanged (save_speed hcommon/regen, opt pack/buildmodes, pipeline content).## Batch 12 — published 20261130-133614-e47f885 (2026-11-30 13:36), current
+On batch 11: main e60b04b (s6c15), house 019e88a (fence on slopes), world 57a8c3f (daylight switch, world_walk),
+newmap d6afb1d (P1: build in a private work folder, BSP published by rename), assets d8870a1 (P1 addon_models, workshop packing).
+- Hand merge plainbuild.rs newmap × assets: newmap's build() in <out>/.rh_build/<id> kept; addon models unpack into
+  that work folder (assets' .rh_written list dropped); assets' workshop .gma packing added to the pack stage; a
+  workshop_files error closes the work folder. nmlib: ownport kept, assets' WF_CHECK_PORTS and newmap's None-unset kept.
+- Build ok, cargo test 169; smoke open ok. Gate (22 min, over the limit by one hung check): review1 4, brush_rt 20,
+  carry 14, rt 18, newmap_buildsafe 13/0, s6c14/s6c15 ok, h5_site 21/0.
+- Fails: assets_addon_out 12/1 — only «unpacked model in the build's own folder: []» (the work folder is removed
+  after the build; all owner-file asserts pass) → wf-assets to reword. world_walk timed out waiting for the draft
+  build after the restart (logs keep_crash/world_walk_1.0_1.0-133944) → wf-world.
+- Not run in the gate (time): world_daylight, assets_workshop, newmap_ownblend, assets_newmap, opt_plain — in the full set.
+- Running: full.ps1 1.0 then 1.5 on batch 12, to the end (res/b12_full10.log, b12_full15.log).
+- Queued for batch 13: newmap 86bd23f, main 84295f1.
+## Batch 11 — published 20261130-131313-e2a624b (2026-11-30 13:13)
+newmap d28b2d7 + e2a624b: scripts/checks/ownport.py — every lib connects only after the stderr of the editor it
+started says «порт управления 127.0.0.1:<port>» (exact port); «не открыт» kills it and retries another port; uxlib
+needs WF_EDITOR_ERR (ux_run.sh, run_checks.py set it). Proof: fake-editor test 8 cases; the real exe on a held port
+was refused and nothing connected to the foreign listener.
+- Gate 11 min: review1 4, brush_rt 20, carry 14, rt 18, s6c13/14, newmap_grounds 21, t5p 19, world_reopen 14,
+  ux_lesson_house 44, h9_ground 160. Fails: assets_newmap 3 («Лес» non-standard trees), opt_plain (no rows) — recheck on 12.
+- Batch 10 full set stopped for this build at t2 (1.0): s6c1–12, h8_house, h8_castle, t1, t2 green; h8_face 1 fail
+  (thickness 12 → 12) → wf-house, suspects a 6 px drag in the check.## Batch 10 — published 20261130-124329-13f4c2a (2026-11-30 12:43)
 On batch 9: world 1b788a2, house 1790d64, main f87759c, light b09e2e2. Clean merges. ux c60ae2d and app not handed in time.
 - Build ok, cargo test 164; gate 8 min at 1.0, 0 fails: round trip (4/20/14/18), h11_door_stair 9, world_reopen 14,
   s6c13, s6c14, ux_lesson_house 44 (-Start; step 10 fixed by house's sill), h9_ground 160, foliage_workshop 7.
@@ -50,8 +95,10 @@ The rig (sbmerge *.ps1/*.py) and tracked paths were fixed in 4fdb494. Worktree w
 - Held: save-safety (CODEX_REVIEW_3). Known fail: t1 «rock model» (pre-existing, wf-assets).
 
 ## Published dev folders (`C:/Users/user/Desktop/RustyHammer/builds/dev`)
-- `20261130-124329-13f4c2a`: batch 10. **current**.
-- `20261130-121809-bf16929`: batch 9. prev.
+- `20261130-133614-e47f885`: batch 12. **current**.
+- `20261130-131313-e2a624b`: batch 11. prev.
+- `20261130-124329-13f4c2a`: batch 10.
+- `20261130-121809-bf16929`: batch 9.
 - `20261130-120803-696fa5e`: batch 8.
 - `20261130-113838-2267432`: batch 7.
 - `20261130-104252-8e9cbcb`: batch 6.

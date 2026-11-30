@@ -30,6 +30,7 @@ mod editor;
 mod faces;
 mod ground;
 mod hidden;
+mod daylight;
 mod env;
 mod eyes;
 mod foliage;
@@ -441,7 +442,7 @@ fn main() {
     };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
-        actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1) });
+        actions.push(Action::Shot { path, pos: Some(pos), ang: Some(ang), width: Some(size.0), height: Some(size.1), even: false });
     }
     if offscreen && control.is_none() && bench.is_none() {
         actions.push(Action::Quit);
@@ -512,6 +513,7 @@ fn main() {
     embedded_asset!(app, "wf.wgsl");
     embedded_asset!(app, "wf_prepass.wgsl");
     lit::add(&mut app);
+    daylight::add(&mut app);
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);

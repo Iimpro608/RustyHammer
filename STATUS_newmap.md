@@ -80,6 +80,51 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 - tools++ is found again at RustyHammer/toolsplusplus (copied there after the move): proven without any override from the published builds/dev/20261130-113838-2267432 and from the worktree exe, vbsp.log starts «Breadworks - vbsp++». Without tools++ and without a compiler set in «Настройки сборки» the build window now says that toolsplusplus is missing; the game's own vbsp is used only when chosen there (it refuses several stock skies). `WF_TOOLSPP` can name another tools++ folder; the checks no longer set it.
 - Opening «Собрать карту» closes the window of the last finished build (buildmodes asserts it).
 
+### Grounds the game has no blend for: the map's own blend (2026-11-30)
+
+- «Камень» is NATURE/BLENDROCKDIRT008C at 255 (cliffface002a); BLENDROCKDIRT008A is LightmappedGeneric cliffface001a and drew as stripes.
+- «Снег» and «Песок» get their own WorldVertexTransition file in the project content, `content/materials/rh_<slug>/ground_<key>.vmt`, stock textures only. Snow is dirtfloor012a | snowfloor001a. Sand is dirtfloor004a | sandfloor009a; BLENDSANDSAND008A's second texture is grass-like, so its path showed nothing (B6-14). The squares are at alpha 255, and «Тропа» or the brush paints toward 0. The file is titled with the ground's label in `content/names.json`, and the surface label shows «Рельеф · снег».
+- The pack stage packs the file into the BSP. No vtf of ours goes in.
+- `GroundPreset.own` is the general way: any ground without a usable stock blend names two stock textures there.
+
+| check | 1.0 | 1.5 |
+|---|---|---|
+| newmap_grounds | ok (25): own blends, a single file plus names.json, both textures in the game | ok (25) |
+| newmap_ownblend (new) | ok (18): new map by input, «Рельеф · снег/песок» under the cursor, «Черновик» exit 0, the vmt in the BSP pakfile byte for byte, still named after save/close/reopen | ok (18), sand15 card/built/reopen looked at |
+| wf-terrain tpn.py sand snow (my exe, own port) | ok: 23/23 inside, 0 stray, colour diff sand 50, snow 224 | ok with pixel scaling in a copy (sand 48, snow 220); their tpn.py samples logical coords on a physical-pixel shot, reported to wf-terrain |
+
+- nmlib port guard: a port answers only when the editor's log shows its own pid with that port; otherwise the run stops and kills its editor.
+
+### Build safety, review 4 P1 (2026-11-30)
+
+- Plain builds run in a new folder `<out>/.rh_build/<ms>-<pid>-<k>` (marked `.rh_job`, removed when the build ends). The cut map of «Область», the compilers' files and addon models (`.rh_addon_models`) live only there. The BSP is renamed over the last good one only when whole, and the logs are moved out. Install copies beside the game's map and renames over it.
+- An output folder that is the map's folder, above it, or its content is refused in plain Russian, in the build window (`Missing` key `output`) and in «Настройки сборки». `.plaintimes.json` stays in `<out>`.
+- newmap_buildsafe: 7 of 7 failed on the old exe (source vmf overwritten; a cancelled full build deleted the last BSP). It passes at 1.0 and 1.5; buildmodes and ownblend pass at 1.0.
+
+### «Проблемы» on an empty map
+
+- A new map listed its sun, sun disc, fog and shadows as «далеко за краем карты» (4 on every size): they stand at sky/2, and the bounds came from the drawn world without the sky walls. «Outside» now means outside the box of all brushes, sky included, and also past the drawn world's bounds. Whole-map classes are never counted.
+- newmap_noproblems: every size shows 0 at 1.0 and 1.5, and a crate written above the sky is still the one problem. It failed (4 per size) on the old exe.
+
+### Heightmap export and «Положить в игру» (2026-11-30)
+
+- Heightmap export takes only a .png name (adds the extension when there is none). It refuses the map and its project, and a folder. An existing file is replaced only when the save dialog asked; the system save dialog asks by default, and a direct `export` call needs `replace: true`. It writes `*.png.rh_part`, then renames. Covered in newmap_heightmap; the old exe replaced a picture silently.
+- Game-folder reasons name the button and the folder («Нажмите «Найти…» в строке Garry's Mod… выберите папку GarrysMod»). Picking the inner `garrysmod` folder is taken as its GarrysMod.
+- A failed install gives the reason in Russian by error kind; the system text goes to the log. A failed game start says to type `map <name>` in the console. `WF_GMOD=""` simulates a machine without Steam.
+- newmap_install (none / wrong / inner garrysmod / right game; blocked maps folder) passes at 1.0 and 1.5, shots looked at.
+
+### No Garry's Mod: the line and «Найти…» (2026-11-30)
+
+- Start screen: a line across the top «Игра Garry's Mod не найдена — материалы и модели не видны» with «Найти…»; the emblem shrinks by its height so the buttons stay put. 3D view of a map whose project has no game (and takes game content): the same line over the view. Once found but the map was read without it: «Перечитать» (only when saved).
+- «Найти…» asks for the GarrysMod folder (`project pick what=gmod`). A folder without the game is refused under the line; the inner `garrysmod` folder counts as its GarrysMod. The choice is kept in `gmod.txt` beside settings.json for every map without its own game folder, a project with a wrong game folder takes it, and a saved open map is read again.
+- `WF_PICK_DRY=1` makes «Найти…» only note what was asked (`project asked`), so a hidden check never puts a system dialog on the desktop.
+- newmap_nogame: passes at 1.0 and 1.5, shots looked at (checker → ground after the pick, no line after a restart). The start screen's left column ends above the version line with the line shown.
+- Seen, not mine: at 1.5 without any line, «или перетащите файл .vmf» runs into the version line on the start screen.
+
+### Batch-12 world_walk «Черновик» stall
+
+- Not reproduced on the same exe: world_walk (own sandbox) and newmap_reopenbuild (default new map → save → restart → «Последние проекты» → draft) pass at 1.0 and 1.5. In the stalled run no work folder was made and no error was logged, so start() was never reached; the GPU had reset several times minutes before.
+
 ### Foreign maps (newmap_foreign.py, 17 files)
 
 | file | from | MB | opens | s | untouched save = file | edit touches only its blocks | visgroups | note lists |

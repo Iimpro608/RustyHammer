@@ -53,9 +53,9 @@
       "show": [{ "cmd": "foliage", "op": "paint", "center": [600, 0, 0], "radius": 320, "stroke": 7101, "preset": "forest" }]
     },
     {
-      "say": "Откройте вкладку «Мир» справа вверху и выберите «Туман».",
+      "say": "Откройте вкладку «Мир» справа вверху и щёлкните плитку «Туман».",
       "point": ["world:preset:misty_morning", "tab:world"],
-      "done": { "label": "Мир: туман", "n": 1 },
+      "done": { "weather": "misty_morning" },
       "show": [{ "cmd": "world", "op": "preset", "preset": "misty_morning" }]
     },
     {

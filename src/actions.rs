@@ -56,6 +56,10 @@ pub enum Action {
         width: Option<u32>,
         #[serde(default)]
         height: Option<u32>,
+        /// In the even editor light, without the map's night, fog and sky, whatever the view shows: the
+        /// start screen's pictures stay readable for dark maps.
+        #[serde(default)]
+        even: bool,
     },
     /// PNG of the editor's own window with its panels (not the screen); needs a window, hidden or not.
     WindowShot { path: PathBuf },
@@ -860,6 +864,8 @@ pub enum ToolReq {
     Foliage,
     Block,
     Vertex,
+    /// «Вершины» for a slope: only the top edges, and they go up and down.
+    Slope,
     Clip,
 }
 
@@ -1445,7 +1451,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             world.entity_mut(cam).insert(tf2);
             Ok(camera_json(&tf2, world.resource::<CamCtl>()))
         }
-        Action::Shot { path, pos, ang, width, height } => {
+        Action::Shot { path, pos, ang, width, height, even } => {
             if let Err(e) = check_png_path(&path) {
                 p.answer(Err(e));
                 return None;
@@ -1469,19 +1475,26 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let mut img = Image::new_target_texture(size.0, size.1, TextureFormat::Bgra8UnormSrgb, None);
             img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let image = world.resource_mut::<Assets<Image>>().add(img);
-            let (fog, sky) = crate::env::copy_view_env(world, cam);
+            // the game-light views shade by their own lights: even light only replaces the flat view's night
+            let even = even && world.get_resource::<crate::lit::Lit>().is_none_or(|l| l.mode == crate::lit::Mode::Flat);
+            let (fog, sky) = if even { (None, None) } else { crate::env::copy_view_env(world, cam) };
+            let clear = if even { ClearColorConfig::Custom(world.resource::<crate::env::EnvState>().day_clear) } else { ClearColorConfig::default() };
             let cam = world
                 .spawn((
                     Camera3d::default(),
-                    Camera { order: -1, ..default() },
+                    Camera { order: -1, clear_color: clear, ..default() },
                     proj,
                     Tonemapping::None,
                     shot_tf,
                     RenderTarget::Image(image.clone().into()),
-                    crate::env::main_layers(),
+                    // without the moon's layer the flat night's moon does not reach this view
+                    if even { bevy::camera::visibility::RenderLayers::layer(0) } else { crate::env::main_layers() },
                     ShotCam,
                 ))
                 .id();
+            if even {
+                world.entity_mut(cam).insert(AmbientLight::default());
+            }
             if let Some(f) = fog {
                 world.entity_mut(cam).insert(f);
             }
@@ -2320,20 +2333,22 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     _ => "catalogue is still loading".into(),
                 })
             } else {
+                let t0 = std::time::Instant::now();
                 let found = c.search(query.as_deref().unwrap_or(""), cat.as_deref().unwrap_or(""), pack.as_deref().unwrap_or(""), show_hidden);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let total = found.len();
                 let items: Vec<Value> = found
                     .into_iter()
                     .skip(offset.unwrap_or(0))
                     .take(limit.unwrap_or(50))
                     .map(|i| {
-                        json!({"model": i.path, "pack": i.pack_title, "cat": i.cat, "cat_label": i.cat_label, "static": i.static_prop,
+                        json!({"model": i.path, "title": c.display(&i.path), "pack": i.pack_title, "cat": i.cat, "cat_label": i.cat_label, "static": i.static_prop,
                                "class": if i.static_prop {"prop_static"} else {"prop_dynamic"}, "hidden_by_default": i.banned || i.cat == "sky",
                                "on_map": i.on_map, "favorite": c.favorites.contains(&i.path)})
                     })
                     .collect();
                 let cats: Vec<Value> = c.cats.iter().chain(c.bans.iter()).map(|x| json!({"code": x.code, "label": x.label})).collect();
-                Ok(json!({"total": total, "items": items, "cats": cats}))
+                Ok(json!({"total": total, "items": items, "cats": cats, "ms": (ms * 100.0).round() / 100.0}))
             }
         }
         Action::Favorite { model, on } => {
@@ -2367,6 +2382,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "foliage" => Some(ToolReq::Foliage),
                 "block" => Some(ToolReq::Block),
                 "vertex" => Some(ToolReq::Vertex),
+                "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 _ => None,
             };

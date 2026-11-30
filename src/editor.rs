@@ -743,6 +743,18 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
         }
     }
+    // redo of an addition picks what came back, as the addition itself did
+    if redo {
+        let ents: BTreeSet<u64> = g.changes.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
+        let solids: BTreeSet<u64> = g.solids.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
+        if !ents.is_empty() || !solids.is_empty() {
+            world.resource_mut::<Selection>().ids = ents;
+            let mut bs = world.resource_mut::<crate::brushes::BrushSel>();
+            bs.ids = solids;
+            bs.seed = None;
+            bs.reach = None;
+        }
+    }
     let label = g.label.clone();
     let mut h = world.resource_mut::<History>();
     if redo { h.undo.push(g) } else { h.redo.push(g) }

@@ -537,13 +537,16 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
 
     let m = (full.width() * 0.035).clamp(28.0, 88.0);
-    let inner = full.shrink(m);
+    let line = super::nogame::start_line(ui, full, actions);
+    let mut inner = full.shrink(m);
+    inner.min.y = inner.min.y.max(full.top() + line + 8.0);
     let lw = (full.width() * 0.27).clamp(330.0, 560.0);
     let left = egui::Rect::from_min_size(inner.min, egui::vec2(lw, inner.height()));
     let right = egui::Rect::from_min_max(egui::pos2(left.right() + m * 1.1, inner.top()), inner.max);
 
     // left: emblem, name, the ways in
-    let es = (lw * 0.42).clamp(128.0, 236.0);
+    // the line about a missing game takes its room from the emblem, so the buttons stay where they were
+    let es = ((lw * 0.42).clamp(128.0, 236.0) - line).max(64.0);
     let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
     glow(&p, er.center(), es * 0.9, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 26));
     p.image(emblem(ctx, false, es), er, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);

@@ -304,29 +304,6 @@ fn sky_fog_from(sky: &mut Ent, fog: &Ent) {
     sky.set("fogmaxdensity", fmt_num(n("fogmaxdensity", 1.0)));
 }
 
-/// The moon, fog, disc and shadows of a weather preset for a new map, set around `origin` as the
-/// generator places them; for the new-map card.
-#[allow(dead_code)]
-pub fn preset_entities(code: &str, origin: [f32; 3]) -> Option<Vec<Ent>> {
-    let p = PRESETS.iter().find(|p| p.code == code)?;
-    let yaw = "35";
-    let h = fmt_num(p.height);
-    let at = |dx: f32| crate::doc::fmt_vec3([origin[0] + dx, origin[1], origin[2]]);
-    let fog = format!("{} {} {}", p.fog[0], p.fog[1], p.fog[2]);
-    let mk = |class: &str, dx: f32, kv: &[(&str, String)]| {
-        let mut v: Vec<(String, String)> = vec![("classname".into(), class.into())];
-        v.extend(kv.iter().map(|(a, b)| (a.to_string(), b.clone())));
-        v.push(("origin".into(), at(dx)));
-        Ent { kv: v, subs: String::new() }
-    };
-    Some(vec![
-        mk("light_environment", 0.0, &[("angles", format!("0 {yaw} 0")), ("pitch", format!("-{h}")), ("_light", p.moon.into()), ("_lightHDR", "-1 -1 -1 1".into()), ("_lightscaleHDR", "1".into()), ("_ambient", p.ambient.into()), ("_ambientHDR", "-1 -1 -1 1".into()), ("_AmbientScaleHDR", "1".into()), ("SunSpreadAngle", "0.5".into())]),
-        mk("env_fog_controller", 64.0, &[("angles", "0 0 0".into()), ("fogenable", "1".into()), ("fogblend", "0".into()), ("fogcolor", fog.clone()), ("fogcolor2", fog), ("fogstart", fmt_num(p.fog_start)), ("fogend", fmt_num(p.fog_end)), ("fogmaxdensity", fmt_num(p.fog_density)), ("farz", fmt_num(((p.fog_end * 1.23) / 100.0).round() * 100.0)), ("fogdir", "1 0 0".into()), ("spawnflags", "1".into())]),
-        mk("env_sun", 128.0, &[("use_angles", "1".into()), ("angles", format!("0 {yaw} 0")), ("pitch", format!("-{h}")), ("rendercolor", p.disc.into()), ("size", "15".into()), ("overlaymaterial", "sprites/light_glow02_add_noz".into()), ("overlaysize", "6".into()), ("overlaycolor", p.glow.into()), ("HDRColorScale", "1".into())]),
-        mk("shadow_control", 192.0, &[("angles", format!("{h} {yaw} 0")), ("color", p.shadow.into()), ("distance", "75".into())]),
-    ])
-}
-
 /// Ids for entities a preset adds (id 0 stands for «new»).
 fn alloc_new(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Vec<(u64, Option<Ent>)> {
     let mut ed = world.resource_mut::<Editor>();
@@ -543,7 +520,8 @@ impl WorldUi {
     pub fn stroke_for(&mut self, what: &str, fresh: bool) -> u64 {
         let now = std::time::Instant::now();
         match &mut self.stroke {
-            Some((w, id, t)) if w == what && !fresh && now.duration_since(*t).as_secs_f32() < 1.0 => {
+            // a press that moved the slider and the drag that follows it are one change
+            Some((w, id, t)) if w == what && (!fresh || now.duration_since(*t).as_secs_f32() < 0.3) && now.duration_since(*t).as_secs_f32() < 1.0 => {
                 *t = now;
                 *id
             }

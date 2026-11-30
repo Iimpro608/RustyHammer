@@ -28,6 +28,7 @@ mod files_win;
 mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
+mod things;
 mod toolgroups;
 mod windows;
 
@@ -70,6 +71,8 @@ pub enum Tool {
     Rotate,
     Place(String),
     Light,
+    /// «Игровые»: a game thing of the kind chosen in its panel.
+    Thing,
     Scatter,
     Erase,
     Foliage,
@@ -96,6 +99,7 @@ impl Tool {
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Esc — хватит"),
             Tool::Light => ("Свет", "щелчок ставит источник, Esc — хватит"),
+            Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
             Tool::Foliage => ("Растения", "ведите по земле; Shift — стереть, Alt+щелчок — взять модель, колесо — размер"),
@@ -177,6 +181,7 @@ pub struct UiState {
     help: bool,
     confirm_exit: bool,
     pub lamp: crate::lamp::Lamp,
+    pub thing: things::ThingUi,
     num: NumEdit,
     drag: Option<bool>,
     hd: handles::Handles,
@@ -284,6 +289,7 @@ impl UiState {
             help: false,
             confirm_exit: false,
             lamp: Default::default(),
+            thing: Default::default(),
             num: NumEdit::default(),
             drag: None,
             hd: handles::Handles::default(),
@@ -392,6 +398,10 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 Tool::Place(m)
             }
             ToolReq::PlaceLight => Tool::Light,
+            ToolReq::Thing(kind, sound) => {
+                things::take(&mut ui, kind.as_deref().unwrap_or(""), sound);
+                Tool::Thing
+            }
             ToolReq::Scatter => {
                 ui.tab = Tab::Browser;
                 ui.browser.source = browser::Source::Catalog;
@@ -610,7 +620,7 @@ pub(crate) fn cam_control(
     };
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if matches!(ui.tool, Tool::Place(_)) && !looking {
+        if (matches!(ui.tool, Tool::Place(_)) || (ui.tool == Tool::Thing && ui.thing.kind == "spawn")) && !looking {
             let step = view.place_turn_step();
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
         } else if ui.tool == Tool::Foliage && !looking {
@@ -786,7 +796,7 @@ fn hotkeys(
             actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None, even: false });
         }
     }
-    if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
+    if (matches!(ui.tool, Tool::Place(_)) || ui.tool == Tool::Thing) && !ctrl && !alt {
         let step = view.place_turn_step();
         if jp(KeyCode::KeyZ) {
             ui.place_yaw = (ui.place_yaw - step).rem_euclid(360.0);
@@ -1395,6 +1405,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
             }
         }
+        Tool::Thing => {
+            let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            let yaw = world.resource::<UiState>().place_yaw;
+            things::viewport(world, if over_ui { None } else { hit }, clicked, yaw);
+        }
         Tool::Scatter | Tool::Erase => {
             world.resource_mut::<UiState>().ghost_origin = None;
             if buttons.just_released(MouseButton::Left) {
@@ -1916,7 +1931,7 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>, view: Option<Res<ViewState>>) {
     // heights of the selected brushes, for the cut sheet
     let brush_box = match (bsel, bview) {
         (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
@@ -1989,10 +2004,52 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    // spawns always show the player's box: whether one fits is the first thing to see
+    let spawn_c = Color::srgb(0.35, 0.9, 0.45);
+    for id in ents.markers.iter().take(4000) {
+        if view.as_ref().is_some_and(|v| v.hidden.contains(id) || v.culled.contains(id)) {
+            continue;
+        }
+        let Some(p) = ents.pick.get(id) else { continue };
+        if p.local_max.y != crate::things::HULL_HEIGHT {
+            continue;
+        }
+        let o = p.world_from_local.w_axis.truncate();
+        things::draw_spawn(&mut gizmos, o, p.world_from_local.transform_vector3(Vec3::X), if sel.ids.contains(id) { Color::srgb(1.0, 0.82, 0.2) } else { spawn_c });
+    }
+    if let Some(ed) = &ed {
+        for id in sel.ids.iter().take(50) {
+            let (Some(e), Some(p)) = (ed.doc.get(*id), ents.pick.get(id)) else { continue };
+            if p.model.is_none() {
+                things::draw_shape(&mut gizmos, e, p.world_from_local.w_axis.truncate(), p.world_from_local.transform_vector3(Vec3::X).normalize_or(Vec3::X));
+            }
+        }
+    }
     for f in &figs.0 {
         tools::draw_figure(&mut gizmos, *f);
     }
     let Some(ui) = ui else { return };
+    if ui.tool == Tool::Thing {
+        if let Some((o, a, n)) = ui.thing.ghost {
+            let k = ui.thing.kind();
+            let c = Color::srgb(1.0, 0.82, 0.2);
+            match k.key {
+                "spawn" => things::draw_spawn(&mut gizmos, o, scene::view_dir(0.0, a[1]), c),
+                "sound" => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
+                    gizmos.sphere(Isometry3d::from_translation(o), 1250.0, Color::srgba(0.51, 0.72, 1.0, 0.5));
+                }
+                _ => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 6.0, c);
+                    if matches!(k.mount, crate::things::Mount::Surface(_)) {
+                        gizmos.arrow(o, o + n * 32.0, c);
+                    }
+                    let e = crate::things::new_thing(k, to_source(o), a, None);
+                    things::draw_shape(&mut gizmos, &e, o, scene::view_dir(-a[0], a[1]));
+                }
+            }
+        }
+    }
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
             let lc = ui.lamp.color();
@@ -2206,13 +2263,13 @@ fn ui_system(
 
     let brush_hidden = brush_view.as_ref().map(|b| b.hidden).unwrap_or(0);
     let brush_count = brush_view.map(|b| b.count).unwrap_or(0);
-    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) {
+    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) {
         u.tab = Tab::Props;
     }
     u.extra.brush_seen = brush_count;
     let sel_vec: Vec<u64> = sel.ids.iter().copied().collect();
     // leaving the placing tools shows the card of what was just put down
-    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage);
+    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage);
     if u.was_placing && !placing && !sel_vec.is_empty() && !u.browser.replace_for {
         u.tab = Tab::Props;
     }
@@ -2221,7 +2278,7 @@ fn ui_system(
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
         // zones picked in the «Мир» tab are edited right there
         let zones = u.tab == Tab::World && world_ui.zones_on;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -2699,6 +2756,14 @@ fn ui_system(
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
+        if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
+            let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+            let playing = sounds.playing.as_ref().map(|p| p.0.clone());
+            let h = (ui.available_height() * 0.62).max(220.0);
+            let out = egui::ScrollArea::vertical().id_salt("thing_panel").max_height(h).show(ui, |ui| frame.show(ui, |ui| things::tool_panel(ui, u, &mut actions, &lib.vfs, playing.as_deref())));
+            theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
+        }
+        things::cursor_hint(ui.ctx(), u);
         if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
         }
@@ -3267,6 +3332,7 @@ fn ui_system(
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
+        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 
@@ -3407,6 +3473,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Cutout => {
             frame.show(ui, |ui| cutout::options(ui, u, actions));
         }
+        Tool::Thing => {}
         Tool::Block => {
             frame.show(ui, |ui| {
                 theme::section(ui, "Новый блок");

@@ -17,6 +17,8 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::ToolErase, "Стереть", "Кисть убирает вещи выбранных видов"),
             (Cmd::ToolFaces, "Грани", "Материал и текстура граней построек, пипетка"),
             (Cmd::ToolTerrain, "Рельеф", "Кисть: поднять, опустить, сгладить, выровнять, шум, краска"),
+            (Cmd::TerrainNew, "Новый рельеф", "Нарисовать прямоугольник новой земли, которую можно лепить"),
+            (Cmd::WaterCreate, "Вода", "Нарисовать озеро или пруд прямоугольником на земле"),
             (Cmd::ToolMeasure, "Линейка", "Расстояние между двумя точками, в метрах"),
             (Cmd::ToolFigure, "Фигура", "Человек в полный рост — для масштаба"),
             (Cmd::ToolMove, "Стрелки", "Двигать только стрелками, без рамки выбора"),
@@ -54,6 +56,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::Problems, "Проблемы", "Что висит в воздухе, утонуло или стоит внутри"),
             (Cmd::History, "История", "Все шаги правки и сохранённые варианты"),
             (Cmd::Stats, "Статистика", "Сколько чего на карте"),
+            (Cmd::Heavy, "Что тяжёлое", "Что нагружает карту и как облегчить"),
             (Cmd::Keys, "Клавиши", "Шпаргалка сочетаний"),
             (Cmd::Tour, "Знакомство", "Короткий показ редактора заново"),
             (Cmd::Palette, "Найти команду", "Любая команда словами — Ctrl+K"),
@@ -70,6 +73,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
     Some(match c {
         Cmd::ToolLight => Tool::Light,
         Cmd::ToolScatter => Tool::Scatter,
+        Cmd::ToolFoliage => Tool::Foliage,
         Cmd::ToolErase => Tool::Erase,
         Cmd::ToolMeasure => Tool::Measure,
         Cmd::ToolFigure => Tool::Figure,
@@ -78,7 +82,11 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolBlock => Tool::Block,
         Cmd::ToolVertex => Tool::Vertex,
         Cmd::ToolClip => Tool::Clip,
+        Cmd::ToolBuild => Tool::Build,
+        c if super::toolgroups::build_kind(c).is_some() => Tool::Build,
         Cmd::ToolMove => Tool::Move,
+        Cmd::ToolRotate => Tool::Rotate,
+        Cmd::ToolPlace => Tool::Place(String::new()),
         _ => return None,
     })
 }

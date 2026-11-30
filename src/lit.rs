@@ -98,6 +98,22 @@ pub struct BakeStats {
     pub tris_out: usize,
 }
 
+/// A build reading belongs to one loaded map and one file version; anything else is stale.
+type BakeFor = (Option<Instant>, PathBuf, Option<SystemTime>);
+
+/// Sky cover belongs to one loaded map, document revision and world geometry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SkyFor {
+    map: Option<Instant>,
+    rev: u64,
+    world: usize,
+}
+
+fn sky_for(world: &World) -> SkyFor {
+    let ed = world.resource::<crate::editor::Editor>();
+    SkyFor { map: world.resource::<Lit>().loaded_at, rev: ed.revision, world: Arc::as_ptr(&ed.world_bvh) as usize }
+}
+
 #[derive(Resource)]
 pub struct Lit {
     pub mode: Mode,
@@ -107,7 +123,8 @@ pub struct Lit {
     pub quality: usize,
     pub bsp: Option<PathBuf>,
     pub bake: Option<Arc<Baked>>,
-    job: Option<Mutex<mpsc::Receiver<Result<Baked, String>>>>,
+    /// Reading a build, for the map loaded at that time and that file with its time stamp.
+    job: Option<(Mutex<mpsc::Receiver<Result<Baked, String>>>, BakeFor)>,
     pub error: Option<String>,
     pub stats: BakeStats,
     /// Meshes this module made, so a mesh brushes.rs or the terrain tool rebuilds is noticed and cut again.
@@ -122,7 +139,9 @@ pub struct Lit {
     pub lights: Vec<DocLight>,
     pub sun: Option<litbake::DocSun>,
     pub sky: Option<Arc<SkyGrid>>,
-    sky_job: Option<Mutex<mpsc::Receiver<SkyGrid>>>,
+    sky_job: Option<(Mutex<mpsc::Receiver<SkyGrid>>, SkyFor)>,
+    /// What the shown cover was computed from.
+    sky_for: Option<SkyFor>,
     buffer_rev: Option<u64>,
     buffer_dirty: bool,
     last_edit: Option<Instant>,
@@ -163,6 +182,7 @@ impl Default for Lit {
             sun: None,
             sky: None,
             sky_job: None,
+            sky_for: None,
             buffer_rev: None,
             buffer_dirty: true,
             last_edit: None,
@@ -246,6 +266,26 @@ pub fn add(app: &mut App) {
 }
 
 /// The light switch over the bottom of the 3D view, with the light-level legend when the overlay is on.
+const BAR_RECT: &str = "wf_light_bar_rect";
+
+/// Where a light tool window opens and how tall it may grow without covering the light bar's mode
+/// switch, wherever the layout puts the bar. `slot` shifts each window one width to the right.
+pub fn tool_window_place(ctx: &bevy_egui::egui::Context, slot: usize) -> (bevy_egui::egui::Pos2, f32) {
+    use bevy_egui::egui::{pos2, vec2};
+    let screen = ctx.content_rect();
+    let dx = slot as f32 * 390.0;
+    let bar: Option<bevy_egui::egui::Rect> = ctx.data(|d| d.get_temp(bevy_egui::egui::Id::new(BAR_RECT)));
+    let top = screen.top() + 60.0;
+    match bar {
+        Some(b) if b.center().y < screen.center().y => {
+            let y = b.bottom() + 40.0;
+            (pos2(b.left() + dx, y), (screen.bottom() - 48.0 - y).max(160.0))
+        }
+        Some(b) => (screen.left_top() + vec2(110.0 + dx, 60.0), (b.top() - 16.0 - top).max(160.0)),
+        None => (screen.left_top() + vec2(110.0 + dx, 60.0), (screen.height() - 200.0).max(160.0)),
+    }
+}
+
 fn bar(
     mut contexts: bevy_egui::EguiContexts,
     mut lit: ResMut<Lit>,
@@ -255,6 +295,7 @@ fn bar(
     mut icons: Local<Option<crate::icons::IconSet>>,
     ed: Option<Res<crate::editor::Editor>>,
     settings: Res<crate::settings::Settings>,
+    mut uis: Option<ResMut<crate::ui::UiState>>,
 ) -> Result {
     use crate::icons::Icon;
     use crate::ui::theme;
@@ -262,17 +303,21 @@ fn bar(
     if ed.is_none() {
         return Ok(());
     }
-    // the simple layout turns game light on from «Ещё»; the bar shows only while it is on, to go back
-    if settings.simple && lit.mode == Mode::Flat && lit.want.is_none() && !eyes.on && !listen.open {
+    // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
+    // player's eyes or listening is on, so there is always a way back
+    let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
+    let Some(at) = uis.as_mut().and_then(|u| {
+        u.tg.light_pin = pin;
+        u.tg.light_at
+    }) else {
         return Ok(());
-    }
+    };
     let ctx = contexts.ctx_mut()?.clone();
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
-    let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("light_bar"))
         .order(egui::Order::Middle)
-        .pivot(egui::Align2::CENTER_BOTTOM)
-        .fixed_pos(screen.center_bottom() + egui::vec2(0.0, -36.0))
+        .fixed_pos(at)
+        .constrain_to(crate::ui::theme::work_rect())
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -288,6 +333,7 @@ fn bar(
                     };
                     let r = ui.scope(|ui| theme::segmented(ui, set, &items, cur));
                     theme::mark(ui.ctx(), "light:mode", r.response.rect);
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(BAR_RECT), r.response.rect));
                     if let Some(k) = r.inner {
                         lit.want = Some([Mode::Flat, Mode::Fast, Mode::Baked][k]);
                     }
@@ -326,6 +372,8 @@ fn bar(
                             }
                         });
                         theme::mark(ui.ctx(), "light:quality", r.response.rect);
+                    }
+                    if lit.mode != Mode::Flat {
                         let r = theme::icon_button(ui, set, Icon::Search, "Проверка света: щуп, самые тёмные места, источники, которые ничего не освещают", check.open, true);
                         theme::mark(ui.ctx(), "light:check", r.rect);
                         if r.clicked() {
@@ -502,6 +550,10 @@ fn drive(world: &mut World) {
         l.mat_names.clear();
         l.sky = None;
         l.sky_job = None;
+        l.sky_for = None;
+        // a reading started for the previous map never lands on this one
+        l.job = None;
+        l.failed = None;
         l.buffer_dirty = true;
         l.buffer_rev = None;
         l.prop_tags.clear();
@@ -539,7 +591,13 @@ fn drive(world: &mut World) {
             l.buffer_dirty = true;
         }
     }
-    if world.resource::<Lit>().sky.is_none() && world.resource::<Lit>().sky_job.is_none() {
+    // moved walls or big props change the cover; edits come in bursts, so wait for them to settle
+    let want = sky_for(world);
+    let (have, pending, settled) = {
+        let l = world.resource::<Lit>();
+        (l.sky_for, l.sky_job.as_ref().map(|j| j.1), l.last_edit.is_none())
+    };
+    if have != Some(want) && pending != Some(want) && (have.is_none() || settled) {
         start_sky(world);
     }
     if world.resource::<Lit>().buffer_dirty {
@@ -585,19 +643,28 @@ pub fn start_bake(world: &mut World) {
     };
     let (tx, rx) = mpsc::channel();
     let p = path.clone();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         let _ = tx.send(Baked::load(&p));
     });
+    let stamp = bsp_stamp(&path);
     let mut l = world.resource_mut::<Lit>();
+    let tag = (l.loaded_at, path.clone(), stamp);
     l.bsp = Some(path);
     l.error = None;
-    l.job = Some(Mutex::new(rx));
+    l.job = Some((Mutex::new(rx), tag));
 }
 
 fn poll_jobs(world: &mut World) {
-    let got = world.resource::<Lit>().job.as_ref().and_then(|j| j.lock().unwrap().try_recv().ok());
-    if let Some(r) = got {
+    let got = world.resource::<Lit>().job.as_ref().and_then(|j| j.0.lock().unwrap().try_recv().ok().map(|r| (r, j.1.clone())));
+    if let Some((r, tag)) = got {
         world.resource_mut::<Lit>().job = None;
+        // published only for the map and the build file it was read for
+        let now_for = world.resource::<Lit>().loaded_at;
+        if tag.0 != now_for || find_bsp(world).as_ref() != Some(&tag.1) {
+            crate::wlog!("свет сборки {} отброшен: открыта другая карта или другая сборка", tag.1.display());
+            world.resource_mut::<Lit>().bsp_checked = None;
+            return;
+        }
         match r {
             Ok(b) => {
                 let pages = b.pages.len() as u32;
@@ -628,18 +695,24 @@ fn poll_jobs(world: &mut World) {
             }
         }
     }
-    let sky = world.resource::<Lit>().sky_job.as_ref().and_then(|j| j.lock().unwrap().try_recv().ok());
-    if let Some(s) = sky {
+    let sky = world.resource::<Lit>().sky_job.as_ref().and_then(|j| j.0.lock().unwrap().try_recv().ok().map(|s| (s, j.1)));
+    if let Some((s, tag)) = sky {
+        let current = world.contains_resource::<crate::editor::Editor>().then(|| sky_for(world));
         let mut l = world.resource_mut::<Lit>();
         l.sky_job = None;
-        l.sky = Some(Arc::new(s));
-        l.buffer_dirty = true;
+        // a newer edit already asked for another cover; this one still beats none on the same map
+        if current.is_some_and(|c| c.map == tag.map) {
+            l.sky = Some(Arc::new(s));
+            l.sky_for = Some(tag);
+            l.buffer_dirty = true;
+        }
     }
 }
 
 // ------------------------------------------------------------------------------------------ sky cover
 
-/// Highest solid surface over each 64-unit cell: world brushes and big props (houses), not foliage.
+/// Highest solid surface over each 64-unit cell: world brushes, and big props (houses) where they have air
+/// under them. A pile, cart or cauldron standing on the ground covers nothing.
 fn start_sky(world: &mut World) {
     let ed = world.resource::<crate::editor::Editor>();
     let bvh = ed.world_bvh.clone();
@@ -662,7 +735,7 @@ fn start_sky(world: &mut World) {
         }
     }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    crate::bg::spawn(move || {
         use rayon::prelude::*;
         let w = ((hi.x - lo.x) / SKY_CELL).ceil().max(1.0) as usize;
         let h = ((hi.z - lo.z) / SKY_CELL).ceil().max(1.0) as usize;
@@ -682,15 +755,17 @@ fn start_sky(world: &mut World) {
                 let z = lo.z + (i / w) as f32 * SKY_CELL + SKY_CELL * 0.5;
                 let o = Vec3::new(x, hi.y + 64.0, z);
                 let span = hi.y - lo.y + 128.0;
-                let mut best = bvh.ray(o, Vec3::NEG_Y, span).map(|h| o.y - h.t).unwrap_or(f32::MIN);
+                let ground = bvh.ray(o, Vec3::NEG_Y, span).map(|h| h.t);
+                let mut best = ground.map(|t| o.y - t).unwrap_or(f32::MIN);
+                let ground_t = ground.unwrap_or(span);
                 let key = (((x - lo.x) / 512.0).floor() as i32, ((z - lo.z) / 512.0).floor() as i32);
                 for &k in by_col.get(&key).into_iter().flatten() {
                     let r = &roofs[k];
                     if x < r.2.x || x > r.3.x || z < r.2.z || z > r.3.z || r.3.y <= best {
                         continue;
                     }
-                    if let Some(hit) = crate::pick::ray_model(&r.0, &r.1, o, Vec3::NEG_Y, span) {
-                        best = best.max(o.y - hit.t);
+                    if let Some(t) = roof_over_air(&r.0, &r.1, o, ground_t) {
+                        best = best.max(o.y - t);
                     }
                 }
                 best
@@ -698,7 +773,27 @@ fn start_sky(world: &mut World) {
             .collect();
         let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
     });
-    world.resource_mut::<Lit>().sky_job = Some(Mutex::new(rx));
+    let tag = sky_for(world);
+    world.resource_mut::<Lit>().sky_job = Some((Mutex::new(rx), tag));
+}
+
+/// Head room a covered place needs under a prop's surface.
+const ROOF_AIR: f32 = 64.0;
+
+/// The prop's top along a downward ray from `o`, if a player could stand under it somewhere above the
+/// ground. Hits alternate entering and leaving a closed mesh, so the gaps after every second hit are air;
+/// a single hit is a sheet with air under it.
+fn roof_over_air(bvh: &crate::pick::Bvh, m: &Mat4, o: Vec3, ground_t: f32) -> Option<f32> {
+    let mut ts: Vec<f32> = Vec::new();
+    let mut t0 = 0.0;
+    while ts.len() < 8 && t0 < ground_t {
+        let Some(h) = crate::pick::ray_model(bvh, m, o + Vec3::NEG_Y * t0, Vec3::NEG_Y, ground_t - t0) else { break };
+        ts.push(t0 + h.t);
+        t0 += h.t + 0.5;
+    }
+    let first = *ts.first()?;
+    let exits: Vec<usize> = if ts.len() == 1 { vec![0] } else { (1..ts.len()).step_by(2).collect() };
+    exits.into_iter().any(|i| ts.get(i + 1).copied().unwrap_or(ground_t) - ts[i] >= ROOF_AIR).then_some(first)
 }
 
 // ------------------------------------------------------------------------------------------ buffer
@@ -991,14 +1086,40 @@ fn remove_shadow_lights(world: &mut World) {
 
 /// The lights nearest the camera also exist as engine lights with shadow maps; wf.wgsl takes back the
 /// share their shadow hides. The light's index rides in `radius` (index + 1).
+const SLOT_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// When each light was last in the view, for [`SLOT_GRACE`].
+#[derive(Resource, Default)]
+struct ShadowSeen(HashMap<usize, std::time::Instant>);
+
 fn shadow_lights(world: &mut World) {
     let (n, _) = quality(world);
     let n = if world.resource::<Lit>().mode == Mode::Baked { 0 } else { n };
-    let Some(cam) = world.query_filtered::<&GlobalTransform, With<MainCam>>().iter(world).next().map(|t| t.translation()) else { return };
+    let Some((cam, frustum)) = world.query_filtered::<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<MainCam>>().iter(world).next().map(|(t, f)| (t.translation(), *f)) else { return };
+    // a light whose reach misses the view lights nothing on screen, so its shadow slot goes to the next
+    // one; a light that has a slot keeps it for SLOT_GRACE after leaving the view, so turning the camera
+    // does not rebuild shadow maps back and forth
+    let held: HashSet<usize> = world.query::<&ShadowLight>().iter(world).map(|s| s.0).collect();
+    let now = std::time::Instant::now();
+    let mut seen = world.get_resource_or_insert_with(ShadowSeen::default).0.clone();
     let mut near: Vec<(f32, usize)> = {
         let l = world.resource::<Lit>();
-        l.lights.iter().enumerate().map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i)).filter(|(d, i)| *d < l.lights[*i].reach()).collect()
+        l.lights
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                let on = frustum.intersects_sphere(&bevy::camera::primitives::Sphere { center: bv(x.origin).into(), radius: x.reach() }, false);
+                if on {
+                    seen.insert(*i, now);
+                }
+                on || (held.contains(i) && seen.get(i).is_some_and(|t| now.duration_since(*t) < SLOT_GRACE))
+            })
+            .map(|(i, x)| (bv(x.origin).distance(cam) - x.reach() * 0.25, i))
+            .filter(|(d, i)| *d < l.lights[*i].reach())
+            .collect()
     };
+    seen.retain(|_, t| now.duration_since(*t) < SLOT_GRACE);
+    world.resource_mut::<ShadowSeen>().0 = seen;
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     near.truncate(n);
     let want: HashSet<usize> = near.iter().map(|x| x.1).collect();
@@ -1069,6 +1190,12 @@ impl Lit {
     }
 
     /// Still reading the build, cutting meshes or tracing the sky cover.
+    /// Shadow setting from outside the light panel (the picture presets).
+    pub fn set_quality(&mut self, q: usize) {
+        self.quality = q.min(QUALITY.len() - 1);
+        self.buffer_dirty = true;
+    }
+
     pub fn busy(&self) -> bool {
         self.want.is_some()
             || self.job.is_some()

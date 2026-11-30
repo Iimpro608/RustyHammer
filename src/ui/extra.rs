@@ -117,13 +117,35 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolMeasure => u.tool = Tool::Measure,
         Cmd::ToolFigure => u.tool = Tool::Figure,
         Cmd::ToolFaces => u.tool = Tool::Faces,
-        Cmd::ToolTerrain => u.tool = Tool::Terrain,
+        Cmd::ToolTerrain => {
+            u.tool = Tool::Terrain;
+            if let Some(m) = u.tg.mode_req.take() {
+                super::toolgroups::apply_mode(&mut u, m);
+            }
+        }
         Cmd::ToolBlock => u.tool = Tool::Block,
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
-        Cmd::ToolScatter | Cmd::ToolPlace => {
+        Cmd::ToolBuild => u.tool = Tool::Build,
+        c if super::toolgroups::build_kind(c).is_some() => {
+            u.tool = Tool::Build;
+            drop(u);
+            let kind = super::toolgroups::build_kind(c).unwrap_or_default();
+            let mut b = world.resource_mut::<crate::build::BuildUi>();
+            if b.kind != kind {
+                b.kind = kind;
+                b.draw = None;
+                b.grab = None;
+                b.slide = None;
+                b.sel = None;
+                b.egrab = None;
+            }
+        }
+        Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
+            } else if c == Cmd::ToolFoliage {
+                u.tool = Tool::Foliage;
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;
@@ -143,6 +165,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.extra.stats_open = !u.extra.stats_open;
             u.extra.stats = None;
         }
+        Cmd::Heavy => crate::opt::open_window(),
         Cmd::Problems => u.extra.problems_open = !u.extra.problems_open,
         Cmd::History => {
             u.extra.history_open = !u.extra.history_open;
@@ -158,9 +181,33 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.browser.focus_search = true;
         }
         Cmd::Tour => u.extra.tour = Some(0),
+        Cmd::GroupThings => u.tg.req = Some(super::toolgroups::Group::Things),
+        Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
+        Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
+        Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
+        Cmd::WorldPanel => {
+            drop(u);
+            let open = {
+                let mut w = world.resource_mut::<crate::world::WorldUi>();
+                w.open = !w.open;
+                w.open
+            };
+            // the panel is about the night: in the flat view it brings the moon, the fog and the sky in
+            if open && !world.resource::<crate::env::EnvState>().game {
+                world.resource_mut::<Actions>().push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
+            }
+        }
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::TerrainNew => {
+            drop(u);
+            world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+        }
+        Cmd::WaterCreate => {
+            drop(u);
+            world.resource_mut::<Actions>().push(crate::actions::Action::Water(crate::water::WaterReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+        }
         Cmd::TerrainView => {
             drop(u);
             let mut v = world.resource_mut::<crate::terrain::TerrainView>();
@@ -1391,6 +1438,13 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     find = Some(where_q(None, None, None, None, None, None, Some("mine=false".into())));
                 }
                 ui.label(theme::faint(format!("Удалено мной: {} — их на карте уже нет", st.removed)));
+                if !st.built.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(theme::dim("Постройки «Строить» (браши, в «вещи» не входят)"));
+                    for (k, n, b) in &st.built {
+                        row(ui, k, *n, Some(format!("{b} бр.")));
+                    }
+                }
             }
         });
     });

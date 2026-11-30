@@ -4,6 +4,7 @@
 mod actions;
 mod app;
 mod assets;
+mod bg;
 mod brush;
 mod bsp;
 mod litbsp;
@@ -15,6 +16,7 @@ mod litglow;
 mod brushedit;
 mod reshape;
 mod brushes;
+mod build;
 mod buildjob;
 mod catalog;
 mod cmds;
@@ -26,6 +28,7 @@ mod ground;
 mod hidden;
 mod env;
 mod eyes;
+mod foliage;
 mod listen;
 mod icons;
 mod input;
@@ -38,20 +41,32 @@ mod minimap;
 mod model;
 mod outline;
 mod owner;
+mod perf;
 mod pick;
+mod plainbuild;
 mod render;
 mod names;
+mod opt;
 mod scene;
 mod settings;
 mod sound;
 mod tagger;
 mod terrain;
 mod sculpt;
+mod water;
+mod disp_stale;
+mod disp_make;
+mod disp_new;
+mod paint;
+mod autopaint;
 mod texture;
+mod idle;
 mod tools;
 mod ui;
 mod vfs;
 mod work;
+mod world;
+mod world_ui;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -250,6 +265,7 @@ fn attach_parent_console() {
 fn main() {
     #[cfg(windows)]
     attach_parent_console();
+    bg::init_pool();
     let migration = app::early_init();
     log::init();
     if let Some(from) = &migration.from {
@@ -448,12 +464,13 @@ fn main() {
         app.add_plugins(
             DefaultPlugins
                 .set(image_plugin)
+                .set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) })
                 .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
                 .disable::<WinitPlugin>(),
         )
         .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO));
     } else {
-        app.add_plugins(DefaultPlugins.set(image_plugin).set(WindowPlugin {
+        app.add_plugins(DefaultPlugins.set(image_plugin).set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) }).set(WindowPlugin {
             primary_window: Some(Window {
                 title: app::NAME.into(),
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
@@ -483,13 +500,25 @@ fn main() {
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);
+    foliage::add(&mut app);
     listen::add(&mut app);
+    world::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
     faces::add(&mut app);
+    build::add(&mut app);
     terrain::add(&mut app);
     sculpt::add(&mut app);
+    water::add(&mut app);
+    disp_make::add(&mut app);
+    disp_new::add(&mut app);
+    paint::add(&mut app);
+    autopaint::add(&mut app);
     input::add(&mut app);
+    perf::add(&mut app);
+    if !offscreen {
+        idle::add(&mut app);
+    }
     app::add(&mut app);
     app.add_systems(Startup, move |world: &mut World| app::startup(world, empty));
     app.init_resource::<brushes::BrushViewRev>();
@@ -525,13 +554,14 @@ fn main() {
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
-        .add_systems(Last, settings::limit)
+        .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
         app.add_systems(Update, bench_driver.after(poll_loader));
     } else {
         ui::add(&mut app);
         limits::add(&mut app);
+        opt::add(&mut app);
         buildjob::add(&mut app);
     }
     app.run();
@@ -564,7 +594,7 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
     {
         let prog = prog.clone();
         let result = result.clone();
-        std::thread::spawn(move || {
+        crate::bg::spawn(move || {
             let r = (|| {
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
@@ -714,7 +744,7 @@ fn poll_loader(world: &mut World) {
             em.despawn();
         }
     }
-    let Scene { doc, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
+    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
@@ -730,11 +760,13 @@ fn poll_loader(world: &mut World) {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();
+                let _s = info_span!("load_upload").entered();
                 lib.upload(batch, &mut images, &mut meshes, &mut mats);
             })
         });
         lib.stats = stats;
         let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
+        let _s = info_span!("load_world_parts").entered();
         for (m, key) in parts {
             let mat = lib.mats.get(&key.0).cloned().unwrap_or_else(|| missing.clone());
             let (mesh, aabb) = render::make_world_mesh(m);
@@ -752,9 +784,9 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::read_recorded(world);
-    editor::spawn_all(world);
-    brushes::install(world, brush_set);
-    terrain::install(world);
+    info_span!("load_spawn_all").in_scope(|| editor::spawn_all(world));
+    info_span!("load_brushes").in_scope(|| brushes::install(world, brush_set));
+    info_span!("load_terrain").in_scope(|| terrain::install(world, terrain));
     {
         let mut a = world.resource_mut::<Autosave>();
         a.revision = 0;
@@ -762,7 +794,14 @@ fn poll_loader(world: &mut World) {
     }
     let ents = world.resource::<Ents>().roots.len();
     wlog!("на сцене: {ents} точечных объектов, сборка {:.2} с", t.elapsed().as_secs_f32());
-    tools::load_groups(world);
+    {
+        let l = world.resource::<Loader>();
+        let mut g = l.prog.lock().unwrap();
+        let t0 = *g.t0.get_or_insert(l.started);
+        g.timings.push(("Сцена собрана (главный поток)".into(), t0.elapsed().as_secs_f32()));
+        g.timings.push((format!("сборка на главном потоке {:.2} с", t.elapsed().as_secs_f32()), t0.elapsed().as_secs_f32()));
+    }
+    info_span!("load_groups").in_scope(|| tools::load_groups(world));
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();
@@ -929,11 +968,13 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
     }
 }
 
-fn autosave(world: &mut World, mut seen: Local<Option<u64>>) {
+fn autosave(world: &mut World, mut seen: Local<Option<u64>>, mut snapped: Local<Option<Instant>>) {
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let rev = ed.revision;
-    if *seen != Some(rev) {
+    // the crash copy clones every changed brush: twice a second at most while a stroke changes them each frame
+    if *seen != Some(rev) && snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
         *seen = Some(rev);
+        *snapped = Some(Instant::now());
         let changes: Vec<(u64, Option<doc::Ent>)> = ed.doc.changed_ids().into_iter().map(|id| (id, ed.doc.get(id).cloned())).collect();
         let file = world.resource::<Autosave>().file.clone();
         let solids = ed.doc.solid_states();

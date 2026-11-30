@@ -1,0 +1,901 @@
+//! Geometry of built parts: wall centrelines into convex prisms, joints between walls, openings cut
+//! out of a wall, slabs, and the brush text. Pure functions; Source units, z up.
+
+pub type V2 = [f64; 2];
+pub type V3 = [f64; 3];
+
+pub const NODRAW: &str = "TOOLS/TOOLSNODRAW";
+pub const TEX_SCALE: f64 = 0.25;
+/// Endpoints this close are one joint.
+pub const JOIN_EPS: f64 = 0.5;
+/// Narrowest pier between openings or next to a wall end, and the thinnest piece above or below one.
+pub const MIN_PIECE: f64 = 4.0;
+/// Below this angle between two walls a mitre would be a long spike: the ends stay square.
+const MIN_MITRE_DEG: f64 = 25.0;
+
+pub fn sub2(a: V2, b: V2) -> V2 {
+    [a[0] - b[0], a[1] - b[1]]
+}
+pub fn add2(a: V2, b: V2) -> V2 {
+    [a[0] + b[0], a[1] + b[1]]
+}
+pub fn mul2(a: V2, s: f64) -> V2 {
+    [a[0] * s, a[1] * s]
+}
+pub fn dot2(a: V2, b: V2) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+pub fn len2(a: V2) -> f64 {
+    dot2(a, a).sqrt()
+}
+pub fn unit2(a: V2) -> V2 {
+    let l = len2(a);
+    if l < 1e-12 { [0.0, 0.0] } else { [a[0] / l, a[1] / l] }
+}
+/// Turned a quarter to the left.
+pub fn left(a: V2) -> V2 {
+    [-a[1], a[0]]
+}
+pub fn cross2(a: V2, b: V2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+fn sub3(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross3(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn dot3(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn unit3(a: V3) -> V3 {
+    let l = dot3(a, a).sqrt();
+    if l < 1e-12 { a } else { [a[0] / l, a[1] / l, a[2] / l] }
+}
+
+/// Distance from `p` to the segment a–b, and where along it (0..1) the nearest point is.
+pub fn seg_dist(p: V2, a: V2, b: V2) -> (f64, f64) {
+    let ab = sub2(b, a);
+    let l2 = dot2(ab, ab);
+    let t = if l2 < 1e-12 { 0.0 } else { (dot2(sub2(p, a), ab) / l2).clamp(0.0, 1.0) };
+    (len2(sub2(p, add2(a, mul2(ab, t)))), t)
+}
+
+// ------------------------------------------------------------------------------------------ parts
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mats {
+    pub out: String,
+    pub inn: String,
+    pub edge: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opening {
+    /// door, window, arch: what the card calls it.
+    pub kind: String,
+    /// Centre along the wall from `a`.
+    pub at: f64,
+    pub w: f64,
+    /// Bottom above the wall's base, and height.
+    pub z0: f64,
+    pub h: f64,
+    pub arch: bool,
+    /// A door, window or gate leaf model stands in it.
+    pub leaf: bool,
+}
+
+impl Opening {
+    pub fn u0(&self) -> f64 {
+        self.at - self.w / 2.0
+    }
+    pub fn u1(&self) -> f64 {
+        self.at + self.w / 2.0
+    }
+}
+
+/// A straight wall: centreline a–b, buried bottom, floor level (`base`), top, thickness.
+/// Looking from a to b, the inner side is on the left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wall {
+    pub a: V2,
+    pub b: V2,
+    pub bottom: f64,
+    pub base: f64,
+    pub top: f64,
+    pub t: f64,
+    pub mats: Mats,
+    pub openings: Vec<Opening>,
+}
+
+impl Wall {
+    pub fn dir(&self) -> V2 {
+        unit2(sub2(self.b, self.a))
+    }
+    pub fn len(&self) -> f64 {
+        len2(sub2(self.b, self.a))
+    }
+    pub fn normal(&self) -> V2 {
+        left(self.dir())
+    }
+    pub fn end(&self, k: usize) -> V2 {
+        if k == 0 { self.a } else { self.b }
+    }
+    /// Direction from end `k` into the wall.
+    pub fn leaving(&self, k: usize) -> V2 {
+        if k == 0 { self.dir() } else { mul2(self.dir(), -1.0) }
+    }
+    fn overlaps_z(&self, o: &Wall) -> bool {
+        self.bottom < o.top && o.bottom < self.top
+    }
+}
+
+/// Two walls on the same line over a stretch: one would stand inside the other.
+pub fn lies_along(w: &Wall, o: &Wall) -> bool {
+    if !w.overlaps_z(o) {
+        return false;
+    }
+    let (dw, d_o) = (w.dir(), o.dir());
+    if cross2(dw, d_o).abs() > 0.02 {
+        return false;
+    }
+    if dot2(sub2(w.a, o.a), o.normal()).abs() >= (w.t + o.t) / 2.0 - 0.01 {
+        return false;
+    }
+    let s0 = dot2(sub2(w.a, o.a), d_o);
+    let s1 = dot2(sub2(w.b, o.a), d_o);
+    let (lo, hi) = (s0.min(s1), s0.max(s1));
+    hi.min(o.len()) - lo.max(0.0) > 1.0
+}
+
+/// How a wall end is cut: the wall keeps dot(x - q, m) <= 0. `contact`: the cut face touches another
+/// wall and is never seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndCut {
+    pub q: V2,
+    pub m: V2,
+    pub contact: bool,
+    /// Stops against another wall's face (a T).
+    pub butt: bool,
+}
+
+fn free_end(w: &Wall, k: usize) -> EndCut {
+    EndCut { q: w.end(k), m: mul2(w.leaving(k), -1.0), contact: false, butt: false }
+}
+
+/// The cut where wall `i` stops against the face of wall `j` that runs through its end point.
+fn butt(walls: &[Wall], i: usize, k: usize, j: usize) -> EndCut {
+    let (w, o) = (&walls[i], &walls[j]);
+    let p = w.end(k);
+    let n = o.normal();
+    let inside = add2(p, w.leaving(k));
+    let side = if dot2(sub2(inside, o.a), n) >= 0.0 { 1.0 } else { -1.0 };
+    EndCut { q: add2(o.a, mul2(n, side * o.t / 2.0)), m: mul2(n, -side), contact: true, butt: true }
+}
+
+fn mitre(walls: &[Wall], i: usize, k: usize, other: V2) -> EndCut {
+    let w = &walls[i];
+    let p = w.end(k);
+    let li = w.leaving(k);
+    let s = add2(li, other);
+    if len2(s) < 1e-6 {
+        // straight on: a square end against the next wall's square end
+        return EndCut { q: p, m: mul2(li, -1.0), contact: true, butt: false };
+    }
+    let b = unit2(s);
+    let mut m = left(b);
+    if dot2(m, li) > 0.0 {
+        m = mul2(m, -1.0);
+    }
+    EndCut { q: p, m, contact: true, butt: false }
+}
+
+/// End cuts of every wall from the walls around it: two walls meeting at an end are mitred, a wall
+/// ending on another one's side or at a straight pair stops against its face, a lone end is square.
+pub fn joints(walls: &[Wall]) -> Vec<[EndCut; 2]> {
+    let mut out = Vec::with_capacity(walls.len());
+    for i in 0..walls.len() {
+        let w = &walls[i];
+        let mut cuts = [free_end(w, 0), free_end(w, 1)];
+        for k in 0..2 {
+            let p = w.end(k);
+            let mut at_end: Vec<(usize, V2)> = Vec::new();
+            let mut through: Option<usize> = None;
+            for (j, o) in walls.iter().enumerate() {
+                if j == i || !w.overlaps_z(o) || o.len() < 1e-6 {
+                    continue;
+                }
+                let mut hit_end = false;
+                for e in 0..2 {
+                    if len2(sub2(o.end(e), p)) < JOIN_EPS {
+                        at_end.push((j, o.leaving(e)));
+                        hit_end = true;
+                    }
+                }
+                if !hit_end {
+                    let (d, t) = seg_dist(p, o.a, o.b);
+                    let l = o.len();
+                    if d < JOIN_EPS && t * l > JOIN_EPS && (1.0 - t) * l > JOIN_EPS {
+                        through = Some(j);
+                    }
+                }
+            }
+            let li = w.leaving(k);
+            cuts[k] = if let Some(j) = through {
+                butt(walls, i, k, j)
+            } else if at_end.len() == 1 {
+                let (_, lj) = at_end[0];
+                let ang = dot2(li, lj).clamp(-1.0, 1.0).acos().to_degrees();
+                if ang < MIN_MITRE_DEG { free_end(w, k) } else { mitre(walls, i, k, lj) }
+            } else if at_end.len() >= 2 {
+                // the most nearly straight pair runs through; the others stop against it
+                let mut all: Vec<(usize, V2)> = vec![(i, li)];
+                all.extend(at_end.iter().copied());
+                let mut best: Option<(usize, usize, f64)> = None;
+                for x in 0..all.len() {
+                    for y in x + 1..all.len() {
+                        let c = dot2(all[x].1, all[y].1);
+                        if best.is_none_or(|b| c < b.2) {
+                            best = Some((x, y, c));
+                        }
+                    }
+                }
+                match best {
+                    Some((x, y, c)) if c < -0.95 => {
+                        if all[x].0 == i || all[y].0 == i {
+                            EndCut { q: p, m: mul2(li, -1.0), contact: true, butt: false }
+                        } else {
+                            butt(walls, i, k, all[x].0)
+                        }
+                    }
+                    _ => free_end(w, k),
+                }
+            } else {
+                free_end(w, k)
+            };
+        }
+        out.push(cuts);
+    }
+    out
+}
+
+/// Texture offset along each wall (units at its `a`), carried on along chains so the pattern runs on
+/// round a corner.
+pub fn tex_offsets(walls: &[Wall]) -> Vec<f64> {
+    let n = walls.len();
+    let mut off: Vec<Option<f64>> = vec![None; n];
+    for s in 0..n {
+        if off[s].is_some() {
+            continue;
+        }
+        // walk back to the first wall of this chain
+        let mut first = s;
+        let mut seen = vec![];
+        while let Some(p) = (0..n).find(|&j| j != first && !seen.contains(&j) && len2(sub2(walls[j].b, walls[first].a)) < JOIN_EPS && off[j].is_none()) {
+            if p == s {
+                // a closed loop starts where it was entered
+                first = s;
+                break;
+            }
+            first = p;
+            seen.push(p);
+        }
+        let mut cur = first;
+        let mut u = 0.0;
+        loop {
+            off[cur] = Some(u);
+            u += walls[cur].len();
+            let Some(nx) = (0..n).find(|&j| off[j].is_none() && len2(sub2(walls[j].a, walls[cur].b)) < JOIN_EPS) else { break };
+            cur = nx;
+        }
+    }
+    off.into_iter().map(|o| o.unwrap_or(0.0)).collect()
+}
+
+// ------------------------------------------------------------------------------------------ prisms
+
+/// What a face of a piece is, for its material and mapping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lab {
+    Outer,
+    Inner,
+    End { contact: bool },
+    Cut { reveal: bool },
+    /// Side of a slab.
+    Rim,
+}
+
+/// z = c + g·p over the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZPlane {
+    pub c: f64,
+    pub g: V2,
+}
+
+impl ZPlane {
+    pub fn flat(z: f64) -> ZPlane {
+        ZPlane { c: z, g: [0.0, 0.0] }
+    }
+    pub fn at(&self, p: V2) -> f64 {
+        self.c + dot2(self.g, p)
+    }
+    fn is_flat(&self) -> bool {
+        self.g[0].abs() < 1e-12 && self.g[1].abs() < 1e-12
+    }
+}
+
+/// A convex prism: plan polygon (counter-clockwise from above, each point with the label of the edge
+/// leaving it), bottom and top planes and their materials.
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub poly: Vec<(V2, Lab)>,
+    pub lo: ZPlane,
+    pub hi: ZPlane,
+    pub lo_mat: String,
+    pub hi_mat: String,
+}
+
+/// Keeps the part of a convex polygon with dot(p - q, m) <= 0; the new edge gets `lab`.
+pub fn clip_poly(poly: &[(V2, Lab)], q: V2, m: V2, lab: Lab) -> Vec<(V2, Lab)> {
+    let f = |p: V2| dot2(sub2(p, q), m);
+    let n = poly.len();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let (p, l) = poly[i];
+        let (p2, _) = poly[(i + 1) % n];
+        let (a, b) = (f(p), f(p2));
+        let ins = a <= 1e-9;
+        let ins2 = b <= 1e-9;
+        let cut = || {
+            let t = a / (a - b);
+            add2(p, mul2(sub2(p2, p), t))
+        };
+        match (ins, ins2) {
+            (true, true) => out.push((p, l)),
+            (true, false) => {
+                out.push((p, l));
+                out.push((cut(), lab));
+            }
+            (false, true) => out.push((cut(), l)),
+            (false, false) => {}
+        }
+    }
+    // weld points the cut left on top of each other
+    let mut w: Vec<(V2, Lab)> = Vec::with_capacity(out.len());
+    for (p, l) in out {
+        if let Some(last) = w.last_mut() {
+            if len2(sub2(last.0, p)) < 1e-6 {
+                last.1 = l;
+                continue;
+            }
+        }
+        w.push((p, l));
+    }
+    while w.len() > 1 && len2(sub2(w[0].0, w[w.len() - 1].0)) < 1e-6 {
+        let l = w.pop().unwrap().1;
+        let _ = l;
+    }
+    w
+}
+
+pub fn area(poly: &[(V2, Lab)]) -> f64 {
+    let n = poly.len();
+    (0..n).map(|i| cross2(poly[i].0, poly[(i + 1) % n].0)).sum::<f64>() / 2.0
+}
+
+/// One side of a brush, ready for text.
+#[derive(Clone, Debug)]
+pub struct SideSpec {
+    pub pts: [V3; 3],
+    pub mat: String,
+    pub u: (V3, f64),
+    pub v: (V3, f64),
+}
+
+/// Hammer's world alignment for a face facing `n`.
+pub fn world_axes(n: V3) -> (V3, V3) {
+    let a = [n[0].abs(), n[1].abs(), n[2].abs()];
+    if a[2] >= a[0] && a[2] >= a[1] {
+        ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+    } else if a[0] >= a[1] {
+        ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
+    } else {
+        ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])
+    }
+}
+
+/// Axes in the plane of a sloped face, closest to the world ones.
+pub fn face_axes(n: V3) -> (V3, V3) {
+    let (wu, wv) = world_axes(n);
+    let k = dot3(wu, n);
+    let u = unit3([wu[0] - k * n[0], wu[1] - k * n[1], wu[2] - k * n[2]]);
+    let mut v = unit3(cross3(n, u));
+    if dot3(v, wv) < 0.0 {
+        v = [-v[0], -v[1], -v[2]];
+    }
+    (u, v)
+}
+
+/// Three points in the plane winding so that the plane faces `n` (Source: (p2-p0)×(p1-p0) is out).
+fn oriented(p: [V3; 3], n: V3) -> [V3; 3] {
+    let c = cross3(sub3(p[2], p[0]), sub3(p[1], p[0]));
+    if dot3(c, n) >= 0.0 { p } else { [p[0], p[2], p[1]] }
+}
+
+/// Mapping of the vertical faces along a wall: `dir` and `shift` per face label, given by the caller.
+pub type AlongMap<'a> = &'a dyn Fn(Lab, V3) -> Option<((V3, f64), (V3, f64))>;
+
+/// Brush sides of a piece. `mat` names the material of each edge label.
+pub fn piece_sides(pc: &Piece, mat: &dyn Fn(Lab) -> String, along: AlongMap) -> Vec<SideSpec> {
+    let n = pc.poly.len();
+    let mut zl = f64::MAX;
+    let mut zh = f64::MIN;
+    for (p, _) in &pc.poly {
+        zl = zl.min(pc.lo.at(*p));
+        zh = zh.max(pc.hi.at(*p));
+    }
+    let world = |nrm: V3| {
+        let (u, v) = if nrm[2].abs() > 1e-9 && nrm[2].abs() < 1.0 - 1e-9 { face_axes(nrm) } else { world_axes(nrm) };
+        ((u, 0.0), (v, 0.0))
+    };
+    let mut out = Vec::with_capacity(n + 2);
+    for i in 0..n {
+        let (p, l) = pc.poly[i];
+        let p2 = pc.poly[(i + 1) % n].0;
+        let e = sub2(p2, p);
+        let nn = unit2([e[1], -e[0]]);
+        let nrm = [nn[0], nn[1], 0.0];
+        let pts = oriented([[p[0], p[1], zh], [p2[0], p2[1], zh], [p2[0], p2[1], zl]], nrm);
+        let (u, v) = along(l, nrm).unwrap_or_else(|| world(nrm));
+        out.push(SideSpec { pts, mat: mat(l), u, v });
+    }
+    // three plan points spread over the polygon for the caps
+    let o = pc.poly[0].0;
+    let mut far = 1;
+    for k in 1..n {
+        if len2(sub2(pc.poly[k].0, o)) > len2(sub2(pc.poly[far].0, o)) {
+            far = k;
+        }
+    }
+    let mut third = if far == 1 { 2 % n } else { 1 };
+    let mut best = 0.0;
+    for k in 1..n {
+        let a = cross2(sub2(pc.poly[far].0, o), sub2(pc.poly[k].0, o)).abs();
+        if a > best {
+            best = a;
+            third = k;
+        }
+    }
+    let p3 = |z: &ZPlane, k: usize| {
+        let p = pc.poly[k].0;
+        [p[0], p[1], z.at(p)]
+    };
+    for (z, up, m) in [(&pc.hi, true, &pc.hi_mat), (&pc.lo, false, &pc.lo_mat)] {
+        let g = z.g;
+        let mut nrm = unit3([-g[0], -g[1], 1.0]);
+        if !up {
+            nrm = [-nrm[0], -nrm[1], -nrm[2]];
+        }
+        let pts = oriented([p3(z, 0), p3(z, far), p3(z, third)], nrm);
+        let (u, v) = if z.is_flat() { world(nrm) } else { let (u, v) = face_axes(nrm); ((u, 0.0), (v, 0.0)) };
+        out.push(SideSpec { pts, mat: m.clone(), u, v });
+    }
+    out
+}
+
+pub fn fmt(v: f64) -> String {
+    crate::brushedit::fmt(v, 3)
+}
+
+fn axis_text(a: (V3, f64)) -> String {
+    format!("[{} {} {} {}] {}", fmt(a.0[0]), fmt(a.0[1]), fmt(a.0[2]), fmt(a.1), fmt(TEX_SCALE))
+}
+
+/// Brush text with ids from `fresh`, indented as the brushes of an entity.
+pub fn solid_text(sides: &[SideSpec], nl: &str, fresh: &mut dyn FnMut() -> u64) -> (u64, String) {
+    let sid = fresh();
+    let mut t = format!("\tsolid{nl}\t{{{nl}\t\t\"id\" \"{sid}\"{nl}");
+    for s in sides {
+        let id = fresh();
+        let pts: Vec<String> = s.pts.iter().map(|p| format!("({} {} {})", fmt(p[0]), fmt(p[1]), fmt(p[2]))).collect();
+        t.push_str(&format!("\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{id}\"{nl}"));
+        t.push_str(&format!("\t\t\t\"plane\" \"{}\"{nl}", pts.join(" ")));
+        t.push_str(&format!("\t\t\t\"material\" \"{}\"{nl}", s.mat));
+        t.push_str(&format!("\t\t\t\"uaxis\" \"{}\"{nl}", axis_text(s.u)));
+        t.push_str(&format!("\t\t\t\"vaxis\" \"{}\"{nl}", axis_text(s.v)));
+        t.push_str(&format!("\t\t\t\"rotation\" \"0\"{nl}\t\t\t\"lightmapscale\" \"16\"{nl}\t\t\t\"smoothing_groups\" \"0\"{nl}"));
+        t.push_str(&format!("\t\t}}{nl}"));
+    }
+    t.push_str(&format!("\t}}{nl}"));
+    (sid, t)
+}
+
+// ------------------------------------------------------------------------------------------ walls
+
+/// Usable stretch along the wall between its two end cuts (on both faces).
+pub fn usable(w: &Wall, cuts: &[EndCut; 2]) -> (f64, f64) {
+    let foot = footprint(w, cuts);
+    let d = w.dir();
+    let mut ua = f64::MIN;
+    let mut ub = f64::MAX;
+    let n = foot.len();
+    for i in 0..n {
+        let (p, l) = foot[i];
+        let prev = foot[(i + n - 1) % n].1;
+        let u = dot2(sub2(p, w.a), d);
+        let ends = |x: Lab| matches!(x, Lab::End { .. });
+        if ends(l) || ends(prev) {
+            if u < w.len() / 2.0 { ua = ua.max(u) } else { ub = ub.min(u) }
+        }
+    }
+    (ua.max(0.0), ub.min(w.len()))
+}
+
+fn footprint(w: &Wall, cuts: &[EndCut; 2]) -> Vec<(V2, Lab)> {
+    let d = w.dir();
+    let n = w.normal();
+    let big = w.len() + 4.0 * w.t + 64.0;
+    let h = w.t / 2.0;
+    let quad = vec![
+        (add2(sub2(w.a, mul2(d, big)), mul2(n, -h)), Lab::Outer),
+        (add2(add2(w.b, mul2(d, big)), mul2(n, -h)), Lab::End { contact: false }),
+        (add2(add2(w.b, mul2(d, big)), mul2(n, h)), Lab::Inner),
+        (add2(sub2(w.a, mul2(d, big)), mul2(n, h)), Lab::End { contact: false }),
+    ];
+    let mut p = quad;
+    for c in cuts {
+        p = clip_poly(&p, c.q, c.m, Lab::End { contact: c.contact });
+    }
+    p
+}
+
+/// Convex pieces of a wall with its openings cut out.
+pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
+    if w.len() < 1.0 {
+        return Err("стена короче единицы".into());
+    }
+    if w.t < 1.0 {
+        return Err("толщина меньше единицы".into());
+    }
+    if !(w.bottom <= w.base && w.base < w.top) {
+        return Err("низ, пол и верх стены не по порядку".into());
+    }
+    let d = w.dir();
+    let foot = footprint(w, cuts);
+    if foot.len() < 3 || area(&foot) < 1.0 {
+        return Err("стена вырождена".into());
+    }
+    let (ua, ub) = usable(w, cuts);
+    let mut ops = w.openings.clone();
+    ops.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let mut prev_end = ua;
+    for (k, o) in ops.iter().enumerate() {
+        if o.w < 8.0 || o.h < 8.0 || o.z0 < 0.0 {
+            return Err(format!("проём {}: меньше 8 единиц", k + 1));
+        }
+        if o.u0() < prev_end + MIN_PIECE {
+            return Err(format!("проём {} заходит на угол или на соседний проём", k + 1));
+        }
+        if w.base + o.z0 + o.h > w.top + 1e-6 {
+            return Err(format!("проём {} выше стены", k + 1));
+        }
+        if o.arch && w.top - (w.base + o.z0 + o.h) < 1.0 {
+            return Err(format!("арке {} нужен запас стены над ней", k + 1));
+        }
+        let over = w.top - (w.base + o.z0 + o.h);
+        if over > 1e-6 && over < MIN_PIECE {
+            return Err(format!("над проёмом {} остаётся меньше {MIN_PIECE} единиц", k + 1));
+        }
+        prev_end = o.u1();
+    }
+    if prev_end > ub - MIN_PIECE && !ops.is_empty() {
+        return Err(format!("проём {} заходит на угол", ops.len()));
+    }
+    // A wall standing in a T at both ends (the one between two rooms) is RECESS short at the top and the
+    // bottom, so its corners lie inside the other walls' faces instead of on their edges. Ceilings sit
+    // 2·RECESS down, below it (see RECESS).
+    let tee = cuts.iter().any(|c| c.butt) && cuts.iter().all(|c| c.butt || !c.contact);
+    let shrink = if tee { RECESS } else { 0.0 };
+    let lo = ZPlane::flat(w.bottom + shrink);
+    let hi = ZPlane::flat(w.top - shrink);
+    let edge = w.mats.edge.clone();
+    let along_pt = |u: f64| add2(w.a, mul2(d, u));
+    // clip the footprint to a < u < b
+    let span = |u0: Option<(f64, bool)>, u1: Option<(f64, bool)>| {
+        let mut p = foot.clone();
+        if let Some((u, reveal)) = u0 {
+            p = clip_poly(&p, along_pt(u), mul2(d, -1.0), Lab::Cut { reveal });
+        }
+        if let Some((u, reveal)) = u1 {
+            p = clip_poly(&p, along_pt(u), d, Lab::Cut { reveal });
+        }
+        p
+    };
+    let mut out = Vec::new();
+    let mut from: Option<(f64, bool)> = None;
+    for o in &ops {
+        out.push(Piece { poly: span(from, Some((o.u0(), true))), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
+        let mid = recessed(w, span(Some((o.u0(), false)), Some((o.u1(), false))));
+        let floor = w.base + o.z0;
+        if floor - w.bottom >= 1.0 {
+            out.push(Piece { poly: mid.clone(), lo, hi: ZPlane::flat(floor), lo_mat: NODRAW.into(), hi_mat: edge.clone() });
+        }
+        let head = floor + o.h;
+        if o.arch {
+            let ru = o.w / 2.0;
+            let rz = ru.min(o.h);
+            let spring = head - rz;
+            let segs = 2 * arch_chords(ru);
+            let pt = |k: usize| {
+                let th = std::f64::consts::PI * (1.0 - k as f64 / segs as f64);
+                (o.at + ru * th.cos(), spring + rz * th.sin())
+            };
+            for k in 0..segs {
+                let (u_a, z_a) = pt(k);
+                let (u_b, z_b) = pt(k + 1);
+                let poly = recessed(w, span(Some((u_a, false)), Some((u_b, false))));
+                // the chord as a plane: z = z_a + s (u - u_a), u = d·(p - a)
+                let s = (z_b - z_a) / (u_b - u_a);
+                let g = mul2(d, s);
+                let c = z_a - s * (u_a + dot2(w.a, d));
+                out.push(Piece { poly, lo: ZPlane { c, g }, hi: ZPlane::flat(hi.c - RECESS), lo_mat: edge.clone(), hi_mat: edge.clone() });
+            }
+        } else if w.top - head >= 1.0 {
+            out.push(Piece { poly: mid, lo: ZPlane::flat(head), hi: ZPlane::flat(hi.c - RECESS), lo_mat: edge.clone(), hi_mat: edge.clone() });
+        }
+        from = Some((o.u1(), true));
+    }
+    out.push(Piece { poly: span(from, None), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
+    out.retain(|p| p.poly.len() >= 3 && area(&p.poly) > 0.5);
+    Ok(out)
+}
+
+/// Sills, lintels and arch wedges stand this far back from the piers' faces and top. A corner of theirs
+/// on the edge of a pier's face is a t-junction vbsp has to patch (BSP lump 39, nearly full on Widows
+/// Field); half a unit back it lies inside the pier's reveal instead.
+pub const RECESS: f64 = 0.5;
+
+fn recessed(w: &Wall, poly: Vec<(V2, Lab)>) -> Vec<(V2, Lab)> {
+    let n = w.normal();
+    let h = w.t / 2.0 - RECESS;
+    let p = clip_poly(&poly, add2(w.a, mul2(n, -h)), mul2(n, -1.0), Lab::Outer);
+    clip_poly(&p, add2(w.a, mul2(n, h)), n, Lab::Inner)
+}
+
+/// A floor or ceiling polygon inside a wall loop with its corners cut back by `RECESS`: a slab corner
+/// on the edge where two walls' faces meet is a t-junction (see `RECESS`). Convex corners get a small
+/// bevel, reflex ones step back along their bisector.
+pub fn clear_corners(poly: &[V2]) -> Vec<V2> {
+    let n = poly.len();
+    let mut out = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let (p, v, q) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
+        let (a, b) = (unit2(sub2(p, v)), unit2(sub2(q, v)));
+        if cross2(sub2(v, p), sub2(q, v)) >= 0.0 {
+            out.push(add2(v, mul2(a, RECESS)));
+            out.push(add2(v, mul2(b, RECESS)));
+        } else {
+            out.push(add2(v, mul2(unit2(add2(a, b)), -RECESS)));
+        }
+    }
+    out
+}
+
+/// Chords per side of an arch of half-width `ru`: 6–8 over openings wider than 96, 4 on narrower ones,
+/// fewer when the piece by the springing would come out under 2 units wide.
+pub fn arch_chords(ru: f64) -> usize {
+    let most = if ru > 48.0 { 8 } else { 4 };
+    (2..=most).rev().find(|n| ru * (1.0 - (std::f64::consts::FRAC_PI_2 / *n as f64).cos()) >= 2.0).unwrap_or(2)
+}
+
+/// Sides of every piece of wall `w`; `uoff` is its texture offset along the chain.
+pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<SideSpec>>, String> {
+    let pieces = wall_pieces(w, cuts)?;
+    let d = w.dir();
+    let d3 = [d[0], d[1], 0.0];
+    let ad = dot2(w.a, d);
+    let mats = w.mats.clone();
+    let mat = move |l: Lab| match l {
+        Lab::Outer => mats.out.clone(),
+        Lab::Inner => mats.inn.clone(),
+        Lab::End { contact: true } | Lab::Cut { reveal: false } => NODRAW.into(),
+        Lab::End { contact: false } | Lab::Cut { reveal: true } | Lab::Rim => mats.edge.clone(),
+    };
+    let down = ([0.0, 0.0, -1.0], 0.0);
+    let along = move |l: Lab, _n: V3| match l {
+        Lab::Outer => Some(((d3, (uoff - ad) / TEX_SCALE), down)),
+        Lab::Inner => Some((([-d3[0], -d3[1], 0.0], (ad - uoff) / TEX_SCALE), down)),
+        _ => None,
+    };
+    Ok(pieces.iter().map(|p| piece_sides(p, &mat, &along)).collect())
+}
+
+// ------------------------------------------------------------------------------------------ slabs
+
+/// Polygon offset inwards by `d` (counter-clockwise input), or none when it collapses.
+pub fn inset(poly: &[V2], d: f64) -> Option<Vec<V2>> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+    let lines: Vec<(V2, V2)> = (0..n)
+        .map(|i| {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let e = unit2(sub2(b, a));
+            let nn = left(e);
+            (add2(a, mul2(nn, d)), e)
+        })
+        .collect();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (p1, e1) = lines[(i + n - 1) % n];
+        let (p2, e2) = lines[i];
+        let den = cross2(e1, e2);
+        if den.abs() < 1e-9 {
+            out.push(p2);
+            continue;
+        }
+        let t = cross2(sub2(p2, p1), e2) / den;
+        out.push(add2(p1, mul2(e1, t)));
+    }
+    let a: f64 = (0..n).map(|i| cross2(out[i], out[(i + 1) % n])).sum::<f64>() / 2.0;
+    (a > 1.0).then_some(out)
+}
+
+/// A flat slab over a convex counter-clockwise polygon.
+pub fn slab_sides(poly: &[V2], z0: f64, z1: f64, top: &str, bottom: &str, rim: &str) -> Vec<SideSpec> {
+    let pc = Piece { poly: poly.iter().map(|p| (*p, Lab::Rim)).collect(), lo: ZPlane::flat(z0), hi: ZPlane::flat(z1), lo_mat: bottom.into(), hi_mat: top.into() };
+    let rim = rim.to_string();
+    piece_sides(&pc, &move |_| rim.clone(), &|_, _| None)
+}
+
+pub fn is_convex_ccw(poly: &[V2]) -> bool {
+    let n = poly.len();
+    n >= 3 && (0..n).all(|i| cross2(sub2(poly[(i + 1) % n], poly[i]), sub2(poly[(i + 2) % n], poly[(i + 1) % n])) > -1e-9)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mats() -> Mats {
+        Mats { out: "O".into(), inn: "I".into(), edge: "E".into() }
+    }
+
+    fn wall(a: V2, b: V2) -> Wall {
+        Wall { a, b, bottom: -16.0, base: 0.0, top: 128.0, t: 8.0, mats: mats(), openings: vec![] }
+    }
+
+    /// Corners of a brush from its sides, through the editor's own face builder.
+    fn corners(sides: &[SideSpec]) -> Vec<V3> {
+        let mut nl = 0;
+        let (_, t) = solid_text(sides, "\n", &mut || {
+            nl += 1;
+            nl
+        });
+        let s = crate::brushedit::parse(&t).expect("parses");
+        let (faces, _) = crate::brush::solid_faces(&s);
+        assert_eq!(faces.len(), sides.len(), "every side has a face: {t}");
+        faces.into_iter().flat_map(|f| f.verts).collect()
+    }
+
+    #[test]
+    fn square_corner_is_mitred_without_overlap() {
+        let ws = vec![wall([0.0, 0.0], [256.0, 0.0]), wall([256.0, 0.0], [256.0, 256.0])];
+        let j = joints(&ws);
+        assert!(j[0][1].contact && j[1][0].contact);
+        assert!(!j[0][0].contact && !j[1][1].contact);
+        let s0 = wall_sides(&ws[0], &j[0], 0.0).unwrap();
+        let s1 = wall_sides(&ws[1], &j[1], 0.0).unwrap();
+        assert_eq!((s0.len(), s1.len()), (1, 1));
+        let c0 = corners(&s0[0]);
+        let c1 = corners(&s1[0]);
+        // the outer corner (260, -4) belongs to both, the inner (252, 4) too: they share the mitre face
+        let has = |c: &[V3], x: f64, y: f64| c.iter().any(|p| (p[0] - x).abs() < 1e-6 && (p[1] - y).abs() < 1e-6);
+        assert!(has(&c0, 260.0, -4.0) && has(&c0, 252.0, 4.0));
+        assert!(has(&c1, 260.0, -4.0) && has(&c1, 252.0, 4.0));
+        // nothing of wall 0 lies beyond the mitre line x - y = 256
+        assert!(c0.iter().all(|p| p[0] - p[1] <= 256.0 + 1e-6 + 8.0 && p[0] <= 260.0 + 1e-6));
+        // the mitre side is nodraw, the free end shows the edge material
+        assert!(s0[0].iter().any(|s| s.mat == NODRAW));
+        assert!(s0[0].iter().filter(|s| s.mat == "E").count() >= 2);
+    }
+
+    #[test]
+    fn tee_stops_at_the_face() {
+        let ws = vec![wall([0.0, 0.0], [256.0, 0.0]), wall([128.0, 0.0], [128.0, 128.0])];
+        let j = joints(&ws);
+        assert!(!j[0][0].contact && !j[0][1].contact);
+        let c = corners(&wall_sides(&ws[1], &j[1], 0.0).unwrap()[0]);
+        let ymin = c.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        assert!((ymin - 4.0).abs() < 1e-6, "{ymin}");
+    }
+
+    #[test]
+    fn door_and_window_split_into_boxes() {
+        let mut w = wall([0.0, 0.0], [256.0, 0.0]);
+        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false });
+        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false, leaf: false });
+        let j = joints(std::slice::from_ref(&w));
+        let p = wall_pieces(&w, &j[0]).unwrap();
+        // 3 piers, door: threshold + lintel, window: sill + lintel
+        assert_eq!(p.len(), 7);
+        for s in wall_sides(&w, &j[0], 0.0).unwrap() {
+            corners(&s);
+        }
+        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false };
+        w.openings.push(bad);
+        assert!(wall_pieces(&w, &j[0]).is_err());
+    }
+
+    #[test]
+    fn arch_wedges_are_valid_brushes() {
+        let mut w = wall([0.0, 0.0], [256.0, 0.0]);
+        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true, leaf: false });
+        let j = joints(std::slice::from_ref(&w));
+        let sides = wall_sides(&w, &j[0], 0.0).unwrap();
+        assert_eq!(sides.len(), 2 + 1 + 2 * arch_chords(32.0));
+        assert_eq!(arch_chords(32.0), 4);
+        assert!((6..=8).contains(&arch_chords(64.0)), "gate: {}", arch_chords(64.0));
+        assert!((6..=8).contains(&arch_chords(60.0)));
+        for s in &sides {
+            corners(s);
+        }
+    }
+
+    /// Every point of the wall above the arch's curve is inside one of its brushes.
+    #[test]
+    fn arch_crown_is_closed() {
+        for (ow, oh) in [(64.0, 100.0), (56.0, 112.0), (128.0, 112.0), (200.0, 120.0)] {
+            let mut w = wall([0.0, 0.0], [256.0, 0.0]);
+            w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: ow, z0: 0.0, h: oh, arch: true, leaf: false });
+            let j = joints(std::slice::from_ref(&w));
+            let solids: Vec<Vec<crate::brush::Face>> = wall_sides(&w, &j[0], 0.0)
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let mut nl = 0;
+                    let (_, t) = solid_text(s, "\n", &mut || {
+                        nl += 1;
+                        nl
+                    });
+                    crate::brush::solid_faces(&crate::brushedit::parse(&t).unwrap()).0
+                })
+                .collect();
+            let inside = |p: V3| solids.iter().any(|fs| fs.iter().all(|f| dot3(f.normal, sub3(p, f.verts[0])) <= 0.01));
+            let (ru, rz) = (ow / 2.0, (ow / 2.0f64).min(oh));
+            for i in 0..=40 {
+                let u = 128.0 - ru + ow * i as f64 / 40.0;
+                let x = (u - 128.0) / ru;
+                let curve = oh - rz + rz * (1.0 - x * x).max(0.0).sqrt();
+                for z in [curve + 1.5, (curve + w.top) / 2.0, w.top - 0.5] {
+                    if z < w.top {
+                        assert!(inside([u, 0.0, z]), "{ow}x{oh}: hole at u {u:.1} z {z:.1}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closed_room_mitres_all_corners_and_texture_runs_on() {
+        let r = [[0.0, 0.0], [256.0, 0.0], [256.0, 192.0], [0.0, 192.0]];
+        let ws: Vec<Wall> = (0..4).map(|i| wall(r[i], r[(i + 1) % 4])).collect();
+        let j = joints(&ws);
+        assert!(j.iter().all(|c| c[0].contact && c[1].contact));
+        assert_eq!(tex_offsets(&ws), vec![0.0, 256.0, 448.0, 704.0]);
+        let inner = inset(&r, 4.0).unwrap();
+        assert_eq!(inner[0], [4.0, 4.0]);
+        corners(&slab_sides(&inner, -8.0, 0.0, "F", "E", "E"));
+    }
+
+    #[test]
+    fn diagonal_wall_brush_parses() {
+        let ws = vec![wall([0.0, 0.0], [128.0, 128.0]), wall([128.0, 128.0], [256.0, 128.0])];
+        let j = joints(&ws);
+        for (w, c) in ws.iter().zip(&j) {
+            corners(&wall_sides(w, c, 0.0).unwrap()[0]);
+        }
+    }
+}

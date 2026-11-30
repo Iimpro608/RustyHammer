@@ -74,6 +74,16 @@ if p:
     e.inp({'click_at': centre(e.mark('hidden:count'))}, frames=6)
     rows = [k for k in e.ui().get('rects', {}) if k.startswith('hidden:row:show:')]
     e.check(len(rows) == 1, f'the count opens the list with a row for it ({rows})')
+    # a picture of the thing: a plain icon first, the catalogue thumbnail once it is drawn
+    seq = rows[0].rsplit(':', 1)[1] if rows else None
+    pic = None
+    for _ in range(40):
+        r = e.ui().get('rects', {})
+        pic = 'thumb' if f'hidden:thumb:{seq}' in r else 'icon' if f'hidden:icon:{seq}' in r else None
+        if pic == 'thumb':
+            break
+        e.settle(10)
+    e.check(pic == 'thumb', f'the row gets a picture of the thing ({pic})')
     e.shot('30_list')
     fly = [k for k in e.ui().get('rects', {}) if k.startswith('hidden:row:fly:')]
     if fly:
@@ -134,5 +144,7 @@ if c:
     e.inp({'click_at': centre(e.mark('hidden:show'))}, frames=6)
     e.check(e.mark('hidden:chip') is None, '«Показать всё» turns the layer back on')
 e.call(cmd='settings', set={'simple': False})
+# layers are kept with the map's project: leave every one on for the next check
+e.call(cmd='layers', show=['trees', 'plants', 'rocks', 'buildings', 'furniture', 'lights', 'other', 'brushes', 'water'])
 
 sys.exit(1 if e.done() else 0)

@@ -30,6 +30,7 @@ SOURCES = [
     ('ruined_forest_temple_d', 'декомпиляция BSPSource', GS + '/maps_src/bremergard/release_duskfall/inputs/temple/maps/rp_ruined_forest_temple_d.vmf'),
     ('bremergard_decompiled', 'декомпиляция BSPSource', GS + '/maps_src/bremergard/backups/rp_bremergard_df_decompiled.vmf'),
     ('rp_duskfall', 'сохранено Hammer++', GS + '/maps_src/bremergard/release_duskfall/rp_duskfall.vmf'),
+    ('duskfall_limits_m', 'генератор, строка-комментарий //', GS + '/AAA_docs/duskfall_limits_1127/runs/full/m.vmf'),
 ]
 
 # point entities the editor draws with their own icon (names.rs icon_of); the rest without a model are generic

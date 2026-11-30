@@ -4,7 +4,7 @@ camera with both ticked: the map is cut to a box sealed with sky, built, copied 
 folder here, WF_INSTALL_DIR) and the game start stops at the dry run (WF_LAUNCH_DRY). «Полная» ticked into the game
 only, then the «Открыть в игре» button of the finished build. Nothing reaches the real game folder.
 Usage: newmap_buildmodes.py [scale]. Exits nonzero on any failure."""
-import os, shutil, sys, time
+import os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import *  # noqa: F401,F403
@@ -125,8 +125,29 @@ try:
     check(plan.get('install_exists') is True, 'the dialog knows a map lies there already')
     e.click('build:mode:full')
     e.click('build:install', frames=4)
+    e.click('build:gentle', frames=4)
+    check(e.call(cmd='compile', op='status')['gentle'] is True, '«Щадящий режим» ticked')
     print(e.shot('dialog_full'))
     e.click('build:go', frames=8)
+    # the compilers of this build, seen while they run: idle priority (4) and a quarter of the cores
+    want = str(max(2, (os.cpu_count() or 8) // 4))
+    seen = {}
+    t0 = time.time()
+    while time.time() - t0 < 900:
+        r = subprocess.run(['powershell', '-NoProfile', '-Command',
+                            "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(vbsp|vvis|vrad)' } | ForEach-Object { \"$($_.Name)|$($_.Priority)|$($_.CommandLine)\" }"],
+                           capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            name, prio, cmdline = (line.split('|', 2) + ['', ''])[:3]
+            if (W + '/out').replace('/', '\\').lower() in cmdline.replace('/', '\\').lower():
+                seen[name.split('.')[0].lower().rstrip('+')] = (prio, cmdline)
+        job = e.call(cmd='compile', op='status')['job']
+        if job and not job['running']:
+            break
+        time.sleep(0.3)
+    print('gentle compilers seen:', {k: (v[0], v[1][-120:]) for k, v in seen.items()}, flush=True)
+    check(seen and all(p == '4' and f'-threads {want} ' in c for p, c in seen.values()),
+          f'gentle: compilers at idle priority with -threads {want}: {[(k, v[0]) for k, v in seen.items()]}')
     job = wait_job(e)
     check(job['exit'] == 0 and not job['error'] and not job.get('launched'), f'full build, not opened: exit {job["exit"]} {job.get("launched")}')
     b = B.read(job['finished']['out'])

@@ -221,6 +221,13 @@ fn top_blocks(text: &str) -> Result<Vec<(String, Range<usize>)>, String> {
         if i >= b.len() {
             break;
         }
+        // a `//` line between blocks is a comment to Hammer and vbsp; it stays in the gap as written
+        if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
         let start = i;
         while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'{' {
             i += 1;
@@ -238,6 +245,11 @@ fn top_blocks(text: &str) -> Result<Vec<(String, Range<usize>)>, String> {
             match b[i] {
                 b'"' => quoted = !quoted,
                 b'\n' => quoted = false,
+                b'/' if !quoted && b.get(i + 1) == Some(&b'/') => {
+                    while i + 1 < b.len() && b[i + 1] != b'\n' {
+                        i += 1;
+                    }
+                }
                 b'{' if !quoted => depth += 1,
                 b'}' if !quoted => {
                     depth -= 1;
@@ -1012,6 +1024,20 @@ mod tests {
         assert_eq!(d.render(), SAMPLE);
         assert!(d.is_point(5));
         assert!(!d.is_point(9));
+    }
+
+    #[test]
+    fn comment_lines_stay_as_written() {
+        let t = SAMPLE.replace("entity\n{\n\t\"id\" \"5\"", "// gallery {visibility} \"edges\n  // second\nentity\n{\n\t\"id\" \"5\"").replace("\t\"origin\" \"1 2 3\"\n", "\t\"origin\" \"1 2 3\"\n\t// a note } inside\n");
+        let mut d = Doc::from_text("x.vmf".into(), t.clone()).unwrap();
+        assert_eq!(d.render(), t);
+        assert!(d.is_point(5) && d.is_point(9) == false && d.get(5).is_some());
+        let mut e = d.get(5).unwrap().clone();
+        e.set("origin", "4 5 6");
+        d.put(5, Some(e)).unwrap();
+        let out = d.render();
+        assert!(out.contains("// gallery {visibility} \"edges\n  // second\nentity\n") && out.contains("\"origin\" \"4 5 6\""));
+        assert!(out.ends_with("cameras\n{\n\t\"activecamera\" \"-1\"\n}\n"));
     }
 
     #[test]

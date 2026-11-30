@@ -164,7 +164,7 @@ def run_map(e, src):
             e.settle(8)
             fo2 = e.call(cmd='foreign')
             check(fo2['drawn']['lines'] > 0 and fo2['drawn']['names'] > 0, f'{k} «{f["label"]}» drawn: {fo2["drawn"]}')
-            print(e.shot(f'fe_{key}_{k}'), flush=True)
+            print(e.shot(f'{key}_{k}'), flush=True)
     check(c.save() == raw, 'outlines change nothing in the file')
 
     if pid is not None:
@@ -237,7 +237,7 @@ def run_instances(e):
     e.settle(8)
     fo = e.call(cmd='foreign')
     check(fo['drawn']['lines'] >= 30 and fo['drawn']['names'] >= 3, f'drawn over the view: {fo["drawn"]}')
-    print(e.shot('fe_instances'), flush=True)
+    print(e.shot('instances'), flush=True)
     raw = open(c.mine, 'rb').read()
     check(c.save() == raw, 'saved untouched with instances')
 

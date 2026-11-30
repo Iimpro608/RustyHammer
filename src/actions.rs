@@ -704,6 +704,8 @@ pub enum Action {
     Heightmap(crate::heightmap::HeightmapReq),
     /// Hammer visgroups in «Слои»: op list, hide / show / only (ids), all.
     Visgroups(crate::visgroups::VisReq),
+    /// Keyvalues and outputs of any entity, brush entities included (see outputs).
+    Io(crate::outputs::IoReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
     Foreign {
         #[serde(default)]
@@ -816,7 +818,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign",
+        "visgroups", "foreign", "io",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1580,6 +1582,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Bounds(r) => crate::bounds::op(world, r),
         Action::Heightmap(r) => crate::heightmap::op(world, r),
         Action::Visgroups(r) => crate::visgroups::action(world, r),
+        Action::Io(r) => crate::outputs::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
@@ -2329,6 +2332,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                     if !r.states.is_empty() || !r.solids.is_empty() {
                         editor::apply_mixed(world, label, r.states, r.solids)?;
+                    }
+                    if !r.heads.is_empty() {
+                        editor::apply_full(world, label, Vec::new(), r.heads, None)?;
                     }
                     for (k, v) in r.world {
                         editor::apply_world_key(world, label, &k, v)?;

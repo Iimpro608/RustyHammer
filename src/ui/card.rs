@@ -389,7 +389,7 @@ fn transform(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         });
     }
     if commit {
-        actions.push(Action::Transform { items: vec![TfItem { id, origin: Some(u.num.origin), angles: Some(u.num.angles), scale: has_model.then_some(u.num.scale) }] });
+        actions.push(Action::Transform { items: vec![TfItem { id, origin: Some(u.num.origin), angles: Some(u.num.angles), scale: has_model.then_some(u.num.scale) }], notice: None });
     }
 }
 

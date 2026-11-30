@@ -428,7 +428,7 @@ const MARK: &str = ".rh_job";
 
 fn new_work(out: &Path) -> Result<PathBuf, String> {
     let root = out.join(WORK);
-    std::fs::create_dir_all(&root).map_err(|e| format!("не создать папку сборки {}: {e}", root.display()))?;
+    std::fs::create_dir_all(&root).map_err(|e| no_room(out, &e))?;
     // leftovers of builds cut short by a crash or a power loss, a day old and marked as ours
     if let Ok(rd) = std::fs::read_dir(&root) {
         for d in rd.flatten().map(|e| e.path()).filter(|d| d.join(MARK).is_file()) {
@@ -448,10 +448,23 @@ fn new_work(out: &Path) -> Result<PathBuf, String> {
                 return Ok(d);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("не создать папку сборки {}: {e}", d.display())),
+            Err(e) => return Err(no_room(out, &e)),
         }
     }
-    Err(format!("не создать папку сборки в {}", root.display()))
+    Err(no_room(out, &std::io::Error::from(std::io::ErrorKind::AlreadyExists)))
+}
+
+fn no_room(out: &Path, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    crate::wlog!("папка сборки {}: {e}", out.display());
+    let why = match e.kind() {
+        K::PermissionDenied => "нет прав на запись".to_string(),
+        K::AlreadyExists | K::NotADirectory => "на пути к ней лежит файл, а не папка".to_string(),
+        K::StorageFull | K::QuotaExceeded => "на диске нет места".to_string(),
+        K::NotFound => "нет такого диска или папки".to_string(),
+        _ => format!("ошибка системы: {e}"),
+    };
+    format!("В папку сборки {} не записать ({why}). Выберите другую: «Настройки сборки» → «Другая папка…».", out.display())
 }
 
 /// The compilers' logs into the output folder, then the work folder away.
@@ -485,6 +498,16 @@ fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Starts the build; the build window follows the returned job. `area` cuts the map to a box first.
 pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
+    let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    let r = begin(world, req, area);
+    match &r {
+        Ok(_) => crate::wlog!("сборка «{mode}» начата"),
+        Err(e) => crate::wlog!("сборка «{mode}» не начата: {e}"),
+    }
+    r
+}
+
+fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if mode == "area" && area.is_none() {
         return Err("для «Области» нужен кусок карты".into());
@@ -539,9 +562,9 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
             return Err(e);
         }
     };
-    // this map's last times of the mode, or the guess by size before its first build
+    // this map's last times of the mode; before its first build none, the guess by size is too rough to show
     let estimate: std::collections::HashMap<String, f64> =
-        plan(world).get(&mode).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
+        plan(world).get(&mode).filter(|m| m.get("measured").and_then(|x| x.as_bool()) != Some(false)).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
@@ -571,7 +594,10 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         .spawn(move || {
             let code = build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
             close_work(&work, &setup.out, &setup.name);
-            st.lock().unwrap().exit = Some(code);
+            let mut s = st.lock().unwrap();
+            let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
+            crate::wlog!("сборка «{m}» {how}{}", s.error.as_ref().and_then(|e| e.get("ru")).and_then(|x| x.as_str()).map(|e| format!(": {e}")).unwrap_or_default());
+            s.exit = Some(code);
         })
         .map_err(|e| e.to_string());
     spawned?;

@@ -499,3 +499,8 @@ Each was reproduced first; each check fails on the code before the fix.
   only moves things up or down.
 - Next: wf-merge asks to rerun tnm on integration (look_down «no ground under 862,456») and hand the fix for batch
   13 — not started. wf-light: «Рельеф (браш N)» in src/ui/explain.rs is not my line; to forward to its owner.
+- Batch 15 fails, both in the checks. tsn wf: the Widows Field squares at the test corner are power 4 already
+  (the map: 944 at power 4, 111 at 3, 184 at 2), so the path refines none and says nothing — expected; the check
+  now asks for refining only where power-3 squares lie under the path. tnm stage 5: the view's centre is not the
+  camera's axis (the panel covers the right), so look_down's second hover 200 px right of the centre landed in
+  the hole the camera looks down at; it now tries the other side too. tnm and tsn wf ALL OK at 1.0 and 1.5.

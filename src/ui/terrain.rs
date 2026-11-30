@@ -65,8 +65,12 @@ pub struct SurfaceHover {
     key: Option<(Vec2, Vec3, u64, u64)>,
 }
 
-/// A material by its plain name («камень»); the file name is for the material window.
+/// A material by the owner's name for it («снег»), else by its plain name («камень»); the file name is for
+/// the material window.
 fn short(material: &str) -> String {
+    if let Some(t) = crate::content::material_title(material) {
+        return t.to_lowercase();
+    }
     crate::paint::name_of(material)
 }
 

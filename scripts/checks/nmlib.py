@@ -10,7 +10,9 @@ SHOTS = W + '/shots'
 MAPS = W + '/maps'
 BUILT = SB + '/newtarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfnew.exe'
-PORTS = range(27940, 27960)
+# each agent keeps to its own range: WF_CHECK_PORTS=27980-27999
+_lo, _hi = (int(x) for x in os.environ.get('WF_CHECK_PORTS', '27940-27959').split('-'))
+PORTS = range(_lo, _hi + 1)
 
 
 def env(extra=None):
@@ -20,8 +22,11 @@ def env(extra=None):
         'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
         'LOCALAPPDATA': W + '/lad', 'WF_MAPS_DIR': MAPS, 'PYTHONIOENCODING': 'utf-8',
     })
-    if extra:
-        e.update(extra)
+    for k, v in (extra or {}).items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
     return e
 
 
@@ -41,7 +46,7 @@ def free_port():
             continue
         finally:
             s.close()
-    raise RuntimeError('no free port in 27940-27959')
+    raise RuntimeError(f'no free port in {PORTS.start}-{PORTS.stop - 1}')
 
 
 def log_text():

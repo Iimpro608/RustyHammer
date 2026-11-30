@@ -134,7 +134,7 @@ fn read_params(ed: &Editor, game: bool) -> NightParams {
 }
 
 /// The map sets its own light or fog, so the flat view has something of the map's to show.
-fn has_weather(ed: &Editor) -> bool {
+pub fn has_weather(ed: &Editor) -> bool {
     ed.doc.points().any(|(_, e)| e.class().eq_ignore_ascii_case("light_environment") || e.class().eq_ignore_ascii_case("env_fog_controller"))
 }
 
@@ -200,8 +200,9 @@ pub fn sync(world: &mut World) {
     }
     let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
     if map_changed {
-        // a freshly opened map shows its own weather at once, whatever the flat view showed before
-        let weather = v.map.is_some() && world.get_resource::<Editor>().is_some_and(has_weather);
+        // a freshly opened map shows its own weather at once, unless this person edits in even light
+        let daylight = world.get_resource::<crate::settings::Settings>().is_some_and(|s| s.daylight);
+        let weather = v.map.is_some() && !daylight && world.get_resource::<Editor>().is_some_and(has_weather);
         let mut st = world.resource_mut::<EnvState>();
         st.sky_image = None;
         st.sky_error = None;

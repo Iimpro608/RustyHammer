@@ -412,6 +412,16 @@ mod tests {
     }
 
     #[test]
+    fn starter_knows_every_made_entity() {
+        let spec = Spec::of(&NewMapReq::default()).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("x.vmf"), vmf_text(&spec).unwrap()).unwrap();
+        for (_, e) in d.points() {
+            let c = e.class().to_ascii_lowercase();
+            assert!(crate::ui::starter::MADE.contains(&c.as_str()), "{c} makes the new map look edited to the starter tiles");
+        }
+    }
+
+    #[test]
     fn times_are_world_weathers() {
         for time in &TIMES {
             let spec = Spec::of(&NewMapReq { time: Some(time.key.into()), ..Default::default() }).unwrap();

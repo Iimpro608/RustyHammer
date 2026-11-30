@@ -74,8 +74,9 @@ pub struct Handles {
     pub shape: Option<Shape>,
     pub hover: Option<Part>,
     pub drag: Option<Drag>,
-    /// A press on a thing, until it is known whether it is a click or the start of a drag.
-    press: Option<(Vec2, u64)>,
+    /// A press on a thing, until it is known whether it is a click or the start of a drag; and whether
+    /// Alt was down at the press (a copy), since the drag only begins a few pixels later.
+    press: Option<(Vec2, u64, bool)>,
     pub readout: Option<(Vec2, String)>,
     /// Handle size setting, as used for the shape this frame.
     pub size: f32,
@@ -96,6 +97,10 @@ impl Handles {
     /// Whether the pointer belongs to the handles this frame: the 3D view leaves its press alone.
     pub fn busy(&self) -> bool {
         self.hover.is_some() || self.drag.is_some()
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// Where the handles are on screen, points; the bar beside the selection keeps out of it.
@@ -522,17 +527,19 @@ pub fn update(world: &mut World) {
             u.hd.last_press_at = Some(now);
         }
         if let (Some(part), Some(r)) = (hover, ray) {
-            start(world, part, r, None, pointer);
+            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+            start(world, part, r, None, pointer, alt);
             world.resource_mut::<UiState>().press = None;
             return;
         } else if matches!(tool, Tool::Select | Tool::Move) && !on_grip {
             if let (Some(p), Some(r)) = (pointer, ray) {
                 let under = overlay::candidates(world, p, Some(r)).first().copied();
-                world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id));
+                let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+                world.resource_mut::<UiState>().hd.press = under.map(|id| (p, id, alt));
             }
         }
     }
-    let Some((p0, id)) = world.resource::<UiState>().hd.press else { return };
+    let Some((p0, id, alt_at_press)) = world.resource::<UiState>().hd.press else { return };
     if !buttons.pressed(MouseButton::Left) {
         world.resource_mut::<UiState>().hd.press = None;
         return;
@@ -555,13 +562,13 @@ pub fn update(world: &mut World) {
         world.resource_mut::<Actions>().push(a);
     }
     let Ok(r0) = c.viewport_to_world(gt, p0) else { return };
-    start(world, Part::Body, r0, Some(ids), Some(p0));
+    start(world, Part::Body, r0, Some(ids), Some(p0), alt_at_press);
     if let Some(r) = ray {
         drag_to(world, r, p, &keys);
     }
 }
 
-fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: Option<Vec2>) {
+fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: Option<Vec2>, alt_at_press: bool) {
     let brushes = ids.is_none() && crate::brushes::handle_pivot(world).is_some();
     let target = if brushes {
         crate::brushes::drag_begin(world);
@@ -580,9 +587,9 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
     let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
     let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false, copy: false, alt_from_press: false };
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
+        d.copy = alt_at_press;
         let k = world.resource::<ButtonInput<KeyCode>>();
-        d.copy = k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight);
-        d.alt_from_press = d.copy;
+        d.alt_from_press = alt_at_press && (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight));
     }
     match part {
         Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
@@ -733,7 +740,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     }
     let yaw = shown_yaw(&d, angle_snap);
     d.against = false;
-    let kit = if carried && !ctrl { kit_snap(world, &d, yaw) } else { None };
+    let kit = if carried && !ctrl && super::kitbar::building() { kit_snap(world, &d, yaw) } else { None };
     if let Some(h) = &kit {
         d.t += h.by;
         d.against = h.against;

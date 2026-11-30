@@ -873,17 +873,29 @@ pub fn start(world: &mut World, spec: Spec) -> ActionResult {
     if let Some(t) = world.get_resource::<crate::terrain::Terrain>() {
         let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
         let mut side: HashMap<&str, Option<bool>> = HashMap::new();
+        // per material: path points in reach, path vertices, all vertices
+        let mut found: HashMap<&str, (Vec<Vec2>, usize, usize)> = HashMap::new();
         for patch in &t.patches {
             let Some(second) = *side.entry(patch.material.as_str()).or_insert_with(|| path_side(&vfs, &patch.material)) else { continue };
+            let f = found.entry(patch.material.as_str()).or_default();
+            f.2 += patch.alpha.len();
             for (k, a) in patch.alpha.iter().enumerate() {
                 let lean = if second { *a / 255.0 } else { 1.0 - *a / 255.0 };
                 if lean >= PATH_SHARE {
+                    f.1 += 1;
                     let v = patch.pos[k];
                     let q = xz([v[0] as f32, v[1] as f32]);
                     if q.x > lo.x - reach && q.x < hi.x + reach && q.y > lo.y - reach && q.y < hi.y + reach {
-                        paths.push(q);
+                        f.0.push(q);
                     }
                 }
+            }
+        }
+        // a path is painted into the ground; a blend left all on its dirt side (a new map's ground,
+        // NATURE/BLENDDIRTGRASS001A says only "dirt") is the ground itself
+        for (_, (pts, on, all)) in found {
+            if on * 2 < all {
+                paths.extend(pts);
             }
         }
     }

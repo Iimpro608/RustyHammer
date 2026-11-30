@@ -32,6 +32,36 @@ pub struct Palette {
     pub built: bool,
     pub pairs: Vec<Pair>,
     pub swatches: Vec<Swatch>,
+    /// The terrain materials it was built from, and the terrain's change tick they were read at: another map, new
+    /// ground or a face swapped to a material from another folder builds it again.
+    pub(crate) key: Vec<String>,
+    pub(crate) tick: Option<bevy::ecs::change_detection::Tick>,
+    /// Colour word and mean colour of each texture read so far: a rebuild does not read the files again.
+    pub(crate) seen: HashMap<String, (Option<&'static str>, [f32; 3])>,
+    /// The terrain materials pairs were found for.
+    pub(crate) pairs_for: Vec<String>,
+}
+
+/// The terrain's materials with which of their two textures show somewhere ("MAT|ab", "MAT|a-", …), sorted, when
+/// the terrain changed since `tick`.
+fn terrain_key(world: &World, tick: Option<bevy::ecs::change_detection::Tick>) -> Option<(Vec<String>, bevy::ecs::change_detection::Tick)> {
+    let t = world.get_resource_ref::<crate::terrain::Terrain>()?;
+    let now = t.last_changed();
+    if tick == Some(now) {
+        return None;
+    }
+    let mut k: Vec<String> = t
+        .patches
+        .iter()
+        .map(|p| {
+            let a = p.alpha.iter().any(|&x| x < 255.0 - SHOWS);
+            let b = p.alpha.iter().any(|&x| x > SHOWS);
+            format!("{}|{}{}", p.material.to_ascii_uppercase(), if a { 'a' } else { '-' }, if b { 'b' } else { '-' })
+        })
+        .collect();
+    k.sort();
+    k.dedup();
+    Some((k, now))
 }
 
 pub fn add(app: &mut App) {
@@ -70,8 +100,18 @@ pub fn name_of(tex: &str) -> String {
         ("soil", "земля"),
         ("ground", "земля"),
         ("field", "поле"),
+        ("concrete", "бетон"),
+        ("asphalt", "асфальт"),
+        ("brick", "кирпич"),
+        ("tile", "плитка"),
+        ("wood", "доски"),
+        ("plank", "доски"),
+        ("metal", "металл"),
+        ("plaster", "штукатурка"),
+        ("floor", "пол"),
     ];
-    WORDS.iter().find(|(w, _)| stem.contains(w)).map_or(stem.clone(), |(_, n)| n.to_string())
+    // a file name no word fits says nothing to a beginner: a plain word, told apart later by its colour
+    WORDS.iter().find(|(w, _)| stem.contains(w)).map_or("покрытие".to_string(), |(_, n)| n.to_string())
 }
 
 /// A colour word for an RGBA picture, from its mean colour.
@@ -110,30 +150,19 @@ fn agree(name: &str, t: &str) -> String {
     let noun = name.split(' ').next().unwrap_or(name);
     let stem = t.trim_end_matches("ая");
     match noun {
-        "камень" | "гравий" | "мох" | "песок" | "снег" | "пепел" | "булыжник" => format!("{stem}{}", if stem.ends_with('ж') { "ий" } else { "ый" }),
-        "поле" => format!("{stem}ое"),
+        "камень" | "гравий" | "мох" | "песок" | "снег" | "пепел" | "булыжник" | "бетон" | "асфальт" | "кирпич" | "металл" | "пол" => format!("{stem}{}", if stem.ends_with('ж') { "ий" } else { "ый" }),
+        "поле" | "покрытие" => format!("{stem}ое"),
+        "доски" => format!("{stem}ые"),
         _ => t.to_string(),
     }
 }
 
-/// Every blend material in the folders the map's terrain materials come from, and the terrain materials themselves.
-pub fn build(world: &mut World) {
-    if world.resource::<Palette>().built {
-        return;
-    }
-    let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
-    let used: Vec<String> = world.get_resource::<crate::terrain::Terrain>().map_or(vec![], |t| {
-        let mut n: std::collections::HashMap<String, usize> = Default::default();
-        for p in &t.patches {
-            *n.entry(p.material.to_ascii_uppercase()).or_default() += 1;
-        }
-        let mut v: Vec<(String, usize)> = n.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v.into_iter().map(|x| x.0).collect()
-    });
-    let mut names: Vec<String> = used.clone();
+/// Every blend material in the folders the map's terrain materials come from, the project's own and the terrain
+/// materials themselves.
+fn blends(vfs: &crate::vfs::Vfs, used: &[String]) -> Vec<Pair> {
+    let mut names: Vec<String> = used.to_vec();
     let mut dirs: Vec<String> = Vec::new();
-    for m in &used {
+    for m in used {
         if let Some((d, _)) = m.to_ascii_lowercase().rsplit_once('/') {
             let d = format!("materials/{d}/");
             if !dirs.contains(&d) {
@@ -162,7 +191,7 @@ pub fn build(world: &mut World) {
     }
     let mut pairs = Vec::new();
     for n in names {
-        let d = crate::material::resolve(&vfs, &n);
+        let d = crate::material::resolve(vfs, &n);
         if !d.shader.contains("worldvertextransition") {
             continue;
         }
@@ -173,8 +202,63 @@ pub fn build(world: &mut World) {
             }
         }
     }
+    pairs
+}
+
+/// The palette for the ground as it is now; built again when its materials or the textures that show change.
+pub fn build(world: &mut World) {
+    let tick = world.resource::<Palette>().tick;
+    let Some((key, now)) = terrain_key(world, tick) else { return };
+    {
+        let mut p = world.resource_mut::<Palette>();
+        p.tick = Some(now);
+        if p.built && p.key == key {
+            return;
+        }
+        p.key = key;
+    }
+    let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+    let used: Vec<String> = world.get_resource::<crate::terrain::Terrain>().map_or(vec![], |t| {
+        let mut n: std::collections::HashMap<String, usize> = Default::default();
+        for p in &t.patches {
+            *n.entry(p.material.to_ascii_uppercase()).or_default() += 1;
+        }
+        let mut v: Vec<(String, usize)> = n.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.into_iter().map(|x| x.0).collect()
+    });
+    let mut used_set = used.clone();
+    used_set.sort();
+    // the blends follow the materials only: painting that changes which texture shows reuses them
+    let cached = {
+        let p = world.resource::<Palette>();
+        (p.built && p.pairs_for == used_set).then(|| p.pairs.clone())
+    };
+    let pairs = match cached {
+        Some(p) => p,
+        None => blends(&vfs, &used),
+    };
+    world.resource_mut::<Palette>().pairs_for = used_set;
+    // only what can go on this ground: its own textures and those a blend pairs with one of them (a stock folder
+    // holds dozens of blends, most of which no face here could take)
+    let key = world.resource::<Palette>().key.clone();
+    let mut on_ground: std::collections::HashSet<&String> = Default::default();
+    for k in &key {
+        let Some((m, shows)) = k.rsplit_once('|') else { continue };
+        if let Some(p) = pairs.iter().find(|p| p.mat.eq_ignore_ascii_case(m)) {
+            if shows.starts_with('a') {
+                on_ground.insert(&p.a);
+            }
+            if shows.ends_with('b') {
+                on_ground.insert(&p.b);
+            }
+        }
+    }
     let mut swatches: Vec<Swatch> = Vec::new();
     for p in &pairs {
+        if !on_ground.contains(&p.a) && !on_ground.contains(&p.b) {
+            continue;
+        }
         for t in [&p.a, &p.b] {
             if !swatches.iter().any(|s| &s.tex == t) {
                 swatches.push(Swatch { tex: t.clone(), name: name_of(t), rgb: [0.5; 3] });
@@ -184,20 +268,26 @@ pub fn build(world: &mut World) {
     // texture file names are often generic or wrong («grass» that is leaf litter): textures sharing a name are told
     // apart by their colour, and a numeral is the last resort
     let mut tones: Vec<Option<&str>> = Vec::new();
+    let mut seen = std::mem::take(&mut world.resource_mut::<Palette>().seen);
     for s in swatches.iter_mut() {
-        let px = vfs.read(&format!("materials/{}.vtf", s.tex)).and_then(|b| crate::texture::load_small_rgba(&b, 16)).map(|(_, _, px, _)| px);
-        tones.push(px.as_ref().map(|p| tone(p)));
-        if let Some(p) = px {
-            let n = (p.len() / 4).max(1) as f32;
-            let mut m = [0.0f32; 3];
-            for q in p.chunks_exact(4) {
-                for k in 0..3 {
-                    m[k] += q[k] as f32 / 255.0 / n;
+        let (t, rgb) = seen.entry(s.tex.clone()).or_insert_with(|| {
+            let px = vfs.read(&format!("materials/{}.vtf", s.tex)).and_then(|b| crate::texture::load_small_rgba(&b, 16)).map(|(_, _, px, _)| px);
+            let mut m = [0.5f32; 3];
+            if let Some(p) = &px {
+                let n = (p.len() / 4).max(1) as f32;
+                m = [0.0; 3];
+                for q in p.chunks_exact(4) {
+                    for k in 0..3 {
+                        m[k] += q[k] as f32 / 255.0 / n;
+                    }
                 }
             }
-            s.rgb = m;
-        }
+            (px.as_ref().map(|p| tone(p)), m)
+        });
+        tones.push(*t);
+        s.rgb = *rgb;
     }
+    world.resource_mut::<Palette>().seen = seen;
     let names: Vec<String> = swatches.iter().map(|s| s.name.clone()).collect();
     for (i, s) in swatches.iter_mut().enumerate() {
         let shared = names.iter().filter(|n| **n == names[i]).count() > 1;
@@ -367,17 +457,35 @@ impl Thumbs {
     }
 }
 
-/// Fills the swatch list of the brush settings from the palette (once).
+/// Keeps the swatch list of the brush settings in step with the palette. A texture in hand that the new palette
+/// lacks is put down, and the «Авто-краска» roles are chosen again.
 pub fn share(world: &mut World) {
-    if !world.resource::<crate::ui::UiState>().terrain.swatches.is_empty() {
+    build(world);
+    let same = {
+        let p = world.resource::<Palette>();
+        let u = &world.resource::<crate::ui::UiState>().terrain.swatches;
+        u.len() == p.swatches.len() && u.iter().zip(&p.swatches).all(|(a, b)| a.0 == b.tex && a.1 == b.name)
+    };
+    if same {
         return;
     }
-    build(world);
     let sw: Vec<(String, String)> = world.resource::<Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
     let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
     let mut u = world.resource_mut::<crate::ui::UiState>();
-    u.terrain.thumbs.set_vfs(vfs);
-    u.terrain.swatches = sw;
+    let t = &mut u.terrain;
+    t.thumbs.set_vfs(vfs);
+    let has = |x: &Option<String>| x.as_ref().is_none_or(|x| sw.iter().any(|(s, _)| s == x));
+    if !has(&t.swatch) {
+        t.swatch = None;
+    }
+    if !has(&t.path_swatch) {
+        t.path_swatch = None;
+    }
+    if t.auto_roles.iter().any(|r| !has(r)) || sw.is_empty() {
+        t.auto_roles = [None, None, None, None];
+    }
+    t.ask = None;
+    t.swatches = sw;
 }
 
 /// The «Красить» part of the tool card: big swatches, soft or hard edge, and the question when a face already
@@ -385,7 +493,7 @@ pub fn share(world: &mut World) {
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     use crate::ui::theme;
     if t.swatches.is_empty() {
-        ui.label(theme::dim("Наведите кисть на землю — здесь появятся её текстуры"));
+        ui.label(theme::dim("У земли этой карты нет смесей текстур — палитры нет"));
         return;
     }
     let ctx = ui.ctx().clone();
@@ -413,15 +521,6 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
                 t.swatch = Some(tex.clone());
                 t.ask = None;
                 t.note = None;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        for (hard, label, mark) in [(false, "Мягкий край", "paint:soft"), (true, "Жёсткий край", "paint:hard")] {
-            let r = ui.selectable_label(t.hard == hard, label);
-            theme::mark(ui.ctx(), mark, r.rect);
-            if r.clicked() {
-                t.hard = hard;
             }
         }
     });

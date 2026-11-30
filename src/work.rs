@@ -395,10 +395,12 @@ pub enum Trouble {
     NoSpawn,
     /// A spawn in the ground, in a block or under a low ceiling.
     SpawnStuck,
+    /// An action aimed at a name no thing in the map carries.
+    BrokenLink,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 8] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 9] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -410,6 +412,7 @@ impl Trouble {
             Trouble::Outside => "outside",
             Trouble::NoSpawn => "no_spawn",
             Trouble::SpawnStuck => "spawn_stuck",
+            Trouble::BrokenLink => "broken_link",
         }
     }
 
@@ -423,6 +426,7 @@ impl Trouble {
             Trouble::Outside => "далеко за краем карты",
             Trouble::NoSpawn => "на карте нет точки появления",
             Trouble::SpawnStuck => "точка появления в земле или в блоке",
+            Trouble::BrokenLink => "действие ни к чему не ведёт",
         }
     }
 
@@ -435,7 +439,7 @@ impl Trouble {
             Trouble::Outside => Some("удалить"),
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
             Trouble::NoSpawn => Some("поставить точку появления"),
-            Trouble::Banned | Trouble::SpawnStuck => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink => None,
         }
     }
 
@@ -448,7 +452,7 @@ impl Trouble {
             Trouble::Outside => Some("Удалить"),
             Trouble::NotStatic => Some("Сделать подвижной"),
             Trouble::NoSpawn => Some("Поставить"),
-            Trouble::Banned | Trouble::SpawnStuck => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink => None,
         }
     }
 
@@ -463,13 +467,14 @@ impl Trouble {
             Trouble::Outside => "Вещь далеко за краем карты: её никто не увидит, а сборка карты может на неё ругаться.",
             Trouble::NoSpawn => "Игроку негде появиться: игра поставит его в случайное место, часто внутри стены или под землёй.",
             Trouble::SpawnStuck => "Игрок появится застрявшим и не сможет сдвинуться. Перенесите точку или поднимите её на землю.",
+            Trouble::BrokenLink => "В «Что происходит» есть действие с вещью, которой на карте нет: в игре ничего не случится. Выберите цель заново или уберите строку.",
         }
     }
 
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -489,6 +494,7 @@ impl Trouble {
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
             Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
+            Trouble::BrokenLink => Icon::WarnOutside,
         }
     }
 }
@@ -606,7 +612,9 @@ pub fn scan(world: &mut World) -> ActionResult {
                     }
                 }
             }
-            if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) {
+            // a door or window leaf stands in its opening under the lintel: the ray from above lands on the wall
+            let leaf = e.get(crate::build::leaf::KEY).is_some();
+            if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) && !leaf {
                 on_ground.push((id, m));
             }
         }
@@ -635,6 +643,13 @@ pub fn scan(world: &mut World) -> ActionResult {
                 None
             }
         }));
+    }
+    {
+        let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
+        for (from, r) in ix.broken() {
+            let class = ix.info.get(&from).map(|i| i.0.as_str()).unwrap_or("");
+            items.push(Problem { id: from, kind: Trouble::BrokenLink, detail: format!("{} → «{}» — такой вещи нет", crate::mech::moment_label(class, &r.event), r.target), lift: None });
+        }
     }
     if spawns.is_empty() {
         items.push(Problem { id: 0, kind: Trouble::NoSpawn, detail: "игроку негде появиться".into(), lift: None });
@@ -693,7 +708,7 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             Trouble::Twin | Trouble::Outside => delete.push(p.id),
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
-            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck => {}
+            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink => {}
         }
     }
     ground.retain(|id| !delete.contains(id));

@@ -133,15 +133,24 @@ pub fn apply_heads(world: &mut World, label: &str, heads: Vec<(u64, Head)>, stro
 
 // ------------------------------------------------------------------------------------------ the command
 
+/// The entity goes in `ent`: `id` on the port numbers the request itself.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IoReq {
     /// Keyvalues and outputs of an entity (a point or a brush entity), and the outputs aimed at it.
-    Get { id: u64 },
+    Get {
+        #[serde(rename = "ent")]
+        id: u64,
+    },
     /// Sets keyvalues; a null value removes the key.
-    Set { id: u64, kv: Map<String, Value> },
+    Set {
+        #[serde(rename = "ent")]
+        id: u64,
+        kv: Map<String, Value>,
+    },
     /// Adds an output row.
     Add {
+        #[serde(rename = "ent")]
         id: u64,
         event: String,
         target: String,
@@ -154,7 +163,11 @@ pub enum IoReq {
         times: Option<i32>,
     },
     /// Removes the output row at `index` (as `get` lists them).
-    Remove { id: u64, index: usize },
+    Remove {
+        #[serde(rename = "ent")]
+        id: u64,
+        index: usize,
+    },
     /// Every entity with outputs or a name: id, class, name, rows.
     List,
 }

@@ -1176,6 +1176,21 @@ fn status(world: &mut World) -> Value {
             "textures": s.textures_unique,
         });
     }
+    #[cfg(feature = "memtrace")]
+    {
+        if let Some(lib) = world.get_resource::<crate::assets::Lib>() {
+        let images = world.resource::<Assets<Image>>();
+        let img_bytes: usize = images.iter().map(|(_, i)| i.data.as_ref().map_or(0, |d| d.len())).sum();
+        let meshes = world.resource::<Assets<Mesh>>();
+        v["mem"] = json!({
+            "lib_tex": lib.tex.len(), "lib_mats": lib.mats.len(), "lib_models": lib.models.len(),
+            "images": images.len(), "image_cpu_mb": (img_bytes as f64 / 1048576.0).round(),
+            "meshes": meshes.len(), "materials": world.resource::<Assets<crate::render::WfMaterial>>().len(),
+            "thumbs": world.get_resource::<Catalog>().map(|c| c.thumbs.len()),
+            "entities": world.entities().len(),
+        });
+        }
+    }
     if let Some(c) = world.get_resource::<Catalog>() {
         v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
@@ -2665,6 +2680,7 @@ fn finish(world: &mut World, p: Pending, r: ActionResult) {
                     Some(path) => format!("Снимок сохранён: {path}"),
                     None if n("no_ground_below") > 0 => format!("Сделано не со всем: нет земли внизу, не сдвинуто: {}", n("no_ground_below")),
                     None if n("skipped") > 0 => format!("Сделано не со всем, пропущено: {}", n("skipped")),
+                    None if v.get("notice").is_some_and(|x| x.is_string()) => v["notice"].as_str().unwrap_or_default().to_string(),
                     None => "Готово".into(),
                 }
             }

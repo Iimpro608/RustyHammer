@@ -89,6 +89,14 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                     }
                 }
             });
+            row(ui, "Не убавлять тени сам", |ui| {
+                let mut keep = !s.shadow_auto_cut;
+                let r = ui.checkbox(&mut keep, "").on_hover_text(
+                    "В «Как в игре (быстро)» на тяжёлой карте редактор сам выключает тени части ламп, пока кадр не станет быстрее, и пишет об этом в строке состояния. Включите, чтобы тени ламп оставались все",
+                );
+                theme::mark(ui.ctx(), "settings:shadow_keep", r.rect);
+                s.shadow_auto_cut = !keep;
+            });
             row(ui, "Дальность прорисовки", |ui| {
                 ui.add(egui::Slider::new(&mut s.draw_distance, 4000.0..=120000.0).logarithmic(true).suffix(" ед.").max_decimals(0));
             });

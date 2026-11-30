@@ -5,6 +5,18 @@ import os, re, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *
 
+
+def show_tool(e, label):
+    """Opens the «Строить» row (and its «…») until the tile is on screen."""
+    e.settle(4)
+    for mark in ('group:build', 'group:more:build'):
+        if e.rect(f'tool:{label}'):
+            break
+        if e.rect(mark):
+            e.click(mark, frames=6)
+            e.settle(4)
+    return e.rect(f'tool:{label}')
+
 CAM = dict(pos=[-8150, 10900, 1250], ang=[35, 90])
 LO, HI = [-8400, 11440, 649], [-8208, 11632, 777]
 
@@ -35,7 +47,7 @@ try:
     top = centre(e.ui()['rects']['grip:0'])
     e.call(cmd='brush', op='clear')
 
-    check(e.rect('tool:Резать') is not None, 'the «Резать» tile is on the strip')
+    check(show_tool(e, 'Резать') is not None, 'the «Резать» tile is on the strip')
     e.click('tool:Резать', frames=6)
     check(e.ui().get('tool') == 'Clip', f'tool picked: {e.ui().get("tool")}')
     e.inp({'move': top}, {'wait': 2}, {'click': 'left'}, frames=10)

@@ -32,9 +32,11 @@ mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued fur
   early_gpu_preprocess 3.4, clear_indirect 2.2 ms), write_binned_instance_buffers for the light views 14 ms,
   queue_submit ~16 ms. All of it scales with the number of shadow views, not with our code; the GPU
   itself is idle (main pass ~1 ms). Trace overhead inflates absolute numbers ~3x.
-- Ways down, cheapest first: fewer views (the auto-cut; a lamp outside the view frustum + reach casts no
-  shadow); props smaller than ~16 units and foliage as NotShadowCaster for lamps (fewer bins per view);
-  static cube maps rendered once and reused (not in Bevy 0.19, needs our own render-graph node).
+- Lamps outside the view frustum + reach already get no shadow (`shadow_lights`). Experiment: every model
+  part as NotShadowCaster (env switch, not kept) gave 54/35/50 -> 47/66/54 fps at wood_3/camp_b_fire/
+  hamlet_street, inside the run-to-run noise: the cost is the fixed per-view overhead, not the props.
+  What is left: static cube maps rendered once and reused (not in Bevy 0.19, our own render-graph node),
+  or fewer faces per lamp.
 # Branch light: status on 2026-11-29 (evening)
 
 `light` is merged into `main` (d314892); this branch continues from `main`.

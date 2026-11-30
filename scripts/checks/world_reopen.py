@@ -50,12 +50,19 @@ finally:
     ed.stop()
 
 saved = open(EDIT, 'rb').read()
-# a fresh start without a map on the command line: the editor opens the working copy by itself
-ed = Ed(tag + 'b', None, scale)
+# a fresh start on the start screen, as a person starts the editor; the map from «Недавние»
+ed = Ed(tag + 'b', '--start', scale)
 try:
-    ed.wait_loaded()
+    t0 = time.time()
+    while time.time() - t0 < 120 and not any(k.startswith('recent:') for k in ed.rects()):
+        time.sleep(0.5)
     rec = ed.call(cmd='recent')
-    check(bool(rec) and os.path.samefile(rec[0]['path'], EDIT), f'the restarted editor has the saved map open: {rec and rec[0]["path"]}')
+    k = next((i for i, r in enumerate(rec) if os.path.exists(r['path']) and os.path.samefile(r['path'], EDIT)), None)
+    check(k is not None and ed.rect(f'recent:{k}') is not None, f'the start screen shows the map among recent ones: card {k}')
+    ed.shot('start')
+    ed.click(f'recent:{k}', frames=10)
+    ed.wait_loaded()
+    check(os.path.samefile(ed.call(cmd='recent')[0]['path'], EDIT), 'the recent card opened the saved map')
     ed.settle(20)
     st = ed.call(cmd='status')
     check(not st.get('unsaved'), 'the reopened map is not marked changed')

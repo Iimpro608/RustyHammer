@@ -32,13 +32,41 @@ def _faces(d):
         yield dict(texinfo=texinfo, disp=disp, firstedge=firstedge, numedges=numedges, lofs=lofs, size=size)
 
 
-def water(path):
+def _verts(d):
+    vb, eb, sb = _lump(d, 3), _lump(d, 12), _lump(d, 13)
+    V = [struct.unpack_from('<3f', vb, i * 12) for i in range(len(vb) // 12)]
+    E = [struct.unpack_from('<2H', eb, i * 4) for i in range(len(eb) // 4)]
+    SE = struct.unpack('<%di' % (len(sb) // 4), sb)
+    return lambda f: [V[E[e][0]] if e >= 0 else V[E[-e][1]] for e in SE[f['firstedge']:f['firstedge'] + f['numedges']]]
+
+
+def _meets(lo, hi, box):
+    """Boxes `lo`..`hi` and `box` = (lo, hi) overlap; any box meets None."""
+    return box is None or all(lo[k] <= box[1][k] and hi[k] >= box[0][k] for k in range(3))
+
+
+def water(path, box=None):
+    """Water of the map, or only the water that meets `box` = ((x, y, z), (x, y, z))."""
     d = open(path, 'rb').read()
     names = _names(d)
     lv = _lump(d, 10)
-    leaves = [struct.unpack_from('<i', lv, i * 32)[0] for i in range(len(lv) // 32)]
-    faces = [names[f['texinfo']] for f in _faces(d) if f['texinfo'] >= 0 and 'water' in names[f['texinfo']].lower()]
-    return {'leafwaterdata': len(_lump(d, 36)) // 12, 'water_leaves': sum(1 for c in leaves if c & CONTENTS_WATER),
+    leaves = []
+    for i in range(len(lv) // 32):
+        c = struct.unpack_from('<i', lv, i * 32)[0]
+        lo, hi = struct.unpack_from('<3h', lv, i * 32 + 8), struct.unpack_from('<3h', lv, i * 32 + 14)
+        if c & CONTENTS_WATER and _meets(lo, hi, box):
+            leaves.append(i)
+    verts = _verts(d)
+    faces = []
+    for f in _faces(d):
+        if f['texinfo'] < 0 or 'water' not in names[f['texinfo']].lower():
+            continue
+        v = verts(f)
+        if _meets([min(p[k] for p in v) for k in range(3)], [max(p[k] for p in v) for k in range(3)], box):
+            faces.append(names[f['texinfo']])
+    # LUMP_LEAFWATERDATA is one entry per water volume, read through the leaves' leafWaterDataID
+    ids = {struct.unpack_from('<h', lv, i * 32 + 28)[0] for i in leaves} - {-1}
+    return {'leafwaterdata': len(_lump(d, 36)) // 12, 'volumes': len(ids), 'water_leaves': len(leaves),
             'water_faces': len(faces), 'materials': sorted(set(faces))}
 
 
@@ -84,10 +112,13 @@ def ground_light(path):
     return out
 
 
-def bands(lux, floor):
-    """Mean brightness and the share of black luxels: undug ground, dug ground above `floor`, dug ground below it."""
+def bands(lux, floor, box=None):
+    """Mean brightness and the share of black luxels: undug ground, dug ground above `floor`, dug ground below it;
+    the dug ground only inside `box` (x, y) when given."""
     groups = {}
     for x, y, z, br in lux:
+        if z <= -4 and box is not None and not (box[0][0] <= x <= box[1][0] and box[0][1] <= y <= box[1][1]):
+            continue
         k = 'flat' if z > -4 else ('dug_above_floor' if z > floor else 'dug_below_floor')
         groups.setdefault(k, []).append(br)
     return {k: {'n': len(v), 'mean': round(sum(v) / len(v), 1), 'black': round(sum(1 for x in v if x < 2) / len(v), 3)} for k, v in groups.items()}

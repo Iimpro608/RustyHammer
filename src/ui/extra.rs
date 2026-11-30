@@ -188,13 +188,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
         Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
         Cmd::WorldPanel => {
-            let open = u.tab != super::Tab::World;
-            u.tab = if open { super::Tab::World } else { super::Tab::Props };
-            drop(u);
-            // the tab is about the night: in the flat view it brings the moon, the fog and the sky in
-            if open && !world.resource::<crate::env::EnvState>().game {
-                world.resource_mut::<Actions>().push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
-            }
+            u.tab = if u.tab != super::Tab::World { super::Tab::World } else { super::Tab::Props };
         }
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),

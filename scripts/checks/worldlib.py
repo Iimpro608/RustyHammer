@@ -82,7 +82,7 @@ class Ed:
         self.port = free_port()
         self.log = f'{W}/{tag}.log'
         out = open(self.log, 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', path], env=env(), stdout=out[0], stderr=out[1],
+        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden'] + ([path] if path else []), env=env(), stdout=out[0], stderr=out[1],
                                      creationflags=0x00004000)  # below normal priority
         self.n = 0
         t0 = time.time()

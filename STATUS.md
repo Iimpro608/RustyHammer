@@ -2,6 +2,10 @@
 
 ## State in the afternoon of 11-30 (wf-rust, stage 6c, brush tools for beginners)
 
+**Stopped 11-30 evening (two-room house walk, lead's order):**
+- edcbcc2 + merge of integration 9e67dde (builds): nearest-grid block sides; chimney on a slope goes to the roof's lowest point; frame selects blocks; `stretch:<side>` squares on a multi-selection (op=stretch); «Вычесть» cuts all pieces of the same wall; card «Проёмы» (op=hole_move/hole_fill, src/openings.rs), moved above «Охват» for 1.5; gable shape, op=height; face drag t0 at press; hover label via paint::name_of + owner titles. s6c17 passed at 1.0 except a float compare (fixed); 1.5 not yet rerun after the card move.
+- Uncommitted, NOT built: src/ui/handles.rs `Shape.zunit` — the steep-view Z lift (by_px) now uses the arrow's on-screen length per unit instead of the horizontal unit (at 1.5 the window rose 32 for a 48 drag). s6c17 `lift_by_arrow` is strict now (one drag, within one grid step).
+- Next: build; run s6c17 at 1.5 and 1.0 (look at shots); add s6c17 to OWN in run_checks.py; rerun s6c8–s6c16, fc, qa4, cx9, brush_rt, carry; commit; hand the hash to wf-merge; stuck-point list to wf-ux; report to the lead. Not done: wf-terrain was not told about the relief note text change (src/ui/explain.rs, mine now).
 **Done, on main, handed to wf-merge:**
 - 12616cf: hand edits release parts built this session too (they are `New` owners until a save; release_parts missed them, so the word «Постройка стала обычными брашами» never came). A released wall's door/window props lose `rh_leaf` in the same undo step; Ctrl+Z puts it back. Check s6c7.
 - 335f209: `run_checks.py` runs the OWN checks from its own checkout (`scripts/checks/`), settings from `scripts/checks/fixtures/settings.json`. No scratchpad copies any more. Run in a second sandbox with `SB8_DIR`/`SB8_PORT` (mine: `scratchpad/sbq`, 27737).

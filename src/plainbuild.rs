@@ -19,6 +19,13 @@ use crate::editor::Editor;
 /// Threads each compiler gets: the machine stays usable while it builds.
 const THREADS: &str = "6";
 const BELOW_NORMAL: u32 = 0x0000_4000;
+const IDLE: u32 = 0x0000_0040;
+
+/// «Щадящий режим»: idle priority and a quarter of the cores, so the game and the editor keep theirs.
+fn gentle_threads() -> String {
+    let n = std::thread::available_parallelism().map_or(8, |n| n.get());
+    (n / 4).max(2).to_string()
+}
 const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The compiler running now, for «Отменить».
@@ -161,10 +168,11 @@ pub fn current(world: &World) -> Option<(Located, Result<Setup, Vec<Missing>>)> 
     Some((l, s))
 }
 
-fn args(setup: &Setup, stage: usize, mode: &str, base: &Path) -> Vec<String> {
+fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> Vec<String> {
     let exe = &setup.tools[stage];
     let pp = exe.file_name().is_some_and(|n| n.to_string_lossy().contains("++"));
-    let mut a = vec!["-threads".to_string(), THREADS.into(), "-game".into(), setup.game.display().to_string()];
+    let threads = if gentle { gentle_threads() } else { THREADS.into() };
+    let mut a = vec!["-threads".to_string(), threads, "-game".into(), setup.game.display().to_string()];
     if pp && !setup.search.is_empty() {
         a.push("-insert_search_path".into());
         a.push(setup.search.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
@@ -188,7 +196,7 @@ fn fatal(line: &str) -> bool {
 }
 
 /// Runs one compiler, its log beside the map, progress from its 0...1...2 dots.
-fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log: &Path) -> Result<(i32, Vec<String>), String> {
+fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log: &Path, gentle: bool) -> Result<(i32, Vec<String>), String> {
     let mut c = Command::new(exe);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(d) = exe.parent() {
@@ -197,7 +205,7 @@ fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log:
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(NO_WINDOW | BELOW_NORMAL);
+        c.creation_flags(NO_WINDOW | if gentle { IDLE } else { BELOW_NORMAL });
     }
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
     CURRENT.store(child.id(), Ordering::Relaxed);
@@ -249,6 +257,12 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
                 e["hole"] = json!(h);
             }
         }
+    } else if first.contains("Skybox vtf files") {
+        // the game's own vbsp refuses several stock GMod skies; vbsp++ builds them
+        let sky = first.split("skybox/").nth(1).and_then(|s| s.split_whitespace().next()).unwrap_or("");
+        e["ru"] = json!(format!(
+            "Программа сборки из игры не принимает небо «{sky}». Укажите vbsp++ в «Настройки сборки» или выберите другое небо в окне «Мир»."
+        ));
     } else if first.contains("material") || first.contains("Material") {
         e["ru"] = json!(format!("Нет материала: {first}"));
     } else if !first.is_empty() {
@@ -357,6 +371,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     }
     let install = req.install.unwrap_or(false);
     let launch = install && req.launch.unwrap_or(false);
+    let gentle = req.gentle.unwrap_or(false);
     let Some((_, s)) = current(world) else { return Err("the map is not loaded".into()) };
     let setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
     std::fs::create_dir_all(&setup.out).map_err(|e| format!("не создать папку сборки {}: {e}", setup.out.display()))?;
@@ -410,9 +425,9 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                     s.stage_started = Some(Instant::now());
                 }
                 let t = Instant::now();
-                let a = args(&setup, k, &m, &base);
+                let a = args(&setup, k, &m, &base, gentle);
                 st.lock().unwrap().lines.push(format!("{} {}", setup.tools[k].display(), a.join(" ")));
-                let r = run(&st, stage, &setup.tools[k], &a, &setup.out.join(format!("{stage}.log")));
+                let r = run(&st, stage, &setup.tools[k], &a, &setup.out.join(format!("{stage}.log")), gentle);
                 let mut s = st.lock().unwrap();
                 match r {
                     Err(e) => {

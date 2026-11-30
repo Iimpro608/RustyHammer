@@ -106,14 +106,22 @@ pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &C
         }
     }
     names.sort_by(|a, b| a.0.total_cmp(&b.0));
-    names.truncate(NAMES);
+    // nearest first; a name that would cover one already drawn is left out
+    let mut placed: Vec<egui::Rect> = Vec::new();
     for (_, q, s) in &names {
+        if placed.len() >= NAMES {
+            break;
+        }
         let font = egui::FontId::proportional(12.0);
         let col = if s.missing { theme::WARN } else { colour(s.kind).to_opaque() };
         let g = painter.layout_no_wrap(s.label.clone(), font, col);
         let r = egui::Rect::from_center_size(*q - egui::vec2(0.0, 12.0 + g.size().y / 2.0), g.size() + egui::vec2(10.0, 4.0));
+        if placed.iter().any(|p| p.intersects(r)) {
+            continue;
+        }
+        placed.push(r);
         painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(20, 21, 24, 200));
         painter.galley(r.min + egui::vec2(5.0, 2.0), g, col);
     }
-    *crate::foreign::DRAWN.lock().unwrap() = (lines, names.len());
+    *crate::foreign::DRAWN.lock().unwrap() = (lines, placed.len());
 }

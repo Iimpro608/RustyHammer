@@ -100,7 +100,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
     e.inp({'move': [cx, cy]}, {'key_down': 'Control'}, {'key': 'k'}, {'key_up': 'Control'}, frames=4)
     e.inp({'text': 'Грани'}, frames=4)
     e.inp({'key': 'Enter'}, frames=8)

@@ -80,6 +80,17 @@ impl Perf {
         })
     }
 
+    /// Median frame time over the last `secs` and how many frames that is; hitches do not move it.
+    pub fn median_ms(&self, secs: f32) -> (f32, usize) {
+        let now = self.since.elapsed().as_secs_f32();
+        let mut v: Vec<f32> = self.frames.iter().rev().take_while(|f| now - f.0 < secs).map(|f| f.1).collect();
+        if v.is_empty() {
+            return (0.0, 0);
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        (v[v.len() / 2], v.len())
+    }
+
     /// Last frame in ms, and the average of the last second, for the settings line.
     pub fn recent(&self) -> (f32, f32) {
         let now = self.since.elapsed().as_secs_f32();

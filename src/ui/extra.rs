@@ -136,9 +136,13 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                     b.slide = None;
                     b.sel = None;
                     b.egrab = None;
+                    b.plain = None;
                 }
             }
         }
+        Cmd::ToolBlock => u.tool = Tool::Block,
+        Cmd::ToolVertex => u.tool = Tool::Vertex,
+        Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -184,13 +188,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
         Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
         Cmd::WorldPanel => {
+            let open = u.tab != super::Tab::World;
+            u.tab = if open { super::Tab::World } else { super::Tab::Props };
             drop(u);
-            let open = {
-                let mut w = world.resource_mut::<crate::world::WorldUi>();
-                w.open = !w.open;
-                w.open
-            };
-            // the panel is about the night: in the flat view it brings the moon, the fog and the sky in
+            // the tab is about the night: in the flat view it brings the moon, the fog and the sky in
             if open && !world.resource::<crate::env::EnvState>().game {
                 world.resource_mut::<Actions>().push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
             }
@@ -198,6 +199,13 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
+        Cmd::TerrainImage => {
+            drop(u);
+            let mut h = world.resource_mut::<crate::heightmap::HeightmapState>();
+            h.open = true;
+            h.made = false;
+            h.note = None;
+        }
         Cmd::TerrainNew => {
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));

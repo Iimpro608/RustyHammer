@@ -69,6 +69,8 @@ pub struct Listen {
     zones: Option<Zones>,
     job: Option<Mutex<mpsc::Receiver<Zones>>>,
     seed: u64,
+    /// Played by name from the «Мир» tab, not picked at the camera.
+    preview: bool,
 }
 
 pub fn add(app: &mut App) {
@@ -181,7 +183,7 @@ fn drive(world: &mut World) {
         start_zones(world);
     }
     if !world.resource::<Listen>().here {
-        if world.resource::<Listen>().current.is_some() {
+        if world.resource::<Listen>().current.is_some() && !world.resource::<Listen>().preview {
             stop_all(world);
             world.resource_mut::<Listen>().current = None;
         }
@@ -328,9 +330,48 @@ fn draw(mut g: Gizmos, l: Res<Listen>, cam: Query<&GlobalTransform, With<MainCam
     }
 }
 
+/// Plays one soundscape by name, the way «Слушать здесь» plays it; None stops it.
+pub fn preview(world: &mut World, name: Option<&str>) {
+    match name {
+        Some(n) => {
+            world.resource_mut::<Listen>().here = false;
+            start(world, 0, n);
+            world.resource_mut::<Listen>().preview = true;
+        }
+        None => {
+            stop_all(world);
+            let mut l = world.resource_mut::<Listen>();
+            l.preview = false;
+            l.current = None;
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------ UI
 
 impl Listen {
+    /// The soundscape played by name, if one is.
+    pub fn previewing(&self) -> Option<&str> {
+        self.current.as_ref().filter(|_| self.preview).map(|c| c.1.as_str())
+    }
+
+    /// Places with no soundscape and places where several compete, one per cell (Bevy space), once counted.
+    pub fn holes(&self) -> Option<(&[Vec3], &[(Vec3, Vec<String>)])> {
+        self.zones.as_ref().filter(|_| self.zones_on).map(|z| (z.gaps.as_slice(), z.contested.as_slice()))
+    }
+
+    pub fn holes_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn set_holes(&mut self, on: bool) {
+        self.zones_on = on;
+    }
+
+    pub fn holes_on(&self) -> bool {
+        self.zones_on
+    }
+
     pub fn json(&self) -> serde_json::Value {
         json!({
             "open": self.open,
@@ -381,6 +422,7 @@ fn window(world: &mut World) {
             theme::mark(ui.ctx(), "listen:here", r.rect);
             if r.changed() {
                 l.here = here;
+                l.preview = false;
             }
             if l.here {
                 let line = match (&l.current, l.in_range) {

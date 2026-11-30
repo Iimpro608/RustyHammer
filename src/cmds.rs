@@ -25,6 +25,12 @@ pub enum Cmd {
     ToolFaces,
     ToolTerrain,
     ToolBuild,
+    ToolBlock,
+    ToolVertex,
+    ToolClip,
+    Hollow,
+    ToWorld,
+    TieEntity,
     Undo,
     Redo,
     Save,
@@ -57,6 +63,7 @@ pub enum Cmd {
     TerrainView,
     WaterCreate,
     TerrainNew,
+    TerrainImage,
     Sky,
     WorldPanel,
     LitGame,
@@ -157,6 +164,12 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolErase, id: "tool.erase", label: "Кисть «Стереть»", words: "ластик убрать erase", icon: Icon::Erase, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolMeasure, id: "tool.measure", label: "Линейка", words: "расстояние измерить метры measure", icon: Icon::Measure, need: Need::Map, keys: &[k(K::KeyR)], hammer: None },
     Def { cmd: Cmd::ToolFigure, id: "tool.figure", label: "Фигура игрока", words: "рост человек масштаб", icon: Icon::Figure, need: Need::Map, keys: &[k(K::KeyP)], hammer: None },
+    Def { cmd: Cmd::ToolBlock, id: "tool.block", label: "Новый блок", words: "блок браш коробка куб стена пол постройка box brush block cube", icon: Icon::KindBlock, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyB)]) },
+    Def { cmd: Cmd::ToolVertex, id: "tool.vertex", label: "Вершины браша", words: "вершины углы рёбра ребро форма скос vertex vertices edge corner shape", icon: Icon::ToolVertex, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyV)]) },
+    Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Разрезать браш", words: "резать разрезать разрез отрезать пила нож clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
+    Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать браш полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToWorld, id: "brush.to_world", label: "Браши в мир", words: "мир worldspawn отвязать move to world", icon: Icon::AlignWorld, need: Need::Sel, keys: &[], hammer: Some(&[ctrl_shift(K::KeyW)]) },
+    Def { cmd: Cmd::TieEntity, id: "brush.tie", label: "Браши в сущность (func_detail)", words: "привязать сущность деталь tie entity func_detail", icon: Icon::Group, need: Need::Sel, keys: &[], hammer: Some(&[ctrl(K::KeyT)]) },
     Def { cmd: Cmd::ToolTerrain, id: "tool.terrain", label: "Рельеф: лепить землю", words: "рельеф земля холм яма поднять опустить сгладить выровнять шум краска кисть terrain sculpt displacement", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolFaces, id: "tool.faces", label: "Грани и материал", words: "текстура материал грань стена пол покрасить пипетка texture material face", icon: Icon::ToolFaces, need: Need::Map, keys: &[k(K::KeyG)], hammer: Some(&[shift(K::KeyA)]) },
     Def { cmd: Cmd::ToolBuild, id: "tool.build", label: "Строить: стены и комнаты", words: "стена комната дом постройка пол потолок build wall room", icon: Icon::ToolBuild, need: Need::Map, keys: &[k(K::KeyK)], hammer: None },
@@ -188,6 +201,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Deselect, id: "sel.none", label: "Снять выбор", words: "сбросить ничего", icon: Icon::Close, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::Props, id: "sel.props", label: "Свойства выбранного", words: "карточка параметры properties", icon: Icon::Select, need: Need::Sel, keys: &[], hammer: Some(&[alt(K::Enter)]) },
     Def { cmd: Cmd::Minimap, id: "view.minimap", label: "Карта сверху", words: "миникарта план", icon: Icon::Minimap, need: Need::Map, keys: &[k(K::KeyM)], hammer: None },
+    Def { cmd: Cmd::TerrainImage, id: "terrain.image", label: "Рельеф из картинки высот…", words: "рельеф земля картинка высоты карта высот heightmap png raw r16 горы импорт экспорт", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::TerrainNew, id: "terrain.new", label: "Новый рельеф", words: "рельеф земля новая участок холм нарисовать прямоугольник displacement terrain new", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::WaterCreate, id: "water.create", label: "Создать воду", words: "вода озеро пруд лужа река water lake pond создать нарисовать", icon: Icon::KindWater, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::TerrainView, id: "view.terrain", label: "Показать рельеф", words: "рельеф земля смещение displacement terrain участки", icon: Icon::ViewTerrain, need: Need::Map, keys: &[], hammer: None },
@@ -205,7 +219,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Keys, id: "view.keys", label: "Шпаргалка клавиш", words: "горячие клавиши сочетания keys", icon: Icon::SetKeys, need: Need::Always, keys: &[shift(K::F1)], hammer: None },
     Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
     Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
-    Def { cmd: Cmd::Heavy, id: "view.heavy", label: "Что тяжёлое", words: "оптимизация тяжело лимит швы t-junction грани браши облегчить optimize", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::Heavy, id: "view.heavy", label: "Что тяжёлое", words: "оптимизация нагрузка тяжёлое тяжело лимиты fps швы t-junction грани браши облегчить optimize", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Problems, id: "view.problems", label: "Проблемы", words: "ошибки проверка висит утонул check", icon: Icon::Problems, need: Need::Map, keys: &[alt(K::KeyP)], hammer: None },
     Def { cmd: Cmd::History, id: "view.history", label: "История шагов и варианты", words: "отмена шаги вариант чекпоинт", icon: Icon::History, need: Need::Map, keys: &[ctrl(K::KeyH)], hammer: Some(&[]) },
     Def { cmd: Cmd::Checkpoint, id: "edit.checkpoint", label: "Сохранить вариант…", words: "чекпоинт снимок версия", icon: Icon::Checkpoint, need: Need::Map, keys: &[ctrl_shift(K::KeyS)], hammer: None },
@@ -339,6 +353,9 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Hide => Action::Hide { ids: None },
         Cmd::ShowAll => Action::Show { ids: None },
         Cmd::Duplicate => Action::Duplicate { ids: None, offset: None },
+        Cmd::Hollow => Action::Brush(crate::brushes::BrushReq { op: "hollow".into(), ..Default::default() }),
+        Cmd::ToWorld => Action::Brush(crate::brushes::BrushReq { op: "to_world".into(), ..Default::default() }),
+        Cmd::TieEntity => Action::Brush(crate::brushes::BrushReq { op: "tie".into(), ..Default::default() }),
         Cmd::Copy => Action::Copy { ids: None },
         Cmd::Delete => Action::Delete { ids: None },
         Cmd::Group => Action::Group { ids: None, ungroup: false },
@@ -409,7 +426,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::Hollow | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.

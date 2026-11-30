@@ -1,0 +1,555 @@
+//! What a dropped file becomes in the project's folder: Source files are copied to the path the game knows them
+//! by, a plain picture becomes a material. Nothing outside the project's folder is ever written.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::vfs::{Vfs, normalize};
+
+pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tga", "bmp"];
+pub const SOUND_EXT: &[&str] = &["wav", "mp3", "ogg"];
+const TOPS: [&str; 3] = ["materials", "models", "sound"];
+/// Files a compiled model is made of, beside the .mdl.
+pub const MODEL_PARTS: &[&str] = &["vvd", "dx90.vtx", "dx80.vtx", "sw.vtx", "vtx", "phy", "ani"];
+
+fn ext_of(p: &Path) -> String {
+    let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    for e in ["dx90.vtx", "dx80.vtx", "sw.vtx"] {
+        if n.ends_with(&format!(".{e}")) {
+            return e.into();
+        }
+    }
+    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+pub fn is_image(p: &Path) -> bool {
+    IMAGE_EXT.contains(&ext_of(p).as_str())
+}
+
+/// Something the editor takes into the project (a map file is opened instead).
+pub fn is_resource(p: &Path) -> bool {
+    if p.is_dir() {
+        return true;
+    }
+    let e = ext_of(p);
+    IMAGE_EXT.contains(&e.as_str()) || SOUND_EXT.contains(&e.as_str()) || ["mdl", "vmt", "vtf"].contains(&e.as_str()) || MODEL_PARTS.contains(&e.as_str())
+}
+
+/// A file name in latin letters, digits and underscores.
+pub fn slug(s: &str) -> String {
+    const RU: [(&str, &str); 33] = [
+        ("а", "a"), ("б", "b"), ("в", "v"), ("г", "g"), ("д", "d"), ("е", "e"), ("ё", "e"), ("ж", "zh"), ("з", "z"), ("и", "i"), ("й", "y"),
+        ("к", "k"), ("л", "l"), ("м", "m"), ("н", "n"), ("о", "o"), ("п", "p"), ("р", "r"), ("с", "s"), ("т", "t"), ("у", "u"), ("ф", "f"),
+        ("х", "h"), ("ц", "ts"), ("ч", "ch"), ("ш", "sh"), ("щ", "sch"), ("ъ", ""), ("ы", "y"), ("ь", ""), ("э", "e"), ("ю", "yu"), ("я", "ya"),
+    ];
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        let cs = c.to_string();
+        if let Some((_, l)) = RU.iter().find(|(r, _)| *r == cs) {
+            out.push_str(l);
+        } else if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let t: String = out.trim_matches('_').chars().take(40).collect();
+    if t.is_empty() { "material".into() } else { t }
+}
+
+/// Path inside the game from a path on disk: from its `materials`, `models` or `sound` folder on.
+pub fn game_rel(p: &Path) -> Option<String> {
+    let parts: Vec<String> = p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let k = parts.iter().rposition(|c| TOPS.iter().any(|t| c.eq_ignore_ascii_case(t)))?;
+    (k + 1 < parts.len()).then(|| normalize(&parts[k..].join("/")))
+}
+
+/// The folder a `materials`/`models`/`sound` folder sits in, when the file is under one.
+fn source_root(p: &Path) -> Option<PathBuf> {
+    let mut d = p.parent();
+    while let Some(x) = d {
+        if x.file_name().is_some_and(|n| TOPS.iter().any(|t| n.to_string_lossy().eq_ignore_ascii_case(t))) {
+            return x.parent().map(Path::to_path_buf);
+        }
+        d = x.parent();
+    }
+    None
+}
+
+// ------------------------------------------------------------------------------------------ .mdl header
+
+pub struct MdlHead {
+    /// models/… as the engine names it.
+    pub path: String,
+    pub static_prop: bool,
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    /// Candidate materials (paths under materials/, no extension), one list per texture.
+    pub textures: Vec<Vec<String>>,
+}
+
+fn cstr(b: &[u8], at: usize) -> String {
+    let s = b.get(at..).unwrap_or(&[]);
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len().min(256));
+    String::from_utf8_lossy(&s[..end]).into_owned()
+}
+
+fn i32_at(b: &[u8], at: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn f32_at(b: &[u8], at: usize) -> Option<f32> {
+    Some(f32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// The studiohdr_t fields an import needs: name, flags, boxes, textures and their folders.
+pub fn mdl_head(b: &[u8]) -> Result<MdlHead, String> {
+    if b.get(0..4) != Some(b"IDST") {
+        return Err("это не модель Source (нет метки IDST)".into());
+    }
+    let mut name = cstr(b, 12);
+    // a name longer than 64 characters is kept in the second header
+    if let (Some(h2), true) = (i32_at(b, 400).filter(|&o| o > 0), name.len() >= 63) {
+        if let Some(o) = i32_at(b, h2 as usize + 20).filter(|&o| o > 0) {
+            name = cstr(b, h2 as usize + o as usize);
+        }
+    }
+    let name = normalize(&name);
+    let path = if name.starts_with("models/") { name } else { format!("models/{name}") };
+    let v3 = |at: usize| -> [f32; 3] { [f32_at(b, at).unwrap_or(0.0), f32_at(b, at + 4).unwrap_or(0.0), f32_at(b, at + 8).unwrap_or(0.0)] };
+    let (mut lo, mut hi) = (v3(128), v3(140));
+    if lo == [0.0; 3] && hi == [0.0; 3] {
+        (lo, hi) = (v3(104), v3(116));
+    }
+    let flags = i32_at(b, 152).unwrap_or(0);
+    let (nt, ti, nc, ci) = (i32_at(b, 204).unwrap_or(0), i32_at(b, 208).unwrap_or(0), i32_at(b, 212).unwrap_or(0), i32_at(b, 216).unwrap_or(0));
+    let mut dirs = Vec::new();
+    for k in 0..nc.clamp(0, 64) as usize {
+        if let Some(o) = i32_at(b, ci as usize + k * 4) {
+            dirs.push(normalize(&cstr(b, o as usize)));
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(String::new());
+    }
+    let mut textures = Vec::new();
+    for k in 0..nt.clamp(0, 256) as usize {
+        let at = ti as usize + k * 64;
+        let Some(o) = i32_at(b, at) else { break };
+        let t = normalize(&cstr(b, at + o as usize));
+        let t = t.trim_end_matches(".vmt").to_string();
+        textures.push(dirs.iter().map(|d| if d.is_empty() || d.ends_with('/') { format!("{d}{t}") } else { format!("{d}/{t}") }).collect());
+    }
+    Ok(MdlHead { path, static_prop: flags & 0x10 != 0, lo, hi, textures })
+}
+
+// ------------------------------------------------------------------------------------------ .vmt textures
+
+/// Keys of a material that name textures.
+const TEX_KEYS: &[&str] = &[
+    "$basetexture", "$basetexture2", "$bumpmap", "$bumpmap2", "$normalmap", "$envmapmask", "$detail", "$blendmodulatetexture", "$phongexponenttexture",
+    "$lightwarptexture", "$selfillummask", "$texture2", "$basetexture3", "$basetexture4", "$iris", "$ambientoccltexture",
+];
+
+/// Texture paths (under materials/, no extension) a .vmt names, and a material it includes (patch shader).
+pub fn vmt_refs(text: &str) -> (Vec<String>, Option<String>) {
+    let nodes = crate::kv::parse(text);
+    let mut tex = Vec::new();
+    let mut include = None;
+    fn walk(n: &crate::kv::Node, tex: &mut Vec<String>, include: &mut Option<String>) {
+        for c in n.children() {
+            if let Some(v) = c.str() {
+                let k = c.key.to_ascii_lowercase();
+                if TEX_KEYS.contains(&k.as_str()) && !v.trim().is_empty() && !v.starts_with('_') {
+                    tex.push(normalize(v).trim_start_matches("materials/").trim_end_matches(".vtf").to_string());
+                } else if k == "include" {
+                    *include = Some(normalize(v).trim_start_matches("materials/").trim_end_matches(".vmt").to_string());
+                }
+            } else {
+                walk(c, tex, include);
+            }
+        }
+    }
+    for n in &nodes {
+        walk(n, &mut tex, &mut include);
+    }
+    (tex, include)
+}
+
+// ------------------------------------------------------------------------------------------ the plan
+
+/// One file to copy into the project.
+#[derive(Clone, Debug)]
+pub struct Copy {
+    pub src: PathBuf,
+    pub rel: String,
+}
+
+#[derive(Default, Debug)]
+pub struct Plan {
+    pub copies: Vec<Copy>,
+    /// Pictures and loose textures that become materials through the card.
+    pub images: Vec<PathBuf>,
+    /// File name and the reason it was not taken, in plain words.
+    pub refused: Vec<(String, String)>,
+    pub notes: Vec<String>,
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn walk_files(p: &Path, out: &mut Vec<PathBuf>) {
+    if p.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            v.sort();
+            for x in v {
+                walk_files(&x, out);
+            }
+        }
+    } else {
+        out.push(p.to_path_buf());
+    }
+}
+
+/// The sample rate and format of a WAV, when it is one the game cannot play.
+fn wav_problem(b: &[u8]) -> Option<String> {
+    if b.get(0..4) != Some(b"RIFF") || b.get(8..12) != Some(b"WAVE") {
+        return Some("это не звук WAV".into());
+    }
+    let mut at = 12;
+    while at + 8 <= b.len() {
+        let id = &b[at..at + 4];
+        let len = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap()) as usize;
+        if id == b"fmt " {
+            let fmt = u16::from_le_bytes(b.get(at + 8..at + 10)?.try_into().unwrap());
+            let rate = u32::from_le_bytes(b.get(at + 12..at + 16)?.try_into().unwrap());
+            let bits = u16::from_le_bytes(b.get(at + 22..at + 24)?.try_into().unwrap());
+            if ![11025, 22050, 44100].contains(&rate) {
+                return Some(format!("частота {rate} Гц — игра правильно играет только 44100, 22050 или 11025 Гц; пересохраните звук с частотой 44100"));
+            }
+            if !(fmt == 1 && (bits == 16 || bits == 8) || fmt == 2) {
+                return Some("формат звука не PCM 16 бит — пересохраните его как обычный WAV 16 бит".into());
+            }
+            return None;
+        }
+        at += 8 + len + (len & 1);
+    }
+    Some("в файле WAV нет описания формата".into())
+}
+
+/// Works out where every dropped file goes. `own` names the project's folder inside materials/ and sound/ for files
+/// that do not say where they belong.
+pub fn plan(paths: &[PathBuf], vfs: &Vfs, own: &str) -> Plan {
+    let mut files = Vec::new();
+    for p in paths {
+        walk_files(p, &mut files);
+    }
+    let mut plan = Plan::default();
+    // every file of the drop by its game path, so a model finds its parts and materials among them
+    let dropped: Vec<(PathBuf, Option<String>)> = files.iter().map(|f| (f.clone(), game_rel(f))).collect();
+    let in_drop = |rel: &str| dropped.iter().find(|(_, r)| r.as_deref() == Some(rel)).map(|(p, _)| p.clone());
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    let mut push = |plan: &mut Plan, src: PathBuf, rel: String| {
+        if taken.insert(rel.clone()) {
+            plan.copies.push(Copy { src, rel });
+        }
+    };
+    // a material and the textures it names, found in the drop, beside the file or in the folder it came from
+    let find_material = |m: &str, near: Option<&Path>, root: Option<&Path>| -> Option<Vec<(PathBuf, String)>> {
+        let vmt_rel = format!("materials/{m}.vmt");
+        let src = in_drop(&vmt_rel).or_else(|| root.map(|r| r.join(&vmt_rel)).filter(|p| p.is_file()));
+        let Some(src) = src else { return vfs.exists(&vmt_rel).then(Vec::new) };
+        let mut out = vec![(src.clone(), vmt_rel)];
+        let text = std::fs::read_to_string(&src).unwrap_or_default();
+        for t in vmt_refs(&text).0 {
+            let rel = format!("materials/{t}.vtf");
+            let stem = t.rsplit('/').next().unwrap_or(&t).to_string();
+            let found = in_drop(&rel)
+                .or_else(|| root.map(|r| r.join(&rel)).filter(|p| p.is_file()))
+                .or_else(|| src.parent().map(|d| d.join(format!("{stem}.vtf"))).filter(|p| p.is_file()))
+                .or_else(|| near.map(|d| d.join(format!("{stem}.vtf"))).filter(|p| p.is_file()));
+            match found {
+                Some(f) => out.push((f, rel)),
+                None if vfs.exists(&rel) => {}
+                None => return None,
+            }
+        }
+        Some(out)
+    };
+    for f in &files {
+        let e = ext_of(f);
+        let name = file_name(f);
+        match e.as_str() {
+            "mdl" => {
+                let b = match std::fs::read(f) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        plan.refused.push((name, format!("не читается: {err}")));
+                        continue;
+                    }
+                };
+                let h = match mdl_head(&b) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        plan.refused.push((name, err));
+                        continue;
+                    }
+                };
+                let stem = f.with_extension("");
+                let base = h.path.trim_end_matches(".mdl").to_string();
+                let part = |p: &str| PathBuf::from(format!("{}.{p}", stem.display()));
+                let mut missing = Vec::new();
+                if !part("vvd").is_file() {
+                    missing.push(format!("{}.vvd", file_name(&stem)));
+                }
+                if !["dx90.vtx", "vtx", "dx80.vtx", "sw.vtx"].iter().any(|p| part(p).is_file()) {
+                    missing.push(format!("{}.dx90.vtx", file_name(&stem)));
+                }
+                let root = source_root(f);
+                let mut mats = Vec::new();
+                for cands in &h.textures {
+                    let got = cands.iter().find_map(|c| find_material(c, f.parent(), root.as_deref()));
+                    match got {
+                        Some(v) => mats.extend(v),
+                        None => missing.push(format!("материал {}", cands.first().cloned().unwrap_or_default())),
+                    }
+                }
+                if !missing.is_empty() {
+                    plan.refused.push((name, format!("не хватает файлов: {}. Перетащите их вместе с моделью (или всю папку с models и materials).", missing.join(", "))));
+                    continue;
+                }
+                if vfs.game_has(&h.path) && !vfs.is_project(&h.path) {
+                    plan.refused.push((name, format!("модель {} уже есть в игре — у своей должно быть другое имя", h.path)));
+                    continue;
+                }
+                push(&mut plan, f.clone(), h.path.clone());
+                for p in MODEL_PARTS {
+                    if part(p).is_file() {
+                        push(&mut plan, part(p), format!("{base}.{p}"));
+                    }
+                }
+                for (s, r) in mats {
+                    push(&mut plan, s, r);
+                }
+            }
+            p if MODEL_PARTS.contains(&p) => {
+                // taken with its .mdl; alone it is no use
+                let _ = p;
+                let base = |x: &Path| x.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).and_then(|n| n.split('.').next().map(String::from));
+                if !files.iter().any(|x| ext_of(x) == "mdl" && x.parent() == f.parent() && base(x) == base(f)) {
+                    plan.refused.push((name, "это часть модели — перетащите её вместе с файлом .mdl".into()));
+                }
+            }
+            "vmt" => {
+                let text = std::fs::read_to_string(f).unwrap_or_default();
+                let (tex, _) = vmt_refs(&text);
+                let stem = f.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                let rel = game_rel(f).unwrap_or_else(|| {
+                    let dir = tex.first().and_then(|t| t.rsplit_once('/')).map(|(d, _)| d.to_string()).unwrap_or_else(|| own.to_string());
+                    format!("materials/{dir}/{stem}.vmt")
+                });
+                let m = rel.trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+                if vfs.game_has(&rel) && !vfs.is_project(&rel) {
+                    plan.refused.push((name, format!("материал {m} уже есть в игре — у своего должно быть другое имя")));
+                    continue;
+                }
+                let mut missing = Vec::new();
+                let mut parts = Vec::new();
+                for t in tex {
+                    let trel = format!("materials/{t}.vtf");
+                    let tstem = t.rsplit('/').next().unwrap_or(&t).to_string();
+                    let found = in_drop(&trel).or_else(|| source_root(f).map(|r| r.join(&trel)).filter(|p| p.is_file())).or_else(|| f.parent().map(|d| d.join(format!("{tstem}.vtf"))).filter(|p| p.is_file()));
+                    match found {
+                        Some(s) => parts.push((s, trel)),
+                        None if vfs.exists(&trel) => {}
+                        None => missing.push(format!("{tstem}.vtf")),
+                    }
+                }
+                if !missing.is_empty() {
+                    plan.refused.push((name, format!("не хватает текстур: {}. Положите их рядом с материалом.", missing.join(", "))));
+                    continue;
+                }
+                push(&mut plan, f.clone(), rel);
+                for (s, r) in parts {
+                    push(&mut plan, s, r);
+                }
+            }
+            "vtf" => match game_rel(f) {
+                Some(rel) => push(&mut plan, f.clone(), rel),
+                None => {
+                    // a texture that is not part of a material set: it is taken like a picture
+                    let named = files.iter().any(|x| ext_of(x) == "vmt");
+                    if !named {
+                        plan.images.push(f.clone());
+                    }
+                }
+            },
+            s if SOUND_EXT.contains(&s) => {
+                if s == "wav" {
+                    if let Some(why) = std::fs::read(f).ok().and_then(|b| wav_problem(&b)) {
+                        plan.refused.push((name, why));
+                        continue;
+                    }
+                }
+                let rel = game_rel(f).unwrap_or_else(|| format!("sound/{own}/{}", slug(&f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()) + "." + s));
+                if vfs.game_has(&rel) && !vfs.is_project(&rel) {
+                    plan.refused.push((name, format!("звук {rel} уже есть в игре — у своего должно быть другое имя")));
+                    continue;
+                }
+                push(&mut plan, f.clone(), rel);
+            }
+            i if IMAGE_EXT.contains(&i) => plan.images.push(f.clone()),
+            _ => plan.refused.push((name, "такие файлы карте не нужны: подходят картинки, модели (.mdl), материалы (.vmt, .vtf) и звуки (.wav, .mp3)".into())),
+        }
+    }
+    plan
+}
+
+/// Copies the planned files; a file already there with the same bytes is left alone.
+pub fn copy_all(root: &Path, plan: &Plan) -> Result<Vec<String>, String> {
+    let mut done = Vec::new();
+    for c in &plan.copies {
+        let dst = root.join(&c.rel);
+        let same = std::fs::read(&dst).ok().zip(std::fs::read(&c.src).ok()).is_some_and(|(a, b)| a == b);
+        if !same {
+            if let Some(d) = dst.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::copy(&c.src, &dst).map_err(|e| format!("{} → {}: {e}", c.src.display(), dst.display()))?;
+        }
+        done.push(c.rel.clone());
+    }
+    Ok(done)
+}
+
+// ------------------------------------------------------------------------------------------ pictures
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Use {
+    /// LightmappedGeneric: walls, floors, roofs.
+    Wall,
+    /// WorldVertexTransition: two textures for terrain painting.
+    Ground,
+}
+
+/// Footstep and impact sound of a material.
+pub const SURFACES: &[(&str, &str)] = &[("stone", "камень"), ("wood", "дерево"), ("dirt", "земля"), ("grass", "трава"), ("gravel", "гравий"), ("sand", "песок"), ("metal", "металл"), ("snow", "снег"), ("mud", "грязь")];
+
+/// A guess from the file name; stone when nothing matches.
+pub fn guess_surface(name: &str, usage: Use) -> &'static str {
+    let n = name.to_lowercase();
+    for (k, words) in [
+        ("wood", &["wood", "plank", "board", "дерев", "доск", "брус"][..]),
+        ("grass", &["grass", "трав", "moss", "мох"][..]),
+        ("gravel", &["gravel", "гравий", "pebble", "галь"][..]),
+        ("sand", &["sand", "песок", "песк"][..]),
+        ("mud", &["mud", "грязь"][..]),
+        ("snow", &["snow", "снег"][..]),
+        ("metal", &["metal", "iron", "желез", "метал"][..]),
+        ("dirt", &["dirt", "soil", "ground", "земл", "почв"][..]),
+    ] {
+        if words.iter().any(|w| n.contains(w)) {
+            return k;
+        }
+    }
+    if usage == Use::Ground { "dirt" } else { "stone" }
+}
+
+/// Where the second texture of a ground blend comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Second {
+    Image(PathBuf),
+    /// A texture the game or project already has (path under materials/, no extension).
+    Texture(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct MaterialJob {
+    pub image: PathBuf,
+    /// Under materials/, no extension: rh_<project>/<name>.
+    pub material: String,
+    pub usage: Use,
+    pub second: Option<Second>,
+    pub surface: String,
+}
+
+/// A picture file as RGBA; a loose VTF is read with the editor's own reader.
+pub fn load_picture(p: &Path) -> Result<image::RgbaImage, String> {
+    if ext_of(p) == "vtf" {
+        let b = std::fs::read(p).map_err(|e| e.to_string())?;
+        let (w, h, px) = crate::texture::load_rgba(&b).ok_or("эта текстура VTF не читается")?;
+        return image::RgbaImage::from_raw(w, h, px).ok_or_else(|| "эта текстура VTF не читается".to_string());
+    }
+    let img = image::open(p).map_err(|e| format!("картинка не читается: {e}"))?;
+    Ok(img.to_rgba8())
+}
+
+/// The material's files in the project folder. Returns the paths written.
+pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
+    let mut written = Vec::new();
+    let mut write = |rel: &str, bytes: &[u8]| -> Result<(), String> {
+        let dst = root.join(rel);
+        if let Some(d) = dst.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(&dst, bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+        written.push(rel.to_string());
+        Ok(())
+    };
+    let img = load_picture(&job.image)?;
+    let a = super::vtf::encode(&img);
+    let tex_a = job.material.clone();
+    write(&format!("materials/{tex_a}.vtf"), &a.bytes)?;
+    let vmt = match (job.usage, &job.second) {
+        (Use::Ground, Some(second)) => {
+            let tex_b = match second {
+                Second::Texture(t) => t.clone(),
+                Second::Image(p) => {
+                    let b = super::vtf::encode(&load_picture(p)?);
+                    let t = format!("{}_b", job.material);
+                    write(&format!("materials/{t}.vtf"), &b.bytes)?;
+                    t
+                }
+            };
+            format!(
+                "\"WorldVertexTransition\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{s}\"\r\n\t\"$basetexture2\" \"{tex_b}\"\r\n\t\"$surfaceprop2\" \"{s}\"\r\n}}\r\n",
+                s = job.surface
+            )
+        }
+        (Use::Ground, None) => return Err("для земли нужна вторая картинка: её смешивают с первой".into()),
+        (Use::Wall, _) => {
+            let alpha = if a.alpha { "\t\"$alphatest\" \"1\"\r\n" } else { "" };
+            format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n{alpha}}}\r\n", job.surface)
+        }
+    };
+    write(&format!("materials/{}.vmt", job.material), vmt.as_bytes())?;
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Камень стены"), "kamen_steny");
+        assert_eq!(slug("Old Bricks (2).png"), "old_bricks_2_png");
+        assert_eq!(slug("…"), "material");
+    }
+
+    #[test]
+    fn game_paths() {
+        assert_eq!(game_rel(Path::new("C:/x/Mats/materials/Brick/A.vmt")).as_deref(), Some("materials/brick/a.vmt"));
+        assert_eq!(game_rel(Path::new("C:/x/a.vmt")), None);
+    }
+
+    #[test]
+    fn vmt_textures() {
+        let (t, inc) = vmt_refs("\"LightmappedGeneric\"\n{\n\"$basetexture\" \"Brick\\Wall01\"\n\"$bumpmap\" \"brick/wall01_n.vtf\"\n\"$surfaceprop\" \"stone\"\n}\n");
+        assert_eq!(t, vec!["brick/wall01", "brick/wall01_n"]);
+        assert!(inc.is_none());
+    }
+}

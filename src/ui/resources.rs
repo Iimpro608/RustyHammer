@@ -1,0 +1,546 @@
+//! The «Ресурсы» tab of the catalogue (the project's own folder: add, look, find what is missing) and the card a
+//! dropped picture gets before it becomes a material.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
+
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use egui::{Color32, Rect, Sense, TextureId, vec2};
+use serde_json::json;
+
+use super::theme::{self, ACCENT, TEXT_DIM};
+use super::{Tool, UiState};
+use crate::actions::{Action, Actions};
+use crate::catalog::Catalog;
+use crate::content::import::{SURFACES, Second, Use};
+use crate::content::{self, Kind};
+use crate::editor::Selection;
+use crate::icons::{self, Icon};
+
+/// Gold-edged tag on a tile of the project's own resource.
+pub fn own_badge(p: &egui::Painter, r: Rect) {
+    let g = p.layout_no_wrap("свой".into(), egui::FontId::proportional(10.5), Color32::BLACK);
+    let rr = Rect::from_min_size(r.left_top() + vec2(3.0, 3.0), g.size() + vec2(8.0, 2.0));
+    p.rect_filled(rr, 3.0, ACCENT);
+    p.galley(rr.min + vec2(4.0, 1.0), g, Color32::BLACK);
+}
+
+// ------------------------------------------------------------------------------------------ pictures
+
+enum Pic {
+    Waiting,
+    Ready(egui::TextureHandle),
+    None,
+}
+
+#[derive(Default)]
+struct Tab {
+    filter: String,
+    search: String,
+    pics: HashMap<String, Pic>,
+    tx: Option<mpsc::Sender<(String, PathBuf, bool)>>,
+    rx: Option<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>,
+    rev: u64,
+}
+
+static TAB: std::sync::LazyLock<Mutex<Tab>> = std::sync::LazyLock::new(Default::default);
+
+/// A small picture of a file: a VTF read by the editor's reader, any other picture by the image library.
+fn small(p: &Path, vtf: bool) -> Option<(u32, u32, Vec<u8>)> {
+    if vtf {
+        let b = std::fs::read(p).ok()?;
+        return crate::texture::load_small_rgba(&b, 128).map(|(w, h, px, _)| (w, h, px));
+    }
+    let img = image::open(p).ok()?.thumbnail(128, 128).to_rgba8();
+    Some((img.width(), img.height(), img.into_raw()))
+}
+
+impl Tab {
+    fn pic(&mut self, ctx: &egui::Context, key: &str, file: &Path, vtf: bool) -> Option<TextureId> {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<(String, PathBuf, bool)>();
+            let (btx, brx) = mpsc::channel();
+            crate::bg::spawn(move || {
+                while let Ok((k, p, v)) = rx.recv() {
+                    if btx.send((k, small(&p, v))).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.tx = Some(tx);
+            self.rx = Some(brx);
+        }
+        if let Some(rx) = &self.rx {
+            for (k, img) in rx.try_iter().collect::<Vec<_>>() {
+                let p = match img {
+                    Some((w, h, px)) => Pic::Ready(ctx.load_texture(format!("res:{k}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR)),
+                    None => Pic::None,
+                };
+                self.pics.insert(k, p);
+            }
+        }
+        match self.pics.get(key) {
+            Some(Pic::Ready(t)) => Some(t.id()),
+            Some(_) => None,
+            None => {
+                if let Some(tx) = &self.tx {
+                    let _ = tx.send((key.to_string(), file.to_path_buf(), vtf));
+                }
+                self.pics.insert(key.to_string(), Pic::Waiting);
+                ctx.request_repaint();
+                None
+            }
+        }
+    }
+}
+
+/// The texture file a material's picture comes from, in the project folder.
+fn material_picture(root: &Path, e: &content::Entry) -> Option<PathBuf> {
+    e.files.iter().find(|f| f.ends_with(".vtf")).map(|f| root.join(f))
+}
+
+// ------------------------------------------------------------------------------------------ the tab
+
+fn kind_icon(k: Kind) -> Icon {
+    match k {
+        Kind::Model => Icon::EntProp,
+        Kind::Material | Kind::Texture => Icon::ToolFaces,
+        Kind::Sound => Icon::EntSound,
+    }
+}
+
+fn select_json(ids: &[u64]) -> Option<Action> {
+    serde_json::from_value(json!({"cmd": "select", "ids": ids})).ok()
+}
+
+pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, TextureId>, sel: &Selection) {
+    {
+        content::shared().watched = Some(std::time::Instant::now());
+    }
+    let set = &u.icons;
+    let (root, entries, usage, last, busy, cards) = {
+        let s = content::shared();
+        (s.root.clone(), s.entries.clone(), s.usage.clone(), s.last.clone(), s.busy, s.cards.len())
+    };
+    let Some(root) = root else {
+        ui.label(theme::dim("Ресурсы появятся, когда откроется карта."));
+        return;
+    };
+    let mut tab = TAB.lock().unwrap();
+    let rev = content::rev();
+    if tab.rev != rev {
+        tab.rev = rev;
+        tab.pics.clear();
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        let b = ui.add(egui::Button::new(egui::RichText::new("Добавить…").size(15.0)).min_size(vec2(130.0, 32.0)));
+        theme::mark(ui.ctx(), "res:add", b.rect);
+        if b.on_hover_text("Выбрать картинки, модели, материалы или звуки на диске").clicked() {
+            push(actions, json!({"cmd": "assets", "op": "pick"}));
+        }
+        let b = ui.add(egui::Button::new(egui::RichText::new("Показать в папке").size(15.0)).min_size(vec2(150.0, 32.0)));
+        theme::mark(ui.ctx(), "res:reveal", b.rect);
+        if b.on_hover_text(root.display().to_string()).clicked() {
+            push(actions, json!({"cmd": "assets", "op": "reveal"}));
+        }
+    });
+    ui.label(theme::faint("Перетащите в окно картинки, модели или звуки — они лягут в папку проекта и уйдут в карту при сборке."));
+    if busy > 0 || cards > 0 {
+        ui.horizontal(|ui| {
+            if busy > 0 {
+                ui.spinner();
+                ui.label(theme::dim("Делаю материал…"));
+            } else {
+                ui.label(egui::RichText::new(format!("Ждут карточки: {cards}")).color(ACCENT));
+            }
+        });
+    }
+    if let Some(o) = &last {
+        if !o.refused.is_empty() {
+            let mut close = false;
+            egui::Frame::new().fill(Color32::from_rgb(58, 30, 28)).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Не добавлено").strong().color(theme::ERROR));
+                for (n, why) in &o.refused {
+                    ui.add(egui::Label::new(egui::RichText::new(format!("{n}: {why}")).size(13.0)).wrap());
+                }
+                let b = ui.small_button("Понятно");
+                theme::mark(ui.ctx(), "res:refused_ok", b.rect);
+                close = b.clicked();
+            });
+            theme::mark(ui.ctx(), "res:refused", ui.min_rect());
+            if close {
+                content::shared().last = None;
+            }
+        }
+    }
+    // filters
+    let count = |k: Option<Kind>| entries.iter().filter(|e| k.is_none_or(|k| e.kind == k || (k == Kind::Material && e.kind == Kind::Texture))).count();
+    let unused = entries.iter().filter(|e| !usage.used.contains_key(&e.rel)).count();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (code, icon, text, n) in [
+            ("", None, "Все", count(None)),
+            ("model", Some(Icon::EntProp), "Модели", count(Some(Kind::Model))),
+            ("material", Some(Icon::ToolFaces), "Материалы", count(Some(Kind::Material))),
+            ("sound", Some(Icon::EntSound), "Звуки", count(Some(Kind::Sound))),
+            ("unused", None, "Не используются", unused),
+        ] {
+            let r = theme::chip(ui, set, icon, text, Some(n), tab.filter == code);
+            theme::mark(ui.ctx(), format!("res:filter:{code}"), r.rect);
+            if r.clicked() {
+                tab.filter = code.to_string();
+            }
+        }
+        if !usage.missing.is_empty() {
+            let on = tab.filter == "missing";
+            let r = theme::chip(ui, set, Some(Icon::WarnBanned), "Нет на диске", Some(usage.missing.len()), on).on_hover_text("Карта ссылается на них, а файлов нет ни в проекте, ни в игре");
+            ui.painter().rect_stroke(r.rect, 8.0, egui::Stroke::new(1.5, theme::ERROR), egui::StrokeKind::Inside);
+            theme::mark(ui.ctx(), "res:filter:missing", r.rect);
+            if r.clicked() {
+                tab.filter = if on { String::new() } else { "missing".into() };
+            }
+        }
+    });
+    if count(Some(Kind::Model)) > 0 {
+        let b = ui.button("Строить из своих моделей (1–9)").on_hover_text("Полоса внизу вида: клавиши 1–9 берут модель, она прилипает к соседним");
+        theme::mark(ui.ctx(), "res:bar", b.rect);
+        if b.clicked() {
+            super::kitbar::open(None);
+        }
+    }
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);
+        let s = ui.add(egui::TextEdit::singleline(&mut tab.search).hint_text("Поиск по имени").desired_width(ui.available_width() - 4.0));
+        theme::mark(ui.ctx(), "res:search", s.rect);
+    });
+    if let Some(line) = content::pack_line() {
+        ui.label(theme::faint(format!("{line} уйдут в карту при сборке")));
+    }
+    let q = tab.search.trim().to_lowercase();
+
+    if tab.filter == "missing" {
+        missing_list(ui, actions, &usage.missing, &q);
+        return;
+    }
+    let rows: Vec<&content::Entry> = entries
+        .iter()
+        .filter(|e| match tab.filter.as_str() {
+            "model" => e.kind == Kind::Model,
+            "material" => matches!(e.kind, Kind::Material | Kind::Texture),
+            "sound" => e.kind == Kind::Sound,
+            "unused" => !usage.used.contains_key(&e.rel),
+            _ => true,
+        })
+        .filter(|e| q.is_empty() || e.rel.contains(&q) || e.title.as_ref().is_some_and(|t| t.to_lowercase().contains(&q)))
+        .collect();
+    if entries.is_empty() {
+        ui.add_space(12.0);
+        ui.label(theme::dim("Папка проекта пока пуста."));
+        ui.label(theme::faint(root.display().to_string()));
+        return;
+    }
+    let cell = vec2(104.0, 122.0);
+    let cols = ((ui.available_width() / (cell.x + 4.0)).floor() as usize).max(1);
+    let mut cat = cat;
+    let mut want_thumb: Vec<String> = Vec::new();
+    let mut place: Option<String> = None;
+    let mut paint: Option<String> = None;
+    let ctx = ui.ctx().clone();
+    egui::ScrollArea::vertical().id_salt("res_scroll").auto_shrink([false, false]).show_rows(ui, cell.y + 4.0, rows.len().div_ceil(cols), |ui, range| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for r in range {
+            ui.horizontal(|ui| {
+                for (k, e) in rows.iter().enumerate().skip(r * cols).take(cols) {
+                    let thumb = match e.kind {
+                        Kind::Model => {
+                            let t = tex.get(&e.rel).copied();
+                            if t.is_none() {
+                                want_thumb.push(e.rel.clone());
+                            }
+                            t
+                        }
+                        Kind::Material | Kind::Texture => material_picture(&root, e).and_then(|p| tab.pic(&ctx, &e.rel, &p, true)),
+                        Kind::Sound => None,
+                    };
+                    let used = usage.used.get(&e.rel);
+                    let (rect, resp) = ui.allocate_exact_size(cell, Sense::click());
+                    let p = ui.painter();
+                    let pic = Rect::from_min_size(rect.min, vec2(cell.x, cell.x));
+                    p.rect_filled(pic, 4.0, theme::SURFACE);
+                    match thumb {
+                        Some(t) => {
+                            p.image(t, pic.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        None => {
+                            icons::paint(p, Rect::from_center_size(pic.center(), vec2(40.0, 40.0)), kind_icon(e.kind), TEXT_DIM, set);
+                        }
+                    }
+                    if resp.hovered() {
+                        p.rect_stroke(pic, 4.0, egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                    }
+                    own_badge(p, pic);
+                    if used.is_some() {
+                        let g = p.layout_no_wrap("на карте".into(), egui::FontId::proportional(10.0), Color32::WHITE);
+                        let rr = Rect::from_min_size(pic.right_bottom() - g.size() - vec2(10.0, 5.0), g.size() + vec2(6.0, 2.0));
+                        p.rect_filled(rr, 3.0, Color32::from_black_alpha(170));
+                        p.galley(rr.min + vec2(3.0, 1.0), g, Color32::WHITE);
+                    }
+                    let short = e.title.clone().unwrap_or_else(|| e.name.rsplit('/').next().unwrap_or(&e.name).trim_end_matches(".mdl").to_string());
+                    let short = if short.chars().count() > 15 { short.chars().take(14).collect::<String>() + "…" } else { short };
+                    let g = p.layout_no_wrap(short, egui::FontId::proportional(12.0), theme::TEXT);
+                    p.galley(egui::pos2(rect.min.x, pic.max.y + 2.0), g, theme::TEXT);
+                    theme::mark(ui.ctx(), format!("res:item:{k}"), rect);
+                    theme::mark(ui.ctx(), format!("res:{}", e.rel), rect);
+                    let what = match e.kind {
+                        Kind::Model => "Щелчок — поставить на карту",
+                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или браши",
+                        Kind::Sound => "Звук",
+                    };
+                    let size = content::mb(e.bytes);
+                    let resp = resp.on_hover_text(format!("{}\n{} · {size}{}\n{what} · ПКМ — ещё", e.rel, e.kind.ru(), used.map(|v| format!(" · на карте: {}", v.len())).unwrap_or_default()));
+                    if resp.clicked() {
+                        match e.kind {
+                            Kind::Model => place = Some(e.rel.clone()),
+                            Kind::Material => paint = Some(e.name.clone()),
+                            _ => {}
+                        }
+                    }
+                    resp.context_menu(|ui| {
+                        let b = ui.button("Показать в папке");
+                        theme::mark(ui.ctx(), "res:menu:reveal", b.rect);
+                        if b.clicked() {
+                            push(actions, json!({"cmd": "assets", "op": "reveal", "rel": e.rel}));
+                            ui.close();
+                        }
+                        if e.kind == Kind::Sound && mark_btn(ui, "Послушать", "res:menu:listen").clicked() {
+                            push(actions, json!({"cmd": "sound", "play": e.rel.trim_start_matches("sound/")}));
+                            ui.close();
+                        }
+                        if let Some(ids) = used.filter(|v| !v.is_empty()) {
+                            if mark_btn(ui, &format!("Выбрать на карте ({})", ids.len()), "res:menu:select").clicked() {
+                                if let Some(a) = select_json(ids) {
+                                    actions.push(a);
+                                }
+                                ui.close();
+                            }
+                        }
+                        let b = ui.add_enabled(used.is_none(), egui::Button::new("Убрать из проекта")).on_disabled_hover_text("Стоит на карте — сначала уберите его оттуда");
+                        theme::mark(ui.ctx(), "res:menu:remove", b.rect);
+                        if b.clicked() {
+                            push(actions, json!({"cmd": "assets", "op": "remove", "rel": e.rel}));
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        }
+    });
+    if let Some(cat) = cat.as_deref_mut() {
+        for p in want_thumb.into_iter().take(16) {
+            cat.thumb(&p);
+        }
+    }
+    if let Some(p) = place {
+        u.tool = Tool::Place(p);
+    }
+    if let Some(m) = paint {
+        if sel.ids.is_empty() && u.tool != Tool::Faces {
+            u.tool = Tool::Faces;
+            actions.last_ui = Some("Выберите грань (или браш) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
+        } else {
+            push(actions, json!({"cmd": "face", "op": "material", "material": m}));
+        }
+    }
+}
+
+fn mark_btn(ui: &mut egui::Ui, text: &str, name: &str) -> egui::Response {
+    let b = ui.button(text);
+    theme::mark(ui.ctx(), name.to_string(), b.rect);
+    b
+}
+
+fn missing_list(ui: &mut egui::Ui, actions: &mut Actions, missing: &[content::Missing], q: &str) {
+    ui.label(egui::RichText::new("Карта ссылается на эти файлы, а их нет ни в проекте, ни в игре. В игре на их месте будет пусто или клетка.").color(theme::ERROR).size(13.0));
+    egui::ScrollArea::vertical().id_salt("res_missing").auto_shrink([false, false]).show(ui, |ui| {
+        for (k, m) in missing.iter().filter(|m| q.is_empty() || m.name.contains(q)).enumerate() {
+            egui::Frame::new().fill(Color32::from_rgb(52, 30, 28)).corner_radius(theme::RADIUS).inner_margin(6).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(m.kind.ru()).color(theme::ERROR));
+                    ui.add(egui::Label::new(egui::RichText::new(&m.name).strong()).truncate());
+                });
+                ui.horizontal(|ui| {
+                    ui.label(theme::dim(format!("использует: {}", crate::names::count(m.ids.len(), "вещь", "вещи", "вещей"))));
+                    if !m.ids.is_empty() {
+                        let b = ui.small_button("Выбрать");
+                        theme::mark(ui.ctx(), format!("res:missing:{k}"), b.rect);
+                        if b.clicked() {
+                            if let Some(a) = select_json(&m.ids) {
+                                actions.push(a);
+                            }
+                            push(actions, json!({"cmd": "focus"}));
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn push(actions: &mut Actions, v: serde_json::Value) {
+    match serde_json::from_value::<Action>(v.clone()) {
+        Ok(a) => actions.push(a),
+        Err(e) => crate::wlog!("ресурсы: команда {v} не разобрана: {e}"),
+    }
+}
+
+// ------------------------------------------------------------------------------------------ the card
+
+/// The «Новый материал» card for the first waiting picture.
+pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette: Option<Res<crate::paint::Palette>>) -> Result {
+    let Some(card) = content::shared().cards.front().cloned() else { return Ok(()) };
+    let ctx = contexts.ctx_mut()?.clone();
+    let waiting = content::shared().cards.len();
+    let mut tab = TAB.lock().unwrap();
+    let mut edit = card.clone();
+    let (mut create, mut cancel) = (false, false);
+    egui::Window::new("Новый материал").id(egui::Id::new("res_card")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).default_width(470.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+        theme::mark(ui.ctx(), "card:window", ui.max_rect());
+        ui.horizontal(|ui| {
+            let key = format!("img:{}", card.image.display());
+            let vtf = card.image.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtf"));
+            let t = tab.pic(&ctx, &key, &card.image, vtf);
+            preview(ui, t, 128.0);
+            ui.vertical(|ui| {
+                ui.label(theme::dim(card.image.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+                ui.add_space(4.0);
+                ui.label("Название");
+                let r = ui.add(egui::TextEdit::singleline(&mut edit.title).desired_width(280.0).font(egui::TextStyle::Heading));
+                theme::mark(ui.ctx(), "card:title", r.rect);
+                ui.label(theme::faint("Так он будет подписан в списках"));
+            });
+        });
+        ui.add_space(8.0);
+        ui.label("Для чего");
+        ui.horizontal(|ui| {
+            for (u, label, tip) in [(Use::Wall, "Стены и пол", "Для построек, полов, крыш"), (Use::Ground, "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле")] {
+                let on = edit.usage == u;
+                let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(200.0, 36.0)));
+                theme::mark(ui.ctx(), format!("card:use:{}", if u == Use::Wall { "wall" } else { "ground" }), b.rect);
+                if b.on_hover_text(tip).clicked() {
+                    edit.usage = u;
+                    if u == Use::Ground && edit.surface == "stone" {
+                        edit.surface = "dirt".into();
+                    }
+                }
+            }
+        });
+        if edit.usage == Use::Ground {
+            ui.add_space(8.0);
+            ui.label("С чем смешивать");
+            ui.horizontal(|ui| {
+                let t = match &edit.second {
+                    Some(Second::Image(p)) => {
+                        let vtf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtf"));
+                        tab.pic(&ctx, &format!("img:{}", p.display()), p, vtf)
+                    }
+                    _ => None,
+                };
+                preview(ui, t, 72.0);
+                ui.vertical(|ui| {
+                    match &edit.second {
+                        Some(Second::Image(p)) => {
+                            ui.label(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                        }
+                        Some(Second::Texture(tx)) => {
+                            ui.label(format!("с карты: {}", crate::paint::name_of(tx)));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Перетащите сюда вторую картинку").color(ACCENT));
+                        }
+                    }
+                    let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
+                    if !swatches.is_empty() {
+                        let cur = match &edit.second {
+                            Some(Second::Texture(t)) => swatches.iter().find(|s| &s.0 == t).map(|s| s.1.clone()).unwrap_or_default(),
+                            _ => "или текстура с карты…".into(),
+                        };
+                        let c = egui::ComboBox::from_id_salt("card_second").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+                            for (tx, name) in &swatches {
+                                if ui.selectable_label(matches!(&edit.second, Some(Second::Texture(t)) if t == tx), name).clicked() {
+                                    edit.second = Some(Second::Texture(tx.clone()));
+                                }
+                            }
+                        });
+                        theme::mark(ui.ctx(), "card:second_map", c.response.rect);
+                        ui.label(theme::faint("Текстура с карты — тогда новую можно рисовать прямо по старой земле"));
+                    }
+                });
+            });
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Звук шагов");
+            let cur = SURFACES.iter().find(|(k, _)| *k == edit.surface).map(|(_, r)| *r).unwrap_or("камень");
+            let c = egui::ComboBox::from_id_salt("card_surface").selected_text(cur).width(140.0).show_ui(ui, |ui| {
+                for (k, r) in SURFACES {
+                    if ui.selectable_label(edit.surface == *k, *r).clicked() {
+                        edit.surface = k.to_string();
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "card:surface", c.response.rect);
+        });
+        if let Some(e) = &card.error {
+            ui.colored_label(theme::ERROR, e);
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let ready = !edit.title.trim().is_empty() && (edit.usage == Use::Wall || edit.second.is_some());
+            let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Создать").size(16.0)).min_size(vec2(140.0, 36.0)));
+            theme::mark(ui.ctx(), "card:create", b.rect);
+            create = b.clicked();
+            let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(15.0)).min_size(vec2(100.0, 36.0)));
+            theme::mark(ui.ctx(), "card:cancel", b.rect);
+            cancel = b.clicked();
+            if waiting > 1 {
+                ui.label(theme::faint(format!("ещё ждут: {}", waiting - 1)));
+            }
+        });
+    });
+    drop(tab);
+    {
+        let mut s = content::shared();
+        if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
+            if c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface {
+                c.title = edit.title;
+                c.usage = edit.usage;
+                c.second = edit.second;
+                c.surface = edit.surface;
+                c.error = None;
+            }
+        }
+    }
+    if create {
+        push(&mut actions, json!({"cmd": "assets", "op": "create", "id": card.id}));
+    }
+    if cancel {
+        push(&mut actions, json!({"cmd": "assets", "op": "cancel", "id": card.id}));
+    }
+    Ok(())
+}
+
+fn preview(ui: &mut egui::Ui, t: Option<TextureId>, side: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    ui.painter().rect_filled(r, 4.0, theme::SURFACE);
+    if let Some(t) = t {
+        ui.painter().image(t, r.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+    }
+}

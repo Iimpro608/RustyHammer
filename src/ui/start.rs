@@ -743,13 +743,23 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
 
 fn drop_overlay(ctx: &egui::Context, s: &Session) {
     let Some(p) = &s.drop_hover else { return };
-    let ok = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
+    let vmf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
+    let res = crate::content::accepting() && crate::content::import::is_resource(p) && !vmf;
+    let ok = res || vmf;
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "drop".into()));
     let r = ctx.viewport_rect();
     painter.rect_filled(r, 0.0, egui::Color32::from_black_alpha(170));
     painter.rect_stroke(r.shrink(16.0), 12.0, egui::Stroke::new(2.0, if ok { ACCENT } else { theme::ERROR }), egui::StrokeKind::Inside);
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let (t1, t2) = if ok { ("Отпустите, чтобы открыть".to_string(), name) } else { (format!("{name} — не карта"), "Открываются только файлы .vmf".to_string()) };
+    let (t1, t2) = if res {
+        ("Отпустите — добавить в ресурсы проекта".to_string(), name)
+    } else if ok {
+        ("Отпустите, чтобы открыть".to_string(), name)
+    } else if crate::content::accepting() {
+        (format!("{name} — такой файл карте не нужен"), "Подходят картинки, модели (.mdl), материалы (.vmt, .vtf), звуки и карты .vmf".to_string())
+    } else {
+        (format!("{name} — не карта"), "Открываются только файлы .vmf".to_string())
+    };
     painter.text(r.center() - egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, t1, egui::FontId::proportional(22.0), TEXT);
     painter.text(r.center() + egui::vec2(0.0, 16.0), egui::Align2::CENTER_CENTER, t2, egui::FontId::proportional(14.0), TEXT_DIM);
 }
@@ -990,6 +1000,12 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 super::buildset::open();
                 ui.close();
             }
+        }
+        let r = ui.add_enabled(ready, egui::Button::new("Границы мира…"));
+        theme::mark(ui.ctx(), "file:bounds", r.rect);
+        if r.clicked() {
+            crate::bounds::set_open(true);
+            ui.close();
         }
         ui.separator();
         if wf {

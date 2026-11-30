@@ -25,7 +25,7 @@ pub fn static_limit() -> usize {
 }
 
 /// Kept free for everything else the map still needs.
-const STATIC_RESERVE: usize = 384;
+pub const STATIC_RESERVE: usize = 384;
 /// Anything above a sample within this height is a roof: nothing grows under it.
 const ROOF_CHECK: f32 = 1024.0;
 /// The steepest ground a thing is put on.
@@ -136,7 +136,7 @@ const NOT_NATURE: &[&str] = &[
     "fence", "lamp", "pole", "wire", "metal", "plastic", "concrete", "trash", "bottle", "can_", "crate", "box",
 ];
 
-fn natural(m: &str) -> bool {
+pub fn natural(m: &str) -> bool {
     let n = m.rsplit('/').next().unwrap_or(m);
     !NOT_NATURE.iter().any(|w| n.contains(w))
 }
@@ -301,6 +301,37 @@ fn tally_begin(world: &mut World, stroke: Option<u64>) {
     }
 }
 
+/// A model ready to be placed: path, prop class, rest-pose bounds.
+pub type Kind = (String, String, crate::scene::ModelInfo);
+
+pub fn kinds(world: &mut World, models: &[String]) -> Result<Vec<Kind>, String> {
+    let mut v = Vec::new();
+    for m in models {
+        let m = crate::vfs::normalize(m);
+        let cls = crate::actions::prop_class(world, &m, None)?;
+        let info = editor::model_info(world, &m).ok_or_else(|| format!("{m}: not found"))?;
+        v.push((m, cls, info));
+    }
+    Ok(v)
+}
+
+/// A prop standing on ground point `p` with normal `n`, turned by `yaw` degrees and scaled by `s`.
+pub fn make_prop(kind: &Kind, p: Vec3, n: Vec3, yaw: f32, s: f32, lean: bool) -> crate::doc::Ent {
+    let (m, cls, info) = kind;
+    let turn = angles_to_quat(0.0, yaw, 0.0);
+    // leaning follows only part of the slope: a full tilt makes trunks look pushed over
+    let rot = if lean { Quat::from_rotation_arc(Vec3::Y, Vec3::Y.lerp(n, 0.6).normalize()) * turn } else { turn };
+    let origin = p + rot * Vec3::Y * (-info.min.y * s);
+    let ang = quat_to_angles(rot);
+    let r2 = |v: f32| (v * 100.0).round() / 100.0;
+    let mut e = editor::new_prop(cls, m, to_source(origin), [r2(ang[0]), r2(ang[1]), r2(ang[2])], 0);
+    if (s - 1.0).abs() > 1e-3 {
+        let k = editor::scale_key(&e);
+        e.set(k, fmt_num((s * 100.0).round() / 100.0));
+    }
+    e
+}
+
 pub fn paint(world: &mut World, a: Paint) -> ActionResult {
     if a.models.is_empty() {
         return Err("для кисти не выбрано ни одной модели: возьмите набор или щёлкните с Alt по дереву на карте".into());
@@ -321,13 +352,7 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
         return Err(why);
     }
     let (smin, smax) = (a.scale[0].min(a.scale[1]).clamp(0.1, 10.0), a.scale[0].max(a.scale[1]).clamp(0.1, 10.0));
-    let mut kinds = Vec::new();
-    for m in &a.models {
-        let m = crate::vfs::normalize(m);
-        let cls = crate::actions::prop_class(world, &m, None)?;
-        let info = editor::model_info(world, &m).ok_or_else(|| format!("{m}: not found"))?;
-        kinds.push((m, cls, info));
-    }
+    let kinds = kinds(world, &a.models)?;
     let mut rng = Rng::new(a.seed.unwrap_or_else(seed_now));
     let cb = Vec3::from_array(to_bevy32(a.center));
     // everything with a model already standing near the circle keeps the spacing too
@@ -370,19 +395,9 @@ pub fn paint(world: &mut World, a: Paint) -> ActionResult {
             *why.entry("too_close").or_default() += 1;
             continue;
         }
-        let (m, cls, info) = &kinds[(rng.next() % kinds.len() as u64) as usize];
+        let kind = &kinds[(rng.next() % kinds.len() as u64) as usize];
         let s = if (smax - smin).abs() < 1e-4 { smin } else { rng.range(smin, smax) };
-        let turn = angles_to_quat(0.0, rng.range(0.0, 360.0), 0.0);
-        // leaning follows only part of the slope: a full tilt makes trunks look pushed over
-        let rot = if a.lean { Quat::from_rotation_arc(Vec3::Y, Vec3::Y.lerp(n, 0.6).normalize()) * turn } else { turn };
-        let origin = p + rot * Vec3::Y * (-info.min.y * s);
-        let ang = quat_to_angles(rot);
-        let r2 = |v: f32| (v * 100.0).round() / 100.0;
-        let mut e = editor::new_prop(cls, m, to_source(origin), [r2(ang[0]), r2(ang[1]), r2(ang[2])], 0);
-        if (s - 1.0).abs() > 1e-3 {
-            let k = editor::scale_key(&e);
-            e.set(k, fmt_num((s * 100.0).round() / 100.0));
-        }
+        let e = make_prop(kind, p, n, rng.range(0.0, 360.0), s, a.lean);
         let id = world.resource_mut::<Editor>().doc.alloc_id();
         states.push((id, Some(e)));
         near.push(p);

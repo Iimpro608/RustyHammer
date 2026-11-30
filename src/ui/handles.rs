@@ -739,6 +739,9 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         d.against = h.against;
     }
     crate::kit::set_last(kit);
+    if d.copy {
+        crate::kit::set_stay(start_boxes(world, &d));
+    }
     apply(world, &d, yaw);
     let readout = if d.part == Part::Ring {
         format!("поворот {:+.0}°", yaw.to_degrees())
@@ -774,6 +777,19 @@ fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
     let skip = items.iter().map(|x| x.0).collect();
     let around = crate::kit::around(world, lo, hi, &skip);
     Some(crate::kit::snap(lo, hi, g, &around))
+}
+
+/// World boxes of the dragged things where the drag began; a thing without a model gets a small cube.
+fn start_boxes(world: &World, d: &Drag) -> Vec<(Vec3, Vec3)> {
+    let Target::Ents(items) = &d.target else { return Vec::new() };
+    let ents = world.resource::<Ents>();
+    items
+        .iter()
+        .map(|(id, _, st)| match ents.pick.get(id).filter(|p| p.model.is_some()) {
+            Some(p) => crate::pick::transform_aabb(&st.to_matrix(), p.local_min, p.local_max),
+            None => (st.translation - Vec3::splat(8.0), st.translation + Vec3::splat(8.0)),
+        })
+        .collect()
 }
 
 fn shown_yaw(d: &Drag, step_deg: f32) -> f32 {

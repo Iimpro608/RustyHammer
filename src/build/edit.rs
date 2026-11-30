@@ -282,6 +282,70 @@ pub const FLAT: &str = "плоский";
 
 /// A plain brush as a wall, when it is one: an upright box with a level top and bottom, longer than it
 /// is thick. Its long faces give the outer (right of a→b) and inner materials, its top the edge.
+/// A face of a built wall pushed `dist` along its outward normal by the brush grips, as a change of the
+/// wall's recipe: the top is its height, an outer or inner face its thickness (the other face stays), a
+/// square free end its length. None for anything else (a reveal, a sill, a mitre, the foot, a part that is
+/// not a wall); the brush tool then releases the part.
+pub fn face_set(world: &World, solid: u64, side: usize, dist: f64) -> Option<(u64, EditSet)> {
+    let (ent, part) = world.resource::<BuiltCache>().parts.iter().find(|f| f.solids.contains(&solid)).map(|f| (f.ent, f.built.part.clone()))?;
+    let Part::Wall(w) = &part else { return None };
+    let text = world.resource::<crate::editor::Editor>().doc.solid(solid)?.to_string();
+    let parsed = crate::brushedit::parse(&text)?;
+    let (faces, _) = crate::brush::solid_faces(&parsed);
+    let face = faces.iter().find(|x| x.side_index == side && x.verts.len() >= 3)?;
+    let (n, p) = (face.normal, face.verts[0]);
+    let len = len2(sub2(w.b, w.a));
+    if len < 1e-6 {
+        return None;
+    }
+    let dir = mul2(sub2(w.b, w.a), 1.0 / len);
+    let left = [-dir[1], dir[0]];
+    let mut s = EditSet::default();
+    if n[2] > 0.999 {
+        // the main top, or the merlons' top over it
+        if p[2] < w.top - 0.6 {
+            return None;
+        }
+        let h = w.top - w.base + dist;
+        if h < 8.0 {
+            return None;
+        }
+        s.height = Some(h);
+    } else if n[2].abs() > 0.01 {
+        return None;
+    } else if dot2([n[0], n[1]], left).abs() > 0.999 {
+        let sign = dot2([n[0], n[1]], left).signum();
+        let off = dot2(sub2([p[0], p[1]], w.a), left) * sign;
+        // faces stand at t/2; sills and lintels sit RECESS behind them
+        if (off - w.t / 2.0).abs() > geom::RECESS + 0.1 {
+            return None;
+        }
+        let t = w.t + dist;
+        if t < 2.0 {
+            return None;
+        }
+        let shift = mul2(left, sign * dist / 2.0);
+        s.thick = Some(t);
+        s.a = Some(add2(w.a, shift));
+        s.b = Some(add2(w.b, shift));
+    } else if dot2([n[0], n[1]], dir).abs() > 0.999 {
+        let along = dot2(sub2([p[0], p[1]], w.a), dir);
+        if dot2([n[0], n[1]], dir) < 0.0 && along.abs() < 1.0 {
+            s.a = Some(sub2(w.a, mul2(dir, dist)));
+        } else if dot2([n[0], n[1]], dir) > 0.0 && (along - len).abs() < 1.0 {
+            s.b = Some(add2(w.b, mul2(dir, dist)));
+        } else {
+            return None;
+        }
+        if len + dist < 8.0 {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    Some((ent, s))
+}
+
 pub fn as_wall(world: &World, sid: u64) -> Result<Wall, String> {
     let text = world.resource::<crate::editor::Editor>().doc.solid(sid).ok_or("нет такого браша")?.to_string();
     let solid = crate::brushedit::parse(&text).ok_or("браш не читается")?;

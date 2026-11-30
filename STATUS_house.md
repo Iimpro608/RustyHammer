@@ -255,7 +255,10 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.
-- Next: merge integration (it now carries main 335f209 with `release_parts`), then route a face move on a built wall through its recipe instead of releasing it, and the release notice on the card.
+- Integration (with main 335f209, `release_parts`) merged into house.
+- **Face grips on a built wall go through the recipe** (`build::edit::face_set`, called first in the brush op `face_move`): the top grip changes the height, an outer or inner face the thickness with the other face kept in place, a square free end the length. Each is one undo step «Править»; the part stays a part, its new brushes stay selected. Any other face (reveal, sill, mitre, foot) and every other hand edit still release the part as before.
+- **Card notices** (brush card in «Свойства»): on a built part, a faint line says which grips change its measurements and what turns it into plain brushes (`brush:built`); right after a release, a warning line says it became plain brushes and that Ctrl+Z brings it back (`brush:released`, `BrushSel.released`). `brush info` reports `built` and `released`.
+- Check `scripts/checks/h8_face.py [1.0|1.5]` (15 checks) passes at both scales: pick by click, the built notice, top/front/end grips by drag, one undo step, a corner drag in «Вершины» releases with the notice, Ctrl+Z, save and reopen.
 
 ## Earlier (2026-11-30, 03:20)
 

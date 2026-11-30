@@ -991,6 +991,10 @@ fn stick_reach(grid: f32) -> f64 {
     (grid as f64 * 0.5).clamp(4.0, 32.0)
 }
 
+/// A block's bottom read from f32 ray maths a hair under a whole unit (15.99998 on a top or ground at 16)
+/// stands on that unit, not one below it.
+const HEIGHT_SNAP: f64 = 1e-3;
+
 /// The block of a drag from `a` to `b` with its sides laid on the faces of neighbouring brushes where
 /// they come within reach, so a beginner's block meets a wall flush instead of a grid step off. The
 /// rest goes to the grid as [`block_corners`]. Returns the box and which of −x, +x, −y, +y stuck.
@@ -1075,7 +1079,7 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
             }
         }
         let h = hi[2] - lo[2];
-        lo[2] = (z + 1e-4).floor();
+        lo[2] = (z + HEIGHT_SNAP).floor();
         hi[2] = lo[2] + h;
         return Some(((lo, hi), stuck));
     }
@@ -1096,7 +1100,7 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     }
     if let Some(f) = floor {
         let h = hi[2] - lo[2];
-        lo[2] = f.floor();
+        lo[2] = (f + HEIGHT_SNAP).floor();
         hi[2] = lo[2] + h;
     }
     Some(((lo, hi), stuck))

@@ -1,5 +1,19 @@
 # wfedit: status on 2026-11-30
 
+## Follow-ups of the second review (11-30 late, wf-rust)
+
+- batch ee6ed40 merged into main (fast-forward), then:
+- Wall pieces (openings::pieces_of): after the first grouping, pieces join only on the plane of an opening, and not on a
+  plane of a gap open at an end or the top (`is_opening`); wall_of no longer lists such gaps. A same-thickness platform
+  under the wall is not cut by a door that reaches it. Known limit: a platform exactly as long as the wall, once a door
+  is cut down to it, reads the same as a sill strip under a window: the card then takes it for wall and calls the door
+  «окно» (s6c18 prints it as NOTE).
+- reshape::dressed_like returns Err with a plain reason when a rebuilt side on the wall's outline covers old sides with
+  different finishes; moving/filling is refused («С одной стороны у стены разная отделка…»), nothing is repainted.
+- ui.rs HEIGHT_SNAP (0.001) on both block-bottom paths (top of a brush and sampled ground).
+- s6c18: 49 ok at 1.0 and 1.5 (platform as long and longer than the wall, two finishes read back from the saved
+  file, block on the grass from an off-grid camera). s6c17 1.0, s6c8–s6c16, brush_rt, carry pass.
+
 ## State on the evening of 11-30 (wf-rust, review of integration..batch, findings 1–15)
 
 **Done, on main (not merged into integration/batch, not published):**

@@ -200,4 +200,7 @@ rest = left_over()
 check(not rest, f'no editor left running after the check: {rest}')
 for pid in rest:
     os.kill(pid, 9)
+if not nmlib.FAILS:
+    # a pass keeps only the shots and logs
+    worldlib.tidy(nmlib.W)
 finish()

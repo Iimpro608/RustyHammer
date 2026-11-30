@@ -104,9 +104,7 @@ try:
     check(d < 3, f'leaving «Мир» leaves the picture as it was: mean difference {d:.2f}')
     st = ed.call(cmd='status')
     check(not st.get('unsaved') and st.get('undo', 0) == 0, f'the visit does not touch the map: unsaved {st.get("unsaved")}, undo {st.get("undo")}')
-    copy = W + '/maps/after_visit.vmf'
-    ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == saved, 'after the visit the map saves byte for byte as it was')
+    check(saved_bytes(ed, 'after_visit.vmf') == saved, 'after the visit the map saves byte for byte as it was')
 finally:
     ed.stop()
 done()

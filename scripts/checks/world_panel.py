@@ -226,9 +226,7 @@ try:
     check(bool(st['env'].get('fog')), 'fog back after it')
 
     # everything undone: the file comes out byte for byte
-    copy = W + '/maps/undone.vmf'
-    ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == orig_bytes, 'after undoing every change the map saves byte for byte as it was')
+    check(saved_bytes(ed, 'undone.vmf') == orig_bytes, 'after undoing every change the map saves byte for byte as it was')
 
     # final edits to keep: a preset, the moon moved, another sky, then Ctrl+S (records through edits.py)
     ed.click('world:preset:misty_morning', frames=10)
@@ -287,8 +285,9 @@ a, b = atmos(out), atmos(saved)
 for k in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control', 'sky_camera') + (('color_correction',) if lut else ()):
     check(a.get(k) is not None and a.get(k) == b.get(k), f'replay gives the saved {k}')
 check(a.get('sky') == b.get('sky'), f'replay gives the saved sky: {a.get("sky")} vs {b.get("sky")}')
-RP = W + '/maps/world_replay.vmf'
-open(RP, 'w', encoding='utf-8', newline='\n').write(out)
+if a != b:
+    # kept for a look when the replay differs; a pass leaves no extra copy of the map
+    open(W + '/maps/world_replay.vmf', 'w', encoding='utf-8', newline='\n').write(out)
 
 # the generator's own hook (run.py calls owner_edits.apply after each rebuild), through its command line
 # on a copy of the generator output: the sky and the weather outlive a rebuild
@@ -300,6 +299,7 @@ check(r.returncode == 0 and os.path.exists(REB), f'owner_edits.py replays onto a
 if os.path.exists(REB):
     c = atmos(open(REB, encoding='utf-8').read())
     check(c.get('sky') == want['sky'] and all(c.get(k) == b.get(k) for k in ('light_environment', 'env_fog_controller', 'env_sun', 'sky_camera')), f'after the rebuild: sky {c.get("sky")}, moon, fog, disc and far fog as saved')
+    os.remove(REB)
 
 # the saved map opens again with the same atmosphere
 ed = Ed(tag + 'b', EDIT, scale)

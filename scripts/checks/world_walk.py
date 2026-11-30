@@ -243,4 +243,7 @@ try:
     check(job and job['exit'] == 0 and not job['error'], f'draft build: exit {job and job["exit"]}, error {job and job["error"]}')
 finally:
     ed.stop()
+if not nmlib.FAILS:
+    # a pass keeps only the shots and logs
+    worldlib.tidy(nmlib.W)
 finish()

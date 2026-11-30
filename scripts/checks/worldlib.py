@@ -246,8 +246,39 @@ def keys(info, code):
     return part(info, code).get('keys') or {}
 
 
+def saved_bytes(ed, name):
+    """The map as the editor writes it, through a copy that is gone right after: each copy of Widows Field
+    is 28 MB, a runner keeps at most two."""
+    path = W + '/maps/' + name
+    ed.call(cmd='save', path=path)
+    try:
+        return open(path, 'rb').read()
+    finally:
+        os.remove(path)
+
+
+def tidy(root):
+    """A passed check leaves only its shots and logs; a failed one keeps the whole sandbox to look into."""
+    for dp, dirs, files in os.walk(root, topdown=False):
+        if os.path.relpath(dp, root).split(os.sep)[0] == 'shots':
+            continue
+        for f in files:
+            if not f.endswith(('.log', '.err', '.txt')):
+                try:
+                    os.remove(os.path.join(dp, f))
+                except OSError:
+                    pass
+        if dp != root:
+            try:
+                os.rmdir(dp)
+            except OSError:
+                pass
+
+
 def done():
     print('FAILS', len(FAILS))
     for f in FAILS:
         print(' -', f)
+    if not FAILS:
+        tidy(W)
     sys.exit(1 if FAILS else 0)

@@ -1,7 +1,7 @@
 {
   "id": "nature",
   "title": "Сцена на природе",
-  "about": "Холм и пруд, мягкие склоны, краска земли, деревья и туманное утро",
+  "about": "Холм и пруд, мягкие склоны, краска земли, деревья и туман",
   "minutes": 15,
   "picture": "tool_scatter",
   "map": { "size": "small", "ground": "grass", "time": "day" },
@@ -53,9 +53,9 @@
       "show": [{ "cmd": "foliage", "op": "paint", "center": [600, 0, 0], "radius": 320, "stroke": 7101, "preset": "forest" }]
     },
     {
-      "say": "Откройте вкладку «Мир» справа вверху и выберите «Туманное утро».",
+      "say": "Откройте вкладку «Мир» справа вверху и щёлкните плитку «Туман».",
       "point": ["world:preset:misty_morning", "tab:world"],
-      "done": { "label": "Мир: туманное утро", "n": 1 },
+      "done": { "weather": "misty_morning" },
       "show": [{ "cmd": "world", "op": "preset", "preset": "misty_morning" }]
     },
     {

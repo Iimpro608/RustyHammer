@@ -5,6 +5,7 @@ usage: opt_heavy.py [scale]"""
 import sys, time
 sys.path.insert(0, __file__.rsplit('\\', 1)[0].rsplit('/', 1)[0])
 from optlib import Ed, prepare, check, done
+import optnav
 
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 tag = f'heavy{int(scale * 10)}'
@@ -14,8 +15,7 @@ try:
     ed.wait_loaded()
     ed.settle(10)
     check(ed.rect('opt:win') is None, 'window closed at start')
-    ed.click('tool:Ещё', frames=6)
-    ed.click('more:view.heavy', frames=8)
+    optnav.open_heavy(ed)
     r = {}
     for _ in range(240):
         r = ed.call(cmd='opt', op='wait', top=10)

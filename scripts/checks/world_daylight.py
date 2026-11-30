@@ -79,9 +79,7 @@ try:
     check(until(lambda: saved_settings().get('daylight') is True), f'the choice is kept in the settings: {saved_settings().get("daylight")}')
     st = ed.call(cmd='status')
     check(not st.get('unsaved') and st.get('undo', 0) == 0, f'the map is not touched: unsaved {st.get("unsaved")}, undo {st.get("undo")}')
-    copy = W + '/maps/daylight.vmf'
-    ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == orig, 'the map saves byte for byte as it was')
+    check(saved_bytes(ed, 'daylight.vmf') == orig, 'the map saves byte for byte as it was')
 finally:
     ed.stop()
 
@@ -108,9 +106,7 @@ try:
     frame(ed, 'even_from_fast')
     st = ed.call(cmd='status')
     check(not st.get('unsaved') and st.get('undo', 0) == 0, 'the map is still not touched')
-    copy = W + '/maps/daylight_b.vmf'
-    ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == orig, 'the map still saves byte for byte as it was')
+    check(saved_bytes(ed, 'daylight_b.vmf') == orig, 'the map still saves byte for byte as it was')
 finally:
     ed.stop()
 done()

@@ -149,6 +149,9 @@ fn busy(world: &World) -> Option<&'static str> {
     if world.get_resource::<crate::minimap::Minimap>().is_some_and(|m| m.busy || m.queued) {
         return Some("minimap");
     }
+    if world.get_resource::<crate::brushes::HollowFlash>().is_some_and(|f| f.live()) {
+        return Some("hollow");
+    }
     if world.get_resource::<crate::brushes::Brushes>().is_some_and(|b| b.working()) {
         return Some("brushes");
     }

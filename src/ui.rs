@@ -2453,16 +2453,12 @@ fn ui_system(
             Tab::World => 2,
         };
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
-        let was = u.tab;
         if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
             u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
         }
         let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
         if let Some(r) = seg {
             theme::mark(ui.ctx(), "tab:world", r);
-        }
-        if u.tab == Tab::World && was != Tab::World && !env.game {
-            actions.push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
         }
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);

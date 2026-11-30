@@ -31,14 +31,8 @@ def shot(e, what):
 
 
 def heavy(e):
-    e.click('tool:Ещё', frames=6)
-    for _ in range(8):
-        r = e.wait_rect('more:view.heavy')
-        if r[3] < (1400 if SIZE else 850):
-            break
-        a = e.wait_rect('more:tool.light')
-        e.inp({'move': [(a[0] + a[2]) / 2, (a[1] + a[3]) / 2]}, {'wheel': -4}, frames=6)
-    e.click('more:view.heavy', frames=8)
+    import optnav
+    optnav.open_heavy(e)
     e.settle(8)
     time.sleep(1)
 

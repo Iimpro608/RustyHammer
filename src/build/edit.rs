@@ -46,6 +46,14 @@ pub struct EditSet {
     pub fence_h: Option<f64>,
     #[serde(default)]
     pub found_h: Option<f64>,
+    /// Battlement height, 0 to take them off.
+    #[serde(default)]
+    pub crenel: Option<f64>,
+    /// A tower's outer radius and number of sides (with `room`).
+    #[serde(default)]
+    pub radius: Option<f64>,
+    #[serde(default)]
+    pub sides: Option<usize>,
 }
 
 /// The card's values a part can take, to see what the user changed.
@@ -72,6 +80,11 @@ pub struct Vals {
     fence_h: f64,
     found_h: f64,
     ends: Option<[V2; 2]>,
+    crenel: f64,
+    ramp_rise: f64,
+    ramp_w: f64,
+    tower_r: f64,
+    tower_shape: usize,
 }
 
 pub fn vals(u: &BuildUi) -> Vals {
@@ -97,6 +110,11 @@ pub fn vals(u: &BuildUi) -> Vals {
         fence_h: u.fence_h,
         found_h: u.found_h,
         ends: u.ends,
+        crenel: u.crenel_now(),
+        ramp_rise: u.ramp_rise,
+        ramp_w: u.ramp_w,
+        tower_r: u.tower_r,
+        tower_shape: u.tower_shape,
     }
 }
 
@@ -127,8 +145,11 @@ fn diff(o: &Vals, n: &Vals) -> EditSet {
         pitch: f(o.pitch, n.pitch),
         over: f(o.over, n.over),
         gables: (o.gables != n.gables).then_some(n.gables),
-        width: f(o.stair_w, n.stair_w),
-        rise: f(o.rise, n.rise),
+        width: f(o.stair_w, n.stair_w).or(f(o.ramp_w, n.ramp_w)),
+        rise: f(o.rise, n.rise).or(f(o.ramp_rise, n.ramp_rise)),
+        crenel: f(o.crenel, n.crenel),
+        radius: f(o.tower_r, n.tower_r),
+        sides: (o.tower_shape != n.tower_shape).then(|| super::tower::TOWERS[n.tower_shape.min(super::tower::TOWERS.len() - 1)].2),
         fence: (o.fence_kind != n.fence_kind).then(|| super::site::FENCES[n.fence_kind.min(super::site::FENCES.len() - 1)].0.to_string()),
         fence_h: f(o.fence_h, n.fence_h),
         found_h: f(o.found_h, n.found_h),
@@ -173,6 +194,10 @@ pub struct Sel {
     pub delete: bool,
     /// Where it stands, to find it again when undo brings back the part as it was.
     pub anchor: [f64; 3],
+    /// Its group is a tower ring: the room view offers radius and sides.
+    pub tower: bool,
+    /// The card asked for a copy of its whole house.
+    pub copy: bool,
 }
 
 /// A handle being dragged.
@@ -219,6 +244,7 @@ fn anchor(p: &Part) -> [f64; 3] {
             let m = mul2(add2(f.a, f.b), 0.5);
             [m[0], m[1], f.base]
         }
+        Part::Ramp(r) => [r.a[0], r.a[1], r.z0],
     }
 }
 
@@ -231,6 +257,7 @@ fn label(p: &Part) -> &'static str {
         Part::Roof(_) => "Крыша",
         Part::Stair(_) => "Лестница",
         Part::Fence(_) => "Ограда",
+        Part::Ramp(_) => "Клин",
     }
 }
 
@@ -246,6 +273,7 @@ fn view_of(p: &Part, room: bool) -> Kind {
         Part::Roof(_) => Kind::Roof,
         Part::Stair(_) => Kind::Stairs,
         Part::Fence(_) => Kind::Fence,
+        Part::Ramp(_) => Kind::Ramp,
     }
 }
 
@@ -313,14 +341,15 @@ pub fn as_wall(world: &World, sid: u64) -> Result<Wall, String> {
         _ => z0,
     };
     let fix = |v: f64| (v * 1000.0).round() / 1000.0;
-    Ok(Wall { a: [fix(a[0]), fix(a[1])], b: [fix(b[0]), fix(b[1])], bottom: fix(z0), base, top: fix(z1), t: fix(t), mats, openings: vec![] })
+    Ok(Wall { a: [fix(a[0]), fix(a[1])], b: [fix(b[0]), fix(b[1])], bottom: fix(z0), base, top: fix(z1), t: fix(t), mats, openings: vec![], crenel: 0.0 })
 }
 
 /// Picks `ent` (or its room) and puts its values on the card.
 pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let parts = world.resource::<BuiltCache>().parts.clone();
     let f = parts.iter().find(|f| f.ent == ent).ok_or("постройки больше нет")?;
-    let room = room && f.built.group.is_some() && !matches!(f.built.part, Part::Stair(_) | Part::Fence(_));
+    let room = room && f.built.group.is_some() && !matches!(f.built.part, Part::Stair(_) | Part::Fence(_) | Part::Ramp(_));
+    let ring = f.built.group.as_deref().and_then(|g| super::tower::ring_of(&parts, g));
     let group: Vec<&Found> = match &f.built.group {
         Some(g) => parts.iter().filter(|x| x.built.group.as_ref() == Some(g)).collect(),
         None => vec![f],
@@ -336,13 +365,24 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
         (Part::Wall(w), false) => Some([w.a, w.b]),
         (Part::Stair(s), _) => Some([s.a, s.b]),
         (Part::Fence(s), _) => Some([s.a, s.b]),
+        (Part::Ramp(s), _) => Some([s.a, s.b]),
         _ => None,
     };
+    if let Some(r) = &ring {
+        u.tower_r = r.r.round();
+        if let Some(k) = super::tower::TOWERS.iter().position(|x| x.2 == r.n) {
+            u.tower_shape = k;
+        }
+    }
     match (&f.built.part, &wall) {
         (_, Some(w)) | (Part::Wall(w), None) => {
             u.height = w.top - w.base;
             u.thick = w.t;
             u.mats = w.mats.clone();
+            u.crenel = w.crenel >= 1.0;
+            if u.crenel {
+                u.crenel_h = w.crenel;
+            }
         }
         (Part::Slab(s), _) if s.kind == "found" => {
             u.stone = s.rim.clone();
@@ -378,6 +418,12 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
             u.fence_h = x.h;
             u.mats.edge = x.mat.clone();
         }
+        (Part::Ramp(x), _) => {
+            u.ramp_w = x.w;
+            u.ramp_rise = x.z1 - x.z0;
+            u.fm = x.top.clone();
+            u.mats.edge = x.side.clone();
+        }
     }
     let mut has_found = false;
     if room {
@@ -400,7 +446,9 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     }
     let under = matches!(&f.built.part, Part::Slab(s) if s.bottom != geom::NODRAW);
     let v = vals(&u);
-    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: label(&f.built.part).to_string(), group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part) });
+    let tower = ring.as_ref().is_some_and(|r| r.n != 4);
+    let what = if room && tower { "Башня".to_string() } else { label(&f.built.part).to_string() };
+    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false });
     u.egrab = None;
     u.plain = None;
     u.error = None;
@@ -438,6 +486,26 @@ pub fn edit_plan(world: &World, ent: u64, room: bool, s: &EditSet, sink: f64) ->
                 }
             }
         }
+    }
+    if room && (s.radius.is_some() || s.sides.is_some()) {
+        let g = f.built.group.as_deref().ok_or("это не башня")?;
+        let ring = super::tower::ring_of(parts, g).ok_or("радиус меняется только у башни")?;
+        let (remove, mut add) = super::tower::reshape(parts, g, s.radius.unwrap_or(ring.r), s.sides.unwrap_or(ring.n))?;
+        for b in &mut add {
+            if let Part::Wall(w) = &mut b.part {
+                if w.bottom < w.base - 0.5 {
+                    w.bottom = bottom_for(world, w.a, w.b, w.t, w.base, w.top, sink);
+                }
+            }
+        }
+        // the new wall nearest to the picked one stands in for it
+        let at = anchor(&f.built.part);
+        let near = |b: &Built| {
+            let q = anchor(&b.part);
+            len2(sub2([q[0], q[1]], [at[0], at[1]]))
+        };
+        let idx = add.iter().enumerate().filter(|(_, b)| label(&b.part) == label(&f.built.part)).min_by(|a, b| near(a.1).total_cmp(&near(b.1))).map(|x| x.0);
+        return Ok((plan(parts, &remove, add)?, idx));
     }
     let mut remove = Vec::new();
     let mut add = Vec::new();
@@ -515,6 +583,7 @@ fn rests_on(p: &Part, z: f64, poly: &[V2]) -> bool {
         Part::Wall(w) => near(w.base) && room::inside(poly, mul2(add2(w.a, w.b), 0.5)),
         Part::Stair(s) => near(s.z0) && room::inside(poly, s.a),
         Part::Fence(f) => near(f.base) && room::inside(poly, mul2(add2(f.a, f.b), 0.5)),
+        Part::Ramp(r) => near(r.z0) && room::inside(poly, r.a),
         Part::Slab(s) => s.kind != "found" && near(s.z0) && room::inside(poly, centroid(&s.poly)),
         Part::Roof(_) => false,
     }
@@ -533,6 +602,9 @@ fn apply(world: &World, p: &mut Part, s: &EditSet, room: bool, sel_top: f64, dz:
             set(&mut w.mats.out, "out");
             set(&mut w.mats.inn, "in");
             set(&mut w.mats.edge, "edge");
+            if let Some(c) = s.crenel {
+                w.crenel = c;
+            }
             if room {
                 if dz.abs() > 0.01 && (w.top - sel_top).abs() < 1.0 {
                     w.top += dz;
@@ -629,9 +701,34 @@ fn apply(world: &World, p: &mut Part, s: &EditSet, room: bool, sel_top: f64, dz:
                 if len2(sub2(b, a)) < 8.0 {
                     return Err("ограда короче 8 единиц".into());
                 }
+                // gates keep their share of the length
+                let k = len2(sub2(b, a)) / len2(sub2(fe.b, fe.a)).max(1e-6);
+                for g in &mut fe.gates {
+                    g.0 *= k;
+                }
                 (fe.a, fe.b) = (a, b);
                 if fe.bottom < fe.base - 0.5 {
                     fe.bottom = bottom_for(world, a, b, 8.0, fe.base, fe.base + fe.h, sink);
+                }
+            }
+        }
+        Part::Ramp(rp) => {
+            set(&mut rp.top, "floor");
+            set(&mut rp.side, "edge");
+            if let Some(v) = s.width {
+                rp.w = v;
+            }
+            if let Some(v) = s.rise {
+                rp.z1 = rp.z0 + v;
+            }
+            let (a, b) = ends(rp.a, rp.b);
+            if a != rp.a || b != rp.b {
+                if len2(sub2(b, a)) < 8.0 {
+                    return Err("клин короче 8 единиц".into());
+                }
+                (rp.a, rp.b) = (a, b);
+                if rp.bottom < rp.z0 - 0.5 {
+                    rp.bottom = bottom_for(world, a, b, rp.w, rp.z0, rp.z1, 8.0);
                 }
             }
         }
@@ -659,6 +756,7 @@ fn line_of(p: &Part) -> Option<(V2, V2, f64, Option<f64>)> {
         Part::Wall(w) => Some((w.a, w.b, w.base, Some(w.top))),
         Part::Stair(s) => Some((s.a, s.b, s.z0, None)),
         Part::Fence(f) => Some((f.a, f.b, f.base, None)),
+        Part::Ramp(r) => Some((r.a, r.b, r.z0, None)),
         _ => None,
     }
 }
@@ -712,6 +810,18 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
     if let Some(s) = &sel {
         if s.reload {
             let _ = select(world, s.ent, s.room);
+            return;
+        }
+        if s.copy {
+            let mut ents = super::house::house_of(&world.resource::<BuiltCache>().parts, s.ent);
+            // the picked part leads: the copy is worked out from its house
+            ents.retain(|e| *e != s.ent);
+            ents.insert(0, s.ent);
+            let mut u = world.resource_mut::<BuildUi>();
+            u.copy = Some((ents, 0));
+            u.sel = None;
+            u.ghost_key.clear();
+            super::clear_ghost(world);
             return;
         }
         if s.delete {

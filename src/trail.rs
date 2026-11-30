@@ -299,16 +299,22 @@ fn lay(world: &mut World) {
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
         let surf_v: Vec<usize> = surf.iter().copied().collect();
-        for &pi in &surf {
-            let near_v: Vec<Option<(f64, usize)>> = t.patches[pi]
-                .pos
-                .iter()
-                .map(|v| {
-                    let (d, i) = nearest(&samples, v[0], v[1]);
-                    let reach = width / 2.0 + (width / 2.0).max(64.0);
-                    (d < reach && (v[2] - goal[i]).abs() < band && !crate::sculpt::covered(&t, &surf_v, pi, *v, goal[i])).then_some((d, i))
-                })
-                .collect();
+        // decided before anything moves: a square already levelled would hide its neighbour's border
+        let nears: Vec<Vec<Option<(f64, usize)>>> = surf_v
+            .iter()
+            .map(|&pi| {
+                t.patches[pi]
+                    .pos
+                    .iter()
+                    .map(|v| {
+                        let (d, i) = nearest(&samples, v[0], v[1]);
+                        let reach = width / 2.0 + (width / 2.0).max(64.0);
+                        (d < reach && (v[2] - goal[i]).abs() < band && !crate::sculpt::covered(&t, &surf_v, pi, *v, goal[i])).then_some((d, i))
+                    })
+                    .collect()
+            })
+            .collect();
+        for (&pi, near_v) in surf_v.iter().zip(&nears) {
             if near_v.iter().all(|x| x.is_none()) {
                 continue;
             }

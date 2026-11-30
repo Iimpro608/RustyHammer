@@ -473,3 +473,10 @@ Each was reproduced first; each check fails on the code before the fix.
   and slower without limit. The reported 1544 did not reproduce on the code before this change (the castle
   lesson's stroke gave 117, four 3 s strokes over 900 × 900 gave 63); it predates the 48 cap. Check `tup.py`:
   slow 75.9, fast 75.7, the 900 × 900 walk 94, the castle stroke 219; 1.0 and 1.5.
+- B6-05 ramp notch: «Склон», «Штамп», the brushes and «Тропа» decided which vertices are hidden under another
+  floor square by square, while moving them. A square already moved stood over its neighbour's shared border,
+  that border counted as hidden and stayed put, and the seam closing left a straight trench along the border.
+  The masks are now decided for all squares before anything moves. `trp.py wide|moderate` drives both tester
+  recipes through input (stamp card by wheel and slider, ramp width on its slider): without the fix the wide one
+  is 195 units off its line at (696, -520) next to the border y = -512; with it 0.0 at 1.0 and 1.5 for both,
+  Ctrl+Z/Ctrl+Y, reopen, draft build exit 0. `tsn.py new` lays the wide recipe through the port at the end.

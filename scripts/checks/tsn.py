@@ -275,6 +275,36 @@ try:
         one_step('Заменить землю', n0)
         measure('Заменить землю')
     e.key('Escape', frames=4)
+
+    # B6-05: a wide «Склон» up a hill stamped three times; a square moved earlier used to hide its neighbour's
+    # border from the ramp, leaving a straight trench along it (trp.py drives the same recipe through input)
+    if WHERE == 'new':
+        hill, foot = off(-1100, 1100), off(-1700, 500)
+        for _ in range(3):
+            e.call(cmd='disp', op='stamp_apply', pos=list(hill), kind='hill', size=389, strength=100)
+        save(e)
+        # the ramp runs between the ground under its two clicks
+        tr1 = T.Terrain(VMF)
+        za, zb = tr1.height(*foot) or 0.0, tr1.height(*hill) or 0.0
+        rp = e.call(cmd='disp', op='ramp_apply', points=[list(foot), list(hill)], width=832)
+        save(e)
+        tr2 = T.Terrain(VMF)
+        worst, n = 0.0, 0
+        ln = math.dist(foot, hill)
+        ux, uy = (hill[0] - foot[0]) / ln, (hill[1] - foot[1]) / ln
+        for x in range(int(min(foot[0], hill[0])) - 500, int(max(foot[0], hill[0])) + 500, 16):
+            for y in range(int(min(foot[1], hill[1])) - 500, int(max(foot[1], hill[1])) + 500, 16):
+                px, py = x - foot[0], y - foot[1]
+                along, side = px * ux + py * uy, abs(px * uy - py * ux)
+                if side > 416 - 96 or along < 96 or along > ln - 96:
+                    continue
+                h = tr2.height(float(x), float(y))
+                if h is None:
+                    continue
+
+                n += 1
+                worst = max(worst, abs(h - (za + (zb - za) * along / ln)))
+        check(rp.get('steps') == 1 and n > 200 and worst < 3.0, f'B6-05: a wide ramp up a tall hill lies on its line ({n} points, worst {worst:.1f})')
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')

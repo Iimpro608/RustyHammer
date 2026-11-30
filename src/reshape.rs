@@ -644,18 +644,35 @@ pub fn point_edges(pts: &[V3]) -> Vec<(usize, usize)> {
 }
 
 /// Shapes the «Блок» tool can draw besides a plain block.
-pub const SHAPES: [(&str, &str); 4] = [("block", "Блок"), ("wedge", "Клин"), ("cylinder", "Цилиндр"), ("spike", "Пирамида")];
+pub const SHAPES: [(&str, &str); 5] = [("block", "Блок"), ("wedge", "Клин"), ("gable", "Двускатная"), ("cylinder", "Цилиндр"), ("spike", "Пирамида")];
 
-/// Corners of a shape filling the box `lo`..`hi`: a wedge rises towards +y, a cylinder of `sides` stands
-/// in the base's ellipse, a spike has its tip over the middle. Coordinates are whole units.
+/// Corners of a shape filling the box `lo`..`hi`: a wedge rises towards +y («wedge-y», «wedge+x»,
+/// «wedge-x» towards the others), a gable has its ridge over the middle along the longer side, a cylinder
+/// of `sides` stands in the base's ellipse, a spike has its tip over the middle. Coordinates are whole units.
 pub fn shape_points(shape: &str, lo: V3, hi: V3, sides: u32) -> Option<Vec<V3>> {
     let (x0, y0, z0, x1, y1, z1) = (lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
     let base = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]];
     Some(match shape {
         "block" => base.iter().flat_map(|p| [*p, [p[0], p[1], z1]]).collect(),
-        "wedge" => {
+        "wedge" | "wedge+y" | "wedge-y" | "wedge+x" | "wedge-x" => {
             let mut v = base.to_vec();
-            v.extend([[x0, y1, z1], [x1, y1, z1]]);
+            v.extend(match shape {
+                "wedge-y" => [[x0, y0, z1], [x1, y0, z1]],
+                "wedge+x" => [[x1, y0, z1], [x1, y1, z1]],
+                "wedge-x" => [[x0, y0, z1], [x0, y1, z1]],
+                _ => [[x0, y1, z1], [x1, y1, z1]],
+            });
+            v
+        }
+        "gable" => {
+            let mut v = base.to_vec();
+            if x1 - x0 >= y1 - y0 {
+                let ym = ((y0 + y1) / 2.0).round();
+                v.extend([[x0, ym, z1], [x1, ym, z1]]);
+            } else {
+                let xm = ((x0 + x1) / 2.0).round();
+                v.extend([[xm, y0, z1], [xm, y1, z1]]);
+            }
             v
         }
         "spike" => {

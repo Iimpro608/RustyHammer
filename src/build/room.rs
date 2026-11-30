@@ -86,6 +86,7 @@ pub struct RoomSpec {
     pub floor: bool,
     pub ceiling: bool,
     pub upper: bool,
+    pub crenel: f64,
 }
 
 /// Walls (with their bottoms still to be found) and slabs of a rectangular room. Sides that already
@@ -103,7 +104,7 @@ pub fn room(spec: &RoomSpec, walls: &[Wall], group: &str) -> Result<Vec<Built>, 
             Cover::Partial => return Err("сторона частично ложится на стену — поставьте угол на её конец".into()),
             Cover::Free => {}
         }
-        let w = Wall { a, b, bottom: spec.base - 16.0, base: spec.base, top: spec.top, t: spec.t, mats: spec.mats.clone(), openings: vec![] };
+        let w = Wall { a, b, bottom: spec.base - 16.0, base: spec.base, top: spec.top, t: spec.t, mats: spec.mats.clone(), openings: vec![], crenel: spec.crenel };
         out.push(Built { part: Part::Wall(w), group: Some(group.into()) });
     }
     let inner = geom::clear_corners(&geom::inset(&r, spec.t / 2.0).ok_or("комната уже толщины стен")?);
@@ -365,7 +366,7 @@ pub fn move_wall(parts: &[Found], ent: u64, by: f64) -> Result<(Vec<u64>, Vec<Bu
             continue;
         }
         match &g.built.part {
-            Part::Stair(_) | Part::Fence(_) => {}
+            Part::Stair(_) | Part::Fence(_) | Part::Ramp(_) => {}
             Part::Wall(x) => {
                 let mut y = x.clone();
                 let mut hit = false;
@@ -432,7 +433,7 @@ mod tests {
     use geom::Mats;
 
     fn w(a: V2, b: V2) -> Wall {
-        Wall { a, b, bottom: -16.0, base: 0.0, top: 128.0, t: 8.0, mats: Mats { out: "A".into(), inn: "B".into(), edge: "C".into() }, openings: vec![] }
+        Wall { a, b, bottom: -16.0, base: 0.0, top: 128.0, t: 8.0, mats: Mats { out: "A".into(), inn: "B".into(), edge: "C".into() }, openings: vec![], crenel: 0.0 }
     }
 
     #[test]
@@ -461,7 +462,7 @@ mod tests {
     #[test]
     fn room_drops_a_side_on_a_wall() {
         let ws = vec![w([0.0, 0.0], [512.0, 0.0])];
-        let spec = RoomSpec { a: [0.0, 0.0], b: [256.0, 192.0], base: 0.0, top: 128.0, t: 8.0, mats: ws[0].mats.clone(), fm: "F".into(), cm: "U".into(), floor: true, ceiling: false, upper: false };
+        let spec = RoomSpec { a: [0.0, 0.0], b: [256.0, 192.0], base: 0.0, top: 128.0, t: 8.0, mats: ws[0].mats.clone(), fm: "F".into(), cm: "U".into(), floor: true, ceiling: false, upper: false, crenel: 0.0 };
         let r = room(&spec, &ws, "r1").unwrap();
         assert_eq!(r.iter().filter(|b| matches!(b.part, Part::Wall(_))).count(), 3);
         let spec2 = RoomSpec { a: [384.0, 0.0], b: [640.0, 192.0], ..spec };
@@ -470,7 +471,7 @@ mod tests {
 
     #[test]
     fn moving_a_room_wall_stretches_its_neighbours() {
-        let spec = RoomSpec { a: [0.0, 0.0], b: [256.0, 192.0], base: 0.0, top: 128.0, t: 8.0, mats: w([0.0, 0.0], [1.0, 0.0]).mats, fm: "F".into(), cm: "U".into(), floor: true, ceiling: true, upper: false };
+        let spec = RoomSpec { a: [0.0, 0.0], b: [256.0, 192.0], base: 0.0, top: 128.0, t: 8.0, mats: w([0.0, 0.0], [1.0, 0.0]).mats, fm: "F".into(), cm: "U".into(), floor: true, ceiling: true, upper: false, crenel: 0.0 };
         let parts: Vec<Found> = room(&spec, &[], "r1").unwrap().into_iter().enumerate().map(|(i, b)| Found { ent: i as u64 + 1, solids: vec![], built: b }).collect();
         // ent 2 is the east wall (256,0)->(256,192); its left normal points west, into the room
         let (rm, add) = move_wall(&parts, 2, -64.0).unwrap();

@@ -48,7 +48,7 @@ fn cross3(a: V3, b: V3) -> V3 {
 fn dot3(a: V3, b: V3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn unit3(a: V3) -> V3 {
+pub fn unit3(a: V3) -> V3 {
     let l = dot3(a, a).sqrt();
     if l < 1e-12 { a } else { [a[0] / l, a[1] / l, a[2] / l] }
 }
@@ -106,7 +106,13 @@ pub struct Wall {
     pub t: f64,
     pub mats: Mats,
     pub openings: Vec<Opening>,
+    /// Battlements: merlon height above the top (the walkway), 0 for none.
+    pub crenel: f64,
 }
+
+/// Merlons along a battlement: width and the gap between them.
+pub const MERLON_W: f64 = 24.0;
+pub const CRENEL_GAP: f64 = 16.0;
 
 impl Wall {
     pub fn dir(&self) -> V2 {
@@ -417,7 +423,7 @@ pub fn face_axes(n: V3) -> (V3, V3) {
 }
 
 /// Three points in the plane winding so that the plane faces `n` (Source: (p2-p0)×(p1-p0) is out).
-fn oriented(p: [V3; 3], n: V3) -> [V3; 3] {
+pub fn oriented(p: [V3; 3], n: V3) -> [V3; 3] {
     let c = cross3(sub3(p[2], p[0]), sub3(p[1], p[0]));
     if dot3(c, n) >= 0.0 { p } else { [p[0], p[2], p[1]] }
 }
@@ -646,8 +652,52 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
         from = Some((o.u1(), true));
     }
     out.push(Piece { poly: span(from, None), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
+    if w.crenel >= 1.0 {
+        out.extend(merlons(w, cuts, &foot, hi.c));
+    }
     out.retain(|p| p.poly.len() >= 3 && area(&p.poly) > 0.5);
     Ok(out)
+}
+
+/// Merlons standing on the wall top along its outer face: the full thickness on a thin wall, an outer
+/// parapet on a thick one so the top stays a walkway. They stand RECESS back from the faces and from
+/// the joints with other walls, so none of their corners lands on an edge of the wall's top face.
+fn merlons(w: &Wall, cuts: &[EndCut; 2], foot: &[(V2, Lab)], z0: f64) -> Vec<Piece> {
+    let (d, n, h) = (w.dir(), w.normal(), w.t / 2.0);
+    let full = w.t <= 20.0;
+    let depth = if full { w.t } else { (w.t * 0.35).clamp(8.0, 16.0) };
+    let mut strip = clip_poly(foot, add2(w.a, mul2(n, -(h - RECESS))), mul2(n, -1.0), Lab::Outer);
+    strip = if full {
+        clip_poly(&strip, add2(w.a, mul2(n, h - RECESS)), n, Lab::Inner)
+    } else {
+        clip_poly(&strip, add2(w.a, mul2(n, depth - h)), n, Lab::Cut { reveal: true })
+    };
+    for c in cuts.iter().filter(|c| c.contact) {
+        strip = clip_poly(&strip, sub2(c.q, mul2(c.m, RECESS)), c.m, Lab::End { contact: false });
+    }
+    if strip.len() < 3 {
+        return Vec::new();
+    }
+    let us: Vec<f64> = strip.iter().map(|(p, _)| dot2(sub2(*p, w.a), d)).collect();
+    let (umin, umax) = (us.iter().copied().fold(f64::MAX, f64::min), us.iter().copied().fold(f64::MIN, f64::max));
+    let l = umax - umin;
+    let k = (((l + CRENEL_GAP) / (MERLON_W + CRENEL_GAP)).round() as usize).max(1);
+    let mw = (l - (k - 1) as f64 * CRENEL_GAP) / k as f64;
+    let at = |u: f64| add2(w.a, mul2(d, u));
+    let (lo, hi) = (ZPlane::flat(z0), ZPlane::flat(z0 + w.crenel));
+    (0..k)
+        .map(|i| {
+            let u0 = umin + i as f64 * (mw + CRENEL_GAP);
+            let mut p = strip.clone();
+            if i > 0 {
+                p = clip_poly(&p, at(u0), mul2(d, -1.0), Lab::Cut { reveal: true });
+            }
+            if i + 1 < k {
+                p = clip_poly(&p, at(u0 + mw), d, Lab::Cut { reveal: true });
+            }
+            Piece { poly: p, lo, hi, lo_mat: NODRAW.into(), hi_mat: w.mats.edge.clone() }
+        })
+        .collect()
 }
 
 /// Sills, lintels and arch wedges stand this far back from the piers' faces and top. A corner of theirs
@@ -841,7 +891,34 @@ mod tests {
     }
 
     fn wall(a: V2, b: V2) -> Wall {
-        Wall { a, b, bottom: -16.0, base: 0.0, top: 128.0, t: 8.0, mats: mats(), openings: vec![] }
+        Wall { a, b, bottom: -16.0, base: 0.0, top: 128.0, t: 8.0, mats: mats(), openings: vec![], crenel: 0.0 }
+    }
+
+    #[test]
+    fn battlements_stand_on_the_top() {
+        for t in [12.0, 48.0] {
+            let ws = vec![
+                Wall { t, crenel: 24.0, ..wall([0.0, 0.0], [200.0, 0.0]) },
+                Wall { t, crenel: 24.0, ..wall([200.0, 0.0], [200.0, 160.0]) },
+            ];
+            let cuts = joints(&ws);
+            let p = wall_pieces(&ws[0], &cuts[0]).unwrap();
+            let m: Vec<&Piece> = p.iter().filter(|x| x.lo.c >= 128.0 - 1e-9).collect();
+            assert_eq!(m.len(), 6, "merlons on 200 units at t={t}");
+            for x in &m {
+                assert!((x.hi.c - 152.0).abs() < 1e-9);
+                for (q, _) in &x.poly {
+                    // on the outer side, inside the faces by RECESS
+                    let off = q[1];
+                    assert!(off <= -RECESS + 1e-9 || t <= 20.0, "{off}");
+                    assert!(off >= -t / 2.0 + RECESS - 1e-9);
+                }
+            }
+            let sides = wall_sides(&ws[0], &cuts[0], 0.0).unwrap();
+            for s in &sides {
+                corners(s);
+            }
+        }
     }
 
     /// Corners of a brush from its sides, through the editor's own face builder.

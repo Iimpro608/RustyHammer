@@ -1,5 +1,10 @@
 # Branch light: status on 2026-11-30
 
+## Open
+- light_matrix random11_0 (baked, trees hidden) gave a 5.10 difference once with 0% of pixels over 24,
+  0.00 on a rerun (wf-world, 2026-11-30). Likely a frame taken before the baked view redrew after the hide;
+  check what the matrix waits on before the shot.
+
 ## Plants on a new map (ad4bd92)
 A set takes the map's models, else this install's catalogue by kind tag (project folder, then the pack with
 most fitting models, topped up from the next), else `stock.rs` (wf-assets). The card says where the models
@@ -24,7 +29,27 @@ mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued fur
 - Places with 3 shadowed lamps (auto-cut 12 -> 3): 45–56 fps, p50 18–21 ms; same places «без теней» 195–223 fps.
 - GPU main opaque pass 0.2–2.75 ms; shadow passes are not in Bevy's GPU timings. CPU summed over cores
   goes 9–10 -> 28–35 ms per frame: the cost looks CPU-side, per shadow view (6 per lamp). Not proven: a
-  `--features trace` profile build was stopped by the pause. Next: profile, then cache static lamp shadow maps.
+  `--features trace` profile build was stopped by the pause.
+- Profile 2026-11-30 (trace build, wood_3 q3, 12 shadowed lamps before the cut = 72 cube faces, window
+  visible; script lit2/trace_sum.py over the last 6 s, 5 frames). Per frame: render world ~110 ms, main
+  world ~10 ms (egui 1.5). Core3d runs ~74 times a frame (one per view) at ~0.85 ms each. Biggest parts:
+  Bevy's per-view GPU-preprocess setup (unpack_bins 11.6, shadow pass 6.1, build_indirect 4.2,
+  early_gpu_preprocess 3.4, clear_indirect 2.2 ms), write_binned_instance_buffers for the light views 14 ms,
+  queue_submit ~16 ms. All of it scales with the number of shadow views, not with our code; the GPU
+  itself is idle (main pass ~1 ms). Trace overhead inflates absolute numbers ~3x.
+- Lamps outside the view frustum + reach already get no shadow (`shadow_lights`). Experiment: every model
+  part as NotShadowCaster (env switch, not kept) gave 54/35/50 -> 47/66/54 fps at wood_3/camp_b_fire/
+  hamlet_street, inside the run-to-run noise: the cost is the fixed per-view overhead, not the props.
+  What is left: static cube maps rendered once and reused (not in Bevy 0.19, our own render-graph node),
+  or fewer faces per lamp.
+- Shadowed lamps forced (no trace, window visible), fps at camp_b_fire / hamlet_street / wood_3:
+  0 lamps 86/98/164, 1 lamp 63/80/73, 2 lamps 52/82/61, 4 lamps 35/–/54. Nearest-N with a fade cannot
+  bring «Высоко» to 60: only one shadowed lamp does. «Высоко» stays as it is (35–54 fps).
+- Proposal for the owner (not started): cache lamp shadow cubes. A lamp's six faces are drawn once and
+  redrawn only when the lamp or the geometry within its reach changes (an edit, a placed prop). Expected:
+  the frame with N shadowed lamps costs about the 0-lamp frame (86–164 fps here) while nothing moves; an
+  edit near a lamp costs one slow frame. Work: our own render-graph node and shadow-map storage next to
+  Bevy's, 1–2 days, plus checks that edits refresh the right cube.
 # Branch light: status on 2026-11-29 (evening)
 
 `light` is merged into `main` (d314892); this branch continues from `main`.

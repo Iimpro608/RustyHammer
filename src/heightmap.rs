@@ -240,6 +240,8 @@ pub fn solids(doc: &mut crate::doc::Doc, a: &Area, p: &Plan, g: &[f64]) -> Resul
     let step = TILE / (1u32 << p.power) as f64;
     let mut out: Vec<(u64, Option<String>, SolidOwner)> = a.tiles.iter().map(|id| (*id, None, SolidOwner::World)).collect();
     let (tx, ty) = a.across();
+    // the blend the ground shows (grass is the second texture of its material) stays on the new squares
+    let alpha = a.tiles.first().and_then(|id| doc.solid(*id)).and_then(crate::disp_make::main_alpha).unwrap_or(0.0);
     for ti in 0..tx {
         for tj in 0..ty {
             let x0 = a.lo[0] + ti as f64 * TILE;
@@ -261,7 +263,8 @@ pub fn solids(doc: &mut crate::doc::Doc, a: &Area, p: &Plan, g: &[f64]) -> Resul
                 })
                 .collect();
             let rows: Vec<Vec<f64>> = dist.chunks(n).map(|r| r.to_vec()).collect();
-            out.push((sid, Some(crate::disp_make::with_disp_rows(&t, 0, p.power, Some(&rows))?), SolidOwner::World));
+            let d = crate::disp_make::with_disp_rows(&t, 0, p.power, Some(&rows))?;
+            out.push((sid, Some(if alpha != 0.0 { crate::disp_make::set_alphas(&d, alpha) } else { d }), SolidOwner::World));
         }
     }
     Ok(out)

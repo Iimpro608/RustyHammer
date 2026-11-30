@@ -2,13 +2,17 @@
 under scratchpad/sbnew, driven through the control port and real input events, stopped by its own PID."""
 import glob, json, os, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = SB + '/sbnew'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
 BUILT = SB + '/newtarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfnew.exe'
-PORTS = range(27940, 27960)
+# each agent keeps to its own range: WF_CHECK_PORTS=27980-27999
+_lo, _hi = (int(x) for x in os.environ.get('WF_CHECK_PORTS', '27940-27959').split('-'))
+PORTS = range(_lo, _hi + 1)
 
 
 def env(extra=None):
@@ -18,8 +22,11 @@ def env(extra=None):
         'WF_OWNER_EDITS': W + '/owner_edits.json', 'WF_SETTINGS': W + '/settings.json', 'WF_PREFS': W + '/prefs.json',
         'LOCALAPPDATA': W + '/lad', 'WF_MAPS_DIR': MAPS, 'PYTHONIOENCODING': 'utf-8',
     })
-    if extra:
-        e.update(extra)
+    for k, v in (extra or {}).items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
     return e
 
 
@@ -39,7 +46,7 @@ def free_port():
             continue
         finally:
             s.close()
-    raise RuntimeError('no free port in 27940-27959')
+    raise RuntimeError(f'no free port in {PORTS.start}-{PORTS.stop - 1}')
 
 
 def log_text():
@@ -52,7 +59,6 @@ def log_text():
 class Ed:
     def __init__(self, tag, extra_env=None, args=('--start',), scale=None, size=None):
         self.tag = tag
-        self.port = free_port()
         if scale is not None:
             s = {}
             p = W + '/settings.json'
@@ -63,30 +69,17 @@ class Ed:
         ex = dict(extra_env or {})
         if size:
             ex['WF_WINDOW'] = size
-        mark = len(log_text())
-        log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
-                                     creationflags=0x4000)
+        err = f'{W}/{tag}.err'
+
+        def spawn(port):
+            log = open(f'{W}/{tag}.log', 'w'), open(err, 'w')
+            return subprocess.Popen([EXE, '--control', str(port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
+                                    creationflags=0x4000)
+
+        self.proc, self.port = ownport.launch(spawn, free_port, err)
         self.n = 0
-        t0 = time.time()
-        while True:
-            try:
-                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
-                break
-            except OSError:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f'editor exited {self.proc.returncode}')
-                if time.time() - t0 > 120:
-                    raise RuntimeError('no control port')
-                time.sleep(0.3)
+        self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
         self.f = self.sock.makefile('rwb')
-        # the port answers only if this process holds it: its own log says so
-        for _ in range(40):
-            if f'127.0.0.1:{self.port}' in log_text()[mark:]:
-                break
-            time.sleep(0.25)
-        else:
-            raise RuntimeError(f'port {self.port}: not in this editor log')
         print(f'[{tag}] pid {self.proc.pid} port {self.port}', flush=True)
         self.zoom = scale or 1.0
 
@@ -171,6 +164,21 @@ class Ed:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(60)
+
+
+def ground_alphas(path):
+    """{material: set of blend alphas} over the displacement sides of a saved VMF."""
+    import re
+    out = {}
+    t = open(path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+    for block in t.split('\t\tside\n')[1:]:
+        if 'dispinfo' not in block:
+            continue
+        mat = re.search(r'"material" "([^"]+)"', block).group(1).upper()
+        al = re.search(r'alphas\s*\{(.*?)\}', block, re.S)
+        if al:
+            out.setdefault(mat, set()).update(round(float(v)) for row in re.findall(r'"row\d+" "([^"]*)"', al.group(1)) for v in row.split())
+    return out
 
 
 FAILS = []

@@ -5,6 +5,7 @@ usage: h4_roof.py [scale]; leaves maps/h4_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
 sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h4_' + scale.replace('.', '')
@@ -135,6 +136,7 @@ try:
     check('уже есть крыша' in (info()['error'] or ''), f'the near room is now taken, not the one behind: {info()["error"]}')
 
     before = sorted((r['shape'], str(r['poly'])) for r in roofs())
+    stands(ed, check, 'before saving')
     ctrl('s')
     time.sleep(1)
     ed.stop()

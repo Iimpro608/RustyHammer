@@ -148,7 +148,7 @@ pub fn title(e: &Ent, display: impl Fn(&str) -> Option<String>) -> (String, Stri
     } else if c == "ambient_generic" {
         e.get("message").map(short).unwrap_or_default()
     } else if c.starts_with("env_soundscape") {
-        e.get("soundscape").unwrap_or("").to_string()
+        crate::zones::title(e.get("soundscape").unwrap_or(""))
     } else if c == "env_sprite" || c == "env_glow" {
         e.get("model").map(short).unwrap_or_default()
     } else {

@@ -112,6 +112,10 @@ try:
     tiles = {k: ed.rect(f'foliage:preset:{k}') for k in ('forest', 'edge', 'bushes', 'rocks', 'wet')}
     check(all(tiles.values()), 'five set tiles')
     check(not ed.rect('foliage:find'), 'no set needs «Выбрать в каталоге» (none grey)')
+    hint, card = ed.rect('foliage:pick_hint'), ed.rect('foliage:card')
+    check(hint and card and hint[1] >= max(r[3] for r in tiles.values()) and hint[3] <= card[3] + 1 and hint[2] <= card[2] + 1,
+          f'the «choose a set» hint {hint} sits under the tiles, wrapped, inside the visible card {card}')
+    print(ed.shot('card_hint'))
     ed.click('foliage:preset:forest', frames=4)
     check(st()['foliage']['brush']['models'] == forest['models'], 'a click on «Лес» puts its models in the brush')
     print(ed.shot('card'))

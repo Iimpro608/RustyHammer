@@ -69,6 +69,9 @@ It needs an independent review first; the report goes to `tools/map-editor/CODEX
   (base hl2/garrysmod; the Widows Field set only for `*widowsfield*`), plus `info` builds `card` separately. Also h7_exact.
   Checks: h2, h_plinth, h4 + vbsp, h7_exact.
 - (in batch 5) ux 81f103c (on top of a55f272): «Обучение» opened from «Как пользоваться» and from «С чего начать»; long titles wrap.
+- world 18ae88f (on top of 4c061b9, which is in integration): 976c906 («Мир» as the third right-panel tab, sky fog, moon disc,
+  colour table picker) and beaa1a8 («Звуки места»: soundscape zones in 3D and the top view, with an additive listen.rs API).
+  env.rs: keep both moon_short and the world fields. Checks: world_panel, world_sounds, ux_groups.
 - main: wf-rust's next merge hash was not delivered.
 
 ## Rig notes (scratchpad/sbmerge)

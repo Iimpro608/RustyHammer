@@ -1083,15 +1083,15 @@ pub fn replace_terrain(world: &mut World, parts: Vec<(String, Vec<[Vec3; 3]>)>) 
 }
 
 fn refresh_boxes(world: &mut World) {
-    let v: Vec<([f32; 3], [f32; 3])> = {
+    let (v, ids): (Vec<([f32; 3], [f32; 3])>, Vec<u64>) = {
         let b = world.resource::<Brushes>();
         b.info
             .iter()
             .filter(|(id, i)| !i.geo.disp && !i.geo.tools && !b.hidden.contains(id) && i.geo.lo != i.geo.hi)
-            .map(|(_, i)| ([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32], [i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]))
-            .collect()
+            .map(|(id, i)| (([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32], [i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]), *id))
+            .unzip()
     };
-    world.insert_resource(crate::work::BrushBoxes(v));
+    world.insert_resource(crate::work::BrushBoxes(v, ids));
 }
 
 // ------------------------------------------------------------------------------------------ frame
@@ -1106,6 +1106,9 @@ fn update(world: &mut World) {
     };
     if world.resource::<Brushes>().off != off {
         world.resource_mut::<Brushes>().off = off;
+    }
+    if world.get_resource::<crate::work::BrushBoxes>().is_none_or(|b| b.1.is_empty()) && !world.resource::<Brushes>().info.is_empty() {
+        refresh_boxes(world);
     }
     // a point entity picked elsewhere ends the brush selection
     if !world.resource::<Selection>().ids.is_empty() && !world.resource::<BrushSel>().ids.is_empty() {

@@ -21,7 +21,7 @@ use crate::ui::theme;
 pub const MODES: [(&str, &str, &str); 3] = [
     ("draft", "Черновик", "Быстрый свет без HDR и мягких теней, видимость по-быстрому. Проверить, как всё стоит и выглядит."),
     ("area", "Область", "Только кусок карты вокруг камеры или выбранного, запечатанный небом. Быстрый взгляд на одно место."),
-    ("full", "Полная", "Как раньше: полный расчёт видимости и света. Перед выкладкой."),
+    ("full", "Полная", "Полный расчёт видимости и света — дольше всех, зато как в готовой карте. Перед выкладкой."),
 ];
 
 fn mode_label(m: &str) -> &'static str {
@@ -122,11 +122,13 @@ pub struct BuildUi {
     pub copied: Option<Instant>,
     /// The open map is not the working copy: built by plainbuild, without area and install.
     pub plain: bool,
+    /// Why the last «Собрать» of the open dialog did not start.
+    pub refused: Option<String>,
 }
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None }
     }
 }
 
@@ -188,7 +190,7 @@ fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
     }
     job.launched = Some(match launch_game(&gmod, &map) {
         Ok(how) => how,
-        Err(e) => format!("не вышло открыть игру: {e}"),
+        Err(e) => format!("не вышло открыть игру ({e}). Запустите Garry's Mod сами и введите в консоли: map {map}"),
     });
 }
 
@@ -559,7 +561,16 @@ pub fn action(world: &mut World, req: CompileReq) -> Result<Value, String> {
     }
     match req.op.as_str() {
         "plan" => plan(world),
-        "start" | "" => start(world, req),
+        "start" | "" => {
+            let r = start(world, req);
+            // a refusal while the dialog is open is said in the dialog, beside «Собрать»
+            let mut b = world.resource_mut::<BuildUi>();
+            b.refused = match (&r, b.dialog) {
+                (Err(e), true) => Some(crate::log::ru_ui(e)),
+                _ => None,
+            };
+            r
+        }
         "status" => Ok(status_json(world.resource::<BuildUi>())),
         "cancel" => {
             let mut b = world.resource_mut::<BuildUi>();
@@ -596,6 +607,9 @@ fn secs(s: f64) -> String {
 }
 
 fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>, ed: Option<Res<Editor>>, sel: Res<Selection>) -> Result {
+    if !b.dialog && b.refused.is_some() {
+        b.refused = None;
+    }
     if !b.dialog && !b.show_job {
         return Ok(());
     }
@@ -623,6 +637,8 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
         for (id, label, about) in MODES {
             let est = match &plan {
+                // before the map's first build the time is only a guess by its size, and often far off
+                Some(Ok(p)) if p.get(id).and_then(|m| m.get("measured")).and_then(|x| x.as_bool()) == Some(false) => Some("первая сборка, время уточнится".into()),
                 Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
                 Some(Err(_)) => None,
                 None => Some("считаю…".into()),
@@ -712,8 +728,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                         let r = ui.checkbox(&mut b.launch, "Открыть в игре");
                         theme::mark(ui.ctx(), "build:launch", r.rect);
                     });
-                    ui.label(egui::RichText::new("не проверено в игре").size(12.0).color(theme::WARN))
-                        .on_hover_text("Перенос в игру и запуск карты, сделанной в редакторе, пока не опробованы. Без галочек карта остаётся только в папке сборки.");
+                    ui.label(theme::faint("запустит Garry's Mod с этой картой")).on_hover_text("Без галочек карта остаётся только в папке сборки.");
                 });
             });
             if !b.install {
@@ -755,6 +770,18 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             }
             ui.label(theme::faint("Игровой сервер не трогается."));
         });
+        if let Some(why) = &b.refused {
+            let r = ui.add(egui::Label::new(egui::RichText::new(format!("Сборка не началась: {why}")).size(13.5).color(theme::ERROR)).wrap());
+            theme::mark(ui.ctx(), "build:refused", r.rect);
+            if b.plain {
+                let r = ui.button("Настройки сборки…");
+                theme::mark(ui.ctx(), "build:settings", r.rect);
+                if r.clicked() {
+                    crate::ui::buildset::open();
+                    close_for_settings = true;
+                }
+            }
+        }
     });
     if go {
         let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch && b.install, "gentle": b.gentle});
@@ -762,7 +789,13 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             v["around"] = json!(if b.around_selection { "selection" } else { "camera" });
             v["radius"] = json!(b.radius);
         }
-        push(actions, v);
+        // a refusal is said in the dialog itself, not again in the status line
+        if let Ok(a) = serde_json::from_value::<Action>(v) {
+            actions.push_quiet(a);
+        }
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.egui_wants_keyboard_input() {
+        open = false;
     }
     if !open || close_for_settings {
         b.dialog = false;
@@ -976,6 +1009,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             }
         });
     });
+    // a finished build's window goes with Esc like the other windows; a running one stays, Esc does not cancel
+    if !running && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
     drop(st);
     if let Some(c) = copy {
         ctx.copy_text(c);

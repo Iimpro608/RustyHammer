@@ -396,6 +396,9 @@ pub struct Stroke {
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
     /// stroke so a face swapped to another blend is not swapped again.
     paint_to: HashMap<usize, Option<f64>>,
+    /// The button went down in the view and is still held: the stroke begins as soon as the brush is on the ground,
+    /// so a press just off its edge is not lost.
+    armed: bool,
 }
 
 /// Raise and lower while the brush moves: one pass over a spot lifts it by this much per point of strength, at any
@@ -432,14 +435,26 @@ fn behind_brush(world: &World, r: Ray3d, d: f32) -> bool {
 
 /// The brush follows the cursor over the terrain; holding the left button applies it.
 pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: bool, just_pressed: bool) {
-    let hit = match (ray, over_ui) {
-        (Some(r), false) => world
-            .get_resource::<Terrain>()
-            .and_then(|t| t.pick(r.origin, *r.direction))
-            .filter(|&(_, d)| !behind_brush(world, r, d))
-            .map(|(i, d)| (i, to_source(r.origin + *r.direction * d))),
+    let raw = match (ray, over_ui) {
+        (Some(r), false) => world.get_resource::<Terrain>().and_then(|t| t.pick(r.origin, *r.direction)).map(|h| (r, h)),
         _ => None,
     };
+    let hidden = raw.is_some_and(|(r, (_, d))| behind_brush(world, r, d));
+    let hit = raw.filter(|_| !hidden).map(|(r, (i, d))| (i, to_source(r.origin + *r.direction * d)));
+    {
+        let mut st = world.resource_mut::<Stroke>();
+        if just_pressed && !over_ui {
+            st.armed = true;
+        }
+        if !pressed {
+            st.armed = false;
+        }
+    }
+    // held in the view with nothing to work under the cursor: said by the cursor for as long as it lasts
+    if world.resource::<Stroke>().armed && hit.is_none() && world.resource::<Stroke>().id.is_none() {
+        let why = if hidden { "Земля здесь закрыта блоком — кисть берёт только видимую землю" } else { "Здесь нет земли: кисть лепит только рельеф (displacement)" };
+        world.resource_mut::<UiState>().terrain.wheel_said = Some((why.into(), Instant::now()));
+    }
     let at = hit.map(|(_, p)| [p[0] as f64, p[1] as f64, p[2] as f64]);
     {
         let mut st = world.resource_mut::<Stroke>();
@@ -477,7 +492,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         return;
     }
     if !active {
-        if !(just_pressed && !over_ui) {
+        if !(just_pressed && !over_ui) && !(pressed && world.resource::<Stroke>().armed) {
             return;
         }
         let Some(c) = at else { return };
@@ -486,10 +501,12 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
             if let Some(i) = under {
                 eyedrop(world, i, c);
             }
+            world.resource_mut::<Stroke>().armed = false;
             return;
         }
         let levels = matches!(world.resource::<UiState>().terrain.brush, Brush::Flatten | Brush::Plateau);
         if levels && (alt || world.resource::<UiState>().terrain.level_pick) {
+            world.resource_mut::<Stroke>().armed = false;
             let mut u = world.resource_mut::<UiState>();
             u.terrain.level_z = Some((c[2] * 10.0).round() / 10.0);
             u.terrain.level_pick = false;

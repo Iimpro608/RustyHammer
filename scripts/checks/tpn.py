@@ -10,7 +10,7 @@ import math, os, re, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from terlib import *  # noqa: F401,F403
 import terrain_h as T
-from PIL import Image
+from PIL import Image, ImageStat
 
 scale = float(os.environ.get('TER_SCALE') or 1)
 GROUNDS = sys.argv[1:] or ['grass', 'dirt', 'mud', 'sand', 'rock', 'snow']
@@ -58,9 +58,10 @@ def save(e):
 
 
 def blends(path):
-    """[(x, y, material, alpha)] of every ground vertex."""
+    """{(square corner, x, y): (x, y, material, alpha)} of every ground vertex; a square taken to a finer power
+    keeps its old vertices, so the keys of the file before a path are all there after it."""
     text = open(path, encoding='utf-8').read()
-    out = []
+    out = {}
     for m in re.finditer(r'\n(\t+)side\n\1\{\n(.*?)\n\1\}\n', text, re.S):
         s = m.group(2)
         if 'dispinfo' not in s:
@@ -72,7 +73,7 @@ def blends(path):
         for r in range(p.n):
             for c in range(p.n):
                 x, y, _ = p.pos[r][c]
-                out.append((round(x, 1), round(y, 1), mat, al[k] if k < len(al) else 0.0))
+                out[((p.x0, p.y0), round(x, 1), round(y, 1))] = (round(x, 1), round(y, 1), mat, al[k] if k < len(al) else 0.0)
                 k += 1
     return out
 
@@ -130,6 +131,9 @@ def run(ground):
                     cy + (-m[1][0] * (p[0] - a0[0]) + m[0][0] * (p[1] - a0[1])) / det]
 
         pts = [(-600.0, -200.0), (0.0, 60.0), (600.0, 180.0)]
+        e.inp({'move': [v[0] + 6, v[1] + 6]}, frames=3)
+        e.settle(12)
+        shot0 = e.shot('top_before')
         n0 = e.call(cmd='status').get('undo', 0)
         for p in pts:
             e.inp({'move': scr(p)}, {'sleep': 150}, {'click': 'left'}, {'sleep': 120}, frames=6)
@@ -144,7 +148,7 @@ def run(ground):
               f'{ground}: one undo step «Тропа» when it changed something, none otherwise')
         rep = e.call(cmd='disp', op='path') or {}
         note = rep.get('note') or tt(e).get('note')
-        print(f'   {ground}: moved {rep.get("moved")}, painted {rep.get("painted")}')
+        print(f'   {ground}: moved {rep.get("moved")}, painted {rep.get("painted")}, squares made finer {rep.get("refined")}')
         e.inp({'move': [v[0] + 6, v[1] + 6]}, frames=3)
         e.settle(12)
         shot = e.shot('top')
@@ -155,8 +159,10 @@ def run(ground):
         # the laid curve passes through the points; distances to the polyline are close enough well inside/outside
         def d(x, y):
             return min(seg_dist((x, y), pts[i], pts[i + 1]) for i in range(len(pts) - 1))
-        inner = [(b, a) for b, a in zip(before, after) if d(b[0], b[1]) < WIDTH / 2 - 40 and -500 < b[0] < 500]
-        outer = [(b, a) for b, a in zip(before, after) if d(b[0], b[1]) > WIDTH / 2 + 120]
+        both = [(b, after[k]) for k, b in before.items() if k in after]
+        check(len(both) == len(before), f'{ground}: every vertex of the file before is still there ({len(both)} of {len(before)})')
+        inner = [(b, a) for b, a in both if d(b[0], b[1]) < WIDTH / 2 - 40 and -500 < b[0] < 500]
+        outer = [(b, a) for b, a in both if d(b[0], b[1]) > WIDTH / 2 + 120]
         pairs = {m.upper(): (x, y) for m, x, y in e.call(cmd='disp', op='palette')['pairs']}
 
         def look(mat, al):
@@ -202,6 +208,27 @@ def run(ground):
                 off = mean(scr((c[0] + nx * 280 * s, c[1] + ny * 280 * s)))
                 diffs.append(math.dist(on, off))
         seen = min(diffs)
+
+        # beside the path, inside the very squares it crossed: the ground must look as before, in colour and in grain
+        img0 = Image.open(shot0).convert('RGB')
+
+        def patch(im, sp):
+            k = im.size[0] / e.window()[0]
+            x, y, r = int(sp[0] * k), int(sp[1] * k), int(14 * k)
+            st = ImageStat.Stat(im.crop((x - r, y - r, x + r, y + r)))
+            return st.mean, st.stddev
+        worst = (0.0, 0.0)
+        for t in (0.3, 0.5, 0.7):
+            a, b = (pts[0], pts[1]) if t < 0.5 else (pts[1], pts[2])
+            u = (t if t < 0.5 else t - 0.5) * 2
+            c = (a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u)
+            nx, ny = -(b[1] - a[1]), b[0] - a[0]
+            ln = math.hypot(nx, ny)
+            for s in (1, -1):
+                q = scr((c[0] + nx / ln * 240 * s, c[1] + ny / ln * 240 * s))
+                (m0, s0), (m1, s1) = patch(img0, q), patch(img, q)
+                worst = (max(worst[0], math.dist(m0, m1)), max(worst[1], max(abs(x - y) for x, y in zip(s0, s1))))
+        check(worst[0] < 10 and worst[1] < 6, f'{ground}: beside the path the squares it crossed look as before (colour {worst[0]:.1f}, grain {worst[1]:.1f})')
         if can_paint:
             check(seen > SEEN, f'{ground}: the path shows on the ground (colour difference {seen:.0f}, need {SEEN:.0f})')
         else:

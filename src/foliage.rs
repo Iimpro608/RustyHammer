@@ -109,15 +109,15 @@ const HUGE: &[&str] = &["cliff", "mountain", "wall"];
 /// Lower-detail copies and grave or building stones a kind tag can still call a tree or a rock.
 const NOT_PLANT: &[&str] = &["_lod", "-lod", "lod1", "lod2", "grave", "tomb", "brick", "statue", "touchplate", "hang"];
 
-/// Models of this install's catalogue for a set the map has nothing for: the project's own folder first, then
-/// the installed pack with most fitting models (all from one pack, so a set keeps one look); the game's
-/// standard models come later, from `stock`. Returns the models and the pack's title.
+/// Models of the project's own folder for a set the map has nothing for; the game's standard models come
+/// later, from `stock`. Only these two reach every player: the build packs the project's files into the
+/// map, and a model of another pack or a subscription is dropped by vbsp or missing in the game. Returns the
+/// models and the pack's title.
 fn from_catalogue(c: &crate::catalog::Catalog, w: &Want) -> (Vec<String>, String) {
     let fits: Vec<&crate::catalog::Item> = c
         .items
         .iter()
-        // workshop models stay out: a map would need every player to have the same subscriptions
-        .filter(|i| i.static_prop && !i.banned && i.pack != crate::stock::PACK && i.pack != crate::catalog::ADDON_PACK && natural(&i.path) && !has(&i.path, NOT_PLANT) && (w.fits)(&i.path) && !(w.skip)(&i.path))
+        .filter(|i| i.static_prop && !i.banned && i.pack == crate::catalog::OWN_PACK && natural(&i.path) && !has(&i.path, NOT_PLANT) && (w.fits)(&i.path) && !(w.skip)(&i.path))
         .filter(|i| {
             let d = (0..3).map(|k| i.hi[k] - i.lo[k]).fold(0.0f32, f32::max);
             d <= 0.0 || (w.size[0]..=w.size[1]).contains(&d)

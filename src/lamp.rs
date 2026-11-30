@@ -89,16 +89,33 @@ impl Lamp {
 
     /// Where the light goes for a click at Bevy point `p` on a surface with normal `n`.
     pub fn origin(&self, p: Vec3, n: Vec3) -> Vec3 {
+        self.fit(p, n, None)
+    }
+
+    /// [`origin`](Self::origin) under a ceiling `up` units over the click: a lamp lifted into the ceiling or
+    /// the roof would be dark in the game, so it hangs just under it.
+    pub fn fit(&self, p: Vec3, n: Vec3, up: Option<f32>) -> Vec3 {
+        let n = n.normalize_or(Vec3::Y);
         match self.kind {
             // just off the wall, at the height of a window over the floor under the click
-            Kind::Window => p + n.normalize_or(Vec3::Y) * 12.0,
-            _ => p + Vec3::Y * info(self.kind).lift,
+            Kind::Window => p + n * 12.0,
+            // on a wall: where it was clicked, a hand off the wall, as a torch in a bracket
+            _ if n.y.abs() < 0.7 => p + n * 16.0,
+            _ => {
+                let lift = info(self.kind).lift;
+                p + Vec3::Y * up.map_or(lift, |u| lift.min(u - 12.0).max(4.0))
+            }
         }
     }
 
     /// The light entity for a click at Bevy point `p` on a surface with normal `n`.
     pub fn entity(&self, p: Vec3, n: Vec3) -> Ent {
-        let o = to_source(self.origin(p, n));
+        self.entity_at(self.origin(p, n), n)
+    }
+
+    /// The light entity at Bevy point `at` (an [`origin`](Self::origin)) for a surface with normal `n`.
+    pub fn entity_at(&self, at: Vec3, n: Vec3) -> Ent {
+        let o = to_source(at);
         let c = self.color();
         let reach = self.reach_m * UNITS_PER_M;
         let mut kv: Vec<(String, String)> = vec![
@@ -130,7 +147,12 @@ impl Lamp {
 
     /// The «Поставить» action for a click at Bevy point `p` on a surface with normal `n`.
     pub fn place(&self, p: Vec3, n: Vec3) -> Action {
-        let e = self.entity(p, n);
+        self.place_at(self.origin(p, n), n)
+    }
+
+    /// The «Поставить» action for a light at Bevy point `at`.
+    pub fn place_at(&self, at: Vec3, n: Vec3) -> Action {
+        let e = self.entity_at(at, n);
         let class = e.class().to_string();
         let mut kv = serde_json::Map::new();
         let mut pos = None;
@@ -170,6 +192,18 @@ mod tests {
         assert_eq!(get("classname"), "light_spot");
         let parsed = crate::litbake::parse_light(1, "light_spot", &|k| e.kv.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone())).unwrap();
         assert!(parsed.dir.x > 0.7 && parsed.dir.z < -0.4, "{:?}", parsed.dir);
+    }
+
+    #[test]
+    fn a_lamp_stays_off_walls_and_under_the_ceiling() {
+        let mut l = Lamp::default();
+        l.pick(Kind::Torch);
+        // a wall facing Bevy -Z: a hand off it, at the clicked height
+        assert_eq!(l.fit(Vec3::new(0.0, 50.0, 100.0), Vec3::NEG_Z, None), Vec3::new(0.0, 50.0, 84.0));
+        l.pick(Kind::Street);
+        // 128 up from a floor whose ceiling is 131 over it: just under the ceiling
+        assert_eq!(l.fit(Vec3::new(0.0, 20.0, 0.0), Vec3::Y, Some(131.0)).y, 20.0 + 119.0);
+        assert_eq!(l.fit(Vec3::new(0.0, 0.0, 0.0), Vec3::Y, None).y, 128.0);
     }
 
     #[test]

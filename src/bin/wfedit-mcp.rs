@@ -177,7 +177,7 @@ dialog_result {kind, path} feeds a chosen path into the same code as that dialog
         ("minimap", "Top-down map: refresh redraws (cached on disk), show opens/closes its window, path copies the PNG there. Returns bounds and render time.", obj(json!({"show": {"type": "boolean"}, "refresh": {"type": "boolean"}, "path": {"type": "string"}}), &[])),
         ("goto", "Fly to Source x/y, height above the ground there (default 220), keeping the view direction.", obj(json!({"x": {"type": "number"}, "y": {"type": "number"}, "height": {"type": "number"}}), &["x", "y"])),
         ("env", "Night preview (moon from light_environment, fog from env_fog_controller) and the map's 2D sky.", obj(json!({"night": {"type": "boolean"}, "sky": {"type": "boolean"}}), &[])),
-        ("restore", "Answer the start-up offer for an autosave newer than the working copy: apply=true loads its changes, false sets it aside.", obj(json!({"apply": {"type": "boolean"}}), &["apply"])),
+        ("restore", "Answer the offer of a copy of unsaved work (status.restore_offer). same_map=true: apply=true puts its changes back, false sets the copy aside. same_map=false (the map changed since): apply=true opens the copy as a separate map beside the original, false deletes it.", obj(json!({"apply": {"type": "boolean"}}), &["apply"])),
     ]
 }
 

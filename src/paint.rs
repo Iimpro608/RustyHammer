@@ -372,6 +372,12 @@ pub fn texture_at(pairs: &[Pair], p: &crate::terrain::Patch, x: f64, y: f64) -> 
 
 /// The brush text with side `side`'s material set to `mat`.
 pub fn set_material(text: &str, side: usize, mat: &str) -> String {
+    set_material_sized(text, side, mat, |_, _| None)
+}
+
+/// `set_material`, scaling the face's texture coordinates by `factor(old, new)` (u, v) when it gives one, so the
+/// texture both blends share keeps its size on the ground.
+pub fn set_material_sized(text: &str, side: usize, mat: &str, factor: impl Fn(&str, &str) -> Option<(f64, f64)>) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = text.split(nl).map(|l| l.to_string()).collect();
     let spans = {
@@ -382,16 +388,61 @@ pub fn set_material(text: &str, side: usize, mat: &str) -> String {
     if s.material.eq_ignore_ascii_case(mat) {
         return text.to_string();
     }
+    let m = factor(&s.material, mat).filter(|m| (m.0 - 1.0).abs() > 1e-9 || (m.1 - 1.0).abs() > 1e-9);
     for l in &mut lines[s.start..=s.end] {
-        if crate::disp_make::kv(l).is_some_and(|(k, _)| k == "material") {
-            let indent = &l[..l.len() - l.trim_start().len()];
-            *l = format!("{indent}\"material\" \"{mat}\"");
-            break;
+        let Some((k, v)) = crate::disp_make::kv(l).map(|(k, v)| (k.to_string(), v.to_string())) else { continue };
+        let indent = l[..l.len() - l.trim_start().len()].to_string();
+        match (k.as_str(), m) {
+            ("material", _) => *l = format!("{indent}\"material\" \"{mat}\""),
+            ("uaxis", Some((f, _))) | ("vaxis", Some((_, f))) => {
+                if let Some(a) = rescale_axis(&v, f) {
+                    *l = format!("{indent}\"{k}\" \"{a}\"");
+                }
+            }
+            _ => {}
         }
     }
     lines.join(nl)
 }
 
+/// "[x y z shift] scale" with the texture coordinate it gives multiplied by `m`.
+fn rescale_axis(v: &str, m: f64) -> Option<String> {
+    let (vec, scale) = v.trim().strip_prefix('[')?.split_once(']')?;
+    let n: Vec<f64> = vec.split_whitespace().map(|t| t.parse().ok()).collect::<Option<_>>()?;
+    let scale: f64 = scale.trim().parse().ok()?;
+    let [x, y, z, shift] = n[..] else { return None };
+    let f = |v: f64| {
+        let s = format!("{:.6}", v);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".to_string() } else { s.to_string() }
+    };
+    Some(format!("[{} {} {} {}] {}", f(x), f(y), f(z), f(shift * m), f(scale / m)))
+}
+
+/// How a blend tiles its two textures: the first texture's size, and per texture (path, u and v scale of its
+/// transform).
+struct Tiling {
+    size: (f64, f64),
+    tex: [(String, (f64, f64)); 2],
+}
+
+fn tiling(vfs: &crate::vfs::Vfs, mat: &str) -> Option<Tiling> {
+    let d = crate::material::resolve(vfs, &crate::vfs::normalize(mat));
+    let (b1, b2) = (d.base.clone()?, d.base2.clone()?);
+    let (w, h) = vfs.read(&b1).and_then(|b| crate::texture::vtf_size(&b))?;
+    // a transform without rotation: its scales are the lengths of its columns
+    let sc = |x: Option<[f32; 6]>| x.map_or((1.0, 1.0), |m| ((m[0] as f64).hypot(m[3] as f64), (m[1] as f64).hypot(m[4] as f64)));
+    Some(Tiling { size: (w as f64, h as f64), tex: [(b1, sc(d.xf1)), (b2, sc(d.xf2))] })
+}
+
+/// The factor for `set_material_sized` that keeps the texture `old` and `new` share tiled as it was. Texture
+/// coordinates are divided by the first texture's size and then scaled by each texture's own transform, in the
+/// game as in the editor, so two blends of the same texture can show it at different sizes.
+pub fn keep_factor(vfs: &crate::vfs::Vfs, old: &str, new: &str) -> Option<(f64, f64)> {
+    let (o, n) = (tiling(vfs, old)?, tiling(vfs, new)?);
+    let (so, sn) = o.tex.iter().find_map(|(t, s)| n.tex.iter().find(|(u, _)| u == t).map(|(_, r)| (*s, *r)))?;
+    Some((so.0 / o.size.0 / (sn.0 / n.size.0), so.1 / o.size.1 / (sn.1 / n.size.1)))
+}
 /// Swatch pictures, loaded off the main thread from the textures themselves. Shared (cheap to clone) so the brush
 /// settings can carry it into the tool card.
 #[derive(Clone, Default)]
@@ -615,5 +666,18 @@ mod tests {
         let n = set_material(t, 0, "C/D");
         assert_eq!(n, t.replace("A/B", "C/D"));
         assert_eq!(set_material(&n, 0, "c/d"), n);
+    }
+
+    #[test]
+    fn a_swap_to_a_smaller_first_texture_keeps_the_texels_in_place() {
+        let t = "\tsolid\n\t{\n\t\t\"id\" \"1\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"2\"\n\t\t\t\"plane\" \"(0 0 0) (1 0 0) (1 1 0)\"\n\t\t\t\"material\" \"A/B\"\n\t\t\t\"uaxis\" \"[1 0 0 16] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 -8] 0.25\"\n\t\t}\n\t}";
+        let size = |_: &str, _: &str| Some((0.5, 1.0));
+        let n = set_material_sized(t, 0, "C/D", size);
+        assert!(n.contains("\"uaxis\" \"[1 0 0 8] 0.5\""), "{n}");
+        // the height is the same size: v stays
+        assert!(n.contains("\"vaxis\" \"[0 -1 0 -8] 0.25\""), "{n}");
+        // and back gives the original
+        let back = |_: &str, _: &str| Some((2.0, 1.0));
+        assert_eq!(set_material_sized(&n, 0, "A/B", back), t);
     }
 }

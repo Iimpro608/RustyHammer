@@ -442,3 +442,28 @@ Each was reproduced first; each check fails on the code before the fix.
   mud, sand pass at 1.0; grass, sand, rock at 1.5; rock and snow give the note. `tpa.py`: each request against
   the same clicks — 0 vertices differ, same label, one step, undo gives the file back; 1.0 and 1.5 ALL OK.
   Rerun: t7s, t8p, tsn new ALL OK; cargo test 155.
+
+## Tester pass 2: water, grass patches; power 4 under the path (2026-11-30)
+
+- New water was invisible until reopen (B8-08 = B6-07): a map without water had never loaded the water material,
+  and a brush whose material is not loaded is not drawn. `water.rs` loads it on creation. Check `twl.py`: a pond on
+  flat ground and water across a dug trench, bank shots live and after save+reopen (failed first: 34.7 and 18.3,
+  now 0.0 and 2.2; 1.0, 1.5, rock).
+- Grass beside the path in square patches (B8-05): BLENDDIRTGRASS001A draws its grass with
+  `$basetexturetransform2 scale 4`, BLENDSANDGRASS008A with scale 1, so a square swapped to the other blend showed
+  the same grass four times coarser. On a swap (`write_as`, so every tool) the face's uaxis/vaxis are rescaled to
+  keep the shared texture's tiling (`paint::keep_factor`); the other texture of the new blend tiles accordingly.
+  `tpn.py` compares the ground beside the path on the squares it crossed with a shot before the path (failed
+  first on grass: grain 8.3, now 0.9).
+- «Проложить тропу» takes the floor squares its paint reaches from power 3 to 4 in the same undo step, so the edge
+  falls on vertices 32 apart; the card says «Земля под тропой стала точнее: N квадратов», the port `refined`.
+  The new vertices are taken exactly off the old triangles (both diagonals of each old cell are edges at twice the
+  density), so heights, blend and things on the ground do not move. Over the engine's cap of displacement
+  vertices (16 384 × 289) nothing is refined and the card says so. A power change rewrites the whole dispinfo
+  (`disp_make::rewrite_disp`); links are rebuilt before the path moves anything.
+- Finer against coarser borders: a finer square's point inside a coarser edge takes the edge's height (as before),
+  its blend (`weld_alpha`) and the normal the coarser square shades that edge with (`scene::disp_tjoins`);
+  `disp op:seams` measures those points too (`tjoins`). vbsp++ already compiles mixed powers (t2t, cut).
+- Checks: `tp4.py` (rough ground, 8 barrels beside the path on the squares it crosses: barrels and ground move
+  0.0000; file and drawn seams 0.000, 0.04°; Ctrl+Z byte for byte; reopen; draft build exit 0; top shots) 1.0
+  and 1.5; `tsn.py new` checks T-junctions in the file and the card after «Тропа» (1.0, 1.5); tpn, tpa ALL OK.

@@ -508,6 +508,17 @@ pub fn update(world: &mut World) {
     if on_grip {
         hover = None;
     }
+    // Shift+click adds what is under the pointer: over another brush the selected one's handles give way,
+    // or a doorway block standing in the middle of a wall could never be added to it
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if let (true, Some(_), Some(r)) = (shift, hover, ray) {
+        let o = crate::scene::to_source(r.origin);
+        let d = crate::scene::to_source(*r.direction);
+        let other = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_ray([o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64]));
+        if other.is_some_and(|(id, _)| world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.contains(&id))) {
+            hover = None;
+        }
+    }
     {
         let mut u = world.resource_mut::<UiState>();
         u.hd.shape = s;

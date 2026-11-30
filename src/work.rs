@@ -51,9 +51,10 @@ pub fn kind_title(key: &str, cat: Option<&Catalog>) -> String {
 
 // ------------------------------------------------------------------------------------------ where on the map
 
-/// Boxes of the map's brushes, for the flat views.
+/// Boxes of the map's brushes, for the flat views, and the brush of each once the brushes are loaded
+/// (empty until then: the boxes of the first load come before the brushes have their ids).
 #[derive(Resource, Default)]
-pub struct BrushBoxes(pub Vec<([f32; 3], [f32; 3])>);
+pub struct BrushBoxes(pub Vec<([f32; 3], [f32; 3])>, pub Vec<u64>);
 
 #[derive(Resource, Default)]
 pub struct Finder {

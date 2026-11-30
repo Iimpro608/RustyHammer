@@ -543,6 +543,7 @@ pub fn scan(world: &mut World) -> ActionResult {
         let cat = world.get_resource::<Catalog>();
         let bvh = ed.world_bvh.clone();
         let mut twins: HashMap<(String, i64, i64, i64), u64> = HashMap::new();
+        let mut on_ground: Vec<(u64, String)> = Vec::new();
         for (id, e) in ed.doc.points() {
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
             let b = scene::to_bevy32(o);
@@ -571,28 +572,35 @@ pub fn scan(world: &mut World) -> ActionResult {
                     }
                 }
             }
-            let Some(p) = ents.pick.get(&id) else { continue };
-            if !e.class().to_ascii_lowercase().starts_with("prop_") || may_float(&m) {
-                continue;
+            if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) {
+                on_ground.push((id, m));
             }
+        }
+        // the ground checks cast rays (against things too, for what holds a prop up): 1–1.5 s on a 14k-prop
+        // map after a big move, so they run on the pool; the list is sorted below either way
+        use rayon::prelude::*;
+        let w: &World = world;
+        items.par_extend(on_ground.par_iter().filter_map(|(id, m)| {
+            let id = *id;
+            let p = ents.pick.get(&id)?;
             let x = (p.lo.x + p.hi.x) * 0.5;
             let z = (p.lo.z + p.hi.z) * 0.5;
             let top = p.hi.y + 2000.0;
-            let Some(h) = bvh.ray(Vec3::new(x, top, z), Vec3::NEG_Y, 6000.0) else { continue };
+            let h = bvh.ray(Vec3::new(x, top, z), Vec3::NEG_Y, 6000.0)?;
             let ground = top - h.t;
             let gap = p.lo.y - ground;
             let height = (p.hi.y - p.lo.y).max(1.0);
             if gap > FLOAT_GAP && ground < p.lo.y {
                 // something under it may be holding it up: a table, a shelf, another prop
-                let held = editor::cast(world, Vec3::new(x, p.lo.y - 0.5, z), Vec3::NEG_Y, &[id].into_iter().collect(), true).map(|r| r.t < gap - 4.0).unwrap_or(false);
-                if !held {
-                    items.push(Problem { id, kind: Trouble::Floating, detail: format!("на {:.0} ед. ({:.1} м)", gap, gap / tools::UNITS_PER_M), lift: Some(-gap) });
-                }
-            } else if ground - p.lo.y > height * if dug_in(&m) { SUNK_SHARE_DEEP } else { SUNK_SHARE } && ground < p.hi.y + height && ents.mine.contains(&id) {
+                let held = editor::cast(w, Vec3::new(x, p.lo.y - 0.5, z), Vec3::NEG_Y, &[id].into_iter().collect(), true).map(|r| r.t < gap - 4.0).unwrap_or(false);
+                (!held).then(|| Problem { id, kind: Trouble::Floating, detail: format!("на {:.0} ед. ({:.1} м)", gap, gap / tools::UNITS_PER_M), lift: Some(-gap) })
+            } else if ground - p.lo.y > height * if dug_in(m) { SUNK_SHARE_DEEP } else { SUNK_SHARE } && ground < p.hi.y + height && ents.mine.contains(&id) {
                 // the generator sinks rocks, roots and ruins on purpose; only the owner's own things count
-                items.push(Problem { id, kind: Trouble::Sunk, detail: format!("в земле {:.0} % высоты", ((ground - p.lo.y) / height * 100.0).min(100.0)), lift: Some(ground - p.lo.y) });
+                Some(Problem { id, kind: Trouble::Sunk, detail: format!("в земле {:.0} % высоты", ((ground - p.lo.y) / height * 100.0).min(100.0)), lift: Some(ground - p.lo.y) })
+            } else {
+                None
             }
-        }
+        }));
     }
     {
         let set = world.resource::<crate::settings::Settings>();

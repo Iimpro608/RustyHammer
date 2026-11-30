@@ -732,12 +732,18 @@ pub fn track(world: &mut World, mut last: Local<Option<(f32, bool, f32, Vec<Stri
         if since.is_some_and(|t| t.elapsed().as_secs_f32() > 1.5) {
             *since = None;
             let (grid, snap, angle, off) = now.clone();
-            let changed = ms.grid != Some(grid) || ms.snap != Some(snap) || ms.angle_snap != Some(angle) || ms.layers_off != off;
+            // a value never stored and still at the default stays unstored: switching a layer must not pin
+            // today's grid into the project, or a later default would never reach this map
+            let d = crate::editor::ViewState::default();
+            let keep = |stored: Option<f32>, now: f32, default: f32| if stored.is_none() && now == default { None } else { Some(now) };
+            let (grid, angle) = (keep(ms.grid, grid, d.grid), keep(ms.angle_snap, angle, d.angle_snap));
+            let snap = if ms.snap.is_none() && snap == d.snap { None } else { Some(snap) };
+            let changed = ms.grid != grid || ms.snap != snap || ms.angle_snap != angle || ms.layers_off != off;
             if changed {
                 let _ = edit_map(world, |m| {
-                    m.grid = Some(grid);
-                    m.snap = Some(snap);
-                    m.angle_snap = Some(angle);
+                    m.grid = grid;
+                    m.snap = snap;
+                    m.angle_snap = angle;
                     m.layers_off = off;
                 });
             }

@@ -21,6 +21,23 @@ pub const WARN: Color32 = Color32::from_rgb(230, 160, 80);
 pub const ERROR: Color32 = Color32::from_rgb(232, 110, 100);
 pub const AXIS: [Color32; 3] = [Color32::from_rgb(226, 104, 96), Color32::from_rgb(134, 190, 104), Color32::from_rgb(98, 150, 230)];
 
+/// Backing of any text drawn straight over the 3D view (hints, read-outs, labels). Opaque: egui blends in
+/// linear light, so even 5 % of white snow through it lifts the backing to mid grey under pale text.
+pub const OVER_VIEW: Color32 = Color32::from_rgb(17, 18, 21);
+pub const OVER_VIEW_EDGE: Color32 = Color32::from_rgb(64, 67, 74);
+/// Secondary text over the 3D view; TEXT_DIM is too dark for the 4.5:1 a hint needs there.
+pub const OVER_VIEW_DIM: Color32 = Color32::from_rgb(190, 191, 188);
+
+/// Paints the backing of a text over the 3D view.
+pub fn over_view_box(p: &egui::Painter, r: Rect, radius: f32) {
+    p.rect(r, radius, OVER_VIEW, Stroke::new(1.0, OVER_VIEW_EDGE), egui::StrokeKind::Inside);
+}
+
+/// A frame for a small panel of words and buttons floating over the 3D view.
+pub fn over_view_frame() -> egui::Frame {
+    egui::Frame::new().fill(OVER_VIEW).stroke(Stroke::new(1.0, OVER_VIEW_EDGE)).corner_radius(RADIUS)
+}
+
 pub const GAP: f32 = 8.0;
 pub const RADIUS: u8 = 5;
 
@@ -61,6 +78,23 @@ pub fn setup(ctx: &egui::Context) {
         s.spacing.button_padding = vec2(8.0, 4.0);
         s.spacing.interact_size.y = 24.0;
         s.spacing.window_margin = egui::Margin::same(12);
+        // egui's default bar floats over the content and hides the right end of every row: the bar keeps
+        // a gutter of its own and stays faintly visible, so a beginner sees there is more below. The gutter
+        // is reserved at once rather than animated in as with the solid style, whose growing bar widened a
+        // resizable side panel a little on every appearance until it reached its largest size.
+        s.spacing.scroll = egui::style::ScrollStyle {
+            floating: true,
+            floating_allocated_width: 12.0,
+            bar_width: 8.0,
+            floating_width: 5.0,
+            bar_outer_margin: 2.0,
+            foreground_color: false,
+            dormant_background_opacity: 0.15,
+            dormant_handle_opacity: 0.45,
+            active_background_opacity: 0.4,
+            active_handle_opacity: 0.7,
+            ..egui::style::ScrollStyle::solid()
+        };
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));

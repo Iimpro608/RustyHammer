@@ -183,7 +183,43 @@ pub struct ViewState {
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 16.0, angle_snap: 15.0 }
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0 }
+    }
+}
+
+pub const GRID_STEPS: [f32; 9] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
+pub const ANGLE_STEPS: [f32; 5] = [1.0, 5.0, 15.0, 45.0, 90.0];
+
+fn next_step(steps: &[f32], v: f32, bigger: bool) -> f32 {
+    let i = steps.iter().position(|s| *s >= v).unwrap_or(steps.len() - 1);
+    // a value between two steps goes to the nearer one in the asked direction
+    let j = if bigger { if steps[i] > v { i } else { (i + 1).min(steps.len() - 1) } } else { i.saturating_sub(1) };
+    steps[j]
+}
+
+/// The next grid step down or up, as `[` and `]` change it.
+pub fn grid_step(g: f32, bigger: bool) -> f32 {
+    next_step(&GRID_STEPS, g, bigger)
+}
+
+pub fn angle_step(a: f32, bigger: bool) -> f32 {
+    next_step(&ANGLE_STEPS, a, bigger)
+}
+
+/// Moving and turning things default to fine steps; blocks and walls do not follow them down.
+pub const BLOCK_GRID: f32 = 16.0;
+
+impl ViewState {
+    /// The step for drawing, resizing and moving blocks, walls and new ground. A grid under 8 is for
+    /// nudging things: blocks on it would get odd sizes and leave cracks between them, so they keep 16.
+    pub fn block_grid(&self) -> f32 {
+        if self.grid >= 8.0 { self.grid } else { BLOCK_GRID }
+    }
+
+    /// Degrees per wheel notch or Z/X press when turning a thing being placed: a 1° step would take
+    /// ninety notches for a quarter turn.
+    pub fn place_turn_step(&self) -> f32 {
+        if self.angle_snap > 0.0 { self.angle_snap.max(5.0) } else { 15.0 }
     }
 }
 

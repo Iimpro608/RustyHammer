@@ -1971,7 +1971,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         }
                     }
                     if lo.x > hi.x {
-                        let g = world.resource::<ViewState>().grid.max(1.0);
+                        // a fine nudging grid would leave the copy almost on top of the original
+                        let g = world.resource::<ViewState>().grid.max(editor::BLOCK_GRID);
                         [g, g, 0.0]
                     } else {
                         beside_offset(world, lo, hi)

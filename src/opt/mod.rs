@@ -255,6 +255,37 @@ fn solids_of(ed: &Editor) -> Vec<heavy::SolidIn> {
         .collect()
 }
 
+/// Models vbsp could not load in the build of `bsp`: it drops their static copies and still finishes. Read from
+/// the compiler logs written with that build, beside it or one folder up.
+fn lost_models(bsp: &std::path::Path) -> Vec<String> {
+    const MARK: &str = "Failed to load studio model:";
+    let Some(built) = std::fs::metadata(bsp).and_then(|m| m.modified()).ok() else { return vec![] };
+    let near = |t: std::time::SystemTime| match t.duration_since(built) {
+        Ok(d) => d.as_secs() < 3600,
+        Err(e) => e.duration().as_secs() < 3600,
+    };
+    let mut out: Vec<String> = Vec::new();
+    for dir in bsp.parent().into_iter().chain(bsp.parent().and_then(|p| p.parent())) {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for f in rd.flatten() {
+            let p = f.path();
+            if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("log")) || !f.metadata().and_then(|m| m.modified()).is_ok_and(near) {
+                continue;
+            }
+            let Ok(b) = std::fs::read(&p) else { continue };
+            for l in String::from_utf8_lossy(&b).lines() {
+                if let Some(at) = l.find(MARK) {
+                    let m = l[at + MARK.len()..].trim().to_ascii_lowercase().replace('\\', "/");
+                    if !m.is_empty() && !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Starts reading the last build in the background.
 fn start(world: &mut World) {
     if world.resource::<OptState>().job.is_some() {
@@ -271,7 +302,10 @@ fn start(world: &mut World) {
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
     let spawned = std::thread::Builder::new().name("wfedit-heavy".into()).spawn(move || {
-        let r = crate::bsp::Bsp::read(&path).and_then(|b| heavy::read_faces(&b)).map(|f| heavy::analyse(f, &solids));
+        let r = crate::bsp::Bsp::read(&path).and_then(|b| heavy::read_faces(&b)).map(|f| heavy::analyse(f, &solids)).map(|mut rep| {
+            rep.lost_models = lost_models(&path);
+            rep
+        });
         *s2.lock().unwrap() = Some(r);
     });
     let mut st = world.resource_mut::<OptState>();
@@ -739,6 +773,19 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
     if let Some(n) = &st.pnote {
         ui.label(egui::RichText::new(n).size(13.0).color(theme::AXIS[1]));
     }
+    let lost: Vec<String> = st.report.as_ref().map(|r| r.lost_models.clone()).unwrap_or_default();
+    if !lost.is_empty() {
+        let names = lost.iter().take(4).map(|m| model_name(m)).collect::<Vec<_>>().join(", ");
+        let more = if lost.len() > 4 { format!(" и ещё {}", lost.len() - 4) } else { String::new() };
+        let r = ui.label(
+            egui::RichText::new(format!(
+                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Если модели сделаны здесь («Сделать LOD»), значит сборка этой карты не видит папку «Ресурсов» проекта; до исправления верните прежние модели (Ctrl+Z) или не ставьте новые."
+            ))
+            .size(13.0)
+            .color(theme::WARN),
+        );
+        theme::mark(ui.ctx(), "opt:models:lost", r.rect);
+    }
     if st.props_rev.is_none() {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -835,6 +882,14 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
                         }
                     }
                 });
+                if lost.iter().any(|m| m.eq_ignore_ascii_case(&r.model.replace('\\', "/"))) {
+                    let l = ui.label(egui::RichText::new("В последней сборке этой модели нет: компилятор не нашёл её файл.").size(12.5).color(theme::WARN));
+                    theme::mark(ui.ctx(), format!("opt:model:{k}:lost"), l.rect);
+                }
+                if lod_wanted(&r.facts) && lod_cards(&r.facts) {
+                    let l = ui.add(egui::Label::new(egui::RichText::new(LOD_CARDS_WHY).size(12.0).color(theme::TEXT_DIM)).wrap());
+                    theme::mark(ui.ctx(), format!("opt:model:{k}:nolod"), l.rect);
+                }
                 if let Some(l) = lod_st.as_ref().filter(|l| l.src == r.model) {
                     lod_panel(ui, l, lod_tex, &mut lod_cmd);
                 }
@@ -867,8 +922,20 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
 
 /// «Сделать LOD» is offered for a static model with no levels and enough triangles to gain from them.
 fn lod_can(f: &props::Facts) -> bool {
+    lod_wanted(f) && !lod_cards(f)
+}
+
+fn lod_wanted(f: &props::Facts) -> bool {
     f.ok && f.lods <= 1 && f.static_prop && f.tris >= lod::MIN_TRIS
 }
+
+/// Mostly loose leaf cards: the first level has to drop a fifth of the triangles and cards cannot lose any, so with
+/// more than 60 % of the triangles in cards simplification refuses anyway.
+fn lod_cards(f: &props::Facts) -> bool {
+    f.cards > 0.6
+}
+
+const LOD_CARDS_WHY: &str = "LOD не сделать: модель почти вся из плоских карточек листвы, упрощать в ней нечего. Облегчить можно, поставив её копии реже или заменив дальние похожей моделью с LOD.";
 
 fn lod_image(ctx: &egui::Context, tex: &mut std::collections::HashMap<std::path::PathBuf, egui::TextureHandle>, p: &std::path::Path) -> Option<egui::TextureHandle> {
     if let Some(t) = tex.get(p) {
@@ -1463,10 +1530,40 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         "models" => Ok(json!({
             "open": st.open, "models": st.models, "ready": st.props_rev.is_some() && st.pcmd.is_none(), "note": st.pnote, "lod": lod_json(st),
             "lod_can": st.props.iter().filter(|r| lod_can(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
+            "lost": st.report.as_ref().map(|r| r.lost_models.clone()).unwrap_or_default(),
+            "lod_cards": st.props.iter().filter(|r| lod_wanted(&r.facts) && lod_cards(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
             "fixes": st.pfix.iter().map(|(k, ids, tris)| json!({"kind": k.code(), "copies": ids.len(), "tris": tris, "ids": ids.iter().take(2000).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "rows": st.props.iter().take(req.top.unwrap_or(10)).map(props::row_json).collect::<Vec<_>>(),
         })),
         "disp" | "disp_apply" => Ok(json!({"plan": disp::cached().map(|p| disp::json_of(&p)), "queued": st.disp_cmd, "note": st.note, "verdict": st.report.as_ref().map(|r| verdict_text(r)), "over": over_text()})),
         o => Err(format!("op: heavy, wait, models, disp or disp_apply, not {o}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_the_compiler_could_not_load_are_read_from_its_logs() {
+        let d = std::env::temp_dir().join(format!("rh_lost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("final")).unwrap();
+        let bsp = d.join("final/map.bsp");
+        std::fs::write(&bsp, b"VBSP").unwrap();
+        std::fs::write(d.join("vbsp.log"), "Processing...\nFailed to load studio model: models\\RH_X\\lod\\Oak.mdl\nFailed to load studio model: models/rh_x/lod/oak.mdl\n").unwrap();
+        std::fs::write(d.join("final/map.log"), "Failed to load studio model: models/stump.mdl\n").unwrap();
+        std::fs::write(d.join("notes.txt"), "Failed to load studio model: models/not_a_log.mdl\n").unwrap();
+        let mut got = lost_models(&bsp);
+        got.sort();
+        assert_eq!(got, vec!["models/rh_x/lod/oak.mdl".to_string(), "models/stump.mdl".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leaf_card_models_are_not_offered_a_lod() {
+        let f = |cards: f32| props::Facts { ok: true, tris: 466, lods: 1, size: 190.0, static_prop: true, cards };
+        assert!(!lod_can(&f(0.65)) && lod_wanted(&f(0.65)));
+        assert!(lod_can(&f(0.29)));
     }
 }

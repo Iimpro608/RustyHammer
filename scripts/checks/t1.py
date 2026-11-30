@@ -70,7 +70,7 @@ try:
         u = aim([b[0][0] + (b[1][0] - b[0][0]) * fx, b[0][1] + (b[1][1] - b[0][1]) * fy, b[1][2] - 4], dist=500, pitch=70)
         if u.get('hover'):
             break
-    check(u.get('hover') and 'камень' in u['hover'][0] and u.get('surface_label') is False, f'rock model: hover {u.get("hover")}, surface label {u.get("surface_label")}')
+    check(u.get('hover') and 'камень' in u['hover'][0].lower() and u.get('surface_label') is False, f'rock model: hover {u.get("hover")}, surface label {u.get("surface_label")}')
     print(e.shot('rock'))
 
     # water

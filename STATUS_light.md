@@ -1,5 +1,10 @@
 # Branch light: status on 2026-11-30
 
+## Open
+- light_matrix random11_0 (baked, trees hidden) gave a 5.10 difference once with 0% of pixels over 24,
+  0.00 on a rerun (wf-world, 2026-11-30). Likely a frame taken before the baked view redrew after the hide;
+  check what the matrix waits on before the shot.
+
 ## Plants on a new map (ad4bd92)
 A set takes the map's models, else this install's catalogue by kind tag (project folder, then the pack with
 most fitting models, topped up from the next), else `stock.rs` (wf-assets). The card says where the models

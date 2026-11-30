@@ -307,6 +307,90 @@ pub struct BrushReq {
 pub const BOX_MATERIAL: &str = "DEV/DEV_MEASUREGENERIC01B";
 /// Smallest side of a new block, Source units: thinner blocks make vbsp drop faces.
 pub const BOX_MIN: f64 = 1.0;
+type SolidChange = (u64, Option<String>, SolidOwner);
+
+/// A hand edit (grips, «Вершины», «Резать», «Сделать полым», a move between entities) on a part made by
+/// «Строить»: the build tool would redo the part's brushes from its recipe and lose the edit, so the part
+/// gives up the recipe. All its brushes move, under new ids, into a plain entity with the same keys but
+/// `rh_part`, in the same undo step. Returns the changes to apply, old id → new id, and how many parts.
+fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChange>, HashMap<u64, u64>, usize) {
+    let key = crate::build::parts::KEY;
+    let mut ed = world.resource_mut::<Editor>();
+    let managed = |ed: &Editor, o: &SolidOwner| match o {
+        SolidOwner::Entity(e) if ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == key)) => Some(*e),
+        _ => None,
+    };
+    let parts: BTreeSet<u64> = solids.iter().filter_map(|(_, _, o)| managed(&ed, o)).collect();
+    if parts.is_empty() {
+        return (solids, HashMap::new(), 0);
+    }
+    let mut plain: HashMap<u64, SolidOwner> = HashMap::new();
+    for e in &parts {
+        let o = SolidOwner::Entity(*e);
+        let kv: Vec<(String, String)> = ed.doc.owner_kv(&o).unwrap_or_default().into_iter().filter(|(k, _)| k != key && k != "id").collect();
+        let conn = ed.doc.owner_conn(&o);
+        let id = ed.doc.alloc_id();
+        plain.insert(*e, SolidOwner::New { id, kv, conn });
+    }
+    let mut out = Vec::new();
+    let mut renames = HashMap::new();
+    let mut touched = HashSet::new();
+    let mut rehome = |ed: &mut Editor, out: &mut Vec<SolidChange>, renames: &mut HashMap<u64, u64>, id: u64, text: Option<String>, e: u64| {
+        if ed.doc.solid(id).is_some() {
+            out.push((id, None, SolidOwner::Entity(e)));
+        }
+        if let Some(t) = text {
+            let nid = ed.doc.alloc_id();
+            let t = crate::reshape::with_new_ids(&t, nid, || ed.doc.alloc_id());
+            out.push((nid, Some(t), plain[&e].clone()));
+            renames.insert(id, nid);
+        }
+    };
+    for (id, text, o) in solids {
+        match o {
+            SolidOwner::Entity(e) if parts.contains(&e) => {
+                touched.insert(id);
+                rehome(&mut ed, &mut out, &mut renames, id, text, e);
+            }
+            _ => out.push((id, text, o)),
+        }
+    }
+    let rest: Vec<(u64, u64, String)> = ed
+        .doc
+        .solids()
+        .filter_map(|(id, o)| match o {
+            SolidOwner::Entity(e) if parts.contains(e) && !touched.contains(&id) => Some((id, *e)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|(id, e)| ed.doc.solid(id).map(|t| (id, e, t.to_string())))
+        .collect();
+    for (id, e, t) in rest {
+        rehome(&mut ed, &mut out, &mut renames, id, Some(t), e);
+    }
+    (out, renames, parts.len())
+}
+
+/// `apply_mixed` for a hand edit of brushes, with [`release_parts`]; the ids it returns are the brushes'
+/// ids after the step.
+fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
+    let (solids, renames, parts) = release_parts(world, solids);
+    editor::apply_mixed(world, label, Vec::new(), solids)?;
+    if parts > 0 {
+        crate::build::refresh(world);
+    }
+    Ok((ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect(), parts))
+}
+
+/// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
+fn with_release(mut v: Value, parts: usize) -> Value {
+    if parts > 0 {
+        v["notice"] = json!(format!("Постройка стала обычными брашами ({parts}): «Строить» её больше не правит"));
+    }
+    v
+}
+
 /// Wall thickness of «Сделать полым» when none is given.
 pub const HOLLOW_DEFAULT: f64 = 16.0;
 /// Classes a brush can be tied to from the card.
@@ -1631,12 +1715,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(format!("Не разрезано: {}", why.map_or("нет браша", |e| e.text())));
             }
             let cut = pieces.len() / 2;
-            editor::apply_mixed(world, "Разрезать браш", Vec::new(), solids)?;
+            let (pieces, parts) = apply_hand_edit(world, "Разрезать браш", solids, &pieces)?;
             select(world, pieces.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(pieces);
             v["cut"] = json!(cut);
-            Ok(v)
+            Ok(with_release(v, parts))
         }
         "hollow" => {
             let t = r.dist.unwrap_or(HOLLOW_DEFAULT);
@@ -1666,11 +1750,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if solids.is_empty() {
                 return Err(format!("Не сделано полым: {}", why.map_or("нет браша", |e| e.text())));
             }
-            editor::apply_mixed(world, "Сделать полым", Vec::new(), solids)?;
+            let (all, parts) = apply_hand_edit(world, "Сделать полым", solids, &all)?;
             select(world, all.clone(), false, None, None);
             let mut v = info(world)?;
             v["walls"] = json!(all);
-            Ok(v)
+            Ok(with_release(v, parts))
         }
         "to_world" | "tie" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
@@ -1707,11 +1791,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(if r.op == "tie" { "нечего привязывать".into() } else { "выбранное уже в мире".into() });
             }
             let label = if r.op == "tie" { format!("Браши в {class}") } else { "Браши в мир".to_string() };
-            editor::apply_mixed(world, &label, Vec::new(), solids)?;
+            let (moved, parts) = apply_hand_edit(world, &label, solids, &moved)?;
             select(world, moved.clone(), false, None, None);
             let mut v = info(world)?;
             v["moved"] = json!(moved);
-            Ok(v)
+            Ok(with_release(v, parts))
         }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
@@ -1728,9 +1812,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
             };
             let out = out.map_err(|e| format!("Вершину так не сдвинуть: {}", e.text()))?;
-            editor::apply_mixed(world, "Вершины браша", Vec::new(), vec![(id, Some(out), owner)])?;
-            select(world, vec![id], false, Some(id), None);
-            info(world)
+            let (ids, parts) = apply_hand_edit(world, "Вершины браша", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
         }
         "face_move" => {
             let (Some(id), Some(side), Some(dist)) = (r.brush, r.side, r.dist) else { return Err("face_move: give brush, side and dist".into()) };
@@ -1748,9 +1832,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let Some(out) = brushedit::move_face(&text, side, dist) else {
                 return Err("Грань так не встанет: браш вывернется или потеряет другую грань".into());
             };
-            editor::apply_mixed(world, "Грань браша", Vec::new(), vec![(id, Some(out), owner)])?;
-            select(world, vec![id], false, Some(id), None);
-            info(world)
+            let (ids, parts) = apply_hand_edit(world, "Грань браша", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
         }
         "duplicate" => {
             let d = match r.delta {

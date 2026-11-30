@@ -346,7 +346,15 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
         }
     }
     if let Some(p) = place {
-        u.tool = Tool::Place(p);
+        if u.tool == Tool::Foliage {
+            if !u.foliage.models.contains(&p) {
+                u.foliage.models.push(p);
+            }
+            u.foliage.preset = None;
+            u.foliage.own = None;
+        } else {
+            u.tool = Tool::Place(p);
+        }
     }
     if let Some(m) = paint {
         if sel.ids.is_empty() && u.tool != Tool::Faces {

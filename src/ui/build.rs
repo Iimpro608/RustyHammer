@@ -261,7 +261,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildFloor, Kind::Floor.name(), "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник"),
             (Icon::BuildCeiling, Kind::Ceiling.name(), "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник"),
             (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
-            (Icon::BuildRoof, Kind::Roof.name(), "Щелчок по прямоугольной комнате — крыша на её стены"),
+            (Icon::BuildRoof, Kind::Roof.name(), "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу"),
             (Icon::BuildStairs, Kind::Stairs.name(), "Тяните от низа к верху — прямая лестница на этаж"),
             (Icon::BuildFence, Kind::Fence.name(), "Тяните по земле — жерди или частокол"),
             (Icon::BuildFound, Kind::Found.name(), "Тяните прямоугольник — каменное основание, стены встанут на него"),
@@ -430,7 +430,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             value_chips(ui, "Свес", "over", &mut b.over, &[(0.0, "нет"), (8.0, "8"), (16.0, "16"), (32.0, "32")]);
             let r = ui.checkbox(&mut b.gables, "Заложить фронтоны");
             theme::mark(ui.ctx(), "build:gables", r.rect);
-            ui.label(theme::faint("Крыша встаёт на верх стен прямоугольной комнаты; R поворачивает конёк, у односкатной — низкую сторону."));
+            ui.label(theme::faint("Крыша встаёт на верх стен комнаты. Две комнаты буквой Г одной высоты получают одну крышу: узкое крыло врезается в широкое (двускатная или плоская). R поворачивает конёк, у односкатной — низкую сторону, у буквы Г с равными крыльями — какое крыло идёт насквозь."));
             return;
         }
         if view == Kind::Stairs {

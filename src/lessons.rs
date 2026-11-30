@@ -821,7 +821,11 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
     let Some((li, si)) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return Ok(()) };
     let Some(lesson) = l.list.get(li).cloned() else { return Ok(()) };
     let Some(step) = lesson.steps.get(si) else { return Ok(()) };
-    let target = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _)| k == m).map(|(_, r)| *r));
+    // the full layout keeps the kinds inside the folded filter block
+    if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));
+    }
+    let target =step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _)| k == m).map(|(_, r)| *r));
     if let Some(t) = target {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;

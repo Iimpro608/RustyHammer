@@ -13,8 +13,8 @@ L.done(0, '«Земля» open')
 L.click('tool:Лепить')
 L.done(1, '«Лепить» in hand')
 L.click('terrain:brush:raise', frames=4)
-for _ in range(3):
-    L.stroke([[200, 100, 0], [300, 300, 0], [100, 400, 0], [0, 250, 0], [200, 100, 0]])
+# back and forth over one place: a press held still stops rising after a little
+L.stroke([[100, 250, 0], [300, 250, 0], [100, 250, 0], [300, 250, 0], [100, 250, 0], [300, 250, 0]], hold=400)
 L.done(2, 'a hill')
 L.click('terrain:brush:stamp', frames=4)
 L.click('terrain:stamp:pit', frames=4)
@@ -30,8 +30,14 @@ L.drag(L.px([-650, -300, 0]), L.px([-250, 100, 0]))
 L.done(5, 'a pond')
 e.shot('lesson_pond')
 L.click('tool:Красить', frames=6)
-L.stroke([[0, 200, 0], [300, 350, 0], [100, 450, 0]])
-L.stroke([[0, 200, 0], [300, 350, 0], [100, 450, 0]])
+# as the card says: the colour the hill does not have yet; the first tile, and the second if the first changed nothing
+for sw in ('paint:swatch:0', 'paint:swatch:1'):
+    L.click(sw, frames=4)
+    for _ in range(3):
+        L.stroke([[0, 200, 0], [300, 350, 0], [100, 450, 0]], hold=300)
+    if (L.lesson().get('moved') or [0, 0, 0])[2] >= 64 or L.lesson().get('step') != 6:
+        break
+print('  ground moved', L.lesson().get('moved'))
 L.done(6, 'painted')
 e.shot('lesson_paint')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)

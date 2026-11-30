@@ -267,7 +267,7 @@ pub fn set_cli(mount_cfg: Option<PathBuf>, gmod: Option<PathBuf>) {
     let _ = CLI.set((mount_cfg, gmod));
 }
 
-fn cli() -> &'static (Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn cli() -> &'static (Option<PathBuf>, Option<PathBuf>) {
     CLI.get_or_init(|| (None, None))
 }
 
@@ -374,6 +374,9 @@ pub struct Content {
     pub key: String,
     /// The project's own resources, in front of everything else.
     pub own: PathBuf,
+    /// Folders the project does not name (the launch mount.cfg, garrysmod/ and its addon folders); see
+    /// `Vfs::set_borrowed`.
+    pub borrowed: Vec<PathBuf>,
 }
 
 pub fn content(l: &Located) -> Content {
@@ -394,8 +397,10 @@ pub fn content(l: &Located) -> Content {
             }
         }
     }
+    let mut borrowed = Vec::new();
     if let (Some(m), true) = (cli_mount, required.is_empty()) {
-        let mut first: Vec<Source> = vfs::read_mount_cfg(m).into_iter().map(Source::Folder).collect();
+        borrowed = vfs::read_mount_cfg(m);
+        let mut first: Vec<Source> = borrowed.iter().cloned().map(Source::Folder).collect();
         first.append(&mut sources);
         sources = first;
         required.push(m.clone());
@@ -403,12 +408,19 @@ pub fn content(l: &Located) -> Content {
     let game = l.game_dir();
     if l.proj.game_content {
         if let Some(g) = &game {
-            sources.extend(vfs::game_sources(g));
+            let game_sources = vfs::game_sources(g);
+            // loose files in garrysmod/ and its addon folders are someone's extracted content, not the game's: the
+            // game itself ships in VPKs
+            borrowed.extend(game_sources.iter().filter_map(|s| match s {
+                Source::Folder(p) => Some(p.clone()),
+                _ => None,
+            }));
+            sources.extend(game_sources);
         }
     }
     let own = l.content_dir();
     let key = format!("{sources:?} {own:?}");
-    Content { sources, required, key, own }
+    Content { sources, required, key, own, borrowed }
 }
 
 /// The content in memory, or a reason in Russian why it cannot be read.
@@ -421,6 +433,7 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
     let t = std::time::Instant::now();
     let v = vfs::Vfs::build(&c.sources);
     v.set_project(Some(c.own.clone()));
+    v.set_borrowed(c.borrowed.clone());
     crate::wlog!("содержимое: {} файлов, пакетов GMA {}, {:.2} с", v.file_count(), v.gma_paths.len(), t.elapsed().as_secs_f32());
     Ok(v)
 }

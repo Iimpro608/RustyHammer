@@ -35,7 +35,7 @@ def cam(pos, ang):
 try:
     ed.wait_loaded()
     time.sleep(1)
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.click('seg:Комната')
     check(info().get('plinth') is True, 'the plinth is on by default')
     ed.house(op='room', a=[-256, -256], b=[128, 64])

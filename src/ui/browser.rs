@@ -18,7 +18,25 @@ use crate::tagger;
 pub enum Source {
     Catalog,
     Map,
+    /// The project's own folder.
+    Project,
 }
+
+impl Source {
+    fn index(self) -> usize {
+        match self {
+            Source::Catalog => 0,
+            Source::Map => 1,
+            Source::Project => 2,
+        }
+    }
+
+    fn from_index(k: usize) -> Source {
+        [Source::Catalog, Source::Map, Source::Project][k.min(2)]
+    }
+}
+
+const OWN_TAB: (Icon, &str, &str) = (Icon::Folder, "Ресурсы", "Свои модели, материалы и звуки проекта: перетащите файлы в окно");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
@@ -316,22 +334,22 @@ pub fn panel(
     }
     let set = &u.icons;
     if u.simple {
-        let cur = if u.browser.source == Source::Catalog { 0 } else { 1 };
-        if let Some(k) = theme::segmented(ui, set, &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте")], cur) {
-            u.browser.source = if k == 0 { Source::Catalog } else { Source::Map };
+        let cur = u.browser.source.index();
+        if let Some(k) = theme::segmented(ui, set, &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте"), OWN_TAB], cur) {
+            u.browser.source = Source::from_index(k);
         }
     }
     // source and view
     if !u.simple {
     ui.horizontal(|ui| {
-        let cur = if u.browser.source == Source::Catalog { 0 } else { 1 };
+        let cur = u.browser.source.index();
         if let Some(k) = theme::segmented(
             ui,
             set,
-            &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте, по моделям")],
+            &[(Icon::SrcCatalog, "Каталог", "Модели, которые можно поставить"), (Icon::SrcMap, "На карте", "То, что уже стоит на карте, по моделям"), OWN_TAB],
             cur,
         ) {
-            u.browser.source = if k == 0 { Source::Catalog } else { Source::Map };
+            u.browser.source = Source::from_index(k);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -344,6 +362,10 @@ pub fn panel(
     });
     }
     ui.add_space(2.0);
+    if u.browser.source == Source::Project {
+        super::resources::panel(ui, u, actions, cat, tex, sel);
+        return;
+    }
     // search and filter switch
     let active_filters = u.browser.filter.on.len();
     ui.horizontal(|ui| {
@@ -412,7 +434,7 @@ pub fn panel(
     }
 
     if u.simple && u.browser.source == Source::Catalog {
-        if let Some(q) = quick_simple(ui, set, &u.browser.quick) {
+        if let Some(q) = quick_simple(ui, set, &u.browser.quick, cat.kits.keys().next().map(|s| s.as_str())) {
             u.browser.quick = q;
         }
         if let Some(p) = kinds(ui, set, &u.browser) {
@@ -433,11 +455,18 @@ pub fn panel(
             for (name, list) in &cat.kits {
                 let code = format!("kit:{name}");
                 let on = u.browser.quick == code;
-                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — рассыпать кистью или удалить набор");
+                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — строить из него, рассыпать кистью или удалить");
+                theme::mark(ui.ctx(), format!("kit:set:{name}"), r.rect);
                 if r.clicked() {
                     u.browser.quick = if on { String::new() } else { code.clone() };
                 }
                 r.context_menu(|ui| {
+                    let b = ui.button("Строить из набора (клавиши 1–9)");
+                    theme::mark(ui.ctx(), "kit:menu:bar", b.rect);
+                    if b.clicked() {
+                        super::kitbar::open(Some(name.clone()));
+                        ui.close();
+                    }
                     if ui.button("Рассыпать весь набор кистью").clicked() {
                         u.scatter.models = list.clone();
                         u.tool = Tool::Scatter;
@@ -499,11 +528,13 @@ pub fn panel(
     match u.browser.source {
         Source::Catalog => catalog_list(ui, u, actions, cat, tex, sel),
         Source::Map => map_list(ui, u, actions, cat, tex, ed, ents, sel),
+        Source::Project => {}
     }
 }
 
-/// Favourites and recent models in the simple layout; a second click returns to the whole catalog.
-fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str) -> Option<String> {
+/// Favourites and recent models in the simple layout; a second click returns to the whole catalog. With a set made,
+/// a chip opens the build strip on it.
+fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str, first_kit: Option<&str>) -> Option<String> {
     let mut pick = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -513,6 +544,13 @@ fn quick_simple(ui: &mut egui::Ui, set: &icons::IconSet, cur: &str) -> Option<St
             theme::mark(ui.ctx(), format!("quick:{code}"), r.rect);
             if r.clicked() {
                 pick = Some(if on { String::new() } else { code.to_string() });
+            }
+        }
+        if let Some(k) = first_kit {
+            let r = theme::chip(ui, set, Some(Icon::Kit), "Строить из набора", None, false).on_hover_text("Полоса внизу вида: клавиши 1–9 берут модели набора");
+            theme::mark(ui.ctx(), "quick:bar", r.rect);
+            if r.clicked() {
+                super::kitbar::open(Some(k.to_string()));
             }
         }
     });
@@ -671,6 +709,9 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                         let label = (u.browser.view == View::Large).then_some(name.as_str());
                         tile(ui, cell, thumb, None, label, None, selected, fav, set)
                     };
+                    if cat.is_own(path) {
+                        super::resources::own_badge(ui.painter(), resp.rect);
+                    }
                     theme::mark(ui.ctx(), format!("model:{k}"), resp.rect);
                     let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
                     let resp = resp.on_hover_ui(|ui| {

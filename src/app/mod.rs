@@ -523,6 +523,19 @@ pub fn close_map(world: &mut World) {
     world.insert_resource(crate::work::Finder::default());
     world.resource_mut::<crate::editor::ViewState>().hidden.clear();
     world.insert_resource(crate::hidden::HideSteps::default());
+    // windows about this map go with it; a build still running keeps its window
+    if let Some(mut w) = world.get_resource_mut::<crate::world::WorldUi>() {
+        w.open = false;
+    }
+    if let Some(mut o) = world.get_resource_mut::<crate::opt::OptState>() {
+        o.open = false;
+    }
+    if let Some(mut b) = world.get_resource_mut::<crate::buildjob::BuildUi>() {
+        b.dialog = false;
+        if b.job.as_ref().is_none_or(|j| j.state.lock().is_ok_and(|s| s.exit.is_some())) {
+            b.show_job = false;
+        }
+    }
     crate::forget_crash_state();
     *world.resource_mut::<Loaded>() = Loaded { done: true, ..Default::default() };
     world.insert_resource(NoMap);
@@ -597,7 +610,7 @@ fn poll_dialog(world: &mut World) {
     }
 }
 
-/// A .vmf dropped on the window opens like a pick in the file dialog.
+/// A .vmf dropped on the window opens like a pick in the file dialog; resources go into the project.
 fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut actions: ResMut<Actions>) {
     for e in ev.read() {
         match e {
@@ -605,7 +618,13 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
             FileDragAndDrop::HoveredFileCanceled { .. } => s.drop_hover = None,
             FileDragAndDrop::DroppedFile { path_buf, .. } => {
                 s.drop_hover = None;
-                actions.push(Action::App(AppReq::Open { path: path_buf.clone(), force: false }));
+                // pictures, models and sounds go into the open map's project; a map file opens
+                let vmf = path_buf.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
+                if crate::content::accepting() && !vmf {
+                    crate::content::queue_drop(path_buf.clone());
+                } else {
+                    actions.push(Action::App(AppReq::Open { path: path_buf.clone(), force: false }));
+                }
             }
         }
     }

@@ -42,6 +42,15 @@ pub struct Vfs {
     pub vpk_paths: Vec<PathBuf>,
     pub gma_paths: Vec<PathBuf>,
     pub missing_roots: Vec<PathBuf>,
+    /// The project's own content folder: looked at before everything else and rescanned after an import,
+    /// so a new file shows up without reading the whole game again.
+    project: std::sync::RwLock<Overlay>,
+}
+
+#[derive(Default)]
+struct Overlay {
+    root: Option<PathBuf>,
+    files: HashMap<String, PathBuf>,
 }
 
 /// Top-level content folders that are indexed.
@@ -260,7 +269,40 @@ impl Vfs {
                 _ => {}
             }
         }
-        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, missing_roots }
+        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, missing_roots, project: Default::default() }
+    }
+
+    /// Puts the project's content folder in front (or takes it away) and reads what is in it now.
+    pub fn set_project(&self, root: Option<PathBuf>) {
+        let files = root.as_deref().map(index_root).unwrap_or_default().into_iter().collect();
+        *self.project.write().unwrap() = Overlay { root, files };
+    }
+
+    /// Reads the project's content folder again after files were added or removed.
+    pub fn rescan_project(&self) {
+        let root = self.project.read().unwrap().root.clone();
+        self.set_project(root);
+    }
+
+    pub fn project_root(&self) -> Option<PathBuf> {
+        self.project.read().unwrap().root.clone()
+    }
+
+    /// The file comes from the project's own folder.
+    pub fn is_project(&self, rel: &str) -> bool {
+        self.project.read().unwrap().files.contains_key(&normalize(rel))
+    }
+
+    /// Files of the project's own folder: path inside the game, file on disk.
+    pub fn project_files(&self) -> Vec<(String, PathBuf)> {
+        let mut v: Vec<(String, PathBuf)> = self.project.read().unwrap().files.iter().map(|(k, p)| (k.clone(), p.clone())).collect();
+        v.sort();
+        v
+    }
+
+    /// The same path in the game's own content, ignoring the project folder.
+    pub fn game_has(&self, rel: &str) -> bool {
+        self.map.contains_key(&normalize(rel))
     }
 
     pub fn file_count(&self) -> usize {
@@ -268,11 +310,17 @@ impl Vfs {
     }
 
     pub fn exists(&self, rel: &str) -> bool {
-        self.map.contains_key(&normalize(rel))
+        let key = normalize(rel);
+        self.project.read().unwrap().files.contains_key(&key) || self.map.contains_key(&key)
     }
 
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
         let key = normalize(rel);
+        if let Some(p) = self.project.read().unwrap().files.get(&key) {
+            if let Ok(b) = std::fs::read(p) {
+                return Some(b);
+            }
+        }
         match self.map.get(&key)? {
             Src::Loose(p) => std::fs::read(p).ok(),
             Src::Vpk(i) => self.vpks[*i as usize].read(&key).ok(),
@@ -290,11 +338,16 @@ impl Vfs {
     /// Indexed files whose path starts with `prefix` (lowercase, forward slashes).
     pub fn list(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = self.map.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+        let own: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(prefix) && !self.map.contains_key(*k)).cloned().collect();
+        v.extend(own);
         v.sort();
         v
     }
 
     pub fn origin(&self, rel: &str) -> Option<String> {
+        if let Some(p) = self.project.read().unwrap().files.get(&normalize(rel)) {
+            return Some(p.display().to_string());
+        }
         match self.map.get(&normalize(rel))? {
             Src::Loose(p) => Some(p.display().to_string()),
             Src::Vpk(i) => Some(self.vpk_paths[*i as usize].display().to_string()),

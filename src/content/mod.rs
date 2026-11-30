@@ -65,7 +65,13 @@ fn titles(root: &Path) -> BTreeMap<String, String> {
     std::fs::read_to_string(root.join(TITLES)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn set_title(root: &Path, rel: &str, title: &str) {
+/// The owner's name of a material in the project folder («Снег»), for places that would show its file name.
+pub fn material_title(m: &str) -> Option<String> {
+    let m = normalize(m).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    shared().entries.iter().find(|e| e.kind == Kind::Material && e.name.eq_ignore_ascii_case(&m)).and_then(|e| e.title.clone())
+}
+
+pub(crate) fn set_title(root: &Path, rel: &str, title: &str) {
     let mut m = titles(root);
     m.insert(rel.to_string(), title.trim().to_string());
     if let Ok(t) = serde_json::to_string_pretty(&m) {

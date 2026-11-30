@@ -48,7 +48,7 @@ try:
     m = say(e)
     print('thick:', m)
     check(len(hist(e)) == h0 and info(e).get('ids') == [sid], 'walls of 100 in a 128 high block are refused, nothing changes')
-    check('заполнят браш' in m, f'and says why: {m}')
+    check('заполнят блок' in m, f'and says why: {m}')
 
     set_thickness(e, 16)
     e.click('brush:hollow', frames=8)
@@ -75,14 +75,14 @@ try:
     i = info(e)
     h = hist(e)
     print('to world:', i.get('owners'), h[-1:])
-    check(i.get('owners') == 'мир ×6' and h[-1].get('label') == 'Браши в мир' and len(i.get('ids') or []) == 6, f'«В мир»: {i.get("owners")} {h[-1:]}')
+    check(i.get('owners') == 'мир ×6' and h[-1].get('label') == 'Блоки в мир' and len(i.get('ids') or []) == 6, f'«В мир»: {i.get("owners")} {h[-1:]}')
     e.click('brush:tie', frames=8)
     e.settle(6)
     i = info(e)
     h = hist(e)
     tied = i.get('ids') or []
     print('tie:', i.get('owners'), h[-1:])
-    check(i.get('owners') == 'func_detail ×6' and h[-1].get('label') == 'Браши в func_detail' and len(tied) == 6, f'«В сущность»: {i.get("owners")} {h[-1:]}')
+    check(i.get('owners') == 'func_detail ×6' and h[-1].get('label') == 'Блоки в func_detail' and len(tied) == 6, f'«В сущность»: {i.get("owners")} {h[-1:]}')
     check(len(hist(e)) == h0 + 3, 'each move one undo step')
 
     v = e.ui()['view_rect']

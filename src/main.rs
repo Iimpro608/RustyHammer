@@ -968,7 +968,7 @@ pub fn check_autosave(world: &mut World) {
             crashcopy::remove(&f.file);
             continue;
         }
-        wlog!("найдена копия несохранённой работы над этой картой: {} ({} вещей, {} брашей, {} настроек мира)", f.file.display(), states.len(), solids.len(), world_keys.len());
+        wlog!("найдена копия несохранённой работы над этой картой: {} ({} вещей, {} блоков, {} настроек мира)", f.file.display(), states.len(), solids.len(), world_keys.len());
         world.insert_resource(Restore { file: f.file, age_min, same: true, states, solids, world: world_keys, said: id.changes });
         return;
     }

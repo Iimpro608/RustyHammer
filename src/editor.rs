@@ -671,7 +671,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         g.solids.iter().find_map(|c| {
             let state = if redo { &c.after } else { &c.before };
             match (&c.owner, state.is_some() && ed.doc.solid_owner(c.id).is_none()) {
-                (crate::doc::SolidOwner::Entity(e), true) if !ed.doc.has_slot(*e) => Some(format!("браш {}: его объект-владелец {e} уже убран из файла", c.id)),
+                (crate::doc::SolidOwner::Entity(e), true) if !ed.doc.has_slot(*e) => Some(format!("блок {}: его объект-владелец {e} уже убран из файла", c.id)),
                 _ => None,
             }
         })
@@ -679,7 +679,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
     // a save already dropped these records from the owner edits: nothing left to take back
     let blocked = blocked.or_else(|| {
         let ed = world.resource::<Editor>();
-        (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки брашей уже удалены из файла правок при сохранении".to_string())
+        (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки блоков уже удалены из файла правок при сохранении".to_string())
     });
     if let Some(why) = blocked {
         let mut h = world.resource_mut::<History>();

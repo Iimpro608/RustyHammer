@@ -82,13 +82,13 @@ pub fn class_ru(class: &str) -> String {
         "point_spotlight" => "Луч света",
         "path_track" | "path_corner" => "Точка пути",
         "worldspawn" => "Мир",
-        "func_detail" => "Деталь из брашей",
-        "func_brush" => "Браш-сущность",
+        "func_detail" => "Деталь из блоков",
+        "func_brush" => "Блок-сущность",
         "func_door" | "func_door_rotating" | "prop_door_rotating" => "Дверь",
-        "func_ladder" => "Лестница (браш)",
+        "func_ladder" => "Лестница (блок)",
         "func_areaportal" => "Портал видимости",
-        "func_illusionary" => "Призрачный браш",
-        "func_water_analog" => "Вода (браш)",
+        "func_illusionary" => "Призрачный блок",
+        "func_water_analog" => "Вода (блок)",
         _ => {
             if let Some(r) = c.strip_prefix("trigger_") {
                 return format!("Триггер {r}");

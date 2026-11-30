@@ -313,7 +313,7 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
-        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её брашем или небом.");
+        e["ru"] = json!("Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.");
         if let Ok(t) = std::fs::read_to_string(base.with_extension("lin")) {
             let pts: Vec<Vec<f64>> = t.lines().map(|l| l.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|p| p.len() == 3).collect();
             if let Some(h) = pts.get(1).or(pts.first()) {

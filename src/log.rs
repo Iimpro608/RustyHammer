@@ -77,7 +77,7 @@ pub fn ru(e: &str) -> String {
         return "смещения (рельеф) редактор показывает, но не меняет — правка в Hammer".into();
     }
     if l.contains("brush") && l.contains("read-only") {
-        return "браши в этом редакторе не меняются".into();
+        return "блоки в этом редакторе не меняются".into();
     }
     if l.contains("not the working copy") {
         return "на месте сохраняется только рабочая копия карты".into();
@@ -114,9 +114,9 @@ pub fn ru(e: &str) -> String {
     }
     // messages the port answers in English for scripts; the interface says them in Russian
     const PLAIN: &[(&str, &str)] = &[
-        ("select a brush first", "сначала выберите браш"),
-        ("no brushes selected", "браши не выбраны"),
-        ("no brush there", "в этой точке нет браша"),
+        ("select a brush first", "сначала выберите блок"),
+        ("no brushes selected", "блоки не выбраны"),
+        ("no brush there", "в этой точке нет блока"),
         ("no faces selected", "грани не выбраны — щёлкните по грани"),
         ("no face there", "в этой точке нет грани"),
         ("nothing to copy", "нечего копировать — сначала выберите вещь"),
@@ -128,7 +128,7 @@ pub fn ru(e: &str) -> String {
         ("the selection has no bounds", "у выбранного нет размеров"),
         ("give a centre or select something", "сначала выберите вещь — от неё считается радиус"),
         ("nothing left after the split", "после разделения ничего не остаётся"),
-        ("is not in the selection", "этот браш не входит в выбранное"),
+        ("is not in the selection", "этот блок не входит в выбранное"),
         ("catalogue is still loading", "каталог ещё собирается — подождите несколько секунд"),
         ("catalogue is not loaded", "каталог ещё не готов"),
         ("tags are still being computed", "модели ещё размечаются — подождите"),
@@ -139,12 +139,12 @@ pub fn ru(e: &str) -> String {
         ("not drawn in time", "карта сверху не успела нарисоваться — попробуйте ещё раз"),
         ("only the working copy can be built", "собирается только рабочая копия карты"),
         ("no fixable problems", "для этих вещей нет исправлений — обновите список проблем"),
-        ("nothing like the missing brushes", "рядом с прежним местом похожих брашей нет"),
+        ("nothing like the missing brushes", "рядом с прежним местом похожих блоков нет"),
         ("does not match this working copy", "этот вариант сделан для другой версии карты"),
-        ("its brushes cannot be put back", "после сохранения браши этого варианта не вернуть, вернутся только вещи"),
-        ("is a brush entity", "браши этого объекта не меняются"),
-        ("not an editable brush", "этот браш не меняется (земля только для чтения)"),
-        ("new entities cannot carry brushes", "новая вещь не может нести браши"),
+        ("its brushes cannot be put back", "после сохранения блоки этого варианта не вернуть, вернутся только вещи"),
+        ("is a brush entity", "блоки этого объекта не меняются"),
+        ("not an editable brush", "этот блок не меняется (земля только для чтения)"),
+        ("new entities cannot carry brushes", "новая вещь не может нести блоки"),
         ("no material", "такого материала нет"),
         ("is not in the catalogue", "модели нет в каталоге"),
         ("skin(s)", "у модели нет такой окраски"),

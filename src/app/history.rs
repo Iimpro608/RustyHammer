@@ -418,7 +418,7 @@ pub fn export(world: &mut World, r: ExportReq) -> ActionResult {
     let ids: Vec<u64> = ids.into_iter().filter(|id| ed.doc.is_point(*id)).collect();
     let brushes: Vec<u64> = brushes.into_iter().filter(|id| ed.doc.solid(*id).is_some()).collect();
     if ids.is_empty() && brushes.is_empty() {
-        return Err("Ничего не выбрано: выберите вещи или браши".into());
+        return Err("Ничего не выбрано: выберите вещи или блоки".into());
     }
     let path = if r.path.extension().is_none() { r.path.with_extension("vmf") } else { r.path.clone() };
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf")) {
@@ -539,7 +539,7 @@ pub fn import(world: &mut World, r: ImportReq) -> ActionResult {
         }
     }
     if ents.is_empty() && solids.is_empty() {
-        return Err("В этой карте нет ни вещей, ни брашей".into());
+        return Err("В этой карте нет ни вещей, ни блоков".into());
     }
     let name = r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     crate::editor::apply_mixed(world, &format!("Вставка карты {name}"), ents, solids)?;
@@ -548,7 +548,7 @@ pub fn import(world: &mut World, r: ImportReq) -> ActionResult {
     }
     world.resource_mut::<Selection>().ids = new_points.iter().copied().collect();
     world.resource_mut::<crate::brushes::BrushSel>().ids = new_solids.iter().copied().collect();
-    world.resource_mut::<crate::actions::Actions>().last_ui = Some(format!("Вставлено из {name}: вещей {}, брашей {}", new_points.len(), new_solids.len()));
+    world.resource_mut::<crate::actions::Actions>().last_ui = Some(format!("Вставлено из {name}: вещей {}, блоков {}", new_points.len(), new_solids.len()));
     Ok(json!({"things": new_points.len(), "brushes": new_solids.len(), "ids": new_points, "brush_ids": new_solids}))
 }
 

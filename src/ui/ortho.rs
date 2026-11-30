@@ -433,7 +433,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, tip, egui::FontId::proportional(11.5), theme::TEXT_DIM);
     painter.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, format!("сетка {step:.0} · 1 px = {:.0} ед.", 1.0 / s), egui::FontId::proportional(11.0), theme::TEXT_FAINT);
     if a != Axis::Top {
-        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("браши — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
+        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
     }
     let hovered_id = best.map(|b| b.2);
 
@@ -607,11 +607,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         }
     }
     if over_grip && u.extra.ortho.v[ai].drag.is_none() {
-        resp.on_hover_text("Тяните — сдвинуть эту грань браша по сетке");
+        resp.on_hover_text("Тяните — сдвинуть эту грань блока по сетке");
     } else if over_brush && hovered_id.is_none() && u.extra.ortho.v[ai].drag.is_none() {
-        resp.on_hover_text("Выбранный браш: тяните — сдвинуть его; квадратики по краям — двигать грани");
+        resp.on_hover_text("Выбранный блок: тяните — сдвинуть его; квадратики по краям — двигать грани");
     } else if let (None, Some(_), true) = (hovered_id, brush_hover, u.extra.ortho.v[ai].drag.is_none()) {
-        resp.on_hover_text("Браш: щелчок — выбрать, Shift+щелчок — добавить; выбранный двигают мышью, грани — за квадратики");
+        resp.on_hover_text("Блок: щелчок — выбрать, Shift+щелчок — добавить; выбранный двигают мышью, грани — за квадратики");
     } else if let Some(id) = hovered_id {
         if u.extra.ortho.v[ai].drag.is_none() {
             resp.on_hover_text(format!("{}\nщелчок — выбрать, тянуть — сдвинуть; колесо — масштаб; средняя или правая кнопка — двигать вид; двойной щелчок — камеру сюда", super::overlay::title(cx.ed, cx.cat, id)));

@@ -958,11 +958,11 @@ pub fn variant_restore(world: &mut World, name: &str, force: bool) -> ActionResu
         if same_file {
             (out, None)
         } else if s.base == 0 {
-            (vec![], Some("старая точка: браши в ней не сохранены и не тронуты".to_string()))
+            (vec![], Some("старая точка: блоки в ней не сохранены и не тронуты".to_string()))
         } else if !s.solids.is_empty() && !force {
             return Err(format!("variant «{}»: the map file was saved since, its brushes cannot be put back; force restores only the things", s.name));
         } else {
-            (vec![], Some("файл сохранён после этой точки: браши не тронуты".to_string()))
+            (vec![], Some("файл сохранён после этой точки: блоки не тронуты".to_string()))
         }
     };
     if let Some(n) = &brushes_note {

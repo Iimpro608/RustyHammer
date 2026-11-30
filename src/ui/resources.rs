@@ -298,7 +298,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                     theme::mark(ui.ctx(), format!("res:{}", e.rel), rect);
                     let what = match e.kind {
                         Kind::Model => "Щелчок — поставить на карту",
-                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или браши",
+                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или блоки",
                         Kind::Sound => "Звук",
                     };
                     let size = content::mb(e.bytes);
@@ -359,7 +359,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
     if let Some(m) = paint {
         if sel.ids.is_empty() && u.tool != Tool::Faces {
             u.tool = Tool::Faces;
-            actions.last_ui = Some("Выберите грань (или браш) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
+            actions.last_ui = Some("Выберите грань (или блок) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
         } else {
             push(actions, json!({"cmd": "face", "op": "material", "material": m}));
         }

@@ -76,7 +76,7 @@ impl Brush {
             Brush::Blur => "Убирает мелкие бугры, а гребни и большие формы оставляет",
             Brush::Plateau => "Ровная площадка на высоте, где мазок начался; края уходят откосом",
             Brush::Ramp => "Щелчок — начало, второй щелчок — конец: ровный склон между ними",
-            Brush::Stamp => "Холм, яма, воронка… щелчком; R — повернуть, колесо — размер",
+            Brush::Stamp => "Холм, яма, воронка… щелчком, R — повернуть; канаву ведите мышью с зажатой кнопкой",
             Brush::Trail => "Точки по земле — тропа: ровная поперёк, своей текстурой",
             Brush::Erode => "Щелчок: крутые склоны в круге осыпаются, внизу копится осыпь — как за годы ветров и дождей",
             Brush::Paint => "Смешивает две текстуры участка",
@@ -386,6 +386,11 @@ pub struct Stroke {
     /// the distance the brush travels, and by time only once it has come to rest.
     prev: Option<V3>,
     still: f64,
+    /// The cursor's ray last frame, and whether it is the same this frame (None: the dab is not from the mouse).
+    /// Rest is judged by the cursor, not by the ground point under it: from a low camera the ground rising under
+    /// a still cursor slides that point along the ray, which would read as a move and lift the hold cap.
+    ray: Option<Ray3d>,
+    cursor_still: Option<bool>,
     /// Shift held: the stroke smooths whatever brush is chosen.
     pub smoothing: bool,
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
@@ -408,8 +413,10 @@ const PAINT_RATE: f64 = 8.0;
 const HOLD_CAP: f64 = 48.0;
 
 pub fn add(app: &mut App) {
-    app.insert_gizmo_config(BrushRing, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
-    app.init_resource::<Stroke>().add_systems(Update, ring);
+    // the bright line is biased nearer than its dark band so it always lies on top of it
+    app.insert_gizmo_config(BrushRing, GizmoConfig { depth_bias: -0.002, line: GizmoLineConfig { width: RING_W, joints: GizmoLineJoint::Round(3), ..default() }, ..default() });
+    app.insert_gizmo_config(BrushShade, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: SHADE_W, joints: GizmoLineJoint::Round(3), ..default() }, ..default() });
+    app.init_resource::<Stroke>().add_systems(Update, (ring_width, ring));
 }
 
 /// A visible brush (a floor, a roof, a wall) is nearer along the ray than the terrain hit at `d`: the terrain
@@ -434,7 +441,12 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         _ => None,
     };
     let at = hit.map(|(_, p)| [p[0] as f64, p[1] as f64, p[2] as f64]);
-    world.resource_mut::<Stroke>().at = at;
+    {
+        let mut st = world.resource_mut::<Stroke>();
+        st.at = at;
+        st.cursor_still = Some(matches!((st.ray, ray), (Some(a), Some(b)) if a.origin.distance(b.origin) < 1e-3 && (*a.direction - *b.direction).length() < 1e-5));
+        st.ray = ray;
+    }
     let under = hit.map(|(i, _)| i);
     if let Some((i, _)) = hit {
         update_pair(world, i);
@@ -456,7 +468,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         return;
     }
     if matches!(world.resource::<UiState>().terrain.brush, Brush::Ramp | Brush::Stamp) && world.resource::<Stroke>().id.is_none() {
-        crate::shapes::viewport(world, under, at, over_ui, just_pressed);
+        crate::shapes::viewport(world, under, at, over_ui, pressed, just_pressed);
         return;
     }
     let active = world.resource::<Stroke>().id.is_some();
@@ -551,7 +563,8 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let (capped, amount, tint) = {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
-        let ds = st.prev.map_or(0.0, |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt());
+        let still_cursor = st.cursor_still.take();
+        let ds = if still_cursor == Some(true) { 0.0 } else { st.prev.map_or(0.0, |p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt()) };
         st.prev = Some(c);
         // the cursor reports a move every few frames: frames between moves are not rest
         st.still = if ds > 0.5 { 0.0 } else { st.still + dt };
@@ -559,7 +572,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let amount = s * if resting { RATE * dt } else { PASS * ds / r };
         // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
         let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
-        let moved = st.hold.is_none_or(|(at, _)| ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
+        let moved = st.hold.is_none_or(|(at, _)| still_cursor != Some(true) && ((at[0] - c[0]).powi(2) + (at[1] - c[1]).powi(2)).sqrt() > r * 0.25);
         if moved {
             st.hold = Some((c, 0.0));
         }
@@ -1070,9 +1083,35 @@ fn update_pair(world: &mut World, i: usize) {
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
-struct BrushRing;
+pub(crate) struct BrushRing;
 
-/// The brush circle laid on the ground, with a fainter one where its strength halves.
+/// The dark band under the brush ring: a bright line alone vanishes on snow, a dark one on rock in shadow.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub(crate) struct BrushShade;
+
+/// Line widths in logical pixels; gizmo widths are physical pixels, so `ring_width` scales them with the window.
+const RING_W: f32 = 2.5;
+const SHADE_W: f32 = 6.0;
+const SHADE: Color = Color::srgba(0.04, 0.03, 0.02, 0.72);
+
+fn ring_width(win: Query<&Window, With<bevy::window::PrimaryWindow>>, mut store: ResMut<GizmoConfigStore>) {
+    let s = win.iter().next().map_or(1.0, |w| w.scale_factor());
+    let (c, _) = store.config_mut::<BrushRing>();
+    if (c.line.width - RING_W * s).abs() > 1e-3 {
+        c.line.width = RING_W * s;
+    }
+    let (c, _) = store.config_mut::<BrushShade>();
+    if (c.line.width - SHADE_W * s).abs() > 1e-3 {
+        c.line.width = SHADE_W * s;
+    }
+}
+
+/// A line drawn bright over a dark band, readable on light and dark ground alike.
+pub(crate) fn two_tone(g: &mut Gizmos<BrushRing>, shade: &mut Gizmos<BrushShade>, pts: Vec<Vec3>, col: Color) {
+    shade.linestrip(pts.iter().copied(), SHADE.with_alpha(SHADE.alpha() * col.alpha()));
+    g.linestrip(pts, col);
+}
+
 /// [x0, y0, x1, y1] of the square the paint question is about, for the report.
 pub fn rim_box(rim: &[V3]) -> Option<[f64; 4]> {
     (!rim.is_empty()).then(|| rim.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, v| [b[0].min(v[0]), b[1].min(v[1]), b[2].max(v[0]), b[3].max(v[1])]))
@@ -1088,7 +1127,8 @@ fn rim(p: &Patch) -> Vec<V3> {
     k.into_iter().map(|i| p.pos[i]).collect()
 }
 
-fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, mut g: Gizmos<BrushRing>) {
+/// The brush circle laid on the ground, with a dashed one where its strength halves.
+fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, shapes: Option<Res<crate::shapes::Shapes>>, mut g: Gizmos<BrushRing>, mut shade: Gizmos<BrushShade>) {
     let (Some(ui), Some(t)) = (ui, t) else { return };
     if ui.tool != crate::ui::Tool::Terrain {
         return;
@@ -1100,7 +1140,8 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
         }
     }
     let Some(c) = stroke.at else { return };
-    if matches!(ui.terrain.brush, Brush::Ramp | Brush::Trail) {
+    // a ditch being led draws its own edges
+    if matches!(ui.terrain.brush, Brush::Ramp | Brush::Trail) || shapes.is_some_and(|s| s.leading()) {
         return;
     }
     let r = ui.terrain.radius as f64;
@@ -1116,20 +1157,20 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
     for (i, q) in copies.iter().enumerate() {
         let cz = if i == 0 { c[2] } else { t.height_at(q[0], q[1], c[2]).unwrap_or(c[2]) };
         let col = if i == 0 { col } else { col.with_alpha(0.6) };
-        for (rr, a) in [(r, 1.0), (r * half, 0.45)] {
-            let n = 72;
-            let pts: Vec<Vec3> = (0..=n)
-                .map(|k| {
-                    let ang = k as f64 / n as f64 * std::f64::consts::TAU;
-                    let (x, y) = (q[0] + rr * ang.cos(), q[1] + rr * ang.sin());
-                    let z = t.height_at(x, y, cz).unwrap_or(cz);
-                    Vec3::from_array(to_bevy([x, y, z + 3.0]))
-                })
-                .collect();
-            g.linestrip(pts, col.with_alpha(a * col.alpha()));
+        let n = 72;
+        let on_ground = |rr: f64, k: usize| {
+            let ang = k as f64 / n as f64 * std::f64::consts::TAU;
+            let (x, y) = (q[0] + rr * ang.cos(), q[1] + rr * ang.sin());
+            let z = t.height_at(x, y, cz).unwrap_or(cz);
+            Vec3::from_array(to_bevy([x, y, z + 3.0]))
+        };
+        two_tone(&mut g, &mut shade, (0..=n).map(|k| on_ground(r, k)).collect(), col);
+        // the inner ring dashed rather than faint: a faint line is the first to vanish on light ground
+        for k in (0..n).step_by(2) {
+            two_tone(&mut g, &mut shade, vec![on_ground(r * half, k), on_ground(r * half, k + 1)], col.with_alpha(0.85 * col.alpha()));
         }
         let top = Vec3::from_array(to_bevy([q[0], q[1], cz + 3.0]));
-        g.line(top, top + Vec3::Y * 24.0, col);
+        two_tone(&mut g, &mut shade, vec![top, top + Vec3::Y * 24.0], col);
     }
     // the mirror line(s) on the ground near the brush
     if let Some(m) = mid {

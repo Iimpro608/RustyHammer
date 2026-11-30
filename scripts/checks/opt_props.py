@@ -11,6 +11,7 @@ usage: python opt_props.py [scale]"""
 import json, os, re, shutil, struct, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import optnav
 import optlib as L
 from optlib import check, done
 
@@ -116,8 +117,7 @@ try:
     e.wait_loaded()
     e.key('Escape', frames=6)
     t0 = snap('t0')
-    e.click('tool:Ещё', frames=6)
-    e.click('more:view.heavy', frames=8)
+    optnav.open_heavy(e)
     e.click('opt:part:models', frames=8)
     m = wait_ready()
     fx = {f['kind']: f for f in m.get('fixes', [])}

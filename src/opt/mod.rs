@@ -50,6 +50,17 @@ impl Measure {
             Measure::Planes => "Плоскости",
         }
     }
+    /// `v` with its word: «24 шва», «1 200 граней».
+    fn amount(self, v: f64) -> String {
+        let n = v.max(0.0).round() as usize;
+        let w = match self {
+            Measure::Seams => crate::names::plural(n, "шов", "шва", "швов"),
+            Measure::Faces => crate::names::plural(n, "грань", "грани", "граней"),
+            Measure::Brushes => crate::names::plural(n, "браш", "браша", "брашей"),
+            Measure::Planes => crate::names::plural(n, "плоскость", "плоскости", "плоскостей"),
+        };
+        format!("{} {w}", fmt_n(v))
+    }
     fn limit(self) -> f64 {
         match self {
             Measure::Seams | Measure::Faces | Measure::Brushes | Measure::Planes => 65_536.0,
@@ -214,9 +225,11 @@ fn bsp_path(world: &World) -> std::path::PathBuf {
         .unwrap_or_else(|| all[0].clone())
 }
 
+const NO_BUILD: &str = "собранной карты нет";
+
 fn read_error_ru(e: &str) -> String {
     if e.contains("os error 2") || e.contains("os error 3") {
-        "собранной карты нет".into()
+        NO_BUILD.into()
     } else if e.contains("os error 32") || e.contains("os error 33") {
         "файл карты занят сборкой".into()
     } else {
@@ -242,6 +255,37 @@ fn solids_of(ed: &Editor) -> Vec<heavy::SolidIn> {
         .collect()
 }
 
+/// Models vbsp could not load in the build of `bsp`: it drops their static copies and still finishes. Read from
+/// the compiler logs written with that build, beside it or one folder up.
+fn lost_models(bsp: &std::path::Path) -> Vec<String> {
+    const MARK: &str = "Failed to load studio model:";
+    let Some(built) = std::fs::metadata(bsp).and_then(|m| m.modified()).ok() else { return vec![] };
+    let near = |t: std::time::SystemTime| match t.duration_since(built) {
+        Ok(d) => d.as_secs() < 3600,
+        Err(e) => e.duration().as_secs() < 3600,
+    };
+    let mut out: Vec<String> = Vec::new();
+    for dir in bsp.parent().into_iter().chain(bsp.parent().and_then(|p| p.parent())) {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for f in rd.flatten() {
+            let p = f.path();
+            if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("log")) || !f.metadata().and_then(|m| m.modified()).is_ok_and(near) {
+                continue;
+            }
+            let Ok(b) = std::fs::read(&p) else { continue };
+            for l in String::from_utf8_lossy(&b).lines() {
+                if let Some(at) = l.find(MARK) {
+                    let m = l[at + MARK.len()..].trim().to_ascii_lowercase().replace('\\', "/");
+                    if !m.is_empty() && !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Starts reading the last build in the background.
 fn start(world: &mut World) {
     if world.resource::<OptState>().job.is_some() {
@@ -258,7 +302,10 @@ fn start(world: &mut World) {
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
     let spawned = std::thread::Builder::new().name("wfedit-heavy".into()).spawn(move || {
-        let r = crate::bsp::Bsp::read(&path).and_then(|b| heavy::read_faces(&b)).map(|f| heavy::analyse(f, &solids));
+        let r = crate::bsp::Bsp::read(&path).and_then(|b| heavy::read_faces(&b)).map(|f| heavy::analyse(f, &solids)).map(|mut rep| {
+            rep.lost_models = lost_models(&path);
+            rep
+        });
         *s2.lock().unwrap() = Some(r);
     });
     let mut st = world.resource_mut::<OptState>();
@@ -616,9 +663,12 @@ fn heat(world: &mut World) {
             mark[f as usize] = true;
         }
     }
+    // colours are relative to the busiest face: on a light map that paints harmless faces (the sky box) hot,
+    // so there only what was asked for with «Показать» is drawn
+    let light = (rep.tj_lump as f64).max(rep.faces as f64) / Measure::Seams.limit() < 0.5;
     let mut cells: std::collections::HashMap<(i32, i32), crate::scene::Acc> = std::collections::HashMap::new();
     for (fi, f) in rep.bsp.faces.iter().enumerate() {
-        if f.tj == 0 || f.pts.len() < 3 {
+        if f.tj == 0 || f.pts.len() < 3 || (light && !mark[fi]) {
             continue;
         }
         let p0 = [f.pts[0][0] as f64, f.pts[0][1] as f64, f.pts[0][2] as f64];
@@ -719,9 +769,22 @@ fn model_name(path: &str) -> String {
 
 /// «Модели»: the fixes for all copies at once, then the models that draw the most triangles.
 fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions::Actions) {
-    ui.label(egui::RichText::new("Модели не входят в пределы BSP, но их треугольники рисуются каждый кадр. Ниже — что можно облегчить для всех копий разом, затем самые тяжёлые модели.").size(12.5).color(theme::TEXT_DIM));
+    ui.label(egui::RichText::new("Модели не считаются в пределах карты, но каждый их треугольник рисуется в кадре. Ниже — что можно облегчить для всех копий разом, затем самые тяжёлые модели.").size(12.5).color(theme::TEXT_DIM));
     if let Some(n) = &st.pnote {
         ui.label(egui::RichText::new(n).size(13.0).color(theme::AXIS[1]));
+    }
+    let lost: Vec<String> = st.report.as_ref().map(|r| r.lost_models.clone()).unwrap_or_default();
+    if !lost.is_empty() {
+        let names = lost.iter().take(4).map(|m| model_name(m)).collect::<Vec<_>>().join(", ");
+        let more = if lost.len() > 4 { format!(" и ещё {}", lost.len() - 4) } else { String::new() };
+        let r = ui.label(
+            egui::RichText::new(format!(
+                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Если модели сделаны здесь («Сделать LOD»), значит сборка этой карты не видит папку «Ресурсов» проекта; до исправления верните прежние модели (Ctrl+Z) или не ставьте новые."
+            ))
+            .size(13.0)
+            .color(theme::WARN),
+        );
+        theme::mark(ui.ctx(), "opt:models:lost", r.rect);
     }
     if st.props_rev.is_none() {
         ui.horizontal(|ui| {
@@ -736,8 +799,18 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
     let mut lod_cmd: Option<Option<FixCmd>> = None;
     let lod_st = &st.lod;
     let lod_tex = &mut st.lod_tex;
+    let has_models = st.props.iter().any(|r| r.tris > 0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (kind, ids, tris) in &st.pfix {
+        if !has_models {
+            let r = ui.label(egui::RichText::new("На карте пока нет моделей — облегчать нечего.").size(13.0).color(theme::TEXT_DIM));
+            theme::mark(ui.ctx(), "opt:models:none", r.rect);
+            return;
+        }
+        if st.pfix.iter().all(|(_, ids, _)| ids.is_empty()) {
+            ui.label(egui::RichText::new("Для всех копий разом менять нечего: дальность исчезания, тени и неподвижность уже в порядке.").size(13.0).color(theme::TEXT_DIM));
+        }
+        // a card with nothing to change is only noise
+        for (kind, ids, tris) in st.pfix.iter().filter(|(_, ids, _)| !ids.is_empty()) {
             let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -776,30 +849,47 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
             }
             let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                // name, numbers and buttons on lines of their own: long model names must not run into the buttons
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(format!("{}.", k + 1)).size(14.0).color(theme::TEXT_FAINT));
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(model_name(&r.model)).size(14.0).color(theme::TEXT));
-                        let lod = if r.facts.lods > 1 { format!("LOD: {}", r.facts.lods - 1) } else { "без LOD — вдали рисуется целиком".to_string() };
-                        ui.label(egui::RichText::new(format!("{} × {} треуг. · {lod}", crate::names::count(r.ids.len(), "копия", "копии", "копий"), fmt_n(r.facts.tris as f64))).size(12.0).color(if r.facts.lods > 1 { theme::TEXT_DIM } else { theme::WARN }));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
-                        theme::mark(ui.ctx(), format!("opt:model:{k}:show"), b.rect);
-                        if b.on_hover_text("Выделить все копии").clicked() {
-                            sel = Some(r.ids.clone());
-                        }
-                        if lod_can(&r.facts) {
-                            let on = lod_st.as_ref().is_some_and(|l| l.src == r.model);
-                            let b = ui.add(egui::Button::new(egui::RichText::new("Сделать LOD").size(13.5)).selected(on).min_size(egui::vec2(110.0, 30.0)));
-                            theme::mark(ui.ctx(), format!("opt:model:{k}:lod"), b.rect);
-                            if b.on_hover_text("Упрощённые копии модели для дальних расстояний").clicked() {
-                                lod_open = Some((r.model.clone(), !on));
-                            }
-                        }
-                        ui.label(egui::RichText::new(fmt_n(r.tris as f64)).size(14.0).color(theme::ACCENT));
-                    });
+                    ui.label(egui::RichText::new(model_name(&r.model)).size(14.0).color(theme::TEXT));
                 });
+                let lod = if r.facts.lods > 1 {
+                    format!("упрощённых копий вдали (LOD): {}", r.facts.lods - 1)
+                } else {
+                    "без LOD — вдали рисуется целиком".to_string()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("{} треуг. в кадре", fmt_n(r.tris as f64))).size(13.0).color(theme::ACCENT));
+                    ui.label(
+                        egui::RichText::new(format!("= {} × {} · {lod}", crate::names::count(r.ids.len(), "копия", "копии", "копий"), fmt_n(r.facts.tris as f64)))
+                            .size(12.0)
+                            .color(if r.facts.lods > 1 { theme::TEXT_DIM } else { theme::WARN }),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 28.0)));
+                    theme::mark(ui.ctx(), format!("opt:model:{k}:show"), b.rect);
+                    if b.on_hover_text("Выделить все копии").clicked() {
+                        sel = Some(r.ids.clone());
+                    }
+                    if lod_can(&r.facts) {
+                        let on = lod_st.as_ref().is_some_and(|l| l.src == r.model);
+                        let b = ui.add(egui::Button::new(egui::RichText::new("Сделать LOD").size(13.5)).selected(on).min_size(egui::vec2(110.0, 28.0)));
+                        theme::mark(ui.ctx(), format!("opt:model:{k}:lod"), b.rect);
+                        if b.on_hover_text("Упрощённые копии модели для дальних расстояний").clicked() {
+                            lod_open = Some((r.model.clone(), !on));
+                        }
+                    }
+                });
+                if lost.iter().any(|m| m.eq_ignore_ascii_case(&r.model.replace('\\', "/"))) {
+                    let l = ui.label(egui::RichText::new("В последней сборке этой модели нет: компилятор не нашёл её файл.").size(12.5).color(theme::WARN));
+                    theme::mark(ui.ctx(), format!("opt:model:{k}:lost"), l.rect);
+                }
+                if lod_wanted(&r.facts) && lod_cards(&r.facts) {
+                    let l = ui.add(egui::Label::new(egui::RichText::new(LOD_CARDS_WHY).size(12.0).color(theme::TEXT_DIM)).wrap());
+                    theme::mark(ui.ctx(), format!("opt:model:{k}:nolod"), l.rect);
+                }
                 if let Some(l) = lod_st.as_ref().filter(|l| l.src == r.model) {
                     lod_panel(ui, l, lod_tex, &mut lod_cmd);
                 }
@@ -832,8 +922,20 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
 
 /// «Сделать LOD» is offered for a static model with no levels and enough triangles to gain from them.
 fn lod_can(f: &props::Facts) -> bool {
+    lod_wanted(f) && !lod_cards(f)
+}
+
+fn lod_wanted(f: &props::Facts) -> bool {
     f.ok && f.lods <= 1 && f.static_prop && f.tris >= lod::MIN_TRIS
 }
+
+/// Mostly loose leaf cards: the first level has to drop a fifth of the triangles and cards cannot lose any, so with
+/// more than 60 % of the triangles in cards simplification refuses anyway.
+fn lod_cards(f: &props::Facts) -> bool {
+    f.cards > 0.6
+}
+
+const LOD_CARDS_WHY: &str = "LOD не сделать: модель почти вся из плоских карточек листвы, упрощать в ней нечего. Облегчить можно, поставив её копии реже или заменив дальние похожей моделью с LOD.";
 
 fn lod_image(ctx: &egui::Context, tex: &mut std::collections::HashMap<std::path::PathBuf, egui::TextureHandle>, p: &std::path::Path) -> Option<egui::TextureHandle> {
     if let Some(t) = tex.get(p) {
@@ -956,6 +1058,11 @@ fn lod_panel(ui: &mut egui::Ui, l: &lod::Lod, tex: &mut std::collections::HashMa
 }
 
 /// The heaviest thing in one plain sentence, and the fix that needs no build to offer.
+/// A share in Russian style: «3,4 %», and «меньше 0,1 %» instead of a bare zero.
+fn pct_ru(p: f64) -> String {
+    if p < 0.1 { "меньше 0,1 %".into() } else { format!("{p:.1} %").replace('.', ",") }
+}
+
 pub fn verdict_text(rep: &Report) -> String {
     let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
     let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -997,7 +1104,14 @@ fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
         let r = ui.label(egui::RichText::new(verdict_text(rep)).size(13.5).color(theme::TEXT));
         theme::mark(ui.ctx(), "opt:verdict", r.rect);
     }
-    let Some(p) = disp::cached().filter(|p| p.lowered > 0) else { return };
+    let Some(p) = disp::cached() else { return };
+    if p.lowered == 0 {
+        if !p.held_text().is_empty() {
+            let r = ui.label(theme::faint(format!("{}. {}", disp::LABEL, p.held_text())));
+            theme::mark(ui.ctx(), "opt:disp:held", r.rect);
+        }
+        return;
+    }
     ui.add_space(4.0);
     let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1013,6 +1127,11 @@ fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
         });
         ui.label(egui::RichText::new(disp_gain(&p)).size(13.0).color(theme::ACCENT));
         ui.label(egui::RichText::new(DISP_WHAT).size(12.0).color(theme::TEXT_DIM));
+        let held = p.held_text();
+        if !held.is_empty() {
+            let r = ui.label(egui::RichText::new(held).size(12.0).color(theme::TEXT_DIM));
+            theme::mark(ui.ctx(), "opt:disp:held", r.rect);
+        }
     });
     theme::mark(ui.ctx(), "opt:disp", fr.response.rect);
 }
@@ -1042,7 +1161,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
         });
         ui.label(
             egui::RichText::new(
-                "Эти браши станут отдельной моделью (func_brush). Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
+                "Эти браши станут отдельной моделью из брашей. Внутри отдельной модели компилятор швы не латает, поэтому они уходят из предела. \
                  Взамен прибавится граней и вершин. Свет, тени и столкновения остаются. Применить можно только после проверки сборкой.",
             )
             .size(12.5)
@@ -1168,7 +1287,13 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
             }
         });
         if let Some(e) = &st.error {
-            ui.colored_label(theme::WARN, format!("Не прочитать сборку: {}. Собери карту («Собрать»), потом «Обновить».", read_error_ru(&e.to_string())));
+            let why = read_error_ru(&e.to_string());
+            if why == NO_BUILD {
+                // an unbuilt map is the normal start, not an error
+                ui.label(egui::RichText::new("Здесь появится, что в карте тяжелее всего, когда её соберёте: «Собрать» слева, потом «Обновить».").size(13.0).color(theme::TEXT_DIM));
+            } else {
+                ui.colored_label(theme::WARN, format!("Не прочитать сборку: {why}. Соберите карту ещё раз («Собрать»), потом «Обновить»."));
+            }
         }
         main_ui(ui, st, brushes);
         let Some(rep) = st.report.clone() else { return };
@@ -1233,14 +1358,18 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                 let shown = st.shown == Some((mats, r.piece));
                 let fr = egui::Frame::new().fill(if shown { theme::ACCENT_BG } else { theme::SURFACE }).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    // title, numbers and buttons on lines of their own: nothing runs into anything at any scale
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(format!("{}.", k + 1)).size(14.0).color(theme::TEXT_FAINT));
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&r.title).size(14.5).color(theme::TEXT));
-                            ui.label(egui::RichText::new(&r.sub).size(12.0).color(theme::TEXT_DIM));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
+                        ui.label(egui::RichText::new(&r.title).size(14.5).color(theme::TEXT));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{} · {} предела", m.amount(v), pct_ru(v / m.limit() * 100.0))).size(13.5).color(theme::ACCENT));
+                        ui.label(egui::RichText::new(&r.sub).size(12.0).color(theme::TEXT_DIM));
+                    });
+                    {
+                        ui.horizontal(|ui| {
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 28.0)));
                             theme::mark(ui.ctx(), format!("opt:show:{k}"), b.rect);
                             if b.on_hover_text("Перелететь туда и выделить").clicked() {
                                 click = Some(r.piece);
@@ -1249,7 +1378,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                             let can = !mats && m == Measure::Seams && p.world < p.solids.len() && !st.done.contains(&r.piece);
                             if can {
                                 let on = st.fix.as_ref().is_some_and(|f| f.piece == r.piece);
-                                let b = ui.add(egui::Button::new(egui::RichText::new("Облегчить").size(13.5)).selected(on).min_size(egui::vec2(100.0, 30.0)));
+                                let b = ui.add(egui::Button::new(egui::RichText::new("Облегчить").size(13.5)).selected(on).min_size(egui::vec2(100.0, 28.0)));
                                 theme::mark(ui.ctx(), format!("opt:fix:{k}"), b.rect);
                                 if b.on_hover_text("Как убрать эти швы из предела").clicked() {
                                     fix_open = Some((r.piece, !on));
@@ -1257,9 +1386,8 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
                             } else if st.done.contains(&r.piece) {
                                 ui.label(egui::RichText::new("сделано").size(13.0).color(theme::AXIS[1]));
                             }
-                            ui.label(egui::RichText::new(format!("{} · {:.1} %", fmt_n(v), v / m.limit() * 100.0)).size(14.0).color(theme::ACCENT));
                         });
-                    });
+                    }
                     if let Some(f) = st.fix.as_ref().filter(|f| f.piece == r.piece && !mats) {
                         fix_panel(ui, f, rev, &mut fix_cmd);
                     }
@@ -1402,10 +1530,40 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         "models" => Ok(json!({
             "open": st.open, "models": st.models, "ready": st.props_rev.is_some() && st.pcmd.is_none(), "note": st.pnote, "lod": lod_json(st),
             "lod_can": st.props.iter().filter(|r| lod_can(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
+            "lost": st.report.as_ref().map(|r| r.lost_models.clone()).unwrap_or_default(),
+            "lod_cards": st.props.iter().filter(|r| lod_wanted(&r.facts) && lod_cards(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
             "fixes": st.pfix.iter().map(|(k, ids, tris)| json!({"kind": k.code(), "copies": ids.len(), "tris": tris, "ids": ids.iter().take(2000).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "rows": st.props.iter().take(req.top.unwrap_or(10)).map(props::row_json).collect::<Vec<_>>(),
         })),
         "disp" | "disp_apply" => Ok(json!({"plan": disp::cached().map(|p| disp::json_of(&p)), "queued": st.disp_cmd, "note": st.note, "verdict": st.report.as_ref().map(|r| verdict_text(r)), "over": over_text()})),
         o => Err(format!("op: heavy, wait, models, disp or disp_apply, not {o}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_the_compiler_could_not_load_are_read_from_its_logs() {
+        let d = std::env::temp_dir().join(format!("rh_lost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("final")).unwrap();
+        let bsp = d.join("final/map.bsp");
+        std::fs::write(&bsp, b"VBSP").unwrap();
+        std::fs::write(d.join("vbsp.log"), "Processing...\nFailed to load studio model: models\\RH_X\\lod\\Oak.mdl\nFailed to load studio model: models/rh_x/lod/oak.mdl\n").unwrap();
+        std::fs::write(d.join("final/map.log"), "Failed to load studio model: models/stump.mdl\n").unwrap();
+        std::fs::write(d.join("notes.txt"), "Failed to load studio model: models/not_a_log.mdl\n").unwrap();
+        let mut got = lost_models(&bsp);
+        got.sort();
+        assert_eq!(got, vec!["models/rh_x/lod/oak.mdl".to_string(), "models/stump.mdl".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leaf_card_models_are_not_offered_a_lod() {
+        let f = |cards: f32| props::Facts { ok: true, tris: 466, lods: 1, size: 190.0, static_prop: true, cards };
+        assert!(!lod_can(&f(0.65)) && lod_wanted(&f(0.65)));
+        assert!(lod_can(&f(0.29)));
     }
 }

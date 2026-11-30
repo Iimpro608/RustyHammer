@@ -214,6 +214,9 @@ try:
 
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=10)
     check(not e.call(cmd='status').get('dirty'), 'saved')
+    ga = ground_alphas(e.app()['map'])
+    # grass is the second texture of its blend: every grass vertex, old and new squares alike, at 255
+    check(ga.get('NATURE/BLENDDIRTGRASS001A') == {255}, f'grass squares keep the grass blend: {ga}')
     e.call(cmd='compile', op='start', mode='draft')
     t0 = time.time()
     while time.time() - t0 < 300:

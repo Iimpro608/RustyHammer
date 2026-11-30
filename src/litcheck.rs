@@ -108,6 +108,53 @@ impl Sampler {
         (self.fast(p, n), false)
     }
 
+    /// Why a player standing at `feet` (Bevy) is in the dark, in plain words: what the moon and sky do there
+    /// and what the nearest lights do.
+    pub fn why_dark(&self, feet: Vec3, names: &dyn Fn(u64) -> String) -> String {
+        let c = feet + Vec3::Y * CHEST;
+        let m = |d: f32| (d * 0.01905).round().max(1.0) as i64;
+        let mut parts: Vec<String> = Vec::new();
+        let covered = self.sky.as_ref().is_some_and(|s| s.open(c) <= 0.0);
+        if covered {
+            parts.push("над головой крыша: луна и небо сюда не светят".into());
+        } else if let Some(s) = &self.sun {
+            let ld = bv(s.dir_to_light).normalize_or_zero();
+            if ld.y > 0.0 && self.bvh.ray(c, ld, 60000.0).is_some() {
+                parts.push("луну загораживает стена, дом или дерево".into());
+            } else if lum(s.intensity) + lum(s.ambient) < 0.05 {
+                parts.push("луна на этой карте светит слабо".into());
+            }
+        } else {
+            parts.push("на карте нет луны и неба".into());
+        }
+        if self.lights.is_empty() {
+            parts.push("на карте нет ни одного источника света — поставьте фонарь или факел".into());
+            return capital(&parts.join("; "));
+        }
+        // nearest lights by how far they are from reaching here
+        let mut near: Vec<(f32, &DocLight)> = self.lights.iter().map(|l| (bv(l.origin).distance(c), l)).collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let reaching: Vec<&(f32, &DocLight)> = near.iter().filter(|(d, l)| *d <= l.reach()).collect();
+        if reaching.is_empty() {
+            let (d, l) = near[0];
+            parts.push(format!("ближайший свет — {} в {} м, а светит он только на {} м", names(l.id), m(d), m(l.reach())));
+            return capital(&parts.join("; "));
+        }
+        let (blocked, open): (Vec<_>, Vec<_>) = reaching.into_iter().partition(|(d, l)| {
+            let to = bv(l.origin) - c;
+            *d > 2.0 && self.bvh.ray(c, to / *d, *d - 1.0).is_some()
+        });
+        match blocked.as_slice() {
+            [] => {}
+            [(d, l)] => parts.push(format!("{} в {} м закрыт стеной или полом", names(l.id), m(*d))),
+            [(d0, _), .., (d1, _)] => parts.push(format!("{} в {}–{} м закрыты стенами или полом", crate::names::count(blocked.len(), "источник", "источника", "источников"), m(*d0), m(*d1))),
+        }
+        if let Some((d, l)) = open.first() {
+            parts.push(format!("{} в {} м светит сюда слишком слабо: прибавьте ему яркость или дальность", names(l.id), m(*d)));
+        }
+        capital(&parts.join("; "))
+    }
+
     /// Mean light over the six sides of a player whose feet are at `feet` (Bevy); `None` inside solid space.
     pub fn player(&self, feet: Vec3) -> Option<f32> {
         let c = feet + Vec3::Y * CHEST;
@@ -128,6 +175,29 @@ impl Sampler {
 pub struct Spot {
     pub feet: Vec3,
     pub level: f32,
+    /// Why it is dark there, in plain words.
+    pub why: String,
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// How a light is called in the explanations: its own name, else what it is.
+fn light_names(ed: &Editor) -> std::collections::HashMap<u64, String> {
+    ed.doc
+        .points()
+        .filter(|(_, e)| e.class().eq_ignore_ascii_case("light") || e.class().eq_ignore_ascii_case("light_spot"))
+        .map(|(id, e)| {
+            let n = match e.get("targetname").filter(|s| !s.is_empty()) {
+                Some(t) => format!("источник «{t}»"),
+                None if e.class().eq_ignore_ascii_case("light_spot") => "прожектор".to_string(),
+                None => "источник света".to_string(),
+            };
+            (id, n)
+        })
+        .collect()
 }
 
 pub struct DarkReport {
@@ -172,7 +242,7 @@ impl Check {
             "dark_busy": self.dark_job.is_some(),
             "dark": self.dark.as_ref().map(|(_, r)| serde_json::json!({
                 "samples": r.samples, "dark": r.dark,
-                "spots": r.spots.iter().take(5).map(|s| serde_json::json!({"feet": crate::litbake::src(s.feet).to_array(), "level": s.level})).collect::<Vec<_>>(),
+                "spots": r.spots.iter().take(5).map(|s| serde_json::json!({"feet": crate::litbake::src(s.feet).to_array(), "level": s.level, "why": s.why})).collect::<Vec<_>>(),
             })),
             "bad_busy": self.bad_job.is_some(),
             "bad": self.bad.as_ref().map(|(_, l)| l.iter().map(|b| serde_json::json!({"id": b.id, "name": b.name, "why": b.why})).collect::<Vec<_>>()),
@@ -305,7 +375,7 @@ pub fn spawns(ed: &Editor) -> Vec<Vec3> {
         .collect()
 }
 
-fn dark_report(s: Sampler, spawns: Vec<Vec3>, terrain: Option<Arc<Bvh>>) -> DarkReport {
+fn dark_report(s: Sampler, spawns: Vec<Vec3>, terrain: Option<Arc<Bvh>>, names: std::collections::HashMap<u64, String>) -> DarkReport {
     let pts = walkable(&s.bvh, terrain.as_deref(), &spawns);
     let levels: Vec<(Vec3, f32)> = pts.par_iter().filter_map(|p| s.player(*p).map(|l| (*p, l))).collect();
     let dark = levels.iter().filter(|(_, l)| *l < DARK).count();
@@ -317,9 +387,13 @@ fn dark_report(s: Sampler, spawns: Vec<Vec3>, terrain: Option<Arc<Bvh>>) -> Dark
             *e = (*p, *l);
         }
     }
-    let mut spots: Vec<Spot> = best.into_values().map(|(feet, level)| Spot { feet, level }).collect();
+    let mut spots: Vec<Spot> = best.into_values().map(|(feet, level)| Spot { feet, level, why: String::new() }).collect();
     spots.sort_by(|a, b| a.level.total_cmp(&b.level));
     spots.truncate(30);
+    let name = |id: u64| names.get(&id).cloned().unwrap_or_else(|| "источник света".into());
+    for sp in spots.iter_mut().filter(|sp| sp.level < 0.03) {
+        sp.why = s.why_dark(sp.feet, &name);
+    }
     DarkReport { spots, samples: levels.len(), dark }
 }
 
@@ -420,10 +494,11 @@ fn start_dark(world: &mut World) {
     let mode = world.resource::<Lit>().mode;
     let spawns = spawns(world.resource::<Editor>());
     let terrain = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.terrain());
+    let names = light_names(world.resource::<Editor>());
     let (tx, rx) = mpsc::channel();
     crate::bg::spawn(move || {
         let t = std::time::Instant::now();
-        let r = dark_report(s, spawns, terrain);
+        let r = dark_report(s, spawns, terrain, names);
         crate::wlog!("тёмные места: {} точек у ног, темно в {}, {:.1} с", r.samples, r.dark, t.elapsed().as_secs_f32());
         let _ = tx.send(r);
     });
@@ -483,6 +558,12 @@ fn window(world: &mut World) {
     // the two lists share what is left under the fixed rows
     let list_h = ((max_h - 330.0) / 2.0).clamp(70.0, 220.0);
     let where_ = spot_names(world);
+    // «Осветить» puts the light tool's current lamp down; window light needs a wall, so a lantern there
+    let mut lamp = world.get_resource::<crate::ui::UiState>().map(|u| u.lamp.clone()).unwrap_or_default();
+    if lamp.kind == crate::lamp::Kind::Window {
+        lamp.pick(crate::lamp::Kind::Lantern);
+    }
+    let lamp_word = crate::lamp::info(lamp.kind).label;
     {
         let mut c = world.resource_mut::<Check>();
         let c = &mut *c;
@@ -527,10 +608,13 @@ fn window(world: &mut World) {
                         100.0 * r.dark as f32 / r.samples.max(1) as f32,
                         SPOT_CELL as i32
                     )));
+                    if r.spots.iter().all(|s| s.why.is_empty()) {
+                        ui.label(theme::dim("Тёмных мест нет: луна и источники света достают везде, куда можно дойти."));
+                    }
                     egui::ScrollArea::vertical().id_salt("dark_spots").max_height(list_h).show(ui, |ui| {
-                        egui::Grid::new("dark_spots_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
-                            for (k, s) in r.spots.iter().enumerate() {
-                                let p = src(s.feet);
+                        for (k, s) in r.spots.iter().enumerate() {
+                            let p = src(s.feet);
+                            ui.horizontal(|ui| {
                                 ui.label(where_(p)).on_hover_text(format!("{:.0} {:.0} {:.0}", p.x, p.y, p.z));
                                 ui.label(theme::dim(words(s.level))).on_hover_text(format!("свет на игроке {:.4}", s.level));
                                 let r = ui.small_button("Встать").on_hover_text("Камера на высоту глаз игрока в этом месте");
@@ -538,9 +622,19 @@ fn window(world: &mut World) {
                                 if r.clicked() {
                                     acts.push(Action::Camera { pos: Some((p + bevy::math::Vec3::Z * 64.0).to_array()), ang: None });
                                 }
-                                ui.end_row();
+                                if !s.why.is_empty() {
+                                    let r = ui.small_button("Осветить").on_hover_text(format!("Поставить здесь {} из инструмента «Свет»", lamp_word.to_lowercase()));
+                                    theme::mark(ui.ctx(), format!("light:fix:{k}"), r.rect);
+                                    if r.clicked() {
+                                        acts.push(lamp.place(s.feet, bevy::math::Vec3::Y));
+                                    }
+                                }
+                            });
+                            if !s.why.is_empty() {
+                                ui.label(theme::faint(&s.why));
                             }
-                        });
+                            ui.add_space(2.0);
+                        }
                     });
                 }
                 theme::section(ui, "Источники, которые ничего не освещают");

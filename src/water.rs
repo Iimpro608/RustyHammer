@@ -86,7 +86,35 @@ struct WaterGizmo;
 pub fn add(app: &mut App) {
     // drawn over the ground: the outline of a pool is mostly below the hills around it
     app.insert_gizmo_config(WaterGizmo, GizmoConfig { depth_bias: -1.0, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
-    app.init_resource::<WaterDraw>().add_systems(Update, preview);
+    app.init_resource::<WaterDraw>().add_systems(Update, (preview, drop_on_tool_change));
+}
+
+/// Taking another tool while «Создать воду» or «Новый рельеф» waits for a drag puts that drawing away:
+/// otherwise the next strokes of the new tool become a rectangle of water. The tool is read one frame after
+/// arming, since a button may arm and switch the tool in the same frame.
+fn drop_on_tool_change(u: Option<Res<crate::ui::UiState>>, mut w: ResMut<WaterDraw>, mut t: ResMut<crate::disp_new::TerrainDraw>, mut seen: Local<[Option<Option<crate::ui::Tool>>; 2]>) {
+    let Some(u) = u else { return };
+    for (k, armed) in [w.armed, t.armed].into_iter().enumerate() {
+        if !armed {
+            seen[k] = None;
+            continue;
+        }
+        match &seen[k] {
+            None => seen[k] = Some(None),
+            Some(None) => seen[k] = Some(Some(u.tool.clone())),
+            Some(Some(at)) if *at != u.tool => {
+                if k == 0 {
+                    w.armed = false;
+                    w.start = None;
+                } else {
+                    t.armed = false;
+                    t.start = None;
+                }
+                seen[k] = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn is_water(b: &Brushes, id: u64) -> bool {

@@ -50,6 +50,8 @@ pub struct GripDrag {
     /// whether that plane is the vertical one (Alt).
     base: Vec3,
     anchor: Option<Vec3>,
+    /// Face drags: where the press met the face's line.
+    t0: Option<f32>,
     up: bool,
     /// Head-on face drags: the press point and the units one pointer pixel stands for at the face.
     head_on: Option<(Vec2, f32)>,
@@ -208,8 +210,11 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
                         d.dist = (((p0.y - p.y) * upp) / grid).round() * grid;
                     }
                     None => {
+                        // measured from where the press met the line: the press is up to a reach away from
+                        // the grip's centre, and a plain click must not move the face a grid step
                         if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
-                            d.dist = (t / grid).round() * grid;
+                            let t0 = *d.t0.get_or_insert(t);
+                            d.dist = ((t - t0) / grid).round() * grid;
                         }
                     }
                 },
@@ -286,7 +291,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         }
         _ => None,
     };
-    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, up: alt, head_on, refused: None, checked: None });
+    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0: None, up: alt, head_on, refused: None, checked: None });
     true
 }
 

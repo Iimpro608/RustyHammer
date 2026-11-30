@@ -807,6 +807,7 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
             Ok(json!({"show": st.show}))
         }
         ProjectReq::Set { name, game, game_content, output, tools, map } => {
+            let open = map_path(world);
             edit(world, |l| {
                 if let Some(n) = name {
                     l.proj.name = n;
@@ -818,7 +819,15 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
                     l.proj.game_content = g;
                 }
                 if let Some(o) = output {
-                    l.proj.output = if o.trim().is_empty() { String::new() } else { l.rel(Path::new(o.trim())) };
+                    let rel = if o.trim().is_empty() { String::new() } else { l.rel(Path::new(o.trim())) };
+                    if let Some(m) = &open {
+                        let mut t = l.clone();
+                        t.proj.output = rel.clone();
+                        if let Some(why) = crate::plainbuild::output_refused(&t, m) {
+                            return Err(why);
+                        }
+                    }
+                    l.proj.output = rel;
                 }
                 for (k, v) in tools.unwrap_or_default() {
                     let rel = if v.trim().is_empty() { String::new() } else { l.rel(Path::new(v.trim())) };

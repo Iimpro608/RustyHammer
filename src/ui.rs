@@ -2884,7 +2884,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Новый браш");
+                theme::section(ui, "Новый блок");
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

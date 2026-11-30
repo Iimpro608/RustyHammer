@@ -175,17 +175,22 @@ pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip:
         ui.painter().rect_filled(bar, 1, ACCENT);
     }
     let big = h >= 56.0;
-    // below this the caption does not fit: the icon alone, its name goes into the tooltip
-    let bare = h < 44.0;
-    let isz = if big { 28.0 } else { 24.0 };
+    // a short tile keeps its caption under a smaller icon; below `bare` the caption does not fit at all and
+    // the name goes into the tooltip
+    let compact = h < 44.0;
+    let bare = h < 38.0;
+    let isz = if big { 28.0 } else if compact && !bare { 18.0 } else { 24.0 };
     let ir = if bare {
         Rect::from_center_size(rect.center(), vec2(isz, isz))
+    } else if compact {
+        Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 4.0 + isz / 2.0), vec2(isz, isz))
     } else {
         Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + isz / 2.0 + if big { 2.0 } else { 1.0 }), vec2(isz, isz))
     };
     icons::paint(ui.painter(), ir, icon, fg, set);
     if !bare {
-        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, label, FontId::proportional(if big { 12.5 } else { 11.5 }), fg);
+        let (dy, px) = if big { (9.0, 12.5) } else if compact { (7.5, 10.5) } else { (9.0, 11.5) };
+        ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - dy), egui::Align2::CENTER_CENTER, label, FontId::proportional(px), fg);
     }
     let tip = if bare { format!("{label}\n{tip}") } else { tip.to_string() };
     let resp = if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) };

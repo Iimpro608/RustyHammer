@@ -227,3 +227,136 @@ Each was reproduced first; each check fails on the code before the fix.
   - `rt_paint.py <py> sbter/autopainted_sel.vmf`: ALL OK with the patched Python; fails with `py_pre_whole`.
   - vbsp++ cuts at the river, the mountain side and the selection: CUT OK.
   - t1, t3, t4w and t5p (1.0/1.5) pass again; cargo test 66.
+
+## «Площадка», «Размыть», «Склон», «Штамп» (done in the editor, 2026-11-30)
+
+- New brushes in «Рельеф»; the row now holds 11 brushes, in three rows on the card.
+- «Площадка» (sculpt.rs): ground under the stroke goes to the height where the stroke began. It is full over the
+  inner 65% of the radius and slopes off to the rim. It works from the ground as the stroke found it, so going
+  back over the stroke's own path changes nothing. A new stroke over the same place widens the slope.
+- «Размыть» (sculpt.rs): one whole Taubin pass (λ 0.6, μ −0.63), mixed in by the brush weight each frame.
+  - The first version scaled both steps down. That amplifies bumps (unit test `blur_keeps_broad_forms`: the old
+    way took the roughness from 4477 to 5338). The test now runs the brush's own way.
+- `src/shapes.rs`: «Склон» and «Штамп» are laid with clicks.
+  - «Склон»: the first click sets the start and the second the end. The ground between them gets an even slope,
+    full across the width and fading over a shoulder. Width has its own slider; the wheel sets it. Esc drops the
+    start and keeps the tool. A preview strip runs from the start to the cursor.
+  - «Штамп»: Холм, Курган, Яма, Воронка, Канава. A ghost of rings and spokes shows the shape pressed into the
+    ground. R turns it 45° (Shift+R back) instead of opening the ruler. The wheel sets the size; «Высота» (the
+    strength) sets the height, a third of the radius at 35.
+  - Both only move existing vertices, close seams, take things standing on the ground along, and are one undo
+    step.
+- Hooks:
+  - main.rs: `mod shapes` and `shapes::add`.
+  - disp_make.rs: op `shapes` (report).
+  - ui.rs, three spots: wheel sets the ramp width; Esc drops the ramp start; R turns the stamp.
+  - sculpt.rs: SculptUi fields; `follow_ground` is pub(crate).
+  - ui/terrain.rs: «Склон» shows width instead of radius and strength; «Штамп» shows its shapes, «Размер» and
+    «Высота».
+- Checks:
+  - `t7s.py`: ALL OK at 1.0 (×3) and 1.5 (×2).
+    - Hill: top raised by h; ground past the stamps untouched. Ditch turned 90° runs north–south. Crater: bowl
+      and rim.
+    - Plateau: 12 vertices level, spread 0.00.
+    - Blur on a roughened hill: roughness 14.0 → 5.4. The hill lost 22 units against 69 with «Сгладить» on a
+      twin hill.
+    - Ramp: 24 vertices on the slope, worst 0.78; past the shoulders untouched.
+    - No displacement added; undo all gives the file back byte for byte.
+  - `rt_paint.py <py> sbter/shaped.vmf`: ALL OK (6 disp_edit, 1 change for a thing that followed the ground).
+  - vbsp++ cut of the six changed brushes: CUT OK.
+  - t1, t2, t3, t4w, t5p, t5a pass; cargo test 69.
+- `terlib.Ed` now removes the sandbox's autosaves before starting. Periodic autosaves of earlier runs opened the
+  recovery window and t2 failed under it.
+- Seen twice, not reproduced since: PermissionError on the map file when a check started right after a crashed
+  run.
+
+## «Тропа» (done in the editor, 2026-11-30)
+
+- `src/trail.rs`: brush «Тропа» (code `path`) in «Рельеф».
+- Points:
+  - A click on the ground adds a point; a press near a point grabs it, and dragging moves it.
+  - Backspace takes the last point back and Esc drops them all; the tool stays.
+  - Points write nothing. A ghost shows the middle and both edges along a Catmull-Rom curve, and a ring at each
+    point.
+- Laying it:
+  - Enter or «Проложить тропу».
+  - The ground is levelled across the width and eased into the slope beside it (shoulder = half the width, at
+    least 64).
+  - Along the path the height follows the ground, evened out over about the width.
+  - The texture covers the inner 60% of the width with a soft edge.
+  - One undo step, things on the ground follow, the points clear. Only existing vertices move.
+- Texture:
+  - Chosen on the card, or «сама подберётся».
+  - The automatic one is the palette texture whose colour differs most from what the path covers. It counts only
+    faces that take it without losing a texture elsewhere on the face.
+  - First version took the texture that changed alphas most. On this field both textures of FIELD_G are almost
+    one colour, so the path did not show. Unit test `the_default_path_shows`; t8p checks the screen.
+  - With a chosen texture on a face that shows both of its textures, the path replaces the one it covers less on
+    the whole face. The card says so.
+- Limit seen on Вдовье поле: on FIELD_G faces showing both textures, the only texture that goes on without
+  loss is the other dirt. The path then shows faintly (screen change 8 levels of grey, 0 beside it). A path in
+  a texture of another blend is a choice on the card.
+- Hooks:
+  - main.rs: `mod trail` and `trail::add`.
+  - disp_make.rs: op `path`.
+  - paint.rs: the palette report has `rgb`.
+  - ui.rs: wheel sets the path width; Esc drops the points; Enter and Backspace while points exist.
+  - sculpt.rs: `Brush::Trail`, SculptUi path fields, viewport route.
+  - ui/terrain.rs: card and report.
+- Checks:
+  - `t8p.py`: ALL OK at 1.0 and 1.5.
+    - Clicks, drag, Backspace, Esc.
+    - Across a hill flank that tilted up to 50, the path is level to 2.1. Bend along ≤ 0.6 per 16 units.
+    - One texture down the middle (34/34). Colour off the covered ground 0.10. Screen band changed.
+    - Ground beside untouched (1169 vertices). A chosen texture: 34/34.
+    - No displacement added; undo all gives the file back byte for byte.
+  - `rt_paint.py <py> sbter/pathed.vmf`: ALL OK.
+  - vbsp++ cut: CUT OK.
+  - t1, t2, t3, t4w, t5p, t5a, t7s pass; cargo test 73.
+
+## Checks at any frame rate; «Новый рельеф» over ground; paint question outline
+
+- Checks under the reactive frame loop (200+ fps, sleeps when idle):
+  - t2's "brush 70 units off" was the checks' window centre. They took it from the largest ui rect, and
+    clipped catalogue tiles report rects below the window (988 > 900). `terlib.Ed.window()` / `centre()`
+    now read the size from a window shot; all checks use them.
+  - The brush maths were already time-based (`s·RATE·dt`, dt ≤ 0.1 s).
+  - input.rs: `{"sleep": ms}` and `{"drag": {"to": …, "ms": …}}` count wall time; frame steps are unchanged.
+    t1 rests 600 ms, t2 holds 4 s.
+  - Reproduced on an integration build (133297e + this input.rs): t1, t2 fail before, ALL OK after, at 1.0 and 1.5.
+- Things on the ground now join the step of the shape that moved them. `follow_ground` takes the label: history
+  joins only the same id and label, so «Штамп», «Склон», «Тропа» under a thing made two undo steps.
+  t7s (barrel on the hill) failed before; t8p has a barrel on the path.
+- «Новый рельеф» over ground:
+  - Releasing over ground asks «Заменить её?» and keeps the red part drawn. «Заменить землю» (or Enter)
+    moves the vertices inside to the Coons blend of the border: what new land would start as. «Не надо»,
+    Esc or a new drag answer no; Esc does not also close the tool.
+  - Nothing is added; paint stays; border and outside stay; things follow; one undo step.
+  - Only the uppermost ground near the drag height moves. Where part of the rectangle has no ground, nothing
+    appears there and the question says to draw that part separately (tiles would cut across the edge).
+  - Goals are taken from the ground as it was, before any vertex moves: a moved twin on the next patch would
+    otherwise hide the vertex and the seam would be averaged half way.
+  - Handles no longer take presses while it is armed (a corner press dragged the selected barrel).
+  - `t9r.py`: ALL OK at 1.0 and 1.5. Inside within 0.000 of the blend computed from the file;
+    outside 0.0000; alphas unchanged; no seam opened; the barrel stays on the ground; Ctrl+Z byte for byte.
+    rt_paint on replaced.vmf ALL OK; vbsp++ cut CUT OK.
+  - t3n: the partly-empty rectangle asks, Esc keeps the drawing on.
+- «Красить» question: the square that the answer changes is outlined on the ground while it is up.
+  Report `ask_square`; t5p checks it against the face.
+- t7s: the blur/smooth strokes get an explicit time (24 steps of 200 ms). Their old 5-frame steps were
+  calibrated on a slower frame rate. In ms at 83 ms a step the stroke was too short for the 0.6 threshold
+  (11.19 -> 7.31). With 200 ms: blur 11.21 -> 5.75, top 85 -> 65; smooth 10.57 -> 1.11, top 81 -> 16.
+- t5p with ms strokes on the integration exe (133297e + input.rs): the alpha check passes (5 vertices
+  below 200). Its one failure, `ask_square`, is new in 6d81ec8, so that exe cannot pass it.
+
+## State at 2026-11-30 03:45
+
+- Done and committed: everything above, up to 6d81ec8 plus the t7s timing commit. Batch 4 (a65118d)
+  has 6d81ec8. On the tip, all ALL OK: t1, t2, t3, t3n, t4w, t5p, t5a, t7s, t8p, t9r; cargo test 73.
+- In progress: nothing.
+- Next, in this order:
+  1. «Красить» before any hover: show the picture+name swatches as «Авто-краска» does, not
+     file-name chips (wf-ux, integration 312eeea, ux_walk.py stage 5).
+  2. «Авто-краска» click that writes nothing (ground already matches): say «здесь уже так» on the card
+     (wf-ux repro: near place:baggage_o0 after raise/smooth).
+  3. The rest of the UE5-style list from the lead, after «Тропа».

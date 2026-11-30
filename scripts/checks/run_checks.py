@@ -6,7 +6,7 @@ from sb8lib import W, SB
 
 # the scripts of the checkout this runner lives in, so each worktree runs its own versions
 CHECKS = os.path.dirname(os.path.abspath(__file__)).replace('\\', '/')
-UXOVL = 'C:/Users/user/Desktop/gmod-server/tools/map-editor/qa_1129/scripts/uxovl.py'
+UXOVL = 'C:/Users/user/Desktop/RustyHammer/qa_1129/scripts/uxovl.py'
 PY = sys.executable
 GEN = W + '/base/rp_widowsfield_a1.gen.vmf'
 # python-only fixtures, then scripts that need a running editor

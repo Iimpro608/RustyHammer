@@ -6,4 +6,4 @@ if [ "$1" = open ]; then
   PYTHONIOENCODING=utf-8 C:/Users/user/AppData/Local/Microsoft/WindowsApps/python.exe C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools/edits.py open --no-launch
   exit
 fi
-C:/Users/user/Desktop/gmod-server/tools/map-editor/wfedit/target/release/wfedit.exe --control 27735 --hidden > $SB/$1.log 2> $SB/$1.err
+C:/Users/user/Desktop/RustyHammer/wfedit/target/release/wfedit.exe --control 27735 --hidden > $SB/$1.log 2> $SB/$1.err

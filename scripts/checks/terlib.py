@@ -45,7 +45,7 @@ class Ed:
                     os.remove(W + '/autosave/' + f)
         self.tag = tag
         log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(PORT), '--hidden', *args], env=env(extra_env), stdout=log[0], stderr=log[1])
+        self.proc = ownport.start(lambda: subprocess.Popen([EXE, '--control', str(PORT), '--hidden', *args], env=env(extra_env), stdout=log[0], stderr=log[1]), tag)
         self.n = 0
         ownport.wait(self.proc, PORT, f'{W}/{tag}.err', 180)
         self.sock = socket.create_connection(('127.0.0.1', PORT), timeout=600)

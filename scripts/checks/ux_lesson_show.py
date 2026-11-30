@@ -82,12 +82,14 @@ for n, lid in enumerate(IDS):
         if wait_mark('lesson:show', tries=3, frames=3):
             click('lesson:show', frames=10)
             ok = False
-            for _ in range(80):
+            # a held stroke plays for several seconds: wait by the clock, not by frames
+            end = time.time() + 25
+            while time.time() < end:
                 ls = lesson()
                 if not ls or (ls.get('step') or 0) > k:
                     ok = True
                     break
-                e.settle(6)
+                time.sleep(0.3)
             if ok:
                 shown.append(k + 1)
             else:

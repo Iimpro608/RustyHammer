@@ -13,8 +13,8 @@ L.done(0, '«Земля» open')
 L.click('tool:Лепить')
 L.done(1, '«Лепить» in hand')
 L.click('terrain:brush:raise', frames=4)
-for _ in range(3):
-    L.stroke([[200, 100, 0], [300, 300, 0], [100, 400, 0], [0, 250, 0], [200, 100, 0]])
+# back and forth over one place: a press held still stops rising after a little
+L.stroke([[100, 250, 0], [300, 250, 0], [100, 250, 0], [300, 250, 0], [100, 250, 0], [300, 250, 0]], hold=400)
 L.done(2, 'a hill')
 L.click('terrain:brush:stamp', frames=4)
 L.click('terrain:stamp:pit', frames=4)

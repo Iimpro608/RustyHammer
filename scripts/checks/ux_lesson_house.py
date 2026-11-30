@@ -187,8 +187,11 @@ else:
     click('lesson:show', frames=20)
     e.check(len((e.call(cmd='history') or {}).get('undo', [])) > u0, '«Показать» places the barrels')
 step_done(13, 'two barrels')
-e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'furnituretable'}, frames=20)
+# as the card says: the «Мебель» kind, then the word «стол»
+e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'стол'}, frames=20)
+e.check(click('kind:kind_furniture'), 'the card points at «Мебель» and it is on screen')
 e.settle(20)
+e.shot('lesson_table_search')
 if wait_mark('model:0', tries=4):
     click('model:0')
     tap(px([260, -230, Z]))

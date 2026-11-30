@@ -32,6 +32,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         return;
     }
     theme::section(ui, "Кисть «Растения»");
+    // on top: the card scrolls to leave the catalogue room, and a line at its foot is the first thing cut off
+    if u.foliage.models.is_empty() {
+        ui.colored_label(theme::WARN, "Выберите набор ниже, щёлкните модель в каталоге или Alt+щелчок по дереву на карте");
+    }
     let r = ui.button("Заселить область…").on_hover_text("Расставить растения по правилам на целой области: лес с опушкой, луг, берег…");
     theme::mark(ui.ctx(), "foliage:populate", r.rect);
     if r.clicked() {
@@ -167,9 +171,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     theme::mark(ui.ctx(), "foliage:lean", r.rect);
     let r = ui.checkbox(&mut u.foliage.erase_any, "Shift стирает любые вещи").on_hover_text("Иначе Shift убирает только модели этой кисти");
     theme::mark(ui.ctx(), "foliage:erase_any", r.rect);
-    if u.foliage.models.is_empty() {
-        ui.colored_label(theme::WARN, "Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте");
-    } else {
+    if !u.foliage.models.is_empty() {
         let mut drop = None;
         let mut want = Vec::new();
         ui.horizontal_wrapped(|ui| {

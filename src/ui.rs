@@ -3228,7 +3228,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Foliage => {
             // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
             let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
-            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need.min(ui.available_height() * 0.6)) };
+            // below it the catalogue needs about 330 points for its search, filters and one row of tiles
+            let room = (ui.available_height() - 330.0).max(150.0);
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need).min(room) };
             let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
             theme::mark(ui.ctx(), "foliage:card", out.inner_rect);
         }

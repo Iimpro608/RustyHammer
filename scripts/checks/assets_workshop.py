@@ -57,7 +57,7 @@ def tile_point(ed):
     r = ed.rect('model:0')
     u = ed.ui()
     z = u.get('zoom') or 1
-    bottom = u['view_rect'][3] * z
+    bottom = u['view_rect'][3]
     for _ in range(12):
         if r[1] + 30 * z < bottom:
             break
@@ -136,7 +136,7 @@ try:
         check(model in str(ed.ui().get('tool')).lower(), f'the model is in hand: {ed.ui().get("tool")}')
         u = ed.ui()
         v, z = u['view_rect'], u.get('zoom') or 1
-        ed.inp({'move': [(v[0] + v[2]) / 2 * z, (v[1] + v[3]) / 2 * z]}, {'wait': 6}, frames=4)
+        ed.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 6}, frames=4)
         ed.inp({'click': 'left'}, frames=10)
         t0 = time.time()
         while time.time() - t0 < 5 and not [p for p in props(ed) if p['model'] == model]:
@@ -154,11 +154,18 @@ try:
         w = wait_ws(ed, lambda w: w.get('things'))
         check(line is not None, 'the build window warns about workshop models')
         check(w.get('things') == 1 and len(w.get('addons') or []) == 1, f'one model of one addon: {w.get("line")} {w.get("addons")}')
-        check('мастерской' in (w.get('line') or '') and 'ошибкой' in (w.get('line') or ''), f'plain words: {w.get("line")}')
+        check('мастерской' in (w.get('line') or '') and 'ошибка' in (w.get('line') or ''), f'plain words: {w.get("line")}')
         check(w.get('packed') is False and (w.get('files') or 0) >= 2 and (w.get('bytes') or 0) > 0, f'not packed by default, {w.get("files")} files {w.get("bytes")} bytes to offer')
         check(ed.rect('build:ws_pack') is not None and ed.rect('build:ws_show') is not None, 'the two buttons are there')
         ok, how = go_on_screen(ed)
         check(ok, f'«Собрать» is still inside the window with the warning: {how}')
+        # no scrolling: the warning and both buttons sit just above «Собрать», outside the scrolled part of the window
+        z = ed.ui().get('zoom') or 1
+        go, ln = ed.rect('build:go'), ed.rect('build:ws_line')
+        btns = [ed.rect('build:ws_pack'), ed.rect('build:ws_show')]
+        near = go and ln and all(b and b[3] <= go[1] and b[1] >= go[1] - 70 * z for b in btns)
+        one_row = ln and all(b and ln[1] <= (b[1] + b[3]) / 2 <= ln[3] and b[0] >= ln[2] for b in btns) and ln[3] - ln[1] < 24 * z
+        check(near and one_row, f'one row: the words and both buttons beside them, right above «Собрать», no scroll needed: line {ln}, buttons {btns}, go {go}')
         ed.shot('1_build_warning')
         ed.key('Escape', frames=8)
 

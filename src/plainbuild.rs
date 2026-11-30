@@ -178,11 +178,18 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     if own.is_dir() {
         search.push(own);
     }
+    // the compilers see what the editor shows: the launch mount.cfg stands in for the project's, or adds its folders
+    let content = crate::app::project::content(l);
+    let cli_mount = crate::app::project::cli().0.clone();
+    // garrysmod/ and its addon folders the compilers find through gameinfo.txt
+    let game_dir = l.game_dir();
+    search.extend(content.borrowed.iter().filter(|p| game_dir.as_ref().is_none_or(|g| !p.starts_with(g))).cloned());
     for m in l.proj.mounts.iter().filter(|m| m.on) {
         let p = l.abs(&m.path);
         match m.kind {
             MountKind::Folder => search.push(p),
             MountKind::MountCfg => {
+                let p = cli_mount.clone().unwrap_or(p);
                 if !p.is_file() {
                     miss.push(Missing { key: "mount", ru: "Не найден mount.cfg проекта: без него сборка не увидит модели и текстуры.".into() });
                 }
@@ -697,7 +704,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
 /// goes on the compilers' search path.
 fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
     let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
-    let models: std::collections::BTreeSet<String> = world.get_resource::<crate::editor::Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+    // the models of the file the compilers get, not of what is spawned in the view: a brush's plants may not be
+    let models: Vec<String> = world.get_resource::<Editor>().map(|ed| crate::content::refs(&ed.doc).models.into_keys().collect()).unwrap_or_default();
     let mut n = 0;
     for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
         let stem = m.trim_end_matches(".mdl");

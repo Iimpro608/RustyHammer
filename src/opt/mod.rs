@@ -255,35 +255,72 @@ fn solids_of(ed: &Editor) -> Vec<heavy::SolidIn> {
         .collect()
 }
 
-/// Models vbsp could not load in the build of `bsp`: it drops their static copies and still finishes. Read from
-/// the compiler logs written with that build, beside it or one folder up.
-fn lost_models(bsp: &std::path::Path) -> Vec<String> {
-    const MARK: &str = "Failed to load studio model:";
-    let Some(built) = std::fs::metadata(bsp).and_then(|m| m.modified()).ok() else { return vec![] };
-    let near = |t: std::time::SystemTime| match t.duration_since(built) {
-        Ok(d) => d.as_secs() < 3600,
-        Err(e) => e.duration().as_secs() < 3600,
-    };
-    let mut out: Vec<String> = Vec::new();
-    for dir in bsp.parent().into_iter().chain(bsp.parent().and_then(|p| p.parent())) {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for f in rd.flatten() {
-            let p = f.path();
-            if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("log")) || !f.metadata().and_then(|m| m.modified()).is_ok_and(near) {
-                continue;
+const LOST_MARK: &str = "Failed to load studio model:";
+/// The rule that opens a record in the log the compilers append to; the one under the command line is shorter.
+const LOG_RULE: &str = "============================================================";
+
+/// The compiler's own text of the vbsp run that wrote the map in `dir`. Each build rewrites `vbsp.log`; one newer
+/// than the map is of a later run that left no map and says nothing about this one. Without that file, the last
+/// vbsp record of `<name>.log`.
+fn vbsp_record(dir: &std::path::Path, raw: &std::path::Path) -> Option<String> {
+    let when = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let own = dir.join("vbsp.log");
+    if let Some(t) = when(&own) {
+        let later = when(raw).and_then(|b| t.duration_since(b).ok()).is_some_and(|d| d.as_secs() > 5);
+        return if later { None } else { std::fs::read(&own).ok().map(|b| String::from_utf8_lossy(&b).into_owned()) };
+    }
+    let all = std::fs::read(dir.join(raw.file_stem()?).with_extension("log")).ok()?;
+    let all = String::from_utf8_lossy(&all);
+    // (start, written by vbsp): after the rule come the date and the command line
+    let mut recs: Vec<(usize, bool)> = Vec::new();
+    let mut at = 0;
+    for l in all.split_inclusive('\n') {
+        if l.starts_with(LOG_RULE) {
+            let cmd = all[at + l.len()..].lines().nth(1).unwrap_or("").to_ascii_lowercase();
+            let exe = cmd.split(".exe").next().unwrap_or("").rsplit(['\\', '/']).next().unwrap_or("").to_string();
+            recs.push((at, exe.contains("vbsp")));
+        }
+        at += l.len();
+    }
+    let k = recs.iter().rposition(|r| r.1)?;
+    let end = recs.get(k + 1).map_or(all.len(), |r| r.0);
+    Some(all[recs[k].0..end].to_string())
+}
+
+/// Models the build that wrote `bsp` could not load: vbsp drops their static copies and still finishes. Only the
+/// run that made this map counts, and only models the map really lacks (`placed` is its static prop list).
+fn lost_models(bsp: &std::path::Path, placed: &[String]) -> Vec<String> {
+    let Some(mut dir) = bsp.parent() else { return vec![] };
+    let mut raw = bsp.to_path_buf();
+    if dir.ends_with("final") {
+        if let (Some(up), Some(name)) = (dir.parent(), bsp.file_name()) {
+            dir = up;
+            if up.join(name).is_file() {
+                raw = up.join(name);
             }
-            let Ok(b) = std::fs::read(&p) else { continue };
-            for l in String::from_utf8_lossy(&b).lines() {
-                if let Some(at) = l.find(MARK) {
-                    let m = l[at + MARK.len()..].trim().to_ascii_lowercase().replace('\\', "/");
-                    if !m.is_empty() && !out.contains(&m) {
-                        out.push(m);
-                    }
-                }
+        }
+    }
+    let Some(text) = vbsp_record(dir, &raw) else { return vec![] };
+    let mut out: Vec<String> = Vec::new();
+    for l in text.lines() {
+        if let Some(at) = l.find(LOST_MARK) {
+            let m = l[at + LOST_MARK.len()..].trim().to_ascii_lowercase().replace('\\', "/");
+            if !m.is_empty() && !out.contains(&m) && !placed.contains(&m) {
+                out.push(m);
             }
         }
     }
     out
+}
+
+/// Static prop models of the build of `bsp`. The packed copy may hold the list compressed; the map the compilers
+/// left one folder up has the same list plain.
+fn placed_models(bsp: &std::path::Path, read: &crate::bsp::Bsp) -> Vec<String> {
+    if let Some(p) = read.static_props() {
+        return p.names;
+    }
+    let raw = bsp.parent().filter(|d| d.ends_with("final")).and_then(|d| Some(d.parent()?.join(bsp.file_name()?)));
+    raw.and_then(|r| crate::bsp::Bsp::read(&r).ok()).and_then(|b| b.static_props()).map(|p| p.names).unwrap_or_default()
 }
 
 /// Starts reading the last build in the background.
@@ -302,9 +339,11 @@ fn start(world: &mut World) {
     let slot = Arc::new(Mutex::new(None));
     let s2 = slot.clone();
     let spawned = std::thread::Builder::new().name("wfedit-heavy".into()).spawn(move || {
-        let r = crate::bsp::Bsp::read(&path).and_then(|b| heavy::read_faces(&b)).map(|f| heavy::analyse(f, &solids)).map(|mut rep| {
-            rep.lost_models = lost_models(&path);
-            rep
+        let r = crate::bsp::Bsp::read(&path).and_then(|b| {
+            let lost = lost_models(&path, &placed_models(&path, &b));
+            let mut rep = heavy::analyse(heavy::read_faces(&b)?, &solids);
+            rep.lost_models = lost;
+            Ok(rep)
         });
         *s2.lock().unwrap() = Some(r);
     });
@@ -779,7 +818,7 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
         let more = if lost.len() > 4 { format!(" и ещё {}", lost.len() - 4) } else { String::new() };
         let r = ui.label(
             egui::RichText::new(format!(
-                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Если модели сделаны здесь («Сделать LOD»), значит сборка этой карты не видит папку «Ресурсов» проекта; до исправления верните прежние модели (Ctrl+Z) или не ставьте новые."
+                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Проверьте, что файлы этих моделей лежат в «Ресурсах» проекта, и соберите карту ещё раз. Не помогло — верните прежние модели (Ctrl+Z)."
             ))
             .size(13.0)
             .color(theme::WARN),
@@ -1531,6 +1570,8 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
             "open": st.open, "models": st.models, "ready": st.props_rev.is_some() && st.pcmd.is_none(), "note": st.pnote, "lod": lod_json(st),
             "lod_can": st.props.iter().filter(|r| lod_can(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
             "lost": st.report.as_ref().map(|r| r.lost_models.clone()).unwrap_or_default(),
+            // the build the window has read (file time, seconds), once it has
+            "built": if busy || st.report.is_none() { None } else { st.bsp_when.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()) },
             "lod_cards": st.props.iter().filter(|r| lod_wanted(&r.facts) && lod_cards(&r.facts)).map(|r| &r.model).collect::<Vec<_>>(),
             "fixes": st.pfix.iter().map(|(k, ids, tris)| json!({"kind": k.code(), "copies": ids.len(), "tris": tris, "ids": ids.iter().take(2000).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "rows": st.props.iter().take(req.top.unwrap_or(10)).map(props::row_json).collect::<Vec<_>>(),
@@ -1544,19 +1585,58 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn models_the_compiler_could_not_load_are_read_from_its_logs() {
-        let d = std::env::temp_dir().join(format!("rh_lost_{}", std::process::id()));
+    fn lost_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rh_lost_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("final")).unwrap();
-        let bsp = d.join("final/map.bsp");
-        std::fs::write(&bsp, b"VBSP").unwrap();
-        std::fs::write(d.join("vbsp.log"), "Processing...\nFailed to load studio model: models\\RH_X\\lod\\Oak.mdl\nFailed to load studio model: models/rh_x/lod/oak.mdl\n").unwrap();
+        d
+    }
+
+    fn record(tool: &str, body: &str) -> String {
+        format!("\r\n{LOG_RULE}======\r\nDate: 2026-11-29 04:34:29\r\nC:\\t\\{tool}++.exe -game g C:\\maps\\vbsp_map\r\n===============================\r\n{body}\r\n")
+    }
+
+    #[test]
+    fn lost_models_come_from_the_run_that_made_the_map() {
+        let d = lost_dir("run");
+        std::fs::write(d.join("vbsp.log"), "Processing...\nFailed to load studio model: models\\RH_X\\lod\\Oak.mdl\nFailed to load studio model: models/rh_x/lod/oak.mdl\nFailed to load studio model: models/rh_x/lod/elm.mdl\n").unwrap();
+        // earlier runs in the appended log and logs of other folders say nothing about this map
+        std::fs::write(d.join("map.log"), record("vbsp", "Failed to load studio model: models/old.mdl")).unwrap();
         std::fs::write(d.join("final/map.log"), "Failed to load studio model: models/stump.mdl\n").unwrap();
-        std::fs::write(d.join("notes.txt"), "Failed to load studio model: models/not_a_log.mdl\n").unwrap();
-        let mut got = lost_models(&bsp);
-        got.sort();
-        assert_eq!(got, vec!["models/rh_x/lod/oak.mdl".to_string(), "models/stump.mdl".to_string()]);
+        std::fs::write(d.join("map.bsp"), b"VBSP").unwrap();
+        std::fs::write(d.join("final/map.bsp"), b"VBSP").unwrap();
+        assert_eq!(lost_models(&d.join("final/map.bsp"), &[]), vec!["models/rh_x/lod/oak.mdl".to_string(), "models/rh_x/lod/elm.mdl".to_string()]);
+        assert_eq!(lost_models(&d.join("map.bsp"), &["models/rh_x/lod/oak.mdl".to_string()]), vec!["models/rh_x/lod/elm.mdl".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_later_run_that_left_no_map_is_not_this_map() {
+        let d = lost_dir("later");
+        let bsp = d.join("map.bsp");
+        std::fs::write(&bsp, b"VBSP").unwrap();
+        std::fs::write(d.join("vbsp.log"), "Failed to load studio model: models/a.mdl\n").unwrap();
+        let f = std::fs::File::options().write(true).open(&bsp).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+        drop(f);
+        assert!(lost_models(&bsp, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_appended_log_gives_its_last_vbsp_record_only() {
+        let d = lost_dir("appended");
+        let bsp = d.join("map.bsp");
+        std::fs::write(&bsp, b"VBSP").unwrap();
+        let log = [
+            record("vbsp", "Failed to load studio model: models/old.mdl"),
+            record("vrad", "done"),
+            record("vbsp", "Failed to load studio model: models/new.mdl"),
+            record("vvis", "Failed to load studio model: models/not_vbsp.mdl"),
+        ]
+        .concat();
+        std::fs::write(d.join("map.log"), log).unwrap();
+        assert_eq!(lost_models(&bsp, &[]), vec!["models/new.mdl".to_string()]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

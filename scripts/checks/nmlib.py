@@ -63,30 +63,36 @@ class Ed:
         ex = dict(extra_env or {})
         if size:
             ex['WF_WINDOW'] = size
-        mark = len(log_text())
-        log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
-                                     creationflags=0x4000)
         self.n = 0
-        t0 = time.time()
-        while True:
-            try:
-                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
-                break
-            except OSError:
+        # another runner's editor may take the port between free_port() and our bind: then ours logs «не открыт» and
+        # a connection would reach the other editor, so the port is trusted only after our own log says we hold it
+        for attempt in range(4):
+            mark = len(log_text())
+            log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
+            self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', *args], env=env(ex), stdout=log[0], stderr=log[1],
+                                         creationflags=0x4000)
+            held = None
+            t0 = time.time()
+            while held is None and time.time() - t0 < 120:
                 if self.proc.poll() is not None:
                     raise RuntimeError(f'editor exited {self.proc.returncode}')
-                if time.time() - t0 > 120:
-                    raise RuntimeError('no control port')
-                time.sleep(0.3)
-        self.f = self.sock.makefile('rwb')
-        # the port answers only if this process holds it: its own log says so
-        for _ in range(40):
-            if f'127.0.0.1:{self.port}' in log_text()[mark:]:
+                for line in log_text()[mark:].splitlines():
+                    if f'[{self.proc.pid}] порт управления 127.0.0.1:{self.port}' in line:
+                        held = 'не открыт' not in line
+                time.sleep(0.25)
+            if held:
                 break
-            time.sleep(0.25)
+            self.proc.kill()
+            self.proc.wait(60)
+            if held is None:
+                raise RuntimeError('no control port line in the log')
+            print(f'[{tag}] port {self.port} taken by another editor, trying another', flush=True)
+            time.sleep(1)
+            self.port = free_port()
         else:
-            raise RuntimeError(f'port {self.port}: not in this editor log')
+            raise RuntimeError('no free control port')
+        self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=600)
+        self.f = self.sock.makefile('rwb')
         print(f'[{tag}] pid {self.proc.pid} port {self.port}', flush=True)
         self.zoom = scale or 1.0
 

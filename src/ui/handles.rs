@@ -98,6 +98,10 @@ impl Handles {
         self.hover.is_some() || self.drag.is_some()
     }
 
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     /// Where the handles are on screen, points; the bar beside the selection keeps out of it.
     pub fn screen_box(&self, zoom: f32) -> Option<egui::Rect> {
         let s = self.shape.as_ref()?;

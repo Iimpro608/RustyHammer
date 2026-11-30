@@ -1669,8 +1669,8 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
 
 /// Brushes lying wholly inside the screen rectangle, as a frame in Hammer takes them; the ground and
 /// brushes as big as the map are left out, so a frame over a house takes the house and not the land.
-/// As with things, only what shows: a brush whose every side is behind something else (the 3D sky room
-/// under the ground, a cellar under a hill) is not taken.
+/// A brush the ground hides on every side (the 3D sky room under the map, a cellar under a hill) is not
+/// taken; one hidden only by other brushes is, as walls under a roof are part of the house.
 fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
     let (lo, hi) = (a.min(b), a.max(b));
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
@@ -1690,7 +1690,7 @@ fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
         .map(|(id, _)| *id)
         .collect();
     let eye = gt.translation();
-    let bvh = world.resource::<editor::Editor>().world_bvh.clone();
+    let terrain = brushes.terrain();
     out.retain(|id| {
         let Some(i) = brushes.info.get(id) else { return false };
         let (lo, hi) = (i.geo.lo, i.geo.hi);
@@ -1706,7 +1706,7 @@ fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
                 p[k] = if up { hi[k] - 0.01 } else { lo[k] + 0.01 };
                 let to = Vec3::from(scene::to_bevy(p)) - eye;
                 let dist = to.length();
-                dist < 1.0 || bvh.ray(eye, to / dist, dist).is_none_or(|h| h.t > dist - 1.0)
+                dist < 1.0 || terrain.as_ref().is_none_or(|t| t.ray(eye, to / dist, dist).is_none_or(|h| h.t > dist - 1.0))
             })
         })
     });

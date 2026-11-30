@@ -1,5 +1,31 @@
 # wfedit: status on 2026-11-30
 
+## State on the evening of 11-30 (wf-rust, review of integration..batch, findings 1–15)
+
+**Done, on main (not merged into integration/batch, not published):**
+- a3d5016: batch d6aee0f merged (conflicts in src/ui.rs cat_rows and src/ui/terrain.rs comment: batch's side kept); builds.
+- f715829 + the next commit: the review fixes. «Вычесть» widens only to the recognised wall (openings::pieces_of: boxes of the
+  entity on one line with the same thickness, joined face to face; a floor tied into the same func_detail is not cut).
+  Moving/filling an opening keeps the finish (reshape::dressed_like: each new side takes material and axes of the old side
+  lying the same way) and refuses a step that merges openings. Door vs window by the wall's bottom (`hole_kinds` in
+  `brush info`). Frame: blocks only when no things caught and Shift is not adding to things; empty frame clears; no 400 cap
+  (one outline box over 400); blocks the terrain hides on every side are not taken (terrain only: walls under a roof are
+  still taken). Stretch: reselects the returned ids; a side through the opposite one is refused (the grip says why);
+  Brushes::height skips missing ids (the old build panicked there after a «Строить» stretch). Chimney samples the roof's
+  edges and starts from the f64 hit (floor(z+1e-4)). Z arrow follows the pointer ray unless it is the drawn-up arrow seen
+  from above (`z_on_screen` in the handles report; `Shape.zunit` gone). Texts: tool hint and kind_block label, icons README.
+  s6c17 exits 1 on failures.
+- Check s6c18 (new, sandbox scratchpad/sbrev, WF_CHECK_PORTS=27737-27739): 37 ok at 1.0 and 1.5. On the build without the
+  fixes it failed for #1, #3, #4, #6, #8 (and crashed after the #5 stretch).
+- Rerun on the final build at 1.0: s6c8–s6c16, brush_rt, carry pass (run_checks, sandbox sbq — run
+  `sb8lib.install_copy()` first, run_checks does not refresh sbq/bin/wfqa.exe), s6c17 pass, cargo test 190 pass.
+
+**Not covered:** #14's Shift-with-things case (code only); #2/#7/#10 not reproduced on the old build (its card did not
+see a wall tied with the floor); #9 not reproduced on the old build (192 up came out right there), fixed by construction
+and checked at 288; s6c17 at 1.5, fc, qa4, cx9 not rerun.
+
+**Next:** hand main's hash to wf-merge.
+
 ## State in the afternoon of 11-30 (wf-rust, stage 6c, brush tools for beginners)
 
 **Stopped 11-30 evening (two-room house walk, lead's order):**

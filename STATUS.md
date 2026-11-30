@@ -1,6 +1,19 @@
 # wfedit: status on 2026-11-30
 
-## State at 04:30 on 11-30 (wf-rust, stage 6c)
+## State in the afternoon of 11-30 (wf-rust, stage 6c, brush tools for beginners)
+
+**Done, on main (integration 761348c merged in 9ce38b6), handed to wf-merge:**
+- 12616cf: hand edits release parts built this session too (they are `New` owners until a save; release_parts missed them, so the word «Постройка стала обычными брашами» never came). A released wall's door/window props lose `rh_leaf` in the same undo step; Ctrl+Z puts it back. Check s6c7.
+- 335f209: `run_checks.py` runs the OWN checks from its own checkout (`scripts/checks/`), settings from `scripts/checks/fixtures/settings.json`. No scratchpad copies any more. Run in a second sandbox with `SB8_DIR`/`SB8_PORT` (mine: `scratchpad/sbq`, 27737).
+- 1dc9dd0: «Блок» card: material by picture (material window, remembered); a side of the drawn block within half a grid step (4–32 units) of a neighbour's face lies on it; the size in units and metres over the drag. Grips: size and reach in UI points (6/12 pt); a face seen head-on (|n·ray| > 0.9) follows the pointer's height; a face or corner drag the brush would refuse is red with the reason before the release. Grips stay live while the pointer rests on a move handle (before, a block under a resting pointer showed no grips at all). «Грани»: Левее/Правее/Выше/Ниже (1/8 texture), ⟲/⟳ 90°, Крупнее/Мельче; with no face picked these and fit/align/justify/reset change every side of the selected brushes; numbers moved under «Точно, числами». Check s6c8.
+- 1f48f44: «Слить в один» (card, palette, `brush op=merge`): brushes filling their convex hull exactly become one (volume test; gap, step and overlap refused plainly); same-kind entities merge into the first. A new block is `STONE/STONEWALL006A` by default. Check s6c9, unit tests in reshape.rs.
+- Texture lock on move and turn already existed (`Rigid.lock`, default on); s6c9 shows the axes turning with «⟲ 90°». The shift after a turn is not wrapped to the texture size (e.g. −79104): harmless, untidy.
+
+**Not done:** «вычесть» (carve), a 2D top/side edit of a selected brush, a texture-lock switch in the UI. The faces swatch stays empty when whole brushes are picked (no face).
+
+**Next step:** wait for wf-ux's findings from the lesson «Блоки с нуля»; then the 2D view edit (`src/ui/ortho.rs` draws the boxes; drag a selected brush's side there with the grid).
+
+## State at 04:30 on 11-30 (wf-rust, stage 6c) — superseded above
 
 **Done, on main (a607f49, merge of integration 133297e):**
 - The 6c brush tools «Блок», «Вершины», «Резать» are tiles of the «Строить» row (`src/ui/toolgroups.rs`, group:build → its «…»).

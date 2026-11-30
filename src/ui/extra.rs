@@ -148,6 +148,9 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 u.tool = Tool::Scatter;
             } else if c == Cmd::ToolFoliage {
                 u.tool = Tool::Foliage;
+            } else if !matches!(u.tool, Tool::Place(_)) {
+                // the next catalogue click picks the model to place; a brush left on would take it instead
+                u.tool = Tool::Place(String::new());
             }
             u.tab = Tab::Browser;
             u.browser.source = browser::Source::Catalog;
@@ -707,7 +710,12 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         u.measure = (Some(p), None);
     }
     if let Some(p) = light_at {
-        cx.actions.push(Action::Place { model: None, class: Some("light".into()), pos: Some(to_source(p + Vec3::Y * 48.0)), angles: None, skin: None, ground: false, color: Some(u.light_color), brightness: Some(u.light_brightness), kv: None });
+        // a ground point has no wall to shine away from: window light goes down as a lantern there
+        let mut lamp = u.lamp.clone();
+        if lamp.kind == crate::lamp::Kind::Window {
+            lamp.pick(crate::lamp::Kind::Lantern);
+        }
+        cx.actions.push(lamp.place(p, Vec3::Y));
     }
     if list_here {
         let cur = here.iter().position(|id| cx.sel.ids.len() == 1 && cx.sel.ids.contains(id)).unwrap_or(0);

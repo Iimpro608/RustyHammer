@@ -16,6 +16,14 @@ install_copy()
 orig_bytes = open(EDIT, 'rb').read()
 
 
+def until(pred, timeout=5):
+    """Waits by the clock for an edit or its undo to land in the editor state."""
+    t0 = time.time()
+    while not pred() and time.time() - t0 < timeout:
+        time.sleep(0.1)
+    return pred()
+
+
 def zs(ed):
     return ed.world(op='zones')
 
@@ -83,24 +91,31 @@ try:
     check(zone(st, picked['id'])['name'] == 'widowsfield.river', f'the kind changes from the list: {zone(st, picked["id"])["name"]}')
     ed.shot('kind_river')
     ed.key('z', ctrl=True)
-    check(zone(zs(ed), picked['id'])['name'] == picked['name'], 'one Ctrl+Z takes the kind back')
+    check(until(lambda: zone(zs(ed), picked['id'])['name'] == picked['name']), 'one Ctrl+Z takes the kind back')
 
     # its reach
     if picked['radius'] > 0:
         r = ed.reveal('world:zone_radius')
         y = (r[1] + r[3]) / 2
+        n0 = ed.call(cmd='status').get('undo', 0)
         ed.drag((r[0] + (r[2] - r[0]) * 0.5, y), (r[0] + (r[2] - r[0]) * 0.85, y), steps=8)
+        # a busy machine may still be closing the drag: wait by the clock for its undo step
+        until(lambda: ed.call(cmd='status').get('undo', 0) > n0)
+        time.sleep(0.3)
         st = zs(ed)
         check(zone(st, picked['id'])['radius'] > picked['radius'] + 100, f'the reach grows: {picked["radius"]} -> {zone(st, picked["id"])["radius"]}')
+        steps = [h.get('label') for h in (ed.call(cmd='history').get('undo') or [])[n0:]]
         ed.key('z', ctrl=True)
-        check(zone(zs(ed), picked['id'])['radius'] == picked['radius'], 'the reach drag is one undo step')
+        until(lambda: zone(zs(ed), picked['id'])['radius'] == picked['radius'])
+        back = zone(zs(ed), picked['id'])['radius']
+        check(len(steps) == 1 and back == picked['radius'], f'the reach drag is one undo step: steps {steps}, after Ctrl+Z {back}')
 
     # taken away and back
     ed.click('world:zone_remove', frames=10)
     st = zs(ed)
     check(st['count'] == 138 and zone(st, picked['id']) is None, f'«Убрать эту зону» takes it away: {st["count"]}')
     ed.key('z', ctrl=True)
-    check(zs(ed)['count'] == 139, 'Ctrl+Z brings it back')
+    check(until(lambda: zs(ed)['count'] == 139), 'Ctrl+Z brings it back')
 
     # a new zone by a click on the ground
     ed.call(cmd='camera', pos=[yard['at'][0] + 3000, yard['at'][1], yard['at'][2] + 600], ang=[89, 90])
@@ -115,7 +130,7 @@ try:
         check(abs(new['at'][0] - yard['at'][0] - 3000) < 600 and abs(new['at'][1] - yard['at'][1]) < 600, f'where the click was: {new["at"]}')
     ed.shot('added_3d')
     ed.key('z', ctrl=True)
-    check(zs(ed)['count'] == 139, 'the new zone is one undo step')
+    check(until(lambda: zs(ed)['count'] == 139), 'the new zone is one undo step')
 
     # from above
     ed.call(cmd='camera', pos=[yard['at'][0], yard['at'][1], yard['at'][2] + 600], ang=[30, 90])
@@ -152,9 +167,10 @@ try:
     ed.click('world:holes', frames=6)
 
     # all undone: byte for byte
+    left = [h.get('label') for h in (ed.call(cmd='history').get('undo') or [])]
     copy = W + '/maps/undone_sounds.vmf'
     ed.call(cmd='save', path=copy)
-    check(open(copy, 'rb').read() == orig_bytes, 'after undoing every change the map saves byte for byte as it was')
+    check(open(copy, 'rb').read() == orig_bytes, f'after undoing every change the map saves byte for byte as it was (steps left: {left})')
 
     # kept: one kind changed, one new zone, then Ctrl+S
     ed.call(cmd='camera', pos=[yard['at'][0], yard['at'][1], yard['at'][2] + 600], ang=[89, 90])

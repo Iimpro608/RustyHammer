@@ -38,6 +38,11 @@ icon_table! {
     GroupBuild "grp_build" 24 "Группа «Строить»: стены, комнаты, грани";
     GroupGround "grp_ground" 24 "Группа «Земля»: рельеф и вода";
     GroupLight "grp_light" 24 "Группа «Свет»: источники и свет как в игре";
+    // kinds of the light tool
+    LampLantern "lamp_lantern" 28 "Фонарь";
+    LampTorch "lamp_torch" 28 "Факел";
+    LampWindow "lamp_window" 28 "Свет из окна";
+    LampStreet "lamp_street" 28 "Уличный фонарь";
     // actions: tool strip, card toolbar, menus
     Ground "act_ground" 18 "Поставить на землю";
     Align "act_align" 18 "Встать по склону земли";

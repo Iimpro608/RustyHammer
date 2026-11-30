@@ -23,7 +23,7 @@ nmlib.MAPS = nmlib.W + '/maps'
 nmlib.EXE = nmlib.W + '/bin/wfworldnm.exe'
 nmlib.PORTS = range(27930, 27940)
 shutil.rmtree(nmlib.W, ignore_errors=True)
-nmlib.install_copy(nmlib.SB + '/worldtarget/release/rusty-hammer.exe')
+nmlib.install_copy(os.environ.get('WF_EXE', nmlib.SB + '/worldtarget/release/rusty-hammer.exe'))
 # the first-run tour would take the first Esc
 open(nmlib.W + '/settings.json', 'w').write('{"tour_done": true}')
 os.makedirs(nmlib.W + '/lad/RustyHammer', exist_ok=True)
@@ -183,4 +183,21 @@ try:
             check(c in b['classes'], f'{c} in the BSP')
 finally:
     ed.stop()
+
+
+def left_over():
+    """Editors still running from this sandbox's own binary."""
+    import subprocess
+    exe = nmlib.EXE.replace('/', '\\').lower()
+    out = subprocess.run(['powershell', '-NoProfile', '-Command',
+                          "Get-CimInstance Win32_Process -Filter \"Name='wfworldnm.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.ExecutablePath)\" }"],
+                         capture_output=True, text=True).stdout.split('\n')
+    return [int(l.split()[0]) for l in out if l.strip() and l.split(' ', 1)[1].strip().lower() == exe]
+
+
+time.sleep(3)
+rest = left_over()
+check(not rest, f'no editor left running after the check: {rest}')
+for pid in rest:
+    os.kill(pid, 9)
 finish()

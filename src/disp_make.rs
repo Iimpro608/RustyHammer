@@ -217,6 +217,60 @@ fn dispinfo(start: V3, normal: V3, power: u32, depth: usize, nl: &str, dist: Opt
     s
 }
 
+/// The power of side `side`'s displacement as written.
+pub(crate) fn side_power(text: &str, side: usize) -> Option<u32> {
+    let lines: Vec<&str> = text.split(nl_of(text)).collect();
+    side_spans(&lines).into_iter().nth(side)?.power?.trim().parse().ok()
+}
+
+/// The text with side `p.side`'s dispinfo written whole from the patch, for a patch whose power changed. The start
+/// corner, flags and subdivision stay; the elevation is folded into the offsets.
+pub(crate) fn rewrite_disp(text: &str, p: &crate::terrain::Patch) -> Option<String> {
+    let nl = nl_of(text);
+    let lines: Vec<&str> = text.split(nl).collect();
+    let (a, b) = side_spans(&lines).into_iter().nth(p.side)?.disp?;
+    let old = |k: &str| lines[a..=b].iter().find_map(|l| kv(l).filter(|(x, _)| *x == k).map(|(_, v)| v.to_string()));
+    let start = old("startposition")?;
+    let t = &lines[a][..lines[a].len() - lines[a].trim_start().len()];
+    let n = p.n;
+    let v3 = |v: V3| format!("{} {} {}", num(v[0]), num(v[1]), num(v[2]));
+    let mut s = vec![format!("{t}dispinfo"), format!("{t}{{")];
+    for (k, v) in [
+        ("power", p.power.to_string()),
+        ("startposition", start),
+        ("flags", old("flags").unwrap_or_else(|| "0".into())),
+        ("elevation", "0".into()),
+        ("subdiv", old("subdiv").unwrap_or_else(|| "0".into())),
+    ] {
+        s.push(format!("{t}\t\"{k}\" \"{v}\""));
+    }
+    let mut block = |name: &str, rows: Vec<String>| {
+        s.push(format!("{t}\t{name}"));
+        s.push(format!("{t}\t{{"));
+        for (r, row) in rows.iter().enumerate() {
+            s.push(format!("{t}\t\t\"row{r}\" \"{row}\""));
+        }
+        s.push(format!("{t}\t}}"));
+    };
+    let per = |f: &dyn Fn(usize) -> String| (0..n).map(|r| (0..n).map(|c| f(r * n + c)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+    block("normals", per(&|i| v3(p.nrm[i])));
+    block("distances", per(&|i| num(p.dist[i])));
+    block("offsets", per(&|i| v3([p.base[i][0] - p.flat[i][0], p.base[i][1] - p.flat[i][1], p.base[i][2] - p.flat[i][2]])));
+    block("offset_normals", per(&|_| v3(p.normal)));
+    block("alphas", per(&|i| num(p.alpha[i].clamp(0.0, 255.0))));
+    let tag = if p.normal[2] >= 0.7 { "9" } else { "1" };
+    block("triangle_tags", vec![vec![tag; 2 * (n - 1)].join(" "); n - 1]);
+    s.push(format!("{t}\tallowed_verts"));
+    s.push(format!("{t}\t{{"));
+    s.push(format!("{t}\t\t\"10\" \"{}\"", vec!["-1"; 10].join(" ")));
+    s.push(format!("{t}\t}}"));
+    s.push(format!("{t}}}"));
+    let mut out: Vec<String> = lines[..a].iter().map(|l| l.to_string()).collect();
+    out.extend(s);
+    out.extend(lines[b + 1..].iter().map(|l| l.to_string()));
+    Some(out.join(nl))
+}
+
 /// The `alphas` rows of the solid's displacement replaced by `rows` (0 shows $basetexture, 255 $basetexture2).
 pub(crate) fn set_alpha_rows(text: &str, rows: &[Vec<f64>]) -> String {
     let nl = nl_of(text);
@@ -428,7 +482,7 @@ fn lay_shape(world: &mut World, r: &DispReq) -> ActionResult {
             let pts = r.points.as_ref().filter(|p| p.len() >= 2).ok_or("points: две точки или больше")?;
             let pts: Vec<V3> = pts.iter().map(|p| on_ground(world, *p).map(|g| g.1)).collect::<Result<_, _>>()?;
             let (moved, painted) = crate::trail::lay_points(world, pts, r.width);
-            out = json!({"moved": moved, "painted": painted, "note": world.resource::<crate::trail::Trails>().note});
+            out = json!({"moved": moved, "painted": painted, "refined": world.resource::<crate::trail::Trails>().refined, "note": world.resource::<crate::trail::Trails>().note});
         }
         "ramp_apply" => {
             let p = r.points.as_ref().filter(|p| p.len() == 2).ok_or("points: два конца склона")?;

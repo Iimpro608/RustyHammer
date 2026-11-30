@@ -121,6 +121,67 @@ impl Patch {
             (0..n).map(|r| r * n).collect(),
         ]
     }
+
+    /// The same surface at twice the density (power + 1); None at power 4. Cells are split along alternating
+    /// diagonals (`brush::build_disp`), so at twice the density each old cell holds both of its diagonals: with the
+    /// cell's centre on its own diagonal every new triangle lies inside an old one and nothing on the ground moves.
+    /// Alpha is taken the same way, as the engine blends it linearly over each triangle.
+    pub fn refined(&self) -> Option<Patch> {
+        if self.power >= 4 || self.n < 2 {
+            return None;
+        }
+        let (n, m) = (self.n, 2 * self.n - 1);
+        let at = |r: usize, c: usize| r * n + c;
+        let src = |rr: usize, cc: usize| -> [usize; 2] {
+            let (r, c) = (rr / 2, cc / 2);
+            match (rr % 2, cc % 2) {
+                (0, 0) => [at(r, c); 2],
+                (0, _) => [at(r, c), at(r, c + 1)],
+                (_, 0) => [at(r, c), at(r + 1, c)],
+                _ if (r + c) % 2 == 0 => [at(r, c), at(r + 1, c + 1)],
+                _ => [at(r, c + 1), at(r + 1, c)],
+            }
+        };
+        let lerp = |a: V3, b: V3, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+        let l = (self.normal[0].powi(2) + self.normal[1].powi(2) + self.normal[2].powi(2)).sqrt().max(1e-12);
+        let up = [self.normal[0] / l, self.normal[1] / l, self.normal[2] / l];
+        let c = [self.flat[0], self.flat[n - 1], self.flat[n * n - 1], self.flat[(n - 1) * n]];
+        let mut q = Patch { solid: self.solid, side: self.side, power: self.power + 1, n: m, material: self.material.clone(), normal: self.normal, ..Default::default() };
+        let last = (m - 1) as f64;
+        for rr in 0..m {
+            let (left, right) = (lerp(c[0], c[3], rr as f64 / last), lerp(c[1], c[2], rr as f64 / last));
+            for cc in 0..m {
+                let [i, j] = src(rr, cc);
+                let pos = lerp(self.pos[i], self.pos[j], 0.5);
+                let flat = lerp(left, right, cc as f64 / last);
+                let d = (pos[0] - flat[0]) * up[0] + (pos[1] - flat[1]) * up[1] + (pos[2] - flat[2]) * up[2];
+                q.base.push([pos[0] - up[0] * d, pos[1] - up[1] * d, pos[2] - up[2] * d]);
+                q.nrm.push(up);
+                q.dist.push(d);
+                q.pos.push(pos);
+                q.flat.push(flat);
+                q.alpha.push((self.alpha[i] + self.alpha[j]) / 2.0);
+            }
+        }
+        let idx = |r: usize, c: usize| (r * m + c) as u32;
+        for r in 0..m - 1 {
+            for col in 0..m - 1 {
+                let (a, b, cc, d) = (idx(r, col), idx(r, col + 1), idx(r + 1, col + 1), idx(r + 1, col));
+                if (r + col) % 2 == 0 {
+                    q.tris.extend([[a, b, cc], [a, cc, d]]);
+                } else {
+                    q.tris.extend([[a, b, d], [b, cc, d]]);
+                }
+            }
+        }
+        let [a, b, cc] = q.tris[0].map(|k| q.flat[k as usize]);
+        let f = brush::tri_normal(a, b, cc);
+        if f[0] * up[0] + f[1] * up[1] + f[2] * up[2] < 0.0 {
+            q.tris.iter_mut().for_each(|t| t.swap(1, 2));
+        }
+        q.bounds();
+        Some(q)
+    }
 }
 
 /// Height of a triangle list straight above or below (x, y), the hit nearest to `near_z`.
@@ -400,6 +461,16 @@ impl Terrain {
         self.links.as_ref().unwrap()
     }
 
+    /// Puts patch `i` at twice its density; false when it is already at power 4. The links are rebuilt on next use.
+    pub fn refine(&mut self, i: usize) -> bool {
+        let Some(q) = self.patches[i].refined() else { return false };
+        self.patches[i] = q;
+        self.links = None;
+        self.rev += 1;
+        self.tris_dirty = true;
+        true
+    }
+
     /// Closes the seams around the patches in `changed` after their vertices moved: coincident border vertices
     /// take their mean height, T-junction vertices go back onto the coarser edge. Returns every patch touched.
     pub fn close_seams(&mut self, changed: &std::collections::BTreeSet<usize>) -> std::collections::BTreeSet<usize> {
@@ -488,6 +559,33 @@ impl Terrain {
                     self.patches[r.0 as usize].alpha[r.1 as usize] = if f { 255.0 - mean } else { mean };
                     touched.insert(r.0 as usize);
                 }
+            }
+        }
+        // a finer face's vertex inside a coarser face's edge: the coarser face blends straight along that edge, so
+        // the vertex takes the blend from there, or a line shows along the seam
+        let key = |t: &Terrain, r: VRef| {
+            let mat = &t.patches[r.0 as usize].material;
+            pair(mat).unwrap_or_else(|| (mat.to_ascii_uppercase(), String::new()))
+        };
+        let mut tjs: Vec<u32> = touched.iter().flat_map(|&p| links.tj_of[p].iter().copied()).collect();
+        tjs.sort_unstable();
+        tjs.dedup();
+        for &k in &tjs {
+            let (v, ea, eb, t) = links.tjoints[k as usize];
+            let (kv, ke) = (key(self, v), key(self, ea));
+            let flip = if kv == ke {
+                false
+            } else if !kv.1.is_empty() && (&kv.1, &kv.0) == (&ke.0, &ke.1) {
+                true
+            } else {
+                continue;
+            };
+            let al = |r: VRef| self.patches[r.0 as usize].alpha[r.1 as usize];
+            let want = al(ea) + (al(eb) - al(ea)) * t;
+            let want = if flip { 255.0 - want } else { want };
+            if (al(v) - want).abs() > 1e-9 {
+                self.patches[v.0 as usize].alpha[v.1 as usize] = want;
+                touched.insert(v.0 as usize);
             }
         }
         self.links = Some(links);
@@ -789,5 +887,65 @@ fn borders(view: Option<Res<TerrainView>>, t: Option<Res<Terrain>>, cam: Query<&
             }).collect();
             g.linestrip(pts, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A power-3 square 512 across, bumpy and with a mottled blend.
+    fn bumpy() -> (String, Patch) {
+        let sides: Vec<u64> = (2..8).collect();
+        let t = crate::water::box_text(1, &sides, [0.0, 0.0, -64.0], [512.0, 512.0, 0.0], "NATURE/BLENDDIRTGRASS001A", "\n");
+        let rows: Vec<Vec<f64>> = (0..9).map(|r| (0..9).map(|c| ((r * 7 + c * 13) % 11) as f64 * 9.0 - 40.0).collect()).collect();
+        let t = crate::disp_make::with_disp_rows(&t, 0, 3, Some(&rows)).unwrap();
+        let al: Vec<Vec<f64>> = (0..9).map(|r| (0..9).map(|c| ((r * 5 + c * 3) % 9) as f64 * 30.0).collect()).collect();
+        let t = crate::disp_make::set_alpha_rows(&t, &al);
+        let p = patches_of(1, &t).into_iter().next().unwrap();
+        (t, p)
+    }
+
+    /// The blend at (x, y), as the engine spreads it over the triangles.
+    fn blend_at(p: &Patch, x: f64, y: f64) -> f64 {
+        let pos: Vec<V3> = p.pos.iter().zip(&p.alpha).map(|(v, a)| [v[0], v[1], *a]).collect();
+        height_in(&pos, &p.tris, x, y, 0.0).unwrap()
+    }
+
+    #[test]
+    fn twice_as_dense_keeps_the_surface_and_the_blend() {
+        let (_, p) = bumpy();
+        assert_eq!(p.power, 3);
+        let q = p.refined().unwrap();
+        assert_eq!((q.power, q.n, q.tris.len()), (4, 17, 512));
+        for i in 0..=64 {
+            for j in 0..=64 {
+                let (x, y) = (i as f64 * 8.0, j as f64 * 8.0);
+                let (a, b) = (p.height_at(x, y, 0.0).unwrap(), q.height_at(x, y, 0.0).unwrap());
+                assert!((a - b).abs() < 1e-6, "height at ({x}, {y}): {a} against {b}");
+                let (a, b) = (blend_at(&p, x, y), blend_at(&q, x, y));
+                assert!((a - b).abs() < 1e-6, "blend at ({x}, {y}): {a} against {b}");
+            }
+        }
+        assert!(q.refined().is_none(), "power 4 is the top");
+    }
+
+    #[test]
+    fn a_refined_square_is_written_and_read_back_the_same() {
+        let (t, p) = bumpy();
+        let q = p.refined().unwrap();
+        let text = crate::disp_make::rewrite_disp(&t, &q).unwrap();
+        assert_eq!(crate::disp_make::side_power(&text, 0), Some(4));
+        let r = patches_of(1, &text).into_iter().next().unwrap();
+        assert_eq!(r.n, 17);
+        assert_eq!(r.tris, q.tris);
+        for k in 0..r.pos.len() {
+            for a in 0..3 {
+                assert!((r.pos[k][a] - q.pos[k][a]).abs() < 1e-4, "vertex {k}: {:?} against {:?}", r.pos[k], q.pos[k]);
+            }
+            assert!((r.alpha[k] - q.alpha[k]).abs() < 1e-4);
+        }
+        // the rest of the brush is kept as it was
+        assert_eq!(text.lines().filter(|l| l.trim() == "side").count(), t.lines().filter(|l| l.trim() == "side").count());
     }
 }

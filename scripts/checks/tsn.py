@@ -11,6 +11,7 @@ import collections, math, os, re, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from terlib import *  # noqa: F401,F403
 import terrain_h as T
+import seams as S
 
 WHERE = sys.argv[1] if len(sys.argv) > 1 else 'new'
 scale = float(os.environ.get('TER_SCALE') or 1)
@@ -192,8 +193,10 @@ try:
         gap, n = file_gap(VMF, BOX)
         drawn = e.call(cmd='disp', op='seams', rect=list(BOX))
         check(n > 0 and gap < 0.01, f'{name}: file, one height at each shared point ({n} points, worst {gap:.3f})')
+        tj = [g for k, g in S.pairs(VMF, BOX).items() if k[0] == 'tjoint' and g < S.NEAR]
+        check(max(tj, default=0.0) < 0.01, f'{name}: file, a finer square\'s points lie on the coarser edge ({len(tj)} points, worst {max(tj, default=0.0):.3f})')
         check(drawn['shared'] > 0 and drawn['max_dz'] < 0.05, f'{name}: drawn, one height at each shared point ({drawn["shared"]}, worst {drawn["max_dz"]:.3f})')
-        check(drawn['max_deg'] < MAX_DEG, f'{name}: drawn, one normal across the borders (worst {drawn["max_deg"]:.2f}°, {drawn.get("worst")})')
+        check(drawn['max_deg'] < MAX_DEG, f'{name}: drawn, one normal across the borders (worst {drawn["max_deg"]:.2f}°, {drawn.get("worst")}; finer against coarser {drawn.get("tjoins")})')
         if not paints:
             now = faces(VMF)
             moved = [k for k in before if k in now and now[k] != before[k]]
@@ -242,6 +245,8 @@ try:
         click_at(scr(p))
     click(e, 'path:apply', frames=8)
     one_step('Тропа', n0)
+    rep = e.call(cmd='disp', op='path') or {}
+    check((rep.get('refined') or 0) > 0 and 'точнее' in (rep.get('note') or ''), f'Тропа: the squares under it went finer, and the card says so ({rep.get("refined")}, {rep.get("note")!r})')
     measure('Тропа', paints=True)
     before = faces(VMF)
     scr = map_screen()

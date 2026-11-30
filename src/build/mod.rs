@@ -502,6 +502,12 @@ impl BuildUi {
         self.copy = None;
     }
 
+    /// One storey for stairs and wedges «на этаж»: the height of a wall, whatever kind the card showed
+    /// before (a tower's 256 is not a floor).
+    pub fn floor_h(&self) -> f64 {
+        if self.kind == Kind::Wall { self.height } else { self.shapes.get(&Kind::Wall).copied().unwrap_or_default().height }
+    }
+
     /// What the card shows: the picked part's kind in «Править».
     pub fn view_kind(&self) -> Kind {
         match (&self.kind, &self.sel) {

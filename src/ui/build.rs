@@ -483,7 +483,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             ui.label(theme::faint("Откосы проёма берут материал торца стены. Лестница на этаж прорезает потолок над собой сама."));
         }
         let walls = matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch);
-        let floor = b.height;
+        let floor = b.floor_h();
+        let floor_tip = format!("«на этаж» — высота стены, {}", metres_short(floor));
         match view {
             Kind::Roof => {
                 chips(ui, "Форма", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
@@ -498,7 +499,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             }
             Kind::Stairs => {
                 let tip = format!(
-                    "Ступень до {}: игрок без прыжка шагает на {}. Лестница начинается с пола или фундамента под первой ступенью",
+                    "Ступень до {}: игрок без прыжка шагает на {}. Лестница начинается с пола или фундамента под первой ступенью. {floor_tip}",
                     metres_short(crate::build::site::RISER),
                     metres_short(crate::build::site::ENGINE_STEP)
                 );
@@ -530,7 +531,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             }
             Kind::Ramp => {
                 theme::section(ui, "Размер");
-                num_row(ui, expert, "Подъём", "Игрок стоит на склоне до 45°; круче — съезжает", "ramp_rise", &mut b.ramp_rise, 4.0..=1024.0, &[(16.0, None), (32.0, None), (48.0, None), (96.0, None), (floor, Some("на этаж"))], Unit::Len);
+                num_row(ui, expert, "Подъём", &format!("Игрок стоит на склоне до 45°; круче — съезжает. {floor_tip}"), "ramp_rise", &mut b.ramp_rise, 4.0..=1024.0, &[(16.0, None), (32.0, None), (48.0, None), (96.0, None), (floor, Some("на этаж"))], Unit::Len);
                 num_row(ui, expert, "Ширина", "", "ramp_w", &mut b.ramp_w, 8.0..=1024.0, &[(16.0, None), (32.0, None), (64.0, None), (128.0, None)], Unit::Len);
                 ui.add_space(4.0);
                 ui.label(theme::faint("Начатый на полу или фундаменте клин встаёт на его верх."));

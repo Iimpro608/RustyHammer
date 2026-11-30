@@ -19,13 +19,13 @@
     {
       "say": "Протяните по земле прямоугольник — это комната. Камень под ней кладётся сам.",
       "point": ["view"],
-      "done": { "label": "Комната", "n": 1 },
+      "done": { "house": "wall", "n": 4, "ground": true },
       "show": [{ "cmd": "house", "op": "room", "a": [-320, -160], "b": [-32, 128] }]
     },
     {
       "say": "Вторую комнату протяните вплотную к первой: общая стена станет одной.",
       "point": ["view"],
-      "done": { "label": "Комната", "n": 2 },
+      "done": { "house": "wall", "n": 7, "ground": true },
       "show": [{ "cmd": "house", "op": "room", "a": [-32, -160], "b": [224, 128] }]
     },
     {
@@ -36,13 +36,13 @@
     {
       "say": "Щёлкните по наружной стене — там встанет дверь.",
       "point": ["build:op:door"],
-      "done": { "label": "Проём", "n": 1 },
+      "done": { "opening": "door", "n": 1, "ground": true },
       "show": [{ "cmd": "house", "op": "opening", "kind": "door", "near": [-176, -160] }]
     },
     {
       "say": "Выберите «Окно» и щёлкните по стенам ещё дважды.",
       "point": ["build:op:window"],
-      "done": { "label": "Проём", "n": 3 },
+      "done": { "opening": "window", "n": 2, "ground": true },
       "show": [
         { "cmd": "house", "op": "opening", "kind": "window", "near": [96, -160] },
         { "cmd": "house", "op": "opening", "kind": "window", "near": [-320, -16] }
@@ -51,25 +51,25 @@
     {
       "say": "Возьмите «Крышу» и щёлкните по первой комнате.",
       "point": ["tool:Крыша"],
-      "done": { "house": "roof", "n": 1 },
+      "done": { "house": "roof", "n": 1, "ground": true },
       "show": [{ "cmd": "house", "op": "roof", "at": [-176, -16] }]
     },
     {
       "say": "И по второй комнате — у каждой своя крыша.",
       "point": ["view"],
-      "done": { "house": "roof", "n": 2 },
+      "done": { "house": "roof", "n": 2, "ground": true },
       "show": [{ "cmd": "house", "op": "roof", "at": [96, -16] }]
     },
     {
       "say": "Возьмите «Лестницу» и протяните её от земли к двери, снизу вверх.",
       "point": ["tool:Лестница"],
-      "done": { "house": "stair", "n": 1 },
-      "show": [{ "cmd": "house", "op": "stair", "a": [-176, -260], "b": [-176, -170] }]
+      "done": { "house": "stair", "n": 1, "ground": true, "to_door": true },
+      "show": [{ "cmd": "house", "op": "stair", "a": [-176, -260], "b": [-176, -170], "door": true }]
     },
     {
       "say": "«Ограда» — за «…» в ряду. Протяните её вдоль двора.",
       "point": ["tool:Ограда", "group:more:build"],
-      "done": { "house": "fence", "n": 1 },
+      "done": { "house": "fence", "n": 1, "ground": true },
       "show": [{ "cmd": "house", "op": "fence", "a": [-420, -420], "b": [320, -420] }]
     },
     {
@@ -80,12 +80,13 @@
     {
       "say": "Щёлкайте по земле точки от ограды к лестнице, потом нажмите «Проложить тропу».",
       "point": ["path:apply"],
-      "done": { "label": "Тропа", "n": 1 }
+      "done": { "label": "Тропа", "n": 1 },
+      "show": [{ "cmd": "stroke", "brush": "path", "pts": [[-560, -640], [-380, -540], [-176, -440], [-176, -330]], "taps": true, "apply": true }]
     },
     {
       "say": "Откройте «Вещи» и «Поставить»: в каталоге найдите «бочка» и поставьте две у дома.",
       "point": ["tool:Поставить", "group:things"],
-      "done": { "model": "barrel|drum|бочк", "n": 2 },
+      "done": { "model": "barrel|drum|бочк", "n": 2, "ground": true },
       "show": [
         { "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [-360, -200, 0] },
         { "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [-360, -150, 0] }
@@ -94,7 +95,7 @@
     {
       "say": "Поставьте у стены стол: в каталоге — «стол».",
       "point": ["view"],
-      "done": { "model": "table|стол", "n": 1 },
+      "done": { "model": "table|стол", "n": 1, "ground": true },
       "show": [{ "cmd": "place", "class": "prop_physics", "model": "models/props_c17/furnituretable002a.mdl", "pos": [260, -220, 0] }]
     },
     {
@@ -106,12 +107,17 @@
     {
       "say": "В «Вещах» возьмите «Растения», набор «Лес», и проведите кистью за домом.",
       "point": ["tool:Растения", "foliage:preset:forest"],
-      "done": { "label": "Растения", "n": 1 }
+      "done": { "label": "Растения", "n": 1 },
+      "show": [
+        { "cmd": "foliage", "op": "paint", "center": [-300, 420, 0], "radius": 256, "stroke": 7001, "preset": "forest" },
+        { "cmd": "foliage", "op": "paint", "center": [200, 420, 0], "radius": 256, "stroke": 7001, "preset": "forest" }
+      ]
     },
     {
       "say": "Сохраните карту — Ctrl+S или «Сохранить» слева.",
       "point": ["tool:Сохранить"],
-      "done": { "saved": true }
+      "done": { "saved": true },
+      "show": [{ "cmd": "save" }]
     },
     {
       "say": "«Собрать» → «Черновик» → «Собрать»: карта соберётся, и её можно открыть в игре.",

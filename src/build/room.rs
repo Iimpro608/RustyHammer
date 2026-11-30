@@ -263,6 +263,86 @@ pub fn simplify(p: &[V2]) -> Vec<V2> {
     }
 }
 
+/// The outline of two rectangles side by side, counter-clockwise, when it is an L (six corners).
+pub fn l_union(a: &[V2], b: &[V2]) -> Option<Vec<V2>> {
+    if a.len() != 4 || b.len() != 4 {
+        return None;
+    }
+    let ex = unit2(sub2(a[1], a[0]));
+    let ey = geom::left(ex);
+    let bounds = |r: &[V2]| -> Option<[f64; 4]> {
+        let l: Vec<V2> = r.iter().map(|p| [dot2(*p, ex), dot2(*p, ey)]).collect();
+        for i in 0..4 {
+            let d = sub2(l[(i + 1) % 4], l[i]);
+            if d[0].abs() > 0.01 && d[1].abs() > 0.01 {
+                return None;
+            }
+        }
+        let f = |k: usize, mx: bool| l.iter().map(|p| p[k]).fold(if mx { f64::MIN } else { f64::MAX }, if mx { f64::max } else { f64::min });
+        Some([f(0, false), f(0, true), f(1, false), f(1, true)])
+    };
+    let bs = [bounds(a)?, bounds(b)?];
+    let axis = |k: usize| {
+        let mut v: Vec<f64> = bs.iter().flat_map(|b| [b[2 * k], b[2 * k + 1]]).collect();
+        v.sort_by(f64::total_cmp);
+        v.dedup_by(|x, y| (*x - *y).abs() < 0.5);
+        v
+    };
+    let (xs, ys) = (axis(0), axis(1));
+    let (nx, ny) = (xs.len() as isize - 1, ys.len() as isize - 1);
+    let cov = |i: isize, j: isize| {
+        if i < 0 || j < 0 || i >= nx || j >= ny {
+            return false;
+        }
+        let c = [(xs[i as usize] + xs[i as usize + 1]) / 2.0, (ys[j as usize] + ys[j as usize + 1]) / 2.0];
+        bs.iter().any(|b| c[0] > b[0] && c[0] < b[1] && c[1] > b[2] && c[1] < b[3])
+    };
+    // boundary edges of the covered cells, each cell counter-clockwise
+    let mut next: HashMap<(isize, isize), (isize, isize)> = HashMap::new();
+    for i in 0..nx {
+        for j in 0..ny {
+            if !cov(i, j) {
+                continue;
+            }
+            for (open, s, e) in [
+                (!cov(i, j - 1), (i, j), (i + 1, j)),
+                (!cov(i + 1, j), (i + 1, j), (i + 1, j + 1)),
+                (!cov(i, j + 1), (i + 1, j + 1), (i, j + 1)),
+                (!cov(i - 1, j), (i, j + 1), (i, j)),
+            ] {
+                if open && next.insert(s, e).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    let &start = next.keys().next()?;
+    let mut pts = Vec::new();
+    let mut at = start;
+    loop {
+        pts.push(add2(mul2(ex, xs[at.0 as usize]), mul2(ey, ys[at.1 as usize])));
+        at = *next.get(&at)?;
+        if at == start || pts.len() > next.len() {
+            break;
+        }
+    }
+    if pts.len() != next.len() {
+        return None;
+    }
+    let s = simplify(&pts);
+    (s.len() == 6).then_some(s)
+}
+
+/// A point inside a simple polygon: its centroid, or else the middle of a diagonal that stays inside.
+pub fn inner_point(p: &[V2]) -> V2 {
+    let n = p.len().max(1);
+    let c = mul2(p.iter().fold([0.0, 0.0], |a, q| add2(a, *q)), 1.0 / n as f64);
+    if inside(p, c) {
+        return c;
+    }
+    (0..p.len()).flat_map(|i| (2..p.len() - 1).map(move |k| mul2(add2(p[i], p[(i + k) % p.len()]), 0.5))).find(|m| inside(p, *m)).unwrap_or(c)
+}
+
 /// A simple counter-clockwise polygon cut into convex ones: at each reflex corner the incoming side is
 /// carried on straight until it meets the outline, which splits an L into two rectangles.
 pub fn convex_parts(poly: &[V2]) -> Vec<Vec<V2>> {

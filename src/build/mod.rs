@@ -177,6 +177,10 @@ pub struct BuildUi {
     /// The floor or ceiling tool would fill the room around this point on a click.
     pub fill_ok: Option<V2>,
     fill_at: Option<V2>,
+    /// The footprint last aimed at stands on a slope: it and the fall of the ground under it.
+    pub steep: Option<(Vec<V2>, f64)>,
+    /// «Выровнять площадку» was pressed on the card.
+    pub level_site: bool,
     /// The opening card: which ready opening, and its size.
     pub op_kind: usize,
     pub op_w: f64,
@@ -277,13 +281,15 @@ impl Default for BuildUi {
             thick: 12.0,
             sink: 16.0,
             mats: Mats { out: "CS_ITALY/STONEWALL02".into(), inn: "CS_ITALY/MARKETWALL03B".into(), edge: "WOOD/MILBEAMS002".into() },
-            fm: "WOOD/WOODFLOOR007A".into(),
+            fm: "WOOD/WOODFLOOR005A".into(),
             cm: "WOOD/MILBEAMS002".into(),
             room_floor: true,
             room_ceiling: true,
             grab: None,
             handles: Vec::new(),
             fill_ok: None,
+            steep: None,
+            level_site: false,
             fill_at: None,
             op_kind: 0,
             op_w: OPENINGS[0].2,
@@ -874,6 +880,84 @@ fn level_at_point(world: &World, p: V2) -> Option<f64> {
     holds(world, p, z).then_some(z)
 }
 
+/// Fall of the ground under a building past which it is refused: the plinth on the low side would be a
+/// stone face taller than a man, with the door out of reach.
+const STEEP_DROP: f64 = 96.0;
+/// From this fall on the card offers to level the site: the low side already needs steps up to the door.
+const SLOPE_WARN: f64 = 32.0;
+/// Level ground kept around the footprint, and the shortest run back into the slope.
+const SITE_PAD: f64 = 32.0;
+const SITE_EASE: f64 = 128.0;
+
+/// The ground a building on rectangle a–b (wall centrelines) covers, plinth ledge included.
+fn site_poly(a: V2, b: V2) -> Vec<V2> {
+    let m = 16.0;
+    room::rect([a[0].min(b[0]) - m, a[1].min(b[1]) - m], [a[0].max(b[0]) + m, a[1].max(b[1]) + m])
+}
+
+fn site_drop(world: &World, poly: &[V2]) -> f64 {
+    plinth::ground_span(world, poly).map_or(0.0, |(lo, hi)| hi - lo)
+}
+
+fn too_steep(world: &World, poly: &[V2], what: &str) -> Result<(), String> {
+    let d = site_drop(world, poly);
+    if d > STEEP_DROP {
+        let m = format!("{:.1}", d / UNITS_PER_M).replace('.', ",");
+        return Err(format!("крутой склон: под {what} перепад {m} м · «Выровнять площадку» на панели справа"));
+    }
+    Ok(())
+}
+
+/// Remembers the footprint aimed at for «Выровнять площадку» while the ground under it falls noticeably.
+fn note_slope(world: &mut World, poly: Option<Vec<V2>>) {
+    let s = poly.and_then(|p| {
+        let d = site_drop(world, &p);
+        (d > SLOPE_WARN).then_some((p, d))
+    });
+    world.resource_mut::<BuildUi>().steep = s;
+}
+
+/// Brings the ground under `poly` and `SITE_PAD` around it to one height, the middle of what was there:
+/// the high side is cut, the low side filled, and the ground eases back into the slope around it.
+/// One undo step. Returns the new height.
+fn level_site(world: &mut World, poly: &[V2]) -> Result<f64, String> {
+    let (lo, hi) = plinth::ground_span(world, poly).ok_or("под площадкой нет земли")?;
+    let z = ((lo + hi) / 2.0).round();
+    let xs = poly.iter().map(|p| p[0]);
+    let ys = poly.iter().map(|p| p[1]);
+    let r = [
+        xs.clone().fold(f64::MAX, f64::min) - SITE_PAD,
+        ys.clone().fold(f64::MAX, f64::min) - SITE_PAD,
+        xs.fold(f64::MIN, f64::max) + SITE_PAD,
+        ys.fold(f64::MIN, f64::max) + SITE_PAD,
+    ];
+    // a slope run steeper than the one taken away would only move the step outside the site
+    let ease = SITE_EASE.max(2.0 * (hi - lo));
+    let c = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+    let under = world
+        .get_resource::<crate::terrain::Terrain>()
+        .and_then(|t| crate::sculpt::floor_at(t, c[0], c[1], z))
+        .map(|x| x.0)
+        .ok_or("земля здесь не из рельефа: выровнять её нельзя")?;
+    let reach = (r[2] - r[0]).hypot(r[3] - r[1]) / 2.0 + ease + 1.0;
+    let band = (hi - lo) + 2.0 * ease + 128.0;
+    let moved = crate::shapes::reshape(world, under, [c[0], c[1], z], reach, band, "Выровнять площадку", |v| {
+        let dx = (r[0] - v[0]).max(v[0] - r[2]).max(0.0);
+        let dy = (r[1] - v[1]).max(v[1] - r[3]).max(0.0);
+        let t = dx.hypot(dy) / ease;
+        if t >= 1.0 {
+            return None;
+        }
+        let w = 1.0 - t * t * (3.0 - 2.0 * t);
+        let goal = z * w + v[2] * (1.0 - w);
+        ((goal - v[2]).abs() > 0.01).then_some(goal)
+    });
+    if moved == 0 {
+        return Err("площадка уже ровная".into());
+    }
+    Ok(z)
+}
+
 /// Bottom of a wall a–b: the lowest ground under it, less `sink`, never above base − sink.
 fn bottom_for(world: &World, a: V2, b: V2, t: f64, base: f64, top: f64, sink: f64) -> f64 {
     let d = unit2(sub2(b, a));
@@ -1053,13 +1137,26 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "op_leaf": u.op_leaf,
                 "seams": u.seams, "seams_line": crate::ui::build::card_seams(u).map(|l| l.0),
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
-                "fill": u.fill_ok, "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
+                "fill": u.fill_ok, "steep": u.steep.as_ref().map(|s| json!({"poly": s.0, "drop": s.1})), "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
                 "sel": u.sel.as_ref().map(|s| json!({"ent": s.ent, "room": s.room, "view": s.view.code(), "label": s.label})),
                 "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
                 "card": card,
             }))
+        }
+        "level_site" => {
+            let poly = match (r.a, r.b) {
+                (Some(a), Some(b)) => site_poly(a, b),
+                _ => world.resource::<BuildUi>().steep.as_ref().map(|s| s.0.clone()).ok_or("сначала наведите на место для дома")?,
+            };
+            let z = level_site(world, &poly).inspect_err(|e| world.resource_mut::<BuildUi>().error = Some(e.clone()))?;
+            let drop = site_drop(world, &poly);
+            let mut u = world.resource_mut::<BuildUi>();
+            u.steep = None;
+            u.error = None;
+            u.ghost_key.clear();
+            Ok(json!({"z": z, "drop": drop}))
         }
         "settings" => {
             let mut u = world.resource_mut::<BuildUi>();
@@ -1389,6 +1486,9 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let base = level_at(a)?;
             let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
             let upper = r.upper.unwrap_or(level_at_point(world, a).is_some());
+            if !upper {
+                too_steep(world, &site_poly(a, b), "комнатой")?;
+            }
             let t = r.thick.unwrap_or(u.thick);
             let group = room::next_group(parts);
             let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
@@ -1772,9 +1872,12 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let base = level_at(c)?;
             let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
             let upper = r.upper.unwrap_or(level_at_point(world, c).is_some());
+            let half = rr - t / 2.0;
+            if !upper {
+                too_steep(world, &site_poly(sub2(c, [half, half]), add2(c, [half, half])), "башней")?;
+            }
             let group = room::next_group(parts);
             let sink = r.sink.unwrap_or(u.sink);
-            let half = rr - t / 2.0;
             let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
                 Some(plinth::under_room(world, parts, sub2(c, [half, half]), add2(c, [half, half]), t, r.plinth_h.unwrap_or(u.plinth_h), sink, &u.stone_top, &u.stone, &group)?)
             } else {
@@ -2086,6 +2189,9 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         }
     }
     ensure_mats(world);
+    if std::mem::take(&mut world.resource_mut::<BuildUi>().level_site) {
+        world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "level_site".into(), ..Default::default() }));
+    }
     let (level, draw, kind) = {
         let u = world.resource::<BuildUi>();
         (u.level, u.draw.clone(), u.kind)
@@ -2595,7 +2701,7 @@ fn default_materials(u: &mut BuildUi, widows: bool) {
     let m = if widows {
         ["CS_ITALY/STONEWALL02", "CS_ITALY/MARKETWALL03B", "WOOD/MILBEAMS002", "WOOD/WOODFLOOR007A", "WOOD/MILBEAMS003", "WOOD/SHINGLES004", "WOOD/MILBEAMS003", "STONE/STONEWALL013", "STONE/STONEFLOOR002"]
     } else {
-        ["STONE/STONEWALL006A", "PLASTER/PLASTERWALL003A", "WOOD/WOODBEAM001A", "WOOD/WOODFLOOR008A", "WOOD/MILBEAMS001", "WOOD/WOODWALL003A", "WOOD/MILBEAMS001", "CONCRETE/CONCRETEWALL001A", "CONCRETE/CONCRETEFLOOR001A"]
+        ["STONE/STONEWALL006A", "PLASTER/PLASTERWALL003A", "WOOD/WOODBEAM001A", "WOOD/WOODFLOOR005A", "WOOD/MILBEAMS001", "WOOD/WOODWALL003A", "WOOD/MILBEAMS001", "CONCRETE/CONCRETEWALL001A", "CONCRETE/CONCRETEFLOOR001A"]
     };
     let [out, inn, edge, fm, cm, mr, mu, stone, stone_top] = m.map(String::from);
     u.mats = Mats { out, inn, edge };
@@ -2933,6 +3039,10 @@ fn tower_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
     if key != world.resource::<BuildUi>().ghost_key {
         world.resource_mut::<BuildUi>().ghost_key = key;
         let mut error = None;
+        if let Some(r) = &pending {
+            let (c, w) = (r.a.unwrap_or_default(), r.w.unwrap_or(0.0));
+            note_slope(world, (r.upper != Some(true)).then(|| site_poly(sub2(c, [w, w]), add2(c, [w, w]))));
+        }
         match &pending {
             Some(r) => match op_plan(world, r) {
                 Ok(p) => show_ghost(world, &p),
@@ -3029,6 +3139,14 @@ fn house_frame(world: &mut World, f: Frame, typing: bool) {
             house::Spec { c: r.a.unwrap_or_default(), size: u.house_size, rooms: u.house_rooms, turn: u.house_turn, leaf: u.house_leaf, roof: roof::SHAPES[u.roof_shape.min(roof::SHAPES.len() - 1)].0.to_string() }
         });
         let mut error = None;
+        // only on the ground: a house on a storey has nothing to level
+        let on_ground = spec.as_ref().filter(|s| level_at_point(world, s.c).is_none()).map(|s| {
+            let (a, b, _) = house::footprint(s);
+            site_poly(a, b)
+        });
+        if spec.is_some() {
+            note_slope(world, on_ground);
+        }
         match spec {
             Some(s) => match house::starter_plan(world, &s) {
                 Ok(p) => show_ghost(world, &p),
@@ -3348,6 +3466,9 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         world.resource_mut::<BuildUi>().ghost_key = key;
         let mut error = None;
         let mut fill = None;
+        if let Some(Pending::Room { a, b, upper, .. }) = &pending {
+            note_slope(world, (!upper).then(|| site_poly(*a, *b)));
+        }
         match &pending {
             Some(p) => match op_plan(world, &pending_req(kind, p)) {
                 Ok(pl) => {

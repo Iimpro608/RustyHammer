@@ -113,7 +113,8 @@ try:
     ed.settle(8)
     gr = rects('grip:')
     front = nearest(gr, px((0, w1['a'][1] - w1['t'] / 2, (w1['base'] + w1['top']) / 2))[0])
-    drag_grip(front, 0, 6)
+    # a real drag: the grip counts from where the press met it, so a few pixels stay under half a grid step
+    drag_grip(front, 0, 24)
     w2 = walls()[0]
     back0, back2 = w1['a'][1] + w1['t'] / 2, w2['a'][1] + w2['t'] / 2
     check(w1['t'] < w2['t'] <= 128 and abs(back2 - back0) < 0.01, f'thickness {w1["t"]} -> {w2["t"]}, back face {back0} -> {back2}')

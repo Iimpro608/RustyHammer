@@ -615,7 +615,7 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
     {
         let prog = prog.clone();
         let result = result.clone();
-        crate::bg::spawn(move || {
+        crate::bg::spawn_waited(move || {
             let r = (|| {
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
@@ -947,9 +947,17 @@ fn check_autosave(world: &mut World) {
     world.insert_resource(Restore { file, age_min, states, solids });
 }
 
-fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>) {
+fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>, mut files_for: Local<Option<(usize, u64)>>) {
     let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
     if was_ready {
+        // models the mounted content has no file for get no tile; another project's mounts bring them back
+        if let Some(vfs) = world.get_resource::<assets::Lib>().map(|l| l.vfs.clone()) {
+            let key = (std::sync::Arc::as_ptr(&vfs) as usize, world.resource::<Catalog>().loads);
+            if *files_for != Some(key) {
+                *files_for = Some(key);
+                world.resource_mut::<Catalog>().drop_missing(&vfs);
+            }
+        }
         // placing, deleting or opening another map changes which models are on it
         let now = world.get_resource::<editor::Editor>().map(|e| (e.revision, e.doc.path.clone()));
         if now.is_some() && *seen != now {

@@ -655,7 +655,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut b: ResMut<BuildU
         let m = format!("{:.1}", z / crate::build::UNITS_PER_M).replace('.', ",");
         let at = egui::pos2(v.left() / zoom + 12.0, v.bottom() / zoom - 52.0);
         egui::Area::new(egui::Id::new("build_level_chip")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
-            egui::Frame::new().fill(egui::Color32::from_black_alpha(190)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            theme::over_view_frame().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("этаж на высоте {m} м")).color(theme::TEXT));
                     let r = ui.button("На землю").on_hover_text("Новые стены и комнаты снова встают на землю");
@@ -682,7 +682,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut b: ResMut<BuildU
         lines.push((e.clone(), theme::ERROR, 12.5));
     }
     if !b.hint.is_empty() {
-        lines.push((b.hint.clone(), theme::TEXT_DIM, 12.0));
+        lines.push((b.hint.clone(), theme::OVER_VIEW_DIM, 12.0));
     }
     let galleys: Vec<_> = lines.into_iter().map(|(t, c, size)| (painter.layout_no_wrap(t, egui::FontId::proportional(size), c), c)).collect();
     let w = galleys.iter().map(|g| g.0.size().x).fold(0.0, f32::max);
@@ -692,7 +692,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut b: ResMut<BuildU
     let mut y = at.y;
     for (g, c) in galleys {
         let r = egui::Rect::from_min_size(egui::pos2(x, y), g.size()).expand2(egui::vec2(6.0, 3.0));
-        painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(170));
+        theme::over_view_box(&painter, r, 4.0);
         painter.galley(egui::pos2(x, y), g, c);
         y += r.height() + 2.0;
     }

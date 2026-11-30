@@ -231,25 +231,21 @@ else:
     dx, dy = o1[0] - o0[0], o1[1] - o0[1]
     check(min(abs(dx), abs(dy)) < 0.5 and max(abs(dx), abs(dy)) > 10, f'shift keeps one axis: dx {dx:.1f} dy {dy:.1f}')
     call(cmd='undo')
-    # Ctrl: grid
-    try:
-        grid = call(cmd='view').get('grid', 16)
-    except RuntimeError:
-        grid = 16
+    # Ctrl: without snapping
     o0 = org(BODY)['origin']
     inp({'key_down': 'Control'}, {'move': spot}, {'press': 'left'}, {'drag': {'to': [spot[0] + 77 * zoom, spot[1] + 33 * zoom], 'frames': 10}}, {'release': 'left'}, {'key_up': 'Control'}, frames=4)
     o1 = org(BODY)['origin']
     dx, dy = o1[0] - o0[0], o1[1] - o0[1]
-    check(abs(dx / grid - round(dx / grid)) < 0.01 and abs(dy / grid - round(dy / grid)) < 0.01 and (dx or dy), f'ctrl snaps to grid {grid}: dx {dx:.2f} dy {dy:.2f}')
+    check((dx or dy) and (abs(dx - round(dx)) > 0.01 or abs(dy - round(dy)) > 0.01), f'ctrl moves off the grid: dx {dx:.2f} dy {dy:.2f}')
     call(cmd='undo')
-    # Alt: lift
+    # Alt during the drag lifts (Alt at the press makes a copy instead)
     o0 = org(BODY)['origin']
-    inp({'move': spot}, {'key_down': 'Alt'}, {'press': 'left'}, {'drag': {'to': [spot[0] + 3, spot[1] - 70 * zoom], 'frames': 10}}, {'release': 'left'}, {'key_up': 'Alt'}, frames=4)
+    inp({'move': spot}, {'press': 'left'}, {'drag': {'to': [spot[0] + 1, spot[1] - 2], 'frames': 3}}, {'key_down': 'Alt'}, {'drag': {'to': [spot[0] + 3, spot[1] - 70 * zoom], 'frames': 10}}, {'release': 'left'}, {'key_up': 'Alt'}, frames=4)
     o1 = org(BODY)['origin']
     check(o1[2] - o0[2] > 8 and math.hypot(o1[0] - o0[0], o1[1] - o0[1]) < 0.5, f'alt lifts: {o0} -> {o1}')
     call(cmd='undo')
 
-# ---- turn: ring, Ctrl gives 15 degree steps
+# ---- turn: ring, in steps of the angle setting
 reset()
 call(cmd='tool', name='rotate')
 inp({'move': [300, 700]}, frames=3)
@@ -274,7 +270,8 @@ if ring:
     pts = []
     r0 = math.hypot(a[0] - c[0], a[1] - c[1])
     a0 = math.atan2(a[1] - c[1], a[0] - c[0])
-    steps = [{'key_down': 'Control'}, {'press': 'left'}]
+    step = call(cmd='view').get('angle_snap') or 5
+    steps = [{'press': 'left'}]
     for k in range(1, 11):
         ang = a0 + k * 0.09
         steps.append({'move': [c[0] + math.cos(ang) * r0, c[1] + math.sin(ang) * r0]})
@@ -282,10 +279,10 @@ if ring:
     mid = hd()
     shot('drag_ring')
     check(mid['drag'] == 'ring' and mid['readout'] and '°' in mid['readout'], f'ring readout: {mid["readout"]}')
-    inp({'release': 'left'}, {'key_up': 'Control'}, frames=4)
+    inp({'release': 'left'}, frames=4)
     y1 = org()['angles'][1]
     d = (y1 - y0 + 540) % 360 - 180
-    check(abs(d) > 5 and abs(d / 15 - round(d / 15)) < 0.01, f'ctrl turn in 15 degree steps: {y0} -> {y1} ({d:+.2f})')
+    check(abs(d) > 4 and abs(d / step - round(d / step)) < 0.01, f'turn in {step}° steps: {y0} -> {y1} ({d:+.2f})')
     if abs(d) > 0.01:
         call(cmd='undo')
 

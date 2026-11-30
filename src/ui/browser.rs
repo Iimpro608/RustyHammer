@@ -868,15 +868,18 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     }
 }
 
+/// Measured before the scroll area: its rows get the width less the scrollbar's gutter. A row wider than
+/// that would push the side panel out by the gutter on every frame, up to its largest size.
 fn grid_dims(ui: &egui::Ui, view: View) -> (egui::Vec2, usize) {
+    let w = ui.available_width() - ui.spacing().scroll.allocated_width();
     let cell = match view {
         View::Large => vec2(104.0, 134.0),
         View::Small => vec2(60.0, 60.0),
-        View::Rows => vec2(ui.available_width(), 40.0),
+        View::Rows => vec2(w, 40.0),
     };
-    let cols = ((ui.available_width() + 4.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
+    let cols = ((w + 4.0) / (cell.x + 4.0)).floor().max(1.0) as usize;
     // large tiles share the leftover width so their captions get it
-    let cell = if view == View::Large { vec2(((ui.available_width() + 4.0) / cols as f32 - 4.0).floor(), cell.y + (((ui.available_width() + 4.0) / cols as f32 - 4.0).floor() - cell.x)) } else { cell };
+    let cell = if view == View::Large { vec2(((w + 4.0) / cols as f32 - 4.0).floor(), cell.y + (((w + 4.0) / cols as f32 - 4.0).floor() - cell.x)) } else { cell };
     (cell, cols)
 }
 

@@ -24,6 +24,8 @@ pub struct Trails {
     /// Vertices the last path moved and painted, and why some ground was left unpainted.
     pub moved: usize,
     pub painted: usize,
+    /// Squares the last path took to power 4.
+    pub refined: usize,
     pub note: Option<String>,
 }
 
@@ -212,6 +214,31 @@ pub fn lay_points(world: &mut World, pts: Vec<V3>, width: Option<f64>) -> (usize
     (tr.moved, tr.painted)
 }
 
+/// Takes the floor squares the path's paint reaches from power 3 to 4, so the path's edge falls on vertices half
+/// as far apart, when the map has room for the vertices. Returns the squares taken, or the card's word why none were.
+fn refine_under(world: &mut World, surf: &BTreeSet<usize>, samples: &[V3], width: f64) -> (BTreeSet<usize>, Option<String>) {
+    let mut t = world.resource_mut::<Terrain>();
+    let want: Vec<usize> = surf
+        .iter()
+        .copied()
+        .filter(|&pi| {
+            let p = &t.patches[pi];
+            p.power == 3 && p.normal[2] >= 0.5 && p.pos.iter().any(|v| nearest(samples, v[0], v[1]).0 < width / 2.0 + spacing(p))
+        })
+        .collect();
+    let have: usize = t.patches.iter().map(|p| p.n * p.n).sum();
+    let more: usize = want.iter().map(|&pi| (2 * t.patches[pi].n - 1).pow(2) - t.patches[pi].n.pow(2)).sum();
+    if !want.is_empty() && have + more > crate::limits::DISP_VERTS {
+        return (BTreeSet::new(), Some("Землю под тропой не сделать точнее: в карте кончается запас вершин рельефа, квадраты остались прежними".into()));
+    }
+    let done: BTreeSet<usize> = want.into_iter().filter(|&pi| t.refine(pi)).collect();
+    // which points meet is decided by where they are, so before the path moves any of them
+    if !done.is_empty() {
+        t.links();
+    }
+    (done, None)
+}
+
 /// Levels and paints the path and writes it as one undo step; the points are then cleared.
 fn lay(world: &mut World) {
     crate::paint::build(world);
@@ -263,6 +290,7 @@ fn lay(world: &mut World) {
         let mats: BTreeSet<&str> = surf.iter().map(|&i| t.patches[i].material.as_str()).collect();
         format!("Тропу на этой земле не покрасить: её материал ({}) — не смесь двух текстур. Землю тропа выровняла, если было что", mats.into_iter().collect::<Vec<_>>().join(", "))
     });
+    let (refined, full) = refine_under(world, &surf, &samples, width);
     let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
     let (mut moved, mut painted) = (0, 0);
     let mut note: Option<String> = bare;
@@ -356,10 +384,19 @@ fn lay(world: &mut World) {
         let list: Vec<String> = replaced.iter().map(|t| format!("«{}»", name(t))).collect();
         note = Some(format!("Тропа заняла место {} на всём квадрате земли, где шла", list.join(", ")));
     }
+    let finer = (!refined.is_empty()).then(|| format!("Земля под тропой стала точнее: {}", crate::names::count(refined.len(), "квадрат", "квадрата", "квадратов")));
+    if let Some(x) = full.or(finer) {
+        note = Some(match note {
+            Some(n) => format!("{n}. {x}"),
+            None => x,
+        });
+    }
+    let touched: BTreeSet<usize> = touched.into_iter().chain(refined.iter().copied()).collect();
     {
         let mut tr = world.resource_mut::<Trails>();
         tr.moved = moved;
         tr.painted = painted;
+        tr.refined = refined.len();
         tr.note = note.clone();
     }
     world.resource_mut::<UiState>().terrain.note = note;
@@ -419,7 +456,7 @@ fn ghost(ui: Option<Res<UiState>>, t: Option<Res<Terrain>>, stroke: Res<crate::s
 
 pub fn report(world: &World) -> serde_json::Value {
     let t = world.resource::<Trails>();
-    serde_json::json!({ "laid": t.laid, "moved": t.moved, "painted": t.painted, "note": t.note })
+    serde_json::json!({ "laid": t.laid, "moved": t.moved, "painted": t.painted, "refined": t.refined, "note": t.note })
 }
 
 /// The «Тропа» part of the «Рельеф» card.

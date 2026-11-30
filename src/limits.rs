@@ -190,7 +190,7 @@ pub const DEFS: &[Def] = &[
         what: "Полотна рельефа (displacement). В Source SDK было 2048, у GMod 16 384.",
         advice: "Крупнее полотна рельефа, меньше мелких; ровные места — обычным брашем.",
         est: Est::Delta(DocKey::Disp), attr: Attr::DispCells },
-    Def { id: "dispverts", title: "Вершины рельефа", limit: Some(16_384 * 289), unit: Unit::Count, proof: Proof::Derived,
+    Def { id: "dispverts", title: "Вершины рельефа", limit: Some(DISP_VERTS as u64), unit: Unit::Count, proof: Proof::Derived,
         what: "Вершины всех полотен рельефа: предел полотен × 289 (полотно степени 4).",
         advice: "Степень 2–3 там, где рельеф ровный.", est: Est::Delta(DocKey::DispVerts), attr: Attr::DispCells },
     Def { id: "disptris", title: "Треугольники рельефа", limit: Some(16_384 * 512), unit: Unit::Count, proof: Proof::Derived,
@@ -429,6 +429,9 @@ impl DocCounts {
 fn not_counted() -> usize {
     usize::MAX
 }
+
+/// The engine's cap on displacement vertices in a map: 16 384 displacements of power 4.
+pub const DISP_VERTS: usize = 16_384 * 289;
 
 /// Vertices and triangles of the displacements of a brush text, from their powers.
 pub fn disp_size(text: &str) -> (usize, usize) {

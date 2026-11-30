@@ -58,6 +58,7 @@ mod opt;
 mod scene;
 mod settings;
 mod sound;
+mod stock;
 mod tagger;
 mod terrain;
 mod sculpt;
@@ -949,15 +950,20 @@ fn check_autosave(world: &mut World) {
     world.insert_resource(Restore { file, age_min, states, solids });
 }
 
-fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>, mut files_for: Local<Option<(usize, u64)>>) {
+fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: Local<Option<(u64, std::path::PathBuf)>>, mut files_for: Local<Option<(usize, u64, std::path::PathBuf)>>) {
     let Some(was_ready) = world.get_resource::<Catalog>().map(|c| c.ready()) else { return };
     if was_ready {
         // models the mounted content has no file for get no tile; another project's mounts bring them back
         if let Some(vfs) = world.get_resource::<assets::Lib>().map(|l| l.vfs.clone()) {
-            let key = (std::sync::Arc::as_ptr(&vfs) as usize, world.resource::<Catalog>().loads);
-            if *files_for != Some(key) {
+            // another map changes what is on it, and a model on the map is kept even without a file
+            let path = world.get_resource::<editor::Editor>().map(|e| e.doc.path.clone()).unwrap_or_default();
+            let key = (std::sync::Arc::as_ptr(&vfs) as usize, world.resource::<Catalog>().loads, path);
+            if *files_for != Some(key.clone()) {
                 *files_for = Some(key);
-                world.resource_mut::<Catalog>().drop_missing(&vfs);
+                let models: HashSet<String> = world.get_resource::<Ents>().map(|e| e.pick.values().filter_map(|p| p.model.clone()).collect()).unwrap_or_default();
+                let mut c = world.resource_mut::<Catalog>();
+                c.refresh_on_map(&models);
+                c.drop_missing(&vfs);
             }
         }
         // placing, deleting or opening another map changes which models are on it

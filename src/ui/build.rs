@@ -262,7 +262,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildCeiling, Kind::Ceiling.name(), "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник"),
             (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
             (Icon::BuildRoof, Kind::Roof.name(), "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу"),
-            (Icon::BuildStairs, Kind::Stairs.name(), "Тяните от низа к верху — прямая лестница на этаж"),
+            (Icon::BuildStairs, Kind::Stairs.name(), "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога"),
             (Icon::BuildFence, Kind::Fence.name(), "Тяните по земле — жерди или частокол"),
             (Icon::BuildFound, Kind::Found.name(), "Тяните прямоугольник — каменное основание, стены встанут на него"),
             (Icon::BuildFound, Kind::Tower.name(), "Нажмите в середине и тяните к краю — круглая или квадратная башня"),

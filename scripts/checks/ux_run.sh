@@ -27,17 +27,18 @@ for sc in ${UX_SCALES:-1.0 1.5}; do
     cp "$SB/${UX_SET:-set_full.json}" "$SB/settings_run.json"
     WF_SCALE=$sc LOCALAPPDATA=$SB/lad WF_EDIT_BASE=$SB/base WF_AUTOSAVE_DIR=$SB/autosave WF_EDIT_DIR=$SB/edit \
       WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json WF_MAPS_DIR=$SB/maps \
-      "$EXE" --control $PORT --hidden $UX_ARGS > "$SB/$tag.log" 2>&1 &
-    pid=$!
-    # the owner works on this machine: the editor under test yields the CPU
-    powershell -NoProfile -Command "(Get-Process -Id $(cat /proc/$pid/winpid)).PriorityClass='BelowNormal'" 2>/dev/null
+      $PY "$C/ownport.py" start --err "$SB/$tag.log" --out "$SB/$tag.out" --tag "ux $tag" -- "$EXE" --control $PORT --hidden $UX_ARGS | tee "$SB/$tag.pid"
+    # a GPU slot first (at most 3 editors on the machine), then the editor below normal priority; its Windows pid
+    wpid=$(tail -n 1 "$SB/$tag.pid")
     sleep 3
-    PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_SHOTS=$SB/shots WF_TAG=$tag timeout ${UX_TIMEOUT:-900} $PY "$C/$script" $arg > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
+    PYTHONIOENCODING=utf-8 WF_PORT=$PORT WF_EDITOR_ERR="$SB/$tag.log" WF_SHOTS=$SB/shots WF_TAG=$tag timeout ${UX_TIMEOUT:-900} $PY "$C/$script" $arg > "$SB/res_$tag.txt" 2>&1 || fails=$((fails + 1))
     echo "== $tag"; grep -E "^FAIL|FAILS|Traceback" "$SB/res_$tag.txt"
-    PYTHONIOENCODING=utf-8 $PY -c "import socket;s=socket.create_connection(('127.0.0.1',$PORT));s.sendall(b'{\"cmd\":\"quit\",\"id\":1}\n');s.recv(99)" 2>/dev/null
+    # quit only the editor that held the port; whatever else is on it is not ours
+    if grep -qE "порт управления 127\.0\.0\.1:$PORT$(printf '\r')?$" "$SB/$tag.log"; then
+      PYTHONIOENCODING=utf-8 $PY -c "import socket;s=socket.create_connection(('127.0.0.1',$PORT));s.sendall(b'{\"cmd\":\"quit\",\"id\":1}\n');s.recv(99)" 2>/dev/null
+    fi
     sleep 3
-    kill $pid 2>/dev/null
-    wait $pid 2>/dev/null
+    taskkill //F //PID $wpid > /dev/null 2>&1
     # an editor still closing would answer the next check on the same port
     $PY -c "
 import socket, time

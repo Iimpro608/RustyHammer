@@ -28,7 +28,8 @@ BUILD = '--no-build' not in sys.argv
 CAM = dict(pos=[-13350, -420, 260], ang=[25, 45])
 MODES = ['Ровный свет', 'Как в игре (быстро)', 'Как в игре (запечённый)']
 LAYER = 'trees'
-DEFAULT = dict(mode=0, night=False, sky=False, overlay=False, q=2, trees=True)
+# a map with its own light_environment or fog opens with them shown in the flat view too
+DEFAULT = dict(mode=0, night=True, sky=True, overlay=False, q=2, trees=True)
 
 
 def canon(s):
@@ -267,9 +268,9 @@ def path_to(r, s):
     if s['trees'] != r.s['trees']:
         r.layer()
     if s['mode'] == 0:
-        if s['night']:
+        if s['night'] != r.s['night']:
             r.night()
-        if s['sky']:
+        if s['sky'] != r.s['sky']:
             r.sky()
         return
     r.mode(s['mode'])
@@ -457,7 +458,8 @@ def main():
         r.mode(0)
         r.settle()
         env = r.env()
-        check(not env.get('night'), f'plain VMF back to flat: night {env.get("night")}')
+        # it has its own light and fog, so the flat view keeps them on
+        check(env.get('night'), f'plain VMF back to flat: night {env.get("night")}')
         r.e.inp({'key_down': 'Control'}, {'key': 'w'}, {'key_up': 'Control'}, frames=10)
         t0 = time.time()
         while not r.e.rect('start:wf') and time.time() - t0 < 60:

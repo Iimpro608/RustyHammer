@@ -6,7 +6,7 @@
 2) «Трава» and «Земля» through the card's input, a low side view of each in the editor's own shot: the ground in the
    grass shot is green and greener than the dirt one.
 Usage: newmap_grounds.py [scale]"""
-import os, re, shutil, struct, sys, zlib
+import json, os, re, shutil, struct, sys, zlib
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import *  # noqa: F401,F403
@@ -61,8 +61,10 @@ def game_file(path):
     return open(loose, 'rb').read() if os.path.exists(loose) else None
 
 
-def vmt(material):
-    t = game_file(f'materials/{material}.vmt')
+def vmt(material, content=None):
+    """Shader and base textures of a material: the map's own content folder first, then the game."""
+    own = f'{content}/materials/{material}.vmt' if content else None
+    t = open(own, 'rb').read() if own and os.path.exists(own) else game_file(f'materials/{material}.vmt')
     if t is None:
         return None, {}
     t = t.decode('latin1')
@@ -74,6 +76,7 @@ def vmt(material):
 def reflectivity(texture):
     d = game_file(f'materials/{texture}.vtf')
     return struct.unpack_from('<3f', d, 32) if d else None
+
 
 
 LOOKS = {
@@ -168,14 +171,25 @@ try:
         alphas = {round(v) for _, a in sq for v in a}
         check(len(sq) == 64 and len(mats) == 1 and len(alphas) == 1, f'{key}: 64 squares, one material and one alpha: {len(sq)} {mats} {alphas}')
         mat, a = next(iter(mats)), next(iter(alphas))
-        shader, keys = vmt(mat)
+        content = os.path.dirname(path) + '/content'
+        shader, keys = vmt(mat, content)
         shown = keys.get('$basetexture2') if shader == 'worldvertextransition' and a >= 128 else keys.get('$basetexture')
         refl = reflectivity(shown) if shown else None
         check(refl is not None and LOOKS[key](*refl), f'{key}: {mat} at alpha {a} shows {shown}, colour {refl and [round(x, 3) for x in refl]}')
+        # «Тропа» and the brush paint by the blend alpha: both textures have to be in the game
+        both = [keys.get('$basetexture'), keys.get('$basetexture2')]
+        paintable = shader == 'worldvertextransition' and all(t and reflectivity(t) is not None for t in both)
+        check(paintable, f'{key}: {mat} is a blend of two textures the game has: {both}')
+        # a map's own blend: one file in its content folder, only stock textures inside, named for the owner
+        if mat.lower().startswith('rh_'):
+            files = [os.path.relpath(os.path.join(d, f), content).replace('\\', '/') for d, _, fs in os.walk(content) for f in fs]
+            check(sorted(files) == sorted([f'materials/{mat.lower()}.vmt', 'names.json']), f'{key}: the map carries only its blend: {files}')
+            names = json.load(open(content + '/names.json', encoding='utf-8'))
+            check(names.get(f'materials/{mat.lower()}.vmt') in ('Снег', 'Песок'), f'{key}: named for the owner: {names}')
 
     # 2) the editor: grass and dirt through the card, the same low side view
-    seen = {}
-    for key in ('grass', 'dirt'):
+    seen, seen_shot = {}, {}
+    for key in ('grass', 'dirt', 'rock'):
         e.call(cmd='app', op='close', force=True) if e.app().get('map') else None
         e.wait_rect('start:new')
         e.click('start:new', frames=6)
@@ -203,9 +217,19 @@ try:
         w, h = struct.unpack_from('>II', open(shot, 'rb').read(), 16)
         box = [w * 0.25, h * 0.74, w * 0.55, h * 0.9]
         seen[key] = mean_rgb(shot, box)
+        seen_shot[key] = shot
         print(key, 'ground in the shot', [round(c) for c in seen[key]], shot, flush=True)
     r, g, b = seen['grass']
     check(g > r * 1.05 and g > b * 1.3, f'grass is green on screen: {[round(c) for c in seen["grass"]]}')
+    # rock that is not a blend was drawn as horizontal stripes: rows of the ground differ far more than columns
+    # mean brightness of each pixel row and each pixel column over the ground; stripes make neighbouring rows jump
+    w, h, ch, px = png_rgb(seen_shot['rock'])
+    xs, ys = range(int(w * 0.2), int(w * 0.7), 2), range(int(h * 0.5), int(h * 0.95))
+    row = [sum(px[y][x * ch] + px[y][x * ch + 1] + px[y][x * ch + 2] for x in xs) / len(xs) for y in ys]
+    col = [sum(px[y][x * ch] + px[y][x * ch + 1] + px[y][x * ch + 2] for y in ys) / len(ys) for x in xs]
+    jumps = lambda v: sum(abs(a - b) for a, b in zip(v, v[1:])) / (len(v) - 1)
+    # measured: striped rock 9.1 / 2.0, dirt 3.1 / 2.2, grass 3.8 / 2.0
+    check(jumps(row) < jumps(col) * 3, f'rock without horizontal stripes: row-to-row {jumps(row):.1f}, column-to-column {jumps(col):.1f}')
     share = lambda c: c[1] / max(sum(c), 1)
     check(share(seen['grass']) > share(seen['dirt']) + 0.02, f'grass greener than dirt: {share(seen["grass"]):.3f} vs {share(seen["dirt"]):.3f}')
 finally:

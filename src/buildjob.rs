@@ -515,14 +515,36 @@ fn header_tail(st: &JobState, el: f64, running: bool) -> String {
         let took = st.done.get(s).copied().or_else(|| (st.current.as_deref() == Some(s.as_str())).then(|| st.stage_started.map_or(0.0, |t| t.elapsed().as_secs_f64())));
         matches!((took, st.estimate.get(s)), (Some(t), Some(e)) if stage_late(t, *e))
     });
-    // a total is promised only when every stage still to come has a measured time
-    let known = st.stages.iter().all(|s| st.done.contains_key(s) || st.estimate.contains_key(s));
-    if !running || !known || total_est <= 0.0 {
+    // a total is promised only when every stage still to come has a measured time; a stage that ran late is late
+    // whatever the others have
+    let known = st.stages.iter().all(|s| st.done.contains_key(s) || st.estimate.contains_key(s)) && total_est > 0.0;
+    if !running {
         String::new()
-    } else if late_stage || el > total_est * 1.2 + 2.0 {
+    } else if late_stage || (known && el > total_est * 1.2 + 2.0) {
         " · дольше обычного".to_string()
-    } else {
+    } else if known {
         format!(" из ≈ {}", secs(total_est.max(1.0)))
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_stage_shows_even_when_a_later_stage_has_no_time() {
+        let mut st = JobState { stages: ["vbsp", "vvis", "vrad", "install"].map(String::from).to_vec(), ..Default::default() };
+        st.estimate = [("vbsp", 1.0), ("vvis", 1.0), ("vrad", 2.0)].map(|(k, v)| (k.to_string(), v)).into();
+        st.done.insert("vbsp".into(), 9.0);
+        st.current = Some("vvis".into());
+        st.stage_started = Some(Instant::now());
+        assert_eq!(header_tail(&st, 9.5, true), " · дольше обычного");
+        st.done.insert("vbsp".into(), 1.0);
+        assert_eq!(header_tail(&st, 1.5, true), "");
+        st.estimate.insert("install".into(), 0.0);
+        assert!(header_tail(&st, 1.5, true).starts_with(" из ≈"));
     }
 }
 

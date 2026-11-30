@@ -3061,7 +3061,8 @@ fn block_material(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::Face
         theme::mark(ui.ctx(), "block:material", r.rect);
         ui.vertical(|ui| {
             let short = u.block_material.rsplit('/').next().unwrap_or(&u.block_material).to_lowercase();
-            ui.add(egui::Label::new(egui::RichText::new(short).strong()).truncate());
+            let name = crate::paint::name_of(&u.block_material);
+            ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate()).on_hover_text(format!("файл: {short}"));
             ui.label(theme::faint("у всех сторон нового блока"));
             let b = ui.button("Сменить…").on_hover_text("Каталог материалов с картинками");
             theme::mark(ui.ctx(), "block:material_browse", b.rect);

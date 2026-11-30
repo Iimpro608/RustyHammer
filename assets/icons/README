@@ -85,6 +85,10 @@ ent_rope                    26  Верёвка
 ent_env_fog_controller      26  Туман
 ent_sky_camera              26  Камера 3D-неба
 ent_particles               26  Частицы, дым, пар
+ent_env_smokestack          26  Дым
+ent_env_steam               26  Пар
+ent_env_spark               26  Искры
+ent_env_cubemap             26  Точка отражений
 ent_generic                 26  Прочая сущность
 kind_tree                   14  Деревья
 kind_stump                  14  Пни, брёвна, коряги

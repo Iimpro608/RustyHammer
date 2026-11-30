@@ -475,11 +475,16 @@ pub enum Action {
     },
     /// Make sure thumbnails exist for these models; replies with their files once rendered.
     Thumbs { models: Vec<String> },
-    /// Switch the UI tool: select, move, rotate, place (with `model`).
+    /// Switch the UI tool: select, move, rotate, place (with `model`), thing (with `kind`: spawn, sound, fire,
+    /// smoke, steam, spark, glow, cubemap; `sound` for the sound one).
     Tool {
         name: String,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        sound: Option<String>,
     },
     /// Editor settings; `set` changes the given fields and saves them.
     Settings {
@@ -856,6 +861,8 @@ pub enum ToolReq {
     Rotate,
     Place(String),
     PlaceLight,
+    /// «Игровые» with a kind and, for the sound, a file.
+    Thing(Option<String>, Option<String>),
     Scatter,
     Erase,
     Measure,
@@ -2023,7 +2030,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     if cls == "light" {
                         editor::new_light(to_source(at_bevy), color.unwrap_or([255, 200, 140]), brightness.unwrap_or(200.0))
                     } else {
-                        Ent { kv: vec![("classname".into(), cls), ("origin".into(), fmt_vec3(to_source(at_bevy)))], subs: String::new() }
+                        let mut kv = vec![("classname".into(), cls)];
+                        if let Some(a) = angles {
+                            kv.push(("angles".into(), fmt_vec3(a)));
+                        }
+                        kv.push(("origin".into(), fmt_vec3(to_source(at_bevy))));
+                        Ent { kv, subs: String::new() }
                     }
                 }
             };
@@ -2438,13 +2450,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             return Some(Job::Thumbs { pending: p, models, until: Instant::now() + Duration::from_secs(300) });
         }
-        Action::Tool { name, model } => {
+        Action::Tool { name, model, kind, sound } => {
             let t = match name.as_str() {
                 "select" => Some(ToolReq::Select),
                 "move" => Some(ToolReq::Move),
                 "rotate" => Some(ToolReq::Rotate),
                 "place" => model.map(|m| ToolReq::Place(crate::vfs::normalize(&m))),
                 "light" => Some(ToolReq::PlaceLight),
+                "thing" => Some(ToolReq::Thing(kind, sound)),
                 "scatter" => Some(ToolReq::Scatter),
                 "erase" => Some(ToolReq::Erase),
                 "measure" => Some(ToolReq::Measure),

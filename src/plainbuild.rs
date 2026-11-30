@@ -474,6 +474,11 @@ fn no_room(out: &Path, e: &std::io::Error) -> String {
     format!("В папку сборки {} не записать ({why}). Выберите другую: «Настройки сборки» → «Другая папка…».", out.display())
 }
 
+/// vbsp's log of the published `<name>.bsp`, beside it.
+pub fn vbsp_log_name(name: &str) -> String {
+    format!("{name}.vbsp.log")
+}
+
 /// The compilers' logs into the output folder, then the work folder away.
 fn close_work(work: &Path, out: &Path, name: &str) {
     for f in ["vbsp.log", "vvis.log", "vrad.log", &format!("{name}.log"), &format!("{name}.lin")] {
@@ -569,20 +574,18 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
             return Err(e);
         }
     };
-    // this map's last times of the mode; before its first build none, the guess by size is too rough to show
-    let estimate: std::collections::HashMap<String, f64> =
-        plan(world).get(&mode).filter(|m| m.get("measured").and_then(|x| x.as_bool()) != Some(false)).and_then(|m| m.get("estimate")).and_then(|e| e.as_object()).map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect()).unwrap_or_default();
+    let mut stages: Vec<String> = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
+    if !own.is_empty() || !workshop.is_empty() {
+        stages.push("pack".into());
+    }
+    if install {
+        stages.push("install".into());
+    }
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
-        s.estimate = estimate;
-        s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-        if !own.is_empty() || !workshop.is_empty() {
-            s.stages.push("pack".into());
-        }
-        if install {
-            s.stages.push("install".into());
-        }
+        s.estimate = saved_times(&setup.out, &mode, &stages);
+        s.stages = stages;
         s.why = match &target {
             Some(t) => format!("в папку {}, затем в игру: {}", setup.out.display(), t.display()),
             None => format!("в папку {}", setup.out.display()),
@@ -701,6 +704,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": format!("Карта собрана, но не легла в папку сборки: {}: {e}", published.display()), "line": e.to_string()}));
         return 1;
     }
+    // vbsp.log of the output folder is the last run of any map built there; this one stays with the map
+    let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
     if let Some(t) = target {
@@ -769,6 +774,17 @@ fn save_times(out: &Path, mode: &str, done: &std::collections::HashMap<String, f
     let mut all: serde_json::Map<String, Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     all.insert(mode.to_string(), json!(done));
     let _ = std::fs::write(&p, Value::Object(all).to_string());
+}
+
+/// This map's last times of the mode for each of `stages` that has one; none before the compilers have been timed
+/// (a guess by size is too rough to show).
+fn saved_times(out: &Path, mode: &str, stages: &[String]) -> std::collections::HashMap<String, f64> {
+    let seen: serde_json::Map<String, Value> = std::fs::read_to_string(out.join(TIMES)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(m) = seen.get(mode).and_then(|v| v.as_object()) else { return Default::default() };
+    if !["vbsp", "vvis", "vrad"].iter().all(|k| m.get(*k).is_some_and(|x| x.is_f64())) {
+        return Default::default();
+    }
+    stages.iter().filter_map(|s| Some((s.clone(), m.get(s)?.as_f64()?))).collect()
 }
 
 /// Seconds the modes would take: this map's last builds when there were any, else a guess by its size.
@@ -887,6 +903,25 @@ mod tests {
         replace_with_copy(&out.join("n.bsp"), &out.join("m.bsp")).unwrap();
         assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"new map");
         assert!(!out.join("m.bsp.rh_part").exists());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_repeated_build_has_a_time_for_every_stage_it_measured() {
+        let out = std::env::temp_dir().join(format!("pb_times_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let stages: Vec<String> = ["vbsp", "vvis", "vrad", "pack", "install"].map(String::from).to_vec();
+        assert!(saved_times(&out, "draft", &stages).is_empty());
+        let done: std::collections::HashMap<String, f64> = [("vbsp", 1.2), ("vvis", 0.4), ("vrad", 3.0), ("pack", 0.6), ("install", 0.0)].map(|(k, v)| (k.to_string(), v)).into();
+        save_times(&out, "draft", &done);
+        let t = saved_times(&out, "draft", &stages);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t["pack"], 0.6);
+        assert_eq!(t["install"], 0.0);
+        // only the stages of this job
+        assert_eq!(saved_times(&out, "draft", &stages[..3]).len(), 3);
+        assert!(saved_times(&out, "full", &stages).is_empty());
         let _ = std::fs::remove_dir_all(&out);
     }
 }

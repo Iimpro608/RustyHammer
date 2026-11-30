@@ -172,6 +172,11 @@ try:
     time.sleep(2)
     path = ed.app().get('map')
     ed.key('Escape')
+    # the note on a dark map sits over the view; a person reads it and presses «Понятно» before clicking there
+    if 'daylight:hint_ok' in ed.rects():
+        COVERED.append(('the note «Карта открыта тёмной»', 'over the view', 'pressed «Понятно»'))
+        ed.click('daylight:hint_ok')
+        check(wait(lambda: 'daylight:hint_ok' not in ed.rects(), 5), 'the dark-map note goes away on «Понятно»')
     cam(dict(pos=[0, -1700, 1300], ang=[42, 90]))
 
     # 1. a whole house: medium, one room
@@ -275,12 +280,17 @@ try:
         time.sleep(1)
     check(job.get('exit') == 0, f'the draft build exits 0: {({k: job.get(k) for k in ("mode", "exit", "why")})}')
     ed.key('Escape')
+    if ed.rect('job:close'):
+        COVERED.append(('the finished build window', 'Escape left it open over the view', 'pressed «Закрыть»'))
+        ed.click('job:close', frames=4)
+    check(wait(lambda: not ed.rect('job:close'), 5), 'the build window is closed before the baked view is judged')
     cam(INSIDE_CAM)
     if not ed.rect('light:mode'):
         ed.click('group:light', frames=6)
     mode(2)
-    wait(lambda: st()['light'].get('bsp'), 60)
+    got = wait(lambda: st()['light'].get('bsp'), 60)
     quiet()
+    check(bool(got) and not st()['light'].get('error'), f'the baked view shows this build: bsp {got}, note {st()["light"].get("error")!r}')
     baked = lum(ed.shot('room_baked_after_build'))
     check(0.5 <= (baked + 1) / (fast + 1) <= 2.0, f'the baked room after the build agrees with the fast preview: fast {fast:.1f}, baked {baked:.1f}')
     mode(1)

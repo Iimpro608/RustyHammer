@@ -1801,7 +1801,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 for id in &ids {
                     let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { return Err(format!("{id}: no such brush")) };
                     if owners.first().is_some_and(|x| x != o && keys(x) != keys(o)) {
-                        return Err("Не слито: браши разного вида (мир, func_detail…) — сначала «В мир» или «В сущность» для всех".into());
+                        return Err("браши разного вида (мир, func_detail…) — сначала «В мир» или «В сущность» для всех".into());
                     }
                     owners.push(o.clone());
                     texts.push(t.to_string());
@@ -1812,13 +1812,58 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let mut ed = world.resource_mut::<Editor>();
                 crate::reshape::merge(&texts, || ed.doc.alloc_id())
             };
-            let out = out.map_err(|e| format!("Не слито: {}", e.text()))?;
+            let out = out.map_err(|e| e.text().to_string())?;
             let mut solids = vec![(ids[0], Some(out), owners[0].clone())];
             solids.extend(ids[1..].iter().zip(&owners[1..]).map(|(id, o)| (*id, None, o.clone())));
             let (kept, parts) = apply_hand_edit(world, "Слить браши", solids, &ids[..1])?;
             select(world, kept.clone(), false, Some(kept[0]), None);
             let mut v = info(world)?;
             v["merged"] = json!(ids.len());
+            Ok(with_release(v, parts))
+        }
+        "subtract" => {
+            let sel: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            let last = world.resource::<BrushSel>().last_click.map(|c| c.1);
+            let Some(cutter) = r.brush.or(last).filter(|c| sel.contains(c)) else {
+                return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
+            };
+            let targets: Vec<u64> = sel.iter().copied().filter(|id| *id != cutter).collect();
+            if targets.is_empty() {
+                return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
+            }
+            let mut solids: Vec<SolidChange> = Vec::new();
+            let mut kept: Vec<u64> = Vec::new();
+            {
+                let mut ed = world.resource_mut::<Editor>();
+                let (Some(c), Some(co)) = (ed.doc.solid(cutter).map(str::to_string), ed.doc.solid_owner(cutter).cloned()) else { return Err(format!("{cutter}: no such brush")) };
+                for id in &targets {
+                    let (Some(t), Some(o)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
+                    let pieces = crate::reshape::subtract(&t, &c, || ed.doc.alloc_id()).map_err(|e| e.text().to_string())?;
+                    let Some(pieces) = pieces else { continue };
+                    let mut pieces = pieces.into_iter();
+                    match pieces.next() {
+                        Some(first) => {
+                            solids.push((*id, Some(first), o.clone()));
+                            kept.push(*id);
+                        }
+                        None => solids.push((*id, None, o.clone())),
+                    }
+                    for p in pieces {
+                        let nid = ed.doc.alloc_id();
+                        let p = crate::reshape::with_new_ids(&p, nid, || ed.doc.alloc_id());
+                        solids.push((nid, Some(p), o.clone()));
+                        kept.push(nid);
+                    }
+                }
+                if solids.is_empty() {
+                    return Err("вычитаемый браш не заходит в остальные выбранные".into());
+                }
+                solids.push((cutter, None, co));
+            }
+            let (kept, parts) = apply_hand_edit(world, "Вычесть браш", solids, &kept)?;
+            select(world, kept.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(kept);
             Ok(with_release(v, parts))
         }
         "to_world" | "tie" => {
@@ -2446,6 +2491,11 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::mark(ui.ctx(), "brush:merge", b.rect);
         if b.clicked() {
             actions.push(req("merge"));
+        }
+        let b = ui.button("Вычесть").on_hover_text("Браш, выбранный последним, вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
+        theme::mark(ui.ctx(), "brush:subtract", b.rect);
+        if b.clicked() {
+            actions.push(req("subtract"));
         }
     }
     ui.add_space(6.0);

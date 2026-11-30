@@ -13,12 +13,14 @@ pub struct NewMapUi {
     size: usize,
     ground: usize,
     time: usize,
+    /// The ground from a heightmap picture, laid on right after the map opens.
+    image: bool,
     focus: bool,
 }
 
 impl Default for NewMapUi {
     fn default() -> Self {
-        Self { name: "Новая карта".into(), size: 0, ground: 0, time: 1, focus: true }
+        Self { name: "Новая карта".into(), size: 0, ground: 0, time: 1, image: false, focus: true }
     }
 }
 
@@ -46,7 +48,7 @@ fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, actions: &mut Actions
     let w = 640.0;
     // a short window (or a large interface scale) gets lower tiles, so the card never runs off the screen
     let tight = ui.ctx().viewport_rect().height() < 720.0;
-    let (size_h, ground_h, swatch_h, time_h) = if tight { (64.0, 64.0, 26.0, 44.0) } else { (92.0, 92.0, 48.0, 64.0) };
+    let (size_h, ground_h, swatch_h, time_h) = if tight { (60.0, 60.0, 24.0, 40.0) } else { (88.0, 88.0, 44.0, 60.0) };
     ui.set_width(w);
     ui.label(egui::RichText::new("Новая карта").size(24.0).color(TEXT));
     if !tight {
@@ -106,6 +108,23 @@ fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, actions: &mut Actions
         }
     });
 
+    row_title(ui, "Рельеф", tight);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let tw = (w - 10.0) / 2.0;
+        let rh = if tight { 40.0 } else { 52.0 };
+        for (on_image, key, label, about) in [(false, "flat", "Ровная земля", "лепить потом кистью"), (true, "image", "Из картинки высот…", "горы по серой картинке")] {
+            if tile(ui, egui::vec2(tw, rh), st.image == on_image, format!("newmap:relief:{key}"), |p, r, on| {
+                p.text(egui::pos2(r.left() + 16.0, r.center().y - if tight { 0.0 } else { 8.0 }), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(17.0), if on { ACCENT } else { TEXT });
+                if !tight {
+                    p.text(egui::pos2(r.left() + 16.0, r.center().y + 12.0), egui::Align2::LEFT_CENTER, about, egui::FontId::proportional(12.5), TEXT_DIM);
+                }
+            }) {
+                st.image = on_image;
+            }
+        }
+    });
+
     row_title(ui, "Время суток", tight);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -138,6 +157,7 @@ fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, actions: &mut Actions
                 size: Some(SIZES[st.size].key.into()),
                 ground: Some(GROUNDS[st.ground].key.into()),
                 time: Some(TIMES[st.time].key.into()),
+                relief: Some(if st.image { "image" } else { "flat" }.into()),
                 ..Default::default()
             }));
         }

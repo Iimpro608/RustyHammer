@@ -420,7 +420,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed), disk: None })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {

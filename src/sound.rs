@@ -96,6 +96,13 @@ impl Sounds {
         self.index.as_mut().unwrap()
     }
 
+    /// Every soundscape name of the content and the map's own scripts, as written, sorted.
+    pub fn scape_names(&mut self, vfs: &Vfs) -> Vec<String> {
+        let mut v: Vec<String> = self.index(vfs).scapes.values().map(|n| n.key.clone()).collect();
+        v.sort_by_key(|n| n.to_ascii_lowercase());
+        v
+    }
+
     /// A soundscape block by name, as written.
     pub fn scape(&mut self, vfs: &Vfs, name: &str) -> Option<Node> {
         self.index(vfs).scapes.get(&name.to_ascii_lowercase()).cloned()

@@ -11,6 +11,29 @@ pub const RISER: f64 = 12.0;
 pub const MIN_TREAD: f64 = 6.0;
 
 pub const FENCES: [(&str, &str); 2] = [("rail", "Жерди"), ("stake", "Частокол")];
+/// Clear height over a step: a player is 72 tall.
+pub const HEADROOM: f64 = 80.0;
+
+/// The stairwell a stair needs through `s`: a floor or ceiling whose underside is above the floor it
+/// starts on and below its top. It runs from where the head would hit the underside to the stair's end,
+/// 2 wider than the stair on each side; none when the stair does not pass under the slab.
+pub fn stair_hole(st: &Stair, s: &super::parts::Slab) -> Option<Vec<V2>> {
+    if s.kind == "found" || s.z0 <= st.z0 + 24.0 || s.z0 >= st.z1 - 0.5 {
+        return None;
+    }
+    let d = sub2(st.b, st.a);
+    let l = len2(d);
+    if l < 1.0 {
+        return None;
+    }
+    let e = mul2(d, 1.0 / l);
+    let n = [-e[1], e[0]];
+    let u0 = (l * (s.z0 - HEADROOM - st.z0) / (st.z1 - st.z0)).clamp(0.0, l);
+    let hw = st.w / 2.0 + 2.0;
+    let at = |u: f64, v: f64| add2(st.a, add2(mul2(e, u), mul2(n, v)));
+    let h = vec![at(u0, -hw), at(l, -hw), at(l, hw), at(u0, hw)];
+    (super::geom::overlap_area(&s.poly, &h) > 1.0).then_some(h)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stair {

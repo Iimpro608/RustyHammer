@@ -50,6 +50,8 @@ pub struct Settings {
     pub hints: bool,
     /// The guided tour was seen (finished or skipped).
     pub tour_done: bool,
+    /// Where each lesson of «Обучение» stopped.
+    pub lessons: crate::lessons::ProgressMap,
     /// Each placed copy gets its own turn and size.
     pub place_vary: bool,
     /// Up to this many degrees either way.
@@ -101,6 +103,7 @@ impl Default for Settings {
             float_bar: true,
             hints: true,
             tour_done: false,
+            lessons: Default::default(),
             place_vary: false,
             vary_yaw: 180.0,
             vary_scale: 0.1,

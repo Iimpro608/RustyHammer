@@ -68,6 +68,17 @@ impl Bvh {
         !self.core.ids.is_empty() || self.core.tris.is_empty()
     }
 
+    /// Every triangle as traced: brushes passed over left out, the patch's extra ones added.
+    pub fn tris(&self) -> impl Iterator<Item = &[Vec3; 3]> {
+        let (core, skip) = (&self.core, &self.skip);
+        core.tris
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| skip.is_empty() || core.ids.get(*i).is_none_or(|id| !skip.contains(id)))
+            .map(|(_, t)| t)
+            .chain(self.extra.iter().flat_map(|x| x.tris.iter()))
+    }
+
     /// Box around all triangles; `None` when empty.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         match (self.core.bounds(), self.extra.as_ref().and_then(|e| e.bounds())) {

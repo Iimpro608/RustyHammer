@@ -155,12 +155,14 @@ pub fn label(
             "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow,
             "paint_second": t.paint_second, "pair": t.pair.as_ref().map(|p| serde_json::json!([p.1, p.2])),
             "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
-            "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "allow": t.allow, "note": t.note, "auto_roles": t.auto_roles,
+            "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "ask_square": t.ask.as_ref().and(crate::sculpt::rim_box(&t.ask_rim)), "allow": t.allow, "note": t.note, "auto_roles": t.auto_roles,
+            "ramp_width": t.ramp_width, "ramp_a": t.ramp_a, "stamp": t.stamp.code(), "stamp_yaw": t.stamp_yaw,
+            "path_pts": t.path_pts, "path_width": t.path_width, "path_swatch": t.path_swatch, "path_pick": t.path_pick,
         });
         actions.ui_report["surface"] = h.surface.as_ref().map_or(serde_json::Value::Null, |s| serde_json::json!({"kind": s.kind.code(), "solid": s.solid, "text": s.text}));
         actions.ui_report["terrain_view"] = serde_json::json!(view.on);
         actions.ui_report["surface_label"] = serde_json::json!(false);
-        actions.ui_report["terrain_new"] = serde_json::json!({"drawing": td.armed, "start": td.start, "cur": td.cur, "rect": td.rect, "last": td.last, "overlap": td.overlap});
+        actions.ui_report["terrain_new"] = crate::disp_new::state(&td);
         actions.ui_report["water_draw"] = serde_json::json!({"drawing": wd.armed, "start": wd.start, "cur": wd.cur, "depth": wd.depth, "level": wd.level, "rim": wd.rim, "last": wd.last});
     }
     if std::mem::take(&mut u.terrain.create_terrain) {
@@ -200,7 +202,7 @@ pub fn label(
 
 /// The card of the «Рельеф» tool above the panel.
 pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
-    use crate::sculpt::{Brush, RADIUS, STRENGTH};
+    use crate::sculpt::Brush;
     theme::section(ui, "Кисть «Рельеф»");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -213,16 +215,16 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
         }
     });
     ui.add_space(4.0);
-    egui::Grid::new("terrain_brush").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-        ui.label(super::kb("Радиус"));
-        let r = ui.add(egui::DragValue::new(&mut u.terrain.radius).range(RADIUS).speed(4.0).suffix(" ед.")).on_hover_text("Колесо над картой");
-        theme::mark(ui.ctx(), "terrain:radius", r.rect);
-        ui.end_row();
-        ui.label(super::kb("Сила"));
-        let r = ui.add(egui::Slider::new(&mut u.terrain.strength, STRENGTH).step_by(1.0)).on_hover_text("Shift+колесо над картой");
-        theme::mark(ui.ctx(), "terrain:strength", r.rect);
-        ui.end_row();
-    });
+    if u.terrain.brush == Brush::Ramp {
+        ramp_card(ui, u);
+    } else if u.terrain.brush == Brush::Trail {
+        crate::trail::card(ui, &mut u.terrain);
+    } else {
+        brush_rows(ui, u);
+    }
+    if u.terrain.brush == Brush::Stamp {
+        stamp_card(ui, u);
+    }
     if u.terrain.brush == Brush::Paint {
         ui.add_space(2.0);
         crate::paint::card(ui, &mut u.terrain);
@@ -280,4 +282,45 @@ pub fn kind_tint(k: Kind) -> egui::Color32 {
         Kind::Water => egui::Color32::from_rgb(110, 170, 220),
         Kind::Block => egui::Color32::from_rgb(170, 170, 175),
     }
+}
+
+fn brush_rows(ui: &mut egui::Ui, u: &mut UiState) {
+    use crate::sculpt::{Brush, RADIUS, STRENGTH};
+    let stamp = u.terrain.brush == Brush::Stamp;
+    egui::Grid::new("terrain_brush").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb(if stamp { "Размер" } else { "Радиус" }));
+        let r = ui.add(egui::DragValue::new(&mut u.terrain.radius).range(RADIUS).speed(4.0).suffix(" ед.")).on_hover_text("Колесо над картой");
+        theme::mark(ui.ctx(), "terrain:radius", r.rect);
+        ui.end_row();
+        ui.label(super::kb(if stamp { "Высота" } else { "Сила" }));
+        let r = ui.add(egui::Slider::new(&mut u.terrain.strength, STRENGTH).step_by(1.0)).on_hover_text("Shift+колесо над картой");
+        theme::mark(ui.ctx(), "terrain:strength", r.rect);
+        ui.end_row();
+    });
+}
+
+fn ramp_card(ui: &mut egui::Ui, u: &mut UiState) {
+    ui.horizontal(|ui| {
+        ui.label(super::kb("Ширина"));
+        let r = ui.add(egui::Slider::new(&mut u.terrain.ramp_width, crate::shapes::WIDTH).step_by(8.0).suffix(" ед.")).on_hover_text("Колесо над картой");
+        theme::mark(ui.ctx(), "terrain:ramp:width", r.rect);
+    });
+    let hint = if u.terrain.ramp_a.is_some() { "Щёлкните, где склон кончится · Esc — заново" } else { "Щёлкните, где склон начнётся" };
+    ui.label(egui::RichText::new(hint).small().color(theme::TEXT_DIM));
+}
+
+fn stamp_card(ui: &mut egui::Ui, u: &mut UiState) {
+    use crate::shapes::Stamp;
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for s in Stamp::ALL {
+            let r = theme::chip(ui, &u.icons, None, s.label(), None, u.terrain.stamp == s);
+            theme::mark(ui.ctx(), format!("terrain:stamp:{}", s.code()), r.rect);
+            if r.clicked() {
+                u.terrain.stamp = s;
+            }
+        }
+    });
+    ui.label(egui::RichText::new("Щелчок — поставить · R — повернуть · колесо — размер").small().color(theme::TEXT_DIM));
 }

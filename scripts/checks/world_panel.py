@@ -1,7 +1,9 @@
 """«Мир»: the atmosphere panel on a sandbox copy of Widows Field, driven by real input.
 
-Opens the panel from the «Свет» row, reads what the map has, then by mouse: a weather preset, the moon
-dragged on the sky dome, the fog's far edge dragged, another sky picked, «Весь мир» there and back. Each
+Opens the «Мир» tab of the right panel from the «Свет» row, reads what the map has, then by mouse: a
+weather preset, the moon dragged on the sky dome, the fog's far edge dragged, the far view fogged like
+the map, the moon disc made larger and its glow wider, a colour table added, another sky picked, «Весь
+мир» there and back. Each
 change must land in the entity (or world) keys, show in the 3D view's light at once, be one undo step,
 and undo all the way back to the file byte for byte. The save goes through edits.py into a sandbox owner
 edits file; owner_edits.apply_text must replay it onto the generator base, and the saved map must open
@@ -35,10 +37,21 @@ try:
     check(ed.rect('tool:Мир') is not None, 'the «Мир» tile is in the «Свет» row')
     ed.click('tool:Мир', frames=10)
     info = ed.world(op='info')
-    check(info['open'] and ed.rect('world:window') is not None, 'the tile opens the «Мир» window')
+    rs = ed.rects()
+    check(info['open'] and rs.get('world:window') is not None and rs.get('tab:world') is not None, 'the tile opens the «Мир» tab of the right panel')
     st = ed.call(cmd='status')
     check(bool(st['env'].get('fog')), f'opening the panel brings night and fog into the view: {st["env"].get("fog")}')
+    win = rs['world:window']
+    row = next((r for n, r in rs.items() if n.startswith('group:row:')), None)
+    check(win[0] > rs['strip'][2] and row is not None and win[0] > row[2], f'the tab is to the right of the tool strip and the light row: {win} / {rs["strip"]} / {row}')
+    for name in ('world:preset:dead_night', 'world:preset:grey_day', 'world:dome', 'world:moon_bright'):
+        check(rs.get(name) is not None and rs[name][1] >= win[1] - 1 and rs[name][3] <= win[3] + 1, f'{name} is in sight without scrolling: {rs.get(name)} in {win}')
     ed.shot('open')
+    # the tile once more goes back to «Свойства», and once more to «Мир»
+    ed.click('tool:Мир', frames=8)
+    check(not ed.world(op='info')['open'] and ed.rect('world:window') is None, 'the tile again goes back to «Свойства»')
+    ed.click('tab:world', frames=8)
+    check(ed.world(op='info')['open'], 'the «Мир» tab opens by its own button')
 
     # preset tile
     ed.click('world:preset:dead_night', frames=10)
@@ -92,6 +105,48 @@ try:
     ed.key('z', ctrl=True)
     check(keys(ed.world(op='info'), 'fog') == keys(info0, 'fog'), 'the fog drag is one undo step')
 
+    # the far view fogged like the map
+    sk0 = keys(info0, 'sky3d')
+    ed.click('world:sky_fog', frames=10)
+    info = ed.world(op='info')
+    sk, fg = keys(info, 'sky3d'), keys(info, 'fog')
+    sc = float(sk0.get('scale', '16'))
+    check(sk.get('fogenable') == '1' and sk.get('fogcolor') == fg.get('fogcolor'), f'«туман и за горизонтом» sets the far view fog: {sk.get("fogenable")} {sk.get("fogcolor")}')
+    check(abs(float(sk['fogend']) - round(float(fg['fogend']) / sc)) < 1 and abs(float(sk['fogstart']) - round(float(fg['fogstart']) / sc)) < 1, f'its distances are the map fog over the far view scale {sc}: {sk.get("fogstart")}..{sk.get("fogend")}')
+    ed.shot('sky_fog')
+    ed.key('z', ctrl=True)
+    check(keys(ed.world(op='info'), 'sky3d') == sk0, 'the far view fog is one undo step')
+
+    # the moon disc larger, its glow wider
+    d0 = keys(info0, 'disc')
+    r = ed.reveal('world:disc_size')
+    y = (r[1] + r[3]) / 2
+    ed.drag((r[0] + (r[2] - r[0]) * 0.25, y), (r[0] + (r[2] - r[0]) * 0.7, y), steps=8)
+    r = ed.reveal('world:disc_glow')
+    y = (r[1] + r[3]) / 2
+    ed.drag((r[0] + (r[2] - r[0]) * 0.1, y), (r[0] + (r[2] - r[0]) * 0.6, y), steps=8)
+    d1 = keys(ed.world(op='info'), 'disc')
+    check(float(d1['size']) > float(d0.get('size', '0')) and float(d1['overlaysize']) > float(d0.get('overlaysize', '0')), f'disc size and glow grew: {d0.get("size")}/{d0.get("overlaysize")} -> {d1["size"]}/{d1["overlaysize"]}')
+    ed.shot('disc')
+    ed.key('z', ctrl=True)
+    ed.key('z', ctrl=True)
+    check(keys(ed.world(op='info'), 'disc') == d0, 'two undo steps take both drags back')
+
+    # a colour table for the whole picture
+    ed.click('world:lut_pick', frames=10)
+    lut = next((n for n in ed.rects() if n.startswith('world:lut:')), None)
+    check(lut is not None or ed.rect('world:lut_none') is not None, f'colour tables listed, or plainly said there are none: {lut}')
+    if lut:
+        ed.click(lut, frames=10)
+        info = ed.world(op='info')
+        t = part(info, 'tint')
+        check(t['present'] and keys(info, 'tint').get('filename', '').endswith(lut.split(':', 2)[2] + '.raw'), f'«Цветокоррекция» added with the table: {keys(info, "tint").get("filename")}')
+        check(t['in_game'] == 'в окне не видно, в игре — сразу', f'and it says the window does not show it: {t["in_game"]}')
+        ed.shot('tint')
+        ed.key('z', ctrl=True)
+        check(not part(ed.world(op='info'), 'tint')['present'], 'the colour table is one undo step')
+    ed.click('world:lut_pick', frames=6)
+
     # another sky from the pictures
     ed.click('world:sky_pick', frames=10)
     skies = ed.world(op='skies')
@@ -133,11 +188,17 @@ try:
 
     # final edits to keep: a preset, the moon moved, another sky, then Ctrl+S (records through edits.py)
     ed.click('world:preset:misty_morning', frames=10)
+    ed.shot('misty')
+    check(keys(ed.world(op='info'), 'fog').get('fogcolor') == '150 155 160', f'the last preset click took: {ed.rect("world:preset:misty_morning")}')
     r = ed.reveal('world:dome')
     cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
     ed.drag((cx, cy), (cx, cy - rad * 0.5), steps=8)
     if other:
         ed.click(f'world:sky:{other}', frames=12)
+    ed.click('world:sky_fog', frames=10)
+    if lut:
+        ed.click('world:lut_pick', frames=8)
+        ed.click(lut, frames=10)
     want = ed.world(op='info')
     ed.key('s', ctrl=True, frames=30)
     for _ in range(120):
@@ -173,14 +234,14 @@ def atmos(text):
         elif name == 'entity':
             e = OE.parse_entity(raw)
             c = e.get('classname')
-            if c in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control'):
+            if c in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control', 'sky_camera', 'color_correction'):
                 got[c] = sorted((a, b) for a, b in e.kv if a not in ('id', OE.MARK))
     return got
 
 
 a, b = atmos(out), atmos(saved)
-for k in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control'):
-    check(a.get(k) == b.get(k), f'replay gives the saved {k}')
+for k in ('light_environment', 'env_fog_controller', 'env_sun', 'shadow_control', 'sky_camera') + (('color_correction',) if lut else ()):
+    check(a.get(k) is not None and a.get(k) == b.get(k), f'replay gives the saved {k}')
 check(a.get('sky') == b.get('sky'), f'replay gives the saved sky: {a.get("sky")} vs {b.get("sky")}')
 RP = W + '/maps/world_replay.vmf'
 open(RP, 'w', encoding='utf-8', newline='\n').write(out)
@@ -190,7 +251,7 @@ ed = Ed(tag + 'b', EDIT, scale)
 try:
     ed.wait_loaded()
     again = ed.world(op='info')
-    check(again['sky'] == want['sky'] and all(keys(again, c) == keys(want, c) for c in ('moon', 'fog', 'disc', 'shadow')), 'reopened map has the same sky, moon, fog, disc and shadows')
+    check(again['sky'] == want['sky'] and all(keys(again, c) == keys(want, c) for c in ('moon', 'fog', 'disc', 'shadow', 'sky3d', 'tint')), 'reopened map has the same sky, moon, fog, disc and shadows')
 finally:
     ed.stop()
 done()

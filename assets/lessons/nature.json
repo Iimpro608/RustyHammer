@@ -1,0 +1,13 @@
+{
+  "id": "nature",
+  "title": "Сцена на природе",
+  "about": "Лепить, размыть, красить, пруд, заселить поляну, погода в «Мире»",
+  "minutes": 20,
+  "picture": "nature",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "steps": []
+}

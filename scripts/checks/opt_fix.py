@@ -18,9 +18,11 @@ GEN_VMF = 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build/rp_wido
 GEN = 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/gen'
 TOOLS = 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools'
 REAL_RECORDS = 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/owner_edits_rp_widowsfield_a1.json'
-# edits.py with the `check` command; the sandbox stand-in until it is merged
+# edits.py with the `check` command and to_entity records: the sandbox stand-in runs the patched copies until merged
 EDITS_PY = os.environ.get('OPT_EDITS_PY', L.W + '/edits_wrap.py')
-sys.path[:0] = [GEN, TOOLS]
+# the edits.py / owner_edits.py under test (the patched copies until merged); replay must use the same owner_edits
+PY = os.environ.get('OPT_PY', L.W + '/pyfix')
+sys.path[:0] = [PY, GEN, TOOLS]
 
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 tag = f'fix{int(scale * 10)}'
@@ -80,6 +82,10 @@ try:
           f"«Облегчить» opens the panel for that row: {f}")
     check(e.rect('opt:fix:panel') is not None and e.rect('opt:fix:check') is not None, 'panel and its buttons are on screen')
     L.check(True, 'shot ' + e.shot('1_panel'))
+    u_pre = e.call(cmd='status')['undo']
+    e.click('opt:fix:apply', frames=6)
+    f = heavy().get('fix') or {}
+    check(f.get('ready') and e.call(cmd='status')['undo'] == u_pre, f"«Применить» refused before the check: {f.get('ready')}")
 
     e.click('opt:fix:check', frames=6)
     t = time.time()
@@ -95,6 +101,8 @@ try:
     check(b['primindices'] > 60000 and a['primindices'] < b['primindices'] - 3000, f"seams {b['primindices']} -> {a['primindices']}")
     check(a['faces'] > b['faces'] and a['models'] == b['models'] + 1, f"faces {b['faces']} -> {a['faces']}, models {b['models']} -> {a['models']}")
     check(c['leaked'] is False, 'no leak with the change')
+    f = heavy().get('fix') or {}
+    check(f.get('ready') == '' and f.get('refuse') is None, f"after the check «Применить» is open; near the limit: {f.get('near')}")
     e.settle(4)
     L.check(True, 'shot ' + e.shot('2_checked'))
 
@@ -128,7 +136,8 @@ try:
     ops = {}
     for x in new:
         ops[x['op']] = ops.get(x['op'], 0) + 1
-    check(ops.get('add_solid') == f['brushes'] and ops.get('remove_solid') == f['brushes'], f'Ctrl+S recorded the move: {ops}')
+    te = [x for x in data['edits'] if x['op'] == 'to_entity']
+    check(ops == {} and len(te) == 1 and len(te[0]['keys']) == f['brushes'], f"Ctrl+S recorded the move as one to_entity record of {len(te[0]['keys']) if te else 0} brushes (other brush records {ops})")
     out, rep = OE.apply_text(open(W + '/base/rp_widowsfield_a1.gen.vmf', encoding='utf-8').read(), data['edits'])
     check(not rep['stale'], f"records replay without stale ones ({len(rep['stale'])})")
     rp = W + '/replayed.vmf'

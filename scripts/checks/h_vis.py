@@ -32,7 +32,7 @@ def click(p, frames=8):
 
 
 def window_tool():
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.click('seg:Проём')
     ed.click('build:op:window')
 
@@ -40,7 +40,7 @@ def window_tool():
 try:
     ed.wait_loaded()
     time.sleep(1)
-    ed.click('tool:Строить')
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
     ed.house(op='room', a=[-256, -256], b=[128, 64], ceiling=False)
     ed.call(cmd='camera', pos=[-64, -700, 70], ang=[0, 90])
     ed.settle(8)

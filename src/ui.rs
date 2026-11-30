@@ -1203,8 +1203,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
                 }
-            } else if let (Some(p), Some((_, n))) = (origin, hit) {
-                ghost_origin = Some(world.resource::<UiState>().lamp.origin(p, n));
+            } else if let (Some(p), Some((hp, n))) = (origin, hit) {
+                // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
+                let at = if n.y.abs() < 0.7 { hp } else { p };
+                let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
+                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1251,9 +1254,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             kv: scale_kv,
                         },
                         None => {
-                            let (p, n) = hit.unwrap_or((o, Vec3::Y));
+                            let n = hit.map_or(Vec3::Y, |h| h.1);
                             crate::lamp::show_light(world);
-                            world.resource::<UiState>().lamp.place(origin.unwrap_or(p), n)
+                            world.resource::<UiState>().lamp.place_at(o, n)
                         }
                     };
                     world.resource_mut::<Actions>().push(a);

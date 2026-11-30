@@ -515,11 +515,11 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
     theme::section(ui, "Свет");
     let mut apply = false;
     ui.horizontal(|ui| {
-        let r = ui.color_edit_button_srgb(&mut u.num.color).on_hover_text("Цвет");
+        let r = ui.color_edit_button_srgb(&mut u.num.color).on_hover_text("Цвет света");
         if r.changed() {
             apply = true;
         }
-        let r = ui.add(egui::Slider::new(&mut u.num.brightness, 1.0..=3000.0).logarithmic(true).max_decimals(0)).on_hover_text("Яркость — четвёртое число _light");
+        let r = ui.add(egui::Slider::new(&mut u.num.brightness, 1.0..=3000.0).logarithmic(true).max_decimals(0).text("Яркость"));
         if committed(&r) {
             apply = true;
         }
@@ -531,33 +531,35 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
     let (fifty, zero, est) = light_reach(e);
     ui.horizontal(|ui| {
         theme::swatch(ui, Color32::from_rgb(u.num.color[0], u.num.color[1], u.num.color[2]), 12.0);
-        let mut t = format!("доходит до {:.0} ед. · {:.1} м", zero, zero / UNITS_PER_M);
+        let mut t = format!("светит до {:.1} м", zero / UNITS_PER_M);
         if let Some(f) = fifty {
-            t.push_str(&format!(" · половина на {:.0}", f));
+            t.push_str(&format!(", вполсилы до {:.1} м", f / UNITS_PER_M));
         }
         let r = ui.label(theme::dim(t));
         if est {
-            r.on_hover_text("Оценка: в свете не заданы расстояния _zero_percent_distance");
+            r.on_hover_text("Дальность у этого света не задана: это оценка по его яркости");
         }
     });
-    let mut z = num(e, "_zero_percent_distance").unwrap_or(0.0);
-    let mut f = num(e, "_fifty_percent_distance").unwrap_or(0.0);
+    // in metres on the card, in units in the file
+    let mut z = num(e, "_zero_percent_distance").unwrap_or(0.0) / UNITS_PER_M;
+    let mut f = num(e, "_fifty_percent_distance").unwrap_or(0.0) / UNITS_PER_M;
     ui.horizontal(|ui| {
-        ui.label(theme::dim("Половина на"));
-        let r1 = ui.add(egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=20000.0).speed(4.0).suffix(" ед."));
+        ui.label(theme::dim("Вполсилы до"));
+        let r1 = ui.add(egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м"));
         ui.label(theme::dim("гаснет на"));
-        let r2 = ui.add(egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=20000.0).speed(4.0).suffix(" ед."));
+        let r2 = ui.add(egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м"));
         if committed(&r1) || committed(&r2) {
-            set_kv(actions, &[("_fifty_percent_distance", crate::doc::fmt_num(f)), ("_zero_percent_distance", crate::doc::fmt_num(z))]);
+            let u = |m: f32| crate::doc::fmt_num((m * UNITS_PER_M).round());
+            set_kv(actions, &[("_fifty_percent_distance", u(f)), ("_zero_percent_distance", u(z))]);
         }
     })
     .response
-    .on_hover_text("0 — по затуханию; радиус виден на карте сферой");
+    .on_hover_text("Свет слабеет к краю и гаснет на этой дальности; шар на карте показывает её. 0 — дальность по яркости");
     if lc == "light_spot" {
         let mut inner = num(e, "_inner_cone").unwrap_or(30.0);
         let mut cone = num(e, "_cone").unwrap_or(45.0);
         ui.horizontal(|ui| {
-            ui.label(theme::dim("Конус"));
+            ui.label(theme::dim("Ширина луча"));
             let r1 = ui.add(egui::DragValue::new(&mut inner).update_while_editing(false).range(0.0..=89.0).suffix("°"));
             ui.label("—");
             let r2 = ui.add(egui::DragValue::new(&mut cone).update_while_editing(false).range(1.0..=89.0).suffix("°"));

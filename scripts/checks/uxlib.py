@@ -18,6 +18,8 @@ class Ed:
                 break
             except OSError:
                 time.sleep(1)
+        else:
+            raise SystemExit(f'FAIL no editor answers on port {port} after 120 s (started with --control {port}?)')
         self.f = self.sock.makefile('rwb')
         self.n = 0
         self.fails = []

@@ -80,12 +80,20 @@ class Ed:
                     raise RuntimeError('no control port')
                 time.sleep(0.3)
         self.f = self.sock.makefile('rwb')
-        # the port answers only if this process holds it: its own log says so
+        # the port answers only if this process holds it: its own log line, with its pid, says it opened.
+        # Another program may take the port between free_port() and the editor's start; then the log says «не открыт».
         for _ in range(40):
-            if f'127.0.0.1:{self.port}' in log_text()[mark:]:
+            lines = [l for l in log_text()[mark:].splitlines() if f'[{self.proc.pid}]' in l and f'127.0.0.1:{self.port}' in l]
+            if any('не открыт' in l for l in lines):
+                self.sock.close()
+                self.proc.kill()
+                raise RuntimeError(f'port {self.port} was taken by another program; not driving it')
+            if lines:
                 break
             time.sleep(0.25)
         else:
+            self.sock.close()
+            self.proc.kill()
             raise RuntimeError(f'port {self.port}: not in this editor log')
         print(f'[{tag}] pid {self.proc.pid} port {self.port}', flush=True)
         self.zoom = scale or 1.0

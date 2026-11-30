@@ -48,6 +48,8 @@ pub struct Setup {
     pub skipped: Vec<String>,
     pub out: PathBuf,
     pub name: String,
+    /// The key for «Сделать деталью» in the active key table, for the build's advice; empty when unbound.
+    pub tie_key: String,
 }
 
 /// tools++ folder: WF_TOOLSPP when set (the checks), else shipped beside the editor.
@@ -212,7 +214,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
-    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name })
+    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new() })
 }
 
 /// The open map's project and what a build would use.
@@ -263,7 +265,7 @@ fn fatal(line: &str) -> bool {
 const SAID: &[(&str, &str)] = &[
     (
         "too many brushes in one leaf",
-        "В одном месте карты слишком много блоков, сложенных друг в друга: сборка не может их разобрать. Так бывает, когда сотни мелких блоков стоят в одной комнате или всё накрыто одним огромным блоком. Сделайте мелкие блоки деталями (выделить → «Блоки в сущность (func_detail)», Ctrl+T) или уберите лишнее, затем соберите снова.",
+        "В одном месте карты слишком много блоков, сложенных друг в друга: сборка не может их разобрать. Так бывает, когда сотни мелких блоков стоят в одной комнате или всё накрыто одним огромным блоком. Сделайте мелкие блоки деталями: выделите их и в «Свойства» нажмите «Сделать деталью» (в полном виде — «В сущность» с func_detail){tie}. Или уберите лишнее, затем соберите снова.",
     ),
     (
         "must be used on a dynamic entity",
@@ -274,13 +276,16 @@ const SAID: &[(&str, &str)] = &[
     ("has no sides", "В карте есть пустой блок без сторон — его не собрать. Удалите его: номер блока — в строке журнала."),
     ("plane with no normal", "В карте есть испорченный блок (сторона без направления). Удалите его и нарисуйте заново."),
     ("invalid plane", "В карте есть испорченный блок (неверная сторона). Удалите его и нарисуйте заново."),
-    ("max_map_", "Карта упёрлась в предел движка ({}). Откройте «Лимиты движка» — там видно, что его ест и как освободить."),
-    ("exceeded", "Карта упёрлась в предел движка ({}). Откройте «Лимиты движка» — там видно, что его ест и как освободить."),
+    ("max_map_", LIMIT_HIT),
+    ("exceeded", LIMIT_HIT),
     ("out of memory", "Программе сборки не хватило памяти. Закройте лишние программы или соберите «Область» вместо всей карты."),
     ("couldn't open", "Программа сборки не смогла открыть файл: {}. Проверьте, что карта сохранена и папка сборки доступна."),
     ("error opening", "Программа сборки не смогла открыть файл: {}. Проверьте, что карта сохранена и папка сборки доступна."),
     ("no entities in open", "В карте нет ни одной точки появления игрока внутри — сборке не от чего отсчитать, что внутри карты. Поставьте точку появления (info_player_start) внутри."),
 ];
+
+/// Said with the «Лимиты движка» button under it (`"limits": true` in the error).
+const LIMIT_HIT: &str = "Карта упёрлась в предел движка ({}). Нажмите «Лимиты движка» под этим текстом — там видно, что его ест и как освободить.";
 
 /// The name a compiler line carries: the first quoted word, else what follows the last colon.
 fn named(line: &str) -> String {
@@ -294,11 +299,13 @@ fn named(line: &str) -> String {
     line.rsplit(':').next().unwrap_or(line).trim().to_string()
 }
 
-/// The plain sentence for a compiler line, when it is one we know.
-pub fn say_line(line: &str) -> Option<String> {
+/// The plain sentence for a compiler line, when it is one we know. `tie` is the key bound to «Сделать деталью» in
+/// the active key table, empty when none is (the default table has none).
+pub fn say_line(line: &str, tie: &str) -> Option<String> {
     let l = line.to_ascii_lowercase();
     let (_, ru) = SAID.iter().find(|(k, _)| l.contains(k))?;
-    Some(if ru.contains("{}") { ru.replace("{}", &format!("«{}»", named(line))) } else { ru.to_string() })
+    let ru = ru.replace("{tie}", &if tie.is_empty() { String::new() } else { format!(", клавиша {tie}") });
+    Some(if ru.contains("{}") { ru.replace("{}", &format!("«{}»", named(line))) } else { ru })
 }
 
 /// Runs one compiler, its log beside the map, progress from its 0...1...2 dots.
@@ -352,7 +359,7 @@ fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log:
     Ok((code, lines))
 }
 
-fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
+fn explain(stage: &str, lines: &[String], base: &Path, tie: &str) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
@@ -379,7 +386,11 @@ fn explain(stage: &str, lines: &[String], base: &Path) -> Value {
         e["ru"] = json!(format!(
             "Программа сборки из игры не принимает небо «{sky}». Укажите vbsp++ в «Настройки сборки» или выберите другое небо в окне «Мир»."
         ));
-    } else if let Some(ru) = lines.iter().rev().filter(|l| fatal(l)).find_map(|l| say_line(l)).or_else(|| say_line(&first)) {
+    } else if let Some(ru) = say_line(&first, tie) {
+        // the first fatal line, the one `line` shows: later errors often follow from it
+        if ru.contains("«Лимиты движка»") {
+            e["limits"] = json!(true);
+        }
         e["ru"] = json!(ru);
     } else if first.contains("material") || first.contains("Material") {
         e["ru"] = json!(format!("Нет материала: {first}"));
@@ -809,6 +820,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     let gentle = req.gentle.unwrap_or(false);
     let Some((_, s)) = current(world) else { return Err("the map is not loaded".into()) };
     let mut setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
+    setup.tie_key = crate::cmds::keys_text(crate::cmds::Cmd::TieEntity, world.resource::<crate::settings::Settings>());
     let source = world.resource::<Editor>().doc.path.clone();
     let published = setup.out.join(format!("{}.bsp", setup.name));
     let target = install.then(|| install_dir(&setup).join(format!("{}.bsp", setup.name)));
@@ -941,13 +953,13 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
                 // A leak still writes a map, without visibility.
                 let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                 if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
-                    s.error = Some(explain(stage, &lines, base));
+                    s.error = Some(explain(stage, &lines, base, &setup.tie_key));
                     return if code == 0 { 1 } else { code };
                 }
                 // what the compiler threw away and went on: said in words, a few of each
                 let mut said: Vec<String> = Vec::new();
                 for l in &lines {
-                    if let Some(ru) = say_line(l).filter(|r| !said.contains(r)) {
+                    if let Some(ru) = say_line(l, &setup.tie_key).filter(|r| !said.contains(r)) {
                         said.push(ru);
                     }
                 }
@@ -1173,7 +1185,7 @@ mod tests {
     #[test]
     fn areaportal_leak_is_not_a_hole() {
         let lines: Vec<String> = ["Processing areas...Brush 9873: areaportal brush doesn't touch two areas", "Areaportal leak ! File: x.lin", "--- AREAPORTAL LEAKED ---"].iter().map(|s| s.to_string()).collect();
-        let e = explain("vbsp", &lines, Path::new("nowhere/x"));
+        let e = explain("vbsp", &lines, Path::new("nowhere/x"), "");
         let ru = e["ru"].as_str().unwrap();
         assert!(ru.contains("func_areaportal, блок №9873"), "{ru}");
         assert!(!ru.contains("пустоту"), "{ru}");
@@ -1181,15 +1193,28 @@ mod tests {
 
     #[test]
     fn compiler_lines_in_words() {
-        let r = say_line("Too many brushes in one leaf, max = 65536").unwrap();
-        assert!(r.contains("слишком много блоков"), "{r}");
-        let r = say_line("Error! prop_static using model \"models/props_c17/oildrum001_explosive.mdl\", which must be used on a dynamic entity (i.e. prop_physics). Deleted.").unwrap();
+        let r = say_line("Too many brushes in one leaf, max = 65536", "").unwrap();
+        assert!(r.contains("слишком много блоков") && r.contains("«Сделать деталью»") && !r.contains("клавиша") && !r.contains("{tie}"), "{r}");
+        let r = say_line("Too many brushes in one leaf, max = 65536", "Ctrl+T").unwrap();
+        assert!(r.contains("клавиша Ctrl+T"), "{r}");
+        let r = say_line("Error! prop_static using model \"models/props_c17/oildrum001_explosive.mdl\", which must be used on a dynamic entity (i.e. prop_physics). Deleted.", "").unwrap();
         assert!(r.contains("«models/props_c17/oildrum001_explosive.mdl»"), "{r}");
         assert!(!fatal("Error! prop_static using model \"m.mdl\", which must be used on a dynamic entity (i.e. prop_physics). Deleted."));
         assert!(fatal("Too many brushes in one leaf, max = 65536"));
-        let e = explain("vbsp", &["Processing areas...".into(), "Too many brushes in one leaf, max = 65536".into()], Path::new("C:/none/x"));
+        let e = explain("vbsp", &["Processing areas...".into(), "Too many brushes in one leaf, max = 65536".into()], Path::new("C:/none/x"), "");
         assert!(e["ru"].as_str().unwrap().contains("слишком много блоков"));
-        assert!(say_line("Processing areas...").is_none());
+        assert!(say_line("Processing areas...", "").is_none());
+    }
+
+    #[test]
+    fn the_first_fatal_line_is_the_one_explained() {
+        let lines: Vec<String> = ["Too many brushes in one leaf, max = 65536", "Error opening x.prt"].iter().map(|s| s.to_string()).collect();
+        let e = explain("vbsp", &lines, Path::new("C:/none/x"), "");
+        assert_eq!(e["line"], lines[0]);
+        assert!(e["ru"].as_str().unwrap().contains("слишком много блоков"), "{}", e["ru"]);
+        let lines: Vec<String> = ["MAX_MAP_BRUSHES exceeded", "Error opening x.prt"].iter().map(|s| s.to_string()).collect();
+        let e = explain("vbsp", &lines, Path::new("C:/none/x"), "");
+        assert!(e["ru"].as_str().unwrap().contains("Лимиты движка") && e["limits"] == true, "{e}");
     }
 
     #[test]

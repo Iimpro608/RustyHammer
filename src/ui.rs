@@ -31,6 +31,9 @@ mod windows;
 
 pub use extra::ui_command;
 
+/// A «Поставить» click that came before the model's ghost could show: the model and when.
+static PLACE_WAIT: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
 use std::collections::{HashMap, HashSet};
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -1146,7 +1149,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     // a kit piece lands flush against the pieces around it; Ctrl puts it down freely
                     let rot = scene::angles_to_quat(0.0, yaw, 0.0);
                     let (lo, hi) = crate::pick::transform_aabb(&Mat4::from_scale_rotation_translation(Vec3::splat(js), rot, o), info.min, info.max);
-                    let kit = (!ctrl).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
+                    let kit = (!ctrl && kitbar::building()).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
                     if let Some(h) = &kit {
                         o += h.by;
                     }
@@ -1165,7 +1168,21 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
             }
             world.resource_mut::<UiState>().ghost_origin = ghost_origin;
-            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+            let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            // a model just taken from the catalogue loads for a few frames: a click before its ghost shows is
+            // kept and goes in once it does, instead of being lost
+            let waited = {
+                let mut w = PLACE_WAIT.lock().unwrap();
+                if clicked && ghost_origin.is_none() && origin.is_some() {
+                    *w = place_model.clone().map(|m| (m, std::time::Instant::now()));
+                }
+                let due = !clicked && ghost_origin.is_some() && w.as_ref().is_some_and(|(m, at)| Some(m) == place_model.as_ref() && at.elapsed().as_secs_f32() < 2.0);
+                if ghost_origin.is_some() || w.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() >= 2.0) {
+                    *w = None;
+                }
+                due
+            };
+            if (clicked || waited) && !over_ui {
                 if let Some(o) = ghost_origin {
                     let pos = Some(to_source(o));
                     let scale_kv = (vary && (js - 1.0).abs() > 1e-3).then(|| {
@@ -2942,6 +2959,7 @@ fn ui_system(
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
+        actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
     }
 
@@ -3067,7 +3085,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| terrain::options(ui, u));
         }
         Tool::Foliage => {
-            frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex));
+            // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.42).max(160.0) };
+            egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
         }
         Tool::Block => {
             frame.show(ui, |ui| {

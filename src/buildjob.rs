@@ -542,7 +542,13 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
     let mut go = false;
     let mut close_for_settings = false;
-    egui::Window::new("Собрать карту").constrain_to(crate::ui::theme::work_rect()).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    let work = crate::ui::theme::work_rect();
+    // the title bar and the «Собрать» row stay on screen; what is between them scrolls when it does not fit
+    let body_max = (work.height() - 120.0).max(160.0);
+    let mut missing: Vec<String> = Vec::new();
+    let mut over: Vec<String> = Vec::new();
+    egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
         for (id, label, about) in MODES {
             let est = match &plan {
                 Some(Ok(p)) => p.get(id).and_then(|m| m.get("total")).and_then(|t| t.as_f64()).map(|t| format!("≈ {}", secs(t))),
@@ -598,7 +604,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             crate::opt::cost::summary(ui, plan.as_ref().and_then(|p| p.as_ref().ok()), b.plain, actions);
         }
         theme::rule(ui);
-        let missing: Vec<String> = match (&plan, b.plain) {
+        missing = match (&plan, b.plain) {
             (Some(Ok(p)), true) => p.get("missing").and_then(|m| m.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -652,10 +658,11 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
             let r = ui.label(theme::dim(l)).on_hover_text("Модели, материалы и звуки из папки проекта, которые стоят на карте: они упакуются в файл карты");
             theme::mark(ui.ctx(), "build:own", r.rect);
         }
+        crate::ui::resources::workshop_block(ui, actions, "build");
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
-        let over = crate::limits::over_now();
+        over = crate::limits::over_now();
         if !over.is_empty() {
             ui.colored_label(theme::ERROR, format!("Уже переполнено: {}. Сборка, скорее всего, не пройдёт.", over.join(", ")));
             if ui.small_button("Открыть «Лимиты движка»").clicked() {
@@ -665,6 +672,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         if ed.is_some_and(|e| e.doc.is_dirty()) {
             ui.label(theme::faint("Несохранённые правки сначала запишутся в рабочую копию."));
         }
+        });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let label = if over.is_empty() { "Собрать" } else { "Всё равно собрать" };
@@ -825,6 +833,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let bytes = st.pak.as_ref().and_then(|p| p.get("own_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
                 let r = ui.label(theme::dim(format!("Свои ресурсы в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
                 theme::mark(ui.ctx(), "job:own", r.rect);
+            }
+            if let Some(n) = st.pak.as_ref().and_then(|p| p.get("workshop_files")).and_then(|n| n.as_u64()) {
+                let bytes = st.pak.as_ref().and_then(|p| p.get("workshop_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
+                let r = ui.label(theme::dim(format!("Модели мастерской в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
+                theme::mark(ui.ctx(), "job:workshop", r.rect);
             }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {

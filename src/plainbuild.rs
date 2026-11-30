@@ -387,11 +387,12 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
         setup.search.push(setup.out.join("addon_models"));
     }
     let own = crate::content::pack_files(world);
+    let workshop = crate::content::workshop_files(world)?;
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
         s.stages = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-        if !own.is_empty() {
+        if !own.is_empty() || !workshop.is_empty() {
             s.stages.push("pack".into());
         }
         if install {
@@ -453,7 +454,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                 }
             }
             let bsp = base.with_extension("bsp");
-            if !own.is_empty() {
+            if !own.is_empty() || !workshop.is_empty() {
                 {
                     let mut s = st.lock().unwrap();
                     s.current = Some("pack".into());
@@ -461,12 +462,28 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
                 }
                 let t = Instant::now();
                 let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
-                let r = files.and_then(|f| crate::content::pak::add(&bsp, &f));
+                let ws_bytes: u64 = workshop.iter().map(|(_, b)| b.len() as u64).sum();
+                let mut own_bytes = 0;
+                let r = files.and_then(|mut f| {
+                    own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum();
+                    f.extend(workshop.iter().cloned());
+                    crate::content::pak::add(&bsp, &f)
+                });
                 let mut s = st.lock().unwrap();
                 match r {
-                    Ok(bytes) => {
-                        s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(bytes)));
-                        s.pak = Some(json!({"own_files": own.len(), "own_bytes": bytes}));
+                    Ok(_) => {
+                        let mut pak = json!({});
+                        if !own.is_empty() {
+                            s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(own_bytes)));
+                            pak["own_files"] = json!(own.len());
+                            pak["own_bytes"] = json!(own_bytes);
+                        }
+                        if !workshop.is_empty() {
+                            s.lines.push(format!("в карту вложены модели мастерской: {} файлов, {}", workshop.len(), crate::content::mb(ws_bytes)));
+                            pak["workshop_files"] = json!(workshop.len());
+                            pak["workshop_bytes"] = json!(ws_bytes);
+                        }
+                        s.pak = Some(pak);
                         s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
                     }
                     Err(e) => {

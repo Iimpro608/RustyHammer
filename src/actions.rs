@@ -2290,20 +2290,22 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     _ => "catalogue is still loading".into(),
                 })
             } else {
+                let t0 = std::time::Instant::now();
                 let found = c.search(query.as_deref().unwrap_or(""), cat.as_deref().unwrap_or(""), pack.as_deref().unwrap_or(""), show_hidden);
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let total = found.len();
                 let items: Vec<Value> = found
                     .into_iter()
                     .skip(offset.unwrap_or(0))
                     .take(limit.unwrap_or(50))
                     .map(|i| {
-                        json!({"model": i.path, "pack": i.pack_title, "cat": i.cat, "cat_label": i.cat_label, "static": i.static_prop,
+                        json!({"model": i.path, "title": c.display(&i.path), "pack": i.pack_title, "cat": i.cat, "cat_label": i.cat_label, "static": i.static_prop,
                                "class": if i.static_prop {"prop_static"} else {"prop_dynamic"}, "hidden_by_default": i.banned || i.cat == "sky",
                                "on_map": i.on_map, "favorite": c.favorites.contains(&i.path)})
                     })
                     .collect();
                 let cats: Vec<Value> = c.cats.iter().chain(c.bans.iter()).map(|x| json!({"code": x.code, "label": x.label})).collect();
-                Ok(json!({"total": total, "items": items, "cats": cats}))
+                Ok(json!({"total": total, "items": items, "cats": cats, "ms": (ms * 100.0).round() / 100.0}))
             }
         }
         Action::Favorite { model, on } => {

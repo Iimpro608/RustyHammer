@@ -2953,6 +2953,8 @@ fn ui_system(
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale})).collect::<Vec<_>>();
+        let cat_rows: Vec<serde_json::Value> =
+            u.browser.cat_rows.iter().take(24).map(|p| serde_json::json!({"model": p, "title": cat.map(|c| c.display(p)), "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone())})).collect();
         actions.ui_report = serde_json::json!({
             "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
@@ -3002,6 +3004,7 @@ fn ui_system(
         });
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
+        actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();

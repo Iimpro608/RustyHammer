@@ -5,6 +5,7 @@
 pub mod import;
 pub mod pak;
 pub mod vtf;
+pub mod workshop;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -101,6 +102,7 @@ pub struct Usage {
     /// Project files the build packs: path inside the game, file.
     pub pack: Vec<(String, PathBuf)>,
     pub pack_bytes: u64,
+    pub workshop: workshop::Report,
     pub key: Option<(u64, u64, u64)>,
 }
 
@@ -425,6 +427,25 @@ pub fn pack_files(world: &World) -> Vec<(String, PathBuf)> {
     usage(&lib.vfs, &refs(&ed.doc), &entries).pack
 }
 
+/// The map's workshop models with their materials, read out of the packages, when the owner chose to pack them.
+pub fn workshop_files(world: &World) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let (Some(lib), Some(ed)) = (world.get_resource::<crate::assets::Lib>(), world.get_resource::<Editor>()) else { return Ok(Vec::new()) };
+    if ed.doc.world_key(workshop::KEY).is_none() {
+        return Ok(Vec::new());
+    }
+    workshop::read_files(&lib.vfs, &workshop::report(&lib.vfs, &refs(&ed.doc), true))
+}
+
+/// What the map takes from workshop packages, as last counted for the build dialog and «Проблемы».
+pub fn workshop_report() -> workshop::Report {
+    shared().usage.workshop.clone()
+}
+
+/// Keeps the counts fresh while a window that shows them is open.
+pub fn watch() {
+    shared().watched = Some(Instant::now());
+}
+
 /// «свои ресурсы: N файлов, M МБ» for the build dialog; nothing when the map uses none.
 pub fn pack_line() -> Option<String> {
     pack_line_of(&shared())
@@ -642,7 +663,9 @@ fn refresh_usage(world: &mut World, force: bool) {
         return;
     }
     let entries = shared().entries.clone();
-    let mut u = usage(&lib.vfs, &refs(&ed.doc), &entries);
+    let r = refs(&ed.doc);
+    let mut u = usage(&lib.vfs, &r, &entries);
+    u.workshop = workshop::report(&lib.vfs, &r, ed.doc.world_key(workshop::KEY).is_some());
     u.key = Some(key);
     shared().usage = u;
 }
@@ -710,6 +733,8 @@ pub enum AssetsReq {
     /// The native «Добавить…» dialog (needs a person); `pick_result` answers it the way the dialog would.
     Pick,
     PickResult { paths: Vec<PathBuf> },
+    /// Whether the build puts the map's workshop models into the map.
+    PackWorkshop { on: bool },
 }
 
 fn entry_json(e: &Entry, u: &Usage) -> Value {
@@ -740,6 +765,7 @@ pub fn state_json() -> Value {
         "unused": s.entries.iter().filter(|e| !s.usage.used.contains_key(&e.rel)).map(|e| e.rel.clone()).collect::<Vec<_>>(),
         "pack": s.usage.pack.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
         "pack_bytes": s.usage.pack_bytes,
+        "workshop": s.usage.workshop.json(),
         "pack_line": pack_line_of(&s),
         "last": s.last,
         "revealed": s.revealed.as_ref().map(|p| p.display().to_string()),
@@ -789,6 +815,12 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Create { id } => create(world, id),
+        AssetsReq::PackWorkshop { on } => {
+            let label = if on { "Вложить модели мастерской" } else { "Не вкладывать модели мастерской" };
+            crate::editor::apply_world_key_stroke(world, label, workshop::KEY, on.then(|| "1".to_string()), None)?;
+            refresh_usage(world, true);
+            Ok(state_json())
+        }
         AssetsReq::Cancel { id } => {
             let mut s = shared();
             match id {

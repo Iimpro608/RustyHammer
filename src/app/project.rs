@@ -418,8 +418,10 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
             return Err(format!("не найден mount.cfg: {} — без него не найти модели и текстуры", r.display()));
         }
     }
+    let t = std::time::Instant::now();
     let v = vfs::Vfs::build(&c.sources);
     v.set_project(Some(c.own.clone()));
+    crate::wlog!("содержимое: {} файлов, пакетов GMA {}, {:.2} с", v.file_count(), v.gma_paths.len(), t.elapsed().as_secs_f32());
     Ok(v)
 }
 

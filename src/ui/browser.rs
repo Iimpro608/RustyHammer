@@ -84,7 +84,7 @@ pub struct BrowserUi {
     pub tag_edit: Option<String>,
     pub name_buf: String,
     cat_key: Option<(String, String, bool, Vec<String>, u64)>,
-    cat_rows: Vec<String>,
+    pub(crate) cat_rows: Vec<String>,
     counts: HashMap<String, usize>,
     map_key: Option<(u64, usize, u64)>,
     map_groups: Vec<MapGroup>,

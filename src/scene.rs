@@ -374,6 +374,93 @@ pub fn weld_disp_normals(meshes: &mut [&mut Acc], only: Option<&[usize]>) {
             }
         }
     }
+    // a finer square's point inside a coarser square's edge: the coarser one shades that edge by blending its two
+    // end normals, so the point takes that blend
+    let set: Vec<(usize, usize, [f32; 3])> = {
+        let view: Vec<&Acc> = meshes.iter().map(|m| &**m).collect();
+        disp_tjoins(&view)
+            .into_iter()
+            .filter(|j| rewrite[j.0] || rewrite[j.2])
+            .map(|(mi, v, mj, a, b, t)| (mi, v, edge_normal(view[mj], a, b, t)))
+            .collect()
+    };
+    for (mi, v, n) in set {
+        meshes[mi].nrm[v] = n;
+    }
+}
+
+/// The normal a mesh's edge a-b is shaded with at fraction `t`.
+pub fn edge_normal(m: &Acc, a: usize, b: usize, t: f32) -> [f32; 3] {
+    let (x, y) = (m.nrm[a], m.nrm[b]);
+    let s = [x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t];
+    let l = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt().max(1e-12);
+    [s[0] / l, s[1] / l, s[2] / l]
+}
+
+/// Border points of one displacement mesh that lie inside a border edge of another (a finer square against a
+/// coarser one), in Bevy space: (mesh, point, other mesh, edge start, edge end, fraction along the edge).
+pub fn disp_tjoins(meshes: &[&Acc]) -> Vec<(usize, usize, usize, usize, usize, f32)> {
+    const CELL: f32 = 64.0;
+    let cell = |x: f32, z: f32| ((x / CELL).floor() as i64, (z / CELL).floor() as i64);
+    let mut edges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut border: Vec<(usize, usize)> = Vec::new();
+    for (mi, m) in meshes.iter().enumerate() {
+        if m.fan.is_empty() {
+            continue;
+        }
+        // a border edge belongs to one triangle only
+        let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in m.idx.chunks_exact(3) {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *count.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let mut on = std::collections::BTreeSet::new();
+        for ((a, b), c) in count {
+            if c != 1 {
+                continue;
+            }
+            on.insert(a as usize);
+            on.insert(b as usize);
+            let (pa, pb) = (m.pos[a as usize], m.pos[b as usize]);
+            let (lo, hi) = (cell(pa[0].min(pb[0]), pa[2].min(pb[2])), cell(pa[0].max(pb[0]), pa[2].max(pb[2])));
+            for x in lo.0..=hi.0 {
+                for z in lo.1..=hi.1 {
+                    grid.entry((x, z)).or_default().push(edges.len());
+                }
+            }
+            edges.push((mi, a as usize, b as usize));
+        }
+        border.extend(on.into_iter().map(|v| (mi, v)));
+    }
+    let mut out = Vec::new();
+    for (mi, v) in border {
+        let p = meshes[mi].pos[v];
+        let Some(list) = grid.get(&cell(p[0], p[2])) else { continue };
+        for &k in list {
+            let (mj, a, b) = edges[k];
+            if mj == mi {
+                continue;
+            }
+            let (pa, pb) = (meshes[mj].pos[a], meshes[mj].pos[b]);
+            let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let l2 = d[0] * d[0] + d[2] * d[2];
+            if l2 < 1e-6 {
+                continue;
+            }
+            let t = ((p[0] - pa[0]) * d[0] + (p[2] - pa[2]) * d[2]) / l2;
+            if t <= 1e-3 || t >= 1.0 - 1e-3 {
+                continue;
+            }
+            // same spot across, and the same floor: a cliff foot under its top is far below
+            let f = [pa[0] + d[0] * t, pa[1] + d[1] * t, pa[2] + d[2] * t];
+            if (p[0] - f[0]).abs() <= 0.125 && (p[2] - f[2]).abs() <= 0.125 && (p[1] - f[1]).abs() <= 16.0 {
+                out.push((mi, v, mj, a, b, t));
+            }
+        }
+    }
+    out
 }
 
 /// Shape of a brush for picking and the structure search: vertex box (Source units) and planes.

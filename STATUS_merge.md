@@ -1,5 +1,20 @@
 # Integration state, 2026-11-30 night
 
+## Batch 6 — merged, NOT published (paused for the folder move)
+Worktree wfedit-merge is on branch `batch`; `integration` was fast-forwarded to it after each passing build.
+Merges: world ae2b08a, main d281748 (conflicts in 8 files resolved to integration's side: one `Cmd::ToolBuild` +
+mode_req, one copy each of tool.block/vertex/clip; the block tile takes main's shape wording), assets 08ba082,
+app 1ec7f51, house b622bc9, ux 613ae6c, then main 335f209. terrain, opt, light had nothing new.
+- Held: newmap 09eb4df (its STATUS_newmap.md still says the final-exe checks were not run; asked wf-newmap to commit
+  the results). save-safety stays out (CODEX_REVIEW_3).
+- Build and cargo test 132 pass on both 6f7003b and the 335f209 merge.
+- 6f7003b exe: review1 4, brush_rt 20, carry 14, rt 18 (real Python copies), all 0 fails.
+- 335f209-merge exe: brush_rt 20; run_checks reclock, s6c1, s6c3–s6c7 ALL OK; assets_phys 6 ok (the a08a017 fix works);
+  assets_catmiss 4; world_panel 57, 0 fails (WF_EDITS_PY = sbmerge/py/edits_sb.py → byte copy of the real chain).
+- Not run: ux_handles (new sbmerge/ux_run.ps1 never saw the port line: fix its wait, the editor may log the port to
+  stdout or in another form), ux_lesson_house (stopped by the pause), the 1.5 runs. carry/rt not re-run on 335f209.
+- Next: fix ux_run.ps1, run ux_handles (case 7) and ux_lesson_house, publish, then the Python queue below.
+
 ## Published dev folders (`tools/map-editor/RustyHammer/dev`)
 - `20261130-042523-767b513`: batch 5. **current**.
 - `20261130-034442-114f1cf`: batch 4. prev.

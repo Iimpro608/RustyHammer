@@ -128,6 +128,7 @@ impl Handles {
             "centre": self.shape.as_ref().map(|s| v(s.centre)),
             "tips": self.shape.as_ref().map(|s| s.tips.iter().map(|t| t.map(v)).collect::<Vec<_>>()),
             "z_from": self.shape.as_ref().map(|s| s.z_from),
+            "z_on_screen": self.shape.as_ref().map(|s| s.z_on_screen),
             "planes": self.shape.as_ref().map(|s| s.planes.iter().map(|q| q.map(|q| v((q[0] + q[1] + q[2] + q[3]) / 4.0))).collect::<Vec<_>>()),
             "ring": self.shape.as_ref().filter(|s| !s.ring.is_empty()).map(|s| s.ring.iter().step_by(8).map(|p| v(*p)).collect::<Vec<_>>()),
         })
@@ -145,9 +146,6 @@ pub struct Shape {
     pub ring: Vec<Vec2>,
     /// World units per window pixel at the pivot.
     pub unit: f32,
-    /// World units per window pixel along the Z arrow as drawn: a steep view shortens the arrow on screen,
-    /// and a lift by the pointer's travel must keep the thing under the pointer.
-    pub zunit: f32,
     /// The Z arrow points straight up the screen because the real one points at the eye (seen from above).
     pub z_on_screen: bool,
     /// Share of the Z arrow's length covered by the selected thing on screen; the arrow is drawn and
@@ -226,7 +224,7 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     // world units for one window pixel at the pivot
     let unit = 1.0 / px;
     let k = zoom * unit;
-    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new(), unit, zunit: unit, z_on_screen: false, z_from: 0.22 };
+    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new(), unit, z_on_screen: false, z_from: 0.22 };
     if rotate {
         let r = RING * k;
         s.ring = (0..=64).filter_map(|i| {
@@ -243,9 +241,6 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
             // an axis pointing at the eye is too short to aim at
             if (t - c).length() > 0.28 * ARM * zoom {
                 s.tips[i] = Some(t);
-                if i == 2 {
-                    s.zunit = ARM * k / (t - c).length();
-                }
             }
         }
     }
@@ -601,7 +596,16 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         Target::Ents(v) if part == Part::Body => v.iter().map(|x| x.2.translation).sum::<Vec3>() / v.len().max(1) as f32,
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
-    let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.zunit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
+    // the pointer's travel stands for height only on the Z arrow drawn up the screen when the real one
+    // points at the eye; an arrow seen in the view, however steep, follows the pointer's ray: perspective
+    // makes a unit longer on screen as the thing comes nearer, and one factor from the press runs ahead
+    let (drawn_z, unit, zdir) = world
+        .resource::<UiState>()
+        .hd
+        .shape
+        .as_ref()
+        .map(|s| (s.z_on_screen, s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y)))
+        .unwrap_or((steep(ray), 1.0, Vec2::NEG_Y));
     let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false, copy: false, alt_from_press: false };
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
         d.copy = alt_at_press;
@@ -609,7 +613,7 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         d.alt_from_press = alt_at_press && (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight));
     }
     match part {
-        Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
+        Part::Z if drawn_z || axis_param(ray, pivot, Vec3::Y).is_none() => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == part).unwrap();
             d.s0 = axis_param(ray, pivot, axis(i)).unwrap_or(0.0);
@@ -1119,7 +1123,6 @@ mod tests {
             planes: [Some(sq(Vec2::X, -Vec2::Y)), None, None],
             ring: Vec::new(),
             unit: 1.0,
-            zunit: 1.0,
             z_on_screen: false,
             z_from: 0.22,
         }

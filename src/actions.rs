@@ -183,7 +183,12 @@ pub enum Action {
         kv: Option<Map<String, Value>>,
     },
     /// Exact placement of several entities as one step (what a gizmo drag produces).
-    Transform { items: Vec<TfItem> },
+    Transform {
+        items: Vec<TfItem>,
+        /// Said in the status line once it is done (a drag's thing fell off an edge).
+        #[serde(default)]
+        notice: Option<String>,
+    },
     /// Put each entity on whatever is under it.
     Ground {
         #[serde(default)]
@@ -1905,7 +1910,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(r)
         })(),
-        Action::Transform { items } => (|| {
+        Action::Transform { items, notice } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
             target_ids(world, &Some(ids))?;
             let states = items
@@ -1940,7 +1945,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 (true, true) => "Перемещение и поворот",
                 _ => "Перемещение",
             };
-            edited(world, label, states)
+            let mut r = edited(world, label, states)?;
+            if let Some(n) = notice {
+                r["notice"] = json!(n);
+            }
+            Ok(r)
         })(),
         Action::Ground { ids } => (|| {
             let ids = target_ids(world, &ids)?;

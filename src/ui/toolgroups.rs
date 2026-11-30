@@ -100,7 +100,7 @@ const fn tm(id: &'static str, group: Group, cmd: Cmd, icon: Icon, label: &'stati
 pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush, kind: Kind) -> Option<&'static str> {
     match tool {
         Tool::Build => Some(kind.code()),
-        Tool::Terrain => Some(if brush == crate::sculpt::Brush::Paint { "paint" } else { "sculpt" }),
+        Tool::Terrain => Some(if matches!(brush, crate::sculpt::Brush::Paint | crate::sculpt::Brush::Auto) { "paint" } else { "sculpt" }),
         _ => None,
     }
 }
@@ -109,8 +109,8 @@ pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush, kind: Kind) -> Option<
 pub fn apply_mode(u: &mut super::UiState, mode: &str) {
     use crate::sculpt::Brush;
     match (&u.tool, mode) {
-        (Tool::Terrain, "paint") => u.terrain.brush = Brush::Paint,
-        (Tool::Terrain, "sculpt") if u.terrain.brush == Brush::Paint => u.terrain.brush = Brush::Raise,
+        (Tool::Terrain, "paint") if u.terrain.brush != Brush::Auto => u.terrain.brush = Brush::Paint,
+        (Tool::Terrain, "sculpt") if matches!(u.terrain.brush, Brush::Paint | Brush::Auto) => u.terrain.brush = Brush::Raise,
         _ => {}
     }
 }
@@ -125,20 +125,24 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
-    tm("build.wall", Group::Build, Cmd::BuildWall, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
-    tm("build.room", Group::Build, Cmd::BuildRoom, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
-    tm("build.floor", Group::Build, Cmd::BuildFloor, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
-    tm("build.ceiling", Group::Build, Cmd::BuildCeiling, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
-    tm("build.opening", Group::Build, Cmd::BuildOpening, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
-    tm("build.roof", Group::Build, Cmd::BuildRoof, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, "roof"),
-    tm("build.stairs", Group::Build, Cmd::BuildStairs, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", false, "stairs"),
-    tm("build.fence", Group::Build, Cmd::BuildFence, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
-    tm("build.found", Group::Build, Cmd::BuildFound, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
-    tm("build.edit", Group::Build, Cmd::BuildEdit, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", true, "edit"),
-    t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", true, false),
-    tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Рельеф", "Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
+    tm("build.room", Group::Build, Cmd::ToolBuild, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
+    tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
+    tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
+    tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
+    tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
+    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по прямоугольной комнате — крыша на её стены", true, "roof"),
+    tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж", true, "stairs"),
+    tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
+    tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
+    tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", false, "edit"),
+    t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
+    t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по земле — новый блок по сетке, высотой 128", false, false),
+    t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного браша; Alt — вверх и вниз", false, false),
+    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного браша — он распадётся на два", false, false),
+    tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф». Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
+    t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::ToolTerrain, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
@@ -153,23 +157,6 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
 
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
-}
-
-/// The «Строить» kind a command takes.
-pub fn build_kind(c: Cmd) -> Option<Kind> {
-    Some(match c {
-        Cmd::BuildWall => Kind::Wall,
-        Cmd::BuildRoom => Kind::Room,
-        Cmd::BuildFloor => Kind::Floor,
-        Cmd::BuildCeiling => Kind::Ceiling,
-        Cmd::BuildOpening => Kind::Opening,
-        Cmd::BuildRoof => Kind::Roof,
-        Cmd::BuildStairs => Kind::Stairs,
-        Cmd::BuildFence => Kind::Fence,
-        Cmd::BuildFound => Kind::Found,
-        Cmd::BuildEdit => Kind::Edit,
-        _ => return None,
-    })
 }
 
 fn same(a: &Tool, b: &Tool) -> bool {
@@ -192,6 +179,7 @@ pub struct Groups {
     /// A group asked for by its key, handled with the strip.
     pub req: Option<Group>,
     held: Option<Group>,
+    held_id: Option<&'static str>,
     /// Game light, the player's eyes or listening is on: the light bar has to stay in view.
     pub light_pin: bool,
     /// Where the light bar goes: after the tools of the open «Свет» row.
@@ -199,6 +187,8 @@ pub struct Groups {
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
+    /// In «Простой», the last tool taken from behind «…» stays as an extra tile after the first five.
+    pub extra: HashMap<Group, &'static str>,
 }
 
 impl Groups {
@@ -209,6 +199,11 @@ impl Groups {
         let now = d.map(|d| d.group);
         if let Some(d) = d {
             self.last.insert(d.group, d.id);
+        }
+        // another tool of the same row, taken from behind «…», folds the row back too
+        if d.map(|d| d.id) != self.held_id {
+            self.held_id = d.map(|d| d.id);
+            self.more = false;
         }
         if now != self.held {
             if now.is_some() {
@@ -239,6 +234,11 @@ impl Groups {
         }
     }
 
+    /// The row of the tool in hand, as the ui report's `tool_row`.
+    pub fn held_row(&self) -> Option<&'static str> {
+        self.held_id
+    }
+
     /// The row on screen: the open one, or «Свет» while the light bar has to stay.
     pub fn shown(&self) -> Option<Group> {
         self.open.or(if self.light_pin { Some(Group::Light) } else { None })
@@ -261,6 +261,12 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
             } else {
                 back.push(*d);
             }
+        }
+        if let Some(i) = holding(tool, mode).and_then(|h| back.iter().position(|d| d.id == h.id)) {
+            g.extra.insert(open, back[i].id);
+        }
+        if let Some(i) = g.extra.get(&open).and_then(|id| back.iter().position(|d| d.id == *id)) {
+            front.push(back.remove(i));
         }
         (front, back)
     } else {

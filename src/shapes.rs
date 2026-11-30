@@ -1,0 +1,309 @@
+//! «Склон» and «Штамп»: shapes laid on the ground with clicks instead of strokes. A ramp joins two points of the
+//! ground with an even slope of the chosen width; a stamp presses a hill, a mound, a pit, a crater or a ditch into
+//! the ground where it is clicked. Both only move existing vertices and are one undo step each.
+
+use std::collections::{BTreeSet, HashMap};
+
+use bevy::prelude::*;
+
+use crate::brush::V3;
+use crate::scene::to_bevy;
+use crate::sculpt::Brush;
+use crate::terrain::Terrain;
+use crate::ui::UiState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    Hill,
+    Mound,
+    Pit,
+    Crater,
+    Ditch,
+}
+
+impl Stamp {
+    pub const ALL: [Stamp; 5] = [Stamp::Hill, Stamp::Mound, Stamp::Pit, Stamp::Crater, Stamp::Ditch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Stamp::Hill => "Холм",
+            Stamp::Mound => "Курган",
+            Stamp::Pit => "Яма",
+            Stamp::Crater => "Воронка",
+            Stamp::Ditch => "Канава",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Stamp::Hill => "hill",
+            Stamp::Mound => "mound",
+            Stamp::Pit => "pit",
+            Stamp::Crater => "crater",
+            Stamp::Ditch => "ditch",
+        }
+    }
+}
+
+pub const WIDTH: std::ops::RangeInclusive<f32> = 64.0..=1024.0;
+
+/// What the shapes did, for the control port.
+#[derive(Resource, Default)]
+pub struct Shapes {
+    pub ramps: u32,
+    pub stamps: u32,
+    /// Vertices the last shape moved.
+    pub moved: usize,
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct ShapeLines;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(ShapeLines, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
+    app.init_resource::<Shapes>().add_systems(Update, ghost);
+}
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The ramp from `a` to `b` at (x, y): (height of the ramp there, how fully the ground takes it). Full across the
+/// width, fading over a shoulder at the sides and past the ends; None outside.
+pub fn ramp_at(a: V3, b: V3, width: f64, x: f64, y: f64) -> Option<(f64, f64)> {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let (ux, uy) = (dx / len, dy / len);
+    let (px, py) = (x - a[0], y - a[1]);
+    let along = px * ux + py * uy;
+    let side = (px * uy - py * ux).abs();
+    let half = width / 2.0;
+    let shoulder = half.max(64.0);
+    let past = if along < 0.0 { -along } else { (along - len).max(0.0) };
+    let w = (1.0 - smooth(half, half + shoulder, side)) * (1.0 - smooth(0.0, shoulder, past));
+    if w <= 0.0 {
+        return None;
+    }
+    let t = (along / len).clamp(0.0, 1.0);
+    Some((a[2] + (b[2] - a[2]) * t, w))
+}
+
+/// How far a stamp of radius `r` and height `h` turned by `yaw` degrees moves the ground at (dx, dy) from its centre.
+pub fn stamp_dz(s: Stamp, yaw: f64, r: f64, h: f64, dx: f64, dy: f64) -> f64 {
+    let (c, sn) = (yaw.to_radians().cos(), yaw.to_radians().sin());
+    // along and across the stamp's own axis
+    let (x, y) = (dx * c + dy * sn, -dx * sn + dy * c);
+    let d = (dx * dx + dy * dy).sqrt() / r;
+    let bell = |q: f64| if q < 1.0 { (std::f64::consts::FRAC_PI_2 * q).cos().powi(2) } else { 0.0 };
+    match s {
+        // a little longer than wide, so turning it shows
+        Stamp::Hill => h * bell(((x / r).powi(2) + (y / (0.7 * r)).powi(2)).sqrt()),
+        Stamp::Mound => h * 0.6 * (1.0 - smooth(0.45, 1.0, d)),
+        Stamp::Pit => -h * bell(d),
+        Stamp::Crater => -h * 0.8 * bell(d / 0.7) + h * 0.35 * (-((d - 0.78) / 0.12).powi(2)).exp() * (1.0 - smooth(0.9, 1.0, d)),
+        Stamp::Ditch => -h * 0.6 * bell(y.abs() / (0.3 * r)) * (1.0 - smooth(0.7, 1.0, x.abs() / r)),
+    }
+}
+
+/// Stamp height for the brush radius and strength (35, the default, gives a third of the radius).
+pub fn stamp_height(r: f64, strength: f64) -> f64 {
+    r * 0.35 * strength / 35.0
+}
+
+/// Called by the «Рельеф» tool's viewport while «Склон» or «Штамп» is the brush.
+pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui: bool, just_pressed: bool) {
+    if !just_pressed || over_ui {
+        return;
+    }
+    let (Some(under), Some(c)) = (under, at) else { return };
+    let t = world.resource::<UiState>().terrain.clone();
+    match t.brush {
+        Brush::Ramp => match t.ramp_a {
+            None => world.resource_mut::<UiState>().terrain.ramp_a = Some(c),
+            Some(a) => {
+                world.resource_mut::<UiState>().terrain.ramp_a = None;
+                if ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() < 8.0 {
+                    return;
+                }
+                let w = t.ramp_width as f64;
+                let mid = [(a[0] + c[0]) / 2.0, (a[1] + c[1]) / 2.0, (a[2] + c[2]) / 2.0];
+                let reach = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() / 2.0 + w;
+                let band = (a[2] - c[2]).abs() / 2.0 + w + 64.0;
+                let n = reshape(world, under, mid, reach, band, "Склон", |v| ramp_at(a, c, w, v[0], v[1]).map(|(z, f)| v[2] + (z - v[2]) * f));
+                let mut s = world.resource_mut::<Shapes>();
+                s.ramps += 1;
+                s.moved = n;
+            }
+        },
+        Brush::Stamp => {
+            let r = t.radius as f64;
+            let h = stamp_height(r, t.strength as f64);
+            let (shape, yaw) = (t.stamp, t.stamp_yaw as f64);
+            let n = reshape(world, under, c, r, r + h + 64.0, "Штамп", |v| {
+                let dz = stamp_dz(shape, yaw, r, h, v[0] - c[0], v[1] - c[1]);
+                (dz.abs() > 1e-6).then_some(v[2] + dz)
+            });
+            let mut s = world.resource_mut::<Shapes>();
+            s.stamps += 1;
+            s.moved = n;
+        }
+        _ => {}
+    }
+}
+
+/// Moves the vertices of the surface under `c` (within `reach` across and `band` in height) to `to(v)`, closes the
+/// seams and writes it all, with things standing on the ground, as one undo step. Returns how many vertices moved.
+fn reshape(world: &mut World, under: usize, c: V3, reach: f64, band: f64, label: &str, to: impl Fn(V3) -> Option<f64>) -> usize {
+    let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
+    let mut moved = 0;
+    let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
+        let surf = t.surface(under, c, reach);
+        let mut changed = BTreeSet::new();
+        for &pi in &surf {
+            let hidden: Vec<bool> = t.patches[pi].pos.iter().map(|v| crate::sculpt::covered(&t, &surf, pi, *v, c[2])).collect();
+            let p = &mut t.patches[pi];
+            let old = p.pos.clone();
+            for k in 0..p.pos.len() {
+                let v = p.pos[k];
+                if hidden[k] || (v[2] - c[2]).abs() > band || ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt() > reach {
+                    continue;
+                }
+                let Some(nz) = to(v) else { continue };
+                if (nz - v[2]).abs() > 1e-6 {
+                    before.entry(pi).or_insert_with(|| old.clone());
+                    p.set_z(k, nz);
+                    moved += 1;
+                }
+            }
+            if before.contains_key(&pi) {
+                changed.insert(pi);
+            }
+        }
+        if changed.is_empty() {
+            return changed;
+        }
+        t.close_seams(&changed)
+    });
+    if touched.is_empty() {
+        return 0;
+    }
+    let id = Some(crate::tools::seed_now());
+    crate::sculpt::write_as(world, &touched, id, label);
+    if world.resource::<UiState>().terrain.follow {
+        crate::sculpt::follow_ground(world, &before, id, label);
+    }
+    moved
+}
+
+/// The shape before it is laid: the ramp from its first point to the cursor, the stamp pressed into the ground.
+fn ghost(ui: Option<Res<UiState>>, stroke: Res<crate::sculpt::Stroke>, t: Option<Res<Terrain>>, mut g: Gizmos<ShapeLines>) {
+    let (Some(ui), Some(t)) = (ui, t) else { return };
+    if ui.tool != crate::ui::Tool::Terrain {
+        return;
+    }
+    let col = Color::srgb(1.0, 0.82, 0.35);
+    let ground = |x: f64, y: f64, near: f64| t.height_at(x, y, near).unwrap_or(near);
+    let pt = |x: f64, y: f64, z: f64| Vec3::from_array(to_bevy([x, y, z + 3.0]));
+    match ui.terrain.brush {
+        Brush::Ramp => {
+            let half = ui.terrain.ramp_width as f64 / 2.0;
+            let Some(c) = stroke.at else { return };
+            let Some(a) = ui.terrain.ramp_a else {
+                // where the ramp would start: its width across the cursor
+                let pts: Vec<Vec3> = (0..=48)
+                    .map(|k| {
+                        let ang = k as f64 / 48.0 * std::f64::consts::TAU;
+                        let (x, y) = (c[0] + half * ang.cos(), c[1] + half * ang.sin());
+                        pt(x, y, ground(x, y, c[2]))
+                    })
+                    .collect();
+                g.linestrip(pts, col.with_alpha(0.8));
+                return;
+            };
+            let (dx, dy) = (c[0] - a[0], c[1] - a[1]);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let (nx, ny) = (-dy / len * half, dx / len * half);
+            for (off, alpha) in [(-1.0, 1.0), (0.0, 0.5), (1.0, 1.0)] {
+                let pts: Vec<Vec3> = (0..=32)
+                    .map(|k| {
+                        let f = k as f64 / 32.0;
+                        pt(a[0] + dx * f + nx * off, a[1] + dy * f + ny * off, a[2] + (c[2] - a[2]) * f)
+                    })
+                    .collect();
+                g.linestrip(pts, col.with_alpha(alpha));
+            }
+            for (p, z) in [(a, a[2]), (c, c[2])] {
+                g.line(pt(p[0] - nx, p[1] - ny, z), pt(p[0] + nx, p[1] + ny, z), col);
+            }
+        }
+        Brush::Stamp => {
+            let Some(c) = stroke.at else { return };
+            let r = ui.terrain.radius as f64;
+            let h = stamp_height(r, ui.terrain.strength as f64);
+            let (shape, yaw) = (ui.terrain.stamp, ui.terrain.stamp_yaw as f64);
+            let at = |x: f64, y: f64| {
+                let z = ground(x, y, c[2]);
+                pt(x, y, z + stamp_dz(shape, yaw, r, h, x - c[0], y - c[1]))
+            };
+            // rings and spokes over the pressed ground; the spokes turn with the stamp
+            for k in 1..=5 {
+                let rr = r * k as f64 / 5.0;
+                let pts: Vec<Vec3> = (0..=64)
+                    .map(|j| {
+                        let ang = j as f64 / 64.0 * std::f64::consts::TAU;
+                        at(c[0] + rr * ang.cos(), c[1] + rr * ang.sin())
+                    })
+                    .collect();
+                g.linestrip(pts, col.with_alpha(if k == 5 { 1.0 } else { 0.55 }));
+            }
+            for k in 0..12 {
+                let ang = (yaw + k as f64 * 30.0).to_radians();
+                let pts: Vec<Vec3> = (0..=24).map(|j| at(c[0] + r * j as f64 / 24.0 * ang.cos(), c[1] + r * j as f64 / 24.0 * ang.sin())).collect();
+                g.linestrip(pts, col.with_alpha(if k == 0 { 1.0 } else { 0.4 }));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn report(world: &World) -> serde_json::Value {
+    let s = world.resource::<Shapes>();
+    serde_json::json!({ "ramps": s.ramps, "stamps": s.stamps, "moved": s.moved })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ramp_is_even_and_fades_out() {
+        let (a, b) = ([0.0, 0.0, 0.0], [1000.0, 0.0, 200.0], );
+        let (z, w) = ramp_at(a, b, 200.0, 500.0, 50.0).unwrap();
+        assert!((z - 100.0).abs() < 1e-9 && w == 1.0);
+        let (_, w) = ramp_at(a, b, 200.0, 500.0, 150.0).unwrap();
+        assert!(w > 0.0 && w < 1.0);
+        assert!(ramp_at(a, b, 200.0, 500.0, 300.0).is_none());
+        assert!(ramp_at(a, b, 200.0, -200.0, 0.0).is_none());
+        assert_eq!(ramp_at(a, b, 200.0, 1050.0, 0.0).unwrap().0, 200.0);
+    }
+
+    #[test]
+    fn stamps_have_their_shapes() {
+        let (r, h) = (256.0, 90.0);
+        assert!((stamp_dz(Stamp::Hill, 0.0, r, h, 0.0, 0.0) - h).abs() < 1e-9);
+        assert!(stamp_dz(Stamp::Pit, 0.0, r, h, 0.0, 0.0) < -h * 0.99);
+        // a crater: a bowl with a raised rim, nothing at the edge
+        assert!(stamp_dz(Stamp::Crater, 0.0, r, h, 0.0, 0.0) < -h * 0.7);
+        assert!(stamp_dz(Stamp::Crater, 0.0, r, h, 0.78 * r, 0.0) > h * 0.25);
+        // a mound has a flat top
+        assert!((stamp_dz(Stamp::Mound, 0.0, r, h, 0.3 * r, 0.0) - stamp_dz(Stamp::Mound, 0.0, r, h, 0.0, 0.0)).abs() < 1e-9);
+        for s in Stamp::ALL {
+            assert!(stamp_dz(s, 30.0, r, h, r * 1.01, 0.0).abs() < 1e-9, "{s:?} reaches past its radius");
+        }
+        // a ditch runs along its axis; turned a quarter it runs across
+        assert!(stamp_dz(Stamp::Ditch, 0.0, r, h, 0.5 * r, 0.0) < -h * 0.5);
+        assert!(stamp_dz(Stamp::Ditch, 0.0, r, h, 0.0, 0.5 * r).abs() < 1e-9);
+        assert!(stamp_dz(Stamp::Ditch, 90.0, r, h, 0.0, 0.5 * r) < -h * 0.5);
+    }
+}

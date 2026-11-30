@@ -121,6 +121,11 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     }
     let mut search = Vec::new();
     let mut skipped = Vec::new();
+    // the project's own resources come first, as in the editor
+    let own = l.content_dir();
+    if own.is_dir() {
+        search.push(own);
+    }
     for m in l.proj.mounts.iter().filter(|m| m.on) {
         let p = l.abs(&m.path);
         match m.kind {
@@ -271,6 +276,7 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
     std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
     let _ = std::fs::remove_file(base.with_extension("bsp"));
     let _ = std::fs::remove_file(base.with_extension("lin"));
+    let own = crate::content::pack_files(world);
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
@@ -323,6 +329,22 @@ pub fn start(world: &mut World, req: &CompileReq) -> Result<Value, String> {
                 }
             }
             let bsp = base.with_extension("bsp");
+            if !own.is_empty() {
+                let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
+                let r = files.and_then(|f| crate::content::pak::add(&bsp, &f));
+                let mut s = st.lock().unwrap();
+                match r {
+                    Ok(bytes) => {
+                        s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(bytes)));
+                        s.pak = Some(json!({"own_files": own.len(), "own_bytes": bytes}));
+                    }
+                    Err(e) => {
+                        s.error = Some(json!({"stage": "pack", "ru": format!("Свои ресурсы не упаковались в карту: {e}"), "line": e}));
+                        s.exit = Some(1);
+                        return;
+                    }
+                }
+            }
             let mb = std::fs::metadata(&bsp).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
             let mut s = st.lock().unwrap();
             s.finished = Some(json!({"ev": "finished", "mode": m, "out": bsp.display().to_string(), "map": setup.name, "installed": null, "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));

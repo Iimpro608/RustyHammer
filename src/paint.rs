@@ -151,6 +151,15 @@ pub fn build(world: &mut World) {
             }
         }
     }
+    // blends made in the project's own folder join the palette even before the map uses them
+    for (f, _) in vfs.project_files() {
+        if let Some(n) = f.strip_suffix(".vmt") {
+            let n = n.trim_start_matches("materials/").to_ascii_uppercase();
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
     let mut pairs = Vec::new();
     for n in names {
         let d = crate::material::resolve(&vfs, &n);
@@ -454,6 +463,7 @@ pub fn report(world: &World) -> Value {
     json!({
         "pairs": p.pairs.iter().map(|x| json!([x.mat, x.a, x.b])).collect::<Vec<_>>(),
         "swatches": p.swatches.iter().map(|s| json!([s.tex, s.name])).collect::<Vec<_>>(),
+        "rgb": p.swatches.iter().map(|s| (s.tex.clone(), s.rgb)).collect::<std::collections::BTreeMap<_, _>>(),
     })
 }
 

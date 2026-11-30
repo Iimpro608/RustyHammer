@@ -294,7 +294,15 @@ pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, e
 
 pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, ents: &Ents, s: &Settings) -> bool {
     let mut open = true;
+    let mut lessons = false;
     egui::Window::new("Как пользоваться").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("help")).collapsible(false).resizable(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
+        let b = ui.button("Обучение — построить дом, замок или поляну по шагам");
+        crate::ui::theme::mark(ui.ctx(), "help:lessons", b.rect);
+        if b.clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
+            lessons = true;
+        }
+        ui.add_space(6.0);
         ui.columns(2, |cols| {
             cols[0].label(egui::RichText::new("Клавиши").strong());
             egui::ScrollArea::vertical().id_salt("help_keys").max_height(460.0).show(&mut cols[0], |ui| keys_grid(ui, s));
@@ -305,5 +313,5 @@ pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, e
             cols[1].label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
         });
     });
-    !open
+    !open || lessons
 }

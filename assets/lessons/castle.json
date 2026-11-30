@@ -1,0 +1,13 @@
+{
+  "id": "castle",
+  "title": "Мини-замок",
+  "about": "Стены и башни из «Блока» и «Строить», ворота, площадка, ров с водой, подъём",
+  "minutes": 25,
+  "picture": "castle",
+  "map": {
+    "size": "small",
+    "ground": "rock",
+    "time": "day"
+  },
+  "steps": []
+}

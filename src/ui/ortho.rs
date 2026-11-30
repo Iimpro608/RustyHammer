@@ -293,6 +293,15 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         }
     }
 
+    // «Границы мира» open: the engine's limit and the playable box
+    if let Some((lo, hi)) = crate::bounds::overlay() {
+        let lim = crate::bounds::LIMIT as f32;
+        let (l, h) = (a.flat([-lim, -lim, -lim]), a.flat([lim, lim, lim]));
+        painter.rect_stroke(Rect::from_two_pos(to_screen(v, rect, l), to_screen(v, rect, h)), 0.0, egui::Stroke::new(1.5, Color32::from_rgb(220, 86, 72)), egui::StrokeKind::Middle);
+        let (l, h) = (a.flat(lo.map(|x| x as f32)), a.flat(hi.map(|x| x as f32)));
+        painter.rect_stroke(Rect::from_two_pos(to_screen(v, rect, l), to_screen(v, rect, h)), 0.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Middle);
+    }
+
     // brushes: grey boxes, filled faintly so walls read as walls
     let mut nb = 0;
     for (lo, hi) in brushes {

@@ -95,8 +95,7 @@ try:
     check(not [p for p in info.get('problems', []) if p['key'] == 'e77'] and 'e77' in (info.get('forget') or []), f'the old record leaves the list and goes on save: forget {info.get("forget")}')
     print(e.shot('applied'))
     rects = e.ui().get('rects') or {}
-    ww = max(r[2] for r in rects.values())
-    wh = max(r[3] for r in rects.values())
+    ww, wh = e.window()
 
     def ctrl_z():
         e.inp({'move': [ww / 2, wh / 2]}, {'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=10)

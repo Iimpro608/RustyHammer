@@ -63,7 +63,7 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     rects = e.ui().get('rects') or {}
-    cx, cy = max(r[2] for r in rects.values()) / 2, max(r[3] for r in rects.values()) / 2
+    cx, cy = e.centre()
 
     # 1. a click on the river takes the whole body
     e.call(cmd='camera', pos=[CX, CY, TOP + 700], ang=[89, 90])

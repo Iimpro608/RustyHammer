@@ -258,6 +258,13 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Gable: the wider wing's roof runs its full length, the narrower one runs into it and ends on the two valleys where its slopes go under the wider wing's slope (`roof::l_slopes`). Equal pitches make every seam a vertical plane over a straight line, as on a hip; the gable fill follows the slopes over the outer walls. With equal wings R picks which runs through (`side % 2`). Flat: two slabs. Hip and single pitch on an L are refused with the reason.
 - Unit test `l_roof_covers_once_and_meets_at_seams`: four L outlines, both R choices; every point under the eaves is under exactly one slope and the surface has no step. Check `scripts/checks/h10_lroof.py [1.0|1.5]` (16 checks) passes at both scales; vbsp++ exit 0, 0 problems; shots `sbhouse/shots/h10_10_*`, `h10_15_*` (low from outside, the inner corner, the valley from above, the underside from inside). h4_roof at 1.0 and 1.5, h8_house, h2_room, h9_ground pass on the same build.
 
+## Exact state and next step (2026-11-30, afternoon)
+
+- Branch at 579ff33 = 3c4d34c (B6-06, level chip, woodfloor005a, h8_face 24-px drag) merged with integration e2a624b; compiles. Not yet handed to wf-merge.
+- Proven before the merge: h12_steep 0 fails at 1.0 and 1.5 (8 before the fix), h13_level_chip 0 at 1.0 and 1.5 (fails before), shots looked at. On the merged build a run of h12 1.5, h8_face 1.0/1.5, h13 1.5, h12 1.0, h5 1.0, h11 1.0, h9 1.5 was started in the background; its result is not read — treat as not verified.
+- Next: (1) merge integration 9e67dde (GPU slots) and wrap the Popen in sbhouse/hlib.py with `ownport.start(lambda: subprocess.Popen(...), tag)` (import ownport from scripts/checks); (2) rerun only h12, h13, h8_face at 1.0 and 1.5 plus h5, h9 1.5, h11 one at a time; (3) hand the branch to wf-merge with the h8_face verdict (check, not product: b1580a9 counts a grip drag from the press point, 6 px is under half a grid step); (4) draft build of a lesson-1 house with sky_day01_01 to confirm no shine on the floor; (5) then «Калитка» as a fence kind and «Зубцы» on the ghost/hint.
+- sbhouse pruned to about 1.5 GB (cost sandbox and old exes removed).
+
 ## Tester findings, batch 6 (2026-11-30)
 
 - **B6-02, stairs to a door.** A stair dragged up to a wall ends at its outer face, its top step level with a door's threshold (`door_sill`: openings with sill ≤ 48 and height ≥ 64, the top end within 72 of the face and 24 of the door along the wall). Check `h11_door_stair.py`; fails on the build before.

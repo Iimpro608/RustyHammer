@@ -6,7 +6,7 @@
 2) «Трава» and «Земля» through the card's input, a low side view of each in the editor's own shot: the ground in the
    grass shot is green and greener than the dirt one.
 Usage: newmap_grounds.py [scale]"""
-import os, re, shutil, struct, sys, zlib
+import json, os, re, shutil, struct, sys, zlib
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import *  # noqa: F401,F403
@@ -61,8 +61,10 @@ def game_file(path):
     return open(loose, 'rb').read() if os.path.exists(loose) else None
 
 
-def vmt(material):
-    t = game_file(f'materials/{material}.vmt')
+def vmt(material, content=None):
+    """Shader and base textures of a material: the map's own content folder first, then the game."""
+    own = f'{content}/materials/{material}.vmt' if content else None
+    t = open(own, 'rb').read() if own and os.path.exists(own) else game_file(f'materials/{material}.vmt')
     if t is None:
         return None, {}
     t = t.decode('latin1')
@@ -76,8 +78,6 @@ def reflectivity(texture):
     return struct.unpack_from('<3f', d, 32) if d else None
 
 
-# the game has no snow blend whose textures all exist (ground/blenddirtsnow01 needs ground/snow01.vtf, which is not shipped)
-UNPAINTABLE = {'snow'}
 
 LOOKS = {
     'grass': lambda r, g, b: g > r * 1.05 and g > b * 2,
@@ -171,17 +171,21 @@ try:
         alphas = {round(v) for _, a in sq for v in a}
         check(len(sq) == 64 and len(mats) == 1 and len(alphas) == 1, f'{key}: 64 squares, one material and one alpha: {len(sq)} {mats} {alphas}')
         mat, a = next(iter(mats)), next(iter(alphas))
-        shader, keys = vmt(mat)
+        content = os.path.dirname(path) + '/content'
+        shader, keys = vmt(mat, content)
         shown = keys.get('$basetexture2') if shader == 'worldvertextransition' and a >= 128 else keys.get('$basetexture')
         refl = reflectivity(shown) if shown else None
         check(refl is not None and LOOKS[key](*refl), f'{key}: {mat} at alpha {a} shows {shown}, colour {refl and [round(x, 3) for x in refl]}')
         # «Тропа» and the brush paint by the blend alpha: both textures have to be in the game
         both = [keys.get('$basetexture'), keys.get('$basetexture2')]
         paintable = shader == 'worldvertextransition' and all(t and reflectivity(t) is not None for t in both)
-        if key in UNPAINTABLE:
-            check(not paintable, f'{key}: {mat} is still a single texture ({shader}), painting says why')
-        else:
-            check(paintable, f'{key}: {mat} is a blend of two textures the game has: {both}')
+        check(paintable, f'{key}: {mat} is a blend of two textures the game has: {both}')
+        # a map's own blend: one file in its content folder, only stock textures inside, named for the owner
+        if mat.lower().startswith('rh_'):
+            files = [os.path.relpath(os.path.join(d, f), content).replace('\\', '/') for d, _, fs in os.walk(content) for f in fs]
+            check(sorted(files) == sorted([f'materials/{mat.lower()}.vmt', 'names.json']), f'{key}: the map carries only its blend: {files}')
+            names = json.load(open(content + '/names.json', encoding='utf-8'))
+            check(names.get(f'materials/{mat.lower()}.vmt') in ('Снег', 'Песок'), f'{key}: named for the owner: {names}')
 
     # 2) the editor: grass and dirt through the card, the same low side view
     seen, seen_shot = {}, {}

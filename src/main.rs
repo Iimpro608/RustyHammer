@@ -566,6 +566,7 @@ fn main() {
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
@@ -837,18 +838,26 @@ fn poll_loader(world: &mut World) {
         // the shot list belongs to the generator's map; any other map is looked at as a whole
         let wf = app::mode_of(world, &world.resource::<editor::Editor>().doc.path) == app::MapMode::WorkingCopy;
         let place = if wf { world.resource::<Places>().0.first().cloned() } else { None };
-        let whole = overview(&world.resource::<work::BrushBoxes>().0);
+        let whole = overview(world).and_then(|(lo, hi)| Some((lo, hi, frame_overview(world, lo, hi)?)));
+        let refit = if spawn.is_none() && place.is_none() { whole.map(|(lo, hi, _)| (lo, hi)) } else { None };
         let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
         let mut ctl = *world.resource::<CamCtl>();
         if let Ok(mut tf) = q.single_mut(world) {
             match (spawn, place, whole) {
                 (Some((p, pitch, yaw)), _, _) => place_camera(&mut tf, &mut ctl, p, pitch, yaw),
                 (None, Some((_, p, a)), _) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
-                (None, None, Some((p, a))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
+                (None, None, Some((_, _, (p, a)))) => place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]),
                 _ => place_camera(&mut tf, &mut ctl, Vec3::new(0.0, 2000.0, 0.0), 30.0, 0.0),
             }
         }
         *world.resource_mut::<CamCtl>() = ctl;
+        if let Some((lo, hi)) = refit {
+            let placed = world.query_filtered::<&Transform, With<MainCam>>().single(world).ok().copied();
+            let view = world.resource::<ui::UiState>().view_rect;
+            if let Some(placed) = placed {
+                world.insert_resource(Refit { lo, hi, view, placed, until: Instant::now() + Duration::from_secs(3) });
+            }
+        }
     }
     let map_models: HashSet<String> = world.resource::<Ents>().pick.values().filter_map(|p| p.model.clone()).collect();
     if !world.contains_resource::<Catalog>() {
@@ -866,26 +875,98 @@ fn poll_loader(world: &mut World) {
     *world.resource_mut::<Loaded>() = loaded;
 }
 
-/// A Source eye and pitch/yaw that see every brush from the south-west, 40° down; none for a map without brushes.
-fn overview(boxes: &[([f32; 3], [f32; 3])]) -> Option<([f32; 3], [f32; 2])> {
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for (a, b) in boxes {
+/// The box of the whole map for the first view: brushes and terrain, without tool brushes (sky shell, clips)
+/// and the 3D sky room, which lies far from the playable part. None for a map with nothing of the kind.
+fn overview(world: &World) -> Option<([f32; 3], [f32; 3])> {
+    let sky = sky3d::room_box(world);
+    let in_sky = |lo: [f64; 3], hi: [f64; 3]| sky.is_some_and(|(a, b)| (0..3).all(|k| lo[k] >= a[k] - 1.0 && hi[k] <= b[k] + 1.0));
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for i in world.get_resource::<brushes::Brushes>()?.info.values() {
+        let g = &i.geo;
+        if g.tools || g.lo == g.hi || in_sky(g.lo, g.hi) {
+            continue;
+        }
         for k in 0..3 {
-            lo[k] = lo[k].min(a[k]);
-            hi[k] = hi[k].max(b[k]);
+            lo[k] = lo[k].min(g.lo[k]);
+            hi[k] = hi[k].max(g.hi[k]);
         }
     }
-    if lo[0] > hi[0] {
-        return None;
+    (lo[0] <= hi[0]).then(|| (lo.map(|v| v as f32), hi.map(|v| v as f32)))
+}
+
+/// Eye and pitch/yaw that show the box whole in the 3D view as it is laid out now.
+fn frame_overview(world: &mut World, lo: [f32; 3], hi: [f32; 3]) -> Option<([f32; 3], [f32; 2])> {
+    let mut q = world.query_filtered::<(&Camera, &Projection), With<MainCam>>();
+    let (size, fov) = q.single(world).ok().map(|(c, p)| (c.logical_viewport_size(), if let Projection::Perspective(p) = p { p.fov } else { 62f32.to_radians() }))?;
+    let size = size.unwrap_or(Vec2::new(1600.0, 900.0));
+    // the 3D view is what the panels leave of the window; the camera itself spans the whole window
+    let view = world.resource::<ui::UiState>().view_rect.map(|r| (Vec2::new(r.min.x, r.min.y), Vec2::new(r.max.x, r.max.y))).unwrap_or((Vec2::ZERO, size));
+    Some(frame_box(lo, hi, fov, size, view))
+}
+
+/// A first overview placed while the 3D view still had the layout of the screen before (the start screen has
+/// no side panels): framed again once the map's own panels are up, unless the camera was moved meanwhile.
+#[derive(Resource)]
+struct Refit {
+    lo: [f32; 3],
+    hi: [f32; 3],
+    view: Option<bevy_egui::egui::Rect>,
+    placed: Transform,
+    until: Instant,
+}
+
+fn refit_overview(world: &mut World) {
+    let Some(r) = world.get_resource::<Refit>() else { return };
+    let (lo, hi, was, placed, until) = (r.lo, r.hi, r.view, r.placed, r.until);
+    let now_tf = world.query_filtered::<&Transform, With<MainCam>>().single(world).ok().copied();
+    if Instant::now() > until || now_tf != Some(placed) {
+        world.remove_resource::<Refit>();
+        return;
     }
-    let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
-    let r = ((hi[0] - lo[0]).hypot(hi[1] - lo[1]) / 2.0).max(256.0);
+    let view = world.resource::<ui::UiState>().view_rect;
+    if view == was {
+        return;
+    }
+    let Some((p, a)) = frame_overview(world, lo, hi) else { return };
+    let mut ctl = *world.resource::<CamCtl>();
+    let mut q = world.query_filtered::<&mut Transform, With<MainCam>>();
+    let Ok(mut tf) = q.single_mut(world) else { return };
+    place_camera(&mut tf, &mut ctl, Vec3::from_array(scene::to_bevy32(p)), a[0], a[1]);
+    let placed = *tf;
+    *world.resource_mut::<CamCtl>() = ctl;
+    let mut r = world.resource_mut::<Refit>();
+    r.view = view;
+    r.placed = placed;
+}
+
+/// Eye and Source pitch/yaw for a view from the south-west, 40° down, at which the box's centre lands in the
+/// middle of `view` (window pixels, y down) and every corner inside it, for a camera with vertical `fov`
+/// spanning a window of `size`. The view is off the window's centre (panels on one side), so the eye is
+/// moved sideways rather than turned: the angles stay the same for every map.
+fn frame_box(lo: [f32; 3], hi: [f32; 3], fov: f32, size: Vec2, view: (Vec2, Vec2)) -> ([f32; 3], [f32; 2]) {
     let (pitch, yaw) = (40.0f32, 45.0f32);
-    // far enough that the box's diagonal fits a 90° view
-    let d = r * 1.3;
     let (p, y) = (pitch.to_radians(), yaw.to_radians());
-    let eye = [c[0] - p.cos() * y.cos() * d, c[1] - p.cos() * y.sin() * d, c[2] + p.sin() * d];
-    Some((eye, [pitch, yaw]))
+    let c = Vec3::from_array([0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0));
+    let f = Vec3::new(p.cos() * y.cos(), p.cos() * y.sin(), -p.sin());
+    let r = Vec3::new(y.sin(), -y.cos(), 0.0);
+    let u = r.cross(f);
+    let ty = (fov / 2.0).tan();
+    let tx = ty * size.x / size.y.max(1.0);
+    // the view's middle and half size in normalised device units (y up); a little margin so the map does not touch the edges
+    let ndc = |px: f32, len: f32| px / len.max(1.0) * 2.0 - 1.0;
+    let (ax, bx) = (ndc(view.0.x, size.x), ndc(view.1.x, size.x));
+    let (ay, by) = (-ndc(view.1.y, size.y), -ndc(view.0.y, size.y));
+    let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+    let (hx, hy) = (((bx - ax) / 2.0 * 0.9).max(0.1), ((by - ay) / 2.0 * 0.9).max(0.1));
+    let mut d = 256.0f32;
+    for i in 0..8 {
+        let q = Vec3::from_array([0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] })) - c;
+        let (x, yv, z) = (q.dot(r), q.dot(u), q.dot(f));
+        // with the eye moved by -m·t·d sideways, a corner at depth d + z lands at x / (t (d + z)) + m d / (d + z)
+        d = d.max((x - mx * tx * z).abs() / (hx * tx) - z).max((yv - my * ty * z).abs() / (hy * ty) - z).max(64.0 - z);
+    }
+    let eye = c - f * d - r * (mx * tx * d) - u * (my * ty * d);
+    (eye.to_array(), [pitch, yaw])
 }
 
 /// Nothing of this document is left to offer back: it was saved or undone to its file (`discarded` false),

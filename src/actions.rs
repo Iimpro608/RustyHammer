@@ -1135,6 +1135,14 @@ fn perf_report(world: &mut World) -> Value {
 
 fn status(world: &mut World) -> Value {
     let cam = main_cam(world).map(|(_, t)| t);
+    // what the main camera spans: vertical field of view in degrees and the window in logical pixels
+    let cam_view = {
+        let mut q = world.query_filtered::<(&Camera, &Projection), (With<MainCam>, Without<ShotCam>)>();
+        q.single(world).ok().map(|(c, p)| {
+            let fov = if let Projection::Perspective(p) = p { Some(r1(p.fov.to_degrees())) } else { None };
+            json!({"fov": fov, "size": c.logical_viewport_size().map(|s| [s.x, s.y])})
+        })
+    };
     let loader = world.resource::<Loader>();
     let loaded = world.resource::<Loaded>();
     let diag = world.resource::<DiagnosticsStore>();
@@ -1149,6 +1157,7 @@ fn status(world: &mut World) -> Value {
         "fps": fps.map(|f| f.round()),
         "frame_ms": ms.map(|m| (m * 100.0).round() / 100.0),
         "camera": cam.map(|t| camera_json(&t, ctl)),
+        "camera_view": cam_view,
         "busy": actions.busy(),
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),

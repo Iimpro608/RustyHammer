@@ -40,11 +40,33 @@ Branched from `integration` (a33ed89).
 - `newmap_foreign_ui.py [scale]`: rp_duskfall copy: the note with overlays/decals/cordons, «Что именно?», «Понятно»; 86 groups; the top group off hides 51 things and 761 brushes in 0.2 s; Chapel back on brings the parent on, siblings off; no unsaved mark; saved under a new name = the original byte for byte. 1.0 and 1.5.
 - `newmap_starter.py [scale]`: each tile opens its tool through a click; tiles hide while working and under «Мир» / «Границы мира», return after Esc, go when a crate is placed, back after undo, «Убрать». 1.0 and 1.5.
 
-## In progress (2026-11-30, stopped for the night)
+## Checks of the batch 41c84a0 (2026-11-30)
 
-- Items 1 (plain build modes), 3 (foreign maps), 4 (visgroups) and the heightmap height in the PNG are in the last commit. Proven through input on the earlier exe: `newmap_buildmodes.py` 1.0 all ok; `newmap_foreign_ui.py` 1.0 and 1.5 all ok; `newmap_foreign.py` OK (table below). `cargo test` 101 passed on the last code.
-- Not yet run on the last exe: `newmap_buildmodes.py 1.5` (the earlier run hung because the build dialog did not fit at 1.5 and «Собрать» was off-screen; the install rows were made two lines shorter since, unchecked), `newmap_heightmap.py` with the new «Высота гор from the picture» step, and the regression set (flow, starter, bounds, create, settings, sizes; flow was changed for the new install checkbox).
-- Exact next step: build, then run `scratchpad/runall.ps1` (fix its `$args2` cast error first, or run the checks one by one), look at `nmbm15_dialog*.png` and `nmhm*_reload_height.png`, fix what fails, then hand the batch to wf-merge with the table.
+Run one by one on the release exe of 22a9cb1 (41c84a0 merged with integration), checks as in 09eb4df, sandbox scratchpad/sbnew:
+
+| check | 1.0 | 1.5 |
+|---|---|---|
+| newmap_buildmodes | ok (24) | ok (24), the dialog fits, shot nmbm15_dialog_area.png looked at |
+| newmap_heightmap | ok (24) | ok (24), height from the picture 579, shot nmh15_reload_height.png looked at |
+| newmap_foreign_ui | ok | ok |
+| newmap_foreign | OK, 17 files | — |
+| newmap_flow | ok | ok |
+| newmap_starter | ok | ok |
+| newmap_bounds | ok | ok |
+| newmap_create | ok | ok |
+| newmap_settings | ok | ok |
+| newmap_sizes | ok | — |
+
+- 09eb4df fixes two checks: they counted the empty `cordons` block every Hammer map has; the editor (rightly) does not list it.
+- `cargo test` on the merged code: not run (paused for the folder move before it started). Last count 101 passed, on 41c84a0 before the merge.
+- rp_duskfall opens in 4.2 s alone; in the survey sequence 32 s, once 177 s with the CPU at 99 % from other builds. Cause not found.
+
+## In progress (uncommitted work committed as WIP, not built into a checked exe)
+
+- «Область» spawn on the ground (`buildjob.rs` `area_box` / `spawn_on_ground`): spawn 8 units over the surface under the camera (box middle when the camera is outside a selection box), the box reaches down to it. `newmap_buildmodes.py` updated (camera at 1400, spawn z 0..40, box reaches the ground, BSP spawn there). Not run.
+- Foreign maps: outlines with plain names over the 3D view (`foreign.rs` `build_shapes`, `ui/foreign.rs` `outlines`): func_instance contents from the instance file (brush boxes from plane points, entity crosses; a 64 box and «файла нет рядом с картой» when missing; `.vmf` added when the name has none), info_overlay frame from BasisOrigin/uv, infodecal cross. `foreign` command reports `outlines`, `outline_lines`, `missing_instances`, `first`, `drawn`. Unit test `instance_boxes_from_plane_points`. Not run.
+- `newmap_foreign_edits.py`: per edit a fresh copy, save, byte proof: move prop/brush = differences only inside the block and only position lines; delete = original minus exactly the block; add prop / world brush / func_detail = original plus exactly one block; instance fixture from the source-vmf sample (4 instances, 1 missing, 33 lines). Not run.
+- Next step: build, `cargo test`, run newmap_foreign_edits (1.0 and NM_SCALE=1.5) and newmap_buildmodes 1.0/1.5, look at the fe_* shots, fix, commit, hand to wf-merge. Merge integration (335f209) first.
 
 ### Foreign maps (newmap_foreign.py, 17 files)
 

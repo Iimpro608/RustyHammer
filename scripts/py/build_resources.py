@@ -6,12 +6,16 @@ file had appeared, been rebuilt or gone, or when the search folders had changed 
 added) — the old BSP came back, with the copies vbsp had dropped still missing.
 
 After, the state also holds
-  models  the search folders in order, and for every model an entity names the loose .mdl/.vvd/.dx90.vtx/.phy it
-          resolves to with size and time. A change puts the models in again (vbsp -onlyents) and repacks; a full
+  models  the search folders in order, and for every model an entity names the loose .mdl/.vvd/.dx90.vtx/.phy/.ani
+          it resolves to with size and time. A change puts the models in again (vbsp -onlyents) and repacks; a full
           build relights as for moved props.
   mats    the loose .vmt each brush material resolves to. A change rebuilds everything: the material decides
           surface flags and texture size.
-  packed  size and time of every file the last pack took from disk. A change repacks even when no stage runs.
+  packed  every name the last pack took from disk, resolved again through the search folders: the file it finds
+          now, with size and time. A change repacks even when no stage runs, also when a folder ahead of the old
+          one now has a file of that name. The plan (F9 window) leaves the pack out exactly when the build would.
+A build that puts props or models in again without relighting drops the stored lighting quality, so the next full
+build relights instead of keeping light baked for the old props.
 A state written before this has none of the three, so the first build after the patch runs in full once.
 
 Not covered: files inside VPKs, textures and includes behind a .vmt, materials of models that the last pack did
@@ -29,7 +33,7 @@ def rep(a, b):
 
 
 rep('''# ---------------------------------------------------------------- area cut
-''', '''MODEL_FILES = ('.mdl', '.vvd', '.dx90.vtx', '.phy')
+''', '''MODEL_FILES = ('.mdl', '.vvd', '.dx90.vtx', '.phy', '.ani')
 
 
 def search_dirs():
@@ -58,27 +62,28 @@ def resources(text):
     models = list(dirs)
     for m in names('model', r'\\.mdl'):
         models += [f'{m}{ext}={file_stamp(dirs, m[:-4] + ext)}' for ext in MODEL_FILES]
-    mats = [f'{m}={file_stamp(dirs, "materials/" + m + ".vmt")}' for m in names('material', '')]
+    # brush sides name a material bare, a sprite's key may carry the folder and the extension
+    vmt = lambda m: 'materials/' + m.removeprefix('materials/').removesuffix('.vmt') + '.vmt'
+    mats = [f'{m}={file_stamp(dirs, vmt(m))}' for m in names('material', '')]
     return dict(models=digest(*models), mats=digest(*mats))
 
 
 def packed_state(final):
-    """Size and time of every file the last pack took from disk, its own extracts aside (pack rewrites those)."""
-    final = Path(final)
+    """Every name of the last pack and the loose file it resolves to now, first folder wins as for the packer.
+    A name with no loose file (a VPK entry the pack extracted, its own soundscape script) counts as such."""
     try:
-        lines = (final / 'pack_list.txt').read_text(encoding='utf-8').splitlines()
+        names = (Path(final) / 'pack_list.txt').read_text(encoding='utf-8').splitlines()[0::2]
     except OSError:
         return ''
-    parts = []
-    for name, disk in zip(lines[0::2], lines[1::2]):
-        if final in Path(disk).parents:
-            continue
-        try:
-            st = os.stat(disk)
-            parts.append(f'{name}|{st.st_size}|{st.st_mtime_ns}')
-        except OSError:
-            parts.append(f'{name}|missing')
-    return digest(*parts)
+    dirs = search_dirs()
+    return digest(*[f'{name}={file_stamp(dirs, name)}' for name in names])
+
+
+def pack_reusable(work, mode, prev, test_name):
+    """With no stage to run: the packed map of the last build stays when it was packed in this mode from the same
+    files. The plan asks the same question, so its stages are the ones the build runs."""
+    final = Path(work) / 'final'
+    return (final / f'{test_name}.bsp').exists() and prev.get('pack') == mode and prev.get('packed') == packed_state(final)
 
 
 # ---------------------------------------------------------------- area cut
@@ -111,6 +116,13 @@ rep('''    fp = fingerprint(text)
     prev = load_json(Path(out_dir) / STATE, {})
 ''')
 
+rep('''    state = dict(prev) if vbsp_mode == 'onlyents' or not vbsp_mode else {}
+''', '''    state = dict(prev) if vbsp_mode == 'onlyents' or not vbsp_mode else {}
+    if vbsp_mode == 'onlyents' and not rad_q and (prev.get('props') != fp['props'] or prev.get('models') != fp.get('models')):
+        # the props' baked light is the old one now: a full build has to relight
+        state['rad'] = None
+''')
+
 rep('''    fp = fingerprint(text)
     state_p = work / STATE
 ''', '''    fp = fingerprint(text)
@@ -119,8 +131,13 @@ rep('''    fp = fingerprint(text)
 ''')
 
 rep('''    if not (vbsp_mode or vis_q or rad_q) and (work / 'final' / f'{test_name}.bsp').exists() and prev.get('pack') == mode:
-''', '''    if (not (vbsp_mode or vis_q or rad_q) and (work / 'final' / f'{test_name}.bsp').exists() and prev.get('pack') == mode
-            and prev.get('packed') == packed_state(work / 'final')):
+''', '''    if not (vbsp_mode or vis_q or rad_q) and pack_reusable(work, mode, prev, test_name):
+''')
+
+rep('''                 'vrad': f'vrad:{rad}' if rad else None, 'pack': 'pack:full' if mode == 'full' else 'pack:draft'}
+''', '''                 'vrad': f'vrad:{rad}' if rad else None, 'pack': 'pack:full' if mode == 'full' else 'pack:draft'}
+        if mode != 'area' and not (v or vis or rad) and pack_reusable(out_dir, mode, prev, test_name):
+            steps['pack'] = None
 ''')
 
 rep('''        state['pack'] = mode

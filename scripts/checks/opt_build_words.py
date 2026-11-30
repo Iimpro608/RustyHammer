@@ -4,6 +4,8 @@
   a percentage («считаю… 90 % · 3 с»), no compiler step names; nothing has been measured on this map yet, so the
   window promises no time: no estimate per stage, no «из ≈ …» in the header;
   second draft: the estimate is exactly this map's times saved by the first one;
+  two drafts «Положить в игру» (a sandbox folder, WF_INSTALL_DIR): the second one's estimate has every stage of
+  the job, the copy into the game too, so the header promises «из ≈ …» while it runs;
   a Duskfall copy whose saved times are far below its real build: the header and the stage line say
   «дольше обычного» instead of a smaller expected total.
 
@@ -30,10 +32,12 @@ LATIN = re.compile(r'[A-Za-z]')
 DUSK = os.environ.get('OPT_DUSK', A.SB + '/sbopt/rp_duskfall.vmf')
 
 
-def build(e, name, want='считаю', mode='draft'):
+def build(e, name, want='считаю', mode='draft', install=False):
     """Start a build by input and watch it; returns the finished job and everything the window said."""
     e.key('F9', frames=8)
     e.click(f'build:mode:{mode}', frames=4)
+    if install:
+        e.click('build:install', frames=4)
     e.click('build:go', frames=8)
     lines, tails, shot, j, t0 = set(), [], None, {}, time.time()
     while time.time() - t0 < 600:
@@ -51,7 +55,10 @@ def build(e, name, want='считаю', mode='draft'):
     return j, lines, tails, shot
 
 
-e = A.Ed(tag, args=['--start'], scale=scale, size=SIZE)
+GAME = A.W + '/game_maps'
+shutil.rmtree(GAME, ignore_errors=True)
+os.makedirs(GAME)
+e = A.Ed(tag, args=['--start'], scale=scale, size=SIZE, extra_env={'WF_INSTALL_DIR': GAME, 'WF_LAUNCH_DRY': '1'})
 try:
     e.settle(10)
     e.click('start:new', frames=6)
@@ -93,6 +100,19 @@ try:
     check(all(k in est2 and abs(est2[k] - saved[k]) < 0.05 for k in ('vbsp', 'vvis', 'vrad')), f'second estimate = this map\'s last times: {est2} vs {saved}')
     e.settle(4)
     check(True, 'shot ' + e.shot('2_done'))
+    e.key('Escape', frames=6)
+
+    j3, _, _, _ = build(e, '3_install', install=True)
+    check(j3.get('exit') == 0 and 'install' in (j3.get('done') or {}), f'draft into the game: {j3.get("exit")}, done {j3.get("done")}')
+    saved = json.load(open(times, encoding='utf-8'))['draft']
+    e.key('Escape', frames=6)
+    j4, _, tails4, _ = build(e, '4_install_again', install=True)
+    check(j4.get('exit') == 0 and j4.get('stages') == ['vbsp', 'vvis', 'vrad', 'install'], f'again into the game: {j4.get("exit")}, stages {j4.get("stages")}')
+    est4 = j4.get('estimate') or {}
+    check(all(k in est4 and abs(est4[k] - saved[k]) < 0.05 for k in j4.get('stages') or ['?']), f'its estimate has every stage of the job, the copy too: {est4} vs {saved}')
+    check(any('≈' in t for t in tails4), f'and the header promised a total while it ran: {tails4}')
+    e.settle(4)
+    check(True, 'shot ' + e.shot('4_done'))
 finally:
     e.stop()
 

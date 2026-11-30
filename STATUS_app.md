@@ -1,4 +1,24 @@
-# Branch app: status on 2026-11-30
+# Branch app: status on 2026-12-01
+
+## Game things by name («Игровые»), 2026-12-01
+
+Done:
+- Tool «Игровые» in the «Вещи» group (`Tool::Thing`, `src/ui/things.rs`, table of kinds in `src/things.rs` `KINDS`): tiles with icon, Russian name and one line each — точка появления игрока, звук в точке, огонь, дым, пар, искры, свечение, точка отражений. Every kind writes working GMod keys (unit test `every_kind_has_working_keys`). Nothing was left out: all eight have defaults that work without connections.
+- Spawn: only on floor-like surfaces, feet on the highest surface under its 32×32 box, wheel / Z / X turn where the player looks; player box with a facing arrow drawn for every spawn; its card says «стоит свободно» or what is wrong (in the ground, in a block, ceiling lower than a player).
+- Sound: picker over the game's and the project's sounds with Russian search words, listen button, sphere of the radius, «Повторять» / «Играть с начала» / «Слышно везде» checkboxes on the card (flags 32/16/1), a note when the file cannot loop (WAV without cue/smpl, MP3). A sound tile in «Ресурсы» takes the tool with that sound.
+- Steam, sparks, glow stand on the surface clicked and point away from it; fire, smoke, cubemap stand on the floor. Shapes of the selected ones are drawn (smoke column, steam jet, fire size, cubemap sphere); ghost before the click. `Action::Place` now writes `angles` for non-model things.
+- Card: the engine class left the header and sits as «Класс в игре: …» under «Ещё»; model card has «Как ведёт себя в игре»: Неподвижная / Можно толкать / Подвижная, refused only from model data ($staticprop, prop_data without allowstatic, no .phy). Switching writes `prop_static` / `prop_physics` / `prop_dynamic` and resets `spawnflags` to 0.
+- «Проблемы»: «на карте нет точки появления» (map-wide, «Поставить» takes the tool with the spawn) and «точка появления в земле или в блоке» (a row click selects it).
+- Check `scripts/checks/things.py [scale] [look]`: 1.0 all ok, 1.5 all ok, 1.25 look (tool and spawn ghost) ok; shots in `scratchpad/sbthing/shots`. Covers place every kind by clicks, spawn on the ground, cards, Ctrl+D / Ctrl+Z / Delete, both problems, model kind switch, own sound from «Ресурсы», save (only new entities in the file), reopen, draft build with the entities in lump 0 and the cubemap in lump 42.
+- `cargo test --release`: 206 passed.
+
+Not covered:
+- A spawn below the whole map (under the ground's base brush) is not reported: the ground check only counts points inside the ground's brush, so a cave under the ground is not called buried.
+- Whether GMod keeps a `prop_physics` whose model has no prop_data is not proven in game (the game was not started).
+- The sound listen button was not checked by ear.
+
+Next: brush entities (triggers, doors) and connections between things.
+
 
 ## Copy of unsaved work (crash copy), 2026-11-30
 

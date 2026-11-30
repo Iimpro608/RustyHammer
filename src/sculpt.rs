@@ -28,10 +28,11 @@ pub enum Brush {
     Ramp,
     Stamp,
     Trail,
+    Erode,
 }
 
 impl Brush {
-    pub const ALL: [Brush; 12] = [
+    pub const ALL: [Brush; 13] = [
         Brush::Raise,
         Brush::Lower,
         Brush::Smooth,
@@ -39,6 +40,7 @@ impl Brush {
         Brush::Flatten,
         Brush::Plateau,
         Brush::Noise,
+        Brush::Erode,
         Brush::Ramp,
         Brush::Stamp,
         Brush::Trail,
@@ -58,6 +60,7 @@ impl Brush {
             Brush::Ramp => "Склон",
             Brush::Stamp => "Штамп",
             Brush::Trail => "Тропа",
+            Brush::Erode => "Обветрить",
             Brush::Paint => "Краска",
             Brush::Auto => "Авто-краска",
         }
@@ -75,6 +78,7 @@ impl Brush {
             Brush::Ramp => "Щелчок — начало, второй щелчок — конец: ровный склон между ними",
             Brush::Stamp => "Холм, яма, воронка… щелчком; R — повернуть, колесо — размер",
             Brush::Trail => "Точки по земле — тропа: ровная поперёк, своей текстурой",
+            Brush::Erode => "Щелчок: крутые склоны в круге осыпаются, внизу копится осыпь — как за годы ветров и дождей",
             Brush::Paint => "Смешивает две текстуры участка",
             Brush::Auto => "Камень на склонах, трава на ровном, грязь у воды; что получится, видно до щелчка",
         }
@@ -92,6 +96,7 @@ impl Brush {
             Brush::Ramp => "ramp",
             Brush::Stamp => "stamp",
             Brush::Trail => "path",
+            Brush::Erode => "erode",
             Brush::Paint => "paint",
             Brush::Auto => "auto",
         }
@@ -100,6 +105,139 @@ impl Brush {
     pub fn from_code(s: &str) -> Option<Brush> {
         Brush::ALL.into_iter().find(|b| b.code() == s)
     }
+}
+
+/// How the brush weakens from its centre to its rim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Falloff {
+    Smooth,
+    Linear,
+    Sphere,
+    Tip,
+    Flat,
+}
+
+impl Falloff {
+    pub const ALL: [Falloff; 5] = [Falloff::Smooth, Falloff::Linear, Falloff::Sphere, Falloff::Tip, Falloff::Flat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Falloff::Smooth => "Плавно к краю",
+            Falloff::Linear => "Ровно к краю",
+            Falloff::Sphere => "Куполом",
+            Falloff::Tip => "Остриём",
+            Falloff::Flat => "Во весь круг",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Falloff::Smooth => "smooth",
+            Falloff::Linear => "linear",
+            Falloff::Sphere => "sphere",
+            Falloff::Tip => "tip",
+            Falloff::Flat => "flat",
+        }
+    }
+
+    /// Weight at `x` = distance / radius.
+    pub fn w(self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Falloff::Smooth => 0.5 * (1.0 + (std::f64::consts::PI * x).cos()),
+            Falloff::Linear => 1.0 - x,
+            Falloff::Sphere => (1.0 - x * x).sqrt(),
+            Falloff::Tip => (1.0 - x).powi(3),
+            Falloff::Flat => 1.0,
+        }
+    }
+}
+
+/// The brush repeated mirror-wise about the middle of the map's ground.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mirror {
+    Off,
+    /// Across the north–south line through the middle (x mirrored).
+    X,
+    /// Across the east–west line (y mirrored).
+    Y,
+    Both,
+}
+
+impl Mirror {
+    pub const ALL: [Mirror; 4] = [Mirror::Off, Mirror::X, Mirror::Y, Mirror::Both];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Mirror::Off => "off",
+            Mirror::X => "x",
+            Mirror::Y => "y",
+            Mirror::Both => "both",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            Mirror::Off => "Без зеркала",
+            Mirror::X => "Зеркально: левая и правая половины карты (по X)",
+            Mirror::Y => "Зеркально: ближняя и дальняя половины карты (по Y)",
+            Mirror::Both => "Зеркально на все четыре четверти карты",
+        }
+    }
+
+    /// The copies of point (x, y) about `mid`, the point itself first.
+    pub fn copies(self, x: f64, y: f64, mid: [f64; 2]) -> Vec<[f64; 2]> {
+        let (mx, my) = (2.0 * mid[0] - x, 2.0 * mid[1] - y);
+        match self {
+            Mirror::Off => vec![[x, y]],
+            Mirror::X => vec![[x, y], [mx, y]],
+            Mirror::Y => vec![[x, y], [x, my]],
+            Mirror::Both => vec![[x, y], [mx, y], [x, my], [mx, my]],
+        }
+    }
+
+    /// (x, y) folded into the quarter of `mid` with the larger coordinates, so mirrored ground gets mirrored noise.
+    pub fn fold(self, x: f64, y: f64, mid: [f64; 2]) -> (f64, f64) {
+        let fx = mid[0] + (x - mid[0]).abs();
+        let fy = mid[1] + (y - mid[1]).abs();
+        match self {
+            Mirror::Off => (x, y),
+            Mirror::X => (fx, y),
+            Mirror::Y => (x, fy),
+            Mirror::Both => (fx, fy),
+        }
+    }
+}
+
+/// The middle of the ground's extent, Source x/y: the axis of «Зеркало».
+pub fn ground_mid(t: &Terrain) -> Option<[f64; 2]> {
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &t.patches {
+        if p.normal[2] < 0.5 {
+            continue;
+        }
+        for k in 0..2 {
+            lo[k] = lo[k].min(p.lo[k]);
+            hi[k] = hi[k].max(p.hi[k]);
+        }
+    }
+    (lo[0] <= hi[0]).then(|| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
+}
+
+/// The floor patch at (x, y) nearest in height to `near_z`, and the height there.
+pub(crate) fn floor_at(t: &Terrain, x: f64, y: f64, near_z: f64) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, p) in t.patches.iter().enumerate() {
+        if p.normal[2] < 0.5 {
+            continue;
+        }
+        if let Some(h) = p.height_at(x, y, near_z) {
+            if best.is_none_or(|b| (h - near_z).abs() < (b.1 - near_z).abs()) {
+                best = Some((i, h));
+            }
+        }
+    }
+    best
 }
 
 /// Brush settings, kept in the interface state so the tool card and the wheel reach them.
@@ -113,6 +251,18 @@ pub struct SculptUi {
     pub strength: f32,
     /// Things standing on the changed ground go up and down with it.
     pub follow: bool,
+    pub falloff: Falloff,
+    pub mirror: Mirror,
+    /// «Выровнять» and «Площадка» go to this height instead of the one the stroke began at; `level_pick`: the next
+    /// click on the ground takes it.
+    pub level_z: Option<f64>,
+    pub level_pick: bool,
+    /// What the wheel just changed, shown by the cursor for a moment.
+    pub wheel_said: Option<(String, Instant)>,
+    /// «Обветрить»: share done while a pass runs, the card's stop request, and what the last pass did.
+    pub erode_busy: Option<f32>,
+    pub erode_cancel: bool,
+    pub erode_said: Option<String>,
     /// Paint toward the second texture; off paints back to the first.
     pub paint_second: bool,
     /// The patch under the brush: (material, first texture, second texture).
@@ -134,15 +284,20 @@ pub struct SculptUi {
     pub thumbs: crate::paint::Thumbs,
     /// «Авто-краска»: the texture of each role (steep, flat, by the water), the role whose texture is being chosen,
     /// the card's requests, and (faces planned, plan is for the selection) for the card.
-    pub auto_roles: [Option<String>; 3],
+    pub auto_roles: [Option<String>; 4],
+    pub auto_rules: crate::autopaint::Rules,
+    pub auto_all: bool,
+    pub auto_whole: bool,
     pub auto_pick: Option<usize>,
     pub auto_sel: bool,
     pub auto_apply: bool,
     pub auto_cancel: bool,
     pub auto_planned: (usize, bool),
+    pub auto_said: Option<String>,
     /// «Склон»: its width, and its first point once clicked.
     pub ramp_width: f32,
     pub ramp_a: Option<V3>,
+    pub ramp_said: Option<String>,
     /// «Штамп»: the shape and how far it is turned, degrees.
     pub stamp: crate::shapes::Stamp,
     pub stamp_yaw: f32,
@@ -167,6 +322,14 @@ impl Default for SculptUi {
             radius: 256.0,
             strength: 35.0,
             follow: true,
+            falloff: Falloff::Smooth,
+            mirror: Mirror::Off,
+            level_z: None,
+            level_pick: false,
+            wheel_said: None,
+            erode_busy: None,
+            erode_cancel: false,
+            erode_said: None,
             paint_second: true,
             pair: None,
             swatch: None,
@@ -177,14 +340,19 @@ impl Default for SculptUi {
             allow: Vec::new(),
             note: None,
             thumbs: Default::default(),
-            auto_roles: [None, None, None],
+            auto_roles: [None, None, None, None],
+            auto_rules: Default::default(),
+            auto_all: false,
+            auto_whole: false,
             auto_pick: None,
             auto_sel: false,
             auto_apply: false,
             auto_cancel: false,
             auto_planned: (0, false),
+            auto_said: None,
             ramp_width: 192.0,
             ramp_a: None,
+            ramp_said: None,
             stamp: crate::shapes::Stamp::Hill,
             stamp_yaw: 0.0,
             path_pts: Vec::new(),
@@ -257,9 +425,10 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     let under = hit.map(|(i, _)| i);
     if let Some((i, _)) = hit {
         update_pair(world, i);
-        if matches!(world.resource::<UiState>().terrain.brush, Brush::Paint | Brush::Auto | Brush::Trail) {
-            crate::paint::share(world);
-        }
+    }
+    // the card shows the palette before the brush first reaches the ground
+    if matches!(world.resource::<UiState>().terrain.brush, Brush::Paint | Brush::Auto | Brush::Trail) {
+        crate::paint::share(world);
     }
     if world.resource::<UiState>().terrain.brush == Brush::Auto && world.resource::<Stroke>().id.is_none() {
         crate::autopaint::viewport(world, hit.map(|(i, _)| i), at, over_ui, just_pressed);
@@ -267,6 +436,10 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     }
     if world.resource::<UiState>().terrain.brush == Brush::Trail && world.resource::<Stroke>().id.is_none() {
         crate::trail::viewport(world, at, over_ui, pressed, just_pressed);
+        return;
+    }
+    if world.resource::<UiState>().terrain.brush == Brush::Erode && world.resource::<Stroke>().id.is_none() {
+        crate::erosion::viewport(world, under, at, over_ui, just_pressed);
         return;
     }
     if matches!(world.resource::<UiState>().terrain.brush, Brush::Ramp | Brush::Stamp) && world.resource::<Stroke>().id.is_none() {
@@ -290,13 +463,21 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
             }
             return;
         }
+        let levels = matches!(world.resource::<UiState>().terrain.brush, Brush::Flatten | Brush::Plateau);
+        if levels && (alt || world.resource::<UiState>().terrain.level_pick) {
+            let mut u = world.resource_mut::<UiState>();
+            u.terrain.level_z = Some((c[2] * 10.0).round() / 10.0);
+            u.terrain.level_pick = false;
+            return;
+        }
         let mut s = world.resource_mut::<Stroke>();
         s.id = Some(crate::tools::seed_now());
         s.paint_to.clear();
         // a note belongs to the stroke that left ground unpainted
         world.resource_mut::<UiState>().terrain.note = None;
+        let level = world.resource::<UiState>().terrain.level_z;
         let mut s = world.resource_mut::<Stroke>();
-        s.flatten = c[2];
+        s.flatten = level.unwrap_or(c[2]);
         s.before.clear();
         s.last = None;
         s.dabs = 0;
@@ -328,9 +509,8 @@ fn eyedrop(world: &mut World, i: usize, c: V3) {
         let pal = world.resource::<crate::paint::Palette>();
         crate::paint::texture_at(&pal.pairs, &world.resource::<Terrain>().patches[i], c[0], c[1])
     };
-    let sw: Vec<(String, String)> = world.resource::<crate::paint::Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
+    crate::paint::share(world);
     let mut u = world.resource_mut::<UiState>();
-    u.terrain.swatches = sw;
     if let Some(t) = tex {
         u.terrain.swatch = Some(t);
         u.terrain.ask = None;
@@ -388,7 +568,30 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let mut changed = BTreeSet::new();
         let ease = |rate: f64, w: f64| 1.0 - (-rate * dt * w).exp();
         let band = r + 64.0;
-        let surf = t.surface(under, c, r);
+        // the brush and its mirror copies, each on the floor under it; a vertex takes the nearest copy, so where
+        // the copies overlap at the axis the ground is not worked twice
+        let mid = ground_mid(&t).unwrap_or([c[0], c[1]]);
+        let mut centres: Vec<(usize, V3)> = vec![(under, c)];
+        for q in ui.mirror.copies(c[0], c[1], mid).into_iter().skip(1) {
+            if centres.iter().any(|(_, o)| (o[0] - q[0]).abs() < 1.0 && (o[1] - q[1]).abs() < 1.0) {
+                continue;
+            }
+            if let Some((i, z)) = floor_at(&t, q[0], q[1], c[2]) {
+                centres.push((i, [q[0], q[1], z]));
+            }
+        }
+        let mut surf: Vec<usize> = Vec::new();
+        for &(u0, cc) in &centres {
+            for pi in t.surface(u0, cc, r) {
+                if !surf.contains(&pi) {
+                    surf.push(pi);
+                }
+            }
+        }
+        let near = |v: &V3| -> (f64, V3) {
+            centres.iter().map(|(_, cc)| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
+        };
+        let fall = |d: f64| ui.falloff.w(d / r);
         for &pi in &surf {
             // which vertices the brush reaches: inside the circle, near its height, and not under another
             // floor of the same surface (a hill over a cave mouth hides the ground below it)
@@ -397,8 +600,8 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 p.pos
                     .iter()
                     .map(|v| {
-                        let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-                        d < r && (v[2] - c[2]).abs() <= band && !covered(&t, &surf, pi, *v, c[2])
+                        let (d, cc) = near(v);
+                        d < r && (v[2] - cc[2]).abs() <= band && !covered(&t, &surf, pi, *v, cc[2])
                     })
                     .collect()
             };
@@ -414,9 +617,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         if !reach[k] {
                             return 0.0;
                         }
-                        let v = p.pos[k];
-                        let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-                        ease(s / 100.0 * 8.0, 0.5 * (1.0 + (std::f64::consts::PI * d / r).cos()))
+                        ease(s / 100.0 * 8.0, fall(near(&p.pos[k]).0))
                     })
                     .collect();
                 let full = taubin(&old, p.n);
@@ -457,8 +658,8 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     continue;
                 }
                 let v = p.pos[k];
-                let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-                let w = if ui.hard && paint { 1.0 } else { 0.5 * (1.0 + (std::f64::consts::PI * d / r).cos()) };
+                let d = near(&v).0;
+                let w = fall(d);
                 if paint {
                     let to = to.unwrap_or(0.0);
                     let a = p.alpha[k];
@@ -477,7 +678,8 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
                     Brush::Noise => {
                         let scale = (r / 2.5).max(24.0);
-                        z + s * RATE * dt * w * (value_noise(v[0] / scale, v[1] / scale) * 2.0 - 1.0)
+                        let (x, y) = ui.mirror.fold(v[0], v[1], mid);
+                        z + s * RATE * dt * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
                     }
                     Brush::Blur => blurred[k],
                     Brush::Plateau => {
@@ -488,7 +690,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         let goal = base + (flat_z - base) * f;
                         if (flat_z - goal).abs() < (flat_z - z).abs() { goal } else { z }
                     }
-                    Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp | Brush::Trail => z,
+                    Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp | Brush::Trail | Brush::Erode => z,
                 };
                 if (nz - z).abs() > 1e-9 {
                     if !before.contains_key(&pi) {
@@ -863,20 +1065,56 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
     }
     let r = ui.terrain.radius as f64;
     let col = if matches!(ui.terrain.brush, Brush::Paint | Brush::Auto) { Color::srgb(0.45, 0.75, 1.0) } else { Color::srgb(1.0, 0.82, 0.35) };
-    for (rr, a) in [(r, 1.0), (r * 0.5, 0.45)] {
-        let n = 72;
-        let pts: Vec<Vec3> = (0..=n)
-            .map(|k| {
-                let ang = k as f64 / n as f64 * std::f64::consts::TAU;
-                let (x, y) = (c[0] + rr * ang.cos(), c[1] + rr * ang.sin());
-                let z = t.height_at(x, y, c[2]).unwrap_or(c[2]);
-                Vec3::from_array(to_bevy([x, y, z + 3.0]))
-            })
-            .collect();
-        g.linestrip(pts, col.with_alpha(a));
+    // the inner ring sits where the chosen falloff halves the strength
+    let half = (1..100).map(|k| k as f64 / 100.0).find(|&x| ui.terrain.falloff.w(x) <= 0.5).unwrap_or(1.0);
+    let mirrored = ui.terrain.mirror != Mirror::Off && !matches!(ui.terrain.brush, Brush::Stamp | Brush::Auto | Brush::Erode);
+    let mid = if mirrored { ground_mid(&t) } else { None };
+    let copies = match mid {
+        Some(m) => ui.terrain.mirror.copies(c[0], c[1], m),
+        None => vec![[c[0], c[1]]],
+    };
+    for (i, q) in copies.iter().enumerate() {
+        let cz = if i == 0 { c[2] } else { t.height_at(q[0], q[1], c[2]).unwrap_or(c[2]) };
+        let col = if i == 0 { col } else { col.with_alpha(0.6) };
+        for (rr, a) in [(r, 1.0), (r * half, 0.45)] {
+            let n = 72;
+            let pts: Vec<Vec3> = (0..=n)
+                .map(|k| {
+                    let ang = k as f64 / n as f64 * std::f64::consts::TAU;
+                    let (x, y) = (q[0] + rr * ang.cos(), q[1] + rr * ang.sin());
+                    let z = t.height_at(x, y, cz).unwrap_or(cz);
+                    Vec3::from_array(to_bevy([x, y, z + 3.0]))
+                })
+                .collect();
+            g.linestrip(pts, col.with_alpha(a * col.alpha()));
+        }
+        let top = Vec3::from_array(to_bevy([q[0], q[1], cz + 3.0]));
+        g.line(top, top + Vec3::Y * 24.0, col);
     }
-    let top = Vec3::from_array(to_bevy([c[0], c[1], c[2] + 3.0]));
-    g.line(top, top + Vec3::Y * 24.0, col);
+    // the mirror line(s) on the ground near the brush
+    if let Some(m) = mid {
+        let axis = Color::srgb(0.75, 0.55, 1.0);
+        let span = (r * 4.0).max(1024.0);
+        let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        if matches!(ui.terrain.mirror, Mirror::X | Mirror::Both) {
+            lines.push(([m[0], c[1] - span], [m[0], c[1] + span]));
+        }
+        if matches!(ui.terrain.mirror, Mirror::Y | Mirror::Both) {
+            lines.push(([c[0] - span, m[1]], [c[0] + span, m[1]]));
+        }
+        for (a, b) in lines {
+            let n = 64;
+            let pts: Vec<Vec3> = (0..=n)
+                .map(|k| {
+                    let f = k as f64 / n as f64;
+                    let (x, y) = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f);
+                    let z = t.height_at(x, y, c[2]).unwrap_or(c[2]);
+                    Vec3::from_array(to_bevy([x, y, z + 4.0]))
+                })
+                .collect();
+            g.linestrip(pts, axis);
+        }
+    }
 }
 
 #[cfg(test)]

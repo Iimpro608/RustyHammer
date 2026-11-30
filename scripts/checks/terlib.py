@@ -41,7 +41,7 @@ class Ed:
         # an autosave left by an earlier run opens the recovery window over the map and takes the clicks
         if not keep_autosave and os.path.isdir(W + '/autosave'):
             for f in os.listdir(W + '/autosave'):
-                if f.endswith('.autosave.vmf'):
+                if f.endswith(('.autosave.vmf', '.crash.vmf')):
                     os.remove(W + '/autosave/' + f)
         self.tag = tag
         log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')

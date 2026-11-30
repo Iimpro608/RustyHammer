@@ -59,6 +59,8 @@ fn short(m: &str) -> String {
 pub(crate) struct Counted {
     revision: Option<u64>,
     statics: usize,
+    /// Models that go in as prop_physics (prop_data without allowstatic), by path.
+    physics: HashMap<String, bool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -68,6 +70,7 @@ pub(crate) fn strip(
     mut cat: Option<ResMut<Catalog>>,
     ed: Option<Res<crate::editor::Editor>>,
     keys: Res<ButtonInput<KeyCode>>,
+    lib: Option<Res<crate::assets::Lib>>,
     mut counted: Local<Counted>,
 ) -> Result {
     let (open, set) = {
@@ -94,6 +97,15 @@ pub(crate) fn strip(
             counted.statics = ed.doc.points().filter(|(_, e)| e.class().eq_ignore_ascii_case("prop_static")).count();
         }
     }
+    if let Some(lib) = lib.as_deref() {
+        for m in &list {
+            if !counted.physics.contains_key(m) {
+                let p = lib.vfs.read(m).is_some_and(|b| crate::model::physics_only(&b));
+                counted.physics.insert(m.clone(), p);
+            }
+        }
+    }
+    let physics = counted.physics.clone();
     let ctx = contexts.ctx_mut()?.clone();
     let mut pick: Option<String> = None;
     if !ctx.egui_wants_keyboard_input() {
@@ -167,11 +179,15 @@ pub(crate) fn strip(
                         p.rect_filled(k, 3.0, if on { theme::ACCENT } else { egui::Color32::from_black_alpha(170) });
                         p.text(k.center(), egui::Align2::CENTER_CENTER, format!("{}", i + 1), egui::FontId::proportional(12.0), if on { egui::Color32::BLACK } else { theme::TEXT });
                         let st = cat.item(m).map(|it| it.static_prop).unwrap_or(true);
-                        if !st {
-                            p.text(pic.right_bottom() - egui::vec2(4.0, 3.0), egui::Align2::RIGHT_BOTTOM, "дин.", egui::FontId::proportional(11.0), theme::ACCENT);
+                        let phys = physics.get(m).copied().unwrap_or(false);
+                        if !st || phys {
+                            p.text(pic.right_bottom() - egui::vec2(4.0, 3.0), egui::Align2::RIGHT_BOTTOM, if phys { "физ." } else { "дин." }, egui::FontId::proportional(11.0), theme::ACCENT);
                         }
+                        theme::mark(ui.ctx(), format!("kit:bar:{}:{}", i + 1, if phys { "phys" } else if st { "static" } else { "dyn" }), pic);
                         p.text(egui::pos2(r.center().x, pic.max.y + 2.0), egui::Align2::CENTER_TOP, short(m), egui::FontId::proportional(11.0), theme::TEXT_DIM);
-                        let tip = if st {
+                        let tip = if phys {
+                            format!("{m}\nМодель для физики: встанет как prop_physics — её можно толкать, в лимит статичных не идёт. Клавиша {}", i + 1)
+                        } else if st {
                             format!("{m}\nКлавиша {} — взять, R — повернуть", i + 1)
                         } else {
                             format!("{m}\nНе статичная модель: встанет отдельной сущностью (prop_dynamic), это дороже. Клавиша {}", i + 1)

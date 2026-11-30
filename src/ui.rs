@@ -1805,8 +1805,9 @@ fn raised_support(world: &World, at: Vec3, s0: f32, lift: f32, h: f32, skip: &Ha
 
 /// Moved things land on the surface under their new place, and a thing that was raised keeps its height
 /// above that surface; turning and sizing are left as they are.
-fn surface_snap(world: &mut World, items: &mut [TfItem]) {
+fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
     let skip: HashSet<u64> = items.iter().map(|i| i.id).collect();
+    let mut fell = 0.0f32;
     for it in items.iter_mut() {
         let Some(o) = it.origin else { continue };
         let Some(p) = world.resource::<Ents>().pick.get(&it.id).cloned() else { continue };
@@ -1827,10 +1828,20 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) {
         if let Some(ground) = found {
             let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
             let y = ground + lift - p.local_min.y * s;
+            fell = fell.max(b.y - y);
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));
         }
     }
+    // carried past an edge (a roof, a ledge) the thing lands on what is under it, as everywhere in the editor; the
+    // drag showed it up at the old height, so a fall that big is said, not left to be found later
+    (fell > BIG_FALL).then(|| {
+        let m = format!("{:.1}", fell / crate::tools::UNITS_PER_M).replace('.', ",");
+        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — Ctrl+Z")
+    })
 }
+
+/// A drop onto the surface below past this many units is told: more than a step or a kerb.
+const BIG_FALL: f32 = 96.0;
 
 /// Entity icons behind walls are drawn faint; a slice of them is tested against the brushes each frame.
 fn icon_occlusion(world: &mut World) {

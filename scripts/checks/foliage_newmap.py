@@ -111,7 +111,7 @@ try:
     check(st()['foliage']['brush']['on'], 'brush on')
     tiles = {k: ed.rect(f'foliage:preset:{k}') for k in ('forest', 'edge', 'bushes', 'rocks', 'wet')}
     check(all(tiles.values()), 'five set tiles')
-    check(not any(ed.rect(f'foliage:find:{k}') for k in tiles), 'no set needs «Выбрать в каталоге» (none grey)')
+    check(not ed.rect('foliage:find'), 'no set needs «Выбрать в каталоге» (none grey)')
     ed.click('foliage:preset:forest', frames=4)
     check(st()['foliage']['brush']['models'] == forest['models'], 'a click on «Лес» puts its models in the brush')
     print(ed.shot('card'))

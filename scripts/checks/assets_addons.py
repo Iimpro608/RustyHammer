@@ -18,6 +18,8 @@ nmlib.EXE = W + '/bin/wfaad.exe'
 shutil.rmtree(MAPS, ignore_errors=True)
 shutil.rmtree(W + '/lad', ignore_errors=True)
 shutil.rmtree(W + '/out', ignore_errors=True)
+# a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
+shutil.rmtree(W + '/autosave', ignore_errors=True)
 for f in ('settings.json', 'prefs.json'):
     if os.path.exists(f'{W}/{f}'):
         os.remove(f'{W}/{f}')

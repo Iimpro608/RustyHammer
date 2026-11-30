@@ -11,7 +11,7 @@
 
 **In progress:** s6c7 (built wall → «В сущность» from the card) passes every step except the notice: the part is released, one undo step «Браши в func_detail», owners func_detail, Ctrl+Z brings the wall back; but the message «Постройка стала обычными брашами…» does not show — toast/status say only «Готово».
 
-**Exact next step:** in `src/actions.rs` `finish()` the `v["notice"]` from `with_release` is set as last_ui, but the card button path for «В сущность» goes through the UI command (cmds.rs `TieEntity`), not the port action, so the notice never reaches the toast. Show the notice in that path (or have `apply_hand_edit` push it to the toast itself), rebuild, run `run_checks.py s6c7`, then hand main to wf-merge. Not yet told wf-house that hand edits release a part.
+**Exact next step:** `src/actions.rs` `finish()` turns `v["notice"]` into the toast, and the card button does reach it (it printed «Готово»), so the `tie` reply came without the notice. Check that the `tie` op in `brushes.rs` returns the value wrapped by `with_release(v, parts)`, not a reply built after it; fix, rebuild (CARGO_BUILD_JOBS=6), copy the script to `scratchpad/s6c7.py`, run `run_checks.py s6c7`, then send main's hash to wf-merge. Not yet told wf-house that hand edits release a part.
 
 ## Installed build
 

@@ -614,7 +614,7 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
     {
         let prog = prog.clone();
         let result = result.clone();
-        crate::bg::spawn(move || {
+        crate::bg::spawn_waited(move || {
             let r = (|| {
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();

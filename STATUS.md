@@ -1,5 +1,18 @@
 # wfedit: status on 2026-11-30
 
+## State at 04:30 on 11-30 (wf-rust, stage 6c)
+
+**Done, on main (a607f49, merge of integration 133297e):**
+- The 6c brush tools «Блок», «Вершины», «Резать» are tiles of the «Строить» row (`src/ui/toolgroups.rs`, group:build → its «…»).
+- Hand edits of a «Строить» part: vertex, clip, hollow, «В мир» / «В сущность», corner and face moves call `brushes::apply_hand_edit` → `release_parts`: the part drops `rh_part` and stays as a plain func_detail in the same undo step; Ctrl+Z gives it back to «Строить». The rh_leaf props of a released part are left as they are.
+- review-23 fixes merged earlier (#23 patched BVH, #21 thumbnails, #11b outside writer); `edits.py` RecordLock (#11, real file, still there after wf-merge's 03:25 chain).
+- Checks on the merged build (sandbox sbq, port 27737): reclock, s6c1, s6c3, s6c4, s6c5, s6c6 pass; earlier on the same merge review1, brush_rt, carry, ent18, cx11b, cx23, cx21t, s6c2 pass. cargo test: 100 pass.
+- run_checks.py runs the OWN checks from `scratchpad/<name>.py`, not from the repo: copy a changed script there before a run.
+
+**In progress:** s6c7 (built wall → «В сущность» from the card) passes every step except the notice: the part is released, one undo step «Браши в func_detail», owners func_detail, Ctrl+Z brings the wall back; but the message «Постройка стала обычными брашами…» does not show — toast/status say only «Готово».
+
+**Exact next step:** `src/actions.rs` `finish()` turns `v["notice"]` into the toast, and the card button does reach it (it printed «Готово»), so the `tie` reply came without the notice. Check that the `tie` op in `brushes.rs` returns the value wrapped by `with_release(v, parts)`, not a reply built after it; fix, rebuild (CARGO_BUILD_JOBS=6), copy the script to `scratchpad/s6c7.py`, run `run_checks.py s6c7`, then send main's hash to wf-merge. After that, per wf-house: `release_parts` must also drop `rh_leaf` from the leaves of a released wall in the same undo step, or a later wall on the same line takes the prop as its own. For each released `Part::Wall(w)` and each `o` in `w.openings` with `o.leaf`, remove `build::leaf::KEY` from the point entity whose value equals `build::leaf::tag(w, o)` or `build::leaf::legacy_tag(w, o)` (as follow.rs:103 does on replace); the prop itself stays. Add that to s6c7 with a wall that has a door.
+
 ## Installed build
 
 Rusty Hammer 0.9.0 in `tools/map-editor/RustyHammer/versions/0.9.0-20261130-012045` (`current.txt` points there; the two previous versions are kept), built from `main` at a16c90b: everything merged so far (terrain items 1 and 2, light, ux, app, 6c «Блок» and face grips) plus the review fixes listed below. `target/release/` holds the same build as `rusty-hammer.exe` and `wfedit.exe`.

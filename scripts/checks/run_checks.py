@@ -61,8 +61,11 @@ def prepared(name):
     return out
 
 
-def run_py(path, *args, timeout=900):
+def run_py(path, *args, timeout=900, ed=None):
     env = sb8lib.env()
+    if ed:
+        # uxlib drives only the editor whose stderr says it holds the port
+        env['WF_EDITOR_ERR'] = f'{W}/{ed.tag}.err'
     try:
         r = subprocess.run([PY, path, *args], capture_output=True, text=True, encoding='utf-8', errors='replace', env=env, timeout=timeout)
         return r.returncode, r.stdout + r.stderr
@@ -89,21 +92,21 @@ def main(names):
             ed = sb8lib.Ed('chk_cx2a')
             ed.sock.close()
             p = prepared(name)
-            run_py(p, 'crash', timeout=300)
+            run_py(p, 'crash', timeout=300, ed=ed)
             try:
                 ed.proc.wait(60)
             except subprocess.TimeoutExpired:
                 ed.stop()
             ed = sb8lib.Ed('chk_cx2b')
             ed.sock.close()
-            code, out = run_py(p, 'check')
+            code, out = run_py(p, 'check', ed=ed)
             ed.stop()
         else:
             fresh()
             ed = sb8lib.Ed('chk_' + name)
             ed.wait_loaded()
             ed.sock.close()
-            code, out = run_py(prepared(name))
+            code, out = run_py(prepared(name), ed=ed)
             ed.stop()
         open(f'{W}/run/{name}.out', 'w', encoding='utf-8').write(out)
         s = summary(out)

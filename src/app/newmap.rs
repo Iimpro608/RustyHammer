@@ -50,7 +50,7 @@ pub const GROUNDS: [GroundPreset; 6] = [
     GroundPreset { key: "dirt", label: "Земля", material: "NATURE/BLENDDIRTDIRT001A", alpha: 0.0, rgb: [112, 86, 60] },
     GroundPreset { key: "mud", label: "Грязь", material: "NATURE/BLENDMUDMUD001A", alpha: 0.0, rgb: [78, 64, 48] },
     GroundPreset { key: "sand", label: "Песок", material: "NATURE/BLENDSANDSAND008A", alpha: 0.0, rgb: [176, 152, 108] },
-    GroundPreset { key: "rock", label: "Камень", material: "NATURE/BLENDROCKDIRT008A", alpha: 0.0, rgb: [110, 106, 98] },
+    GroundPreset { key: "rock", label: "Камень", material: "NATURE/BLENDROCKDIRT008C", alpha: 255.0, rgb: [110, 106, 98] },
     GroundPreset { key: "snow", label: "Снег", material: "NATURE/SNOWFLOOR001A", alpha: 0.0, rgb: [206, 210, 214] },
 ];
 

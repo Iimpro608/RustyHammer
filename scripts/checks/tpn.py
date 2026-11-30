@@ -58,9 +58,10 @@ def save(e):
 
 
 def blends(path):
-    """[(x, y, material, alpha)] of every ground vertex."""
+    """{(square corner, x, y): (x, y, material, alpha)} of every ground vertex; a square taken to a finer power
+    keeps its old vertices, so the keys of the file before a path are all there after it."""
     text = open(path, encoding='utf-8').read()
-    out = []
+    out = {}
     for m in re.finditer(r'\n(\t+)side\n\1\{\n(.*?)\n\1\}\n', text, re.S):
         s = m.group(2)
         if 'dispinfo' not in s:
@@ -72,7 +73,7 @@ def blends(path):
         for r in range(p.n):
             for c in range(p.n):
                 x, y, _ = p.pos[r][c]
-                out.append((round(x, 1), round(y, 1), mat, al[k] if k < len(al) else 0.0))
+                out[((p.x0, p.y0), round(x, 1), round(y, 1))] = (round(x, 1), round(y, 1), mat, al[k] if k < len(al) else 0.0)
                 k += 1
     return out
 
@@ -147,7 +148,7 @@ def run(ground):
               f'{ground}: one undo step «Тропа» when it changed something, none otherwise')
         rep = e.call(cmd='disp', op='path') or {}
         note = rep.get('note') or tt(e).get('note')
-        print(f'   {ground}: moved {rep.get("moved")}, painted {rep.get("painted")}')
+        print(f'   {ground}: moved {rep.get("moved")}, painted {rep.get("painted")}, squares made finer {rep.get("refined")}')
         e.inp({'move': [v[0] + 6, v[1] + 6]}, frames=3)
         e.settle(12)
         shot = e.shot('top')
@@ -158,8 +159,10 @@ def run(ground):
         # the laid curve passes through the points; distances to the polyline are close enough well inside/outside
         def d(x, y):
             return min(seg_dist((x, y), pts[i], pts[i + 1]) for i in range(len(pts) - 1))
-        inner = [(b, a) for b, a in zip(before, after) if d(b[0], b[1]) < WIDTH / 2 - 40 and -500 < b[0] < 500]
-        outer = [(b, a) for b, a in zip(before, after) if d(b[0], b[1]) > WIDTH / 2 + 120]
+        both = [(b, after[k]) for k, b in before.items() if k in after]
+        check(len(both) == len(before), f'{ground}: every vertex of the file before is still there ({len(both)} of {len(before)})')
+        inner = [(b, a) for b, a in both if d(b[0], b[1]) < WIDTH / 2 - 40 and -500 < b[0] < 500]
+        outer = [(b, a) for b, a in both if d(b[0], b[1]) > WIDTH / 2 + 120]
         pairs = {m.upper(): (x, y) for m, x, y in e.call(cmd='disp', op='palette')['pairs']}
 
         def look(mat, al):

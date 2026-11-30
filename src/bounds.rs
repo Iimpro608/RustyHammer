@@ -410,12 +410,29 @@ impl Edge {
             .iter()
             .map(|q| self.near(q[0], q[1]).and_then(|(c, x, y)| c.0.height_at(x, y, 1.0e6)).map(|h| ((h - top) * 10.0).round() / 10.0).unwrap_or(0.0))
             .collect();
-        if d.iter().all(|v| *v == 0.0) {
-            return Some(flat);
+        // the blend carries on too: grass stays grass past the old edge
+        let a: Vec<f64> = p.pos.iter().map(|q| self.near(q[0], q[1]).map(|(c, x, y)| nearest_alpha(&c.0, x, y)).unwrap_or(0.0)).collect();
+        let out = if d.iter().all(|v| *v == 0.0) {
+            flat
+        } else {
+            let rows: Vec<Vec<f64>> = d.chunks(p.n).map(|r| r.to_vec()).collect();
+            crate::disp_make::with_disp_rows(text, 0, self.power, Some(&rows)).ok()?
+        };
+        if a.iter().all(|v| *v == 0.0) {
+            return Some(out);
         }
-        let rows: Vec<Vec<f64>> = d.chunks(p.n).map(|r| r.to_vec()).collect();
-        crate::disp_make::with_disp_rows(text, 0, self.power, Some(&rows)).ok()
+        let rows: Vec<Vec<f64>> = a.chunks(p.n).map(|r| r.to_vec()).collect();
+        Some(crate::disp_make::set_alpha_rows(&out, &rows))
     }
+}
+
+/// Alpha of the patch vertex nearest to (x, y) in plan.
+fn nearest_alpha(p: &crate::terrain::Patch, x: f64, y: f64) -> f64 {
+    p.pos
+        .iter()
+        .zip(&p.alpha)
+        .min_by(|(a, _), (b, _)| ((a[0] - x).powi(2) + (a[1] - y).powi(2)).total_cmp(&((b[0] - x).powi(2) + (b[1] - y).powi(2))))
+        .map_or(0.0, |(_, a)| *a)
 }
 
 #[derive(Resource, Default)]

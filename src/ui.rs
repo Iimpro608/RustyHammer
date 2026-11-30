@@ -204,6 +204,8 @@ pub struct UiState {
     pub block_shape: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
+    /// What the brush card showed this frame, for the `ui` command.
+    pub brush_card: Option<serde_json::Value>,
     /// «Блок» has looked at the camera since it was picked (and tipped a flat one down).
     block_seen: bool,
     /// The block was started on a brush: its far corner is found on the start's level, through whatever
@@ -317,6 +319,7 @@ impl UiState {
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
             block_seen: false,
+            brush_card: None,
             block_level: false,
             block_box: None,
             block_stuck: [false; 4],
@@ -3044,6 +3047,7 @@ fn ui_system(
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
         // built apart: one json! of the whole report runs past the macro recursion limit
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
+        let brush_card = u.brush_card.take();
         actions.ui_report = serde_json::json!({
             "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
@@ -3091,6 +3095,7 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
+        actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});

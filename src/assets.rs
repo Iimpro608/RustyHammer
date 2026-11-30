@@ -50,7 +50,13 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
         xf1b: Vec4::new(m.xf1[3], m.xf1[4], m.xf1[5], 0.0),
         xf2a: Vec4::new(m.xf2[0], m.xf2[1], m.xf2[2], 0.0),
         xf2b: Vec4::new(m.xf2[3], m.xf2[4], m.xf2[5], 0.0),
-        flags: Vec4::new(cutoff, if textured { 1.0 } else { 0.0 }, if two { 1.0 } else { 0.0 }, if m.unlit { 1.0 } else { 0.0 }),
+        // z: 1 blends the second texture by vertex alpha, 2 multiplies by it
+        flags: Vec4::new(cutoff, if textured { 1.0 } else { 0.0 }, if two { if m.multiply2 { 2.0 } else { 1.0 } } else { 0.0 }, match (m.unlit, m.nofog) {
+            (true, true) => 2.0,
+            (true, false) => 1.0,
+            (false, true) => -1.0,
+            (false, false) => 0.0,
+        }),
     };
     (p, mode)
 }
@@ -80,7 +86,7 @@ impl Lib {
             loose_tex: HashSet::new(),
             loose_mats: HashSet::new(),
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false };
         let h = lib.make_mat(&missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib

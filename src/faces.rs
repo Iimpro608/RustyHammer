@@ -96,6 +96,12 @@ pub struct FaceReq {
     pub stroke: Option<u64>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// nudge: the scale is multiplied by this (2 — the texture twice as large on the face).
+    #[serde(default)]
+    pub grow: Option<f64>,
+    /// nudge: a shift in parts of the texture's own width and height, so it means the same on every face.
+    #[serde(default)]
+    pub frac: Option<[f64; 2]>,
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -197,7 +203,7 @@ fn span(poly: &[V3], axis: V3) -> (f64, f64) {
 enum Edit {
     Material(String),
     Set { shift: [Option<f64>; 2], scale: [Option<f64>; 2], rot: Option<f64> },
-    Nudge { shift: [f64; 2], scale: [f64; 2], rot: f64 },
+    Nudge { shift: [f64; 2], frac: [f64; 2], scale: [f64; 2], rot: f64, grow: f64 },
     Fit,
     Align(bool),
     Justify(Option<char>, Option<char>),
@@ -245,10 +251,13 @@ fn apply_edit(e: &Edit, m: &Mapping, poly: &[V3], n: V3, size: (u32, u32)) -> Ve
                 turn_to(&mut m, *r);
             }
         }
-        Edit::Nudge { shift, scale, rot } => {
+        Edit::Nudge { shift, frac, scale, rot, grow } => {
+            let tex = [size.0.max(1) as f64, size.1.max(1) as f64];
             for k in 0..2 {
-                m.shift[k] += shift[k];
-                let s = m.scale[k] + scale[k];
+                let x = m.shift[k] + shift[k] + frac[k] * tex[k];
+                let s = if k == 0 { size.0 } else { size.1 };
+                m.shift[k] = if s > 1 { wrap(x, s) } else { x };
+                let s = (m.scale[k] + scale[k]) * grow;
                 if s.abs() > 1e-4 {
                     m.scale[k] = s;
                 }
@@ -375,6 +384,11 @@ fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bo
     Ok(json!({"faces": n}))
 }
 
+/// With no face picked, a texture change goes to every side of the selected brushes.
+fn no_faces(world: &World) -> bool {
+    world.resource::<FaceSel>().faces.is_empty()
+}
+
 pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
     if !world.contains_resource::<Brushes>() {
         return Err("the map is not loaded".into());
@@ -389,6 +403,7 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             _ => None,
         }
     };
+    let whole = no_faces(world);
     match r.op.as_str() {
         "select" => {
             let f = target(world, &r);
@@ -442,7 +457,6 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             if !brushes::ensure_material(world, &name) {
                 return Err(format!("no material {name}"));
             }
-            let whole = world.resource::<FaceSel>().faces.is_empty();
             let res = edit(world, "Материал", &Edit::Material(name.clone()), None, whole)?;
             world.resource_mut::<FaceUi>().remember(&name);
             Ok(res)
@@ -451,24 +465,24 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
         "nudge" => edit(
             world,
             "Текстура грани",
-            &Edit::Nudge { shift: [r.shift_u.unwrap_or(0.0), r.shift_v.unwrap_or(0.0)], scale: [r.scale_u.unwrap_or(0.0), r.scale_v.unwrap_or(0.0)], rot: r.rot.unwrap_or(0.0) },
+            &Edit::Nudge { shift: [r.shift_u.unwrap_or(0.0), r.shift_v.unwrap_or(0.0)], frac: r.frac.unwrap_or([0.0; 2]), scale: [r.scale_u.unwrap_or(0.0), r.scale_v.unwrap_or(0.0)], rot: r.rot.unwrap_or(0.0), grow: r.grow.filter(|g| g.is_finite() && *g > 1e-3).unwrap_or(1.0) },
             r.stroke,
-            false,
+            whole,
         ),
-        "fit" => edit(world, "По размеру грани", &Edit::Fit, None, false),
+        "fit" => edit(world, "По размеру грани", &Edit::Fit, None, whole),
         "align" => {
             let face = match r.mode.as_deref() {
                 Some("face") => true,
                 Some("world") | None => false,
                 Some(o) => return Err(format!("align mode {o}: world or face")),
             };
-            edit(world, if face { "По грани" } else { "По миру" }, &Edit::Align(face), None, false)
+            edit(world, if face { "По грани" } else { "По миру" }, &Edit::Align(face), None, whole)
         }
         "justify" => {
             let c = |s: &Option<String>| s.as_deref().and_then(|x| x.chars().next());
-            edit(world, "Выравнивание текстуры", &Edit::Justify(c(&r.h), c(&r.v)), None, false)
+            edit(world, "Выравнивание текстуры", &Edit::Justify(c(&r.h), c(&r.v)), None, whole)
         }
-        "reset" => edit(world, "Сброс текстуры", &Edit::Reset, None, false),
+        "reset" => edit(world, "Сброс текстуры", &Edit::Reset, None, whole),
         "info" => Ok(info(world)),
         other => Err(format!("unknown face op {other}")),
     }
@@ -701,7 +715,7 @@ impl FaceUi {
     }
 }
 
-fn swatch(ui: &mut egui::Ui, tex: Option<egui::TextureId>, side: f32) -> egui::Response {
+pub(crate) fn swatch(ui: &mut egui::Ui, tex: Option<egui::TextureId>, side: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
     match tex {
         Some(t) => {
@@ -742,7 +756,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
     if v.count == 0 {
         ui.label(theme::dim("Щёлкните по грани постройки или стены. Shift — добавить ещё, Alt — взять вид щёлкнутой грани."));
         if v.brushes > 0 {
-            ui.label(theme::dim(format!("Пока грани не выбраны, «Сменить…» красит все стороны выбранных брашей ({}).", v.brushes)));
+            ui.label(theme::dim(format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных брашей ({}).", v.brushes)));
         }
         ui.add_space(6.0);
     } else {
@@ -781,39 +795,11 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
         });
     });
     crate::disp_make::card(ui, actions);
-    let Some(m) = v.map.clone() else { return };
+    if v.map.is_none() && v.brushes == 0 {
+        return;
+    }
     ui.add_space(8.0);
     let mut out: Vec<FaceReq> = Vec::new();
-    egui::Grid::new("face_map").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-        if let Some((x, s)) = num(ui, f, "Сдвиг U", "shift_u", m.shift[0], 1.0, "") {
-            out.push(FaceReq { op: "set".into(), shift_u: Some(x), stroke: s, ..default() });
-        }
-        if let Some((x, s)) = num(ui, f, "V", "shift_v", m.shift[1], 1.0, "") {
-            out.push(FaceReq { op: "set".into(), shift_v: Some(x), stroke: s, ..default() });
-        }
-        ui.end_row();
-        if let Some((x, s)) = num(ui, f, "Масштаб U", "scale_u", m.scale[0], 0.005, "") {
-            out.push(FaceReq { op: "set".into(), scale_u: Some(x), stroke: s, ..default() });
-        }
-        if let Some((x, s)) = num(ui, f, "V", "scale_v", m.scale[1], 0.005, "") {
-            out.push(FaceReq { op: "set".into(), scale_v: Some(x), stroke: s, ..default() });
-        }
-        ui.end_row();
-        if let Some((x, s)) = num(ui, f, "Поворот", "rot", m.rot, 0.5, "°") {
-            out.push(FaceReq { op: "set".into(), rot: Some(x), stroke: s, ..default() });
-        }
-        ui.horizontal(|ui| {
-            for (t, d) in [("−15°", -15.0), ("+15°", 15.0)] {
-                let b = ui.small_button(t);
-                theme::mark(ui.ctx(), format!("face:rot{t}"), b.rect);
-                if b.clicked() {
-                    out.push(FaceReq { op: "nudge".into(), rot: Some(d), ..default() });
-                }
-            }
-        });
-        ui.end_row();
-    });
-    ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         for (icon, label, tip, r) in [
             (Icon::Fit, "По размеру", "Текстура ровно один раз на грань", req("fit")),
@@ -843,6 +829,60 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
             }
         }
     });
+    // the same without numbers: a step is an eighth of the texture, so a pattern lines up again after eight
+    ui.add_space(6.0);
+    ui.label(theme::dim("Подвинуть, повернуть, увеличить"));
+    ui.horizontal_wrapped(|ui| {
+        for (label, mark, tip, r) in [
+            ("Левее", "nudge_l", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.125, 0.0]), ..req("nudge") }),
+            ("Правее", "nudge_r", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([-0.125, 0.0]), ..req("nudge") }),
+            ("Выше", "nudge_u", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.0, 0.125]), ..req("nudge") }),
+            ("Ниже", "nudge_d", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.0, -0.125]), ..req("nudge") }),
+            ("⟲ 90°", "rot_l90", "Повернуть на четверть оборота", FaceReq { rot: Some(90.0), ..req("nudge") }),
+            ("⟳ 90°", "rot_r90", "Повернуть на четверть оборота", FaceReq { rot: Some(-90.0), ..req("nudge") }),
+            ("Крупнее", "grow", "Рисунок вдвое крупнее", FaceReq { grow: Some(2.0), ..req("nudge") }),
+            ("Мельче", "shrink", "Рисунок вдвое мельче", FaceReq { grow: Some(0.5), ..req("nudge") }),
+        ] {
+            let b = ui.button(label).on_hover_text(tip);
+            theme::mark(ui.ctx(), format!("face:{mark}"), b.rect);
+            if b.clicked() {
+                out.push(r);
+            }
+        }
+    });
+    if let Some(m) = v.map.clone() {
+        ui.add_space(8.0);
+        ui.label(theme::dim("Точно, числами"));
+        egui::Grid::new("face_map").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+            if let Some((x, s)) = num(ui, f, "Сдвиг U", "shift_u", m.shift[0], 1.0, "") {
+                out.push(FaceReq { op: "set".into(), shift_u: Some(x), stroke: s, ..default() });
+            }
+            if let Some((x, s)) = num(ui, f, "V", "shift_v", m.shift[1], 1.0, "") {
+                out.push(FaceReq { op: "set".into(), shift_v: Some(x), stroke: s, ..default() });
+            }
+            ui.end_row();
+            if let Some((x, s)) = num(ui, f, "Масштаб U", "scale_u", m.scale[0], 0.005, "") {
+                out.push(FaceReq { op: "set".into(), scale_u: Some(x), stroke: s, ..default() });
+            }
+            if let Some((x, s)) = num(ui, f, "V", "scale_v", m.scale[1], 0.005, "") {
+                out.push(FaceReq { op: "set".into(), scale_v: Some(x), stroke: s, ..default() });
+            }
+            ui.end_row();
+            if let Some((x, s)) = num(ui, f, "Поворот", "rot", m.rot, 0.5, "°") {
+                out.push(FaceReq { op: "set".into(), rot: Some(x), stroke: s, ..default() });
+            }
+            ui.horizontal(|ui| {
+                for (t, d) in [("−15°", -15.0), ("+15°", 15.0)] {
+                    let b = ui.small_button(t);
+                    theme::mark(ui.ctx(), format!("face:rot{t}"), b.rect);
+                    if b.clicked() {
+                        out.push(FaceReq { op: "nudge".into(), rot: Some(d), ..default() });
+                    }
+                }
+            });
+            ui.end_row();
+        });
+    }
     for r in out {
         actions.push(Action::Face(r));
     }

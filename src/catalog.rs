@@ -128,6 +128,10 @@ pub struct Catalog {
     pub first_build: bool,
     /// Models of the project's own resources folder, kept apart from the export.
     own: Vec<Item>,
+    /// Exported models the current content has no file for.
+    no_file: Vec<Item>,
+    /// Goes up each time the export is read, so the missing-file pass runs again.
+    pub loads: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -286,6 +290,8 @@ impl Catalog {
             tag_state: TagState::Idle,
             rev: 0,
             own: Vec::new(),
+            no_file: Vec::new(),
+            loads: 0,
         };
         if let Ok(t) = std::fs::read_to_string(prefs_file()) {
             if let Ok(p) = serde_json::from_str::<Prefs>(&t) {
@@ -347,10 +353,31 @@ impl Catalog {
             }
         }
         self.items = items;
+        self.no_file.clear();
+        self.loads += 1;
         self.merge_own();
         self.cats = f.cats;
         self.bans = f.bans;
         Ok(())
+    }
+
+    /// Models the export lists but the mounted content does not have: no tile for them, placing one gives a magenta
+    /// box. Ones already on the map stay, the missing-files report names them.
+    /// Kept aside, not thrown away: another project may mount the content that has them.
+    pub fn drop_missing(&mut self, vfs: &crate::vfs::Vfs) -> usize {
+        let back = std::mem::take(&mut self.no_file);
+        let had = !back.is_empty();
+        self.items.extend(back);
+        let (keep, gone): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.items).into_iter().partition(|i| i.on_map || i.pack == OWN_PACK || vfs.exists(&i.path));
+        self.items = keep;
+        self.no_file = gone;
+        let n = self.no_file.len();
+        if n > 0 || had {
+            self.index = self.items.iter().enumerate().map(|(k, i)| (i.path.clone(), k)).collect();
+            self.rev += 1;
+            crate::wlog!("каталог: без файла модели — {n}, скрыты");
+        }
+        n
     }
 
     fn merge_own(&mut self) {

@@ -129,6 +129,21 @@ fn current() -> Option<Hit> {
     LAST.lock().unwrap().as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 0.25).map(|(h, _)| h.clone())
 }
 
+/// Boxes where the things of an Alt-copy drag stand: they stay there, the copies go where the drag ends.
+static STAY: Mutex<Option<(Vec<(Vec3, Vec3)>, std::time::Instant)>> = Mutex::new(None);
+
+pub fn set_stay(boxes: Vec<(Vec3, Vec3)>) {
+    *STAY.lock().unwrap() = Some((boxes, std::time::Instant::now()));
+}
+
+fn stay() -> Vec<(Vec3, Vec3)> {
+    STAY.lock().unwrap().as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 0.25).map(|(b, _)| b.clone()).unwrap_or_default()
+}
+
+pub fn stay_json() -> serde_json::Value {
+    serde_json::json!(stay().len())
+}
+
 pub fn last_json() -> serde_json::Value {
     match current().as_ref() {
         Some(h) => {
@@ -332,6 +347,9 @@ fn row_handles(
 
 /// The landing box, and each seam as an upright frame over the face where the pieces meet.
 fn draw(mut g: Gizmos<KitLines>) {
+    for (lo, hi) in stay() {
+        g.cube(Transform::from_translation((lo + hi) * 0.5).with_scale(hi - lo), Color::srgba(0.85, 0.88, 0.95, 0.7));
+    }
     if let Some((boxes, at)) = ROW.lock().unwrap().clone() {
         if at.elapsed().as_secs_f32() < 0.25 {
             for (lo, hi) in boxes {

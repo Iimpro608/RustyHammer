@@ -17,12 +17,13 @@ class Lesson:
         return (self.e.ui() or {}).get('rects') or {}
 
     def wait_mark(self, name, tries=60, frames=6):
-        for _ in range(tries):
+        # by the clock: at a high frame rate a frame count is gone before the panel has drawn
+        end = time.time() + max(2.0, tries * 0.1)
+        while True:
             r = self.rects().get(name)
-            if r:
+            if r or time.time() > end:
                 return r
-            self.e.settle(frames)
-        return None
+            time.sleep(0.1)
 
     def click(self, name, frames=8):
         r = self.wait_mark(name, tries=20, frames=4)
@@ -55,8 +56,8 @@ class Lesson:
 
     def view(self):
         u = self.e.ui()
-        z = u.get('zoom') or 1
-        return [x * z for x in u['view_rect']]
+        # already in window pixels
+        return list(u['view_rect'])
 
     def px(self, p):
         """Window point of a world point for the camera set at the start."""

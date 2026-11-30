@@ -51,9 +51,9 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             let on = u.foliage.preset == Some(p.key);
             let empty = p.models.is_empty();
             let tip = if empty {
-                format!("{}\nНа этой карте таких моделей пока нет", p.hint)
+                format!("{}\nПодходящих моделей не нашлось — причина под плитками", p.hint)
             } else {
-                format!("{}\n{}", p.hint, p.models.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))
+                format!("{}\nМодели {}: {}", p.hint, p.from, p.models.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))
             };
             let r = ui.add_enabled(!empty, set_tile(p.label, on)).on_hover_text(&tip).on_disabled_hover_text(&tip);
             theme::mark(ui.ctx(), format!("foliage:preset:{}", p.key), r.rect);
@@ -94,6 +94,29 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             }
         }
     });
+    if let Some(p) = presets.iter().find(|p| u.foliage.preset == Some(p.key) && !p.models.is_empty()) {
+        ui.label(theme::faint(&format!("«{}»: модели {}", p.label, p.from)));
+    }
+    // a grey tile says why and offers the catalogue, where any model can go into the brush with a click
+    for p in presets.iter().filter(|p| p.models.is_empty()) {
+        let why = match cat.as_ref() {
+            Some(c) if !c.ready() => "каталог моделей ещё собирается, набор заполнится сам",
+            _ => "подходящих моделей нет ни на карте, ни в каталоге, ни среди стандартных моделей игры",
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(format!("«{}»: {why}.", p.label)).size(12.0).color(theme::WARN));
+            let r = ui.small_button("Выбрать в каталоге");
+            theme::mark(ui.ctx(), format!("foliage:find:{}", p.key), r.rect);
+            if r.clicked() {
+                u.browser.source = super::browser::Source::Catalog;
+                u.browser.search.clear();
+                u.browser.quick.clear();
+                u.browser.filter.on.clear();
+                u.browser.filter.on.insert(p.kind.to_string());
+                u.browser.focus_search = true;
+            }
+        });
+    }
     if let Some(mut name) = u.foliage_kit_name.take() {
         let mut keep = true;
         ui.horizontal(|ui| {

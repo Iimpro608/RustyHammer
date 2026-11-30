@@ -142,3 +142,12 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 
 - Foreign maps: func_instance contents, info_overlay and infodecal are outlines with names only (not real geometry); Hammer groups select brush by brush, cordons are not shown. A file without a `world` block is refused as before, nothing is written.
 - The limits window reads the last build of the working copy (rp_wf_edit) even on a plain map; plain maps' own BSP is not read there yet.
+
+## Foreign-map walk (task 3), stopped mid-way 2026-11-30
+
+- Done: a794213 (build dialog refusal/log/Esc/wording/first estimate; start screen layout), handed to wf-merge.
+- New: scripts/checks/newmap_walk.py: drag .vmf in, look around, click+carry a prop, sculpt on a displacement, Ctrl+S, diff blocks, reopen, draft build. Maps: ttt_traitorcheck (game sample), gm_wildwest2_mines_d, rp_ruined_forest_temple_d (decompiled), sandbox copies in sbnew/walk.
+- traitorcheck: passes (open 2 s, only the moved door changed, draft 4 s).
+- Found and fixed (src/main.rs, compiled, not yet re-walked): a foreign map without info_player_start opened at the first Widows Field place (2200,-11846), an empty grey view. Places now apply only to the working copy; other maps get an overview of all brushes (`overview`).
+- Next: run `python -I -X utf8 scripts/checks/newmap_walk.py 1.0` (all three maps), look at the shots (opened view of each map), report the findings list to team-lead, send others to owners. Notice «Неизвестное, сохранено как есть» (cordon) shows on the TTT map; judge whether it is too scary.
+- Disk rule: delete the sandbox when a check passes.

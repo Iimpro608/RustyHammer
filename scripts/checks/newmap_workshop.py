@@ -2,10 +2,13 @@
 around and a short flight (frame rate), one prop and one block clicked and carried by the handle, a sculpt stroke
 on a displacement, Ctrl+S, the saved file compared block by block with the original (only the touched blocks may
 differ), the map opened again, «Собрать» → «Черновик». One JSON line per map goes to <W>/ws/results.jsonl.
+Also asserted: «Текст сущностей» is never red (its true limit is unknown), the status reads «без изменений» right
+after opening, overlay and decal names are written only near the camera or the cursor, a sculpt press just off the
+ground says why by the cursor and still sculpts once dragged onto it, a failed draft says in words what happened.
 Usage: newmap_workshop.py <scale> <map.vmf> ...
        newmap_workshop.py <scale> --plain <map.vmf> ...  (open and build the untouched map)
        newmap_workshop.py <scale> --drop <file>    (what the editor says when a .bsp / .gma is dragged in)"""
-import difflib, json, math, os, re, shutil, sys, time
+import json, math, os, re, shutil, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import *  # noqa: F401,F403
@@ -23,12 +26,17 @@ def until(f, timeout, step=0.3):
 
 
 def centre(e):
-    # view_rect is in UI points; the pointer report tells how they map to input pixels
+    """Where the camera looks: the middle of the window, not of the 3D view's free rectangle (the camera renders the
+    whole window and the panels lie over it), in input pixels."""
     e.inp({'move': [400, 300]}, frames=4)
     u = e.ui()
     k = 400 / u['pointer'][0] if u.get('pointer') else 1.0
     r = u['view_rect']
-    return [(r[0] + r[2]) / 2 * k, (r[1] + r[3]) / 2 * k]
+    ws = (e.call(cmd='perf').get('window') or {}).get('size') or [1600, 900]
+    c = [ws[0] / 2, ws[1] / 2]
+    if not (r[0] * k < c[0] < r[2] * k and r[1] * k < c[1] < r[3] * k):
+        raise RuntimeError(f'the camera axis {c} is not inside the 3D view {r} x{k}')
+    return c
 
 
 def save(e):
@@ -98,6 +106,7 @@ scale = float(sys.argv[1])
 args = sys.argv[2:]
 # --plain: open, then build the untouched map (is a failure the map's own or ours?)
 PLAIN = '--plain' in args
+# the editor under test: WS_EXE, else the published build
 args = [a for a in args if a != '--plain']
 
 
@@ -198,6 +207,17 @@ def walk(src):
         R['brushes'] = e.call(cmd='brush', op='info').get('brushes')
         R['unsaved_after_open'] = st.get('unsaved')
         R['notice'] = e.call(cmd='foreign').get('items')
+        saved = e.call(cmd='app', op='state').get('saved')
+        R['saved_after_open'] = saved
+        if saved:
+            find(f'right after opening the map reads «сохранено {saved}»')
+        lim = e.call(cmd='limits', refresh=True)
+        ent = next((r for r in lim.get('rows') or lim.get('limits') or [] if r.get('id') == 'entdata'), None)
+        R['entdata'] = ent and {k: ent.get(k) for k in ('estimate', 'last_build', 'limit', 'proven_up_to', 'level')}
+        if not ent:
+            find('no «Текст сущностей» row in the limits')
+        elif ent.get('level') == 'over':
+            find(f'«Текст сущностей» shows as over the limit: {R["entdata"]}')
         R['camera0'] = st.get('camera')
         R['shot_opened'] = e.shot('opened')
         if st.get('unsaved'):
@@ -216,6 +236,10 @@ def walk(src):
             R['build'] = {'job': job}
             e.settle(10)
             R['shot_built'] = e.shot('plain_built')
+            ru = ((job or {}).get('error') or {}).get('ru') or ''
+            R['build_said'] = ru
+            if job and job.get('exit') != 0 and (not ru or 'подробности в журнале' in ru):
+                find(f'the failed build is not explained in words: {ru!r}')
             return R
         c = centre(e)
         # look around and fly: right button held, W for 3 s, frame rate read meanwhile
@@ -225,6 +249,9 @@ def walk(src):
         e.inp({'key_up': 'W'}, {'release': 'right'}, frames=6)
         R['fps_fly'] = [min(f), round(sum(f) / len(f)), max(f)] if f else None
         R['shot_look'] = e.shot('look')
+        R['outlines_drawn'] = e.call(cmd='foreign').get('drawn')
+        if (R['outlines_drawn'] or {}).get('names', 0) > 12:
+            find(f'{R["outlines_drawn"]["names"]} overlay and decal names over the view')
         R['perf'] = {k: v for k, v in (e.call(cmd='perf') or {}).items() if k in ('fps', 'frame_ms', 'p95_ms', 'max_ms', 'window')}
 
         # one prop: click it from up close, carry it by its handle
@@ -267,15 +294,21 @@ def walk(src):
         cand = small_blocks(e, plain)
         R['plain_solids'] = [len(plain), len(cand)]
         block = None
+        def small(bi):
+            b = bi.get('bounds')
+            return bool(bi.get('selected')) and b and b[0] and all(b[1][k] - b[0][k] <= 256 for k in range(3))
+
         for sid, mid, size in cand:
             for yaw in (45, 225):
                 aim(e, mid, max(size) * 1.6 + 64, 30, yaw)
                 e.click_at(*c, frames=8)
                 bi = e.call(cmd='brush', op='info')
-                if bi.get('selected'):
+                # what the click takes is what is in front: a decompiled block is often under a roof or a detail
+                # slab, and then that one is the newcomer's pick; only a piece small enough not to open the map counts
+                if small(bi):
                     break
                 e.key('Escape', frames=3)
-            if not bi.get('selected'):
+            if not small(bi):
                 continue
             ids = [str(i) for i in bi.get('ids') or []]
             h = e.ui().get('handles') or {}
@@ -331,11 +364,24 @@ def walk(src):
             if at is None:
                 find('the sculpt brush finds no ground over a displacement')
             else:
-                e.call(cmd='input', steps=[{'move': [c[0] - 30, c[1]]}, {'wait': 2}, {'press': 'left'},
-                                           {'drag': {'to': [c[0] + 30, c[1]], 'frames': 30}}, {'wait': 4}, {'release': 'left'}])
+                # a press just off the ground, then onto it: the stroke must begin there, and the press be explained
+                off = None
+                for dx in (-30, -60, -120, -200, -320, 30, 60, 120, 200, 320):
+                    e.inp({'move': [c[0] + dx, c[1]]}, frames=4)
+                    if (e.ui().get('terrain_tool') or {}).get('at') is None:
+                        off = dx
+                        break
+                start = [c[0] + off, c[1]] if off is not None else [c[0] - 30, c[1]]
+                e.call(cmd='input', steps=[{'move': start}, {'wait': 2}, {'press': 'left'}, {'wait': 6}])
+                said = until(lambda: e.rect('terrain:wheel_said'), 3) if off is not None else None
+                if off is not None:
+                    R['shot_sculpt_off'] = e.shot('sculpt_off')
+                e.call(cmd='input', steps=[{'drag': {'to': [c[0] + 30, c[1]], 'frames': 30}}, {'wait': 4}, {'release': 'left'}])
                 e.settle(10)
                 undo1 = e.call(cmd='status')['undo']
-                R['sculpt'] = {'at': at, 'undo_steps': undo1 - undo0}
+                R['sculpt'] = {'at': at, 'undo_steps': undo1 - undo0, 'pressed_off_ground': off, 'said_by_cursor': bool(said)}
+                if off is not None and not said:
+                    find('a sculpt press off the ground says nothing by the cursor')
                 R['shot_sculpt'] = e.shot('sculpt')
                 if undo1 != undo0 + 1:
                     find(f'the sculpt stroke made {undo1 - undo0} undo steps')
@@ -417,6 +463,10 @@ def walk(src):
                 R['build'] = {'s': round(time.time() - t0), 'job': job}
                 if not job or job.get('exit') != 0:
                     find(f'draft failed: {job and job.get("error")}')
+                    ru = ((job or {}).get('error') or {}).get('ru') or ''
+                    if not ru or 'подробности в журнале' in ru:
+                        find(f'the failed draft is not explained in words: {ru!r}')
+                R['build_notes'] = (job or {}).get('notes')
                 e.settle(10)
                 R['shot_built'] = e.shot('built')
         R['ui_texts'] = [t for t in (e.ui().get('texts') or [])][:40] if isinstance(e.ui().get('texts'), list) else None
@@ -448,7 +498,11 @@ def drop(src):
 
 
 pub = open(PUB + '/current.txt').read().strip()
-install_copy(f'{PUB}/{pub}/rusty-hammer.exe')
+if os.environ.get('WS_EXE'):
+    pub = 'WS_EXE ' + os.environ['WS_EXE']
+    install_copy(os.environ['WS_EXE'])
+else:
+    install_copy(f'{PUB}/{pub}/rusty-hammer.exe')
 os.makedirs(WS, exist_ok=True)
 out = open(f'{WS}/results.jsonl', 'a', encoding='utf-8')
 if args and args[0] == '--drop':

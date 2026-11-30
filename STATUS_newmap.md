@@ -181,3 +181,19 @@ Not verified: clicking props on rp_downtown_v2 (0/8) and blocks on dm1_suburbs (
 - Found and fixed (src/main.rs, compiled, not yet re-walked): a foreign map without info_player_start opened at the first Widows Field place (2200,-11846), an empty grey view. Places now apply only to the working copy; other maps get an overview of all brushes (`overview`).
 - Next: run `python -I -X utf8 scripts/checks/newmap_walk.py 1.0` (all three maps), look at the shots (opened view of each map), report the findings list to team-lead, send others to owners. Notice «Неизвестное, сохранено как есть» (cordon) shows on the TTT map; judge whether it is too scary.
 - Disk rule: delete the sandbox when a check passes.
+
+## Workshop maps, fixes (2026-12-01)
+
+Only the general problems the pass showed, the ones that also hurt a person's own map.
+
+- «Текст сущностей» in «Лимиты движка» is no longer red past 384 КБ: that figure is from old Source, bspfile.h of the 2013 SDK has no such limit, vbsp++ writes more and Garry's Mod plays 2 МБ (rp_southside). The row has no limit, «проверено до 2 МБ», yellow beyond, never in the headline.
+- A failed build says in words what vbsp said (`plainbuild::SAID`: too many brushes in one leaf, a model that must be dynamic, a missing model, bad planes and sides, MAX_MAP_* overflows, out of memory, a file that does not open), the name of the brush or model when the line has one; lines it does not know are quoted, not hidden behind «подробности в журнале». Known lines of a build that went through show as yellow notes in the build window.
+- Sculpting: a press just off the ground used to start nothing even when dragged onto it (seen in gm_fork's 3D sky room from 700 units, where the patch is small on screen). The press now arms the brush, the stroke begins as soon as the brush is on the ground, and while it is not the cursor says why («Здесь нет земли…» / «Земля здесь закрыта блоком…»).
+- Clicks on props and blocks: not an editor fault. The check clicked the middle of the free view, the camera looks at the middle of the window (136 px apart at 1600×900); on dm1 the small blocks lie under a func_detail roof, which a click rightly picks. The check now clicks the window middle and accepts any small block it picks.
+- Overlay and decal names: written only within 700 units or under the cursor (90 px), at most 12; the rest are dots. `foreign` reports `drawn.dots`.
+- A map just opened reads «без изменений», not «сохранено только что» (the file's own time is not a save).
+- A prop carried off a roof edge still lands on what is below (the drag is «по земле», and things hanging in the air are the worse surprise), but a drop of more than 96 units is said in the status line with the height and «Вернуть — Ctrl+Z».
+- .bsp / .gma refusal texts say what to do: open the .vmf, or decompile the .bsp with BSPSource (third-party, close to the author's source, not it).
+- Mounting a map's own packed content (item 1 of the list) is parked on branch `newmap-mapcontent` (0eab8a6): compiles, never run on maps, not merged.
+
+Dark night maps and fog (not done): «Как в игре» should apply the map's tonemap (env_tonemap_controller / auto exposure) instead of a fixed exposure, so a moon-lit map reads as in the game; and fog in the editor view should start no nearer than the camera's working distance, or be switched off while editing with a toggle «Туман как в игре», since gm_fork's fog_end of a few hundred units whitens everything from 700.

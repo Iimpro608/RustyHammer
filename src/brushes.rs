@@ -303,8 +303,8 @@ pub struct BrushReq {
     pub class: Option<String>,
 }
 
-/// Material of a new block when none is given.
-pub const BOX_MATERIAL: &str = "DEV/DEV_MEASUREGENERIC01B";
+/// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
+pub const BOX_MATERIAL: &str = "STONE/STONEWALL006A";
 /// Smallest side of a new block, Source units: thinner blocks make vbsp drop faces.
 pub const BOX_MIN: f64 = 1.0;
 type SolidChange = (u64, Option<String>, SolidOwner);
@@ -1769,6 +1769,40 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["walls"] = json!(all);
             Ok(with_release(v, parts))
         }
+        "merge" => {
+            let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            if ids.len() < 2 {
+                return Err("Слить: выберите два браша или больше (Shift+щелчок)".into());
+            }
+            let (texts, owners) = {
+                let ed = world.resource::<Editor>();
+                let mut texts = Vec::new();
+                let mut owners: Vec<SolidOwner> = Vec::new();
+                // each drawn block is a func_detail of its own: entities with the same keys count as one
+                let keys = |o: &SolidOwner| ed.doc.owner_kv(o).map(|kv| kv.into_iter().filter(|(k, _)| k != "id").collect::<Vec<_>>());
+                for id in &ids {
+                    let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { return Err(format!("{id}: no such brush")) };
+                    if owners.first().is_some_and(|x| x != o && keys(x) != keys(o)) {
+                        return Err("Не слито: браши разного вида (мир, func_detail…) — сначала «В мир» или «В сущность» для всех".into());
+                    }
+                    owners.push(o.clone());
+                    texts.push(t.to_string());
+                }
+                (texts, owners)
+            };
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::reshape::merge(&texts, || ed.doc.alloc_id())
+            };
+            let out = out.map_err(|e| format!("Не слито: {}", e.text()))?;
+            let mut solids = vec![(ids[0], Some(out), owners[0].clone())];
+            solids.extend(ids[1..].iter().zip(&owners[1..]).map(|(id, o)| (*id, None, o.clone())));
+            let (kept, parts) = apply_hand_edit(world, "Слить браши", solids, &ids[..1])?;
+            select(world, kept.clone(), false, Some(kept[0]), None);
+            let mut v = info(world)?;
+            v["merged"] = json!(ids.len());
+            Ok(with_release(v, parts))
+        }
         "to_world" | "tie" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.is_empty() {
@@ -2313,10 +2347,14 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.add_space(6.0);
     theme::section(ui, "Действия");
     ui.horizontal_wrapped(|ui| {
-        if ui.button("⟲ 90°").on_hover_text("Повернуть на 90° влево").clicked() {
+        let b = ui.button("⟲ 90°").on_hover_text("Повернуть на 90° влево");
+        theme::mark(ui.ctx(), "brush:rot_l", b.rect);
+        if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(90.0), ..Default::default() }));
         }
-        if ui.button("⟳ 90°").on_hover_text("Повернуть на 90° вправо").clicked() {
+        let b = ui.button("⟳ 90°").on_hover_text("Повернуть на 90° вправо");
+        theme::mark(ui.ctx(), "brush:rot_r", b.rect);
+        if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(-90.0), ..Default::default() }));
         }
         if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
@@ -2370,6 +2408,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         });
     });
     ui.data_mut(|d| d.insert_temp(cid, class));
+    if v.count >= 2 {
+        let b = ui.button("Слить в один").on_hover_text("Браши, которые вместе дают ровный выпуклый объём, станут одним брашем");
+        theme::mark(ui.ctx(), "brush:merge", b.rect);
+        if b.clicked() {
+            actions.push(req("merge"));
+        }
+    }
     ui.add_space(6.0);
     theme::section(ui, "Своё имя");
     // the typed name belongs to this selection; another brush starts from its own name

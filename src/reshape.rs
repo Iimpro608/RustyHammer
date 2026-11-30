@@ -148,6 +148,77 @@ pub enum Refusal {
     Concave,
     Miss,
     Thin,
+    Apart,
+}
+
+/// Volume of a solid, cubic units.
+fn volume(text: &str) -> Option<f64> {
+    let solid = brushedit::parse(text)?;
+    let (faces, _) = brush::solid_faces(&solid);
+    let mut v = 0.0;
+    for f in &faces {
+        let p = &f.verts;
+        for i in 1..p.len().saturating_sub(1) {
+            v += dot(p[0], cross(p[i], p[i + 1]));
+        }
+    }
+    Some((v / 6.0).abs())
+}
+
+/// One solid in place of several that together fill exactly their convex hull: the hull's volume must be
+/// the sum of theirs, so a gap, a step or an overlap is refused. A side keeps the material and texture of
+/// a side of the parts on the same plane, else of the part's side facing most the same way. The first
+/// text gives the solid its id.
+pub fn merge(texts: &[String], mut fresh: impl FnMut() -> u64) -> Result<String, Refusal> {
+    if texts.len() < 2 || texts.iter().any(|t| brushedit::has_disp(t)) {
+        return Err(Refusal::NoBrush);
+    }
+    let mut pts: Vec<V3> = Vec::new();
+    let mut sides: Vec<(Vec<(String, String)>, Pl)> = Vec::new();
+    let mut sum = 0.0;
+    for t in texts {
+        let solid = brushedit::parse(t).ok_or(Refusal::NoBrush)?;
+        let (_, planes) = brush::solid_faces(&solid);
+        for (kv, pl) in brushedit::side_kvs(t).into_iter().zip(planes) {
+            if let Some(pl) = pl {
+                sides.push((kv, Pl { n: pl.n, d: pl.d }));
+            }
+        }
+        for c in corners(t) {
+            if !pts.iter().any(|p| near(*p, c)) {
+                pts.push(c);
+            }
+        }
+        sum += volume(t).ok_or(Refusal::NoBrush)?;
+    }
+    let planes = hull(&pts);
+    if planes.len() < 4 {
+        return Err(Refusal::Flat);
+    }
+    // corners where the parts meet are inside the hull or on its faces: only the hull's own corners stay
+    let pts: Vec<V3> = pts.into_iter().filter(|p| planes.iter().filter(|pl| (dot(pl.n, *p) - pl.d).abs() < EPS).count() >= 3).collect();
+    let mut out_sides: Vec<Vec<(String, String)>> = Vec::new();
+    for pl in &planes {
+        let [a, b, c] = plane_points(pl, &pts).ok_or(Refusal::Flat)?;
+        let plane = format!("({} {} {}) ({} {} {}) ({} {} {})", num(a[0]), num(a[1]), num(a[2]), num(b[0]), num(b[1]), num(b[2]), num(c[0]), num(c[1]), num(c[2]));
+        let same = sides.iter().find(|(_, o)| dot(o.n, pl.n) > 1.0 - 1e-9 && (o.d - pl.d).abs() < EPS);
+        let like = same.or_else(|| sides.iter().max_by(|x, y| dot(x.1.n, pl.n).total_cmp(&dot(y.1.n, pl.n))));
+        let mut kv = like.map(|s| s.0.clone()).ok_or(Refusal::NoBrush)?;
+        if let Some(id) = kv.iter_mut().find(|(k, _)| k == "id") {
+            id.1 = fresh().to_string();
+        }
+        match kv.iter_mut().find(|(k, _)| k == "plane") {
+            Some(p) => p.1 = plane,
+            None => kv.push(("plane".into(), plane)),
+        }
+        out_sides.push(kv);
+    }
+    let out = with_sides(&texts[0], &out_sides);
+    let whole = volume(&out).ok_or(Refusal::Flat)?;
+    if (whole - sum).abs() > 1.0_f64.max(sum * 1e-6) {
+        return Err(Refusal::Apart);
+    }
+    Ok(out)
 }
 
 impl Refusal {
@@ -159,6 +230,7 @@ impl Refusal {
             Refusal::Concave => "браш стал бы вогнутым: вершина ушла бы внутрь",
             Refusal::Miss => "линия не проходит через браш",
             Refusal::Thin => "стены такой толщины заполнят браш целиком",
+            Refusal::Apart => "вместе они не складываются в один выпуклый браш: между ними щель или уступ, или они заходят друг в друга",
         }
     }
 }
@@ -573,6 +645,45 @@ mod tests {
             n += 1;
             n
         })
+    }
+
+    fn boxed(lo: V3, hi: V3, mat: &str, n: &mut u64) -> String {
+        brushedit::box_solid(lo, hi, mat, || {
+            *n += 1;
+            *n
+        })
+    }
+
+    #[test]
+    fn two_boxes_side_by_side_merge_into_one() {
+        let mut n = 100;
+        let a = boxed([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "A/A", &mut n);
+        let b = boxed([64.0, 0.0, 0.0], [192.0, 64.0, 64.0], "B/B", &mut n);
+        let out = merge(&[a.clone(), b], || {
+            n += 1;
+            n
+        })
+        .expect("one box");
+        assert_eq!(brushedit::side_kvs(&out).len(), 6);
+        assert_eq!(corners(&out).len(), 8);
+        assert!((volume(&out).unwrap() - 192.0 * 64.0 * 64.0).abs() < 1e-3);
+        assert_eq!(brushedit::key_id(&out), brushedit::key_id(&a));
+        // the far end keeps the second box's material
+        let mats: Vec<String> = brushedit::side_kvs(&out).iter().filter_map(|kv| kv.iter().find(|(k, _)| k == "material").map(|x| x.1.clone())).collect();
+        assert!(mats.contains(&"B/B".to_string()) && mats.contains(&"A/A".to_string()));
+    }
+
+    #[test]
+    fn a_gap_a_step_or_an_overlap_is_refused() {
+        let mut n = 100;
+        let a = boxed([0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "A/A", &mut n);
+        let mut f = || 0;
+        let gap = boxed([80.0, 0.0, 0.0], [144.0, 64.0, 64.0], "A/A", &mut n);
+        assert_eq!(merge(&[a.clone(), gap], &mut f), Err(Refusal::Apart));
+        let step = boxed([64.0, 0.0, 0.0], [128.0, 64.0, 32.0], "A/A", &mut n);
+        assert_eq!(merge(&[a.clone(), step], &mut f), Err(Refusal::Apart));
+        let over = boxed([32.0, 0.0, 0.0], [96.0, 64.0, 64.0], "A/A", &mut n);
+        assert_eq!(merge(&[a, over], &mut f), Err(Refusal::Apart));
     }
 
     #[test]

@@ -467,3 +467,9 @@ Each was reproduced first; each check fails on the code before the fix.
 - Checks: `tp4.py` (rough ground, 8 barrels beside the path on the squares it crosses: barrels and ground move
   0.0000; file and drawn seams 0.000, 0.04°; Ctrl+Z byte for byte; reopen; draft build exit 0; top shots) 1.0
   and 1.5; `tsn.py new` checks T-junctions in the file and the card after «Тропа» (1.0, 1.5); tpn, tpa ALL OK.
+- «Поднять», «Опустить», «Шум» work by the distance the brush travels, not by time: one pass over a spot lifts it
+  by strength × 72/35 at the centre (a person's height at the default 35), at any speed. Only after 0.2 s at rest
+  does the old time rate apply, still capped at 48. Before: a pass at 1000 units/s lifted 16, at 200 units/s 80,
+  and slower without limit. The reported 1544 did not reproduce on the code before this change (the castle
+  lesson's stroke gave 117, four 3 s strokes over 900 × 900 gave 63); it predates the 48 cap. Check `tup.py`:
+  slow 75.9, fast 75.7, the 900 × 900 walk 94, the castle stroke 219; 1.0 and 1.5.

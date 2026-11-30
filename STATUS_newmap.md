@@ -70,14 +70,15 @@ Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratc
 | newmap_heightmap | ok (25), grass alpha 255 on squares from the picture | ok (25) |
 | newmap_buildmodes | ok (28): «Область» spawn on the ground (z 8 under a camera at 1400), BSP spawn there; «Щадящий режим»: vbsp/vrad seen at idle priority with `-threads cores/4` | ok (28), nmbm15_dialog_full.png looked at |
 | newmap_foreign_edits (new) | ok (30): rp_duskfall 36.8 MB and complex.vmf, move/delete/add of a prop and a brush (world and func_detail) touch only their block | ok on complex.vmf, names no longer overlap |
-| newmap_foreign | OK, 18 files, m.vmf with a `//` line opens, saves byte for byte, edits stay in their blocks | — |
+| newmap_foreign | OK, 18 files, m.vmf with a `//` line opens, saves byte for byte, edits stay in their blocks | OK |
 | newmap_foreign_ui | ok | ok |
 | newmap_pace (new) | ok: the next command answers within 1 s after a new map, an open of rp_duskfall and a save; the picture is still written | ok |
-| newmap_flow / starter / create / settings / sizes | ok | ok (sizes 1.0 only) |
+| newmap_flow / starter / create / settings / sizes | ok | ok |
 
 - Grounds: «Трава» was BLENDDIRTGRASS001A at alpha 0, which shows nature/dirtfloor012a (dark dirt). It is written at 255 now (dirtfloor006a, green). The other five show their own texture at 0 (or are not blends). Heightmap and bounds copy the ground's alpha onto new squares. wf-terrain needs no change.
 - Slow opens in a series: after every new map, open of another map and save, the start screen's picture (a 960×540 shot) waited 3 s for the scene to warm up (8 s offscreen) inside the command queue, and every command waited behind it; under load longer. It is now taken beside the queue. rp_duskfall 1.6–1.9 s per open in a series of four (was 4.6–11 s), the small map 0.2–0.3 s (was 2.8–3.4 s). Once, under other builds, an open took 24 s with the loader at 1.3 s: the main thread was held 21 s between the scene build and the catalogue pass; not reproduced in 12 more opens, cause not found.
-- `WF_TOOLSPP` names the tools++ folder (the checks set it). Since the move, `../toolsplusplus` beside the editor no longer exists, plain builds fall back to the game's vbsp, and that one refuses the «День» sky sky_day01_01; the error now says so in Russian. The default location is the lead's call (reported).
+- tools++ is found again at RustyHammer/toolsplusplus (copied there after the move): proven without any override from the published builds/dev/20261130-113838-2267432 and from the worktree exe, vbsp.log starts «Breadworks - vbsp++». Without tools++ and without a compiler set in «Настройки сборки» the build window now says that toolsplusplus is missing; the game's own vbsp is used only when chosen there (it refuses several stock skies). `WF_TOOLSPP` can name another tools++ folder; the checks no longer set it.
+- Opening «Собрать карту» closes the window of the last finished build (buildmodes asserts it).
 
 ### Foreign maps (newmap_foreign.py, 17 files)
 
@@ -95,6 +96,4 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 ## Open
 
 - Foreign maps: func_instance contents, info_overlay and infodecal are outlines with names only (not real geometry); Hammer groups select brush by brush, cordons are not shown. A file without a `world` block is refused as before, nothing is written.
-- Plain builds need tools++ found by default after the move (see above).
-- Opening «Собрать карту» again leaves the previous «Сборка готова» window behind it, its title shows above the dialog.
 - The limits window reads the last build of the working copy (rp_wf_edit) even on a plain map; plain maps' own BSP is not read there yet.

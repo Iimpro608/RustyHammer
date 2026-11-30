@@ -2547,16 +2547,12 @@ fn ui_system(
             Tab::World => 2,
         };
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
-        let was = u.tab;
         if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
             u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
         }
         let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
         if let Some(r) = seg {
             theme::mark(ui.ctx(), "tab:world", r);
-        }
-        if u.tab == Tab::World && was != Tab::World && !env.game {
-            actions.push(crate::actions::Action::Env { night: Some(true), sky: Some(true) });
         }
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
@@ -3228,8 +3224,10 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Foliage => {
             // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
-            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0) };
-            egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
+            let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need.min(ui.available_height() * 0.6)) };
+            let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
+            theme::mark(ui.ctx(), "foliage:card", out.inner_rect);
         }
         Tool::Light => {
             frame.show(ui, |ui| card::new_light(ui, u));

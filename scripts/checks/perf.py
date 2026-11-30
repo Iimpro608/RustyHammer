@@ -47,7 +47,7 @@ class Ed:
         self.t_spawn = time.time()
         self.logf = f'{SB}/{tag}.log'
         self.log = open(self.logf, 'w')
-        self.proc = subprocess.Popen([SB + '/bin/rhperf.exe', '--control', str(A.port), '--hidden', *args], env=env(lad, extra), stdout=self.log, stderr=subprocess.STDOUT)
+        self.proc = ownport.start(lambda: subprocess.Popen([SB + '/bin/rhperf.exe', '--control', str(A.port), '--hidden', *args], env=env(lad, extra), stdout=self.log, stderr=subprocess.STDOUT), tag)
         self.n = 0
         ownport.wait(self.proc, A.port, self.logf, 120)
         while True:

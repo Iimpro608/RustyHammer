@@ -32,6 +32,19 @@ class Refuse(Exception):
     pass
 
 
+CHECK_WORDS = {
+    'materials': 'материалы', 'skins': 'варианты окраски', 'cdmaterials': 'папки материалов', 'surfaceprop': 'звук и следы поверхности',
+    'lod0_tris': 'число треугольников', 'lod0_bbox': 'размеры', 'levels': 'число уровней', 'phy': 'форма для столкновений',
+}
+
+
+def skins_shown(meta, used):
+    """What each skin puts on the materials the triangles use, by name. Slot numbers are not compared: studiomdl drops
+    materials no triangle or skin needs (some models list junk like ","), which renumbers the rest."""
+    mats = [m.lower() for m in meta['materials']]
+    return [{mats[j]: mats[row[j]] for j in range(len(row)) if mats[j] in used} for row in meta['skins']]
+
+
 _dll = None
 
 
@@ -39,7 +52,8 @@ def meshopt():
     global _dll
     if _dll is None:
         if not os.path.isfile(DLL):
-            raise Refuse('нет библиотеки упрощения meshopt.dll (%s)' % DLL)
+            print('meshopt.dll not found: %s' % DLL, file=sys.stderr)
+            raise Refuse('не найдена библиотека упрощения моделей — переустановите программу')
         _dll = ctypes.CDLL(DLL)
         f = _dll.meshopt_simplifyWithAttributes
         f.restype = ctypes.c_size_t
@@ -99,7 +113,8 @@ def compile_qc(work, game, studiomdl, model, meta, levels, switches):
     (work / 'studiomdl.log').write_text(log, encoding='utf-8')
     if r.returncode != 0 or 'ERROR' in log:
         tail = [l for l in log.splitlines() if 'ERROR' in l][:3]
-        raise Refuse('компилятор моделей не собрал её: ' + ('; '.join(tail) or 'код %d' % r.returncode))
+        print('\n'.join(tail) or 'studiomdl exit %d' % r.returncode, file=sys.stderr)
+        raise Refuse('компилятор моделей не смог собрать упрощённую копию; модель на карте остаётся прежней')
     return game / (model if model.startswith('models/') else 'models/' + model)
 
 
@@ -209,11 +224,12 @@ def run(a):
     try:
         dump(src, dd / 'src')
     except AssertionError as e:
-        raise Refuse('модель устроена сложнее, чем умеет упрощение (%s)' % (str(e) or 'группы тел'))
+        print('dump: %s' % e, file=sys.stderr)
+        raise Refuse('модель устроена сложнее, чем умеет упрощение (несколько сменных частей); её можно только заменить похожей моделью с LOD')
     meta = json.loads((dd / 'src.json').read_text())
     d = dict(np.load(dd / 'src.npz'))
     if not meta['flags'] & 0x10:
-        raise Refuse('модель не неподвижная ($staticprop): у неё кости или анимация')
+        raise Refuse('модель не неподвижная: у неё кости или анимация, такую этот способ упрощать не умеет')
     if meta['lods'] > 1:
         raise Refuse('у модели уже есть LOD')
     if meta['tris'] < MIN_TRIS:
@@ -247,14 +263,17 @@ def run(a):
     bbox = float(np.abs(np.r_[P.min(0) - c['P'].min(0), P.max(0) - c['P'].max(0)]).max())
     # studiomdl writes material folders with its own slashes
     folders = lambda m: [f.replace('\\', '/').rstrip('/').lower() for f in m['cdmaterials']]
+    used = {meta['materials'][i].lower() for i in np.unique(d['M'])}
     checks = {
-        'materials': m2['materials'] == meta['materials'], 'skins': m2['skins'] == meta['skins'], 'cdmaterials': folders(m2) == folders(meta),
-        'surfaceprop': m2['surfaceprop'] == meta['surfaceprop'], 'lod0_tris': tris[0] == meta['tris'], 'lod0_bbox': bbox < 0.5,
-        'levels': m2['lods'] == len(levels), 'phy': mdl.with_suffix('.phy').exists() == src.with_suffix('.phy').exists(),
+        'materials': used <= {x.lower() for x in m2['materials']}, 'skins': skins_shown(m2, used) == skins_shown(meta, used),
+        'cdmaterials': folders(m2) == folders(meta), 'surfaceprop': m2['surfaceprop'] == meta['surfaceprop'], 'lod0_tris': tris[0] == meta['tris'],
+        'lod0_bbox': bbox < 0.5, 'levels': m2['lods'] == len(levels), 'phy': mdl.with_suffix('.phy').exists() == src.with_suffix('.phy').exists(),
     }
     bad = [k for k, v in checks.items() if not v]
     if bad:
-        raise Refuse('собранная модель не совпала с исходной: ' + ', '.join(bad))
+        raise Refuse('собранная копия вышла не такой, как исходная модель (%s), поэтому ставить её нельзя. Модель на карте остаётся прежней; '
+                     'чтобы облегчить карту, поставьте меньше её копий или замените часть похожей моделью, у которой LOD уже есть'
+                     % ', '.join(CHECK_WORDS[k] for k in bad))
     view = view_of(P)
     shots = work / 'views'
     if shots.exists():
@@ -287,7 +306,7 @@ def main():
         res = dict(ok=False, error=str(e))
     except Exception as e:
         traceback.print_exc()
-        res = dict(ok=False, error='сбой упрощения: %s: %s' % (type(e).__name__, e))
+        res = dict(ok=False, error='упрощение этой модели сорвалось; модель на карте остаётся прежней')
     Path(a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps(res, ensure_ascii=False))
 

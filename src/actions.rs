@@ -2309,16 +2309,16 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
                 // made against another state of the map: never laid over it, only opened as a map of its own
                 (false, true) => {
-                    let text = std::fs::read_to_string(&r.file).map_err(|e| format!("{}: {e}", r.file.display()))?;
+                    let text = crate::crashcopy::separate_text(&r.file, world.resource::<Editor>().doc.source())?;
                     let to = crate::crashcopy::separate_name(&doc_path);
-                    std::fs::write(&to, crate::crashcopy::split(&text).0).map_err(|e| format!("{}: {e}", to.display()))?;
-                    let _ = std::fs::remove_file(&r.file);
+                    std::fs::write(&to, text).map_err(|e| format!("{}: {e}", to.display()))?;
+                    crate::crashcopy::remove(&r.file);
                     crate::wlog!("копия несохранённой работы открыта как отдельная карта: {}", to.display());
                     world.resource_mut::<Actions>().push(Action::Open { path: Some(to.clone()), fresh: false, force: true });
                     return Ok(json!({"opened": to.display().to_string()}));
                 }
                 (false, false) => {
-                    std::fs::remove_file(&r.file).map_err(|e| format!("{}: {e}", r.file.display()))?;
+                    crate::crashcopy::remove(&r.file);
                     crate::wlog!("копия несохранённой работы удалена: {}", r.file.display());
                     json!({"deleted": r.file.display().to_string()})
                 }

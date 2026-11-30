@@ -1,3 +1,30 @@
+# Branch light: status on 2026-11-30
+
+## Plants on a new map (ad4bd92)
+A set takes the map's models, else this install's catalogue by kind tag (project folder, then the pack with
+most fitting models, topped up from the next), else `stock.rs` (wf-assets). The card says where the models
+came from; an empty set says why and opens the catalogue on its kind. `scripts/checks/foliage_newmap.py`
+passes at 1.0 and 1.5: no grey tile, stroke on the ground by box bottom, Ctrl+Z byte-exact, «Лес с опушкой»
+175 laid on the ground, reopen, draft build exit 0 (with vbsp++ found at RustyHammer/toolsplusplus).
+Empty sets: scripts/checks/foliage_empty.py (--gmod on an empty folder): one warning line above the tiles
+names the empty sets and why, «Выбрать в каталоге» opens the catalogue on the kind; seen at 1.0 and 1.5.
+
+## Baked view against the game (327c074, aa4e56d)
+Models: plain per-vertex float light (no lightmap toe), lit at origin + illumposition, black when that is in
+solid. The black table in hamlet_house_in (oc_table_v1, angles 0 180 90) stays faintly lit in the editor: its
+lighting origin is in an open leaf (7292, cluster 3270), its material is plain VertexLitGeneric. Cause open.
+In the game (sv_cheats 1): `setpos -770 -10776 34.2; setang 1.6 -148.7 0` (hamlet_house_in), the table is at
+-880 -10890 -6. `mat_fullbright 1` — still black means the material/texture, lit means the light; then
+`r_drawlightinfo 1` and `r_drawlightcache 1` show what light the prop gets at its lighting origin.
+mill_inside: game 1.1, editor 1.7 of 255 — near black on both, not pursued further. In the game:
+`setpos 9537 9190 -21; setang -3.2 98.1 0`, `mat_fullbright 1` against `0` and `r_drawlightinfo 1` on the brightest prop.
+
+## Light tool for new maps (b4ac5c7): `scripts/checks/lamp_newmap.py`, 1.0 and 1.5.
+## Perf, fast light «высокое» (measured, window visible, focused, not occluded; scripts/checks/perf_light.py)
+- Places with 3 shadowed lamps (auto-cut 12 -> 3): 45–56 fps, p50 18–21 ms; same places «без теней» 195–223 fps.
+- GPU main opaque pass 0.2–2.75 ms; shadow passes are not in Bevy's GPU timings. CPU summed over cores
+  goes 9–10 -> 28–35 ms per frame: the cost looks CPU-side, per shadow view (6 per lamp). Not proven: a
+  `--features trace` profile build was stopped by the pause. Next: profile, then cache static lamp shadow maps.
 # Branch light: status on 2026-11-29 (evening)
 
 `light` is merged into `main` (d314892); this branch continues from `main`.

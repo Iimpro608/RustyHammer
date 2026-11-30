@@ -982,6 +982,109 @@ pub fn ensure_material(world: &mut World, material: &str) -> bool {
     true
 }
 
+/// Shading across the borders of changed displacements: every square whose footprint touches one of them takes
+/// part, and the points they share get the normal of all their triangles. Returns the neighbours whose drawing
+/// changed with them.
+fn weld_around(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
+    let changed: Vec<u64> = ids.iter().copied().filter(|id| b.info.get(id).is_some_and(|i| i.geo.disp)).collect();
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    let boxes: Vec<([f64; 3], [f64; 3])> = changed.iter().map(|id| (b.info[id].geo.lo, b.info[id].geo.hi)).collect();
+    let touches = |lo: &[f64; 3], hi: &[f64; 3]| boxes.iter().any(|(l, h)| lo[0] <= h[0] + 1.0 && hi[0] >= l[0] - 1.0 && lo[1] <= h[1] + 1.0 && hi[1] >= l[1] - 1.0);
+    let near: Vec<u64> = b
+        .info
+        .iter()
+        .filter(|(id, i)| i.geo.disp && !changed.contains(id) && touches(&i.geo.lo, &i.geo.hi))
+        .map(|(id, _)| *id)
+        .collect();
+    let Brushes { info, orig, .. } = b;
+    for id in &near {
+        if let Some(i) = info.get_mut(id) {
+            if i.cur.is_none() {
+                i.cur = orig.get(id).cloned();
+            }
+        }
+    }
+    let mut meshes: Vec<&mut Acc> = Vec::new();
+    let mut only: Vec<usize> = Vec::new();
+    for (id, i) in info.iter_mut() {
+        let mine = changed.contains(id);
+        if !mine && !near.contains(id) {
+            continue;
+        }
+        for (k, a) in i.cur.iter_mut().flatten() {
+            if k.3 {
+                if mine {
+                    only.push(meshes.len());
+                }
+                meshes.push(a);
+            }
+        }
+    }
+    scene::weld_disp_normals(&mut meshes, Some(&only));
+    near
+}
+
+/// Port `disp op:seams rect`: over the drawn displacements inside [x0, y0, x1, y1] (Source units), the points that
+/// squares share, the largest height gap and the largest angle between the normals they are lit with.
+pub fn seams(world: &World, rect: [f64; 4]) -> serde_json::Value {
+    let b = world.resource::<Brushes>();
+    let q = |p: [f32; 3]| ((p[0] * 2.0).round() as i64, (p[2] * 2.0).round() as i64);
+    let mut at: HashMap<(i64, i64), Vec<(u64, f32, [f32; 3])>> = HashMap::new();
+    for (id, i) in &b.info {
+        if !i.geo.disp || i.geo.hi[0] < rect[0] || i.geo.lo[0] > rect[2] || i.geo.hi[1] < rect[1] || i.geo.lo[1] > rect[3] {
+            continue;
+        }
+        for (k, a) in b.faces(*id).into_iter().flatten() {
+            if !k.3 {
+                continue;
+            }
+            for (p, n) in a.pos.iter().zip(&a.nrm) {
+                let s = scene::to_source(Vec3::from_array(*p)).map(f64::from);
+                if s[0] < rect[0] || s[0] > rect[2] || s[1] < rect[1] || s[1] > rect[3] {
+                    continue;
+                }
+                // ground only: walls and ceilings of caves are not this check's business
+                if n[1] < 0.5 {
+                    continue;
+                }
+                at.entry(q(*p)).or_default().push((*id, p[1], *n));
+            }
+        }
+    }
+    let (mut dz, mut ang, mut shared) = (0.0f32, 0.0f32, 0usize);
+    let mut worst: Option<serde_json::Value> = None;
+    for (key, v) in &at {
+        if v.iter().all(|(id, _, _)| *id == v[0].0) {
+            continue;
+        }
+        // one floor at this spot: points of different floors (an overhang) are far apart in height
+        let lo = v.iter().map(|x| x.1).fold(f32::MAX, f32::min);
+        let near: Vec<_> = v.iter().filter(|x| x.1 - lo < 32.0).collect();
+        if near.iter().all(|(id, _, _)| *id == near[0].0) {
+            continue;
+        }
+        shared += 1;
+        for a in &near {
+            for c in &near {
+                if a.0 == c.0 {
+                    continue;
+                }
+                let d = (a.1 - c.1).abs();
+                let dot = (a.2[0] * c.2[0] + a.2[1] * c.2[1] + a.2[2] * c.2[2]).clamp(-1.0, 1.0);
+                let g = dot.acos().to_degrees();
+                if d > dz || g > ang {
+                    worst = Some(serde_json::json!({"at": [key.0 as f32 / 2.0, -(key.1 as f32) / 2.0], "squares": [a.0, c.0], "dz": d, "deg": g}));
+                }
+                dz = dz.max(d);
+                ang = ang.max(g);
+            }
+        }
+    }
+    serde_json::json!({"shared": shared, "max_dz": dz, "max_deg": ang, "worst": worst})
+}
+
 /// After the document's brushes changed: their index, their drawing, the picking mesh and names.
 pub fn changed(world: &mut World, ids: &[u64]) {
     if !world.contains_resource::<Brushes>() {
@@ -1036,7 +1139,8 @@ pub fn changed(world: &mut World, ids: &[u64]) {
         }
         b.rev += 1;
     }
-    let live: Vec<u64> = ids.to_vec();
+    let mut live: Vec<u64> = ids.to_vec();
+    live.extend(weld_around(&mut world.resource_mut::<Brushes>(), ids));
     detach(world, &live);
     for id in &live {
         respawn(world, *id);

@@ -1110,6 +1110,13 @@ fn perf_report(world: &mut World) -> Value {
     if !gpu.is_empty() {
         r["gpu_ms"] = json!(gpu);
     }
+    let win = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().map(|w| (w.focused, w.visible, w.resolution.physical_width(), w.resolution.physical_height()));
+    r["window"] = json!({
+        "occluded": world.resource::<crate::perf::WinState>().occluded,
+        "focused": win.map(|w| w.0),
+        "visible": win.map(|w| w.1),
+        "size": win.map(|w| [w.2, w.3]),
+    });
     r
 }
 
@@ -1202,7 +1209,7 @@ fn status(world: &mut World) -> Value {
         }
     }
     if let Some(c) = world.get_resource::<Catalog>() {
-        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
+        v["catalog"] = json!({"ready": c.ready(), "models": c.items.len(), "stock_only": c.export_error.is_some(), "stock": c.items.iter().filter(|i| i.pack == crate::stock::PACK).count(), "addons": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK).count(), "addons_shown": c.items.iter().filter(|i| i.pack == crate::catalog::ADDON_PACK && !i.banned).count(), "sources": c.sources().into_iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(), "thumbs_pending": c.pending_thumbs(), "thumbs_rendered": c.rendered, "thumbs_ready": c.thumbs.values().filter(|s| matches!(s, crate::catalog::ThumbState::Ready(_))).count()});
     }
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);

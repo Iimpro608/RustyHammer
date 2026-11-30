@@ -7,6 +7,7 @@ usage: h8_face.py [scale]; leaves maps/h8f_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h8f_' + scale.replace('.', '')
@@ -149,6 +150,7 @@ try:
     check(len(w4) == 1 and w4[0]['b'] == w3['b'] and w4[0]['top'] == w3['top'], f'Ctrl+Z brings the part back: {w4}')
 
     before = sorted((p['kind'], str(p.get('a')), p.get('t'), p.get('top')) for p in info()['parts'])
+    stands(ed, check, 'before saving')
     ctrl('s')
     time.sleep(1)
     ed.stop()

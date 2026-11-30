@@ -397,6 +397,8 @@ struct GhostMesh;
 struct GhostLines {
     lines: Vec<(Vec3, Vec3)>,
     marker: Option<(Vec3, SnapKind)>,
+    /// From the marker down to the ground under it, when the part would start above the ground.
+    drop: Option<(Vec3, Vec3)>,
     /// Arrows on room walls: where, which way, under the cursor.
     handles: Vec<(Vec3, Vec3, bool)>,
 }
@@ -455,6 +457,18 @@ fn draw_lines(mut g: Gizmos<GhostGizmos>, l: Res<GhostLines>, u: Option<Res<crat
         g.circle(iso, 10.0, col);
         g.line(p, p + Vec3::Y * 48.0, col);
     }
+    if let Some((top, ground)) = l.drop {
+        // dashed down to the ground, with a ring where it lands
+        let red = Color::srgb(1.0, 0.45, 0.35);
+        let len = top.distance(ground);
+        let n = (len / 16.0).ceil().max(1.0) as usize;
+        for i in (0..n).step_by(2) {
+            let a = top.lerp(ground, i as f32 / n as f32);
+            let b = top.lerp(ground, ((i + 1) as f32 / n as f32).min(1.0));
+            g.line(a, b, red);
+        }
+        g.circle(Isometry3d::new(ground + Vec3::Y * 0.5, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), 6.0, red);
+    }
     for (p, n, hot) in &l.handles {
         let col = if *hot { Color::srgb(1.0, 0.92, 0.55) } else { Color::srgb(0.85, 0.62, 0.28) };
         let s = if *hot { 1.4 } else { 1.0 };
@@ -505,6 +519,33 @@ pub fn refresh(world: &mut World) {
     let mut c = world.resource_mut::<BuiltCache>();
     c.parts = parts;
     c.rev = rev;
+}
+
+/// A stair whose top end comes within reach of a door: the door's threshold height and the top end
+/// moved onto the wall's face, so the last step is the doorstep and nothing pokes into the opening.
+fn door_sill(walls: &[Wall], a: V2, b: V2) -> Option<(f64, V2)> {
+    const REACH: f64 = 72.0;
+    walls
+        .iter()
+        .flat_map(|w| w.openings.iter().map(move |o| (w, o)))
+        // doors, gates and arches; not windows
+        .filter(|(_, o)| o.z0 <= 48.0 && o.h >= 64.0)
+        .filter_map(|(w, o)| {
+            let d = w.dir();
+            let off = |p: V2| geom::cross2(d, sub2(p, w.a));
+            let u = dot2(sub2(b, w.a), d);
+            let (oa, ob) = (off(a), off(b));
+            let face = oa.signum() * w.t / 2.0;
+            if oa.abs() <= w.t / 2.0 || u < o.u0() - 24.0 || u > o.u1() + 24.0 || (ob - face) * oa.signum() > REACH {
+                return None;
+            }
+            // where a → b meets the face on the stair's side
+            let t = (face - oa) / (ob - oa);
+            let top = if (ob - oa).abs() > 1e-9 && t > 0.0 { add2(a, mul2(sub2(b, a), t)) } else { b };
+            Some(((ob - face).abs(), (w.base + o.z0, top)))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|x| x.1)
 }
 
 fn walls_of(parts: &[Found]) -> Vec<(u64, Wall)> {
@@ -803,6 +844,24 @@ fn ground(world: &World, p: V2, from: f64) -> Option<f64> {
     b.ground_z(p[0], p[1], from, 0.0, &skip)
 }
 
+/// Something to stand on at height `z` at or near `p`: the top of a built part, a floor, or the ground itself.
+fn holds(world: &World, p: V2, z: f64) -> bool {
+    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return false };
+    let none = HashSet::new();
+    // a cursor a little off a 12-unit wall top still counts as on it
+    let r = 24.0;
+    let d = std::f64::consts::FRAC_1_SQRT_2 * r;
+    [[0.0, 0.0], [r, 0.0], [-r, 0.0], [0.0, r], [0.0, -r], [d, d], [d, -d], [-d, d], [-d, -d]]
+        .iter()
+        .any(|o| b.ground_z(p[0] + o[0], p[1] + o[1], z + 2.0, 0.0, &none).is_some_and(|g| g >= z - 2.0))
+}
+
+/// The working level where it has something under it at `p`; elsewhere parts go back to the ground.
+fn level_at_point(world: &World, p: V2) -> Option<f64> {
+    let z = world.resource::<BuildUi>().level?;
+    holds(world, p, z).then_some(z)
+}
+
 /// Bottom of a wall a–b: the lowest ground under it, less `sink`, never above base − sink.
 fn bottom_for(world: &World, a: V2, b: V2, t: f64, base: f64, top: f64, sink: f64) -> f64 {
     let d = unit2(sub2(b, a));
@@ -944,6 +1003,11 @@ fn presets(world: &mut World) {
         let mut u = world.resource_mut::<BuildUi>();
         u.preset_for = path;
         default_materials(&mut u, widows);
+        // heights of another map mean nothing here
+        u.level = None;
+        u.last_top = None;
+        u.last_base = None;
+        u.draw = None;
     }
 }
 
@@ -1204,6 +1268,30 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let v: Vec<Value> = pts.iter().map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy(*p))).ok().map(|s| json!([s.x, s.y])).unwrap_or(Value::Null)).collect();
             Ok(json!({"px": v}))
         }
+        "ray_at" => {
+            // what the build tools take as the ground under window positions
+            let pts = r.pts.unwrap_or_default();
+            let rays: Vec<Option<Ray3d>> = {
+                let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
+                let (cam, gt) = q.single(world).map_err(|_| "no camera")?;
+                pts.iter().map(|p| cam.viewport_to_world(gt, Vec2::new(p[0] as f32, p[1] as f32)).ok()).collect()
+            };
+            let level = world.resource::<BuildUi>().level;
+            Ok(json!({"hits": rays.iter().map(|r| r.and_then(|r| raw_point(world, &r, level)).map(|(p, z)| json!([p[0], p[1], z]))).collect::<Vec<_>>()}))
+        }
+        "gap" => {
+            // air under part `ent` at Source points on its bottom: what it stands on, its own brushes left out
+            let ent = r.ent.ok_or("ent")?;
+            let own: HashSet<u64> = world.resource::<BuiltCache>().parts.iter().filter(|f| f.ent == ent).flat_map(|f| f.solids.iter().copied()).collect();
+            let b = world.get_resource::<crate::brushes::Brushes>().ok_or("no brushes")?;
+            let pts = r.pts.unwrap_or_default();
+            Ok(json!({"gap": pts.iter().map(|p| b.ground_z(p[0], p[1], p[2] + 0.5, 4096.0, &own).map(|g| p[2] - g)).collect::<Vec<_>>()}))
+        }
+        "ground_z" => {
+            // the ground under Source points as the build tools see it, built parts left out
+            let pts = r.pts.unwrap_or_default();
+            Ok(json!({"z": pts.iter().map(|p| ground(world, [p[0], p[1]], 1e5)).collect::<Vec<_>>()}))
+        }
         "cancel" => {
             let had = world.resource_mut::<BuildUi>().back();
             Ok(json!({"dropped": had}))
@@ -1239,7 +1327,7 @@ fn wall_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
         None => ground(world, a, 1e5).ok_or("no ground at a")?.round(),
     };
     let top = r.top.unwrap_or(base + height);
-    let upper = r.upper.unwrap_or(world.resource::<BuildUi>().level.is_some());
+    let upper = r.upper.unwrap_or(level_at_point(world, a).is_some());
     let plinth = {
         let u = world.resource::<BuildUi>();
         (!upper && r.plinth.unwrap_or(u.plinth)).then(|| (r.plinth_h.unwrap_or(u.plinth_h), u.stone_top.clone(), u.stone.clone()))
@@ -1276,7 +1364,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
     let parts = &world.resource::<BuiltCache>().parts;
     let walls: Vec<Wall> = walls_of(parts).into_iter().map(|x| x.1).collect();
     let level_at = |p: V2| -> Result<f64, String> {
-        match (r.base, u.level) {
+        match (r.base, level_at_point(world, p)) {
             (Some(z), _) | (None, Some(z)) => Ok(z),
             _ => Ok(ground(world, p, 1e5).ok_or("под точкой нет земли")?.round()),
         }
@@ -1288,13 +1376,23 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let b = r.b.ok_or("b")?;
             let base = level_at(a)?;
             let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
-            let upper = r.upper.unwrap_or(u.level.is_some());
+            let upper = r.upper.unwrap_or(level_at_point(world, a).is_some());
             let t = r.thick.unwrap_or(u.thick);
             let group = room::next_group(parts);
             let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
                 Some(plinth::under_room(world, parts, a, b, t, r.plinth_h.unwrap_or(u.plinth_h), r.sink.unwrap_or(u.sink), &u.stone_top, &u.stone, &group)?)
             } else {
                 None
+            };
+            // without a plinth the floor goes by the highest ground under the room, never into the slope,
+            // unless it joins a house already standing at this level
+            let joins = walls.iter().any(|w| (w.base - base).abs() < 0.5);
+            let (base, top) = match (&pl, upper) {
+                (None, false) if !joins => {
+                    let hi = plinth::ground_span(world, &room::rect(a, b)).map_or(base, |(_, hi)| hi.round().max(base));
+                    (hi, top + (hi - base))
+                }
+                _ => (base, top),
             };
             // on a plinth the room stands on its top, as on an upper storey
             let (base, top, upper) = match &pl {
@@ -1339,7 +1437,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 return Err("фундамент меньше 16 единиц".into());
             }
             let h = r.h.unwrap_or(u.found_h);
-            let (z0, z1) = match u.level {
+            let (z0, z1) = match level_at_point(world, mul2(add2(a, b), 0.5)) {
                 Some(l) => (l, l + h),
                 None => {
                     let mut lo = f64::MAX;
@@ -1371,7 +1469,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             plan(parts, &[], vec![Built { part: Part::Slab(s), group: Some(room::next_group(parts)) }])
         }
         "stair" => {
-            let (a, b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
+            let (a, mut b) = (r.a.ok_or("a")?, r.b.ok_or("b")?);
             let base = level_at(a)?;
             // a stair started on a floor or foundation starts on its top
             let on = parts.iter().filter_map(|f| match &f.built.part {
@@ -1380,8 +1478,12 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             }).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
             let z0 = on.unwrap_or(base);
             let w = r.w.unwrap_or(u.stair_w);
-            let z1 = z0 + r.h.unwrap_or(u.rise);
-            let bottom = if on.is_some() || u.level.is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
+            let sill = if r.h.is_none() { door_sill(&walls, a, b).filter(|s| s.0 > z0 + 4.0) } else { None };
+            if let Some((_, top)) = sill {
+                b = top;
+            }
+            let z1 = sill.map_or(z0 + r.h.unwrap_or(u.rise), |s| s.0);
+            let bottom = if on.is_some() || level_at_point(world, a).is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
             let s = site::Stair { a, b, w, bottom, z0, z1, tread: u.fm.clone(), side: u.mats.edge.clone() };
             // the ceilings and floors it rises through get a stairwell
             let mut remove = Vec::new();
@@ -1403,7 +1505,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let base = level_at(a)?;
             let h = r.h.unwrap_or(u.fence_h);
             let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
-            let bottom = if u.level.is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
+            let bottom = if level_at_point(world, a).is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
             let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![] };
             plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
@@ -1415,7 +1517,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let (pieces, base, top, upper, group) = if let (Some(a), Some(b)) = (r.a, r.b) {
                 let base = level_at(a)?;
                 let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
-                (vec![room::rect(a, b)], base, top, r.upper.unwrap_or(u.level.is_some()), room::next_group(parts))
+                (vec![room::rect(a, b)], base, top, r.upper.unwrap_or(level_at_point(world, a).is_some()), room::next_group(parts))
             } else {
                 let at = r.at.ok_or("a и b, или at")?;
                 let loops = room::loops_at(&walls, at);
@@ -1525,11 +1627,44 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let loops = room::loops_at(&walls, at);
             let (lp, ws) = loops.first().ok_or("вокруг точки нет замкнутых стен")?;
             let mut rect = room::simplify(lp);
-            if rect.len() != 4 {
-                return Err("крыша встаёт только на прямоугольную комнату".into());
+            let mut ws: Vec<usize> = ws.clone();
+            let roofed = |poly: &[V2], z: f64| {
+                parts.iter().any(|f| matches!(&f.built.part, Part::Roof(o) if (o.zb - z).abs() < 1.0 && (room::inside(poly, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(poly)))))
+            };
+            if rect.len() == 4 {
+                // two rooms of the same height making an L get one roof over both
+                let top = |ws: &[usize]| ws.iter().map(|i| walls[*i].top).fold(f64::MAX, f64::min);
+                let z0 = top(&ws);
+                let reach = ws.iter().map(|i| walls[*i].t).fold(8.0, f64::max);
+                'find: for i in 0..4 {
+                    let (a, b) = (rect[i], rect[(i + 1) % 4]);
+                    let d = sub2(b, a);
+                    let out = unit2([d[1], -d[0]]);
+                    for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                        let q = add2(add2(a, mul2(d, t)), mul2(out, reach));
+                        let Some((lp2, ws2)) = room::loops_at(&walls, q).into_iter().next() else { continue };
+                        let r2 = room::simplify(&lp2);
+                        if r2.len() != 4 || (top(&ws2) - z0).abs() >= 1.0 || roofed(&rect, z0) || roofed(&r2, z0) {
+                            continue;
+                        }
+                        if let Some(l) = room::l_union(&rect, &r2) {
+                            rect = l;
+                            for k in ws2 {
+                                if !ws.contains(&k) {
+                                    ws.push(k);
+                                }
+                            }
+                            break 'find;
+                        }
+                    }
+                }
             }
+            if rect.len() != 4 && rect.len() != 6 {
+                return Err(roof::NOT_RECT.into());
+            }
+            let n = rect.len();
             // from the lowest corner, so a stored side means the same edge every time
-            let first = (0..4).min_by(|&i, &j| (rect[i][1], rect[i][0]).partial_cmp(&(rect[j][1], rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+            let first = (0..n).min_by(|&i, &j| (rect[i][1], rect[i][0]).partial_cmp(&(rect[j][1], rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
             rect.rotate_left(first);
             let wl: Vec<&Wall> = ws.iter().map(|i| &walls[*i]).collect();
             let zb = wl.iter().map(|w| w.top).fold(f64::MAX, f64::min);
@@ -1538,6 +1673,8 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let shape = roof::SHAPES[shape_i.min(roof::SHAPES.len() - 1)].0.to_string();
             let side = match r.idx {
                 Some(s) => s,
+                // an L with equal wings: which one runs through
+                None if n == 6 => u.roof_turn,
                 None if shape == "shed" => {
                     // the low eave on the side nearest the cursor
                     (0..4).min_by(|&i, &j| seg_dist(at, rect[i], rect[(i + 1) % 4]).0.total_cmp(&seg_dist(at, rect[j], rect[(j + 1) % 4]).0)).unwrap_or(0) + u.roof_turn
@@ -1547,13 +1684,8 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     long + u.roof_turn
                 }
             } % 4;
-            for f in parts {
-                if let Part::Roof(o) = &f.built.part {
-                    let c = mul2(o.rect.iter().fold([0.0, 0.0], |a, q| add2(a, *q)), 0.25);
-                    if (o.zb - zb).abs() < 1.0 && room::inside(&rect, c) {
-                        return Err("здесь уже есть крыша".into());
-                    }
-                }
+            if roofed(&rect, zb) {
+                return Err("здесь уже есть крыша".into());
             }
             let all = walls_of(parts);
             // a room next to another shares a wall of that room's group: the roof goes with the most walls
@@ -1572,7 +1704,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let mut nb: Vec<(u64, Built)> = Vec::new();
             for f in parts {
                 if let Part::Roof(o) = &f.built.part {
-                    if (o.zb - zb).abs() >= 1.0 || o.rect.len() != 4 {
+                    if (o.zb - zb).abs() >= 1.0 || o.rect.len() != 4 || n != 4 {
                         continue;
                     }
                     let mut o2 = o.clone();
@@ -1626,7 +1758,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             tower::check(rr, t)?;
             let base = level_at(c)?;
             let top = r.top.unwrap_or(base + r.height.unwrap_or(u.height));
-            let upper = r.upper.unwrap_or(u.level.is_some());
+            let upper = r.upper.unwrap_or(level_at_point(world, c).is_some());
             let group = room::next_group(parts);
             let sink = r.sink.unwrap_or(u.sink);
             let half = rr - t / 2.0;
@@ -1634,6 +1766,13 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 Some(plinth::under_room(world, parts, sub2(c, [half, half]), add2(c, [half, half]), t, r.plinth_h.unwrap_or(u.plinth_h), sink, &u.stone_top, &u.stone, &group)?)
             } else {
                 None
+            };
+            let (base, top) = match (&pl, upper) {
+                (None, false) if !walls.iter().any(|w| (w.base - base).abs() < 0.5) => {
+                    let hi = plinth::ground_span(world, &room::rect(sub2(c, [rr, rr]), add2(c, [rr, rr]))).map_or(base, |(_, hi)| hi.round().max(base));
+                    (hi, top + (hi - base))
+                }
+                _ => (base, top),
             };
             let (base, top, upper) = match &pl {
                 Some(p) => (p.top, p.top + (top - base), true),
@@ -1674,7 +1813,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let z0 = on.unwrap_or(base);
             let w = r.w.unwrap_or(u.ramp_w);
             let z1 = z0 + r.h.unwrap_or(u.ramp_rise);
-            let bottom = if on.is_some() || u.level.is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
+            let bottom = if on.is_some() || level_at_point(world, a).is_some() { z0 } else { bottom_for(world, a, b, w, z0, z1, 8.0) };
             let rp = site::Ramp { a, b, w, bottom, z0, z1, top: u.fm.clone(), side: u.mats.edge.clone() };
             plan(parts, &[], vec![Built { part: Part::Ramp(rp), group: None }])
         }
@@ -1724,8 +1863,10 @@ fn plane_hit(o: [f64; 3], d: [f64; 3], z: f64) -> Option<V2> {
 /// Where the cursor points in plan, and the ground height there.
 fn raw_point(world: &World, ray: &Ray3d, level: Option<f64>) -> Option<(V2, f64)> {
     let (o, d) = ray_src(ray);
-    if let Some(z) = level {
-        return plane_hit(o, d, z).map(|p| (p, z));
+    // the working level only over what it stands on: elsewhere the plane runs through the air, and
+    // above the camera through the sky
+    if let Some(p) = level.filter(|z| o[2] > *z).and_then(|z| plane_hit(o, d, z).filter(|p| holds(world, *p, z)).map(|p| (p, z))) {
+        return Some(p);
     }
     // the ground through built walls: a wall in front must not stop the line being drawn behind it
     let b = world.get_resource::<crate::brushes::Brushes>()?;
@@ -1970,16 +2111,34 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         u.cursor_px = ray.map(|r| r.0);
     }
     let ground_z = hit.map(|h| h.1);
+    // where the part would start, and how high that is over the ground under it
+    let mut above = None;
     {
-        let marker = sn.map(|s| {
+        let at = sn.map(|s| {
             let z = match (&draw, level) {
                 (Some(d), _) => d.base,
-                (None, Some(l)) => l,
+                (None, Some(l)) if holds(world, s.p, l) => l,
                 _ => s.level.map(|l| l.0).or(ground_z).unwrap_or(0.0),
             };
-            (Vec3::from_array(to_bevy([s.p[0], s.p[1], z])), s.kind)
+            (s, z)
         });
-        world.resource_mut::<GhostLines>().marker = marker;
+        let mut drop = None;
+        if let Some((s, z)) = at {
+            if let Some(g) = ground(world, s.p, z + 1.0) {
+                if z - g >= 1.0 {
+                    above = Some(z - g);
+                    drop = Some((Vec3::from_array(to_bevy([s.p[0], s.p[1], z])), Vec3::from_array(to_bevy([s.p[0], s.p[1], g]))));
+                }
+            }
+        }
+        let mut gl = world.resource_mut::<GhostLines>();
+        gl.marker = at.map(|(s, z)| (Vec3::from_array(to_bevy([s.p[0], s.p[1], z])), s.kind));
+        gl.drop = drop;
+    }
+    let on_ground = world.resource::<BuildUi>().copy.is_some() || (!matches!(kind, Kind::Opening | Kind::Roof | Kind::Edit) && !(kind == Kind::Fence && world.resource::<BuildUi>().fence_gate));
+    if !on_ground {
+        above = None;
+        world.resource_mut::<GhostLines>().drop = None;
     }
     let f = Frame {
         ray,
@@ -2019,6 +2178,16 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         edit::frame(world, f, typing);
     } else {
         area_frame(world, f, kind, draw);
+    }
+    if on_ground && !over_ui && ray.is_some() {
+        let mut u = world.resource_mut::<BuildUi>();
+        if hit.is_none() {
+            // over the sky or past the map's edge: nothing to stand on, so a press does nothing
+            u.hint = "наведите на землю · Esc — выйти".into();
+            u.readout = None;
+        } else if let Some(h) = above {
+            u.hint = format!("{} · над землёй {}", u.hint, fmt_len(h));
+        }
     }
 }
 
@@ -2170,6 +2339,7 @@ pub struct Slide {
 fn opening_frame(world: &mut World, f: Frame) {
     world.resource_mut::<GhostLines>().handles.clear();
     world.resource_mut::<GhostLines>().marker = None;
+    world.resource_mut::<GhostLines>().drop = None;
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
     let hit = match (f.ray, f.over_ui) {
         (Some((_, r)), false) => wall_under(world, &r),
@@ -2498,7 +2668,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         u.hint = if ok {
             "щелчок — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
         } else {
-            "наведите на прямоугольную комнату из стен · Esc — выйти".into()
+            "наведите на комнату из стен: прямоугольную или две буквой Г · Esc — выйти".into()
         };
     }
     if f.left_down {
@@ -2569,14 +2739,26 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         }
         world.resource_mut::<BuildUi>().error = error;
     }
+    // a stair ending at a door rises to its threshold
+    let sill = match (&pending, kind) {
+        (Some(p), Kind::Stairs) => {
+            let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
+            p.a.zip(p.b).and_then(|(a, b)| door_sill(&walls, a, b)).map(|(z, top)| (z - p.base.unwrap_or(0.0), top, p.a.unwrap_or(top))).filter(|s| s.0 > 4.0)
+        }
+        _ => None,
+    };
     {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = pending.as_ref().and_then(|p| {
             let l = len2(sub2(p.b?, p.a?));
             Some(match kind {
                 Kind::Stairs => {
-                    let n = ((u.rise / site::RISER).ceil() as usize).max(1);
-                    format!("{n} ступ. по {} · проступь {} · длина {}", fmt_len(u.rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
+                    let (rise, l, to) = match sill {
+                        Some((r, top, a)) => (r, len2(sub2(top, a)), " · до порога двери"),
+                        None => (u.rise, l, ""),
+                    };
+                    let n = ((rise / site::RISER).ceil() as usize).max(1);
+                    format!("{n} ступ. по {} · проступь {} · длина {}{to}", fmt_len(rise / n as f64), fmt_len(l / n as f64), fmt_len(l))
                 }
                 Kind::Ramp => {
                     let deg = u.ramp_rise.atan2(l).to_degrees();
@@ -2593,7 +2775,7 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             Some(_) => "щелчок — второй конец · Esc — отмена".into(),
             None => match kind {
                 Kind::Stairs => format!(
-                    "тяните от низа к верху — лестница на {} · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
+                    "тяните от низа к верху — лестница на {}, к двери — до порога · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
                     fmt_len(u.rise),
                     site::RISER,
                     site::ENGINE_STEP
@@ -2903,10 +3085,14 @@ fn copy_frame(world: &mut World, f: Frame, typing: bool) {
 /// Base and top of what a press starts: the working level, the wall snapped to, or the ground.
 fn start_level(world: &World, f: &Frame, s: &Snap) -> (f64, f64, bool) {
     let height = world.resource::<BuildUi>().height;
-    match (s.level, f.level) {
+    match (s.level, f.level.filter(|l| holds(world, s.p, *l))) {
         (_, Some(l)) => (l, l + height, true),
         (Some(l), None) => {
-            let upper = world.resource::<BuiltCache>().parts.iter().any(|p| matches!(&p.built.part, Part::Wall(w) if w.base == l.0 && w.bottom >= w.base - 0.5));
+            // walls standing on walls or a floor are an upper storey; walls on a plinth are on the ground,
+            // and what joins them gets its own stretch of plinth at the same top
+            let parts = &world.resource::<BuiltCache>().parts;
+            let plinth_top = parts.iter().any(|p| matches!(&p.built.part, Part::Slab(s) if s.kind == "found" && (s.z1 - l.0).abs() < 0.5));
+            let upper = !plinth_top && parts.iter().any(|p| matches!(&p.built.part, Part::Wall(w) if w.base == l.0 && w.bottom >= w.base - 0.5));
             (l.0, l.1, upper)
         }
         (None, None) => {

@@ -476,6 +476,10 @@ impl Baked {
     /// the lighting origin, the four strongest visible world lights as local lights, the rest added to the cube.
     /// `c` is the lighting origin (Source); `world` is the editor's world BVH in Bevy space.
     pub fn prop_record(&self, c: Vec3, world: &Bvh) -> [f32; PROP_REC] {
+        // a lighting origin inside solid has no cluster: no light can see it and the leaf has no samples
+        if self.bsp.leafs.get(self.bsp.leaf_at(c.to_array())).is_some_and(|l| l.contents & 1 != 0 || l.cluster < 0) {
+            return [0.0; PROP_REC];
+        }
         let set = self.set();
         let mut cube = self.bsp.ambient_cube(set, c.to_array()).unwrap_or([[0.0; 3]; 6]);
         let cb = bv(c);

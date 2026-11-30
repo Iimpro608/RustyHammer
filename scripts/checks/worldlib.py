@@ -2,10 +2,13 @@
 every path under scratchpad/sbworld, driven by real input over the control port, stopped by its own PID."""
 import json, os, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB = 'C:/rh_sandbox'
 W = SB + '/sbworld'
 SHOTS = W + '/shots'
-BUILT = SB + '/worldtarget/release/rusty-hammer.exe'
+# WF_EXE: check a published build instead of this branch's own
+BUILT = os.environ.get('WF_EXE', SB + '/worldtarget/release/rusty-hammer.exe')
 EXE = W + '/bin/wfworld.exe'
 # WF_PY_ROOT: a copy of maps_src/widows_field with patched Python, to try a records change before it lands
 PY_ROOT = os.environ.get('WF_PY_ROOT', 'C:/Users/user/Desktop/gmod-server/maps_src/widows_field')
@@ -78,23 +81,17 @@ class Ed:
         settings(scale)
         self.scale = scale
         self.tag = tag
-        self.port = free_port()
         self.log = f'{W}/{tag}.log'
-        out = open(self.log, 'w'), open(f'{W}/{tag}.err', 'w')
-        self.proc = subprocess.Popen([EXE, '--control', str(self.port), '--hidden', path], env=env(), stdout=out[0], stderr=out[1],
-                                     creationflags=0x00004000)  # below normal priority
+        err = f'{W}/{tag}.err'
+
+        def spawn(port):
+            out = open(self.log, 'w'), open(err, 'w')
+            return subprocess.Popen([EXE, '--control', str(port), '--hidden'] + ([path] if path else []), env=env(), stdout=out[0], stderr=out[1],
+                                    creationflags=0x00004000)  # below normal priority
+
+        self.proc, self.port = ownport.launch(spawn, free_port, err)
         self.n = 0
-        t0 = time.time()
-        while True:
-            try:
-                self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=900)
-                break
-            except OSError:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f'editor exited {self.proc.returncode}')
-                if time.time() - t0 > 180:
-                    raise RuntimeError('no control port')
-                time.sleep(0.3)
+        self.sock = socket.create_connection(('127.0.0.1', self.port), timeout=900)
         self.f = self.sock.makefile('rwb')
         print(f'  [{tag}] pid {self.proc.pid} port {self.port}', flush=True)
 
@@ -200,12 +197,11 @@ class Ed:
             self.inp({'key': k}, frames=frames)
 
     def world_tile(self, frames=10):
-        """The «Мир» tile of the «Свет» row. At large scales the light bar is pushed back over the row and
-        hides the top of the tile, so the click goes to its caption."""
+        """The «Мир» tile of the «Свет» row, clicked in its middle: the light bar sits just under the row."""
         t = self.rect('tool:Мир')
         if t is None:
             raise RuntimeError('no rect tool:Мир')
-        self.inp({'move': [(t[0] + t[2]) / 2, t[3] - 6 * self.scale]}, {'wait': 2}, {'click': 'left'}, frames=frames)
+        self.inp({'move': [(t[0] + t[2]) / 2, (t[1] + t[3]) / 2]}, {'wait': 2}, {'click': 'left'}, frames=frames)
 
     def world(self, **kw):
         return self.call(cmd='world', **kw)

@@ -27,6 +27,7 @@ fn set_tile(label: &str, on: bool) -> egui::Button<'static> {
 }
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
+    let top = ui.cursor().top();
     let kits_all: Vec<(String, Vec<String>)> = cat.as_ref().map(|c| c.kits.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     if populate(ui, u, actions, &kits_all) {
         return;
@@ -49,15 +50,37 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             .unwrap_or_else(|| crate::names::short(m))
     };
     let kits: Vec<(String, Vec<String>)> = cat.as_ref().map(|c| c.kits.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    // a grey tile says why and offers the catalogue, where any model can go into the brush with a click
+    let empty: Vec<&crate::foliage::Preset> = presets.iter().filter(|p| p.models.is_empty()).collect();
+    if let Some(first) = empty.first() {
+        let names = empty.iter().map(|p| format!("«{}»", p.label)).collect::<Vec<_>>().join(", ");
+        let why = match cat.as_ref() {
+            Some(c) if !c.ready() => "каталог моделей ещё собирается, наборы заполнятся сами".to_string(),
+            Some(c) if c.items.is_empty() => "редактор не нашёл ни одной модели игры: проверьте папку Garry's Mod в настройках".to_string(),
+            _ => "подходящих моделей нет ни на карте, ни в каталоге, ни среди стандартных моделей игры; модель из каталога можно взять в кисть щелчком".to_string(),
+        };
+        let verb = if empty.len() == 1 { "пуст" } else { "пусты" };
+        ui.label(egui::RichText::new(format!("{names} {verb}: {why}.")).size(12.0).color(theme::WARN));
+        let r = ui.small_button("Выбрать в каталоге");
+        theme::mark(ui.ctx(), "foliage:find", r.rect);
+        if r.clicked() {
+            u.browser.source = super::browser::Source::Catalog;
+            u.browser.search.clear();
+            u.browser.quick.clear();
+            u.browser.filter.on.clear();
+            u.browser.filter.on.insert(first.kind.to_string());
+            u.browser.focus_search = true;
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         for p in &presets {
             let on = u.foliage.preset == Some(p.key);
             let empty = p.models.is_empty();
             let tip = if empty {
-                format!("{}\nНа этой карте таких моделей пока нет", p.hint)
+                format!("{}\nПодходящих моделей не нашлось — причина под плитками", p.hint)
             } else {
-                format!("{}\n{}", p.hint, p.models.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))
+                format!("{}\nМодели {}: {}", p.hint, p.from, p.models.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))
             };
             let r = ui.add_enabled(!empty, set_tile(p.label, on)).on_hover_text(&tip).on_disabled_hover_text(&tip);
             theme::mark(ui.ctx(), format!("foliage:preset:{}", p.key), r.rect);
@@ -98,6 +121,21 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             }
         }
     });
+    if let Some(p) = presets.iter().find(|p| u.foliage.preset == Some(p.key) && !p.models.is_empty()) {
+        ui.label(theme::faint(&format!("«{}»: модели {}", p.label, p.from)));
+    }
+    let shop = crate::foliage::workshop_count(cat.as_deref(), &u.foliage.models);
+    if shop > 0 {
+        let r = ui.label(egui::RichText::new(format!("в наборе есть модели из мастерской ({shop})")).color(theme::WARN)).on_hover_text("У игроков без той же подписки на их месте будут ошибки");
+        theme::mark(ui.ctx(), "foliage:workshop", r.rect);
+    }
+    if u.foliage.models.is_empty() {
+        let r = ui.add(egui::Label::new(egui::RichText::new("Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте").color(theme::WARN)).wrap());
+        theme::mark(ui.ctx(), "foliage:pick_hint", r.rect);
+    }
+    // the card scrolls in a short box: it grows to show at least the tiles and the lines under them
+    let need = ui.cursor().top() - top + 16.0;
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("foliage_card_need"), need));
     if let Some(mut name) = u.foliage_kit_name.take() {
         let mut keep = true;
         ui.horizontal(|ui| {

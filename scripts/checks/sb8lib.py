@@ -1,6 +1,8 @@
 """Sandbox editor runs for checks: start a renamed copy on port 27735 with every path under sb8, drive it, stop it by its own PID."""
 import json, os, shutil, socket, subprocess, sys, time
 
+import ownport
+
 SB = 'C:/rh_sandbox'
 # SB8_DIR and SB8_PORT run the same checks in a second sandbox while this one is busy
 W = os.environ.get('SB8_DIR') or SB + '/sb8'
@@ -33,17 +35,8 @@ class Ed:
         log = open(f'{W}/{tag}.log', 'w'), open(f'{W}/{tag}.err', 'w')
         self.proc = subprocess.Popen([EXE, '--control', str(PORT), '--hidden', *args], env=env(extra_env), stdout=log[0], stderr=log[1])
         self.n = 0
-        t0 = time.time()
-        while True:
-            try:
-                self.sock = socket.create_connection(('127.0.0.1', PORT), timeout=600)
-                break
-            except OSError:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f'editor exited {self.proc.returncode}')
-                if time.time() - t0 > 120:
-                    raise RuntimeError('no control port')
-                time.sleep(0.3)
+        ownport.wait(self.proc, PORT, f'{W}/{tag}.err', 180)
+        self.sock = socket.create_connection(('127.0.0.1', PORT), timeout=600)
         self.f = self.sock.makefile('rwb')
 
     def call(self, **cmd):

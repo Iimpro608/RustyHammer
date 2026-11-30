@@ -50,7 +50,11 @@ pub struct Setup {
     pub name: String,
 }
 
+/// tools++ folder: WF_TOOLSPP when set (the checks), else shipped beside the editor.
 fn tools_pp() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("WF_TOOLSPP").map(PathBuf::from).filter(|d| d.join("vbsp++.exe").is_file()) {
+        return Some(d);
+    }
     crate::app::resource_dir("../toolsplusplus/tools++_windows", "vbsp++.exe").or_else(|| crate::app::resource_dir("toolsplusplus/tools++_windows", "vbsp++.exe"))
 }
 

@@ -58,15 +58,26 @@ Run one by one on the release exe of 22a9cb1 (41c84a0 merged with integration), 
 | newmap_sizes | ok | — |
 
 - 09eb4df fixes two checks: they counted the empty `cordons` block every Hammer map has; the editor (rightly) does not list it.
-- `cargo test` on the merged code: not run (paused for the folder move before it started). Last count 101 passed, on 41c84a0 before the merge.
-- rp_duskfall opens in 4.2 s alone; in the survey sequence 32 s, once 177 s with the CPU at 99 % from other builds. Cause not found.
 
-## In progress (uncommitted work committed as WIP, not built into a checked exe)
+## Batch after the folder move (2026-11-30)
 
-- «Область» spawn on the ground (`buildjob.rs` `area_box` / `spawn_on_ground`): spawn 8 units over the surface under the camera (box middle when the camera is outside a selection box), the box reaches down to it. `newmap_buildmodes.py` updated (camera at 1400, spawn z 0..40, box reaches the ground, BSP spawn there). Not run.
-- Foreign maps: outlines with plain names over the 3D view (`foreign.rs` `build_shapes`, `ui/foreign.rs` `outlines`): func_instance contents from the instance file (brush boxes from plane points, entity crosses; a 64 box and «файла нет рядом с картой» when missing; `.vmf` added when the name has none), info_overlay frame from BasisOrigin/uv, infodecal cross. `foreign` command reports `outlines`, `outline_lines`, `missing_instances`, `first`, `drawn`. Unit test `instance_boxes_from_plane_points`. Not run.
-- `newmap_foreign_edits.py`: per edit a fresh copy, save, byte proof: move prop/brush = differences only inside the block and only position lines; delete = original minus exactly the block; add prop / world brush / func_detail = original plus exactly one block; instance fixture from the source-vmf sample (4 instances, 1 missing, 33 lines). Not run.
-- Next step: build, `cargo test`, run newmap_foreign_edits (1.0 and NM_SCALE=1.5) and newmap_buildmodes 1.0/1.5, look at the fe_* shots, fix, commit, hand to wf-merge. Merge integration (335f209) first.
+Release exe of the newmap branch merged with integration f0fcf5b, sandbox scratchpad/sbnew. `cargo test --release`: 158 passed, 0 failed.
+
+| check | 1.0 | 1.5 |
+|---|---|---|
+| newmap_grounds (new) | ok (14): the six grounds against the game's material files; grass on screen [77,85,52] | ok (14), [79,86,52] |
+| newmap_bounds | ok (19), grass alpha 255 kept on grown squares | ok (19), nmb15_3d.png looked at |
+| newmap_heightmap | ok (25), grass alpha 255 on squares from the picture | ok (25) |
+| newmap_buildmodes | ok (28): «Область» spawn on the ground (z 8 under a camera at 1400), BSP spawn there; «Щадящий режим»: vbsp/vrad seen at idle priority with `-threads cores/4` | ok (28), nmbm15_dialog_full.png looked at |
+| newmap_foreign_edits (new) | ok (30): rp_duskfall 36.8 MB and complex.vmf, move/delete/add of a prop and a brush (world and func_detail) touch only their block | ok on complex.vmf, names no longer overlap |
+| newmap_foreign | OK, 18 files, m.vmf with a `//` line opens, saves byte for byte, edits stay in their blocks | — |
+| newmap_foreign_ui | ok | ok |
+| newmap_pace (new) | ok: the next command answers within 1 s after a new map, an open of rp_duskfall and a save; the picture is still written | ok |
+| newmap_flow / starter / create / settings / sizes | ok | ok (sizes 1.0 only) |
+
+- Grounds: «Трава» was BLENDDIRTGRASS001A at alpha 0, which shows nature/dirtfloor012a (dark dirt). It is written at 255 now (dirtfloor006a, green). The other five show their own texture at 0 (or are not blends). Heightmap and bounds copy the ground's alpha onto new squares. wf-terrain needs no change.
+- Slow opens in a series: after every new map, open of another map and save, the start screen's picture (a 960×540 shot) waited 3 s for the scene to warm up (8 s offscreen) inside the command queue, and every command waited behind it; under load longer. It is now taken beside the queue. rp_duskfall 1.6–1.9 s per open in a series of four (was 4.6–11 s), the small map 0.2–0.3 s (was 2.8–3.4 s). Once, under other builds, an open took 24 s with the loader at 1.3 s: the main thread was held 21 s between the scene build and the catalogue pass; not reproduced in 12 more opens, cause not found.
+- `WF_TOOLSPP` names the tools++ folder (the checks set it). Since the move, `../toolsplusplus` beside the editor no longer exists, plain builds fall back to the game's vbsp, and that one refuses the «День» sky sky_day01_01; the error now says so in Russian. The default location is the lead's call (reported).
 
 ### Foreign maps (newmap_foreign.py, 17 files)
 
@@ -83,7 +94,7 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 
 ## Open
 
-- Not done for foreign maps: func_instance contents are not drawn (a marker only), info_overlay is not drawn, Hammer groups select brush by brush, cordons are not shown. A file without a `world` block (the crate's hand-made instance list) is refused as before, nothing is written.
-- «Область» puts the spawn where the camera is, in the air when the camera is high.
-- wf-assets' pack stage (branch assets) has to come before «В игру» when it lands in plainbuild.rs.
+- Foreign maps: func_instance contents, info_overlay and infodecal are outlines with names only (not real geometry); Hammer groups select brush by brush, cordons are not shown. A file without a `world` block is refused as before, nothing is written.
+- Plain builds need tools++ found by default after the move (see above).
+- Opening «Собрать карту» again leaves the previous «Сборка готова» window behind it, its title shows above the dialog.
 - The limits window reads the last build of the working copy (rp_wf_edit) even on a plain map; plain maps' own BSP is not read there yet.

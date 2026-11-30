@@ -16,6 +16,7 @@ mod grips;
 mod handles;
 mod more;
 mod newmap;
+mod nogame;
 mod ortho;
 pub(crate) mod overlay;
 pub(crate) mod resources;
@@ -204,6 +205,8 @@ pub struct UiState {
     pub block_shape: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
+    /// What the brush card showed this frame, for the `ui` command.
+    pub brush_card: Option<serde_json::Value>,
     /// «Блок» has looked at the camera since it was picked (and tipped a flat one down).
     block_seen: bool,
     /// The block was started on a brush: its far corner is found on the start's level, through whatever
@@ -317,6 +320,7 @@ impl UiState {
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
             block_seen: false,
+            brush_card: None,
             block_level: false,
             block_box: None,
             block_stuck: [false; 4],
@@ -355,7 +359,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -783,7 +787,7 @@ fn hotkeys(
     if jp(KeyCode::F12) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if std::fs::create_dir_all(&cli.shots_dir).is_ok() {
-            actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None });
+            actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None, even: false });
         }
     }
     if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
@@ -3046,6 +3050,7 @@ fn ui_system(
         let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
         let cat_rows: Vec<serde_json::Value> =
             u.browser.cat_rows.iter().zip(&u.browser.cat_labels).take(24).map(|(p, l)| serde_json::json!({"model": p, "title": l, "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone()), "kind": cat.map(|c| c.tags_of(p).into_iter().find(|t| t.starts_with("kind_"))), "noun": cat.and_then(|c| c.tags.get(p)).map(|a| a.noun.clone()), "pack": cat.and_then(|c| c.item(p)).map(|i| i.pack.clone())})).collect();
+        let brush_card = u.brush_card.take();
         actions.ui_report = serde_json::json!({
             "tab": match u.tab { Tab::Browser => "browser", Tab::World => "world", _ => "props" },
             "tool": format!("{:?}", u.tool),
@@ -3093,6 +3098,7 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
         });
+        actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);

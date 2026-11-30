@@ -1284,8 +1284,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
                 }
-            } else if let (Some(p), Some((_, n))) = (origin, hit) {
-                ghost_origin = Some(world.resource::<UiState>().lamp.origin(p, n));
+            } else if let (Some(p), Some((hp, n))) = (origin, hit) {
+                // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
+                let at = if n.y.abs() < 0.7 { hp } else { p };
+                let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
+                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1332,9 +1335,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             kv: scale_kv,
                         },
                         None => {
-                            let (p, n) = hit.unwrap_or((o, Vec3::Y));
+                            let n = hit.map_or(Vec3::Y, |h| h.1);
                             crate::lamp::show_light(world);
-                            world.resource::<UiState>().lamp.place(origin.unwrap_or(p), n)
+                            world.resource::<UiState>().lamp.place_at(o, n)
                         }
                     };
                     world.resource_mut::<Actions>().push(a);
@@ -2842,21 +2845,43 @@ fn ui_system(
 
     // windows
     if let Some(r) = &restore {
-        egui::Window::new("Найдена автокопия").constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
-            ui.label(format!(
-                "Автокопия {} новее рабочей копии карты: в ней {}, которых нет в файле.",
-                if r.age_min == 0 { "минуту назад".to_string() } else { format!("от {} назад", crate::names::count(r.age_min as usize, "минуты", "минут", "минут")) },
-                crate::names::count(r.count(), "изменённая вещь", "изменённые вещи", "изменённых вещей")
-            ));
-            ui.label(kb("Так бывает, если редактор закрылся без сохранения или упал."));
-            ui.horizontal(|ui| {
-                if ui.button("Восстановить").clicked() {
-                    actions.push(Action::Restore { apply: true });
-                }
-                if ui.button("Не нужно").on_hover_text("Автокопия будет переименована в .discarded.vmf").clicked() {
-                    actions.push(Action::Restore { apply: false });
-                }
-            });
+        let when = if r.age_min == 0 { "меньше минуты назад".to_string() } else { format!("{} назад", crate::names::count(r.age_min as usize, "минуту", "минуты", "минут")) };
+        let changes = crate::names::count(r.count(), "изменение", "изменения", "изменений");
+        // above the floating bars and the first-steps card: the answer decides what the map is
+        egui::Window::new("Несохранённая работа").order(egui::Order::Foreground).constrain_to(crate::ui::theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(&ctx, |ui| {
+            ui.set_max_width(460.0);
+            if r.same {
+                ui.label(format!("В прошлый раз редактор закрылся, не сохранив карту. Работа уцелела: {changes}, записано {when}."));
+                ui.label(kb("После восстановления карту нужно сохранить как обычно."));
+                ui.horizontal_wrapped(|ui| {
+                    let yes = ui.button(format!("Восстановить несохранённое ({changes})"));
+                    crate::ui::theme::mark(ui.ctx(), "restore:yes", yes.rect);
+                    if yes.clicked() {
+                        actions.push(Action::Restore { apply: true });
+                    }
+                    let no = ui.button("Не нужно").on_hover_text("Копия не удаляется: она останется в папке данных редактора");
+                    crate::ui::theme::mark(ui.ctx(), "restore:no", no.rect);
+                    if no.clicked() {
+                        actions.push(Action::Restore { apply: false });
+                    }
+                });
+            } else {
+                let what = if r.said > 0 { format!(" ({changes})") } else { String::new() };
+                ui.label(format!("Осталась копия несохранённой работы над этой картой{what}, записана {when}. Но сама карта с тех пор изменилась: её сохранили заново или правили в другой программе."));
+                ui.label(kb("Поэтому копия не накладывается на карту — так можно было бы потерять новое. Её можно открыть рядом как отдельную карту и перенести нужное."));
+                ui.horizontal_wrapped(|ui| {
+                    let open = ui.button("Открыть как отдельную карту").on_hover_text("Копия сохранится рядом с картой под новым именем и откроется. Сама карта не изменится");
+                    crate::ui::theme::mark(ui.ctx(), "restore:open", open.rect);
+                    if open.clicked() {
+                        actions.push(Action::Restore { apply: true });
+                    }
+                    let del = ui.button("Удалить копию");
+                    crate::ui::theme::mark(ui.ctx(), "restore:delete", del.rect);
+                    if del.clicked() {
+                        actions.push(Action::Restore { apply: false });
+                    }
+                });
+            }
         });
     }
     // a clean save is not news worth a window that waits for «Понятно» and outlives the map

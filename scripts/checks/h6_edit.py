@@ -6,6 +6,7 @@ usage: h6_edit.py [scale]"""
 import shutil, sys, time
 sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
+from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h6_' + scale.replace('.', '')
@@ -190,6 +191,7 @@ try:
     check(spot is not None, f'an empty spot on screen: {spot}')
     click(spot)
     check(info()['sel'] is None, f'a click on the ground drops it: {info()["sel"]}')
+    stands(ed, check, 'at the end')
 finally:
     ed.stop()
 print('FAILS', len(FAILS))

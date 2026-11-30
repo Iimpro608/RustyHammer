@@ -8,7 +8,7 @@ use bevy::prelude::*;
 
 use super::geom::{V2, Wall, add2, len2, mul2, seg_dist, sub2};
 use super::parts::{Built, Part};
-use super::{BuildUi, BuiltCache, Found, HouseReq, Plan, follow, ground, op_plan, plan, room};
+use super::{BuiltCache, Found, HouseReq, Plan, follow, ground, op_plan, plan, room};
 
 /// Ready sizes: (code, card name, length, depth) in units, between wall centrelines.
 pub const SIZES: [(&str, &str, f64, f64); 3] = [("s", "Маленький", 256.0, 192.0), ("m", "Средний", 384.0, 256.0), ("l", "Большой", 512.0, 320.0)];
@@ -91,12 +91,9 @@ pub fn starter_plan(world: &mut World, s: &Spec) -> Result<Plan, String> {
     let rect = |i: usize| -> (V2, V2) {
         if along_x { ([cut(i), a[1]], [cut(i + 1), b[1]]) } else { ([a[0], cut(i)], [b[0], cut(i + 1)]) }
     };
-    let base = {
-        let u = world.resource::<BuildUi>();
-        match u.level {
-            Some(z) => z,
-            None => ground(world, s.c, 1e5).ok_or("под домом нет земли")?.round(),
-        }
+    let base = match super::level_at_point(world, s.c) {
+        Some(z) => z,
+        None => ground(world, s.c, 1e5).ok_or("под домом нет земли")?.round(),
     };
     let corners = room::rect(a, b);
     let side_mid = |k: usize, lo: V2, hi: V2| -> V2 {
@@ -244,7 +241,7 @@ pub fn copy_plan(world: &World, ents: &[u64], to: V2, turn: usize) -> Result<Pla
         let d = sub2(p, c);
         [((to[0] + cs * d[0] - sn * d[1]) * 1000.0).round() / 1000.0, ((to[1] + sn * d[0] + cs * d[1]) * 1000.0).round() / 1000.0]
     };
-    let dz = match world.resource::<BuildUi>().level {
+    let dz = match super::level_at_point(world, to) {
         Some(_) => 0.0,
         None => match (ground(world, c, 1e5), ground(world, to, 1e5)) {
             (Some(a), Some(b)) => (b - a).round(),

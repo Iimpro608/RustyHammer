@@ -165,17 +165,26 @@ fn dome(ui: &mut egui::Ui, height: f32, bearing: f32, moon: Color32, fog: Color3
     Some((h, b, resp.drag_started() || resp.clicked()))
 }
 
-fn preset_tile(ui: &mut egui::Ui, width: f32, code: &str, title: &str, about: &str, top: Color32, light: Color32) -> bool {
+/// A weather tile: the preset's sky as its picture, under it a strip of land in the preset's light.
+fn preset_tile(ui: &mut egui::Ui, width: f32, code: &str, title: &str, about: &str, top: Color32, light: Color32, sky: Option<&egui::TextureHandle>) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 58.0), Sense::click());
     theme::mark(ui.ctx(), format!("world:preset:{code}"), r);
     let p = ui.painter_at(r);
     p.rect_filled(r, 6, top);
+    if let Some(t) = sky {
+        // the upper half of the side face: sky above the horizon
+        egui::Image::new(t).uv(Rect::from_min_max(egui::pos2(0.0, 0.05), egui::pos2(1.0, 0.5))).corner_radius(6).paint_at(ui, r);
+        // the weather's haze over it
+        p.rect_filled(r, 6, top.gamma_multiply(0.35));
+    }
     let font = if title.chars().count() as f32 * 7.0 > width - 14.0 { 11.0 } else { 12.5 };
     // a strip of land under the sky, lit by the preset's light
     let ground = Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 18.0), r.max);
     p.rect_filled(ground, egui::CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 }, light.gamma_multiply(0.22));
     p.circle_filled(egui::pos2(r.right() - 18.0, r.top() + 16.0), 7.0, light);
-    p.text(egui::pos2(r.left() + 8.0, r.bottom() - 9.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(font), Color32::from_gray(235));
+    let at = egui::pos2(r.left() + 8.0, r.bottom() - 9.0);
+    p.text(at + vec2(1.0, 1.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(font), Color32::from_black_alpha(200));
+    p.text(at, egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(font), Color32::from_gray(240));
     p.rect_stroke(r, 6, Stroke::new(if resp.hovered() { 2.0 } else { 1.0 }, if resp.hovered() { ACCENT } else { LINE }), egui::StrokeKind::Inside);
     resp.on_hover_text(about).clicked()
 }
@@ -310,9 +319,13 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
                             }
                         });
                     };
-                    let (own, rest): (Vec<&String>, Vec<&String>) = cx.names.iter().partition(|n| zones::KINDS.iter().any(|(k, _)| k.eq_ignore_ascii_case(n)));
-                    for n in &own {
-                        pick(ui, n);
+                    let plain_named = zones::kinds(w.plain);
+                    let (_, rest): (Vec<&String>, Vec<&String>) = cx.names.iter().partition(|n| plain_named.iter().any(|(k, _)| k.eq_ignore_ascii_case(n)));
+                    // in the list's own order: open air first, then indoors and caves
+                    for (k, _) in plain_named {
+                        if let Some(n) = cx.names.iter().find(|n| n.eq_ignore_ascii_case(k)) {
+                            pick(ui, n);
+                        }
                     }
                     if !rest.is_empty() {
                         let r = egui::CollapsingHeader::new(format!("Другие звуки игры ({})", rest.len())).id_salt("world_zone_more").show(ui, |ui| {
@@ -348,7 +361,7 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
             }
         }
         ui.add_space(4.0);
-        let new_kind = w.zone_kind.clone().or_else(|| picked.map(|z| z.name.clone())).unwrap_or_else(|| zones::KINDS[0].0.to_string());
+        let new_kind = w.zone_kind.clone().or_else(|| picked.map(|z| z.name.clone())).unwrap_or_else(|| zones::default_kind(w.plain, &cx.names));
         let r = ui.add_sized([ui.available_width().min(260.0), 30.0], egui::Button::new(if w.zone_add { "Отменить: не ставить зону" } else { "Добавить зону…" }).selected(w.zone_add));
         theme::mark(ui.ctx(), "world:zone_add", r.rect);
         if r.on_hover_text("Следующий щелчок по земле ставит туда новую зону").clicked() {
@@ -394,8 +407,10 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
         sky_thumb(w, lib, &ctx, s);
     }
     let skies = if w.sky_pick { world::skies_of(w, lib) } else { Vec::new() };
-    // pictures of the choice come a couple per frame, so opening it does not stall the view
-    let missing: Vec<String> = skies.iter().filter(|s| !w.thumbs.contains_key(*s)).take(2).cloned().collect();
+    let file_sky = ed.doc.world_key_file("skyname");
+    // pictures of the weather tiles and of the choice come a couple per frame, so opening does not stall the view
+    let tiles = world::TILES.iter().filter_map(|c| PRESETS.iter().find(|p| p.code == *c)).map(|p| p.sky.to_string()).chain(file_sky.clone());
+    let missing: Vec<String> = tiles.chain(skies.iter().cloned()).filter(|s| !w.thumbs.contains_key(s)).take(2).collect();
     for s in &missing {
         sky_thumb(w, lib, &ctx, s);
     }
@@ -413,20 +428,24 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
 
     let r = egui::ScrollArea::vertical().id_salt("world_scroll").auto_shrink([false, false]).show(ui, |ui| {
         let full = ui.available_width();
-        ui.label(theme::dim("Ночь всей карты. Всё сразу видно в окне; отменяется Ctrl+Z"));
+        ui.label(theme::dim("Погода всей карты: щёлкните плитку. Всё сразу видно в окне; отменяется Ctrl+Z"));
         ui.add_space(4.0);
         let tw = ((full - 12.0) / 3.0).floor();
+        let own_sky = sky.as_deref().is_some_and(|s| !world::stock_sky(s));
         egui::Grid::new("world_presets").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
-            for (i, p) in PRESETS.iter().enumerate() {
+            for (i, p) in world::TILES.iter().filter_map(|c| PRESETS.iter().find(|p| p.code == *c)).enumerate() {
                 let light = c32(rgb(Some(p.moon)).unwrap_or([200, 200, 200]));
-                if preset_tile(ui, tw, p.code, p.title, p.about, c32(p.fog), light) {
+                let pic = w.thumbs.get(p.sky).cloned().flatten();
+                let about = if own_sky { format!("{}. Своё небо карты остаётся", p.about) } else { p.about.to_string() };
+                if preset_tile(ui, tw, p.code, p.title, &about, c32(p.fog), light, pic.as_ref()) {
                     reqs.push(WorldReq { op: "preset".into(), preset: Some(p.code.into()), ..Default::default() });
                 }
                 if i % 3 == 2 {
                     ui.end_row();
                 }
             }
-            if preset_tile(ui, tw, FROM_FILE, "Как в файле", "Луна, туман и тени — как записано в файле карты, без правок этого сеанса", c32(fog_now), c32(moon_now)) {
+            let pic = file_sky.as_ref().and_then(|s| w.thumbs.get(s).cloned().flatten());
+            if preset_tile(ui, tw, FROM_FILE, "Как в файле", "Луна, туман, тени и небо — как записано в файле карты, без правок этого сеанса", c32(fog_now), c32(moon_now), pic.as_ref()) {
                 reqs.push(WorldReq { op: "preset".into(), preset: Some(FROM_FILE.into()), ..Default::default() });
             }
         });
@@ -552,13 +571,13 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
                     if r.on_hover_text("Дальний вид за краем карты укрывается тем же туманом, что и сама карта").changed() {
                         reqs.push(WorldReq { op: "sky_fog".into(), on: Some(on), ..Default::default() });
                     }
-                    note(ui, GAME_ONLY);
+                    note(ui, AT_ONCE);
                 });
             }
         }
 
         theme::rule(ui);
-        heading(ui, "Диск луны", GAME_ONLY);
+        heading(ui, "Диск луны", AT_ONCE);
         let disc = part("disc");
         if disc["present"] != true {
             ui.label(theme::dim("Луны на небе не видно — светит, но самой её нет"));

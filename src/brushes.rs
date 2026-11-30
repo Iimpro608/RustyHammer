@@ -165,6 +165,9 @@ pub struct BrushSel {
     carried_key: Option<(Vec<u64>, bool)>,
     pub name: Option<String>,
     pub split_next: bool,
+    /// Brushes a hand edit just turned from built parts into plain ones, and how many parts: the card
+    /// says so while they stay selected.
+    pub released: Option<(BTreeSet<u64>, usize)>,
     last_click: Option<(Instant, u64)>,
     drag: Option<(Transform, Vec<(Entity, Transform)>)>,
 }
@@ -188,9 +191,15 @@ pub struct BrushView {
     pub problems: Vec<BProblem>,
     pub ghosts: Vec<([f64; 3], [f64; 3])>,
     pub boxes: Vec<([f64; 3], [f64; 3])>,
+    /// The brush of each of oxes.
+    pub ids: Vec<u64>,
     pub hidden: usize,
     pub split_next: bool,
     pub forget: usize,
+    /// Selected brushes that belong to parts of «Строить», and how many parts.
+    pub built: usize,
+    /// Parts a hand edit just made plain, when the selection is still those brushes.
+    pub released: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -293,6 +302,9 @@ pub struct BrushReq {
     pub side: Option<usize>,
     #[serde(default)]
     pub dist: Option<f64>,
+    /// «face_toward»: instead of side, the side whose outward normal is this one.
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
     /// «corners_move»: corners as they are and where they go, pairwise.
     #[serde(default)]
     pub from: Option<Vec<[f64; 3]>>,
@@ -303,8 +315,8 @@ pub struct BrushReq {
     pub class: Option<String>,
 }
 
-/// Material of a new block when none is given.
-pub const BOX_MATERIAL: &str = "DEV/DEV_MEASUREGENERIC01B";
+/// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
+pub const BOX_MATERIAL: &str = "STONE/STONEWALL006A";
 /// Smallest side of a new block, Source units: thinner blocks make vbsp drop faces.
 pub const BOX_MIN: f64 = 1.0;
 type SolidChange = (u64, Option<String>, SolidOwner);
@@ -390,10 +402,12 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
 fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
     let (solids, leaves, renames, parts) = release_parts(world, solids);
     editor::apply_mixed(world, label, leaves, solids)?;
+    let ids: Vec<u64> = ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect();
     if parts > 0 {
         crate::build::refresh(world);
+        world.resource_mut::<BrushSel>().released = Some((ids.iter().copied().collect(), parts));
     }
-    Ok((ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect(), parts))
+    Ok((ids, parts))
 }
 
 /// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
@@ -555,7 +569,7 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 }
 
 impl Brushes {
-    fn pickable(&self, id: u64) -> bool {
+    pub(crate) fn pickable(&self, id: u64) -> bool {
         self.info.get(&id).is_some_and(|i| !i.geo.disp && !i.geo.tools && !self.hidden.contains(&id) && self.shown(i))
     }
 
@@ -718,7 +732,8 @@ impl Brushes {
         self.ctx.sizes.keys().filter(|n| !n.starts_with("tools/")).cloned().collect()
     }
 
-    fn faces(&self, id: u64) -> Option<&Vec<(ChunkKey, Acc)>> {
+    /// A brush's faces as they are drawn now, by chunk.
+    pub fn faces(&self, id: u64) -> Option<&Vec<(ChunkKey, Acc)>> {
         self.info.get(&id)?.cur.as_ref().or_else(|| self.orig.get(&id))
     }
 
@@ -1291,6 +1306,10 @@ fn refresh_view(world: &mut World) {
         (!mine.is_empty()).then(|| names.iter().find(|(_, hs)| hs.len() == mine.len() && hs.iter().all(|h| mine.contains(h.as_str()))).map(|(n, _)| n.clone())).flatten()
     });
     let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
+    v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
+    if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
+        v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
+    }
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
         v.hi = hi;
@@ -1313,6 +1332,7 @@ fn refresh_view(world: &mut World) {
         };
         *owners.entry(o).or_default() += 1;
         v.boxes.push((i.geo.lo, i.geo.hi));
+        v.ids.push(*id);
     }
     let mut mats: Vec<(String, usize)> = mats.into_iter().collect();
     mats.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1886,6 +1906,85 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["walls"] = json!(all);
             Ok(with_release(v, parts))
         }
+        "merge" => {
+            let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            if ids.len() < 2 {
+                return Err("Слить: выберите два браша или больше (Shift+щелчок)".into());
+            }
+            let (texts, owners) = {
+                let ed = world.resource::<Editor>();
+                let mut texts = Vec::new();
+                let mut owners: Vec<SolidOwner> = Vec::new();
+                // each drawn block is a func_detail of its own: entities with the same keys count as one
+                let keys = |o: &SolidOwner| ed.doc.owner_kv(o).map(|kv| kv.into_iter().filter(|(k, _)| k != "id").collect::<Vec<_>>());
+                for id in &ids {
+                    let (Some(t), Some(o)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { return Err(format!("{id}: no such brush")) };
+                    if owners.first().is_some_and(|x| x != o && keys(x) != keys(o)) {
+                        return Err("браши разного вида (мир, func_detail…) — сначала «В мир» или «В сущность» для всех".into());
+                    }
+                    owners.push(o.clone());
+                    texts.push(t.to_string());
+                }
+                (texts, owners)
+            };
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::reshape::merge(&texts, || ed.doc.alloc_id())
+            };
+            let out = out.map_err(|e| e.text().to_string())?;
+            let mut solids = vec![(ids[0], Some(out), owners[0].clone())];
+            solids.extend(ids[1..].iter().zip(&owners[1..]).map(|(id, o)| (*id, None, o.clone())));
+            let (kept, parts) = apply_hand_edit(world, "Слить браши", solids, &ids[..1])?;
+            select(world, kept.clone(), false, Some(kept[0]), None);
+            let mut v = info(world)?;
+            v["merged"] = json!(ids.len());
+            Ok(with_release(v, parts))
+        }
+        "subtract" => {
+            let sel: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            let last = world.resource::<BrushSel>().last_click.map(|c| c.1);
+            let Some(cutter) = r.brush.or(last).filter(|c| sel.contains(c)) else {
+                return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
+            };
+            let targets: Vec<u64> = sel.iter().copied().filter(|id| *id != cutter).collect();
+            if targets.is_empty() {
+                return Err("Вычесть: выберите браш, из которого вырезать, потом с Shift тот, что вычесть".into());
+            }
+            let mut solids: Vec<SolidChange> = Vec::new();
+            let mut kept: Vec<u64> = Vec::new();
+            {
+                let mut ed = world.resource_mut::<Editor>();
+                let (Some(c), Some(co)) = (ed.doc.solid(cutter).map(str::to_string), ed.doc.solid_owner(cutter).cloned()) else { return Err(format!("{cutter}: no such brush")) };
+                for id in &targets {
+                    let (Some(t), Some(o)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
+                    let pieces = crate::reshape::subtract(&t, &c, || ed.doc.alloc_id()).map_err(|e| e.text().to_string())?;
+                    let Some(pieces) = pieces else { continue };
+                    let mut pieces = pieces.into_iter();
+                    match pieces.next() {
+                        Some(first) => {
+                            solids.push((*id, Some(first), o.clone()));
+                            kept.push(*id);
+                        }
+                        None => solids.push((*id, None, o.clone())),
+                    }
+                    for p in pieces {
+                        let nid = ed.doc.alloc_id();
+                        let p = crate::reshape::with_new_ids(&p, nid, || ed.doc.alloc_id());
+                        solids.push((nid, Some(p), o.clone()));
+                        kept.push(nid);
+                    }
+                }
+                if solids.is_empty() {
+                    return Err("вычитаемый браш не заходит в остальные выбранные".into());
+                }
+                solids.push((cutter, None, co));
+            }
+            let (kept, parts) = apply_hand_edit(world, "Вычесть браш", solids, &kept)?;
+            select(world, kept.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(kept);
+            Ok(with_release(v, parts))
+        }
         "to_world" | "tie" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.is_empty() {
@@ -1946,8 +2045,23 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
-        "face_move" => {
-            let (Some(id), Some(side), Some(dist)) = (r.brush, r.side, r.dist) else { return Err("face_move: give brush, side and dist".into()) };
+        "face_move" | "face_toward" => {
+            let (Some(id), Some(dist)) = (r.brush, r.dist) else { return Err(format!("{}: give brush and dist", r.op)) };
+            let side = match (r.side, r.normal) {
+                (Some(s), _) => s,
+                (None, Some(n)) => {
+                    let ed = world.resource::<Editor>();
+                    let solid = ed.doc.solid(id).and_then(brushedit::parse).ok_or_else(|| format!("{id}: no such brush"))?;
+                    let (faces, _) = crate::brush::solid_faces(&solid);
+                    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                    faces
+                        .iter()
+                        .find(|f| (f.normal[0] * n[0] + f.normal[1] * n[1] + f.normal[2] * n[2]) / l > 0.999)
+                        .map(|f| f.side_index)
+                        .ok_or("С этой стороны у браша нет прямой грани: косую грань двигают в 3D, ручкой на ней")?
+                }
+                _ => return Err("face_move: give side or normal".into()),
+            };
             if dist.abs() < 1e-6 {
                 return info(world);
             }
@@ -1958,6 +2072,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             if brushedit::has_disp(&text) {
                 return Err(format!("{id}: ground patches are shaped with «Рельеф»"));
+            }
+            // a wall's top, faces and free ends are its measurements: the recipe takes them and the part stays
+            if let Some((ent, set)) = crate::build::edit::face_set(world, id, side, dist) {
+                let v = crate::build::op(world, crate::build::HouseReq { op: "edit".into(), ent: Some(ent), set: Some(set), ..Default::default() })?;
+                let new = v.get("ent").and_then(|x| x.as_u64()).unwrap_or(ent);
+                let ids: Vec<u64> = world.resource::<crate::build::BuiltCache>().parts.iter().find(|f| f.ent == new).map(|f| f.solids.clone()).unwrap_or_default();
+                if !ids.is_empty() {
+                    select(world, ids.clone(), false, Some(ids[0]), None);
+                }
+                let mut v = info(world)?;
+                v["part"] = json!(new);
+                return Ok(v);
             }
             let Some(out) = brushedit::move_face(&text, side, dist) else {
                 return Err("Грань так не встанет: браш вывернется или потеряет другую грань".into());
@@ -2217,6 +2343,8 @@ pub fn info(world: &mut World) -> ActionResult {
         "detached": b.detached.len(),
         "brushes": b.info.len(),
         "split_next": v.split_next,
+        "built": v.built,
+        "released": v.released,
     }))
 }
 
@@ -2400,6 +2528,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     if !v.mats.is_empty() {
         ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", m.rsplit('/').next().unwrap_or(m))).collect::<Vec<_>>().join(" · ")));
     }
+    if v.released > 0 {
+        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми брашами ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
+        theme::mark(ui.ctx(), "brush:released", r.rect);
+    } else if v.built > 0 {
+        let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми брашами."));
+        theme::mark(ui.ctx(), "brush:built", r.rect);
+    }
     let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным брашам или по одной грани");
     theme::mark(ui.ctx(), "brush:faces", b.rect);
     if b.clicked() {
@@ -2430,10 +2565,14 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.add_space(6.0);
     theme::section(ui, "Действия");
     ui.horizontal_wrapped(|ui| {
-        if ui.button("⟲ 90°").on_hover_text("Повернуть на 90° влево").clicked() {
+        let b = ui.button("⟲ 90°").on_hover_text("Повернуть на 90° влево");
+        theme::mark(ui.ctx(), "brush:rot_l", b.rect);
+        if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(90.0), ..Default::default() }));
         }
-        if ui.button("⟳ 90°").on_hover_text("Повернуть на 90° вправо").clicked() {
+        let b = ui.button("⟳ 90°").on_hover_text("Повернуть на 90° вправо");
+        theme::mark(ui.ctx(), "brush:rot_r", b.rect);
+        if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(-90.0), ..Default::default() }));
         }
         if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
@@ -2487,6 +2626,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         });
     });
     ui.data_mut(|d| d.insert_temp(cid, class));
+    if v.count >= 2 {
+        let b = ui.button("Слить в один").on_hover_text("Браши, которые вместе дают ровный выпуклый объём, станут одним брашем");
+        theme::mark(ui.ctx(), "brush:merge", b.rect);
+        if b.clicked() {
+            actions.push(req("merge"));
+        }
+        let b = ui.button("Вычесть").on_hover_text("Браш, выбранный последним, вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
+        theme::mark(ui.ctx(), "brush:subtract", b.rect);
+        if b.clicked() {
+            actions.push(req("subtract"));
+        }
+    }
     ui.add_space(6.0);
     theme::section(ui, "Своё имя");
     // the typed name belongs to this selection; another brush starts from its own name

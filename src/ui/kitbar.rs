@@ -36,6 +36,12 @@ pub fn takes_digits() -> bool {
     BAR.lock().unwrap().open
 }
 
+/// Pieces snap against each other only while the strip is open; otherwise a model whose size happens to be a
+/// multiple of 64 (a tree, a rock) would be pulled onto the kit grid like a wall piece.
+pub fn building() -> bool {
+    BAR.lock().unwrap().open
+}
+
 const DIGITS: [KeyCode; SLOTS] = [
     KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5,
     KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9,

@@ -80,6 +80,7 @@ pub fn system(
     ground: Option<Res<crate::disp_new::TerrainDraw>>,
     world: Option<Res<crate::world::WorldUi>>,
     hm: Res<crate::heightmap::HeightmapState>,
+    mut lessons: ResMut<crate::lessons::Lessons>,
     mut st: Local<Starter>,
 ) -> Result {
     let Some(ed) = ed else { return Ok(()) };
@@ -92,7 +93,7 @@ pub fn system(
         st.empty = is_empty(&ed.doc);
     }
     let path = ed.doc.path.clone();
-    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open() || hm.open;
+    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open() || hm.open || lessons.active();
     if !st.empty || busy || st.closed.contains(&path) {
         return Ok(());
     }
@@ -105,6 +106,7 @@ pub fn system(
     let text_h = |ui: &egui::Ui, t: &TileDef| centred(ui, t.title, 15.0, TEXT, tw - 12.0).size().y + if with_sub { centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0).size().y + 2.0 } else { 0.0 };
     let mut pick: Option<&'static str> = None;
     let mut close = false;
+    let mut learn = false;
     egui::Area::new(egui::Id::new("starter_tiles"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_BOTTOM)
@@ -121,6 +123,10 @@ pub fn system(
                         let r = ui.add(egui::Button::new(egui::RichText::new("Убрать").size(13.0)).frame(false)).on_hover_text("Подсказки вернутся, когда карта откроется снова пустой");
                         theme::mark(ui.ctx(), "starter:close", r.rect);
                         close = r.clicked();
+                        ui.add_space(8.0);
+                        let r = ui.button(egui::RichText::new("Учиться по шагам…").size(13.5)).on_hover_text("Урок на этой карте: дом, мини-замок, сцена на природе или блоки с нуля");
+                        theme::mark(ui.ctx(), "starter:lessons", r.rect);
+                        learn = r.clicked();
                     });
                 });
                 ui.add_space(6.0);
@@ -155,6 +161,10 @@ pub fn system(
         });
     if close {
         st.closed.insert(path);
+    }
+    if learn {
+        lessons.here = true;
+        lessons.picker = true;
     }
     match pick {
         Some("terrain") => u.extra.cmds.push(Cmd::ToolTerrain),

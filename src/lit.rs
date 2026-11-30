@@ -987,15 +987,38 @@ fn rebuild_buffer(world: &mut World) {
 }
 
 /// One record per drawn model, and the MeshTag on its parts pointing at it.
+/// A model's `$illumposition` (studiohdr_t, after the eye position), in Bevy model space.
+fn illum_position(b: &[u8]) -> Option<Vec3> {
+    if b.get(0..4) != Some(b"IDST") {
+        return None;
+    }
+    let f = |o: usize| b.get(o..o + 4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    let p = [f(92)?, f(96)?, f(100)?];
+    p.iter().all(|v| v.is_finite()).then(|| Vec3::from_array(crate::scene::to_bevy32(p)))
+}
+
 fn prop_records(world: &mut World) -> Vec<f32> {
     let Some(bake) = world.resource::<Lit>().bake.clone() else { return Vec::new() };
     let bvh = world.resource::<crate::editor::Editor>().world_bvh.clone();
     let roots: Vec<(u64, Entity, Vec3)> = {
         let ents = world.resource::<Ents>();
+        let ed = world.resource::<crate::editor::Editor>();
+        let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+        let mut illum: HashMap<String, Option<Vec3>> = HashMap::new();
         let mut q = world.try_query::<(Entity, &EntRoot, &Kind)>().unwrap();
         q.iter(world)
             .filter(|(_, _, k)| matches!(k, Kind::Model { .. }))
-            .filter_map(|(e, r, _)| ents.pick.get(&r.id).map(|p| (r.id, e, (p.lo + p.hi) * 0.5)))
+            .filter_map(|(e, r, _)| {
+                let p = ents.pick.get(&r.id)?;
+                // the engine lights a prop at origin + illumposition, not at the middle of its box: a model whose
+                // mesh lies to one side of its origin is lit where the origin stands (against a wall: in it)
+                let at = ed.doc.get(r.id).and_then(|d| {
+                    let m = crate::vfs::normalize(d.get("model")?);
+                    let ip = *illum.entry(m.clone()).or_insert_with(|| vfs.as_ref().and_then(|v| v.read(&m)).and_then(|b| illum_position(&b)));
+                    Some(crate::editor::ent_transform(d).transform_point(ip?))
+                });
+                Some((r.id, e, at.unwrap_or((p.lo + p.hi) * 0.5)))
+            })
             .collect()
     };
     use rayon::prelude::*;

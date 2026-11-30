@@ -20,6 +20,58 @@ pub struct ModelData {
     pub skins: usize,
     pub lods: usize,
     pub tris: usize,
+    /// Share of the triangles in loose pieces of at most `CARD_TRIS` triangles (leaf cards, grass blades).
+    pub card_share: f32,
+}
+
+/// A loose piece this small is a flat card: edge collapse has nothing to merge in it.
+pub const CARD_TRIS: usize = 8;
+
+/// Share of triangles in loose pieces of at most CARD_TRIS triangles; pieces are joined by shared positions
+/// (to a thousandth of a unit), so seams of the UV layout do not split them.
+pub fn card_share(meshes: &[SubMesh]) -> f32 {
+    let mut key = std::collections::HashMap::<[i64; 3], usize>::new();
+    let mut parent: Vec<usize> = Vec::new();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut tri_v = Vec::new();
+    for m in meshes {
+        let ids: Vec<usize> = m
+            .pos
+            .iter()
+            .map(|p| {
+                let k = p.map(|c| (c as f64 * 1000.0).round() as i64);
+                *key.entry(k).or_insert_with(|| {
+                    parent.push(parent.len());
+                    parent.len() - 1
+                })
+            })
+            .collect();
+        for t in m.idx.chunks_exact(3) {
+            let (a, b, c) = (ids[t[0] as usize], ids[t[1] as usize], ids[t[2] as usize]);
+            for (x, y) in [(a, b), (b, c)] {
+                let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+                if rx != ry {
+                    parent[rx] = ry;
+                }
+            }
+            tri_v.push(a);
+        }
+    }
+    if tri_v.is_empty() {
+        return 0.0;
+    }
+    let mut size = std::collections::HashMap::<usize, usize>::new();
+    let roots: Vec<usize> = tri_v.iter().map(|&v| root(&mut parent, v)).collect();
+    for &r in &roots {
+        *size.entry(r).or_default() += 1;
+    }
+    roots.iter().filter(|r| size[r] <= CARD_TRIS).count() as f32 / roots.len() as f32
 }
 
 pub enum ModelError {
@@ -95,6 +147,7 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
         meshes.push(m);
     }
     Ok(ModelData {
+        card_share: card_share(&meshes),
         meshes,
         static_prop: sm.mdl().header.flags.contains(source_mdl::mdl::ModelFlags::STATIC_PROP),
         physics_only: physics_only(&mdl),
@@ -102,4 +155,52 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
         lods: sm.vtx().lod_count,
         tris,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mesh(pos: Vec<[f32; 3]>, idx: Vec<u32>) -> SubMesh {
+        let n = pos.len();
+        SubMesh { pos, nrm: vec![[0.0, 0.0, 1.0]; n], uv: vec![[0.0, 0.0]; n], idx, materials: vec![] }
+    }
+
+    /// `n` loose quads, each two triangles on four vertices of its own.
+    fn cards(n: usize) -> SubMesh {
+        let mut pos = vec![];
+        let mut idx = vec![];
+        for k in 0..n {
+            let x = k as f32 * 10.0;
+            let b = pos.len() as u32;
+            pos.extend([[x, 5.0, 0.0], [x + 1.0, 5.0, 0.0], [x + 1.0, 5.0, 1.0], [x, 5.0, 1.0]]);
+            idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        mesh(pos, idx)
+    }
+
+    /// A connected strip of `n` quads, split along its middle into two meshes that only share positions.
+    fn trunk(n: usize) -> Vec<SubMesh> {
+        let half = |from: usize, to: usize| {
+            let mut pos = vec![];
+            let mut idx = vec![];
+            for k in from..to {
+                let b = pos.len() as u32;
+                let x = k as f32;
+                pos.extend([[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x + 1.0, 0.0, 1.0], [x, 0.0, 1.0]]);
+                idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+            }
+            mesh(pos, idx)
+        };
+        vec![half(0, n / 2), half(n / 2, n)]
+    }
+
+    #[test]
+    fn loose_quads_are_cards_and_a_welded_strip_is_not() {
+        assert_eq!(card_share(&[cards(50)]), 1.0);
+        assert_eq!(card_share(&trunk(40)), 0.0);
+        let mut both = trunk(40);
+        both.push(cards(40));
+        assert!((card_share(&both) - 0.5).abs() < 1e-6);
+    }
 }

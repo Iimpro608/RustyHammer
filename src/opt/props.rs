@@ -18,6 +18,8 @@ pub struct Facts {
     /// Largest side of the rest pose bounds, units.
     pub size: f32,
     pub static_prop: bool,
+    /// Share of the triangles in loose leaf-card pieces (model::card_share).
+    pub cards: f32,
 }
 
 /// One model and its copies on the map.
@@ -214,7 +216,7 @@ pub fn facts(world: &mut World) -> HashMap<String, Facts> {
             continue;
         }
         let f = match editor::model_info(world, &m) {
-            Some(i) => Facts { ok: i.ok, tris: i.tris, lods: i.lods.max(1), size: (i.max - i.min).max_element(), static_prop: i.static_prop },
+            Some(i) => Facts { ok: i.ok, tris: i.tris, lods: i.lods.max(1), size: (i.max - i.min).max_element(), static_prop: i.static_prop, cards: i.card_share },
             None => Facts::default(),
         };
         out.insert(key, f);
@@ -241,10 +243,10 @@ mod tests {
 
     fn facts() -> HashMap<String, Facts> {
         HashMap::from([
-            ("models/cup.mdl".to_string(), Facts { ok: true, tris: 120, lods: 1, size: 8.0, static_prop: true }),
-            ("models/barrel.mdl".to_string(), Facts { ok: true, tris: 900, lods: 3, size: 48.0, static_prop: true }),
-            ("models/house.mdl".to_string(), Facts { ok: true, tris: 9000, lods: 1, size: 600.0, static_prop: true }),
-            ("models/door.mdl".to_string(), Facts { ok: true, tris: 300, lods: 1, size: 100.0, static_prop: false }),
+            ("models/cup.mdl".to_string(), Facts { ok: true, tris: 120, lods: 1, size: 8.0, static_prop: true, cards: 0.0 }),
+            ("models/barrel.mdl".to_string(), Facts { ok: true, tris: 900, lods: 3, size: 48.0, static_prop: true, cards: 0.0 }),
+            ("models/house.mdl".to_string(), Facts { ok: true, tris: 9000, lods: 1, size: 600.0, static_prop: true, cards: 0.0 }),
+            ("models/door.mdl".to_string(), Facts { ok: true, tris: 300, lods: 1, size: 100.0, static_prop: false, cards: 0.0 }),
         ])
     }
 

@@ -577,8 +577,10 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             st.hold = Some((c, 0.0));
         }
         let (at, done) = st.hold.unwrap();
-        let step = if shaping && resting { amount } else { 0.0 };
-        if done >= HOLD_CAP && resting {
+        // what the brush adds while it stays near the anchor counts, moving or not: a cursor or camera jiggled in
+        // place adds by distance and would otherwise slip past the cap
+        let step = if shaping { amount } else { 0.0 };
+        if done >= HOLD_CAP {
             (true, amount, tint)
         } else {
             st.hold = Some((at, done + step));

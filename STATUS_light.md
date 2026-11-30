@@ -1,5 +1,12 @@
 # Branch light: status on 2026-11-30
 
+## Stopped 2026-11-30 (token limit), head 1d34307, handed to wf-merge
+Next step:
+- After integration takes 1d34307, rerun light_walk at 1.5 night and 1.0 day, and cargo test (lamp, lit).
+- Clean the passed sandboxes sbfol, sblw, sbbar and lmx in the scratchpad, keeping only their shots and logs (disk rule).
+- Once newmap a794213 is in integration, check that Escape closes the finished build window. If it does, light_walk's «Закрыть» click becomes a fallback only.
+- The «браш» wording was sent to wf-terrain; no reply yet.
+
 ## Open
 - light_matrix random11_0 (baked, trees hidden) gave a 5.10 difference once with 0% of pixels over 24,
   0.00 on a rerun (wf-world, 2026-11-30). Likely a frame taken before the baked view redrew after the hide;

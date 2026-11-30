@@ -5,6 +5,18 @@ import os, re, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from sb8lib import *
 
+
+def show_tool(e, label):
+    """Opens the «Строить» row (and its «…») until the tile is on screen."""
+    e.settle(4)
+    for mark in ('group:build', 'group:more:build'):
+        if e.rect(f'tool:{label}'):
+            break
+        if e.rect(mark):
+            e.click(mark, frames=6)
+            e.settle(4)
+    return e.rect(f'tool:{label}')
+
 CAM = dict(pos=[-8150, 10900, 1250], ang=[35, 90])
 
 e = Ed('s6c3')
@@ -35,7 +47,7 @@ try:
     e.call(cmd='camera', **CAM)
     sid = e.call(cmd='brush', op='box', lo=[-8400, 11440, 649], hi=[-8208, 11632, 777])['created']
     e.settle(6)
-    check(e.rect('tool:Вершины') is not None, 'the «Вершины» tile is on the strip')
+    check(show_tool(e, 'Вершины') is not None, 'the «Вершины» tile is on the strip')
     e.click('tool:Вершины', frames=6)
     check(e.ui().get('tool') == 'Vertex', f'tool picked: {e.ui().get("tool")}')
     e.call(cmd='brush', op='select', brush=sid)

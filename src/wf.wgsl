@@ -231,8 +231,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.y < 0.5) {
         c = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
+    if (p.flags.z > 1.5) {
+        c = c * c2;
+    }
 #ifdef VERTEX_COLORS
-    if (p.flags.z > 0.5) {
+    if (p.flags.z > 0.5 && p.flags.z < 1.5) {
         c = vec4<f32>(mix(c.rgb, c2.rgb, clamp(in.color.a, 0.0, 1.0)), c.a);
     }
 #endif
@@ -302,12 +305,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         // the night preview of env.rs
         let moon = lights.directional_lights[0];
         light = lights.ambient_color.rgb * (0.55 + 0.45 * sky) + moon.color.rgb * max(dot(n, moon.direction_to_light), 0.0);
+        // unlit materials (sky room clouds, sprites) keep their own colour at night, as in the game
+        if (p.flags.w > 0.5) {
+            light = vec3<f32>(1.0);
+        }
         out = vec4<f32>(c.rgb * light, c.a);
     }
     // the fog binding exists only for views with DistanceFog
 #ifdef DISTANCE_FOG
     let fog = bevy_pbr::mesh_view_bindings::fog;
-    if (fog.mode == 1u) {
+    // flags.w: 2 unlit and $nofog, -1 lit and $nofog
+    let nofog = p.flags.w > 1.5 || p.flags.w < -0.5;
+    if (fog.mode == 1u && !nofog) {
         out = bevy_pbr::fog::linear_fog(fog, out, distance(in.world_position.xyz, view.world_position), vec3<f32>(0.0));
     }
 #endif

@@ -616,6 +616,29 @@ pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String)
     Ok(())
 }
 
+/// A world keyvalue set (or dropped) as part of the last undo step when that step has the same stroke and
+/// label, else as a step of its own.
+pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: Option<String>, stroke: Option<u64>) -> Result<(), String> {
+    let before = {
+        let mut ed = world.resource_mut::<Editor>();
+        let before = ed.doc.world_key(key);
+        if before == value {
+            return Ok(());
+        }
+        ed.doc.set_world_key(key, value.clone())?;
+        ed.revision += 1;
+        before
+    };
+    let mut h = world.resource_mut::<History>();
+    h.redo.clear();
+    h.branch += 1;
+    match h.undo.last_mut() {
+        Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
+        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)] }),
+    }
+    Ok(())
+}
+
 /// A step that only queues brush records for dropping at save (or adds them to the step just made).
 pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last: bool) {
     let mut ed = world.resource_mut::<Editor>();

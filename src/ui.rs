@@ -8,6 +8,7 @@ pub(crate) mod buildset;
 mod bounds;
 mod starter;
 mod heightmap;
+mod foreign;
 mod card;
 mod extra;
 pub(crate) mod foliage;
@@ -297,7 +298,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -727,6 +728,29 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
             actions.push(Action::Layers { show: on.then(|| code.clone()), hide: (!on).then_some(code), only: None, only_mine: None });
         }
     }
+    let groups = crate::visgroups::rows();
+    if !groups.is_empty() {
+        ui.separator();
+        ui.label(theme::faint("Группы из Hammer"));
+        egui::ScrollArea::vertical().id_salt("visgroups").max_height(180.0).show(ui, |ui| {
+            for g in &groups {
+                let mut on = g.on;
+                let r = ui
+                    .horizontal(|ui| {
+                        ui.add_space(g.depth as f32 * 14.0);
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, egui::Color32::from_rgb(g.color[0], g.color[1], g.color[2]));
+                        ui.checkbox(&mut on, format!("{} ({})", g.name, g.count))
+                    })
+                    .inner;
+                theme::mark(ui.ctx(), format!("visgroup:{}", g.id), r.rect);
+                if r.changed() {
+                    let op = if on { "show" } else { "hide" };
+                    actions.push(Action::Visgroups(crate::visgroups::VisReq { op: op.into(), ids: Some(vec![g.id]) }));
+                }
+            }
+        });
+    }
     ui.separator();
     let mut mine = view.only_mine;
     if ui.checkbox(&mut mine, format!("Только мои правки ({})", ents.mine.len())).changed() {
@@ -734,6 +758,9 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
     }
     if ui.button("Показать все слои").on_hover_text("Выключенные слои видны и на плашке внизу вида; скрытое слоем не выбирается щелчком и рамкой").clicked() {
         actions.push(Action::Layers { show: Some(Layer::ALL.iter().map(|l| l.code().to_string()).collect()), hide: None, only: None, only_mine: Some(false) });
+        if !groups.is_empty() {
+            actions.push(Action::Visgroups(crate::visgroups::VisReq { op: "all".into(), ids: None }));
+        }
     }
 }
 

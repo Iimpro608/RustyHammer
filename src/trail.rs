@@ -492,6 +492,7 @@ mod tests {
                 crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2] },
                 crate::paint::Swatch { tex: "grass".into(), name: "трава".into(), rgb: [0.2, 0.5, 0.2] },
             ],
+            ..Default::default()
         };
         // ground showing dirt: the path is the other texture, though it is greener
         let dirt = vec![("F".to_string(), vec![0.0; 9], vec![0.0; 3])];
@@ -510,6 +511,7 @@ mod tests {
                 crate::paint::Swatch { tex: "dirt2".into(), name: "земля 2".into(), rgb: [0.42, 0.31, 0.2] },
                 crate::paint::Swatch { tex: "gravel".into(), name: "гравий".into(), rgb: [0.6, 0.6, 0.6] },
             ],
+            ..Default::default()
         };
         let field = vec![("F".to_string(), vec![0.0; 9], vec![0.0; 3])];
         assert_eq!(default_swatch(&pal, &field).as_deref(), Some("gravel"));

@@ -694,10 +694,11 @@ impl Brushes {
 
 // ------------------------------------------------------------------------------------------ drawing
 
-fn live_mesh(b: &Brushes, id: u64) -> Vec<(String, Acc)> {
-    let mut by: BTreeMap<String, Acc> = BTreeMap::new();
+/// Per material and kind: displacements keep their vertex alphas, or a blend shows only its first texture.
+fn live_mesh(b: &Brushes, id: u64) -> Vec<((String, bool), Acc)> {
+    let mut by: BTreeMap<(String, bool), Acc> = BTreeMap::new();
     for (k, a) in b.faces(id).into_iter().flatten() {
-        by.entry(k.0.clone()).or_default().append(a);
+        by.entry((k.0.clone(), k.3)).or_default().append(a);
     }
     by.into_iter().collect()
 }
@@ -716,9 +717,9 @@ fn respawn(world: &mut World, id: u64) {
         live_mesh(b, id)
     };
     let root = world.spawn((Transform::IDENTITY, Visibility::Inherited, BrushLive)).id();
-    for (mat, acc) in parts {
+    for ((mat, disp), acc) in parts {
         let Some(m) = world.resource::<Lib>().mats.get(&mat).cloned() else { continue };
-        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(false));
+        let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(disp));
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
         world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root)));
     }

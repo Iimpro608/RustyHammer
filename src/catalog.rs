@@ -650,7 +650,9 @@ impl Catalog {
             return n.to_string();
         }
         let short = crate::names::short(path);
-        match self.tags.get(path).map(|a| a.noun.as_str()).filter(|n| !n.is_empty()) {
+        // a model on the map that the catalogue does not list still gets its noun from the words of its path
+        let noun = self.tags.get(path).map(|a| a.noun.as_str()).filter(|n| !n.is_empty()).or_else(|| tagger::noun_of(path).map(|(n, _)| n));
+        match noun {
             Some(n) => format!("{n} · {short}"),
             None => short,
         }

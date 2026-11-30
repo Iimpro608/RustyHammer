@@ -106,6 +106,12 @@ pub struct Done {
     /// ground under it, a roof on the tops of walls, a thing with its origin at the ground.
     #[serde(default)]
     pub ground: bool,
+    /// Somewhere the ground stands at least this much above where the map made it (a hill really grew).
+    #[serde(default)]
+    pub rise: Option<f64>,
+    /// Somewhere the ground lies at least this much below where the map made it (a pit, a ditch).
+    #[serde(default)]
+    pub dig: Option<f64>,
     /// A stair counts only when its top end is at a door and its top step at the door's sill.
     #[serde(default)]
     pub to_door: bool,
@@ -230,6 +236,13 @@ pub struct Lessons {
     show_req: Option<Vec<Value>>,
     /// A ground stroke being shown: the request, when its phase began, the phase, how long its input runs (s).
     stroke: Option<(Value, std::time::Instant, u8, f32)>,
+    /// Ground heights per patch when the current step began: `rise` and `dig` count from these, since a new
+    /// map's ground need not lie on the brush faces.
+    ground0: Option<((usize, usize), Vec<Vec<f64>>)>,
+}
+
+fn heights(world: &World) -> Vec<Vec<f64>> {
+    world.get_resource::<crate::terrain::Terrain>().map_or_else(Vec::new, |t| t.patches.iter().map(|p| p.pos.iter().map(|q| q[2]).collect()).collect())
 }
 
 impl Lessons {
@@ -306,6 +319,24 @@ fn holds(world: &mut World, d: &Done) -> bool {
     if let Some(lab) = &d.label {
         let c = world.get_resource::<crate::editor::History>().map_or(0, |h| h.undo.iter().filter(|g| g.label == *lab).count());
         if c < n {
+            return false;
+        }
+    }
+    if d.rise.is_some() || d.dig.is_some() {
+        let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return false };
+        let l = world.resource::<Lessons>();
+        let Some((_, z0)) = &l.ground0 else { return false };
+        let (mut up, mut down) = (0.0f64, 0.0f64);
+        // a patch count that changed means new ground: nothing to compare with yet
+        if z0.len() == t.patches.len() {
+            for (p, z0) in t.patches.iter().zip(z0) {
+                for (q, z0) in p.pos.iter().zip(z0) {
+                    up = up.max(q[2] - z0);
+                    down = down.max(z0 - q[2]);
+                }
+            }
+        }
+        if d.rise.is_some_and(|r| up < r) || d.dig.is_some_and(|r| down < r) {
             return false;
         }
     }
@@ -429,10 +460,13 @@ fn drive_stroke(world: &mut World) {
                 ms += 450;
             }
         } else {
-            steps.extend([Step::Move(screen[0]), Step::Sleep(150), Step::Press("left".into())]);
+            // `hold`: ms the button stays down at each point; raise and lower work by time, a quick pass barely moves the ground
+            let hold = v.get("hold").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
+            steps.extend([Step::Move(screen[0]), Step::Sleep(150), Step::Press("left".into()), Step::Sleep(hold)]);
+            ms += hold;
             for s in &screen[1..] {
-                steps.push(Step::Drag { to: *s, frames: 0, ms: 350 });
-                ms += 350;
+                steps.extend([Step::Drag { to: *s, frames: 0, ms: 350 }, Step::Sleep(hold)]);
+                ms += 350 + hold;
             }
             steps.extend([Step::Sleep(150), Step::Release("left".into())]);
             ms += 300;
@@ -597,12 +631,18 @@ pub fn check(world: &mut World) {
         finish(world);
         return;
     };
+    if (step.done.rise.is_some() || step.done.dig.is_some()) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
+        let z = heights(world);
+        world.resource_mut::<Lessons>().ground0 = Some(((li, si), z));
+    }
     let ok = holds(world, &step.done);
     // present but misplaced: the same condition without the place holds
     let wrong = if ok {
         None
     } else if step.done.to_door && holds(world, &Done { to_door: false, ..step.done.clone() }) {
         Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. Ctrl+Z и тяните от земли прямо к двери.")
+    } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
+        Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
     } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
         Some("Сделано, но не на земле — висит в воздухе. Ctrl+Z и повторите на земле.")
     } else {

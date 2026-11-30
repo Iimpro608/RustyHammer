@@ -76,13 +76,14 @@ class Lesson:
     def drag(self, a, b, frames=20):
         self.e.inp({'move': a}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': b, 'frames': frames}}, {'wait': 3}, {'release': 'left'}, frames=10)
 
-    def stroke(self, pts, per=6):
-        """A held-button brush stroke through world points, moved in small steps."""
+    def stroke(self, pts, per=6, hold=0):
+        """A held-button brush stroke through world points, moved in small steps; hold ms of wall time with the
+        button down at each point (raise and lower work by time)."""
         q = [self.px(p) for p in pts]
-        ev = [{'move': q[0]}, {'wait': 3}, {'press': 'left'}]
+        ev = [{'move': q[0]}, {'wait': 3}, {'press': 'left'}] + ([{'sleep': hold}] if hold else [])
         for a, b in zip(q, q[1:]):
             ev += [{'move': [a[0] + (b[0] - a[0]) * k / per, a[1] + (b[1] - a[1]) * k / per]} for k in range(1, per + 1)]
-            ev.append({'wait': 2})
+            ev.append({'sleep': hold} if hold else {'wait': 2})
         ev += [{'wait': 3}, {'release': 'left'}]
         self.e.inp(*ev, frames=10)
 

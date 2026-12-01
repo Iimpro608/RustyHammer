@@ -31,7 +31,10 @@ pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, 
         crate::limits::status_chip(ui);
     });
     ui.separator();
-    egui::ScrollArea::vertical().id_salt("opt_tools").auto_shrink([false, true]).show(ui, |ui| {
+    let tools = egui::ScrollArea::vertical().id_salt("opt_tools").auto_shrink([false, true]).show(ui, |ui| {
         crate::opt::hidden::panel(ui, ready, rev, actions);
+        ui.separator();
+        crate::opt::detail::panel(ui, ready, rev, actions);
     });
+    theme::mark(ui.ctx(), "opt:tools", tools.inner_rect);
 }

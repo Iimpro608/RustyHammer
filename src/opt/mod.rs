@@ -2,6 +2,7 @@
 //! with the hot faces drawn over the 3D view.
 
 pub mod cost;
+pub mod detail;
 pub mod disp;
 pub mod fix;
 pub mod hidden;
@@ -209,6 +210,7 @@ pub fn open_window() {
 pub fn add(app: &mut App) {
     app.init_resource::<OptState>().add_systems(Update, drive).add_systems(EguiPrimaryContextPass, window_system);
     hidden::add(app);
+    detail::add(app);
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -1548,6 +1550,9 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
     if req.op.starts_with("hidden") {
         return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op.starts_with("detail") {
+        return detail::op(world, &req.op, req.index, req.on);
     }
     {
         let mut st = world.resource_mut::<OptState>();

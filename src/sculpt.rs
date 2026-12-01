@@ -382,7 +382,13 @@ pub struct Stroke {
     pub dabs: u32,
     /// Per patch, per vertex: how far this stroke may move it from where the stroke found it (HOLD_CAP times
     /// the highest brush weight it has had). Only patches the stroke reached; dropped at release.
-    allow: HashMap<usize, Vec<f64>>,
+    allow: HashMap<usize, Allow>,
+    /// The terrain's patch count when the record was started: a rebuilt patch list drops the record.
+    allow_of: usize,
+    /// The window lost focus during the press.
+    lost_focus: bool,
+    /// Which terrain load the press began on: what the press recorded belongs to that map only.
+    map: u64,
     /// The brush centre at the last dab, and seconds since it last moved: «Поднять», «Опустить» and «Шум» work by
     /// the distance the brush travels, and by time only once it has come to rest.
     prev: Option<V3>,
@@ -413,14 +419,82 @@ const RATE: f64 = 1.6;
 const PAINT_PASS: f64 = 170.0 / 35.0;
 /// «Красить» by time: alpha per second at the centre per point of strength.
 const PAINT_RATE: f64 = 8.0;
-/// One press moves any point of the ground by at most this much, times the highest brush weight it got.
-const HOLD_CAP: f64 = 48.0;
+/// One press moves any point of the ground by at most this much, times the highest brush weight it got. Above
+/// what one pass at the default strength gives (72, a person's height), so a stroke or a newcomer circling with
+/// the button held still makes a full hill; a long hold in one place stops here instead of growing a spike.
+const HOLD_CAP: f64 = 96.0;
+
+/// One patch's limits in the press record, with what the patch was when the record began: a patch refined or
+/// replaced since does not match and starts a fresh record.
+struct Allow {
+    solid: u64,
+    side: usize,
+    lim: Vec<f64>,
+}
+
+/// The limit of vertex `k` of patch `pi` after a brush weight `w`; the record is redone when it does not fit
+/// the patch as it is now.
+fn limit(allow: &mut HashMap<usize, Allow>, pi: usize, (solid, side, n): (u64, usize, usize), k: usize, w: f64) -> f64 {
+    let a = allow.entry(pi).or_insert_with(|| Allow { solid, side, lim: vec![0.0; n] });
+    if a.solid != solid || a.side != side || a.lim.len() != n {
+        *a = Allow { solid, side, lim: vec![0.0; n] };
+    }
+    let Some(l) = a.lim.get_mut(k) else { return 0.0 };
+    *l = l.max(HOLD_CAP * w);
+    *l
+}
+
+/// Where the press found vertex `k` of patch `pi`, or None when the snapshot does not fit the patch any more.
+fn base_of(before: &HashMap<usize, Vec<V3>>, pi: usize, n: usize, k: usize) -> Option<f64> {
+    before.get(&pi).filter(|b| b.len() == n).and_then(|b| b.get(k)).map(|v| v[2])
+}
+
+/// Patches seam closing moved but the brush did not: their heights from before the dab become their
+/// baseline, so the brush reaching them later in the press measures its limit from where the press found them.
+fn note_seams(before: &mut HashMap<usize, Vec<V3>>, snap: HashMap<usize, Vec<V3>>, touched: &BTreeSet<usize>) {
+    for (pi, pos) in snap {
+        if touched.contains(&pi) {
+            before.entry(pi).or_insert(pos);
+        }
+    }
+}
 
 pub fn add(app: &mut App) {
     // the bright line is biased nearer than its dark band so it always lies on top of it
     app.insert_gizmo_config(BrushRing, GizmoConfig { depth_bias: -0.002, line: GizmoLineConfig { width: RING_W, joints: GizmoLineJoint::Round(3), ..default() }, ..default() });
     app.insert_gizmo_config(BrushShade, GizmoConfig { depth_bias: -0.001, line: GizmoLineConfig { width: SHADE_W, joints: GizmoLineJoint::Round(3), ..default() }, ..default() });
     app.init_resource::<Stroke>().add_systems(Update, (ring_width, ring));
+    app.add_systems(PreUpdate, (note_focus, guard_stroke).chain().after(bevy::input::InputSystems));
+}
+
+fn note_focus(mut focus: MessageReader<bevy::window::WindowFocused>, mut st: ResMut<Stroke>) {
+    if focus.read().any(|f| !f.focused) && st.id.is_some() {
+        st.lost_focus = true;
+    }
+}
+
+/// A press the brush will not see released: the tool left, Esc, the window lost focus, the button is up, or the
+/// map was replaced. It ends here as a release would (one undo step for what was done), not on the tool's next use.
+fn guard_stroke(world: &mut World) {
+    if world.resource::<Stroke>().id.is_none() {
+        return;
+    }
+    let tool = world.get_resource::<UiState>().is_none_or(|u| u.tool != crate::ui::Tool::Terrain);
+    let esc = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.just_pressed(KeyCode::Escape));
+    let up = world.get_resource::<ButtonInput<MouseButton>>().is_none_or(|m| !m.pressed(MouseButton::Left) && !m.just_released(MouseButton::Left));
+    let unfocused = std::mem::take(&mut world.resource_mut::<Stroke>().lost_focus);
+    // a sculpt dab takes the terrain out and back each frame, which reads as added: maps are told apart by load
+    let gone = !world.contains_resource::<Terrain>() || world.resource::<Stroke>().map != terrain::LOADS.load(std::sync::atomic::Ordering::Relaxed);
+    if gone {
+        let mut s = world.resource_mut::<Stroke>();
+        s.id = None;
+        s.before.clear();
+        s.allow = HashMap::new();
+        return;
+    }
+    if tool || esc || up || unfocused {
+        finish(world);
+    }
 }
 
 /// A visible brush (a floor, a roof, a wall) is nearer along the ray than the terrain hit at `d`: the terrain
@@ -525,8 +599,12 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.last = None;
         s.dabs = 0;
         s.allow.clear();
+        s.lost_focus = false;
+        s.map = terrain::LOADS.load(std::sync::atomic::Ordering::Relaxed);
         s.prev = None;
         s.still = 0.0;
+        let count = world.resource::<Terrain>().patches.len();
+        world.resource_mut::<Stroke>().allow_of = count;
         world.resource_mut::<Terrain>().busy = true;
         let _s = info_span!("sculpt_start").entered();
     }
@@ -584,7 +662,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     // Raise, Lower and Noise move each point at most HOLD_CAP (times its brush weight) per press: a long press,
     // a rub or a slow drift cannot build a spike, and a stroke digs evenly however it is drawn.
     let shaping = matches!(brush, Brush::Raise | Brush::Lower | Brush::Noise);
-    let (amount, tint, mut allow) = {
+    let (amount, tint, mut allow, allow_of) = {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
         let still_cursor = st.cursor_still.take();
@@ -600,7 +678,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         let amount = s * if resting { RATE * dt } else { PASS * ds / r };
         // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
         let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
-        (amount, tint, std::mem::take(&mut st.allow))
+        (amount, tint, std::mem::take(&mut st.allow), st.allow_of)
     };
     let mut stopped = false;
     let pairs: Vec<crate::paint::Pair> = if paint {
@@ -615,6 +693,9 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let mut note: Option<String> = None;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
+        if t.patches.len() != allow_of {
+            allow.clear();
+        }
         let ease = |rate: f64, w: f64| 1.0 - (-rate * dt * w).exp();
         let band = r + 64.0;
         // the brush and its mirror copies, each on the floor under it; a vertex takes the nearest copy, so where
@@ -724,37 +805,36 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     continue;
                 }
                 let z = v[2];
-                let base = before.get(&pi).map_or(z, |b| b[k][2]);
-                let lim = if shaping {
-                    let a = allow.entry(pi).or_insert_with(|| vec![0.0; old.len()]);
-                    a[k] = a[k].max(HOLD_CAP * w);
-                    a[k]
-                } else {
-                    f64::MAX
-                };
-                let nz = match brush {
-                    Brush::Raise => within(z, amount * w, base, lim),
-                    Brush::Lower => within(z, -amount * w, base, lim),
-                    Brush::Smooth => z + (neighbour_mean(&old, p.n, k) - z) * ease(s / 100.0 * 8.0, w),
-                    Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
+                // Shift-smoothing does not count against the limit; shaping after it measures from where the press
+                // found the point and never takes a point already outside the limit further out
+                let base = base_of(&before, pi, old.len(), k).unwrap_or(z);
+                let lim = if shaping { limit(&mut allow, pi, (p.solid, p.side, old.len()), k, w) } else { f64::MAX };
+                let dz = match brush {
+                    Brush::Raise => amount * w,
+                    Brush::Lower => -amount * w,
                     Brush::Noise => {
                         let scale = (r / 2.5).max(24.0);
                         let (x, y) = ui.mirror.fold(v[0], v[1], mid);
-                        within(z, amount * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0), base, lim)
+                        amount * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
                     }
+                    _ => 0.0,
+                };
+                let nz = match brush {
+                    Brush::Raise | Brush::Lower | Brush::Noise => within(z, dz, base, lim),
+                    Brush::Smooth => z + (neighbour_mean(&old, p.n, k) - z) * ease(s / 100.0 * 8.0, w),
+                    Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
                     Brush::Blur => blurred[k],
                     Brush::Plateau => {
                         // toward the height the stroke began at, from the ground as the stroke found it; a stroke
                         // only ever brings the ground nearer to it, so going back over its own path changes nothing
-                        let base = before.get(&pi).map_or(z, |b| b[k][2]);
                         let f = 1.0 - smooth(0.65, 1.0, d / r);
                         let goal = base + (flat_z - base) * f;
                         if (flat_z - goal).abs() < (flat_z - z).abs() { goal } else { z }
                     }
                     Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp | Brush::Trail | Brush::Erode => z,
                 };
-                // the hint is for the middle of the brush stopping, not its rim reaching a weak limit
-                if shaping && w > 0.8 && amount * w > 1e-6 && (nz - z).abs() < amount * w * 0.5 {
+                // the hint is for the limit holding back the middle of the brush, not its rim
+                if shaping && w > 0.8 && dz.abs() > 1e-6 && (nz - (z + dz)).abs() > dz.abs() * 0.5 {
                     stopped = true;
                 }
                 if (nz - z).abs() > 1e-9 {
@@ -776,7 +856,25 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             let of = |m: &str| crate::paint::pair_of(&pairs, m).map(|q| (q.a.clone(), q.b.clone()));
             t.weld_alpha(&changed, &of)
         } else {
-            t.close_seams(&changed)
+            // seam closing reaches only patches that touch a changed one (shared edges, T-junctions)
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for &pi in &changed {
+                let p = &t.patches[pi];
+                for a in 0..2 {
+                    lo[a] = lo[a].min(p.lo[a] - 1.0);
+                    hi[a] = hi[a].max(p.hi[a] + 1.0);
+                }
+            }
+            let snap: HashMap<usize, Vec<V3>> = t
+                .patches
+                .iter()
+                .enumerate()
+                .filter(|(pi, p)| !before.contains_key(pi) && p.lo[0] <= hi[0] && p.hi[0] >= lo[0] && p.lo[1] <= hi[1] && p.hi[1] >= lo[1])
+                .map(|(pi, p)| (pi, p.pos.clone()))
+                .collect();
+            let touched = t.close_seams(&changed);
+            note_seams(&mut before, snap, &touched);
+            touched
         }
     });
     {
@@ -1043,7 +1141,10 @@ fn finish(world: &mut World) {
         s.allow = HashMap::new();
         (s.id.take(), std::mem::take(&mut s.before))
     };
-    world.resource_mut::<Terrain>().busy = false;
+    match world.get_resource_mut::<Terrain>() {
+        Some(mut t) => t.busy = false,
+        None => return,
+    }
     let follow = world.resource::<UiState>().terrain.follow;
     if follow && !before.is_empty() {
         follow_ground(world, &before, id, "Рельеф");
@@ -1288,9 +1389,47 @@ mod tests {
         assert!(press(&drift, 2.0).iter().all(|&z| z <= cap));
         // a long quick stroke: the middle of it is even, at the cap
         let stroke: Vec<f64> = (0..=1000).map(f64::from).collect();
-        let z = press(&stroke, 72.0 / 100.0);
+        let z = press(&stroke, 144.0 / 100.0);
         let mid = &z[150..=250];
         assert!(mid.iter().all(|&h| h > super::HOLD_CAP - 1e-6 && h <= cap), "{:?}", &mid[..4]);
+    }
+
+    #[test]
+    fn a_record_that_no_longer_fits_its_patch_starts_again() {
+        let mut allow = std::collections::HashMap::new();
+        assert_eq!(super::limit(&mut allow, 0, (7, 1, 25), 24, 1.0), super::HOLD_CAP);
+        // the patch refined (25 -> 81 vertices) or replaced by another face during the press
+        assert_eq!(super::limit(&mut allow, 0, (7, 1, 81), 80, 0.5), super::HOLD_CAP * 0.5);
+        assert_eq!(super::limit(&mut allow, 0, (9, 1, 81), 3, 0.25), super::HOLD_CAP * 0.25);
+        // a vertex past the record gives no room rather than a panic
+        assert_eq!(super::limit(&mut allow, 0, (9, 1, 81), 500, 1.0), 0.0);
+        let mut before = std::collections::HashMap::new();
+        before.insert(0, vec![[0.0, 0.0, 5.0]; 25]);
+        assert_eq!(super::base_of(&before, 0, 25, 3), Some(5.0));
+        assert_eq!(super::base_of(&before, 0, 81, 3), None);
+    }
+
+    #[test]
+    fn a_seam_moved_by_its_neighbour_keeps_where_the_press_found_it() {
+        // patch 1 shares a seam with patch 0; closing the seam lifted its border vertex to 30 before the brush came
+        let mut before = std::collections::HashMap::new();
+        before.insert(0, vec![[0.0, 0.0, 0.0]; 4]);
+        let mut snap = std::collections::HashMap::new();
+        snap.insert(1, vec![[0.0, 0.0, 0.0]; 4]);
+        snap.insert(2, vec![[0.0, 0.0, 0.0]; 4]);
+        super::note_seams(&mut before, snap, &[0, 1].into_iter().collect());
+        assert!(before.contains_key(&1) && !before.contains_key(&2), "only the patches the seam closing moved");
+        let base = super::base_of(&before, 1, 4, 0).unwrap();
+        assert_eq!(super::within(30.0, super::HOLD_CAP, base, super::HOLD_CAP), super::HOLD_CAP);
+    }
+
+    #[test]
+    fn shaping_after_smoothing_never_goes_further_out() {
+        // smoothing during the press took the point to 60, past the limit of 48 from 0
+        assert_eq!(super::within(60.0, 5.0, 0.0, 48.0), 60.0);
+        assert_eq!(super::within(60.0, -5.0, 0.0, 48.0), 55.0);
+        assert_eq!(super::within(-60.0, -5.0, 0.0, 48.0), -60.0);
+        assert_eq!(super::within(-60.0, 20.0, 0.0, 48.0), -40.0);
     }
 
     #[test]

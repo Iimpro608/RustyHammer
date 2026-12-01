@@ -117,11 +117,20 @@ class Ed:
     def reset_input(self):
         self.inp({'key_up': 'Shift'}, {'key_up': 'Control'}, {'key_up': 'Alt'}, {'release': 'left'}, {'release': 'right'}, frames=2)
 
-    def mark(self, name):
-        """A named interface area laid out last frame, in window pixels: (x0, y0, x1, y1) or None."""
-        m = self.ui().get('rects', {})
-        r = m.get(name)
-        return r
+    def mark(self, name, timeout=2.0):
+        """A named interface area in window pixels, (x0, y0, x1, y1) or None, once it stays put from one frame to
+        the next. A window, menu or popup is placed only after its first frame (a menu near the edge is pushed
+        back inside), so a click at its first rect lands on whatever was under it. Something that keeps moving
+        past `timeout` s is returned where it was last."""
+        r = self.ui().get('rects', {}).get(name)
+        end = time.time() + timeout
+        while r is not None:
+            self.settle(1)
+            r2 = self.ui().get('rects', {}).get(name)
+            if r2 is None or r2 == r or time.time() > end:
+                return r2
+            r = r2
+        return None
 
     def done(self):
         print('FAILS:', len(self.fails))

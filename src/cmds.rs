@@ -17,6 +17,7 @@ pub enum Cmd {
     ToolRotate,
     ToolPlace,
     ToolLight,
+    ToolThing,
     ToolScatter,
     ToolFoliage,
     ToolErase,
@@ -29,6 +30,8 @@ pub enum Cmd {
     ToolVertex,
     ToolClip,
     ToolCutout,
+    ToolLadder,
+    ToolDecal,
     Hollow,
     MergeBrushes,
     SubtractBrush,
@@ -41,6 +44,17 @@ pub enum Cmd {
     Focus,
     Ground,
     Align,
+    MirrorX,
+    MirrorY,
+    AlignXMin,
+    AlignXMid,
+    AlignXMax,
+    AlignYMin,
+    AlignYMid,
+    AlignYMax,
+    AlignZMin,
+    SpreadX,
+    SpreadY,
     Hide,
     ShowAll,
     Isolate,
@@ -168,6 +182,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolRotate, id: "tool.rotate", label: "Инструмент «Повернуть»", words: "вращать поворот rotate", icon: Icon::Rotate, need: Need::Always, keys: &[k(K::KeyE)], hammer: None },
     Def { cmd: Cmd::ToolPlace, id: "tool.place", label: "Поставить вещь из каталога", words: "добавить новая модель place entity", icon: Icon::Place, need: Need::Always, keys: &[k(K::KeyT)], hammer: Some(&[shift(K::KeyE)]) },
     Def { cmd: Cmd::ToolLight, id: "tool.light", label: "Поставить свет", words: "лампа источник light", icon: Icon::Light, need: Need::Map, keys: &[k(K::KeyL)], hammer: None },
+    Def { cmd: Cmd::ToolThing, id: "tool.thing", label: "Поставить игровую вещь", words: "точка появления спавн звук огонь дым пар искры свечение отражения spawn sound fire smoke steam spark sprite cubemap entity", icon: Icon::EntSpawn, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolScatter, id: "tool.scatter", label: "Кисть «Рассыпать»", words: "раскидать трава деревья лес scatter", icon: Icon::Scatter, need: Need::Map, keys: &[k(K::KeyB)], hammer: None },
     Def { cmd: Cmd::ToolFoliage, id: "tool.foliage", label: "Кисть «Растения»", words: "растительность лес деревья кусты трава камни foliage", icon: Icon::Scatter, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolErase, id: "tool.erase", label: "Кисть «Стереть»", words: "ластик убрать erase", icon: Icon::Erase, need: Need::Map, keys: &[], hammer: None },
@@ -176,6 +191,8 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolBlock, id: "tool.block", label: "Новый блок", words: "блок браш коробка куб стена пол постройка box brush block cube", icon: Icon::KindBlock, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyB)]) },
     Def { cmd: Cmd::ToolVertex, id: "tool.vertex", label: "Вершины блока", words: "вершины углы рёбра ребро форма скос vertex vertices edge corner shape", icon: Icon::ToolVertex, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyV)]) },
     Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Разрезать блок", words: "резать разрезать разрез отрезать пила нож clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
+    Def { cmd: Cmd::ToolLadder, id: "tool.ladder", label: "Приставная лестница: лезть вверх по стене", words: "лестница приставная лезть залезть подняться крыша стена вверх стремянка ladder climb", icon: Icon::BuildStairs, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolDecal, id: "tool.decal", label: "Наклейка: картинка на стену, пол или землю", words: "наклейка картинка надпись знак табличка пятно кровь граффити трещина декаль оверлей decal overlay sticker sign picture", icon: Icon::ToolFaces, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolCutout, id: "tool.cutout", label: "Проём в стене: прямоугольник, арка, круг, овал", words: "проём дыра отверстие окно дверь арка круг круглое овал вырезать прорезать своя форма opening hole window door arch circle oval cut", icon: Icon::BuildOpening, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать блок полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить блоки в один", words: "слить объединить склеить merge join", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
@@ -192,6 +209,17 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Focus, id: "sel.focus", label: "Показать выбранное", words: "подлететь камера фокус focus", icon: Icon::Focus, need: Need::Sel, keys: &[k(K::KeyF)], hammer: Some(&[ctrl(K::KeyE)]) },
     Def { cmd: Cmd::Ground, id: "sel.ground", label: "Поставить на землю", words: "опустить уронить ground", icon: Icon::Ground, need: Need::Sel, keys: &[k(K::End)], hammer: None },
     Def { cmd: Cmd::Align, id: "sel.align", label: "По склону", words: "наклон рельеф align", icon: Icon::Align, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::MirrorX, id: "sel.mirror_x", label: "Зеркально вдоль X (красной стрелки)", words: "отразить зеркало зеркально симметрия перевернуть mirror flip", icon: Icon::Mirror, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::MirrorY, id: "sel.mirror_y", label: "Зеркально вдоль Y (зелёной стрелки)", words: "отразить зеркало зеркально симметрия перевернуть mirror flip", icon: Icon::Mirror, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignXMin, id: "sel.align_x_min", label: "Выровнять вдоль X: к хвосту красной стрелки", words: "выровнять край ровно линия align left", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignXMid, id: "sel.align_x_mid", label: "Выровнять вдоль X: по середине", words: "выровнять середина центр ровно линия align center", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignXMax, id: "sel.align_x_max", label: "Выровнять вдоль X: к острию красной стрелки", words: "выровнять край ровно линия align right", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignYMin, id: "sel.align_y_min", label: "Выровнять вдоль Y: к хвосту зелёной стрелки", words: "выровнять край ровно линия align", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignYMid, id: "sel.align_y_mid", label: "Выровнять вдоль Y: по середине", words: "выровнять середина центр ровно линия align center", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignYMax, id: "sel.align_y_max", label: "Выровнять вдоль Y: к острию зелёной стрелки", words: "выровнять край ровно линия align", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignZMin, id: "sel.align_z_min", label: "Выровнять по низу: на одну высоту", words: "выровнять низ высота пол ровно align bottom", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::SpreadX, id: "sel.spread_x", label: "Расставить поровну вдоль X", words: "поровну равномерно промежутки распределить расставить distribute spread", icon: Icon::Spread, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::SpreadY, id: "sel.spread_y", label: "Расставить поровну вдоль Y", words: "поровну равномерно промежутки распределить расставить distribute spread", icon: Icon::Spread, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::Hide, id: "sel.hide", label: "Скрыть выбранное", words: "спрятать hide", icon: Icon::Hide, need: Need::Sel, keys: &[k(K::KeyH)], hammer: None },
     Def { cmd: Cmd::ShowAll, id: "view.show_all", label: "Показать всё скрытое", words: "вернуть unhide", icon: Icon::Show, need: Need::Map, keys: &[alt(K::KeyH)], hammer: Some(&[k(K::KeyU)]) },
     Def { cmd: Cmd::Isolate, id: "sel.isolate", label: "Только выбранное (спрятать остальное)", words: "изолировать одно isolate", icon: Icon::Isolate, need: Need::Map, keys: &[shift(K::KeyH)], hammer: Some(&[ctrl(K::KeyH)]) },
@@ -228,7 +256,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::LitGame, id: "view.lit_game", label: "Свет как в игре", words: "освещение тени луна лампы lighting", icon: Icon::EntLight, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Legend, id: "view.legend", label: "Легенда значков", words: "значки что это", icon: Icon::Legend, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::Settings, id: "view.settings", label: "Настройки", words: "параметры кадры мышь settings", icon: Icon::Settings, need: Need::Always, keys: &[ctrl(K::Comma)], hammer: None },
-    Def { cmd: Cmd::Help, id: "view.help", label: "Справка", words: "помощь как help", icon: Icon::Help, need: Need::Always, keys: &[k(K::F1)], hammer: None },
+    Def { cmd: Cmd::Help, id: "view.help", label: "Справочник: что делает каждый инструмент", words: "справка помощь как пользоваться инструменты гайд инструкция подсказка help guide", icon: Icon::Help, need: Need::Always, keys: &[k(K::F1)], hammer: None },
     Def { cmd: Cmd::Keys, id: "view.keys", label: "Шпаргалка клавиш", words: "горячие клавиши сочетания keys", icon: Icon::SetKeys, need: Need::Always, keys: &[shift(K::F1)], hammer: None },
     Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
     Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
@@ -456,6 +484,9 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Focus => Action::Focus { ids: None },
         Cmd::Ground => Action::Ground { ids: None },
         Cmd::Align => Action::Align { ids: None },
+        Cmd::MirrorX | Cmd::MirrorY | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY => {
+            Action::Arrange { op: def(c).id.trim_start_matches("sel.").to_string() }
+        }
         Cmd::Hide => Action::Hide { ids: None },
         Cmd::ShowAll => Action::Show { ids: None },
         Cmd::Duplicate => Action::Duplicate { ids: None, offset: None },
@@ -531,7 +562,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.

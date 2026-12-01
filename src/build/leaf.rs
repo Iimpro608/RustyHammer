@@ -11,12 +11,51 @@ use crate::doc::Ent;
 pub const KEY: &str = "rh_leaf";
 
 /// Model per opening kind; an arch has none. Only content the map mounts (hammer_game mount.cfg) can be
-/// used: a model players do not have shows as an error.
+/// used: a model players do not have shows as an error. The door is Garry's Mod's own (garrysmod_dir.vpk),
+/// the default of prop_door_rotating in its base.fgd: hinge at the model's origin, the leaf along +Y.
 pub const MODELS: [(&str, &str); 3] = [
-    ("door", "models/props/cs_italy/it_doora.mdl"),
+    ("door", DOOR_MODEL),
     ("window", "models/props/de_dust/du_window_6x8_shutters.mdl"),
     ("gate", "models/props/cs_militia/sheddoor01.mdl"),
 ];
+
+pub const DOOR_MODEL: &str = "models/props_c17/door01_left.mdl";
+
+/// Keys of a door that opens on use, from prop_door_rotating in Garry's Mod's bin/base.fgd: lever handle,
+/// 90°, both ways, never closes by itself, «Use closes» (8192) so a second press shuts it.
+pub const DOOR_KEYS: [(&str, &str); 9] = [
+    ("hardware", "1"),
+    ("distance", "90"),
+    ("speed", "100"),
+    ("returndelay", "-1"),
+    ("opendir", "0"),
+    ("spawnpos", "0"),
+    ("forceclosed", "0"),
+    ("dmg", "0"),
+    ("spawnflags", "8192"),
+];
+
+/// The settings a person gave a leaf, kept when a moved wall writes it anew: everything but its place,
+/// model and class, and its outputs.
+pub fn carry(old: &Ent, mut new: Ent) -> Ent {
+    if !old.class().eq_ignore_ascii_case(new.class()) {
+        for k in ["targetname", "rh_name"] {
+            if let Some(v) = old.get(k) {
+                new.set(k, v.to_string());
+            }
+        }
+        new.set_conn(&old.conn());
+        return new;
+    }
+    let mut e = old.clone();
+    for k in ["origin", "angles", "model", KEY] {
+        match new.get(k) {
+            Some(v) => e.set(k, v.to_string()),
+            None => e.remove(k),
+        }
+    }
+    e
+}
 
 pub fn model_for(kind: &str) -> Option<&'static str> {
     MODELS.iter().find(|m| m.0 == kind).map(|m| m.1)
@@ -86,8 +125,47 @@ pub fn leaf_ent(vfs: &crate::vfs::Vfs, w: &Wall, o: &Opening) -> Option<Ent> {
     let p: V2 = add2(w.a, mul2(d, o.at));
     let origin = [(p[0] - cr[0]) as f32, (p[1] - cr[1]) as f32, (w.base + o.z0 - b.0[2]) as f32];
     let yaw = (yaw.rem_euclid(360.0) * 100.0).round() / 100.0;
+    if o.kind == "door" {
+        return Some(door_ent(path, origin, yaw as f32, &tag(w, o)));
+    }
     // a model not built as a static prop cannot be one
     let mut e = crate::editor::new_prop(if stat { "prop_static" } else { "prop_dynamic" }, path, origin, [0.0, yaw as f32, 0.0], 0);
     e.set(KEY, tag(w, o));
     Some(e)
+}
+
+pub fn door_ent(model: &str, origin: [f32; 3], yaw: f32, tag: &str) -> Ent {
+    let mut e = Ent { kv: vec![("classname".into(), "prop_door_rotating".into()), ("angles".into(), crate::doc::fmt_vec3([0.0, yaw, 0.0])), ("model".into(), model.into()), ("skin".into(), "0".into())], subs: String::new() };
+    for (k, v) in DOOR_KEYS {
+        e.set(k, v);
+    }
+    e.set("origin", crate::doc::fmt_vec3(origin));
+    e.set(KEY, tag);
+    e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_door_keeps_what_was_set() {
+        let old = {
+            let mut e = door_ent(DOOR_MODEL, [0.0, 0.0, 54.25], 90.0, "a");
+            e.set("opendir", "1");
+            e.set("targetname", "dver_1");
+            e.set_conn("\tconnections\n\t{\n\t\t\"OnFullyOpen\" \"lamp,TurnOn,,0,-1\"\n\t}\n");
+            e
+        };
+        let new = door_ent(DOOR_MODEL, [64.0, 0.0, 54.25], 180.0, "b");
+        let c = carry(&old, new);
+        assert_eq!((c.get("origin"), c.get("angles"), c.get(KEY)), (Some("64 0 54.25"), Some("0 180 0"), Some("b")));
+        assert_eq!((c.get("opendir"), c.get("targetname")), (Some("1"), Some("dver_1")));
+        assert!(c.conn().contains("OnFullyOpen"));
+        // an old decoration door becomes a working one and keeps only its name and outputs
+        let mut deco = crate::editor::new_prop("prop_static", "models/props/cs_italy/it_doora.mdl", [0.0; 3], [0.0; 3], 0);
+        deco.set("targetname", "x");
+        let c = carry(&deco, door_ent(DOOR_MODEL, [1.0, 2.0, 3.0], 0.0, "t"));
+        assert_eq!((c.class(), c.get("targetname"), c.get("hardware")), ("prop_door_rotating", Some("x"), Some("1")));
+    }
 }

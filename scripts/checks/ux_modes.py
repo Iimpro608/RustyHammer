@@ -348,12 +348,15 @@ if e.check(tv is not None and tr is not None, '2D: the view from above is open')
     e.settle(4)
     e.check(sel_ents() == {M}, f'2D «Модели»: a click on the model selects it ({sorted(sel_ents())})')
     clear()
-    # from empty ground beside both to the other side, inside the view
-    lo2 = [max(min(q_m[0], q_l[0]) - 22, tr[0] + 3), max(min(q_m[1], q_l[1]) - 22, tr[1] + 3)]
-    hi2 = [min(max(q_m[0], q_l[0]) + 22, tr[2] - 3), min(max(q_m[1], q_l[1]) + 22, tr[3] - 3)]
+    # from empty ground beside both to the other side, inside the view; the press stays clear of the model's box
+    # (tens of pixels wide at this zoom), or the drag carries the model off instead of drawing a box
+    lo2 = [max(min(q_m[0], q_l[0]) - 45, tr[0] + 3), max(min(q_m[1], q_l[1]) - 45, tr[1] + 3)]
+    hi2 = [min(max(q_m[0], q_l[0]) + 45, tr[2] - 3), min(max(q_m[1], q_l[1]) + 45, tr[3] - 3)]
     e.drag(lo2, hi2, frames=12)
     e.settle(4)
     e.check(sel_ents() == {M}, f'2D «Модели»: a box over the model and the light takes the model only ({sorted(sel_ents())})')
+    mb = e.ent(M)['origin']
+    e.check(max(abs(mb[i] - mo[i]) for i in range(3)) < 0.5, f'2D: the box moved nothing ({mo} -> {mb})')
     e.shot('top_box_models')
     to_mode('blocks', 'key')
     clear()
@@ -384,9 +387,11 @@ e.check(e.ui().get('tool_row') == 'tool.terrain', f'«Земля»: 1 takes «Л
 r = until(lambda: e.mark('terrain:brush:raise'), 3)
 if r:
     e.click(centre(r), frames=6)
+# where the model stands now: the footing is measured under it, not where it was placed
+mo = e.ent(M)['origin']
 SX, SY = mo[0] + 40, mo[1] - 60
 h0 = ground(SX, SY)
-gap0 = e.ent(M)['origin'][2] - ground(mo[0], mo[1])
+gap0 = mo[2] - ground(mo[0], mo[1])
 o0, u0 = e.ent(M)['origin'], undo_n()
 sp = px([SX, SY, h0])[0]
 e.inp({'move': sp}, {'wait': 3}, {'press': 'left'}, *[{'move': [sp[0] + 6 * (k % 5), sp[1] - 3 * (k % 3)]} for k in range(30)], frames=4)

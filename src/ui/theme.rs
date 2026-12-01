@@ -149,12 +149,29 @@ pub fn set_work_rect(r: Rect) {
     }
 }
 
+/// A named widget area for the control port: name, rect in points, and the window pixels per point of the
+/// pass that laid it out.
+pub type Mark = (String, Rect, f32);
+
+/// The scale is read here, inside the pass, because a scale set during a pass takes effect only on the next
+/// one: whoever reports the mark a frame later may already be at another scale.
 pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects")).push((name.into(), r)));
+    let px = ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects")).push((name.into(), r, px)));
 }
 
-pub fn take_marks(ctx: &egui::Context) -> Vec<(String, Rect)> {
-    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects"))))
+pub fn take_marks(ctx: &egui::Context) -> Vec<Mark> {
+    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects"))))
+}
+
+/// The latest rect under `name` marked so far in this pass.
+pub fn marked(ctx: &egui::Context, name: &str) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _, _)| n == name).map(|(_, r, _)| *r))
+}
+
+/// Marks in window pixels, each by its own scale; a later mark of the same name wins.
+pub fn marks_json(marks: &[Mark]) -> serde_json::Map<String, serde_json::Value> {
+    marks.iter().map(|(n, r, z)| (n.clone(), serde_json::json!([r.min.x * z, r.min.y * z, r.max.x * z, r.max.y * z]))).collect()
 }
 
 pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32) -> Response {

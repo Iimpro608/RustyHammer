@@ -300,25 +300,28 @@ def plane_texts(vmf):
 
 
 ANGLES = [45, 30, 17]
-ROWS = {45: 900, 30: 1700, 17: 2500}
+ROWS = {45: 900, 30: 1700, 17: 2500, 23: 3400}
+# one thick block at an awkward angle: the hole must still run square through it
+THICK = (23, 'circle', 256)
 
 
 class Turned:
     """A W×T×H block at (x0, y0) turned by `deg` round its middle: local (x, y, z) in the block's own box."""
 
-    def __init__(self, x0, y0, deg):
+    def __init__(self, x0, y0, deg, th=T):
         import math
-        self.c = (x0 + W / 2, y0 + T / 2)
+        self.th = th
+        self.c = (x0 + W / 2, y0 + th / 2)
         self.deg = deg
         self.cs, self.sn = math.cos(math.radians(deg)), math.sin(math.radians(deg))
 
     def world(self, p):
-        x, y = p[0] - W / 2, p[1] - T / 2
+        x, y = p[0] - W / 2, p[1] - self.th / 2
         return (self.c[0] + self.cs * x - self.sn * y, self.c[1] + self.sn * x + self.cs * y, p[2])
 
     def local(self, p):
         x, y = p[0] - self.c[0], p[1] - self.c[1]
-        return (self.cs * x + self.sn * y + W / 2, -self.sn * x + self.cs * y + T / 2, p[2])
+        return (self.cs * x + self.sn * y + W / 2, -self.sn * x + self.cs * y + self.th / 2, p[2])
 
     def normal(self, n):
         return [self.cs * n[0] - self.sn * n[1], self.sn * n[0] + self.cs * n[1], n[2]]
@@ -333,7 +336,7 @@ class Turned:
             pts, _ = corners(sides)
             if pts:
                 loc = [self.local(q) for q in pts]
-                if all(-0.6 <= q[0] <= W + 0.6 and -0.6 <= q[1] <= T + 0.6 and -0.01 <= q[2] <= H + 0.01 for q in loc):
+                if all(-0.6 <= q[0] <= W + 0.6 and -0.6 <= q[1] <= self.th + 0.6 and -0.01 <= q[2] <= H + 0.01 for q in loc):
                     out[sid] = sides
         return out
 
@@ -356,6 +359,22 @@ def judge_turned(label, tw, ws, planes, own, shape, lo, hi, look_out):
             if any(abs(float(x) - round(float(x))) > 1e-9 for x in re.findall(r'-?[\d.]+(?:e-?\d+)?', pl)):
                 frac.append(pl)
     check(not frac, f'{label}: every plane the cut added goes through whole-unit points: {frac[:3]}')
+    # where each added upright plane meets the front face and the back face, along the wall
+    nf = tw.normal([0, -1, 0])
+    tt = [-nf[1], nf[0], 0]
+    wf = [d for n, d in own if sum(n[k] * nf[k] for k in range(3)) > 0.9999]
+    wb = [-d for n, d in own if sum(n[k] * nf[k] for k in range(3)) < -0.9999]
+    shift = 0.0
+    if wf and wb:
+        for sides in ws.values():
+            for n, d, *_ in sides:
+                if abs(n[2]) > 1e-9 or abs(sum(n[k] * tt[k] for k in range(3))) < 0.5:
+                    continue
+                if any(sum(n[k] * o[0][k] for k in range(3)) > 0.99999 and abs(d - o[1]) < 0.01 for o in own):
+                    continue
+                at = lambda w: (d - w * sum(n[k] * nf[k] for k in range(3))) / sum(n[k] * tt[k] for k in range(3))
+                shift = max(shift, abs(at(wf[0]) - at(wb[0])))
+    check(wf and wb and shift < 0.5, f'{label}: the hole at the back face is where it is at the front: off by {shift:.4f} across {tw.th:.0f}')
     wrong, n_in, n_out = [], 0, 0
     for i in range(64):
         for j in range(48):
@@ -365,7 +384,7 @@ def judge_turned(label, tw, ws, planes, own, shape, lo, hi, look_out):
             # off the ends: the turned block's own ends are kept as they were
             if q[0] < 1.5 or q[0] > W - 1.5:
                 continue
-            p = tw.world((q[0], T / 2, q[1]))
+            p = tw.world((q[0], tw.th / 2, q[1]))
             k = sum(1 for sd in ws.values() if inside(sd, p))
             want = 0 if shape is not None and shape_has(shape, lo, hi, q, 0) else 1
             n_in += want == 0
@@ -386,15 +405,22 @@ def hole_box(tw, c):
 
 
 def open_tool(e):
-    """«Проём…» on the card; the card is laid out again a frame after a new pick, so a press can miss."""
-    for _ in range(3):
-        e.settle(4)
-        e.click('brush:cut', frames=8)
-        t0 = time.time()
-        while time.time() - t0 < 3:
-            if e.rect('cut:shape:rect') is not None:
-                return
-            e.settle(2)
+    """«Проём…» on the card, once; then wait until the editor reports the tool on."""
+    e.click('brush:cut', frames=8)
+    t0 = time.time()
+    while not tool_now(e).get('shape') and time.time() - t0 < 10:
+        e.settle(2)
+
+
+def pick_shape(e, shape, hold=0):
+    """The shape chip, pressed and let go after `hold` ms; the editor has to report that shape."""
+    r = e.wait_rect(f'cut:shape:{shape}')
+    c = [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]
+    e.inp({'move': c}, {'wait': 2}, {'press': 'left'}, {'sleep': hold}, {'release': 'left'}, frames=4)
+    t0 = time.time()
+    while tool_now(e).get('shape') != shape and time.time() - t0 < 5:
+        e.settle(2)
+    return tool_now(e).get('shape')
 
 
 def tool_now(e):
@@ -486,8 +512,11 @@ try:
             e.key('Enter', frames=10)
         else:
             e.click('brush:cut', frames=8)
-        click_when(e, f'cut:shape:{shape}', frames=6)
-        check(tool_now(e).get('shape') == shape, f'{shape}: the tool is on with the shape picked: {tool_now(e)}')
+        t0 = time.time()
+        while not tool_now(e).get('shape') and time.time() - t0 < 10:
+            e.settle(2)
+        got = pick_shape(e, shape)
+        check(got == shape, f'{shape}: the tool is on with the shape picked: {tool_now(e)}')
         if shape == 'rect':
             # a right press in the middle of a drag drops it; nothing is cut
             n0 = undo_n(e)
@@ -593,6 +622,15 @@ try:
             e.call(cmd='brush', op='select', brush=made)
             e.call(cmd='brush', op='rotate', deg=deg, pivot=[tw.c[0], tw.c[1], 0])
             turned[(deg, shape)] = (tw, made)
+    deg, shape, th = THICK
+    x0 = SHAPES[[s[0] for s in SHAPES].index(shape)][1]
+    tw = Turned(x0, ROWS[deg], deg, th)
+    made = e.call(cmd='brush', op='box', lo=[x0, ROWS[deg], 0], hi=[x0 + W, ROWS[deg] + th, H], material=EDGE).get('created')
+    set_look(e, [x0 + 30, ROWS[deg] - 300, 150, 0, 1, 0], OUT_MATS, (37, 11))
+    set_look(e, [x0 + 30, ROWS[deg] + th + 300, 150, 0, -1, 0], IN_MATS, (5, 3))
+    e.call(cmd='brush', op='select', brush=made)
+    e.call(cmd='brush', op='rotate', deg=deg, pivot=[tw.c[0], tw.c[1], 0])
+    turned[(deg, shape)] = (tw, made)
     e.call(cmd='brush', op='clear')
     p = save(e)
     sol0 = solids(open(p, encoding='utf-8', errors='replace').read())
@@ -601,7 +639,7 @@ try:
         ws = tw.solids(sol0)
         if len(ws) != 1:
             # the other way round
-            tw.__init__(SHAPES[[s[0] for s in SHAPES].index(shape)][1], ROWS[deg], -deg)
+            tw.__init__(SHAPES[[s[0] for s in SHAPES].index(shape)][1], ROWS[deg], -deg, tw.th)
             ws = tw.solids(sol0)
         own[(deg, shape)] = [(n, d) for n, d, *_ in next(iter(ws.values()))] if ws else []
         orig_t[(deg, shape)] = sorted(map(repr, ws.values()))
@@ -616,7 +654,11 @@ try:
         i = info(e)
         check(i.get('selected') == 1 and made in (i.get('ids') or []), f'{deg}° {shape}: the turned block picked by a click: {i.get("ids")}')
         open_tool(e)
-        click_when(e, f'cut:shape:{shape}', frames=6)
+        check(bool(tool_now(e).get('shape')), f'{deg}° {shape}: one press on «Проём…» turns the tool on: {tool_now(e)}')
+        # a press held past egui's 0.8 s click limit stands in for a slow frame between press and release
+        hold = 1000 if (deg, shape) == (30, 'rect') else 0
+        got = pick_shape(e, shape, hold)
+        check(got == shape, f'{deg}° {shape}: the chip takes the press (held {hold} ms): {got}')
         n0 = undo_n(e)
         pa, pb = px(e, tw.world((a[0], -0.5, max(a[1], 3))), tw.world((b[0], -0.5, b[1])))
         e.inp({'move': pa}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': pb, 'frames': 16}}, {'wait': 6}, frames=8)
@@ -631,7 +673,7 @@ try:
         want = {'rect': 'окно', 'arch': 'арка', 'circle': 'круг', 'oval': 'овал'}[shape]
         check(undo_n(e) == n0 + 1 and len(cuts) == 1 and cuts[0]['name'] == want and r and abs(cuts[0]['w'] - (r[1][0] - r[0][0])) < 1 and abs(cuts[0]['h'] - (r[1][1] - r[0][1])) < 0.5,
               f'{deg}° {shape}: one undo step, the card lists one {want} the size dragged: {r} -> {[(c["name"], round(c["w"], 2), c["h"]) for c in cuts]}')
-        if (deg, shape) in ((17, 'circle'), (45, 'arch'), (30, 'oval')):
+        if (deg, shape) in ((17, 'circle'), (45, 'arch'), (30, 'oval'), (23, 'circle')):
             print(e.shot(f'a{deg}_{shape}_cut'))
         click_when(e, 'cut:done', frames=6)
         turned[(deg, shape)] = (tw, made, cuts[0] if cuts else None)
@@ -647,9 +689,10 @@ try:
     # Ctrl+Z gives the last turned block back exactly
     keys(e, 'Control', 'z')
     p = save(e)
-    tw = turned[(ANGLES[-1], 'oval')][0]
+    last = list(turned)[-1]
+    tw = turned[last][0]
     ws = tw.solids(solids(open(p, encoding='utf-8', errors='replace').read()))
-    check(sorted(map(repr, ws.values())) == orig_t[(ANGLES[-1], 'oval')], f'{ANGLES[-1]}° oval: Ctrl+Z gives back the turned block exactly: {len(ws)} solids')
+    check(sorted(map(repr, ws.values())) == orig_t[last], f'{last[0]}° {last[1]}, {tw.th:.0f} thick: Ctrl+Z gives back the turned block exactly: {len(ws)} solids')
     keys(e, 'Control', 'y')
 
     # ▶ on the card moves the 30° circle along its wall

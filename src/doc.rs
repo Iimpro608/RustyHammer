@@ -43,12 +43,77 @@ impl Ent {
         let v: Vec<f32> = self.get(k)?.split_whitespace().filter_map(|t| t.parse().ok()).collect();
         (v.len() >= 3).then(|| [v[0], v[1], v[2]])
     }
+
+    /// The `connections` block as written, empty when there is none.
+    pub fn conn(&self) -> String {
+        connections_block(&self.subs)
+    }
+
+    /// Replaces the `connections` block; an empty one removes it. A new block goes before the other children.
+    pub fn set_conn(&mut self, conn: &str) {
+        let old = connections_block(&self.subs);
+        self.subs = if old.is_empty() { format!("{conn}{}", self.subs) } else { self.subs.replacen(&old, conn, 1) };
+    }
+}
+
+/// An entity's own part: keyvalues (with `id` for one of the file) and its connections block as written.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Head {
+    pub kv: Vec<(String, String)>,
+    pub conn: String,
+}
+
+impl Head {
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.kv.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn set(&mut self, k: &str, v: impl Into<String>) {
+        let v = v.into();
+        match self.kv.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(k)) {
+            Some(slot) => slot.1 = v,
+            None => self.kv.push((k.to_string(), v)),
+        }
+    }
+
+    pub fn remove(&mut self, k: &str) {
+        self.kv.retain(|(a, _)| !a.eq_ignore_ascii_case(k));
+    }
+
+    pub fn class(&self) -> &str {
+        self.get("classname").unwrap_or("")
+    }
+}
+
+/// Child text without its connections block.
+fn without_conn(subs: &str) -> String {
+    let c = connections_block(subs);
+    if c.is_empty() { subs.to_string() } else { subs.replacen(&c, "", 1) }
+}
+
+/// How many `connections` children an entity's child text has; the editor changes outputs only of one.
+fn conn_blocks(subs: &str) -> usize {
+    let mut depth = 0i32;
+    let mut n = 0;
+    for line in subs.lines() {
+        let t = line.trim();
+        if depth == 0 && t == "connections" {
+            n += 1;
+        }
+        depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+    }
+    n
+}
+
+fn bad_text(kv: &[(String, String)]) -> Option<String> {
+    kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))).map(|(k, _)| format!("«{k}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"))
 }
 
 struct Slot {
     orig: Option<Ent>,
     cur: Option<Ent>,
-    /// Point entities can be edited; brush entities and worldspawn are read-only.
+    /// A brush entity of the file keeps its brushes in `solids`: only its keyvalues and outputs change here,
+    /// and it goes away only with its last brush.
     point: bool,
 }
 
@@ -158,6 +223,11 @@ pub fn solid_id(text: &str) -> Option<u64> {
 }
 
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static HEADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_heads() -> u64 {
+    HEADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 pub struct Doc {
     pub path: PathBuf,
@@ -181,6 +251,16 @@ pub struct Doc {
     ch_solids: BTreeSet<u64>,
     /// Different for every Doc made in this run, so a per-brush cache never mixes two documents.
     pub epoch: u64,
+    /// Changes whenever an entity's keyvalues, outputs or brushes change, never for world brushes alone, and
+    /// differs between documents: sculpting the ground and painting must not rebuild what reads entities.
+    heads_rev: u64,
+    /// The same for brushes, of the world and of entities.
+    solids_rev: u64,
+    /// The same for what names and links read: an entity coming or going, its keyvalues other than its place
+    /// and turn, its outputs. Dragging a thing about leaves it alone.
+    links_rev: u64,
+    /// Which opening of a map this is: a save rebases the Doc (new epoch) but keeps it.
+    pub opened: u64,
     /// Size and time of `path` on disk when it was read or last written here; None when not known.
     pub disk: Option<Stamp>,
 }
@@ -432,7 +512,8 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+        let epoch = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch, opened: epoch, heads_rev: next_heads(), solids_rev: next_heads(), links_rev: next_heads() })
     }
 
     /// The file as it was read or last saved.
@@ -538,7 +619,12 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        let before = self.link_sig(id);
         let r = self.put_inner(id, ent);
+        self.heads_rev = next_heads();
+        if self.link_sig(id) != before {
+            self.links_rev = next_heads();
+        }
         if let Some(s) = self.slots.get(&id) {
             if s.orig != s.cur {
                 self.ch_ents.insert(id);
@@ -551,13 +637,21 @@ impl Doc {
 
     fn put_inner(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
         // a VMF string has no escapes: a quote or a line break would end it early and break the file
-        if let Some(e) = &ent {
-            if let Some((k, _)) = e.kv.iter().find(|(k, v)| [k, v].iter().any(|s| s.contains(['"', '\n', '\r']))) {
-                return Err(format!("«{k}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
-            }
+        if let Some(why) = ent.as_ref().and_then(|e| bad_text(&e.kv)) {
+            return Err(why);
         }
         match self.slots.get_mut(&id) {
-            Some(s) if !s.point => Err(format!("entity {id} is a brush entity and cannot be edited")),
+            Some(s) if !s.point => {
+                let (Some(mut e), Some(have)) = (ent, s.cur.as_ref()) else {
+                    return Err(format!("entity {id} is a brush entity: it goes away with its last brush"));
+                };
+                if without_conn(&e.subs) != without_conn(&have.subs) {
+                    return Err(format!("entity {id} is a brush entity: only its keyvalues and outputs change"));
+                }
+                e.set("id", id.to_string());
+                s.cur = Some(e);
+                Ok(())
+            }
             Some(s) => {
                 s.cur = ent.map(|mut e| {
                     e.set("id", id.to_string());
@@ -579,6 +673,86 @@ impl Doc {
                 Ok(())
             }
         }
+    }
+
+    /// Keyvalues and outputs of any entity: a point entity, a brush entity of the file, or one made in the
+    /// editor for new brushes.
+    pub fn head(&self, id: u64) -> Option<Head> {
+        if let Some(e) = self.get(id) {
+            return Some(Head { kv: e.kv.clone(), conn: e.conn() });
+        }
+        self.solids.values().find_map(|s| match (&s.owner, &s.cur) {
+            (SolidOwner::New { id: e, kv, conn }, Some(_)) if *e == id => {
+                let mut all = vec![("id".to_string(), id.to_string())];
+                all.extend(kv.iter().filter(|(k, _)| k != "id").cloned());
+                Some(Head { kv: all, conn: conn.clone() })
+            }
+            _ => None,
+        })
+    }
+
+    /// Sets an entity's keyvalues and outputs; its brushes stay as they are. Returns the brushes of a brush
+    /// entity, whose drawing may depend on its class.
+    pub fn set_head(&mut self, id: u64, h: &Head) -> Result<Vec<u64>, String> {
+        if let Some(why) = bad_text(&h.kv) {
+            return Err(why);
+        }
+        if !h.conn.is_empty() && (!h.conn.trim_start().starts_with("connections") || conn_blocks(&h.conn) != 1) {
+            return Err("outputs: one connections block expected".into());
+        }
+        if let Some(cur) = self.get(id).cloned() {
+            if conn_blocks(&cur.subs) > 1 {
+                return Err(format!("entity {id} has more than one connections block; its outputs are kept as written"));
+            }
+            let mut e = cur;
+            e.kv = h.kv.clone();
+            e.set_conn(&h.conn);
+            // outputs taken away and put back come back where the file had them, so the entity is clean again
+            if let Some(o) = self.slots.get(&id).and_then(|s| s.orig.as_ref()) {
+                if o.conn() == h.conn && without_conn(&o.subs) == without_conn(&e.subs) {
+                    e.subs = o.subs.clone();
+                }
+            }
+            self.put(id, Some(e))?;
+            return Ok(self.solids.iter().filter(|(_, s)| s.owner == SolidOwner::Entity(id)).map(|(k, _)| *k).collect());
+        }
+        let kv: Vec<(String, String)> = h.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        self.heads_rev = next_heads();
+        self.links_rev = next_heads();
+        let mut touched = Vec::new();
+        for (sid, s) in self.solids.iter_mut() {
+            if let SolidOwner::New { id: e, .. } = &s.owner {
+                if *e == id {
+                    s.owner = SolidOwner::New { id, kv: kv.clone(), conn: h.conn.clone() };
+                    touched.push(*sid);
+                }
+            }
+        }
+        if touched.is_empty() {
+            return Err(format!("no entity {id}"));
+        }
+        Ok(touched)
+    }
+
+    /// Every live entity's id with its head: point entities, brush entities of the file and new ones.
+    pub fn heads(&self) -> Vec<(u64, Head)> {
+        let mut out: Vec<(u64, Head)> = self.order.iter().filter_map(|id| self.get(*id).map(|e| (*id, Head { kv: e.kv.clone(), conn: e.conn() }))).filter(|(id, _)| self.slots[id].point || !self.emptied(*id)).collect();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        for s in self.solids.values() {
+            if let (SolidOwner::New { id, .. }, Some(_)) = (&s.owner, &s.cur) {
+                if seen.insert(*id) {
+                    if let Some(h) = self.head(*id) {
+                        out.push((*id, h));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `id` is a brush entity (of the file or made in the editor) with brushes left.
+    pub fn is_brush_ent(&self, id: u64) -> bool {
+        self.solids.values().any(|s| s.cur.is_some() && s.owner.entity() == Some(id))
     }
 
     /// Live brushes with their owners.
@@ -632,6 +806,25 @@ impl Doc {
         self.text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 
+    /// See the field: compare it, never order by it.
+    pub fn heads_rev(&self) -> u64 {
+        self.heads_rev
+    }
+
+    pub fn solids_rev(&self) -> u64 {
+        self.solids_rev
+    }
+
+    pub fn links_rev(&self) -> u64 {
+        self.links_rev
+    }
+
+    fn link_sig(&self, id: u64) -> Option<(Vec<(String, String)>, String)> {
+        let e = self.get(id)?;
+        let kv = e.kv.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("angles")).cloned().collect();
+        Some((kv, e.conn()))
+    }
+
     pub fn has_slot(&self, id: u64) -> bool {
         self.slots.contains_key(&id)
     }
@@ -639,6 +832,14 @@ impl Doc {
     /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
+        if s.owner != SolidOwner::World {
+            self.heads_rev = next_heads();
+            // removing or restoring a brush can take its entity away or bring it back
+            if s.cur.is_some() != text.is_some() {
+                self.links_rev = next_heads();
+            }
+        }
+        self.solids_rev = next_heads();
         s.cur = text;
         s.ver += 1;
         if s.orig != s.cur {
@@ -657,6 +858,11 @@ impl Doc {
         if let SolidOwner::New { id: e, .. } = &owner {
             self.next_id = self.next_id.max(e + 1);
         }
+        if owner != SolidOwner::World {
+            self.heads_rev = next_heads();
+            self.links_rev = next_heads();
+        }
+        self.solids_rev = next_heads();
         self.next_id = self.next_id.max(id + 1);
         self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
         self.ch_solids.insert(id);
@@ -685,6 +891,11 @@ impl Doc {
 
     pub fn line_break(&self) -> &'static str {
         self.nl
+    }
+
+    /// The separator of output fields this map's Hammer writes: the escape character in newer ones.
+    pub fn output_sep(&self) -> char {
+        if self.text.contains('\u{1b}') { '\u{1b}' } else { ',' }
     }
 
     pub fn changed_ids(&self) -> Vec<u64> {
@@ -722,20 +933,23 @@ impl Doc {
         s
     }
 
-    /// A changed point entity as its own block with only the changed values, removed lines and new keys
-    /// touched: Hammer and other tools write keys after `connections` or in their own order, and the rest of
-    /// the block (comments, spacing, unknown children) stays as it was. None when the block does not read
-    /// back as `orig`.
-    fn kv_spliced(&self, r: Range<usize>, orig: &Ent, cur: &Ent) -> Option<String> {
-        if orig.subs != cur.subs {
+    /// A changed entity of the file as replacements inside its block (offsets in the file text): only the
+    /// changed values, removed lines, new keys and the connections block are touched. Hammer and other tools
+    /// write keys after `connections` or in their own order, and the rest of the block (comments, spacing,
+    /// unknown children, brushes) stays as it was. None when the block does not read back as `orig`.
+    fn head_splices(&self, r: Range<usize>, orig: &Ent, cur: &Ent) -> Option<Vec<(usize, usize, String)>> {
+        if without_conn(&orig.subs) != without_conn(&cur.subs) {
             return None;
         }
+        let base = r.start;
         let block = &self.text[r];
         // (key, value, line range, value range) of the keyvalues at depth 1, the way parse_entity reads them
         let mut lines: Vec<(String, String, Range<usize>, Range<usize>)> = Vec::new();
         let mut head_end = None;
         let mut open_end = None;
-        let (mut depth, mut pos, mut named) = (0i32, 0usize, false);
+        let mut conn: Option<Range<usize>> = None;
+        let mut conn_open: Option<usize> = None;
+        let (mut depth, mut pos, mut named) = (0i32, 0usize, None::<(usize, bool)>);
         for line in block.split_inclusive('\n') {
             let t = line.trim();
             let at = pos;
@@ -752,7 +966,7 @@ impl Doc {
                     depth = 0;
                     continue;
                 }
-                if !named {
+                if named.is_none() {
                     if let Some((k, v)) = kv_line(line) {
                         let ve = at + line.rfind('"')?;
                         lines.push((k, v.clone(), at..pos, ve - v.len()..ve));
@@ -763,10 +977,13 @@ impl Doc {
                     }
                 }
                 if t == "{" {
-                    named = false;
+                    if let Some((start, true)) = named {
+                        conn_open = Some(start);
+                    }
+                    named = None;
                     depth = 2;
                 } else if !t.is_empty() {
-                    named = true;
+                    named = Some((at, t == "connections"));
                 }
                 continue;
             }
@@ -774,6 +991,14 @@ impl Doc {
                 depth += 1;
             } else if t == "}" {
                 depth -= 1;
+                if depth == 1 {
+                    if let Some(s) = conn_open.take() {
+                        if conn.is_some() {
+                            return None;
+                        }
+                        conn = Some(s..pos);
+                    }
+                }
             }
         }
         if lines.len() != orig.kv.len() || lines.iter().zip(&orig.kv).any(|(l, o)| l.0 != o.0 || l.1 != o.1) {
@@ -797,16 +1022,20 @@ impl Doc {
             let at = head_end.or(open_end)?;
             sp.push((at, at, add));
         }
-        sp.sort_by_key(|x| (x.0, x.1));
-        let mut out = String::with_capacity(block.len() + 64);
-        let mut p = 0;
-        for (a, b, t) in sp {
-            out.push_str(&block[p..a]);
-            out.push_str(&t);
-            p = b;
+        let (oc, cc) = (orig.conn(), cur.conn());
+        if oc != cc {
+            match conn {
+                Some(range) if self.text[base + range.start..base + range.end] == oc => sp.push((range.start, range.end, cc)),
+                None if oc.is_empty() => {
+                    let at = head_end.or(open_end)?;
+                    sp.push((at, at, cc));
+                }
+                _ => return None,
+            }
         }
-        out.push_str(&block[p..]);
-        Some(out)
+        // stable: new keys stay ahead of a new connections block at the same place
+        sp.sort_by_key(|x| (x.0, x.1));
+        Some(sp.into_iter().map(|(a, b, t)| (base + a, base + b, t)).collect())
     }
 
     /// Brush edits as replacements of file ranges, sorted; added world brushes go in before the world's brace.
@@ -928,9 +1157,17 @@ impl Doc {
                     } else if s.orig == s.cur {
                         self.copy_spliced(&mut out, range.clone(), &sp);
                     } else if let Some(e) = &s.cur {
-                        match s.orig.as_ref().and_then(|o| self.kv_spliced(range.clone(), o, e)) {
-                            Some(t) => out.push_str(&t),
-                            None => out.push_str(&self.ent_text(e)),
+                        match s.orig.as_ref().and_then(|o| self.head_splices(range.clone(), o, e)) {
+                            Some(mut hs) => {
+                                // the brush entity's own brushes are spliced inside the same block
+                                let first = sp.partition_point(|x| x.0 < range.start);
+                                hs.extend(sp[first..].iter().take_while(|x| x.0 < range.end).cloned());
+                                hs.sort_by_key(|x| (x.0, x.1));
+                                self.copy_spliced(&mut out, range.clone(), &hs);
+                            }
+                            None if s.point => out.push_str(&self.ent_text(e)),
+                            // set_head refuses what cannot be spliced; the file's block is the safe fallback
+                            None => self.copy_spliced(&mut out, range.clone(), &sp),
                         }
                     }
                 }
@@ -955,6 +1192,7 @@ impl Doc {
     pub fn rebase(&mut self, text: String) -> Result<(), String> {
         let mut fresh = Doc::from_text(self.path.clone(), text)?;
         fresh.disk = self.disk;
+        fresh.opened = self.opened;
         *self = fresh;
         Ok(())
     }
@@ -1183,6 +1421,173 @@ mod tests {
         assert_eq!(d.render(), want);
         let back = Doc::from_text("x.vmf".into(), want).unwrap();
         assert_eq!(back.get(5).unwrap().get("origin"), Some("4 5 6"));
+    }
+
+    const DOOR: &str = "entity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_door\"\n\t\"speed\"  \"100\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n\tconnections\n\t{\n\t\t\"OnOpen\" \"lamp,TurnOn,,0,-1\"\n\t}\n\t\"wait\" \"4\"\n\teditor\n\t{\n\t\t\"color\" \"0 255 0\"\n\t}\n}\n";
+
+    fn with_door() -> String {
+        SAMPLE.replace("entity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n}\n", DOOR)
+    }
+
+    #[test]
+    fn brush_entity_keys_and_outputs_splice() {
+        let t = with_door();
+        let mut d = Doc::from_text("x.vmf".into(), t.clone()).unwrap();
+        assert!(!d.is_point(9) && d.is_brush_ent(9));
+        let mut h = d.head(9).unwrap();
+        assert_eq!((h.class(), h.get("wait")), ("func_door", Some("4")));
+        h.set("speed", "50");
+        h.set("targetname", "gate");
+        h.conn = h.conn.replace("lamp,TurnOn", "lamp,TurnOff");
+        // a brush of the entity changes in the same render
+        let st = d.solid(10).unwrap().replace("\"id\" \"10\"", "\"id\" \"10\"\n\t\t\"x\" \"1\"");
+        d.put_solid(10, Some(st)).unwrap();
+        assert_eq!(d.set_head(9, &h).unwrap(), vec![10]);
+        let want = t
+            .replace("\"speed\"  \"100\"\n", "\"speed\"  \"50\"\n\t\"targetname\" \"gate\"\n")
+            .replace("lamp,TurnOn", "lamp,TurnOff")
+            .replace("\t\t\"id\" \"10\"\n", "\t\t\"id\" \"10\"\n\t\t\"x\" \"1\"\n");
+        assert_eq!(d.render(), want);
+        let back = Doc::from_text("x.vmf".into(), want).unwrap();
+        assert_eq!(back.head(9).unwrap().get("targetname"), Some("gate"));
+        assert_eq!(back.head(9).unwrap().conn, h.conn);
+        // removing the outputs drops the block; putting the file's head back gives the file back
+        let mut none = h.clone();
+        none.conn.clear();
+        d.set_head(9, &none).unwrap();
+        let r = d.render();
+        let door = &r[r.find("\"func_door\"").unwrap()..];
+        let door = &door[..door.find("editor").unwrap()];
+        assert!(!door.contains("connections") && door.contains("\"wait\" \"4\""), "{door}");
+        d.put_solid(10, d.solid_orig(10).map(str::to_string)).unwrap();
+        let orig = Doc::from_text("x.vmf".into(), t.clone()).unwrap().head(9).unwrap();
+        d.set_head(9, &orig).unwrap();
+        assert_eq!(d.render(), t);
+        assert!(!d.is_dirty());
+        // a brush entity cannot be removed or given other children through put
+        assert!(d.put(9, None).is_err());
+        let mut e = d.get(9).unwrap().clone();
+        e.subs = e.subs.replace("\"id\" \"10\"", "\"id\" \"11\"");
+        assert!(d.put(9, Some(e)).is_err());
+    }
+
+    #[test]
+    fn outputs_of_a_point_entity_splice() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let mut h = d.head(5).unwrap();
+        h.conn = h.conn.replace("\t}\n", "\t\t\"OnUser2\" \"c,d,,1,-1\"\n\t}\n");
+        d.set_head(5, &h).unwrap();
+        assert_eq!(d.render(), SAMPLE.replace("\"OnUser1\" \"a,b,,0,-1\"\n", "\"OnUser1\" \"a,b,,0,-1\"\n\t\t\"OnUser2\" \"c,d,,1,-1\"\n"));
+        // an entity without outputs gets its block after its keyvalues
+        let t = SAMPLE.replace("\t\"origin\" \"1 2 3\"\n\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n", "\t\"origin\" \"1 2 3\"\n\teditor\n\t{\n\t\t\"color\" \"1 1 1\"\n\t}\n");
+        let mut d = Doc::from_text("x.vmf".into(), t.clone()).unwrap();
+        let mut h = d.head(5).unwrap();
+        h.conn = "\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n".into();
+        h.set("targetname", "n");
+        d.set_head(5, &h).unwrap();
+        let out = d.render();
+        assert_eq!(out, t.replace("\t\"origin\" \"1 2 3\"\n", "\t\"origin\" \"1 2 3\"\n\t\"targetname\" \"n\"\n\tconnections\n\t{\n\t\t\"OnUser1\" \"a,b,,0,-1\"\n\t}\n"));
+        assert_eq!(Doc::from_text("x.vmf".into(), out).unwrap().head(5).unwrap(), h);
+    }
+
+    #[test]
+    fn new_brush_entity_head() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let nid = d.alloc_id();
+        let (a, b) = (d.alloc_id(), d.alloc_id());
+        let owner = SolidOwner::New { id: nid, kv: vec![("classname".into(), "func_door".into())], conn: String::new() };
+        for s in [a, b] {
+            d.add_solid(s, format!("\tsolid\n\t{{\n\t\t\"id\" \"{s}\"\n\t}}\n"), owner.clone()).unwrap();
+        }
+        assert!(d.is_brush_ent(nid) && !d.is_point(nid));
+        let mut h = d.head(nid).unwrap();
+        assert_eq!(h.kv[0], ("id".to_string(), nid.to_string()));
+        h.set("targetname", "gate");
+        h.conn = "\tconnections\n\t{\n\t\t\"OnFullyOpen\" \"lamp,TurnOn,,0,-1\"\n\t}\n".into();
+        let mut got = d.set_head(nid, &h).unwrap();
+        got.sort();
+        assert_eq!(got, vec![a, b]);
+        let out = d.render();
+        let back = Doc::from_text("x.vmf".into(), out).unwrap();
+        assert_eq!(back.head(nid).unwrap(), h);
+        assert_eq!(back.solid_owner(a), Some(&SolidOwner::Entity(nid)));
+        assert!(d.heads().iter().any(|(id, x)| *id == nid && x.get("targetname") == Some("gate")));
+        assert!(d.set_head(999, &h).is_err());
+        let mut bad = h.clone();
+        bad.conn = "\"OnX\" \"a,b,,0,-1\"\n".into();
+        assert!(d.set_head(nid, &bad).is_err());
+    }
+
+    /// A map of another author with outputs: decompiled `ttt_traps` from the sandbox (not in the repository).
+    /// Set WF_FOREIGN_VMF to another one; without the file the test says so and passes.
+    #[test]
+    fn foreign_outputs_round_trip() {
+        let path = std::env::var("WF_FOREIGN_VMF").unwrap_or_else(|_| "C:/rh_sandbox/sbmech/fixtures/ttt_traps.vmf".into());
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("foreign_outputs_round_trip: no {path}, skipped");
+            return;
+        };
+        let mut d = Doc::from_text(path.clone().into(), text.clone()).unwrap();
+        assert_eq!(d.render(), text);
+        let with: Vec<(u64, Head)> = d.heads().into_iter().filter(|(_, h)| !h.conn.is_empty()).collect();
+        assert!(with.len() >= 10, "outputs in {} entities", with.len());
+        let brush: Vec<u64> = with.iter().map(|(id, _)| *id).filter(|id| d.is_brush_ent(*id)).collect();
+        assert!(!brush.is_empty(), "a brush entity with outputs");
+        let diff = |a: &str, b: &str| -> (Vec<String>, Vec<String>) {
+            let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+            let mut i = 0;
+            while i < la.len().min(lb.len()) && la[i] == lb[i] {
+                i += 1;
+            }
+            let mut j = 0;
+            while j < la.len().min(lb.len()) - i && la[la.len() - 1 - j] == lb[lb.len() - 1 - j] {
+                j += 1;
+            }
+            (la[i..la.len() - j].iter().map(|s| s.to_string()).collect(), lb[i..lb.len() - j].iter().map(|s| s.to_string()).collect())
+        };
+        let (nl, sep) = (d.line_break(), d.output_sep());
+        for (id, h0) in &with {
+            let old = crate::outputs::rows(&h0.conn);
+            // each edit touches one row; every other line of the file stays byte for byte
+            let mut edits: Vec<(Vec<crate::outputs::Output>, Option<usize>)> = Vec::new();
+            let mut add = old.clone();
+            add.push(crate::outputs::Output::new("OnUser4", "rh_test", "Kill"));
+            edits.push((add, None));
+            if old.len() >= 2 {
+                let mut edit = old.clone();
+                edit[0].delay = "7".into();
+                edits.push((edit, Some(0)));
+                let mut cut = old.clone();
+                cut.remove(1);
+                edits.push((cut, Some(1)));
+            }
+            for (rows, touched) in edits {
+                let mut h = h0.clone();
+                h.conn = crate::outputs::splice(&h0.conn, &rows, nl, sep);
+                d.set_head(*id, &h).unwrap();
+                let out = d.render();
+                let (gone, added) = diff(&text, &out);
+                let touched_line: Vec<&str> = touched.map(|k| h0.conn.lines().filter(|l| l.trim().starts_with('"')).nth(k).unwrap()).into_iter().collect();
+                assert!(gone.iter().all(|l| touched_line.contains(&l.as_str())), "{id}: lines lost {gone:?} (touched {touched_line:?})");
+                assert!(added.len() <= 1, "{id}: {added:?}");
+                assert_eq!(crate::outputs::rows(&Doc::from_text(path.clone().into(), out).unwrap().head(*id).unwrap().conn), rows, "{id} reads back");
+                d.set_head(*id, h0).unwrap();
+                assert_eq!(d.render(), text, "{id}: back to the file");
+            }
+        }
+        // a key of a brush entity: one line
+        let id = brush[0];
+        let mut h = d.head(id).unwrap();
+        h.set("targetname", "rh_renamed");
+        d.set_head(id, &h).unwrap();
+        let out = d.render();
+        let (gone, added) = diff(&text, &out);
+        assert!(gone.len() <= 1 && added.len() == 1 && added[0].contains("rh_renamed"), "{gone:?} {added:?}");
+        // and the crash copy's way back: the whole entity through put
+        let e = d.get(id).unwrap().clone();
+        let mut d2 = Doc::from_text(path.clone().into(), text.clone()).unwrap();
+        d2.put(id, Some(e)).unwrap();
+        assert_eq!(d2.render(), out);
     }
 
     #[test]

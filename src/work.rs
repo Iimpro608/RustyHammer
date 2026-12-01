@@ -392,10 +392,22 @@ pub enum Trouble {
     Banned,
     NotStatic,
     Outside,
+    /// The map has nowhere for a player to appear; a map-wide problem, kept under id 0.
+    NoSpawn,
+    /// A spawn in the ground, in a block or under a low ceiling.
+    SpawnStuck,
+    /// An action aimed at a name no thing in the map carries.
+    BrokenLink,
+    /// A hinged door turned so that its hinge lies between the grid's axes: the engine turns it about the nearest one.
+    TiltedHinge,
+    /// A func_areaportal the walls do not close on every edge, or aimed at a door that is not there.
+    Portal,
+    /// A picture (info_overlay) whose faces are all gone: deleted or rebuilt away from under it.
+    LostDecal,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 6] = [Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 12] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Portal, Trouble::LostDecal, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -405,6 +417,12 @@ impl Trouble {
             Trouble::Banned => "banned",
             Trouble::NotStatic => "not_static",
             Trouble::Outside => "outside",
+            Trouble::NoSpawn => "no_spawn",
+            Trouble::SpawnStuck => "spawn_stuck",
+            Trouble::BrokenLink => "broken_link",
+            Trouble::TiltedHinge => "tilted_hinge",
+            Trouble::Portal => "portal",
+            Trouble::LostDecal => "lost_decal",
         }
     }
 
@@ -416,6 +434,12 @@ impl Trouble {
             Trouble::Banned => "запрещённая модель",
             Trouble::NotStatic => "статичная без $staticprop",
             Trouble::Outside => "далеко за краем карты",
+            Trouble::NoSpawn => "на карте нет точки появления",
+            Trouble::SpawnStuck => "точка появления в земле или в блоке",
+            Trouble::BrokenLink => "действие ни к чему не ведёт",
+            Trouble::TiltedHinge => "петли стоят наискось",
+            Trouble::Portal => "портал в двери не работает",
+            Trouble::LostDecal => "наклейке не на чем держаться",
         }
     }
 
@@ -427,7 +451,9 @@ impl Trouble {
             Trouble::Twin => Some("удалить лишнюю копию"),
             Trouble::Outside => Some("удалить"),
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
-            Trouble::Banned => None,
+            Trouble::NoSpawn => Some("поставить точку появления"),
+            Trouble::LostDecal => Some("прикрепить заново"),
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => None,
         }
     }
 
@@ -439,7 +465,9 @@ impl Trouble {
             Trouble::Twin => Some("Удалить копию"),
             Trouble::Outside => Some("Удалить"),
             Trouble::NotStatic => Some("Сделать подвижной"),
-            Trouble::Banned => None,
+            Trouble::NoSpawn => Some("Поставить"),
+            Trouble::LostDecal => Some("Прикрепить заново"),
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => None,
         }
     }
 
@@ -452,13 +480,19 @@ impl Trouble {
             Trouble::Banned => "Эта модель запрещена на сервере. Замените её другой — кнопкой «Заменить» в карточке.",
             Trouble::NotStatic => "Модель не умеет стоять неподвижной вещью: в игре она растопырится в позе привязки. Подвижная выглядит так же и стоит правильно.",
             Trouble::Outside => "Вещь далеко за краем карты: её никто не увидит, а сборка карты может на неё ругаться.",
+            Trouble::NoSpawn => "Игроку негде появиться: игра поставит его в случайное место, часто внутри стены или под землёй.",
+            Trouble::SpawnStuck => "Игрок появится застрявшим и не сможет сдвинуться. Перенесите точку или поднимите её на землю.",
+            Trouble::TiltedHinge => "Дверь на петлях может висеть только прямо или лежать вдоль сетки. Эту повернули наискось: в игре она повернётся вокруг ближайшего прямого направления, как показывает «Показать движение». Поверните её на 90° или поставьте петли заново.",
+            Trouble::Portal => "Портал прячет то, что за закрытой дверью, только когда стены проёма закрывают его со всех сторон и дверь с его именем есть на карте. Иначе сборка карты разобьёт её неправильно: за дверью будут пропадать или просвечивать места. Удалите портал и поставьте заново в «Оптимизация» → «Порталы в дверях».",
+            Trouble::BrokenLink => "В «Что происходит» есть действие с вещью, которой на карте нет: в игре ничего не случится. Выберите цель заново или уберите строку.",
+            Trouble::LostDecal => "Наклейка держится за стену или пол под ней, а их убрали или передвинули. В игре её не будет. «Прикрепить заново» положит её на поверхность прямо под ней; если там пусто — поставьте наклейку заново.",
         }
     }
 
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::LostDecal => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -477,6 +511,8 @@ impl Trouble {
             Trouble::Banned => Icon::WarnBanned,
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
+            Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
+            Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::LostDecal => Icon::WarnOutside,
         }
     }
 }
@@ -551,6 +587,7 @@ pub fn scan(world: &mut World) -> ActionResult {
         })
     });
     let mut items = Vec::new();
+    let mut spawns: Vec<(u64, [f32; 3])> = Vec::new();
     {
         let ed = world.resource::<Editor>();
         let ents = world.resource::<Ents>();
@@ -560,6 +597,9 @@ pub fn scan(world: &mut World) -> ActionResult {
         let mut twins: HashMap<(String, i64, i64, i64), u64> = HashMap::new();
         let mut on_ground: Vec<(u64, String)> = Vec::new();
         for (id, e) in ed.doc.points() {
+            if crate::things::is_spawn(e.class()) {
+                spawns.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
+            }
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
             let b = scene::to_bevy32(o);
             let b = Vec3::from_array(b);
@@ -590,7 +630,9 @@ pub fn scan(world: &mut World) -> ActionResult {
                     }
                 }
             }
-            if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) {
+            // a door or window leaf stands in its opening under the lintel: the ray from above lands on the wall
+            let leaf = e.get(crate::build::leaf::KEY).is_some();
+            if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) && !leaf {
                 on_ground.push((id, m));
             }
         }
@@ -621,6 +663,42 @@ pub fn scan(world: &mut World) -> ActionResult {
         }));
     }
     {
+        let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
+        for (from, r) in ix.broken() {
+            let class = ix.info.get(&from).map(|i| i.0.as_str()).unwrap_or("");
+            items.push(Problem { id: from, kind: Trouble::BrokenLink, detail: format!("{} → «{}» — такой вещи нет", crate::mech::moment_label(class, &r.event), r.target), lift: None });
+        }
+        for (id, h) in &ix.heads {
+            if h.get(crate::mech::TILT_KEY).is_some() {
+                items.push(Problem { id: *id, kind: Trouble::TiltedHinge, detail: format!("{}: петли наискось", crate::mech::shown_name(h)), lift: None });
+            }
+        }
+    }
+    for (id, why) in crate::opt::portal::troubles(world) {
+        items.push(Problem { id, kind: Trouble::Portal, detail: why, lift: None });
+    }
+    {
+        let ed = world.resource::<Editor>();
+        let quads: Vec<(u64, crate::decal::Quad)> = ed.doc.points().filter_map(|(id, e)| crate::decal::quad(e).map(|q| (id, q))).collect();
+        if !quads.is_empty() {
+            let have = crate::decal::side_ids(ed);
+            for (id, q) in quads {
+                if crate::decal::lost(&q, &have) {
+                    let name = q.material.rsplit('/').next().unwrap_or("").to_string();
+                    items.push(Problem { id, kind: Trouble::LostDecal, detail: format!("«{name}»: стены или пола под ней больше нет"), lift: None });
+                }
+            }
+        }
+    }
+    if spawns.is_empty() {
+        items.push(Problem { id: 0, kind: Trouble::NoSpawn, detail: "игроку негде появиться".into(), lift: None });
+    }
+    for (id, o) in spawns {
+        if let Some(t) = crate::things::spawn_trouble(world, o) {
+            items.push(Problem { id, kind: Trouble::SpawnStuck, detail: t.text().into(), lift: None });
+        }
+    }
+    {
         let set = world.resource::<crate::settings::Settings>();
         let kinds: HashSet<&str> = set.problems_ignored_kinds.iter().map(|s| s.as_str()).collect();
         let one: HashSet<&str> = set.problems_ignored.iter().map(|s| s.as_str()).collect();
@@ -630,7 +708,7 @@ pub fn scan(world: &mut World) -> ActionResult {
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     let rev = world.resource::<Editor>().revision;
     let mut by_id: HashMap<u64, Vec<Trouble>> = HashMap::new();
-    for p in &items {
+    for p in items.iter().filter(|p| p.id != 0) {
         by_id.entry(p.id).or_default().push(p.kind);
     }
     let mut pr = world.resource_mut::<Problems>();
@@ -664,12 +742,14 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
     let mut delete: Vec<u64> = Vec::new();
     let mut ground: Vec<u64> = Vec::new();
     let mut dynamic: Vec<u64> = Vec::new();
+    let mut reattach: Vec<u64> = Vec::new();
     for p in &list {
         match p.kind {
             Trouble::Twin | Trouble::Outside => delete.push(p.id),
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
-            Trouble::Banned => {}
+            Trouble::LostDecal => reattach.push(p.id),
+            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => {}
         }
     }
     ground.retain(|id| !delete.contains(id));
@@ -703,12 +783,28 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             steps += 1;
         }
     }
-    if steps == 2 {
-        merge_last(world, 2, "Исправить проблемы");
+    let mut attached = 0;
+    let mut why: Option<String> = None;
+    for id in &reattach {
+        match crate::decal::reattach(world, *id) {
+            Ok(_) => {
+                attached += 1;
+                steps += 1;
+            }
+            Err(e) => why = why.or(Some(e)),
+        }
     }
-    let fixed = delete.len() + ground.len() + dynamic.len();
+    if steps >= 2 {
+        merge_last(world, steps, "Исправить проблемы");
+    }
+    let fixed = delete.len() + ground.len() + dynamic.len() + attached;
+    if fixed == 0 {
+        if let Some(e) = why {
+            return Err(e);
+        }
+    }
     scan(world)?;
-    Ok(json!({"fixed": fixed, "deleted": delete.len(), "grounded": ground.len(), "made_dynamic": dynamic.len(), "left": world.resource::<Problems>().items.len()}))
+    Ok(json!({"fixed": fixed, "deleted": delete.len(), "grounded": ground.len(), "made_dynamic": dynamic.len(), "attached": attached, "left": world.resource::<Problems>().items.len()}))
 }
 
 /// Joins the last `n` undo steps into one.
@@ -721,7 +817,14 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
     let tail: Vec<editor::Group> = h.undo.split_off(at);
     let mut order: Vec<u64> = Vec::new();
     let mut map: HashMap<u64, editor::Change> = HashMap::new();
+    let mut heads: Vec<(u64, crate::doc::Head, crate::doc::Head)> = Vec::new();
     for g in tail {
+        for (id, before, after) in g.heads {
+            match heads.iter_mut().find(|c| c.0 == id) {
+                Some(c) => c.2 = after,
+                None => heads.push((id, before, after)),
+            }
+        }
         for c in g.changes {
             match map.get_mut(&c.id) {
                 Some(have) => have.after = c.after,
@@ -733,7 +836,7 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
         }
     }
     let changes = order.into_iter().filter_map(|id| map.remove(&id)).collect();
-    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new() });
+    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads });
 }
 
 // ------------------------------------------------------------------------------------------ natural look

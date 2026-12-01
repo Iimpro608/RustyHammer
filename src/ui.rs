@@ -9,12 +9,20 @@ mod bounds;
 pub(crate) mod starter;
 mod heightmap;
 mod foreign;
+mod leak;
+pub(crate) mod ready;
+mod cubemaps;
+mod sendpack;
 mod card;
 mod extra;
 pub(crate) mod foliage;
-mod cutout;
+pub(crate) mod cutout;
+pub(crate) mod ladder;
+mod decal;
 mod grips;
+mod guide;
 mod handles;
+mod lift;
 pub(crate) mod more;
 mod newmap;
 mod nogame;
@@ -29,6 +37,8 @@ mod files_win;
 mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
+mod things;
+pub(crate) mod mech;
 pub(crate) mod toolgroups;
 pub(crate) mod modebar;
 mod optpanel;
@@ -73,6 +83,8 @@ pub enum Tool {
     Rotate,
     Place(String),
     Light,
+    /// «Игровые»: a game thing of the kind chosen in its panel.
+    Thing,
     Scatter,
     Erase,
     Foliage,
@@ -85,6 +97,8 @@ pub enum Tool {
     Vertex,
     Clip,
     Cutout,
+    Ladder,
+    Decal,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -95,10 +109,11 @@ impl Tool {
     fn hint(&self) -> (&'static str, &'static str) {
         match self {
             Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
-            Tool::Move => ("Переместить", "тяните стрелки; Shift — копия"),
+            Tool::Move => ("Переместить", "тяните стрелки; Alt при нажатии — копия"),
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
-            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Esc — хватит"),
-            Tool::Light => ("Свет", "щелчок ставит источник, Esc — хватит"),
+            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Alt + мышь вверх-вниз — высота, Esc — хватит"),
+            Tool::Light => ("Свет", "щелчок ставит источник, Alt + мышь вверх-вниз — выше или ниже, Esc — хватит"),
+            Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
             Tool::Foliage => ("Растения", "ведите по земле; Shift — стереть, Alt+щелчок — взять модель, колесо — размер"),
@@ -107,10 +122,12 @@ impl Tool {
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
-            Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — над землёй; форма и высота — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
+            Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
+            Tool::Decal => ("Наклейка", "щелчок по стене, полу или земле кладёт картинку, потяните — размер; кружок — повернуть; Esc — хватит"),
         }
     }
 
@@ -184,6 +201,8 @@ pub struct UiState {
     help: bool,
     confirm_exit: bool,
     pub lamp: crate::lamp::Lamp,
+    pub thing: things::ThingUi,
+    pub mech: mech::MechUi,
     num: NumEdit,
     drag: Option<bool>,
     hd: handles::Handles,
@@ -235,7 +254,13 @@ pub struct UiState {
     pub clip_line: Option<([f64; 3], [f64; 3])>,
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
+    /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
+    pub ladder: ladder::LadderUi,
+    /// «Наклейка»: the picture chosen, the one being laid or turned.
+    pub decal: decal::DecalUi,
     pub grips: grips::Grips,
+    /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
+    pub(crate) lift: lift::Lift,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -315,6 +340,8 @@ impl UiState {
             help: false,
             confirm_exit: false,
             lamp: Default::default(),
+            thing: Default::default(),
+            mech: Default::default(),
             num: NumEdit::default(),
             drag: None,
             hd: handles::Handles::default(),
@@ -352,7 +379,10 @@ impl UiState {
             clip: None,
             clip_line: None,
             cut: Default::default(),
+            ladder: Default::default(),
+            decal: Default::default(),
             grips: Default::default(),
+            lift: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -390,7 +420,11 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, ladder::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, decal::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, decal::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), cubemaps::system.after(ui_system), sendpack::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -428,6 +462,10 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 Tool::Place(m)
             }
             ToolReq::PlaceLight => Tool::Light,
+            ToolReq::Thing(kind, sound) => {
+                things::take(&mut ui, kind.as_deref().unwrap_or(""), sound);
+                Tool::Thing
+            }
             ToolReq::Scatter => {
                 ui.tab = Tab::Browser;
                 ui.browser.source = browser::Source::Catalog;
@@ -448,6 +486,8 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
             ToolReq::Cutout => Tool::Cutout,
+            ToolReq::Ladder => Tool::Ladder,
+            ToolReq::Decal => Tool::Decal,
         };
     }
 }
@@ -602,8 +642,10 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout) {
-        ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Ladder | Tool::Decal) {
+        ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
+    } else if let Some(r) = ui.extra.rpress.as_mut() {
+        r.frames += 1;
     }
     if looking {
         if let Some(r) = ui.extra.rpress.as_mut() {
@@ -617,7 +659,9 @@ pub(crate) fn cam_control(
         if let Some(r) = ui.extra.rpress.take() {
             // Judged by how far the cursor went in pixels: raw counts of a high-resolution mouse run to dozens
             // under a hand that only clicks. Raw counts only catch a long turn where the cursor stays put.
-            if r.px < 6.0 && r.raw < 400.0 && r.t.elapsed().as_millis() < 900 {
+            // A release a few frames after the press is a click however long those frames took: one slow
+            // frame must not eat the menu.
+            if r.px < 6.0 && r.raw < 400.0 && (r.t.elapsed().as_millis() < 900 || r.frames <= 4) {
                 ui.extra.ctx_req = Some(r.at);
             }
         }
@@ -646,7 +690,7 @@ pub(crate) fn cam_control(
     };
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if matches!(ui.tool, Tool::Place(_)) && !looking {
+        if (matches!(ui.tool, Tool::Place(_)) || (ui.tool == Tool::Thing && ui.thing.kind == "spawn")) && !looking {
             let step = view.place_turn_step();
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
         } else if ui.tool == Tool::Foliage && !looking {
@@ -759,6 +803,8 @@ fn hotkeys(
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
             ui.extra.palette = None;
+        } else if ui.help {
+            ui.help = false;
         } else if ui.browser.big {
             ui.browser.big = false;
         } else if ui.more_open {
@@ -806,8 +852,6 @@ fn hotkeys(
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
-        } else if ui.help {
-            ui.help = false;
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
         } else if ui.tg.open.is_some() {
@@ -880,7 +924,7 @@ fn hotkeys(
 /// caps on buttons leave them out, so a cap never promises a key the tool would take.
 fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     let mut v = Vec::new();
-    if matches!(u.tool, Tool::Place(_)) {
+    if matches!(u.tool, Tool::Place(_) | Tool::Thing) {
         v.extend([KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyR]);
     }
     // the build tool turns its roof ridge with R, the terrain stamp turns with it too
@@ -900,7 +944,7 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
 
 /// A key the tool in hand keeps. The build tool and the build strip read theirs themselves.
 fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
-    let place = matches!(u.tool, Tool::Place(_));
+    let place = matches!(u.tool, Tool::Place(_) | Tool::Thing);
     let trail = u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Trail;
     match code {
         KeyCode::KeyZ if place => u.place_yaw = (u.place_yaw - view.place_turn_step()).rem_euclid(360.0),
@@ -1372,7 +1416,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         let hit = match (ray, over_ui) {
             (Some((_, r)), false) => {
                 let with_ents = !tool.is_brush();
-                editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+                // what is put down stands on models and blocks, not on the pick boxes of markers (a spawn's
+                // hull is 72 high and would hold a barrel in the air)
+                let skip: HashSet<u64> = if lift::Which::of(&tool).is_some() {
+                    world.resource::<Ents>().pick.iter().filter(|(_, p)| p.model.is_none()).map(|(id, _)| *id).collect()
+                } else {
+                    HashSet::new()
+                };
+                editor::cast(world, r.origin, *r.direction, &skip, with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
             }
             _ => None,
         };
@@ -1396,12 +1447,29 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
+    let esc = keys.just_pressed(KeyCode::Escape);
+    if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
+        return;
+    }
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
         return;
     }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let map = world.resource::<crate::Loaded>().at;
+    world.resource_mut::<UiState>().lift.follow_map(map);
+    // a placing tool with Alt down keeps the ground point the ghost was over
+    let lifting = lift::Which::of(&tool);
+    let hit = match lifting {
+        Some(w) => lift::frame(world, w, hit, over_ui),
+        None => {
+            lift::idle(&mut world.resource_mut::<UiState>());
+            hit
+        }
+    };
+    let lift_by = lifting.map_or(0.0, |w| world.resource::<UiState>().lift.by(w));
+    let lift_shown = lift_by != 0.0 || world.resource::<UiState>().lift.holding();
 
     match &tool {
         Tool::Place(_) | Tool::Light => {
@@ -1429,6 +1497,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         o += h.by;
                     }
                     crate::kit::set_last(kit);
+                    if lift_shown {
+                        let ground = Vec3::new(o.x, p.y, o.z);
+                        world.resource_mut::<UiState>().lift.line = Some((ground, ground + Vec3::Y * lift_by));
+                    }
+                    o.y += lift_by;
                     ghost_origin = Some(o);
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -1438,7 +1511,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
                 let at = if n.y.abs() < 0.7 { hp } else { p };
                 let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
-                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
+                let o = world.resource::<UiState>().lamp.fit(at, n, up);
+                if lift_shown {
+                    world.resource_mut::<UiState>().lift.line = Some((o, o + Vec3::Y * lift_by));
+                }
+                ghost_origin = Some(o + Vec3::Y * lift_by);
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1493,6 +1570,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.resource_mut::<Actions>().push(a);
                 }
             }
+        }
+        Tool::Thing => {
+            let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            let yaw = world.resource::<UiState>().place_yaw;
+            things::viewport(world, if over_ui { None } else { hit }, clicked, yaw);
         }
         Tool::Scatter | Tool::Erase => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -1590,10 +1672,28 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let t = (a.y - r.origin.y) / d;
                 (d.abs() > 1e-3 && t > 0.0 && t < 60000.0).then(|| r.origin + *r.direction * t)
             });
-            let shaped = match (start, far.or(hit.map(|h| h.0))) {
+            let mut shaped = match (start, far.or(hit.map(|h| h.0))) {
                 (Some(a), Some(b)) => block_box(world, a, b, grid, height),
                 _ => None,
             };
+            // Alt down: the base stays as it was, only its height over the ground changes
+            if let Some(h) = world.resource_mut::<UiState>().lift.hold.as_mut() {
+                match h.block {
+                    Some((lo, hi, stuck)) if start.is_some() => shaped = Some(((lo, hi), stuck)),
+                    _ => h.block = shaped.map(|((lo, hi), s)| (lo, hi, s)),
+                }
+            }
+            if lift_shown {
+                let ground = match (shaped, hit) {
+                    (Some(((lo, hi), _)), _) => Some(Vec3::from_array(crate::scene::to_bevy([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]]))),
+                    (None, Some((p, _))) if start.is_none() => Some(p),
+                    _ => None,
+                };
+                world.resource_mut::<UiState>().lift.line = ground.map(|g| (g, g + Vec3::Y * lift_by));
+            }
+            // whole units, as every block plane is
+            let lift_z = lift_by.round() as f64;
+            let shaped = shaped.map(|((lo, hi), s)| (([lo[0], lo[1], lo[2] + lift_z], [hi[0], hi[1], hi[2] + lift_z]), s));
             {
                 let end = far.or(hit.map(|h| h.0));
                 let mut u = world.resource_mut::<UiState>();
@@ -1612,18 +1712,35 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
                 let (shape, sides, material) = {
                     let u = world.resource::<UiState>();
-                    (u.block_shape_now, u.block_sides, u.block_material.clone())
+                    let m = match (u.mech.clip, u.mech.clip_all) {
+                        (true, true) => crate::layers::CLIP_ALL.to_string(),
+                        (true, false) => crate::layers::CLIP_PLAYERS.to_string(),
+                        _ => u.block_material.clone(),
+                    };
+                    (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
                     return;
                 };
+                if world.resource::<UiState>().mech.zone {
+                    world.resource_mut::<Actions>().push(Action::Mech(crate::mech::MechReq::Zone { lo, hi, once: false }));
+                    return;
+                }
                 world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), material: Some(material), ..Default::default() }));
             }
         }
         Tool::Cutout => {
             world.resource_mut::<UiState>().ghost_origin = None;
             cutout::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Ladder => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            ladder::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Decal => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            decal::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -1968,8 +2085,9 @@ fn raised_support(world: &World, at: Vec3, s0: f32, lift: f32, h: f32, skip: &Ha
 
 /// Moved things land on the surface under their new place, and a thing that was raised keeps its height
 /// above that surface; turning and sizing are left as they are.
-fn surface_snap(world: &mut World, items: &mut [TfItem]) {
+fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
     let skip: HashSet<u64> = items.iter().map(|i| i.id).collect();
+    let mut fell = 0.0f32;
     for it in items.iter_mut() {
         let Some(o) = it.origin else { continue };
         let Some(p) = world.resource::<Ents>().pick.get(&it.id).cloned() else { continue };
@@ -1990,10 +2108,20 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) {
         if let Some(ground) = found {
             let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
             let y = ground + lift - p.local_min.y * s;
+            fell = fell.max(b.y - y);
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));
         }
     }
+    // carried past an edge (a roof, a ledge) the thing lands on what is under it, as everywhere in the editor; the
+    // drag showed it up at the old height, so a fall that big is said, not left to be found later
+    (fell > BIG_FALL).then(|| {
+        let m = format!("{:.1}", fell / crate::tools::UNITS_PER_M).replace('.', ",");
+        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — Ctrl+Z")
+    })
 }
+
+/// A drop onto the surface below past this many units is told: more than a step or a kerb.
+const BIG_FALL: f32 = 96.0;
 
 /// Entity icons behind walls are drawn faint; a slice of them is tested against the brushes each frame.
 fn icon_occlusion(world: &mut World) {
@@ -2066,7 +2194,7 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>, view: Option<Res<ViewState>>) {
     // heights of the selected brushes, for the cut sheet
     let brush_box = match (bsel, bview) {
         (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
@@ -2139,10 +2267,53 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    // spawns always show the player's box: whether one fits is the first thing to see
+    let spawn_c = Color::srgb(0.35, 0.9, 0.45);
+    for id in ents.markers.iter().take(4000) {
+        if view.as_ref().is_some_and(|v| v.hidden.contains(id) || v.culled.contains(id)) {
+            continue;
+        }
+        let Some(p) = ents.pick.get(id) else { continue };
+        if p.local_max.y != crate::things::HULL_HEIGHT {
+            continue;
+        }
+        let o = p.world_from_local.w_axis.truncate();
+        things::draw_spawn(&mut gizmos, o, p.world_from_local.transform_vector3(Vec3::X), if sel.ids.contains(id) { Color::srgb(1.0, 0.82, 0.2) } else { spawn_c });
+    }
+    if let Some(ed) = &ed {
+        for id in sel.ids.iter().take(50) {
+            let (Some(e), Some(p)) = (ed.doc.get(*id), ents.pick.get(id)) else { continue };
+            if p.model.is_none() {
+                things::draw_shape(&mut gizmos, e, p.world_from_local.w_axis.truncate(), p.world_from_local.transform_vector3(Vec3::X).normalize_or(Vec3::X));
+            }
+        }
+    }
     for f in &figs.0 {
         tools::draw_figure(&mut gizmos, *f);
     }
     let Some(ui) = ui else { return };
+    if ui.tool == Tool::Thing {
+        if let Some((o, a, n)) = ui.thing.ghost {
+            let k = ui.thing.kind();
+            let c = Color::srgb(1.0, 0.82, 0.2);
+            match k.key {
+                "spawn" => things::draw_spawn(&mut gizmos, o, scene::view_dir(0.0, a[1]), c),
+                "sound" => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
+                    gizmos.sphere(Isometry3d::from_translation(o), 1250.0, Color::srgba(0.51, 0.72, 1.0, 0.5));
+                }
+                _ => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 6.0, c);
+                    if matches!(k.mount, crate::things::Mount::Surface(_)) {
+                        gizmos.arrow(o, o + n * 32.0, c);
+                    }
+                    let e = crate::things::new_thing(k, to_source(o), a, None);
+                    things::draw_shape(&mut gizmos, &e, o, scene::view_dir(-a[0], a[1]));
+                }
+            }
+        }
+    }
+    lift::gizmos(&ui.lift, &mut gizmos);
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
             let lc = ui.lamp.color();
@@ -2360,13 +2531,13 @@ fn ui_system(
 
     let brush_hidden = brush_view.as_ref().map(|b| b.hidden).unwrap_or(0);
     let brush_count = brush_view.map(|b| b.count).unwrap_or(0);
-    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) {
+    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) {
         u.tab = Tab::Props;
     }
     u.extra.brush_seen = brush_count;
     let sel_vec: Vec<u64> = sel.ids.iter().copied().collect();
     // leaving the placing tools shows the card of what was just put down
-    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage);
+    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage);
     if u.was_placing && !placing && !sel_vec.is_empty() && !u.browser.replace_for {
         u.tab = Tab::Props;
     }
@@ -2375,7 +2546,7 @@ fn ui_system(
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
         // zones picked in the «Мир» tab are edited right there
         let zones = u.tab == Tab::World && world_ui.zones_on;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -2955,7 +3126,9 @@ fn ui_system(
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         let row = if view.mode == crate::modes::Mode::All {
-            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run)
+            // the row stays over the 3D view: over the right panel it covered the card under it
+            let right = u.view_rect.map(|r| r.max.x / u.zoom.max(0.1)).unwrap_or(theme::work_rect().right());
+            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, &mut run)
         } else {
             // no group rows in a mode; «Свет и мир» keeps the light bar beside the strip
             let world_mode = view.mode == crate::modes::Mode::World;
@@ -3003,19 +3176,36 @@ fn ui_system(
                 u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
             }
         }
-        let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
-        if let Some(r) = seg {
+        if let Some(r) = theme::marked(ui.ctx(), "seg:Мир") {
             theme::mark(ui.ctx(), "tab:world", r);
         }
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
-        if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
+        if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
+            let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+            let playing = sounds.playing.as_ref().map(|p| p.0.clone());
+            let h = (ui.available_height() * 0.62).max(220.0);
+            let out = egui::ScrollArea::vertical().id_salt("thing_panel").max_height(h).show(ui, |ui| frame.show(ui, |ui| things::tool_panel(ui, u, &mut actions, &lib.vfs, playing.as_deref())));
+            theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
+        }
+        things::cursor_hint(ui.ctx(), u);
+        if let (Tool::Block, Some(lib), false) = (&u.tool, lib.as_deref(), u.mech.zone || u.mech.clip) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
+        }
+        if let (Tool::Decal, Some(lib)) = (&u.tool, lib.as_deref()) {
+            decal::card(ui, u, &mut face_ui, &lib.vfs, &mut actions);
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
-            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| {
+                // marks of the card are not clipped: what lies inside this rect is what a hand can reach
+                theme::mark(ui.ctx(), "build:view", ui.clip_rect());
+                build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+            });
+            if std::mem::take(&mut build_ui.want_ladder) {
+                actions.tool_req = Some(ToolReq::Ladder);
+            }
             return;
         }
         if u.tool == Tool::Faces {
@@ -3033,7 +3223,7 @@ fn ui_system(
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
             Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
-            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds),
+            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, ed.as_deref().map_or((0, 0), |e| (e.doc.epoch, e.revision))),
         }
     });
 
@@ -3131,6 +3321,8 @@ fn ui_system(
                 theme::mark(&ctx, "block:size", rr);
             }
         }
+        u.lift.follow_map(loaded.at);
+        lift::overlay(&ctx, u, view_rect, settings.hints);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
             if view_rect.contains(cp) {
@@ -3170,6 +3362,7 @@ fn ui_system(
         }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        extra::brush_ask(&ctx, &mut cx, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;
         extra::finder_bar(&ctx, u, &finder, cx.actions, s, view_rect);
@@ -3436,11 +3629,6 @@ fn ui_system(
     if settings.legend && !u.help && windows::legend(&ctx, &u.icons, ed.as_deref(), &ents, view_rect) {
         settings.legend = false;
     }
-    if u.help {
-        if windows::help(&ctx, u, ed.as_deref(), &ents, &settings) {
-            u.help = false;
-        }
-    }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
         let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
         let mut cx = extra::Cx {
@@ -3561,7 +3749,7 @@ fn ui_system(
             "status_msg": actions.last_ui.clone(),
             "toast": u.toast.as_ref().map(|t| t.0.clone()),
             "kit_for": u.browser.kit_for.clone(),
-            "rects": u.extra.rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
+            "rects": theme::marks_json(&u.extra.rects),
             "hover": titles(&u.overlay.hover),
             "hover_ids": u.overlay.hover.iter().take(12).collect::<Vec<_>>(),
             "pick": u.overlay.pick.as_ref().map(|p| serde_json::json!({"ids": p.ids, "cur": p.cur, "titles": titles(&p.ids)})),
@@ -3598,7 +3786,10 @@ fn ui_system(
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
+        actions.ui_report["lift"] = u.lift.json(&u.tool);
+        actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
+        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
         // the numbers the «Свойства» card shows for the thing it is open on
@@ -3750,9 +3941,37 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Cutout => {
             frame.show(ui, |ui| cutout::options(ui, u, actions));
         }
+        Tool::Ladder => {
+            frame.show(ui, |ui| ladder::options(ui, u, actions));
+        }
+        Tool::Thing => {}
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Новый блок");
+                theme::section(ui, if u.mech.zone { "Новая зона" } else if u.mech.clip { "Новая невидимая стена" } else { "Новый блок" });
+                let r = ui.checkbox(&mut u.mech.zone, "Зона: невидимая, срабатывает, когда в неё входят");
+                theme::mark(ui.ctx(), "block:zone", r.rect);
+                if r.changed() && u.mech.zone {
+                    u.mech.clip = false;
+                }
+                let r = ui.checkbox(&mut u.mech.clip, "Невидимая стена здесь");
+                theme::mark(ui.ctx(), "block:clip", r.rect);
+                if r.changed() && u.mech.clip {
+                    u.mech.zone = false;
+                }
+                if u.mech.clip {
+                    ui.label(theme::faint(mech::CLIP_WHAT));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.label(kb("Не пускает"));
+                        for (all, label) in [(false, "только игроков"), (true, "игроков и NPC")] {
+                            let r = theme::chip(ui, &u.icons, None, label, None, u.mech.clip_all == all);
+                            theme::mark(ui.ctx(), format!("block:clip:{}", if all { "all" } else { "players" }), r.rect);
+                            if cutout::taken(&r) {
+                                u.mech.clip_all = all;
+                            }
+                        }
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

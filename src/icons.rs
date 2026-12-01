@@ -46,6 +46,9 @@ icon_table! {
     // actions: tool strip, card toolbar, menus
     Ground "act_ground" 18 "Поставить на землю";
     Align "act_align" 18 "Встать по склону земли";
+    Mirror "act_mirror" 18 "Зеркально: отразить выбранное";
+    LineUp "act_line_up" 18 "Выровнять края или середины по одной линии";
+    Spread "act_spread" 18 "Расставить поровну: равные промежутки";
     Focus "act_focus" 18 "Показать: подлететь к выбранному";
     Hide "act_hide" 18 "Скрыть в редакторе";
     Show "act_show" 18 "Показать скрытое";
@@ -106,6 +109,10 @@ icon_table! {
     EntFog "ent_env_fog_controller" 26 "Туман";
     EntSkyCamera "ent_sky_camera" 26 "Камера 3D-неба";
     EntParticles "ent_particles" 26 "Частицы, дым, пар";
+    EntSmoke "ent_env_smokestack" 26 "Дым";
+    EntSteam "ent_env_steam" 26 "Пар";
+    EntSpark "ent_env_spark" 26 "Искры";
+    EntCubemap "ent_env_cubemap" 26 "Точка отражений";
     EntGeneric "ent_generic" 26 "Прочая сущность";
     // catalogue tags: kind
     KindTree "kind_tree" 14 "Деревья";
@@ -486,6 +493,33 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
                 p.circle_stroke(pt(x, y), u * r, s);
             }
         }
+        Icon::EntSmoke => {
+            for (x, y, r) in [(0.0, 0.55, 0.28), (0.15, 0.0, 0.24), (-0.1, -0.45, 0.2), (0.2, -0.8, 0.12)] {
+                p.circle_stroke(pt(x, y), u * r, s);
+            }
+            p.line_segment([pt(-0.5, 0.9), pt(0.5, 0.9)], s);
+        }
+        Icon::EntSteam => {
+            p.line_segment([pt(-0.8, 0.8), pt(-0.8, -0.1)], s);
+            for y in [-0.6f32, 0.0, 0.6] {
+                let pts: Vec<egui::Pos2> = (0..=10).map(|k| {
+                    let x = -0.6 + 1.5 * k as f32 / 10.0;
+                    pt(x, y * 0.6 - 0.1 + 0.1 * (x * 7.0).sin())
+                }).collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
+        Icon::EntSpark => {
+            p.add(egui::Shape::line(vec![pt(-0.1, -0.9), pt(-0.35, 0.0), pt(0.1, 0.0), pt(-0.15, 0.9)], s));
+            for (a, b) in [((0.35, -0.5), (0.8, -0.75)), ((0.4, 0.0), (0.9, 0.0)), ((0.35, 0.5), (0.8, 0.75))] {
+                p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], s);
+            }
+        }
+        Icon::EntCubemap => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.add(egui::Shape::line(arc(0.0, 0.0, 0.8, 0.15, PI - 0.15).into_iter().map(|q| egui::pos2(q.x, ctr.y + (q.y - ctr.y) * 0.35)).collect(), s));
+            p.circle_filled(pt(-0.3, -0.35), u * 0.14, c);
+        }
         Icon::EntGeneric => {
             p.add(egui::Shape::closed_line(vec![pt(0.0, -0.8), pt(0.8, 0.0), pt(0.0, 0.8), pt(-0.8, 0.0)], s));
             p.circle_filled(ctr, u * 0.15, c);
@@ -506,6 +540,22 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             let (sn, cs) = a.sin_cos();
             let q = |x: f32, y: f32| pt(-0.1 + x * cs - y * sn, 0.35 + x * sn + y * cs);
             p.add(egui::Shape::closed_line(vec![q(-0.4, -0.05), q(0.4, -0.05), q(0.4, -0.85), q(-0.4, -0.85)], s));
+        }
+        Icon::Mirror => {
+            p.line_segment([pt(0.0, -0.95), pt(0.0, 0.95)], egui::Stroke::new(s.width * 0.6, c));
+            p.add(egui::Shape::closed_line(vec![pt(-0.2, -0.6), pt(-0.9, 0.6), pt(-0.2, 0.6)], s));
+            p.add(egui::Shape::closed_line(vec![pt(0.2, -0.6), pt(0.9, 0.6), pt(0.2, 0.6)], s));
+        }
+        Icon::LineUp => {
+            p.line_segment([pt(-0.85, -0.95), pt(-0.85, 0.95)], s);
+            rect((-0.6, -0.7), (0.7, -0.2));
+            rect((-0.6, 0.2), (0.2, 0.7));
+        }
+        Icon::Spread => {
+            for x in [-0.75f32, 0.0, 0.75] {
+                rect((x - 0.2, -0.5), (x + 0.2, 0.5));
+            }
+            p.line_segment([pt(-0.9, 0.85), pt(0.9, 0.85)], s);
         }
         Icon::Focus => {
             p.circle_stroke(ctr, u * 0.5, s);

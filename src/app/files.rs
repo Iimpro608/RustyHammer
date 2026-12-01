@@ -27,7 +27,8 @@ pub fn check_vmf(path: &Path) -> Result<u64, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "vmf" => {}
-        "bsp" => return Err("Это собранная карта (.bsp): её не правят, откройте исходник .vmf".into()),
+        "bsp" => return Err("Это собранная карта (.bsp) — игра её играет, а редактор открывает исходник карты, файл .vmf. Откройте .vmf этой карты; если его нет, можно разобрать .bsp обратно в .vmf сторонней программой BSPSource (получится близко к исходнику автора, но не он сам).".into()),
+        "gma" => return Err("Это аддон Garry's Mod (.gma), а не карта. Карты внутри аддонов лежат собранными (.bsp), исходника .vmf там обычно нет: откройте .vmf карты, если он у вас есть.".into()),
         "vmx" => return Err("Это запасная копия Hammer (.vmx): сделайте копию с расширением .vmf и откройте её".into()),
         "" => return Err(format!("У файла нет расширения: открываются только карты .vmf ({shown})")),
         e => return Err(format!("Это не карта: открываются только файлы .vmf, а у этого файла .{e}")),
@@ -142,8 +143,10 @@ pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value,
         ed.doc.disk = doc::stamp(target);
         ed.doc.path = target.to_path_buf();
         let _s = bevy::log::info_span!("save_rebase").entered();
+        let before = ed.doc.epoch;
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
+        crate::ready::saved(before, ed.doc.epoch, ed.revision);
     }
     Ok(json!({
         "file": target.display().to_string(), "bytes": bytes, "changed_entities": changed, "changed_brushes": changed_brushes,

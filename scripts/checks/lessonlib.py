@@ -27,6 +27,14 @@ class Lesson:
 
     def click(self, name, frames=8):
         r = self.wait_mark(name, tries=20, frames=4)
+        # a picker or window is placed only after its first frame: click where it stays put
+        end = time.time() + 2.0
+        while r and time.time() < end:
+            self.e.settle(1)
+            r2 = self.rects().get(name)
+            if r2 == r:
+                break
+            r = r2
         if not r:
             self.e.check(False, f'«{name}» on screen')
             return False

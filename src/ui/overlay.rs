@@ -170,7 +170,8 @@ pub fn draw_markers(
             continue;
         }
         let Some(p) = ents.pick.get(id) else { continue };
-        let o = p.world_from_local.w_axis.truncate();
+        // a spawn's box stands on its origin: its icon goes in the middle of the box, not at the feet
+        let o = p.world_from_local.transform_point3((p.local_min + p.local_max) * 0.5);
         let dist = o.distance(eye);
         let Ok(sp) = cam.world_to_viewport(gt, o) else { continue };
         let pos = egui::pos2(sp.x / u.zoom, sp.y / u.zoom);

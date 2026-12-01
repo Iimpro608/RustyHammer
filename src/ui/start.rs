@@ -1036,6 +1036,12 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
                 ui.close();
             }
+            let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
+            theme::mark(ui.ctx(), "file:sendpack", r.rect);
+            if r.clicked() {
+                actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
+                ui.close();
+            }
             let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
             theme::mark(ui.ctx(), "file:buildset", r.rect);
             if r.clicked() {

@@ -4,6 +4,7 @@
 
 pub mod import;
 pub mod pak;
+pub mod sendpack;
 pub mod vtf;
 pub mod workshop;
 

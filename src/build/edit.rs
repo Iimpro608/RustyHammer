@@ -316,7 +316,7 @@ pub fn face_set(world: &World, solid: u64, side: usize, dist: f64) -> Option<(u6
     } else if dot2([n[0], n[1]], left).abs() > 0.999 {
         let sign = dot2([n[0], n[1]], left).signum();
         let off = dot2(sub2([p[0], p[1]], w.a), left) * sign;
-        // faces stand at t/2; sills and lintels sit RECESS behind them
+        // faces stand at t/2; walls written before the pieces went flush have sills and lintels RECESS behind
         if (off - w.t / 2.0).abs() > geom::RECESS + 0.1 {
             return None;
         }

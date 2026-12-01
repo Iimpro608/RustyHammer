@@ -874,8 +874,9 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
 }
 
 /// Expected t-junction indices (BSP lump 39) a part adds on Widows Field, measured with h_cost.py. The
-/// parts keep their corners off the edges of neighbouring faces (geom::RECESS), so what is left comes
-/// from roofs and from walls meeting in a straight line.
+/// pieces of a wall, battlements and openings included, meet corner to corner and are kept from merging in
+/// vbsp (geom::stagger), and slabs keep their corners off the walls' edges (geom::RECESS), so what is left
+/// comes from roofs, from walls meeting in a straight line and from floors on a wall's foot.
 pub fn seam_cost(p: &Part) -> usize {
     match p {
         Part::Wall(w) => SEAM_WALL + SEAM_OPENING * w.openings.len() + if w.bottom < w.base - 0.5 { SEAM_GROUND } else { 0 },

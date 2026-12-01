@@ -542,9 +542,9 @@ pub fn share(world: &mut World) {
 /// The «Красить» part of the tool card: big swatches, soft or hard edge, and the question when a face already
 /// has two textures.
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
-    use crate::ui::theme;
+    use crate::ui::{prop, theme};
     if t.swatches.is_empty() {
-        ui.label(theme::dim("У земли этой карты нет смесей текстур — палитры нет"));
+        prop::note(ui, "У земли этой карты нет смесей текстур — палитры нет");
         return;
     }
     let ctx = ui.ctx().clone();
@@ -577,8 +577,8 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     });
     if let (Some((a, b)), Some(s)) = (t.ask.clone(), t.swatch.clone()) {
         let (na, nb, ns) = (name_of_in(t, &a), name_of_in(t, &b), name_of_in(t, &s));
-        ui.colored_label(theme::WARN, format!("Здесь уже две текстуры: {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате земли."));
-        ui.horizontal_wrapped(|ui| {
+        prop::warn(ui, format!("Здесь уже две текстуры: {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате земли."));
+        prop::buttons(ui, |ui| {
             for (tex, label, mark) in [(&a, format!("Вместо «{na}»"), "paint:replace:a"), (&b, format!("Вместо «{nb}»"), "paint:replace:b")] {
                 let r = ui.button(label);
                 theme::mark(ui.ctx(), mark, r.rect);
@@ -599,9 +599,9 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         for (tex, name) in &t.swatches {
             n = n.replace(&format!("«{tex}»"), &format!("«{name}»"));
         }
-        ui.label(theme::dim(n));
+        prop::note(ui, n);
     }
-    ui.label(theme::dim("Alt+щелчок по земле — взять её текстуру"));
+    prop::note(ui, "Alt+щелчок по земле — взять её текстуру");
 }
 
 fn name_of_in(t: &crate::sculpt::SculptUi, tex: &str) -> String {

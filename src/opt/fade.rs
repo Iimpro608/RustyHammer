@@ -50,6 +50,8 @@ pub struct Fade {
     pub copies: Vec<Copy>,
     pub models: usize,
     pub no_lod: usize,
+    /// Triangles of all the copies: what stops being drawn past the distance.
+    pub tris: usize,
     /// Selected: the end distance for all, metres.
     pub metres: u32,
     pub cur: usize,
@@ -111,6 +113,7 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
     let mut sizes = Vec::new();
     let mut models = std::collections::HashSet::new();
     let mut no_lod = std::collections::HashSet::new();
+    let mut tris = 0usize;
     let ids: Vec<u64> = match pick {
         Pick::Selected => sel,
         _ => ed.doc.points().map(|(id, _)| id).collect(),
@@ -133,6 +136,7 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
         };
         let o = e.vec3("origin").unwrap_or([0.0; 3]);
         sizes.push(size);
+        tris += f.tris;
         models.insert(m.clone());
         if f.lods <= 1 {
             no_lod.insert(m);
@@ -151,7 +155,7 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
             c.end = metres as f32 / M;
         }
     }
-    with(|s| *s = Fade { rev, pick, copies, models: models.len(), no_lod: no_lod.len(), metres, cur: 0, note: None });
+    with(|s| *s = Fade { rev, pick, copies, models: models.len(), no_lod: no_lod.len(), tris, metres, cur: 0, note: None });
     Ok(())
 }
 
@@ -202,7 +206,9 @@ fn apply(world: &mut World) -> Result<usize, String> {
     editor::apply_mixed(world, LABEL, ents, Vec::new())?;
     with(|s| {
         let m = s.copies.iter().map(|c| c.end * M).fold(0.0, f32::max);
-        *s = Fade { note: Some(format!("Дальность поставлена у копий: {n} (до {m:.0} м). Отменить — Ctrl+Z.")), ..Default::default() };
+        let tris = crate::limits::fmt_n(s.tris as f64);
+        let note = format!("Дальность поставлена у копий: {n} (до {m:.0} м). Дальше неё игра не рисует {tris} {}. Отменить — Ctrl+Z.", plural(s.tris, "треугольник", "треугольника", "треугольников"));
+        *s = Fade { rev: s.rev, note: Some(note), ..Default::default() };
     });
     Ok(n)
 }
@@ -220,7 +226,7 @@ fn show(world: &mut World, i: usize) -> Result<Value, String> {
 
 pub fn json_of(s: &Fade) -> Value {
     json!({
-        "pick": format!("{:?}", s.pick), "rev": s.rev.1, "count": s.copies.len(), "models": s.models, "no_lod": s.no_lod,
+        "pick": format!("{:?}", s.pick), "rev": s.rev.1, "count": s.copies.len(), "models": s.models, "no_lod": s.no_lod, "tris": s.tris,
         "metres": s.metres, "cur": s.cur, "note": s.note,
         "copies": s.copies.iter().map(|c| json!({"id": c.id, "end": c.end.round(), "had": c.had})).collect::<Vec<_>>(),
     })
@@ -253,6 +259,19 @@ pub fn add(app: &mut App) {
     app.add_systems(Update, draw);
 }
 
+/// What was picked on the last map is nothing here.
+pub fn forget() {
+    with(|s| *s = Fade::default());
+}
+
+fn plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, h) if h != 11 => one,
+        (2..=4, h) if !(12..=14).contains(&h) => few,
+        _ => many,
+    }
+}
+
 /// Selected things, for the button that takes them; counted where the world is at hand.
 static SELECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -262,7 +281,7 @@ fn draw(mut g: Gizmos<FadeLines>, view: Option<Res<crate::editor::ViewState>>, e
         return;
     }
     let s = cell().lock().unwrap();
-    if s.copies.is_empty() || ed.is_none_or(|e| e.doc.epoch != s.rev.0) {
+    if s.copies.is_empty() || ed.is_none_or(|e| (e.doc.epoch, e.revision) != s.rev) {
         return;
     }
     let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -315,6 +334,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
         line += &format!(" · без упрощённых копий вдали: {}", s.no_lod);
     }
     ui.label(line);
+    ui.label(format!("Дальше этой дальности игра не рисует {} {} — это {} {}.", s.copies.len(), plural(s.copies.len(), "модель", "модели", "моделей"), crate::limits::fmt_n(s.tris as f64), plural(s.tris, "треугольник", "треугольника", "треугольников")));
     if s.pick == Pick::Selected {
         let mut m = s.metres;
         let r = ui.add(egui::Slider::new(&mut m, MIN_M..=MAX_M).suffix(" м").text("исчезают дальше"));

@@ -201,3 +201,23 @@ Dark night maps and fog (not done): «Как в игре» should apply the map'
 
 Proof (build from fbb6310, `WS_EXE=… newmap_workshop.py`, sandbox sbnew, 1.0 and 1.5): rp_downtown_v2, dm1_suburbs, gm_fork, ttt_rooftops_2016_v1 open with «Текст сущностей» yellow-free (215–831 КБ, level ok) and the status «без изменений»; prop click+carry on all four, block click+carry on all four (dm1 after the candidate spread), sculpt one undo step with the cursor note on a press off the ground (downtown, gm_fork at 1.5 seen in the shots); drafts of dm1, gm_fork, rooftops build with yellow notes for physics models set as static. rp_southside `--plain`: «В одном месте карты слишком много блоков…» in the build window. `fallprobe` (scratch): rooftops handrail carried off the roof lands 2368 units below with the status line saying so, 1.0 and 1.5.
 Known, not fixed: downtown and k9 leak as decompiled (not ours); dm1's draft after the check moves a roof piece hits an areaportal leak (the check's own move); the rooftops' only displacement lies under the map and is not reached by the walk; gm_fork's sky-room stroke changes 14 tiny patches, over the walk's «a few» threshold.
+
+## Getting the map into the game (2026-12-01)
+
+Task list: leak trail, readiness check, cubemaps, full packing, decals — one commit each.
+
+1. **Leak trail** (`src/leak.rs`, `src/ui/leak.rs`; `plainbuild::explain`, the build window). A plain build that leaks
+   keeps vbsp's pointfile (`<map>.lin`) as a trail: from the thing that leaked (vbsp's «Entity … leaked» line, named in
+   words) to the hole, which is the first trail point, walking out, that leaves the box of all brushes. The build
+   window says «В карте дыра наружу…» and «Показать, где»: the trail is drawn over the walls (pink inside, dim past
+   the hole, yellow ball at the hole, green at the thing), the view stands on the trail 160 units before the hole and
+   looks at it; a hole in the outer shell (within 32 of the box side) is looked at from 192 units inside that side.
+   The build window steps aside, a card over the view («Дыра наружу», «К дыре», «Скрыть») stays with the trail. The
+   trail lives until the next build of any mode or «Скрыть», only over the map it was built from; the starter tiles
+   step aside while it shows. An areaportal leak names the portal's brush and offers «Выбрать блок N». Control
+   command `leak` (state, show, hide).
+   - `newmap_leak.py [scale]`: new map, east sky wall lifted 256 (a slit along the ground), Ctrl+S, «Собрать» →
+     «Черновик» by input: «дыра наружу» and the spawn named, trail of 8 points, the hole point inside the slit, the view
+     267 units from it, pink trail and yellow marker in the middle of the shot, card «К дыре» brings the view back,
+     «Скрыть» clears both; Ctrl+Z, Ctrl+S, the next draft has no leak, no trail, no pink; close → reopen, no trail.
+     Passes at 1.0 and 1.5, shots `nml10_leak_shown/card`, `nml15_leak_shown` looked at. Unit tests `leak::`.

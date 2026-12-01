@@ -359,26 +359,42 @@ fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log:
     Ok((code, lines))
 }
 
-fn explain(stage: &str, lines: &[String], base: &Path, tie: &str) -> Value {
+/// The thing vbsp names in «Entity info_player_start (0.00 0.00 8.00) leaked!»: its plain name and class.
+fn leaked_thing(line: &str) -> Option<(String, String)> {
+    let rest = line.trim().strip_prefix("Entity ")?;
+    if !line.to_ascii_lowercase().contains("leaked") {
+        return None;
+    }
+    let class = rest.split_whitespace().next()?.to_string();
+    Some((crate::names::class_ru(&class), class))
+}
+
+fn explain(stage: &str, lines: &[String], _base: &Path, tie: &str) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
         // an areaportal leak is not a hole to the void: the portal does not close its doorway, the map is sealed
         let portal = lines.iter().any(|l| l.to_ascii_lowercase().contains("areaportal leak"));
         let brush = lines.iter().find_map(|l| l.split("Brush ").nth(1).and_then(|r| r.split(':').next()).filter(|_| l.contains("areaportal")).map(str::to_string));
+        let thing = lines.iter().find_map(|l| leaked_thing(l));
         e["ru"] = json!(if portal {
             format!(
-                "Заслонка видимости (func_areaportal{}) не закрывает свой проём целиком: в обход неё есть щель между двумя частями карты. Дорожка утечки ведёт к щели — закройте её блоком или растяните заслонку на весь проём.",
-                brush.map(|b| format!(", блок №{b}")).unwrap_or_default()
+                "Заслонка видимости (func_areaportal{}) не закрывает свой проём целиком: в обход неё есть щель между двумя частями карты. Нажмите «Показать, где» — линия приведёт к щели. Закройте её блоком или растяните заслонку на весь проём.",
+                brush.as_ref().map(|b| format!(", блок №{}", b.trim())).unwrap_or_default()
             )
         } else {
-            "Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.".into()
+            format!(
+                "В карте дыра наружу, в пустоту{}. Пока она есть, карта собирается без расчёта видимости и в игре будет тормозить. Нажмите «Показать, где»: яркая линия пройдёт от вещи до дыры, вид встанет у дыры. Закройте дыру блоком или небом и соберите снова.",
+                thing.as_ref().map(|t| format!(": к ней есть путь от вещи «{}»", t.0)).unwrap_or_default()
+            )
         });
-        if let Ok(t) = std::fs::read_to_string(base.with_extension("lin")) {
-            let pts: Vec<Vec<f64>> = t.lines().map(|l| l.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|p| p.len() == 3).collect();
-            if let Some(h) = pts.get(1).or(pts.first()) {
-                e["hole"] = json!(h);
-            }
+        e["portal"] = json!(portal);
+        if let Some(b) = brush.as_deref().and_then(|b| b.trim().parse::<u64>().ok()) {
+            e["brush"] = json!(b);
+        }
+        if let Some((what, class)) = thing {
+            e["thing"] = json!(what);
+            e["thing_class"] = json!(class);
         }
     } else if first.contains("Skybox vtf files") {
         // the game's own vbsp refuses several stock GMod skies; vbsp++ builds them
@@ -876,6 +892,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     if install {
         stages.push("install".into());
     }
+    // the trail of the last build is about the map as it was then
+    crate::leak::set(None);
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
@@ -896,7 +914,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         .spawn(move || {
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
-                Ok(true) => build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
+                Ok(true) => build(&st, &setup, &source, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
                     1
@@ -951,7 +969,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
         if st.lock().unwrap().cancelled {
@@ -980,7 +998,16 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
                 // A leak still writes a map, without visibility.
                 let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                 if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
-                    s.error = Some(explain(stage, &lines, base, &setup.tie_key));
+                    let mut e = explain(stage, &lines, base, &setup.tie_key);
+                    if bad {
+                        let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
+                        let vmf = std::fs::read_to_string(base.with_extension("vmf")).ok();
+                        if let Some(t) = crate::leak::after_build(source, lin.as_deref(), vmf.as_deref(), e["portal"].as_bool().unwrap_or(false)) {
+                            e["hole"] = json!(t.pts[t.hole]);
+                            e["trail"] = json!(t.pts.len());
+                        }
+                    }
+                    s.error = Some(e);
                     return if code == 0 { 1 } else { code };
                 }
                 // what the compiler threw away and went on: said in words, a few of each

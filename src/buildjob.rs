@@ -884,6 +884,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut copy = None;
     let mut open_log = None;
     let mut launch_now = false;
+    let mut aside = false;
     egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
@@ -955,7 +956,22 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
                     }
                 }
-                if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
+                if e.get("trail").is_some() && crate::leak::get().is_some() {
+                    let r = ui.button("Показать, где").on_hover_text("Яркая линия в виде пройдёт от вещи до дыры, вид встанет у дыры. Линия останется до следующей сборки или «Скрыть».");
+                    theme::mark(ui.ctx(), "job:leak_show", r.rect);
+                    if r.clicked() {
+                        jumps.push(json!({"cmd": "leak", "op": "show"}));
+                        // the window would hide the hole; the card over the view carries on
+                        aside = true;
+                    }
+                    if crate::leak::shown() {
+                        let r = ui.button("Скрыть линию");
+                        theme::mark(ui.ctx(), "job:leak_hide", r.rect);
+                        if r.clicked() {
+                            jumps.push(json!({"cmd": "leak", "op": "hide"}));
+                        }
+                    }
+                } else if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
                     let p: Vec<f64> = p.iter().filter_map(|x| x.as_f64()).collect();
                     if p.len() == 3 && ui.button("К дыре").clicked() {
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
@@ -1106,6 +1122,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 kill_tree(j.pid);
             }
         }
+    }
+    if aside {
+        b.show_job = false;
     }
     if close || !open {
         b.show_job = false;

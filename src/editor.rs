@@ -191,6 +191,8 @@ impl Default for ViewState {
 
 pub const GRID_STEPS: [f32; 9] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 pub const ANGLE_STEPS: [f32; 5] = [1.0, 5.0, 15.0, 45.0, 90.0];
+/// Turning steps offered for blocks.
+pub const BLOCK_TURN_STEPS: [f32; 4] = [5.0, 15.0, 45.0, 90.0];
 
 fn next_step(steps: &[f32], v: f32, bigger: bool) -> f32 {
     let i = steps.iter().position(|s| *s >= v).unwrap_or(steps.len() - 1);

@@ -1,13 +1,15 @@
 """«Рельеф» brush through real input: tool from Ctrl+K, wheel and Shift+wheel, a raise stroke across patches of
 different power (T-junctions), seams closed in the saved file, only the touched rows rewritten, things on the
 ground follow, one undo step brings the file back. Then a paint stroke changes only alphas."""
-import math, os, re, shutil, sys, time
+import json, math, os, re, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
 from terlib import *
 import terrain_h as T
 import seams
 
 tag = sys.argv[1] if len(sys.argv) > 1 else 't2'
+# `grid`: the same strokes with «Сетка на земле» on, which follows the ground
+grid = 'grid' in sys.argv[2:]
 VMF = W + '/edit/rp_widowsfield_a1.vmf'
 PRI = W + '/pristine'
 for f in ('rp_widowsfield_a1.vmf', '.snapshot.vmf', '.snapshot.json'):
@@ -48,6 +50,10 @@ def save(e):
     raise RuntimeError('save did not finish')
 
 
+sp = W + '/settings.json'
+st0 = json.load(open(sp, encoding='utf-8')) if os.path.exists(sp) else {}
+st0['ground_grid'] = grid
+json.dump(st0, open(sp, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
 e = Ed(tag)
 try:
     e.wait_loaded()
@@ -92,6 +98,9 @@ try:
     check(abs(tt['radius'] - 256) < 0.5 and tt['strength'] == 35, f'back to 256 / 35: {tt["radius"]:.1f} / {tt["strength"]}')
     print(e.shot('brush'))
 
+    if grid:
+        gg = e.ui().get('ground_grid') or {}
+        check(gg.get('on') and (gg.get('lines') or 0) > 0, f'the ground grid is drawn: {gg}')
     undo0 = e.call(cmd='status')['undo']
     check(undo0 == undo_setup, 'nothing else in the history')
     # a raise stroke: press, drag across, let go
@@ -109,7 +118,7 @@ try:
     check(tt['dabs'] > 20 and not tt['stroking'], f'dabs {tt["dabs"]}, stroke over')
     print('fps during the stroke:', fps[-10:])
     late = fps[len(fps) // 3:]
-    check(late and sum(late) / len(late) >= 15, f'frame rate while sculpting: mean {sum(late) / max(1, len(late)):.0f}, min {min(late) if late else None}')
+    check(late and sum(late) / len(late) >= 30, f'frame rate while sculpting (at least 30): mean {sum(late) / max(1, len(late)):.0f}, min {min(late) if late else None}')
     bz1 = e.call(cmd='list', expr=f'id={barrel}')['entities'][0]['origin'][2]
     e.call(cmd='camera', pos=[C[0] - 700, C[1] - 120, z0 + 120], ang=[6, 8])
     e.settle(30)

@@ -115,13 +115,16 @@ struct SkyFor {
 fn sky_for(world: &World) -> SkyFor {
     let ed = world.resource::<crate::editor::Editor>();
     let l = world.resource::<Lit>();
+    // props change only through `Ents`: sculpting and painting bump the revision every dab, not this
+    let ents = world.resource_ref::<Ents>();
+    let at = ents.last_changed().get() as u64;
     let roofs = {
         let mut cache = l.roof_sig.lock().unwrap();
         match *cache {
-            Some((rev, sig)) if rev == ed.revision => sig,
+            Some((t, sig)) if t == at => sig,
             _ => {
-                let sig = roof_sig(world.resource::<Ents>());
-                *cache = Some((ed.revision, sig));
+                let sig = roof_sig(&ents);
+                *cache = Some((at, sig));
                 sig
             }
         }

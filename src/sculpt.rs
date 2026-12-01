@@ -419,8 +419,10 @@ const RATE: f64 = 1.6;
 const PAINT_PASS: f64 = 170.0 / 35.0;
 /// «Красить» by time: alpha per second at the centre per point of strength.
 const PAINT_RATE: f64 = 8.0;
-/// One press moves any point of the ground by at most this much, times the highest brush weight it got.
-const HOLD_CAP: f64 = 48.0;
+/// One press moves any point of the ground by at most this much, times the highest brush weight it got. Above
+/// what one pass at the default strength gives (72, a person's height), so a stroke or a newcomer circling with
+/// the button held still makes a full hill; a long hold in one place stops here instead of growing a spike.
+const HOLD_CAP: f64 = 96.0;
 
 /// One patch's limits in the press record, with what the patch was when the record began: a patch refined or
 /// replaced since does not match and starts a fresh record.
@@ -1387,7 +1389,7 @@ mod tests {
         assert!(press(&drift, 2.0).iter().all(|&z| z <= cap));
         // a long quick stroke: the middle of it is even, at the cap
         let stroke: Vec<f64> = (0..=1000).map(f64::from).collect();
-        let z = press(&stroke, 72.0 / 100.0);
+        let z = press(&stroke, 144.0 / 100.0);
         let mid = &z[150..=250];
         assert!(mid.iter().all(|&h| h > super::HOLD_CAP - 1e-6 && h <= cap), "{:?}", &mid[..4]);
     }
@@ -1418,7 +1420,7 @@ mod tests {
         super::note_seams(&mut before, snap, &[0, 1].into_iter().collect());
         assert!(before.contains_key(&1) && !before.contains_key(&2), "only the patches the seam closing moved");
         let base = super::base_of(&before, 1, 4, 0).unwrap();
-        assert_eq!(super::within(30.0, 40.0, base, super::HOLD_CAP), super::HOLD_CAP);
+        assert_eq!(super::within(30.0, super::HOLD_CAP, base, super::HOLD_CAP), super::HOLD_CAP);
     }
 
     #[test]

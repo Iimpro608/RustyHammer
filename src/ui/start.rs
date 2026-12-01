@@ -29,6 +29,8 @@ pub struct StartUi {
     sel: usize,
     /// The card under the mouse last frame: moving onto another card chooses it.
     hover: Option<usize>,
+    /// The interface scale the marks taken next were laid out at, which is the last frame's.
+    marks_zoom: Option<f32>,
 }
 
 /// The emblem as a texture of exactly the drawn pixel size: egui has no mipmaps, and a 256 px
@@ -929,11 +931,17 @@ pub fn system(
         if (ctx.zoom_factor() - settings.ui_scale).abs() > 1e-3 {
             ctx.set_zoom_factor(settings.ui_scale);
         }
-        let rects = theme::take_marks(&ctx);
+        // a new scale takes effect on the next frame, and the first frames after start were laid out at 1:
+        // marks from then scaled by the new one sent a click to another button, so marks of a frame whose
+        // scale is not known are not reported
+        let marks = theme::take_marks(&ctx);
+        let rects = if st.marks_zoom.is_some() { marks } else { Vec::new() };
+        let zoom = st.marks_zoom.unwrap_or(1.0);
+        st.marks_zoom = Some(ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0));
+        u.extra.rects_zoom = None;
         screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
-        let zoom = ctx.zoom_factor();
         actions.ui_report = serde_json::json!({
             "screen": "start",
             "recent": s.recent.len(),
@@ -944,6 +952,9 @@ pub fn system(
             "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
             "rects": rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
         });
+    }
+    if !s.start {
+        st.marks_zoom = None;
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
     confirm(&ctx, &s, &mut actions, map.as_deref());

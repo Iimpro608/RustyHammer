@@ -40,9 +40,28 @@ def log():
     return open(LOG, encoding='utf-8', errors='replace').read() if os.path.exists(LOG) else ''
 
 
+def stable(e, name, timeout):
+    """The rect once two reads a moment apart agree: the first frames after the start are laid out at scale 1."""
+    t0, last = time.time(), None
+    while time.time() - t0 < timeout:
+        r = e.rect(name)
+        if r and r == last:
+            return r
+        last = r
+        time.sleep(0.3)
+    return None
+
+
 def new_map(e):
-    until(lambda: e.rect('start:new'), 60)
+    before = stable(e, 'start:new', 60)
     e.click('start:new', frames=6)
+    if not until(lambda: e.rect('newmap:create'), 20):
+        u = e.ui()
+        print('no «Новая карта» dialog:', e.shot('no_dialog'), flush=True)
+        print('  start:new', before, '->', e.rect('start:new'), 'pointer', u.get('pointer'), 'over_ui', u.get('over_ui'),
+              'popup', u.get('popup_open'), 'windows', u.get('windows'), flush=True)
+        print('  app', e.app(), flush=True)
+        raise RuntimeError('no rect newmap:create')
     e.click('newmap:create', frames=6)
     e.wait_loaded()
     e.settle(10)

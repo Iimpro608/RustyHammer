@@ -149,7 +149,9 @@ def make_block(a, b):
 
 
 def mean_at(img, p, r=6):
-    x, y = int(p[0]), int(p[1])
+    # the shot is in the window's pixels, the projection in its logical ones: a scaled window differs
+    k = img.shape[1] / LOGICAL_W
+    x, y, r = int(p[0] * k), int(p[1] * k), int(r * k)
     a = img[max(0, y - r):y + r, max(0, x - r):x + r]
     return float(a.mean()) if a.size else 0.0
 
@@ -187,6 +189,8 @@ table = []
 try:
     L.start(*CAM)
     aim()
+    # the main camera spans the whole window
+    LOGICAL_W = status()['camera_view']['size'][0]
     # a block in the flat view, saved and built: the baked view has the build's light on it
     check(make_block([-300, -560], [-160, -420]) == 1, 'a block drawn with «Блок»')
     ed.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=10)
@@ -264,7 +268,10 @@ try:
         aim()
         after = frame(f'{name}_moved')
         if moved:
-            lit_new, lit_old = mean_at(after, L.px(centre_top(moved))), mean_at(before, L.px(BLOCK))
+            at = L.px(centre_top(moved))
+            bar = rects().get('light:bar')
+            check(not bar or not (bar[0] <= at[0] <= bar[2] and bar[1] <= at[1] <= bar[3]), f'{name}: the moved block is not under the light bar: {at} {bar}')
+            lit_new, lit_old = mean_at(after, at), mean_at(before, L.px(BLOCK))
             row['block_before'], row['block_after'] = round(lit_old, 1), round(lit_new, 1)
             check(12 < lit_new < 250 and lit_new > 0.4 * lit_old, f'{name}: the moved block is drawn lit: {lit_new:.0f} against {lit_old:.0f} before the move')
             undo()

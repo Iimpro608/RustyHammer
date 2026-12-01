@@ -2329,6 +2329,13 @@ fn ui_system(
     let mm_tex = mm.image.as_ref().map(|h| contexts.add_image(EguiTextureHandle::Weak(h.id())));
     let ctx = contexts.ctx_mut()?.clone();
     ui_st.extra.rects = theme::take_marks(&ctx);
+    // a scale set now is laid out from the next frame on; these marks are of the last one
+    let rects_zoom = ui_st.extra.rects_zoom;
+    if rects_zoom.is_none() {
+        ui_st.extra.rects.clear();
+    }
+    let rects_zoom = rects_zoom.unwrap_or(1.0);
+    ui_st.extra.rects_zoom = Some(ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0));
     if !ui_st.fonts_set {
         theme::setup(&ctx);
         ui_st.icons = icons::load(&ctx);
@@ -2969,7 +2976,11 @@ fn ui_system(
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
-            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| {
+                // marks of the card are not clipped: what lies inside this rect is what a hand can reach
+                theme::mark(ui.ctx(), "build:view", ui.clip_rect());
+                build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs))
+            });
             return;
         }
         if u.tool == Tool::Faces {
@@ -3510,7 +3521,7 @@ fn ui_system(
             "status_msg": actions.last_ui.clone(),
             "toast": u.toast.as_ref().map(|t| t.0.clone()),
             "kit_for": u.browser.kit_for.clone(),
-            "rects": u.extra.rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
+            "rects": u.extra.rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * rects_zoom, r.min.y * rects_zoom, r.max.x * rects_zoom, r.max.y * rects_zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
             "hover": titles(&u.overlay.hover),
             "hover_ids": u.overlay.hover.iter().take(12).collect::<Vec<_>>(),
             "pick": u.overlay.pick.as_ref().map(|p| serde_json::json!({"ids": p.ids, "cur": p.cur, "titles": titles(&p.ids)})),

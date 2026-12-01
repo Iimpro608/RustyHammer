@@ -97,16 +97,16 @@ def new_box(lo, hi):
     return ids[0]
 
 
-def cclick(name, frames=8):
+def cclick(name, frames=8, view='card:view'):
     """A card button, scrolled into view first: the card is taller than the window at a large scale."""
     r = ed.wait_rect(name)
     for _ in range(24):
         rs = ed.rects()
-        r, w = rs.get(name), rs.get('card:view')
+        r, w = rs.get(name), rs.get(view)
         if w is None or (r and w[1] + 2 <= r[1] and r[3] <= w[3] - 2):
             ed.settle(10)
             rs = ed.rects()
-            r, w = rs.get(name), rs.get('card:view')
+            r, w = rs.get(name), rs.get(view)
             if w is None or (r and w[1] + 2 <= r[1] and r[3] <= w[3] - 2):
                 break
         up = r is not None and r[1] < w[1] + 2
@@ -353,7 +353,9 @@ try:
     ed.click('seg:Проём')
     ed.click('build:op:door')
     if not ed.call(cmd='house', op='info').get('op_leaf'):
-        ed.click('build:op_leaf')
+        # at 1.5 «Со створкой» is below the bottom of the build panel
+        cclick('build:op_leaf', view='build:view')
+    check(ed.call(cmd='house', op='info').get('op_leaf'), '«Со створкой» is on')
     click3((428, sy + 2, gr + 40))
     leaves = ed.call(cmd='house', op='info')['leaves']
     print(ed.shot('7_opening'))

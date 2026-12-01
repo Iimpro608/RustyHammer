@@ -649,6 +649,8 @@ pub fn loaded(world: &mut World) {
     let ms = l.map_state(&map);
     {
         let mut v = world.resource_mut::<crate::editor::ViewState>();
+        // a map without stored steps gets the defaults, not the steps of the map open before it
+        reset_steps(&mut v);
         if let Some(g) = ms.grid {
             v.grid = g.clamp(0.25, 1024.0);
         }
@@ -706,16 +708,32 @@ fn apply_tools(world: &mut World, l: &Located) {
     }
 }
 
-pub fn closed(world: &mut World) {
-    world.resource_mut::<ProjectState>().set(None);
+fn reset_steps(v: &mut crate::editor::ViewState) {
+    let d = crate::editor::ViewState::default();
+    v.grid = d.grid;
+    v.snap = d.snap;
+    v.angle_snap = d.angle_snap;
 }
 
+pub fn closed(world: &mut World) {
+    world.resource_mut::<ProjectState>().set(None);
+    reset_steps(&mut world.resource_mut::<crate::editor::ViewState>());
+}
+
+type Tracked = (std::path::PathBuf, f32, bool, f32, Vec<String>);
+
 /// Keeps the open map's grid, layers and autosave policy in its project as they change.
-pub fn track(world: &mut World, mut last: Local<Option<(f32, bool, f32, Vec<String>)>>, mut since: Local<Option<std::time::Instant>>) {
+pub fn track(world: &mut World, mut last: Local<Option<Tracked>>, mut since: Local<Option<std::time::Instant>>) {
     let Some(map) = map_path(world) else {
         *last = None;
+        *since = None;
         return;
     };
+    // another map came up: what was seen on the one before says nothing about this one
+    if last.as_ref().is_some_and(|l| l.0 != map) {
+        *last = None;
+        *since = None;
+    }
     let Some(l) = world.resource::<ProjectState>().cur.clone() else { return };
     let ms = l.map_state(&map);
     if let Some(m) = ms.autosave_min {
@@ -727,11 +745,11 @@ pub fn track(world: &mut World, mut last: Local<Option<(f32, bool, f32, Vec<Stri
     let v = world.resource::<crate::editor::ViewState>();
     let mut off: Vec<String> = v.layers_off.iter().map(|l| l.code().to_string()).collect();
     off.sort();
-    let now = (v.grid, v.snap, v.angle_snap, off);
+    let now = (map.clone(), v.grid, v.snap, v.angle_snap, off);
     if last.as_ref() == Some(&now) {
         if since.is_some_and(|t| t.elapsed().as_secs_f32() > 1.5) {
             *since = None;
-            let (grid, snap, angle, off) = now.clone();
+            let (_, grid, snap, angle, off) = now.clone();
             // a value never stored and still at the default stays unstored: switching a layer must not pin
             // today's grid into the project, or a later default would never reach this map
             let d = crate::editor::ViewState::default();

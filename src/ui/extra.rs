@@ -99,6 +99,8 @@ pub struct ExtraUi {
     pub rects: Vec<(String, egui::Rect)>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.
     pub problem_hover: Option<(u64, Trouble)>,
+    /// What the view switches on the top bar showed this frame, for the `ui` report.
+    pub viewbar: serde_json::Value,
 }
 
 // ------------------------------------------------------------------------------------------ commands
@@ -129,16 +131,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             let kind = u.tg.mode_req.take().and_then(crate::build::Kind::from_code);
             drop(u);
             if let Some(kind) = kind {
-                let mut b = world.resource_mut::<crate::build::BuildUi>();
-                if b.kind != kind {
-                    b.kind = kind;
-                    b.draw = None;
-                    b.grab = None;
-                    b.slide = None;
-                    b.sel = None;
-                    b.egrab = None;
-                    b.plain = None;
-                }
+                world.resource_mut::<crate::build::BuildUi>().set_kind(kind);
             }
         }
         Cmd::ToolBlock => u.tool = Tool::Block,
@@ -222,6 +215,25 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             drop(u);
             let mut s = world.resource_mut::<Settings>();
             s.legend = !s.legend;
+        }
+        Cmd::GroundGrid => {
+            drop(u);
+            let mut s = world.resource_mut::<Settings>();
+            s.ground_grid = !s.ground_grid;
+        }
+        Cmd::Markers => {
+            drop(u);
+            let mut s = world.resource_mut::<Settings>();
+            s.markers = !s.markers;
+        }
+        Cmd::Daylight => {
+            drop(u);
+            crate::daylight::toggle(world);
+        }
+        Cmd::CatalogBig => {
+            u.tab = Tab::Browser;
+            u.browser.source = browser::Source::Catalog;
+            u.browser.big = !u.browser.big;
         }
         _ => return false,
     }

@@ -154,6 +154,9 @@ view_2d_side                18  2D-вид сбоку
 ui_grid_smaller             14  Сетка мельче
 ui_grid_bigger              14  Сетка крупнее
 ui_snap                     14  Привязка к сетке
+view_grid                   18  Сетка на земле: размер карты в метрах
+view_markers                18  Значки сущностей над видом
+view_catalog_big            18  Каталог крупно, на месте 3D-вида
 ui_kit                      14  Мой набор моделей
 warn_floating               16  Висит над землёй
 warn_sunk                   16  Утонула в земле

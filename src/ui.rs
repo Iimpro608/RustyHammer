@@ -32,6 +32,7 @@ pub(crate) mod resources;
 pub(crate) mod kitbar;
 mod hidden_ui;
 pub(crate) mod keycap;
+pub(crate) mod prop;
 pub(crate) mod explain;
 mod files_win;
 mod start;
@@ -3183,15 +3184,19 @@ fn ui_system(
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
-            let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+            let frame = prop::frame();
             let playing = sounds.playing.as_ref().map(|p| p.0.clone());
             let h = (ui.available_height() * 0.62).max(220.0);
             let out = egui::ScrollArea::vertical().id_salt("thing_panel").max_height(h).show(ui, |ui| frame.show(ui, |ui| things::tool_panel(ui, u, &mut actions, &lib.vfs, playing.as_deref())));
             theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
         }
         things::cursor_hint(ui.ctx(), u);
-        if let (Tool::Block, Some(lib), false) = (&u.tool, lib.as_deref(), u.mech.zone || u.mech.clip) {
-            block_material(ui, u, &mut face_ui, &lib.vfs);
+        if u.tool == Tool::Block {
+            prop::frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+            });
+            ui.add_space(6.0);
         }
         if let (Tool::Decal, Some(lib)) = (&u.tool, lib.as_deref()) {
             decal::card(ui, u, &mut face_ui, &lib.vfs, &mut actions);
@@ -3228,6 +3233,7 @@ fn ui_system(
     });
 
     u.extra.marks.insert("side", side_r.response.rect);
+    theme::mark(&ctx, "side", side_r.response.rect);
     let view_rect = root.available_rect_before_wrap();
     u.extra.marks.insert("view", view_rect);
     if actions.last_ui != u.toast_src {
@@ -3845,67 +3851,108 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
     }
 }
 
-/// Settings of the brush, ruler and figure tools above the panel.
-/// «Блок»: the material every side of a new block gets, chosen by its picture.
-fn block_material(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &std::sync::Arc<crate::vfs::Vfs>) {
-    ui.add_space(4.0);
-    theme::section(ui, "Материал");
-    ui.horizontal(|ui| {
-        let tex = f.thumb(ui.ctx(), vfs, &u.block_material);
-        let r = crate::faces::swatch(ui, tex, 56.0).on_hover_text("Выбрать по картинке");
-        theme::mark(ui.ctx(), "block:material", r.rect);
-        ui.vertical(|ui| {
-            let short = u.block_material.rsplit('/').next().unwrap_or(&u.block_material).to_lowercase();
-            let name = crate::paint::name_of(&u.block_material);
-            ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate()).on_hover_text(format!("файл: {short}"));
-            ui.label(theme::faint("у всех сторон нового блока"));
-            let b = ui.button("Сменить…").on_hover_text("Каталог материалов с картинками");
-            theme::mark(ui.ctx(), "block:material_browse", b.rect);
-            if r.clicked() || b.clicked() {
-                f.browser = true;
-                f.target = true;
-                u.block_pick = true;
-            }
+/// «Блок»: what the new block is, its shape and height, and the material of all its sides.
+fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: Option<&std::sync::Arc<crate::vfs::Vfs>>) {
+    prop::title(ui, if u.mech.zone { "Новая зона" } else if u.mech.clip { "Новая невидимая стена" } else { "Новый блок" });
+    let r = prop::check(ui, "Зона", "Невидимый объём: срабатывает, когда в него входят", "block:zone", &mut u.mech.zone, "невидимая, срабатывает");
+    if r.changed() && u.mech.zone {
+        u.mech.clip = false;
+    }
+    let r = prop::check(ui, "Преграда", "Невидимая стена: не пускает дальше", "block:clip", &mut u.mech.clip, "невидимая стена");
+    if r.changed() && u.mech.clip {
+        u.mech.zone = false;
+    }
+    if u.mech.clip {
+        prop::dependent(ui, true, |ui| {
+            prop::note(ui, mech::CLIP_WHAT);
+            prop::row(ui, "Не пускает", "", |ui| {
+                let cells = [prop::Cell::new("только игроков", "block:clip:players"), prop::Cell::new("игроков и NPC", "block:clip:all")];
+                if let Some(k) = prop::choice(ui, "clip_all", &cells, Some(u.mech.clip_all as usize)) {
+                    u.mech.clip_all = k == 1;
+                }
+            });
         });
+    }
+    prop::section(ui, "Форма");
+    prop::row(ui, "Вид", "", |ui| {
+        let cells: Vec<prop::Cell> = crate::reshape::SHAPES.iter().map(|(code, label)| prop::Cell::new(*label, format!("block:shape:{code}"))).collect();
+        let cur = crate::reshape::SHAPES.iter().position(|(code, _)| *code == u.block_shape);
+        if let Some(k) = prop::choice(ui, "block_shape", &cells, cur) {
+            u.block_shape = crate::reshape::SHAPES[k].0;
+        }
     });
+    prop::row(ui, "Высота", "Высота нового блока", |ui| {
+        prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+    });
+    if u.block_shape == "cylinder" {
+        prop::row(ui, "Сторон", "Сколько ровных граней у круглого блока", |ui| {
+            prop::field(ui, "block:sides", &mut u.block_sides, 3..=64, 0.2, prop::Unit::Plain("", 0), false);
+        });
+    }
+    if u.mech.zone || u.mech.clip {
+        return;
+    }
+    let Some(vfs) = vfs else { return };
+    prop::section(ui, "Материал");
+    let clicked = prop::row(ui, "Все стороны", "Материал всех сторон нового блока", |ui| {
+        let row = ui.horizontal(|ui| {
+            let tex = f.thumb(ui.ctx(), vfs, &u.block_material);
+            let r = crate::faces::swatch(ui, tex, 40.0).on_hover_text("Выбрать по картинке");
+            theme::mark(ui.ctx(), "block:material", r.rect);
+            let c = ui
+                .vertical(|ui| {
+                    let short = u.block_material.rsplit('/').next().unwrap_or(&u.block_material).to_lowercase();
+                    let name = crate::paint::name_of(&u.block_material);
+                    ui.add(egui::Label::new(egui::RichText::new(&name).size(13.0)).truncate()).on_hover_text(format!("файл: {short}"));
+                    let b = ui.small_button("Сменить…").on_hover_text("Каталог материалов с картинками");
+                    theme::mark(ui.ctx(), "block:material_browse", b.rect);
+                    b.clicked()
+                })
+                .inner;
+            r.clicked() || c
+        });
+        row.inner
+    });
+    if clicked {
+        f.browser = true;
+        f.target = true;
+        u.block_pick = true;
+    }
 }
 
 fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
-    let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+    let frame = prop::frame();
     match u.tool {
         Tool::Scatter => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Кисть «Рассыпать»");
-                egui::Grid::new("scatter").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                    ui.label(kb("Радиус"));
-                    ui.add(egui::DragValue::new(&mut u.scatter.radius).range(16.0..=4096.0).speed(4.0).suffix(" ед.")).on_hover_text("Ctrl+колесо над картой");
-                    ui.end_row();
-                    ui.label(kb("Плотность"));
-                    ui.add(egui::DragValue::new(&mut u.scatter.density).range(0.01..=20.0).speed(0.01).max_decimals(2)).on_hover_text("штук на квадрат 100×100 единиц (около 1,9 × 1,9 м)");
-                    ui.end_row();
-                    ui.label(kb("Размер"));
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut u.scatter.scale[0]).range(0.1..=10.0).speed(0.01));
-                        ui.label("—");
-                        ui.add(egui::DragValue::new(&mut u.scatter.scale[1]).range(0.1..=10.0).speed(0.01));
-                    });
-                    ui.end_row();
-                    ui.label(kb("Не ближе"));
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut u.scatter.min_dist).range(0.0..=2048.0).speed(1.0)).on_hover_text("друг к другу, единиц");
-                        ui.add(egui::DragValue::new(&mut u.scatter.min_dist_props).range(0.0..=2048.0).speed(1.0)).on_hover_text("к тому, что уже стоит, единиц");
-                    });
-                    ui.end_row();
-                    ui.label(kb("Склон до"));
-                    ui.add(egui::DragValue::new(&mut u.scatter.max_slope).range(0.0..=89.0).speed(1.0).suffix("°"));
-                    ui.end_row();
+                ui.set_width(ui.available_width());
+                prop::title(ui, "Кисть «Рассыпать»");
+                prop::row(ui, "Радиус", "Ctrl+колесо над картой", |ui| {
+                    prop::field(ui, "scatter:radius", &mut u.scatter.radius, 16.0..=4096.0, 4.0, prop::Unit::Units, true);
                 });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut u.scatter.random_yaw, "случайный поворот");
-                    ui.checkbox(&mut u.scatter.tilt, "по склону");
+                prop::row(ui, "Густота", "Штук на квадрат 100 × 100 единиц (около 1,9 × 1,9 м)", |ui| {
+                    prop::field(ui, "scatter:density", &mut u.scatter.density, 0.01..=20.0, 0.01, prop::Unit::Plain(" шт.", 2), false);
                 });
+                prop::row(ui, "Величина", "Во сколько раз меньше и больше обычного: от и до", |ui| {
+                    let [a, b] = &mut u.scatter.scale;
+                    prop::pair(ui, ["scatter:scale_min", "scatter:scale_max"], [a, b], 0.1..=10.0, 0.01, 2, ["от", "до"]);
+                });
+                prop::section(ui, "Расстояние");
+                prop::row(ui, "Между собой", "Новые вещи не ближе друг к другу", |ui| {
+                    prop::field(ui, "scatter:min_dist", &mut u.scatter.min_dist, 0.0..=2048.0, 1.0, prop::Unit::Units, true);
+                });
+                prop::row(ui, "До других", "Не ближе к тому, что уже стоит", |ui| {
+                    prop::field(ui, "scatter:min_dist_props", &mut u.scatter.min_dist_props, 0.0..=2048.0, 1.0, prop::Unit::Units, true);
+                });
+                prop::row(ui, "Склон до", "Круче этого не ставится", |ui| {
+                    prop::field(ui, "scatter:max_slope", &mut u.scatter.max_slope, 0.0..=89.0, 1.0, prop::Unit::Degrees, false);
+                });
+                prop::section(ui, "Как встают");
+                prop::check(ui, "Поворот", "Каждая вещь повёрнута по-своему", "scatter:random_yaw", &mut u.scatter.random_yaw, "случайный");
+                prop::check(ui, "Наклон", "Вещь наклоняется вместе с землёй", "scatter:tilt", &mut u.scatter.tilt, "по склону");
+                prop::section(ui, "Модели");
                 if u.scatter.models.is_empty() {
-                    ui.colored_label(theme::WARN, "Отметьте модели в каталоге ниже");
+                    prop::warn(ui, "Отметьте модели в каталоге ниже");
                 } else {
                     let mut drop = None;
                     ui.horizontal_wrapped(|ui| {
@@ -3924,7 +3971,10 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             });
         }
         Tool::Terrain => {
-            frame.show(ui, |ui| terrain::options(ui, u));
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                terrain::options(ui, u)
+            });
         }
         Tool::Foliage => {
             // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
@@ -3932,127 +3982,100 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             // below it the catalogue needs about 330 points for its search, filters and one row of tiles
             let room = (ui.available_height() - 330.0).max(150.0);
             let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need).min(room) };
-            let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| frame.show(ui, |ui| foliage::options(ui, u, actions, cat, tex)));
+            let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    foliage::options(ui, u, actions, cat, tex)
+                })
+            });
             theme::mark(ui.ctx(), "foliage:card", out.inner_rect);
         }
         Tool::Light => {
-            frame.show(ui, |ui| card::new_light(ui, u));
-        }
-        Tool::Cutout => {
-            frame.show(ui, |ui| cutout::options(ui, u, actions));
-        }
-        Tool::Ladder => {
-            frame.show(ui, |ui| ladder::options(ui, u, actions));
-        }
-        Tool::Thing => {}
-        Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, if u.mech.zone { "Новая зона" } else if u.mech.clip { "Новая невидимая стена" } else { "Новый блок" });
-                let r = ui.checkbox(&mut u.mech.zone, "Зона: невидимая, срабатывает, когда в неё входят");
-                theme::mark(ui.ctx(), "block:zone", r.rect);
-                if r.changed() && u.mech.zone {
-                    u.mech.clip = false;
-                }
-                let r = ui.checkbox(&mut u.mech.clip, "Невидимая стена здесь");
-                theme::mark(ui.ctx(), "block:clip", r.rect);
-                if r.changed() && u.mech.clip {
-                    u.mech.zone = false;
-                }
-                if u.mech.clip {
-                    ui.label(theme::faint(mech::CLIP_WHAT));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        ui.label(kb("Не пускает"));
-                        for (all, label) in [(false, "только игроков"), (true, "игроков и NPC")] {
-                            let r = theme::chip(ui, &u.icons, None, label, None, u.mech.clip_all == all);
-                            theme::mark(ui.ctx(), format!("block:clip:{}", if all { "all" } else { "players" }), r.rect);
-                            if cutout::taken(&r) {
-                                u.mech.clip_all = all;
-                            }
-                        }
-                    });
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    for (code, label) in crate::reshape::SHAPES {
-                        let r = theme::chip(ui, &u.icons, None, label, None, u.block_shape == code);
-                        theme::mark(ui.ctx(), format!("block:shape:{code}"), r.rect);
-                        if r.clicked() {
-                            u.block_shape = code;
-                        }
-                    }
-                });
-                egui::Grid::new("block_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                    ui.label(kb("Высота"));
-                    let r = ui.add(egui::DragValue::new(&mut u.block_height).range(1.0..=4096.0).speed(1.0).suffix(" ед."));
-                    theme::mark(ui.ctx(), "block:height", r.rect);
-                    ui.end_row();
-                    if u.block_shape == "cylinder" {
-                        ui.label(kb("Сторон"));
-                        let r = ui.add(egui::DragValue::new(&mut u.block_sides).range(3..=64).speed(0.2));
-                        theme::mark(ui.ctx(), "block:sides", r.rect);
-                        ui.end_row();
-                    }
-                });
+                ui.set_width(ui.available_width());
+                card::new_light(ui, u)
             });
         }
+        Tool::Cutout => {
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                cutout::options(ui, u, actions)
+            });
+        }
+        Tool::Ladder => {
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ladder::options(ui, u, actions)
+            });
+        }
+        Tool::Thing | Tool::Block => {}
         Tool::Erase => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Кисть «Стереть»");
-                ui.horizontal(|ui| {
-                    ui.label(kb("Радиус"));
-                    ui.add(egui::DragValue::new(&mut u.erase_radius).range(16.0..=4096.0).speed(4.0).suffix(" ед."));
+                ui.set_width(ui.available_width());
+                prop::title(ui, "Кисть «Стереть»");
+                prop::row(ui, "Радиус", "Ctrl+колесо над картой", |ui| {
+                    prop::field(ui, "erase:radius", &mut u.erase_radius, 16.0..=4096.0, 4.0, prop::Unit::Units, true);
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    for l in [Layer::Trees, Layer::Plants, Layer::Rocks, Layer::Buildings, Layer::Furniture, Layer::Other] {
-                        let on = u.erase_layers.contains(&l);
-                        if theme::chip(ui, &u.icons, None, l.label(), None, on).on_hover_text("Стираются только видимые вещи с моделью").clicked() {
-                            if on {
-                                u.erase_layers.remove(&l);
-                            } else {
-                                u.erase_layers.insert(l);
-                            }
-                        }
+                prop::section(ui, "Что стирать");
+                let all = [Layer::Trees, Layer::Plants, Layer::Rocks, Layer::Buildings, Layer::Furniture, Layer::Other];
+                let cells: Vec<prop::Cell> = all.iter().map(|l| prop::Cell::new(l.label(), format!("erase:layer:{}", l.label())).tip("Стираются только видимые вещи с моделью")).collect();
+                let on: Vec<bool> = all.iter().map(|l| u.erase_layers.contains(l)).collect();
+                if let Some(k) = prop::flags(ui, "erase_layers", &cells, &on) {
+                    let l = all[k];
+                    if on[k] {
+                        u.erase_layers.remove(&l);
+                    } else {
+                        u.erase_layers.insert(l);
                     }
-                });
+                }
             });
         }
         Tool::Measure => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Линейка");
+                ui.set_width(ui.available_width());
+                prop::title(ui, "Линейка");
                 match u.measure {
                     (Some(a), Some(b)) => {
                         let m = tools::measure(to_source(a), to_source(b));
-                        egui::Grid::new("measure").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                            for (k, l) in [("distance", "Расстояние"), ("horizontal", "По земле"), ("height", "Высота")] {
-                                ui.label(kb(l));
-                                let (u, mt) = (m[k].as_f64().unwrap_or(0.0), m[format!("{k}_m").as_str()].as_f64().unwrap_or(0.0));
-                                ui.label(format!("{} ед. · {} м", crate::names::num(u, 0), crate::names::num(mt, 2)));
-                                ui.end_row();
-                            }
-                        });
+                        for (k, l) in [("distance", "Расстояние"), ("horizontal", "По земле"), ("height", "Высота")] {
+                            let (un, mt) = (m[k].as_f64().unwrap_or(0.0), m[format!("{k}_m").as_str()].as_f64().unwrap_or(0.0));
+                            prop::row(ui, l, "", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let r = ui.add_sized([prop::FIELD_W, 24.0], egui::Label::new(egui::RichText::new(format!("{} м", crate::names::num(mt, 2))).size(13.5)));
+                                    theme::mark(ui.ctx(), format!("measure:{k}"), r.rect);
+                                    let q = ui.label(theme::faint(format!("{} ед.", crate::names::num(un, 0))));
+                                    theme::mark(ui.ctx(), format!("prop:unit:measure:{k}"), q.rect);
+                                });
+                            });
+                        }
                     }
                     (Some(_), None) => {
-                        ui.label(kb("вторая точка"));
+                        prop::note(ui, "Щёлкните вторую точку");
                     }
                     _ => {
-                        ui.label(kb("первая точка"));
+                        prop::note(ui, "Щёлкните первую точку");
                     }
                 }
-                ui.label(theme::faint(format!("1 м ≈ {:.1} ед.; игрок — 72 × 32 ед.", UNITS_PER_M)));
+                prop::note(ui, format!("1 м ≈ {:.1} ед.; игрок — 72 × 32 ед.", UNITS_PER_M));
             });
         }
         Tool::Figure => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Фигура игрока");
-                ui.label(kb(&format!("поставлено {} · 32 × 32 × 72 ед. · в карту не пишется", figs.0.len())));
+                ui.set_width(ui.available_width());
+                prop::title(ui, "Фигура игрока");
+                prop::row(ui, "Поставлено", "", |ui| {
+                    ui.add_sized([prop::FIELD_W, 24.0], egui::Label::new(egui::RichText::new(figs.0.len().to_string()).size(13.5)));
+                });
+                prop::note(ui, "Фигура 0,6 × 0,6 × 1,4 м (32 × 32 × 72 ед.) показывает, пройдёт ли игрок. В карту не пишется.");
                 if !figs.0.is_empty() {
-                    let r = ui.button("Убрать все фигуры");
-                    theme::mark(ui.ctx(), "figure:clear", r.rect);
-                    if r.clicked() {
-                        actions.push(Action::Figure { pos: None, clear: true });
-                    }
+                    prop::buttons(ui, |ui| {
+                        let r = ui.button("Убрать все фигуры");
+                        theme::mark(ui.ctx(), "figure:clear", r.rect);
+                        if r.clicked() {
+                            actions.push(Action::Figure { pos: None, clear: true });
+                        }
+                    });
                 }
             });
         }

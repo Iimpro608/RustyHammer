@@ -145,6 +145,8 @@ pub struct ModelInfo {
     /// Bevy-space bounds of the rest pose.
     pub min: Vec3,
     pub max: Vec3,
+    /// How far above a surface the model is set down (`ground::rest_lift`).
+    pub rest_lift: f32,
     pub tris: usize,
     /// Levels of detail in the VTX (1: the model has none).
     pub lods: usize,
@@ -933,24 +935,33 @@ pub fn build_assets(
                 let mut lo = Vec3::splat(f32::MAX);
                 let mut hi = Vec3::splat(f32::MIN);
                 let mut tris = Vec::new();
+                // the lowest top of any face that looks up: a floor ornament or a rug has one at its very bottom
+                let mut up_face = f32::MAX;
                 for sm in m.meshes {
                     let mats: Vec<String> = sm.materials.iter().map(|c| choice.get(c).cloned().unwrap_or_default()).collect();
                     let pos: Vec<[f32; 3]> = sm.pos.iter().map(|p| to_bevy32(*p)).collect();
+                    let nrm: Vec<[f32; 3]> = sm.nrm.iter().map(|p| to_bevy32(*p)).collect();
                     for v in &pos {
                         lo = lo.min(Vec3::from_array(*v));
                         hi = hi.max(Vec3::from_array(*v));
                     }
                     for t in sm.idx.chunks_exact(3) {
-                        tris.push([Vec3::from_array(pos[t[0] as usize]), Vec3::from_array(pos[t[1] as usize]), Vec3::from_array(pos[t[2] as usize])]);
+                        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(pos[t[k] as usize]));
+                        let up = (0..3).filter_map(|k| nrm.get(t[k] as usize)).map(|n| n[1]).sum::<f32>() / 3.0;
+                        if up > 0.5 {
+                            up_face = up_face.min(a.y.max(b.y).max(c.y));
+                        }
+                        tris.push([a, b, c]);
                     }
-                    let mesh = MeshCpu { pos, nrm: sm.nrm.iter().map(|p| to_bevy32(*p)).collect(), uv: sm.uv, color: None, idx: sm.idx };
+                    let mesh = MeshCpu { pos, nrm, uv: sm.uv, color: None, idx: sm.idx };
                     parts.push((mesh, mats));
                 }
                 if lo.x > hi.x {
                     lo = Vec3::ZERO;
                     hi = Vec3::ZERO;
                 }
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None };
+                let rest_lift = crate::ground::rest_lift(up_face - lo.y);
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -970,6 +981,7 @@ pub fn build_assets(
                     tris: 12,
                     lods: 1,
                     card_share: 0.0,
+                    rest_lift: 0.0,
                     error: Some(msg.clone()),
                 };
                 (path, ModelEntry { parts: vec![(cube, vec![MISSING_MODEL_MAT.to_string()])], info, bvh }, Some(msg))

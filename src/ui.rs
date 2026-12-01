@@ -1459,13 +1459,15 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             if let (Some(p), Some(m)) = (origin, &place_model) {
                 let info = world.resource::<Lib>().models.get(m).map(|r| r.info.clone());
                 if let Some(info) = info {
-                    let mut o = Vec3::new(p.x, p.y - info.min.y * js, p.z);
+                    let mut o = Vec3::new(p.x, p.y + info.rest_lift - info.min.y * js, p.z);
                     // a kit piece lands flush against the pieces around it; Ctrl puts it down freely
                     let rot = scene::angles_to_quat(0.0, yaw, 0.0);
                     let (lo, hi) = crate::pick::transform_aabb(&Mat4::from_scale_rotation_translation(Vec3::splat(js), rot, o), info.min, info.max);
                     let kit = (!ctrl && kitbar::building()).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
                     if let Some(h) = &kit {
                         o += h.by;
+                    } else if info.rest_lift > 0.0 {
+                        o.y += crate::ground::flat_rest(world, lo, hi, p.y, &HashSet::new()) - p.y;
                     }
                     crate::kit::set_last(kit);
                     if lift_shown {
@@ -2075,10 +2077,17 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
             Some(l) => raised_support(world, bottom, p.lo.y - l, l, p.hi.y - p.lo.y, &skip).or_else(|| surface_below(world, bottom - Vec3::Y * 63.0, &skip, true)),
             None => surface_below(world, bottom, &skip, true),
         };
+        let resting = lift.is_none();
         let lift = lift.unwrap_or(0.0);
+        let flat = crate::ground::lift_of(world, it.id) > 0.0;
+        // a flat thing resting on the ground is set by its whole footprint at the new place
+        let found = match found {
+            Some(g) if resting && flat => Some(crate::ground::flat_rest(world, p.lo + (b - b0), p.hi + (b - b0), g, &skip)),
+            f => f,
+        };
         if let Some(ground) = found {
             let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
-            let y = ground + lift - p.local_min.y * s;
+            let y = ground + lift + crate::ground::lift_of(world, it.id) - p.local_min.y * s;
             fell = fell.max(b.y - y);
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));
         }

@@ -714,7 +714,8 @@ fn inspect_model(mount: &std::path::Path, gmod: &std::path::Path, path: &str) {
         Ok(m) => {
             println!("static_prop={} skins={} lods={} tris={}", m.static_prop, m.skins, m.lods, m.tris);
             for (i, sm) in m.meshes.iter().enumerate() {
-                println!("mesh {i}: {} verts, {} tris", sm.pos.len(), sm.idx.len() / 3);
+                let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k] as f32)), [0, 1, 2].map(|k| hi[k].max(p[k] as f32))));
+                println!("mesh {i}: {} verts, {} tris, min {lo:?} max {hi:?}", sm.pos.len(), sm.idx.len() / 3);
             }
         }
     }

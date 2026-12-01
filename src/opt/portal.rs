@@ -5,7 +5,7 @@
 //! lintel. A portal only works when the map's walls close it on all four edges, so each one is checked against
 //! the walls before it is offered, and existing ones are checked in «Проблемы».
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use bevy::prelude::*;
@@ -19,15 +19,17 @@ use crate::editor::{self, Editor};
 use crate::mech::{self, Kind};
 use crate::ui::theme;
 
+use super::hidden::{self, Look};
+
 pub const LABEL: &str = "Порталы в дверях";
 pub const MATERIAL: &str = "TOOLS/TOOLSAREAPORTAL";
 /// How far from the door the walls of its opening are looked for, units.
 const REACH: f64 = 512.0;
 /// A portal is this thick, or the wall's thickness when the wall is thinner, units.
 const THICK: f64 = 8.0;
-/// An opening this much wider or taller than its door is a room, not a doorway, units.
-const SPARE_W: f64 = 64.0;
-const SPARE_H: f64 = 96.0;
+/// How much wider or taller than its door a doorway may be, units: through a larger gap the player sees past a shut door.
+const SPARE_W: f64 = 16.0;
+const SPARE_H: f64 = 16.0;
 /// Spacing of the points checked along a portal's edge, units.
 const STEP: f64 = 1.0;
 
@@ -77,13 +79,15 @@ fn hit(walls: &[Wall], p: V3, dir: V3) -> Option<(f64, usize)> {
 /// Tool blocks that are solid to the map's seal: nodraw and sky. Clip, trigger, hint and the like are not.
 fn seals(mat: &str) -> bool {
     let m = mat.to_ascii_lowercase();
-    !m.starts_with("tools/") || ["tools/toolsnodraw", "tools/toolsskybox", "tools/toolsskybox2d", "tools/toolsblack", "tools/toolsblocklight"].contains(&m.as_str())
+    !m.starts_with("tools/") || ["tools/toolsnodraw", "tools/toolsskybox", "tools/toolsskybox2d", "tools/toolsblack"].contains(&m.as_str())
 }
 
 /// The world's own blocks (not func_detail, not water) whose box reaches into one of `near`.
 pub fn walls(world: &World, near: &[(V3, V3)]) -> Vec<Wall> {
     let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return Vec::new() };
     let ed = world.resource::<Editor>();
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| &l.vfs);
+    let mut looks: HashMap<String, Look> = HashMap::new();
     let mut out = Vec::new();
     for (id, i) in &b.info {
         if !matches!(i.owner, SolidOwner::World) || i.geo.disp || i.geo.water || i.geo.trigger || i.geo.planes.is_empty() {
@@ -92,9 +96,16 @@ pub fn walls(world: &World, near: &[(V3, V3)]) -> Vec<Wall> {
         if !near.iter().any(|(lo, hi)| (0..3).all(|k| i.geo.lo[k] <= hi[k] && lo[k] <= i.geo.hi[k])) {
             continue;
         }
+        let mats = ed.doc.solid(*id).map(crate::brushedit::side_kvs).unwrap_or_default();
+        let mats: Vec<String> = mats.iter().filter_map(|kv| kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")).map(|(_, m)| m.to_ascii_lowercase())).collect();
         if i.geo.tools {
-            let mats = ed.doc.solid(*id).map(crate::brushedit::side_kvs).unwrap_or_default();
-            if !mats.iter().all(|kv| kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")).is_none_or(|(_, m)| seals(m))) {
+            if !mats.iter().all(|m| seals(m)) {
+                continue;
+            }
+        } else if let Some(vfs) = vfs {
+            // glass and see-through walls do not close a doorway
+            let mut see = |m: &String| *looks.entry(m.clone()).or_insert_with(|| hidden::look_of(vfs, m)) == Look::Other && !m.starts_with("tools/");
+            if mats.iter().any(|m| see(m)) {
                 continue;
             }
         }
@@ -163,7 +174,8 @@ pub fn opening(walls: &[Wall], lo: V3, hi: V3) -> Result<(V3, V3), String> {
     plo[ku] = snap(c[ku] - left.0);
     phi[ku] = snap(c[ku] + right.0);
     if phi[ku] - plo[ku] > e[ku] + SPARE_W || phi[2] - plo[2] > e[2] + SPARE_H {
-        return Err("проём намного больше двери — это не дверной проём".into());
+        // a gap the player sees through would show nothing behind it while the door is shut
+        return Err("между дверью и проёмом большая щель — портал спрятал бы то, что видно сквозь неё".into());
     }
     // the portal lies where all four walls around the opening overlap in depth
     let (mut a, mut b) = (f64::MIN, f64::MAX);
@@ -269,11 +281,33 @@ pub fn find(world: &World) -> (Vec<Found>, usize) {
         }
         let reach = ([lo[0] - REACH, lo[1] - REACH, lo[2] - REACH], [hi[0] + REACH, hi[1] + REACH, hi[2] + REACH]);
         let w = walls(world, &[reach]);
-        let portal = opening(&w, lo, hi);
+        let portal = if see_through(world, *id) { Err("дверь прозрачная: портал спрятал бы то, что за ней видно".into()) } else { opening(&w, lo, hi) };
         let on = portal.is_ok();
         out.push(Found { door: *id, label, name, open: starts_open(h), lo, hi, portal, on });
     }
+    // two leaves in one doorway: a portal aimed at one stays shut while only the other opens
+    let boxes: Vec<Option<(V3, V3)>> = out.iter().map(|f| f.portal.as_ref().ok().copied()).collect();
+    for (i, f) in out.iter_mut().enumerate() {
+        let Some((a, b)) = boxes[i] else { continue };
+        let twin = boxes.iter().enumerate().any(|(j, o)| j != i && o.is_some_and(|(c, d)| (0..3).all(|k| a[k] < d[k] && c[k] < b[k])));
+        if twin {
+            f.portal = Err("двойная дверь: портал для двух створок пока ставится вручную".into());
+            f.on = false;
+        }
+    }
     (out, covered)
+}
+
+/// A brush door with any see-through side: glass, bars, cut-out.
+fn see_through(world: &World, id: u64) -> bool {
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| &l.vfs) else { return false };
+    let ed = world.resource::<Editor>();
+    mech::brushes_of(world, id).0.iter().filter_map(|s| ed.doc.solid(*s)).flat_map(crate::brushedit::side_kvs).any(|kv| {
+        kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")).is_some_and(|(_, m)| {
+            let m = m.to_ascii_lowercase();
+            !m.starts_with("tools/") && hidden::look_of(vfs, &m) == Look::Other
+        })
+    })
 }
 
 /// Existing portals that do not work: id and the reason in plain words.

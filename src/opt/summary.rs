@@ -40,7 +40,7 @@ pub struct Summary {
     pub focus: Option<&'static str>,
 }
 
-type Slot = Arc<Mutex<Option<((u64, u64), usize, usize)>>>;
+type Slot = Arc<Mutex<Option<((u64, u64), Counts)>>>;
 
 fn cell() -> &'static Mutex<Summary> {
     static C: OnceLock<Mutex<Summary>> = OnceLock::new();
@@ -74,21 +74,18 @@ fn start(world: &mut World, rev: (u64, u64)) {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return };
     let text = ed.doc.render();
     let path = ed.doc.path.clone();
-    // the same count the door search shows as «Дверей без портала»
-    let portals = super::portal::find(world).0.len();
+    // doors the search can close; one it refuses would keep the row forever
+    let portals = super::portal::find(world).0.iter().filter(|f| f.portal.is_ok()).count();
     let facts = super::props::facts(world);
     let doc = &world.resource::<Editor>().doc;
     let still = super::props::changes(doc, &facts, super::props::Kind::Static).len();
     let fade = super::fade::small_count(doc, &facts);
     let slot: Slot = Arc::new(Mutex::new(None));
     *job().lock().unwrap() = Some(slot.clone());
-    with(|s| {
-        s.busy = true;
-        s.counts = Some(Counts { portals, fade, still, ..s.counts.unwrap_or_default() });
-    });
+    with(|s| s.busy = true);
     let spawned = std::thread::Builder::new().name("wfedit-optsummary".into()).spawn(move || {
         let Ok(doc) = Doc::from_text(path, text) else {
-            *slot.lock().unwrap() = Some((rev, 0, 0));
+            *slot.lock().unwrap() = Some((rev, Counts { portals, fade, still, ..Default::default() }));
             return;
         };
         let mut looks: HashMap<String, Look> = HashMap::new();
@@ -107,7 +104,7 @@ fn start(world: &mut World, rev: (u64, u64)) {
         let (sides, decals) = super::hidden::marks_of(&doc);
         let hidden = super::hidden::scan(&super::hidden::brushes_of(&doc), &look, &sides, &decals).found.len();
         let detail = super::detail::candidates(&doc, &look).len();
-        *slot.lock().unwrap() = Some((rev, hidden, detail));
+        *slot.lock().unwrap() = Some((rev, Counts { hidden, detail, portals, fade, still }));
     });
     if spawned.is_err() {
         *job().lock().unwrap() = None;
@@ -118,14 +115,14 @@ fn start(world: &mut World, rev: (u64, u64)) {
 fn drive(world: &mut World) {
     let now = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
     let done = job().lock().unwrap().as_ref().and_then(|s| s.lock().unwrap().take());
-    if let Some((rev, hidden, detail)) = done {
+    if let Some((rev, counts)) = done {
         *job().lock().unwrap() = None;
         with(|s| {
             s.busy = false;
             // a count of a map that has changed since is dropped, the next round counts it again
             if Some(rev) == now {
                 s.rev = Some(rev);
-                s.counts = Some(Counts { hidden, detail, ..s.counts.unwrap_or_default() });
+                s.counts = Some(counts);
             }
         });
     }
@@ -193,7 +190,7 @@ fn rows(c: &Counts) -> Vec<(&'static str, String)> {
         out.push(("detail", format!("Мелкие блоки в стенах: {} — сделать деталью", c.detail)));
     }
     if c.portals > 0 {
-        out.push(("portal", format!("Двери без портала: {} — поставить порталы", c.portals)));
+        out.push(("portal", format!("Двери, где можно поставить портал: {}", c.portals)));
     }
     if c.fade > 0 {
         out.push(("fade", format!("Мелкие модели без дальности: {} — поставить дальность", c.fade)));

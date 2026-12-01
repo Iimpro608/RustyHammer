@@ -229,7 +229,7 @@ try:
     for k, name in enumerate(MODES):
         set_mode(k)
         aim()
-        row = {'mode': name, 'status': light().get('status')}
+        row = {'mode': name, 'status': light().get('status'), 'view': ed.ui().get('view_rect')}
         close_light()
         if k:
             # the bar kept alone stays clear of the middle of the view, where the blocks are
@@ -293,6 +293,11 @@ try:
         close_light()
         select_tool()
         a, b = L.px([480, -900, 0]), L.px([-480, -150, 0])
+        # a wide side panel (large interface) can cover that corner: the frame starts inside the view
+        v = ed.ui().get('view_rect')
+        a = [min(a[0], v[2] - 24), min(a[1], v[3] - 24)]
+        b = [max(b[0], v[0] + 24), max(b[1], v[1] + 24)]
+        print(f'     {name}: view {v}, frame {a} -> {b}', flush=True)
         bar = rects().get('light:bar')
         check(not bar or not (bar[0] <= a[0] <= bar[2] and bar[1] <= a[1] <= bar[3]), f'{name}: the frame starts on the map, not on the light bar: {a} {bar}')
         ed.inp({'move': a}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': b, 'frames': 16}}, {'wait': 3}, {'release': 'left'}, frames=10)

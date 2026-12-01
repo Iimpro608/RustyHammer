@@ -733,6 +733,9 @@ fn sync_tris(world: &mut World) {
     crate::brushes::replace_terrain(world, tris);
 }
 
+/// Counts terrains installed, so a press begun on one map is not finished on the next.
+pub static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Builds the patch list once the map is on screen.
 /// `t` is built with the scene, off the main thread.
 pub fn install(world: &mut World, mut t: Terrain) {
@@ -745,6 +748,7 @@ pub fn install(world: &mut World, mut t: Terrain) {
     }).is_ok() {
         t.links_job = Some((t.rev, std::sync::Mutex::new(rx)));
     }
+    LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     world.insert_resource(t);
     world.insert_resource(TintState::default());
 }

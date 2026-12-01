@@ -397,6 +397,13 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Check `scripts/checks/clip.py [1.0|1.5]`: passes at both. Card → players, undo/redo, players and NPC, click pick, hide (not picked) / show, «Блок» draw, «Сделать видимой», save (only gains), reopen, draft BSP brush contents: one PLAYERCLIP-only brush and one PLAYERCLIP|MONSTERCLIP.
 - Not proven without the game: that players and NPCs really stop at it and bullets pass.
 
+**Breakable** (`func_breakable`, mech key `break`, `ui/mech.rs` `breakable`):
+- The block card's «Механизм» row has «Ломается». What it is made of is guessed from the textures (glass/window → стекло, metal → металл, wood/plank/crate → дерево, concrete/brick/plaster → бетон, stone/rock → камень), with a first strength to match.
+- Card «Ломается»: «Из чего» (стекло, дерево, металл, бетон, камень, плитка потолка = `material` 0, 1, 2, 4, 8, 5), «Прочность» in words (с одного удара 1, от нескольких ударов 40, крепкий 150, очень крепкий 600 = `health`) plus the exact number, one sentence of what happens in the game, «Сделать похожим на стекло» for glass that does not look like glass (`glass/glasswindow007a` on every side, one undo step), «Показать, как разобьётся» (the block flies apart in eight pieces in the view, coloured by material). «Что происходит» has «Когда разбили» (OnBreak) and «Когда ударили» (OnTakeDamage); others can «Разбить» it.
+- `func_breakable_surf` is not offered: it needs exactly one glass face on a four-sided flat block with every other side nodraw, otherwise the compile rejects it or the glass misbehaves; `func_breakable` with «стекло» shatters with glass sound and shards on any block shape.
+- Check `scripts/checks/breakable.py [1.0|1.5]`: passes at both. Card → «Ломается» (stone guessed), undo/redo, «стекло», the glass look, «с одного удара», «Когда разбили» → lamp → «Включить», the break preview frame, save (only gains), reopen, draft BSP has the func_breakable with its brush model, material 0, health 1 and OnBreak → the lamp.
+- Not proven without the game: the sound and pieces, and how many hits each strength takes with GMod weapons.
+
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.

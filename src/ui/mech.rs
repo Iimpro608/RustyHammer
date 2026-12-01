@@ -187,11 +187,12 @@ fn brush_owner(ed: &Editor, v: &crate::brushes::BrushView) -> Option<(u64, Head)
 pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) -> bool {
     let Some((id, h)) = brush_owner(ed, v) else { return false };
     let kind = mech::kind_of(h.class());
-    if !matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Zone) {
+    if !matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Zone | Kind::Breakable) {
         return false;
     }
     match kind {
         Kind::Zone => zone(ui, u, actions, id, &h),
+        Kind::Breakable => breakable(ui, u, actions, id, &h, v),
         _ => brush_mech(ui, u, actions, id, &h, v),
     }
     links(ui, u, actions, ed, id, &h);
@@ -207,7 +208,7 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     let head = brush_owner(ed, v);
     theme::rule(ui);
     theme::section(ui, "Механизм");
-    ui.label(theme::faint("Блоки станут одной вещью, которая двигается в игре."));
+    ui.label(theme::faint("Блоки станут одной вещью, которая в игре двигается или ломается."));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         for m in mech::MECHS {
@@ -424,6 +425,55 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
         }
     }
     preview_button(ui, actions, id);
+}
+
+/// «Ломается»: what it is made of, how hard it is, what the player will see, and a glass look for glass.
+fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, v: &crate::brushes::BrushView) {
+    theme::section(ui, "Ломается");
+    let code = mech::num(h, "material", 1.0) as i32;
+    let health = mech::num(h, "health", 1.0);
+    let mat = mech::break_mat(code);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Из чего"));
+        for m in mech::BREAK_MATS {
+            let tip = format!("Звук и куски, на которые разлетится: {}", m.pieces);
+            if chip(ui, u, &format!("break:mat:{}", m.code), m.word, m.code == code, &tip) && m.code != code {
+                set(actions, id, &[("material", m.code.to_string())]);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Прочность"));
+        for (at, (label, tip, hp)) in mech::STRENGTHS.iter().enumerate() {
+            let on = (health - hp).abs() < 0.5;
+            if chip(ui, u, &format!("break:strength:{at}"), label, on, tip) && !on {
+                set(actions, id, &[("health", fmt_num(*hp as f32))]);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(theme::faint("точнее:"));
+        number(ui, &mut u.mech, actions, id, "health", health, 1.0..=10000.0, "", "Сколько урона выдержит; удар монтировкой — около 25");
+    });
+    let glass_look = v.mats.iter().all(|(m, _)| {
+        let m = m.to_ascii_lowercase();
+        m.contains("glass") || m.contains("window")
+    });
+    if code == 0 && !glass_look {
+        let r = ui.button("Сделать похожим на стекло").on_hover_text("Все стороны получат прозрачное оконное стекло");
+        named(ui, "mech:break:glasslook", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Look { material: mech::GLASS_LOOK.into() }));
+        }
+    }
+    ui.label(theme::faint(format!("В игре: когда наберёт {} урона, разлетится — {}. Что при этом случится — ниже, «Когда разбили».", fmt_num(health as f32), mat.map_or("куски", |m| m.pieces))));
+    let r = ui.button("Показать, как разобьётся").on_hover_text("Проиграть в окне, как он разлетится на куски");
+    theme::mark(ui.ctx(), "mech:preview", r.rect);
+    if r.clicked() {
+        actions.push(Action::Mech(MechReq::Preview { id }));
+    }
 }
 
 fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {

@@ -955,6 +955,10 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
 
 fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    // the game holds the built map while it takes reflections; a new build would race it for the same file
+    if crate::cubemaps::busy() {
+        return Err("Игра сейчас снимает отражения в этой карте. Дождитесь, пока она закроется, и соберите снова.".into());
+    }
     if mode == "area" && area.is_none() {
         return Err("для «Области» нужен кусок карты".into());
     }

@@ -293,8 +293,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         if (!baked) {
             light = fast_light(wp, n, ns, in.position, view_z);
         }
-        // a map without a single world light: the engine sets mat_fullbright 1 (lit.rs header 30)
-        let full = rd(30u) > 0.5;
+        // a map without a single world light: the engine sets mat_fullbright 1 (lit.rs header 30). The flag is
+        // the editor's map; the baked view shows the last build, which may still have had its lights
+        let full = rd(30u) > 0.5 && mode > 1.5;
         if (full) {
             light = vec3<f32>(1.0);
         }

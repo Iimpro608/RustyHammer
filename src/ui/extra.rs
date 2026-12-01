@@ -138,6 +138,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolDecal => u.tool = Tool::Decal,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -875,6 +876,11 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 theme::mark(ui.ctx(), "bar:cut", r.rect);
                 if super::cutout::taken(&r) {
                     out.push(Cmd::ToolCutout);
+                }
+                let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Наклейка…", None, false).on_hover_text("Картинка на стену или пол: знак, надпись, пятно");
+                theme::mark(ui.ctx(), "bar:decal", r.rect);
+                if super::cutout::taken(&r) {
+                    out.push(Cmd::ToolDecal);
                 }
                 let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false).on_hover_text("Материал и текстура выбранных блоков");
                 theme::mark(ui.ctx(), "bar:faces", r.rect);

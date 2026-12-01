@@ -325,3 +325,30 @@ mounts another game's VPK expects players to have that game). Not done from the 
 global flag, tests do not overlap), refusing builds while reflections run (the map rebuilt during the run is
 detected and not overwritten instead), kv-parser for VMT shiny/patch detection, `content::refs` over brush things'
 sounds and the sky, wider check coverage. From now on checks run at UI scale 1.0 only (owner's rule, 2026-12-01).
+
+5. «Наклейка» (2026-12-01). One tool, `info_overlay` underneath (sized and turned, unlike `infodecal`).
+   - Ways in: the bar over a picked block («Наклейка…»), the «Строить» group's tile, the command search.
+   - The card lists the decal and overlay pictures of the game and the mounted content (`materials/decals/`,
+     `materials/overlays/`) with previews and a search. A press on a wall, floor or terrain lays the picked one there;
+     a drag while pressed sets its size (the picture's proportions kept); a click alone gives the natural size
+     (texture pixels × `$decalscale`, a half when unset). The knob above the chosen picture turns it (15° steps, Ctrl
+     free); the card has width, height and turn; a picture clicked on the card while one is chosen changes it.
+     Each is one undo step. It is drawn on the surface at once, cut to the faces under it as the game cuts it, and on
+     terrain it follows the ground.
+   - Bound to the faces under it by side id (world and func_detail blocks; doors and lifts do not hold one). After
+     every edit the pictures it touched are bound again in the same undo step: an opening, a clip or a rebuild gives
+     the faces round it; a face pushed or a block moved along its normal takes the picture with it; a copy elsewhere
+     leaves it alone. A picture whose faces are all gone is in «Проблемы» (`lost_decal`, «прикрепить заново»), and the
+     card says so with the same button: it lays the picture on the surface just in front of or behind it, size and
+     turn kept.
+   - `newmap_decal.py` at 1.0: real clicks and drags for the bar, the picker, laying, turning, the width field and
+     «Прикрепить заново»; the opening, the push, the copy and the delete go through the control port. Asserts: one
+     undo step each; the face ids (one face, then the four pieces round the opening, back with Ctrl+Z, again with
+     Ctrl+Y); the ground picture bound to two terrain faces (read from the saved VMF); the lost one listed and
+     re-laid 4 units back with its turn; save → close → reopen keeps both; the draft build has both in the BSP's
+     overlay lump with the material and 1 and 2 faces.
+   - Not covered: the game was not started, so how the picture faces in the game (not mirrored, top up) follows
+     Hammer's rule (V = N × U, top towards +V) and is not seen; `$decalscale` sizes are not compared with the game;
+     a block moved sideways leaves the picture where it was (bound to whatever is still under it); pictures of maps
+     made elsewhere with non-rectangular corners are drawn by their bounding rectangle.
+   Also in this round: a build is refused while the game takes reflections (`plainbuild::start`).

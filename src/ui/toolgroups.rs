@@ -140,6 +140,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Клин", "Тяните от низа к верху — наклонный клин: пандус, откос", false, "ramp"),
     tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", false, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
+    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolFaces, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; тяните — размер", true, false),
     t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по сетке, чтобы создать выбранную форму", false, false),
     t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного блока; Alt — вверх и вниз", false, false),
     t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного блока — он распадётся на два", false, false),

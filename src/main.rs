@@ -26,6 +26,7 @@ mod lessons;
 mod catalog;
 mod content;
 mod kit;
+mod carry;
 mod cmds;
 mod control;
 mod crashcopy;

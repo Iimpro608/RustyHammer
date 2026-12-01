@@ -1003,6 +1003,17 @@ pub fn retarget(conn: &str, names: &HashMap<String, String>, nl: &str, sep: char
     if hit { outputs::splice(conn, &rows, nl, sep) } else { conn.to_string() }
 }
 
+/// Keys naming another thing (parent, target…) of a copy, aimed at the copies made with it.
+pub fn retarget_keys(kv: &mut [(String, String)], names: &HashMap<String, String>) {
+    for (k, v) in kv.iter_mut() {
+        if NAME_REFS.iter().any(|r| k.eq_ignore_ascii_case(r)) {
+            if let Some(n) = names.get(&v.to_ascii_lowercase()) {
+                *v = n.clone();
+            }
+        }
+    }
+}
+
 /// The entity the selection is: one point entity, or brushes all of one brush entity.
 pub fn selected_entity(world: &World) -> Option<u64> {
     let sel = world.resource::<crate::editor::Selection>();

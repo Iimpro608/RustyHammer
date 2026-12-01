@@ -1444,7 +1444,11 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
 
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let mut action = p.action.clone();
-    if let Some(r) = brush_route(world, &action) {
+    if let Some(mut r) = brush_route(world, &action) {
+        // Delete pressed in the editor asks before taking what is inside; the control port deletes at once
+        if r.op == "delete" && p.reply.is_none() {
+            r.ask = Some(true);
+        }
         action = Action::Brush(r);
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {

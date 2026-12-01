@@ -400,6 +400,9 @@ struct Bound {
 
 /// Re-binds pictures a new undo step moved or whose faces it rebuilt, and writes the new side ids into that step.
 fn keep_bound(world: &mut World) {
+    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
+        return;
+    }
     let (Some(h), Some(ed)) = (world.get_resource::<History>(), world.get_resource::<Editor>()) else { return };
     let (branch, epoch) = (h.branch, ed.doc.epoch);
     let mut st = world.resource_mut::<Bound>();
@@ -724,6 +727,10 @@ fn clipped_mesh(q: &Quad, faces: &[Vec<V3>]) -> Acc {
 }
 
 fn draw_meshes(world: &mut World) {
+    // every dab of a sculpt stroke is a map change: the pictures are laid again once it ends
+    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
+        return;
+    }
     let (Some(ed), Some(view)) = (world.get_resource::<Editor>(), world.get_resource::<ViewState>()) else { return };
     // which things are hidden, not only how many: hiding one picture and showing another keeps the count
     let shown = view.hidden.iter().fold(view.hidden.len() as u64, |h, id| h ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17));

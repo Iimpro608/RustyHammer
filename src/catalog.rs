@@ -817,6 +817,10 @@ impl Catalog {
         }
         // a model on the map that the catalogue does not list still gets its noun from the words of its path
         let noun = self.tags.get(path).map(|a| a.noun.clone()).filter(|n| !n.is_empty()).or_else(|| tagger::noun_of(path).map(|(n, _)| n.to_string()));
+        // a model of one's own pack: its file name says more to its owner than «Вещь»
+        let noun = noun.or_else(|| {
+            self.item(path).filter(|i| i.pack.starts_with(LIB_PACK)).map(|_| path.rsplit('/').next().unwrap_or(path).trim_end_matches(".mdl").replace(['_', '-'], " "))
+        });
         let tags = self.tags_of(path);
         let kind = tags.iter().find(|t| t.starts_with("kind_")).map(String::as_str).or_else(|| self.item(path).map(|i| kind_of_code(&i.cat)));
         let noun = noun.unwrap_or_else(|| kind_noun(kind.unwrap_or("")).to_string());

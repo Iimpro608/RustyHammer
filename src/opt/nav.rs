@@ -38,6 +38,7 @@ pub struct Done {
 struct Run {
     line: String,
     pid: Option<u32>,
+    stopped: bool,
     result: Option<Result<Done, String>>,
 }
 
@@ -48,6 +49,8 @@ pub struct Nav {
     pub result: Option<Result<Done, String>>,
     /// Typed into the setting field, not saved yet.
     pub path_edit: Option<String>,
+    /// The map the result belongs to.
+    epoch: u64,
 }
 
 fn cell() -> &'static Mutex<Nav> {
@@ -113,12 +116,12 @@ fn start(world: &mut World) -> Result<(), String> {
     let seed_path = reports.join("seeds.json");
     std::fs::write(&seed_path, seeds(world).to_string()).map_err(|e| e.to_string())?;
     let mut c = Command::new(&exe);
-    c.arg("build").arg("--bsp").arg(&bsp).arg("--seeds").arg(&seed_path).arg("--out").arg(&nav).arg("--reports").arg(&reports).arg("--workers").arg(WORKERS.to_string());
+    c.arg("build").arg("--bsp").arg(readable(&bsp)?).arg("--seeds").arg(&seed_path).arg("--out").arg(&nav).arg("--reports").arg(&reports).arg("--workers").arg(WORKERS.to_string());
     c.current_dir(&reports).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     quiet(&mut c);
     let mut child = c.spawn().map_err(|e| format!("NavGen не запустился: {e}"))?;
     let pid = child.id();
-    let run = Arc::new(Mutex::new(Run { line: "запускаю…".into(), pid: Some(child.id()), result: None }));
+    let run = Arc::new(Mutex::new(Run { line: "запускаю…".into(), pid: Some(child.id()), stopped: false, result: None }));
     *job().lock().unwrap() = Some(run.clone());
     with(|n| {
         n.running = Some((Instant::now(), bsp.clone()));
@@ -148,7 +151,9 @@ fn start(world: &mut World) -> Result<(), String> {
             }
             let status = child.wait();
             let errs = errs.join().unwrap_or_default();
+            let stopped = run.lock().unwrap().stopped;
             let r = match (status, counts) {
+                _ if stopped => Err("Остановлено — навигация не записана.".into()),
                 (Ok(s), Some((areas, links, ladders))) if s.success() && fresh(&nav, was) => Ok(Done { areas, links, ladders, nav, sec: t.elapsed().as_secs_f64() }),
                 (Ok(s), _) if s.success() => Err("NavGen закончил, но файл навигации не записал.".into()),
                 (Ok(s), _) => Err(format!("NavGen закончил с ошибкой (код {}): {}", s.code().unwrap_or(-1), errs.last().cloned().unwrap_or(last))),
@@ -169,12 +174,25 @@ fn start(world: &mut World) -> Result<(), String> {
 
 /// The newest build the editor made of this map, or a .bsp of the same name beside the map file. The light
 /// preview override is left out: it may point at a build of another map.
+/// A build of only part of the map (the area build) is never taken.
 fn built(world: &World) -> Option<PathBuf> {
-    let mut cands = vec![super::bsp_path(world)];
-    if crate::app::is_plain(world) {
-        cands.push(world.resource::<Editor>().doc.path.with_extension("bsp"));
-    }
+    let cands = if crate::app::is_plain(world) {
+        vec![super::bsp_path(world), world.resource::<Editor>().doc.path.with_extension("bsp")]
+    } else {
+        let out = crate::limits::out_dir(&world.resource::<crate::AppPaths>().0);
+        let name = format!("{}.bsp", crate::limits::TEST_NAME);
+        vec![out.join(&name), out.join("final").join(&name)]
+    };
     cands.into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max_by_key(|x| x.0).map(|x| x.1)
+}
+
+/// What NavGen reads: the packed copy of a full build has compressed parts it cannot read, so it reads the same
+/// build as the compilers left it.
+fn readable(bsp: &Path) -> Result<PathBuf, String> {
+    if bsp.parent().is_some_and(|d| d.ends_with("final")) {
+        return super::same_build_raw(bsp).ok_or_else(|| "Последняя сборка упакована, NavGen её не читает. Соберите карту ещё раз.".into());
+    }
+    Ok(bsp.to_path_buf())
 }
 
 /// The .nav was written by this run: a nav file, newer than whatever lay there before.
@@ -201,7 +219,16 @@ fn kill(pid: u32) {
 }
 
 fn stop() -> Result<(), String> {
-    let pid = job().lock().unwrap().as_ref().and_then(|r| r.lock().unwrap().pid).ok_or("навигация не собирается")?;
+    let pid = job()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|r| {
+            let mut r = r.lock().unwrap();
+            r.stopped = true;
+            r.pid
+        })
+        .ok_or("навигация не собирается")?;
     kill(pid);
     Ok(())
 }
@@ -267,7 +294,26 @@ pub fn op(world: &mut World, op: &str, path: Option<String>) -> Result<Value, St
 }
 
 pub fn add(app: &mut App) {
-    app.add_systems(Update, drive);
+    app.add_systems(Update, (drive, forget_other_map)).add_systems(Last, stop_on_exit);
+}
+
+/// Another map's result is not this map's.
+fn forget_other_map(ed: Option<Res<Editor>>) {
+    let Some(ed) = ed else { return };
+    with(|n| {
+        if n.epoch != ed.doc.epoch && n.running.is_none() {
+            n.epoch = ed.doc.epoch;
+            n.result = None;
+            n.line.clear();
+        }
+    });
+}
+
+/// NavGen is not left working after the editor closes.
+fn stop_on_exit(exit: Option<Res<Messages<bevy::app::AppExit>>>) {
+    if exit.is_some_and(|m| !m.is_empty()) {
+        let _ = stop();
+    }
 }
 
 pub fn panel(ui: &mut egui::Ui, st: &crate::settings::Settings, ready_ui: bool, actions: &mut Actions) {
@@ -277,11 +323,15 @@ pub fn panel(ui: &mut egui::Ui, st: &crate::settings::Settings, ready_ui: bool, 
     let exe = exe_of(st);
     let mut n = cell().lock().unwrap();
     ui.label(egui::RichText::new("Навигация для ботов").strong());
-    ui.label(theme::faint("Боты и NPC ходят по карте навигации (.nav). Её строит программа NavGen по собранной карте и кладёт рядом с ней — там игра её и найдёт."));
+    ui.label(theme::faint("Боты и NPC ходят по карте навигации (.nav). Её строит программа NavGen по собранной карте и кладёт рядом с ней; игра берёт её из папки maps рядом с картой."));
     let running = n.running.is_some();
     let b = ui.add_enabled(ready_ui && !running, egui::Button::new("Собрать навигацию").min_size(egui::vec2(ui.available_width(), 28.0))).on_hover_text("По последней сборке карты. На большой карте — несколько минут.");
     theme::mark(ui.ctx(), "opt:nav:build", b.rect);
     if b.clicked() {
+        // a path typed but not confirmed yet is the one to use
+        if let Some(p) = n.path_edit.take() {
+            send(actions, "nav_path", Some(p));
+        }
         send(actions, "nav_build", None);
     }
     if let Some((t, _)) = &n.running {

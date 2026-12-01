@@ -70,7 +70,7 @@ fn is_prop(class: &str) -> bool {
 }
 
 fn key(m: &str) -> String {
-    m.to_ascii_lowercase().replace('\\', "/")
+    crate::vfs::normalize(m)
 }
 
 /// The metres a group of copies gets by default: the distance for the biggest of them, or the longest one.
@@ -84,8 +84,8 @@ fn default_metres(sizes: &[f32]) -> u32 {
 fn small_end(e: &crate::doc::Ent, f: &Facts) -> Option<f32> {
     // a named or parented prop may be a moving part the map's logic drives
     let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
-    let had = e.get("fademaxdist").and_then(|v| v.trim().parse::<f32>().ok()).is_some_and(|v| v > 0.0);
-    if had || !f.ok || busy("targetname") || busy("parentname") {
+    let set = |k: &str| e.get(k).and_then(|v| v.trim().parse::<f32>().ok()).is_some_and(|v| v != 0.0);
+    if set("fademaxdist") || set("fademindist") || set("screenspacefade") || !f.ok || busy("targetname") || busy("parentname") {
         return None;
     }
     props::fade_for(f.size * editor::ent_scale(e)).map(|(_, b)| b as f32)
@@ -96,7 +96,7 @@ pub fn small_count(doc: &crate::doc::Doc, facts: &HashMap<String, Facts>) -> usi
     doc.points()
         .filter(|(_, e)| is_prop(e.class()))
         .filter(|(_, e)| {
-            let Some(m) = e.get("model").filter(|m| m.ends_with(".mdl")).map(key) else { return false };
+            let Some(m) = e.get("model").filter(|m| m.to_ascii_lowercase().ends_with(".mdl")).map(key) else { return false };
             small_end(e, &facts.get(&m).copied().unwrap_or_default()).is_some()
         })
         .count()
@@ -120,7 +120,7 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
         if !is_prop(e.class()) {
             continue;
         }
-        let Some(m) = e.get("model").filter(|m| m.ends_with(".mdl")).map(key) else { continue };
+        let Some(m) = e.get("model").filter(|m| m.to_ascii_lowercase().ends_with(".mdl")).map(key) else { continue };
         let f = facts.get(&m).copied().unwrap_or_default();
         let size = f.size * editor::ent_scale(e);
         let had = e.get("fademaxdist").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
@@ -190,6 +190,10 @@ fn apply(world: &mut World) -> Result<usize, String> {
             let end = c.end.round();
             e.set("fademindist", format!("{}", (end * START).round()));
             e.set("fademaxdist", format!("{end}"));
+            // in screen space the same numbers would mean pixels and hide the model close up
+            if e.get("screenspacefade").is_some_and(|v| v.trim() != "0") {
+                e.set("screenspacefade", "0");
+            }
             out.push((c.id, Some(e)));
         }
         out

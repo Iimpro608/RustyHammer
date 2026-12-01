@@ -148,6 +148,8 @@ fn clip(poly: &[V3], n: V3, d: f64, keep_below: bool) -> Vec<V3> {
 
 struct Cover {
     planes: Vec<(V3, f64)>,
+    /// Per plane: the side is nodraw, so the game shows what is inside the block through it.
+    open: Vec<bool>,
     lo: V3,
     hi: V3,
     world: bool,
@@ -168,6 +170,11 @@ fn minus(poly: &[V3], fn_: V3, c: &Cover) -> Option<(Vec<Vec<V3>>, bool)> {
             }
             touching = true;
         }
+    }
+    // a nodraw side other than the one lying on the face lets the player look into the block and see the face
+    let mating = |n: V3, d: f64| dot(n, fn_) < -(1.0 - 1e-6) && (dot(n, p0) - d).abs() < EPS;
+    if c.planes.iter().zip(&c.open).any(|((n, d), o)| *o && !mating(*n, *d)) {
+        return None;
     }
     let mut out = Vec::new();
     let mut inside = poly.to_vec();
@@ -264,7 +271,8 @@ pub fn scan(brushes: &[BrushIn], look: &dyn Fn(&str) -> Look, overlay_sides: &Ha
         let looks: Vec<Look> = kvs.iter().map(|kv| look(&key_of(kv, "material").unwrap_or_default().to_ascii_lowercase())).collect();
         if looks.iter().all(|l| *l != Look::Other) && looks.iter().any(|l| *l == Look::Solid) {
             let (lo, hi) = bounds(faces.iter().flat_map(|f| f.verts.iter().copied()));
-            covers.push(Cover { planes: planes.iter().flatten().map(|p| (p.n, p.d)).collect(), lo, hi, world: b.kind == Kind::World, id: b.id });
+            let sides = || planes.iter().zip(&looks).filter_map(|(p, l)| p.as_ref().map(|p| (p, l)));
+            covers.push(Cover { planes: sides().map(|(p, _)| (p.n, p.d)).collect(), open: sides().map(|(_, l)| *l == Look::Nodraw).collect(), lo, hi, world: b.kind == Kind::World, id: b.id });
         }
         parsed.push(B { id: b.id, detail: b.kind == Kind::Detail, faces, kvs });
     }
@@ -400,7 +408,7 @@ pub fn look_of(vfs: &crate::vfs::Vfs, name: &str) -> Look {
         return Look::Other;
     }
     let d = crate::material::resolve(vfs, &n);
-    if !d.found || d.parse_failed || d.translucent || d.additive || d.alphatest.is_some() || d.shader.contains("water") || d.shader == "sky" {
+    if !d.found || d.parse_failed || d.translucent || d.additive || d.alphatest.is_some() || d.shader.contains("water") || d.shader.contains("refract") || d.shader.contains("modulate") || d.shader == "sky" {
         return Look::Other;
     }
     if COMPILE_KEYS.iter().any(|k| crate::material::param(vfs, &n, k).is_some_and(|v| v.trim() != "0")) {

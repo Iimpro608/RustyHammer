@@ -19,11 +19,9 @@ use crate::app::Session;
 use crate::ui::{UiState, theme};
 
 const BUILT_IN: &[&str] = &[
-    include_str!("../assets/lessons/house.json"),
-    include_str!("../assets/lessons/castle.json"),
-    include_str!("../assets/lessons/nature.json"),
-    include_str!("../assets/lessons/blocks.json"),
-    include_str!("../assets/lessons/door.json"),
+    include_str!("../assets/lessons/look.json"),
+    include_str!("../assets/lessons/place.json"),
+    include_str!("../assets/lessons/build.json"),
 ];
 
 #[derive(Deserialize, Clone, Debug)]
@@ -39,8 +37,23 @@ pub struct Lesson {
     pub picture: String,
     #[serde(default)]
     pub map: MapSpec,
+    /// Control-port requests run once on the fresh practice map, before the first step.
+    #[serde(default)]
+    pub setup: Vec<Value>,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// What the end card says was learned, one short line each.
+    #[serde(default)]
+    pub learned: Vec<String>,
+    /// The lesson the end card offers next.
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Tool ids whose «Справочник» cards the end card links to, and which link back here.
+    #[serde(default)]
+    pub guide: Vec<String>,
+    /// Tool rows that offer this lesson the first time they are taken.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -64,6 +77,15 @@ pub struct Step {
     /// Control-port requests that do the step for the user.
     #[serde(default)]
     pub show: Vec<Value>,
+    /// The step is left out when no tool row has this id (a tool another build may not have yet).
+    #[serde(default)]
+    pub needs: Option<String>,
+}
+
+impl Step {
+    pub fn available(&self) -> bool {
+        self.needs.as_deref().is_none_or(|id| crate::ui::toolgroups::TOOLS.iter().any(|t| t.id == id))
+    }
 }
 
 /// All given parts must hold.
@@ -123,6 +145,32 @@ pub struct Done {
     /// A stair counts only when its top end is at a door and its top step at the door's sill.
     #[serde(default)]
     pub to_door: bool,
+    /// The view turned at least this many degrees since the step began.
+    #[serde(default)]
+    pub turn: Option<f32>,
+    /// The view flew at least this many units since the step began.
+    #[serde(default)]
+    pub fly: Option<f32>,
+    /// The view is within `within` units of a thing whose model contains this.
+    #[serde(default)]
+    pub near: Option<String>,
+    #[serde(default)]
+    pub within: Option<f32>,
+    /// A thing whose model contains this is selected.
+    #[serde(default)]
+    pub picked: Option<String>,
+    /// A thing (of `model`, when given) stands at least this far from where it stood when the step began.
+    #[serde(default)]
+    pub moved: Option<f64>,
+    /// The work mode, by its code (models, blocks, ground…).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// At least this many faces picked with «Грани».
+    #[serde(default)]
+    pub faces: Option<u64>,
+    /// The step only tells something: «Понятно» on the card moves on.
+    #[serde(default)]
+    pub ack: bool,
     #[serde(default = "one")]
     pub n: usize,
 }
@@ -227,6 +275,41 @@ pub struct Progress {
     pub step: usize,
     pub map: Option<PathBuf>,
     pub finished: bool,
+    /// The lesson's own things are on `map` already.
+    #[serde(default)]
+    pub ready: bool,
+}
+
+/// What the view and the things were like when the step began: `turn`, `fly` and `moved` count from it.
+struct Snap {
+    at: (usize, usize),
+    pos: Vec3,
+    ang: [f32; 2],
+    turned: f32,
+    flown: f32,
+    origins: std::collections::HashMap<u64, [f64; 3]>,
+}
+
+/// The view camera: where it is (Source) and its pitch and yaw in degrees.
+fn view_cam(world: &mut World) -> Option<(Vec3, [f32; 2], Vec3)> {
+    let mut q = world.query_filtered::<&Transform, (With<crate::MainCam>, Without<crate::actions::ShotCam>)>();
+    let tf = *q.iter(world).next()?;
+    let v = crate::actions::camera_json(&tf, world.resource::<crate::CamCtl>());
+    let ang = v.get("ang").and_then(|a| serde_json::from_value::<[f32; 2]>(a.clone()).ok())?;
+    let p = tf.translation;
+    let f = tf.forward().as_vec3();
+    Some((Vec3::new(p.x, -p.z, p.y), ang, Vec3::new(f.x, -f.z, f.y)))
+}
+
+fn origins(world: &World) -> std::collections::HashMap<u64, [f64; 3]> {
+    world.get_resource::<crate::editor::Editor>().map_or_else(Default::default, |ed| ed.doc.points().filter_map(|(id, e)| e.vec3("origin").map(|o| (id, [o[0] as f64, o[1] as f64, o[2] as f64]))).collect())
+}
+
+fn model_has(e: &crate::doc::Ent, pat: &str) -> bool {
+    e.get("model").is_some_and(|x| {
+        let x = x.to_lowercase();
+        pat.split('|').any(|w| x.contains(&w.to_lowercase()))
+    })
 }
 
 #[derive(Resource, Default)]
@@ -251,6 +334,13 @@ pub struct Lessons {
     moved: [f64; 3],
     /// The step the work mode was last switched for: once per step, so a user who leaves the mode keeps it.
     mode_for: Option<(usize, usize)>,
+    snap: Option<Snap>,
+    /// The lesson just finished: its end card is up.
+    pub ended: Option<usize>,
+    /// The lesson offered for the tool in hand, and that tool's row.
+    offer: Option<(usize, String)>,
+    /// The map open now: a lesson picked up again on it goes on without opening it anew.
+    open_map: Option<PathBuf>,
 }
 
 /// Per patch: vertex heights and blend alphas.
@@ -261,7 +351,7 @@ fn ground_now(world: &World) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
 impl Lessons {
     /// A lesson is on screen or about to start.
     pub fn active(&self) -> bool {
-        self.run.is_some() || self.pending.is_some() || self.picker
+        self.run.is_some() || self.pending.is_some() || self.picker || self.ended.is_some()
     }
 }
 
@@ -274,6 +364,8 @@ pub struct Run {
     pub said: Option<Option<String>>,
     /// What the step asks for is there, but not where it belongs (hanging above the ground).
     pub wrong: Option<&'static str>,
+    /// «Понятно» was pressed on a step that only tells something.
+    pub ack: bool,
 }
 
 pub fn load() -> Lessons {
@@ -386,20 +478,62 @@ fn holds(world: &mut World, d: &Done) -> bool {
             }
         }
     }
-    if d.model.is_some() || d.class.is_some() {
+    if d.model.is_some() || d.class.is_some() || d.moved.is_some() {
         let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return false };
         let hits: Vec<[f64; 3]> = ed
             .doc
             .points()
             .filter(|(_, e)| d.class.as_ref().is_none_or(|c| e.class().eq_ignore_ascii_case(c)))
-            .filter(|(_, e)| d.model.as_ref().is_none_or(|m| e.get("model").is_some_and(|x| { let x = x.to_lowercase(); m.split('|').any(|w| x.contains(&w.to_lowercase())) })))
-            .filter_map(|(_, e)| e.vec3("origin").map(|o| [o[0] as f64, o[1] as f64, o[2] as f64]))
+            .filter(|(_, e)| d.model.as_ref().is_none_or(|m| model_has(e, m)))
+            .filter_map(|(id, e)| e.vec3("origin").map(|o| (id, [o[0] as f64, o[1] as f64, o[2] as f64])))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|(id, o)| {
+                // `moved`: only what went at least that far from where the step found it counts
+                d.moved.is_none_or(|far| world.resource::<Lessons>().snap.as_ref().and_then(|s| s.origins.get(id)).is_some_and(|o0| (o[0] - o0[0]).hypot(o[1] - o0[1]).hypot(o[2] - o0[2]) >= far))
+            })
+            .map(|(_, o)| o)
             .collect();
         // a model's origin is at or a little under its foot: well above the ground it is hanging
         let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).count();
         if c < n {
             return false;
         }
+    }
+    if d.turn.is_some() || d.fly.is_some() {
+        let Some(s) = world.resource::<Lessons>().snap.as_ref() else { return false };
+        if d.turn.is_some_and(|t| s.turned < t) || d.fly.is_some_and(|f| s.flown < f) {
+            return false;
+        }
+    }
+    if let Some(m) = &d.picked {
+        let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return false };
+        let sel = &world.resource::<crate::editor::Selection>().ids;
+        if !ed.doc.points().any(|(id, e)| sel.contains(&id) && model_has(e, m)) {
+            return false;
+        }
+    }
+    if let Some(m) = &d.near {
+        let within = d.within.unwrap_or(600.0) as f64;
+        let Some((cam, _, _)) = view_cam(world) else { return false };
+        let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return false };
+        let close = ed.doc.points().filter(|(_, e)| model_has(e, m)).filter_map(|(_, e)| e.vec3("origin")).any(|o| (cam.x as f64 - o[0] as f64).hypot(cam.y as f64 - o[1] as f64).hypot(cam.z as f64 - o[2] as f64) <= within);
+        if !close {
+            return false;
+        }
+    }
+    if let Some(m) = &d.mode {
+        if crate::modes::current(world).def().code != m.as_str() {
+            return false;
+        }
+    }
+    if let Some(f) = d.faces {
+        if crate::faces::info(world).get("selected").and_then(|x| x.as_u64()).unwrap_or(0) < f {
+            return false;
+        }
+    }
+    if d.ack && !world.resource::<Lessons>().run.as_ref().is_some_and(|r| r.ack) {
+        return false;
     }
     if let Some(w) = &d.weather {
         let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return false };
@@ -553,6 +687,16 @@ fn drive_stroke(world: &mut World) {
 /// A lesson file cannot know the ids the map will give its walls, so an opening is asked for by a point
 /// `near` the wall: the nearest built wall takes it, at the foot of that point along the wall.
 fn resolve(world: &mut World, mut v: Value) -> Value {
+    if v.get("cmd").and_then(|c| c.as_str()) == Some("select") {
+        if let Some(m) = v.get("model").and_then(|m| m.as_str()).map(str::to_string) {
+            let ids: Vec<u64> = world.get_resource::<crate::editor::Editor>().map_or_else(Vec::new, |ed| ed.doc.points().filter(|(_, e)| model_has(e, &m)).map(|(id, _)| id).collect());
+            if let Some(o) = v.as_object_mut() {
+                o.remove("model");
+                o.insert("ids".into(), serde_json::json!(ids));
+            }
+        }
+        return v;
+    }
     // a foliage stroke names the card's set (`preset`), so it plants what the beginner sees on that tile
     if v.get("cmd").and_then(|c| c.as_str()) == Some("foliage") {
         if let Some(key) = v.get("preset").and_then(|k| k.as_str()).map(str::to_string) {
@@ -683,32 +827,87 @@ fn follow_mode(world: &mut World, at: (usize, usize), d: &Done) {
     world.resource_mut::<UiState>().mode_req = Some(home.unwrap_or(Mode::All));
 }
 
-/// Starts a pending lesson once its map is open, and moves a running one on when its step is done.
-pub fn check(world: &mut World) {
-    drive_stroke(world);
-    if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
-        for v in reqs {
-            if v.get("cmd").and_then(|c| c.as_str()) == Some("stroke") {
+/// Requests of «Показать» and of a lesson's setup. Besides the control port's own there are three that only
+/// lessons use: `look` (`by` [pitch, yaw] degrees, `fly` units ahead, `focus` — what F does), `mode` (the
+/// work mode by code) and `select` by `model` (every thing whose model contains it).
+fn run_requests(world: &mut World, reqs: Vec<Value>) {
+    for v in reqs {
+        match v.get("cmd").and_then(|c| c.as_str()) {
+            Some("stroke") => {
                 begin_stroke(world, v);
                 continue;
             }
-            let v = resolve(world, v);
-            match serde_json::from_value::<Action>(v) {
-                Ok(a) => world.resource_mut::<Actions>().push(a),
-                Err(e) => crate::wlog!("урок: шаг не показать: {e}"),
+            Some("look") => {
+                if v.get("focus").and_then(|f| f.as_bool()) == Some(true) {
+                    world.resource_mut::<UiState>().extra.cmds.push(crate::cmds::Cmd::Focus);
+                    continue;
+                }
+                let Some((pos, ang, dir)) = view_cam(world) else { continue };
+                let by = v.get("by").and_then(|b| serde_json::from_value::<[f32; 2]>(b.clone()).ok()).unwrap_or([0.0, 0.0]);
+                let fly = v.get("fly").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32;
+                let to = pos + dir * fly;
+                world.resource_mut::<Actions>().push(Action::Camera { pos: Some(to.to_array()), ang: Some([(ang[0] + by[0]).clamp(-89.0, 89.0), ang[1] + by[1]]) });
+                continue;
             }
+            Some("mode") => {
+                let code = v.get("mode").and_then(|m| m.as_str()).unwrap_or("all");
+                if let Some(m) = crate::modes::MODES.iter().find(|m| m.code == code) {
+                    world.resource_mut::<UiState>().mode_req = Some(m.mode);
+                }
+                continue;
+            }
+            _ => {}
         }
+        let v = resolve(world, v);
+        match serde_json::from_value::<Action>(v) {
+            Ok(a) => world.resource_mut::<Actions>().push(a),
+            Err(e) => crate::wlog!("урок: шаг не показать: {e}"),
+        }
+    }
+}
+
+/// The step's starting point for `turn`, `fly` and `moved`, taken when it begins; the most turned and flown since.
+fn track(world: &mut World, at: (usize, usize)) {
+    let Some((pos, ang, _)) = view_cam(world) else { return };
+    let fresh = world.resource::<Lessons>().snap.as_ref().is_none_or(|s| s.at != at);
+    if fresh {
+        let origins = origins(world);
+        world.resource_mut::<Lessons>().snap = Some(Snap { at, pos, ang, turned: 0.0, flown: 0.0, origins });
+        return;
+    }
+    let mut l = world.resource_mut::<Lessons>();
+    let Some(s) = l.snap.as_mut() else { return };
+    let dyaw = (ang[1] - s.ang[1] + 540.0).rem_euclid(360.0) - 180.0;
+    s.turned = s.turned.max(dyaw.abs().hypot(ang[0] - s.ang[0]));
+    s.flown = s.flown.max(pos.distance(s.pos));
+}
+
+/// Starts a pending lesson once its map is open, and moves a running one on when its step is done.
+pub fn check(world: &mut World) {
+    let here = (crate::app::has_map(world) && !world.resource::<Session>().start).then(|| world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone())).flatten();
+    world.resource_mut::<Lessons>().open_map = here;
+    drive_stroke(world);
+    if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
+        run_requests(world, reqs);
     }
     let open = crate::app::has_map(world) && !world.resource::<Session>().start;
     let pending = world.resource::<Lessons>().pending.clone();
     if let Some(id) = pending {
-        if open && world.get_resource::<crate::editor::Editor>().is_some() {
+        let loaded = world.get_resource::<crate::Loaded>().is_some_and(|x| x.done);
+        if open && loaded && world.get_resource::<crate::editor::Editor>().is_some() {
             let mut l = world.resource_mut::<Lessons>();
             l.pending = None;
+            l.ended = None;
             if let Some(i) = l.list.iter().position(|x| x.id == id) {
+                let setup = l.list[i].setup.clone();
                 let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
-                let step = world.resource::<crate::settings::Settings>().lessons.get(&id).filter(|p| p.map == map && !p.finished).map_or(0, |p| p.step);
-                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None });
+                let was = world.resource::<crate::settings::Settings>().lessons.get(&id).filter(|p| p.map == map).cloned();
+                let step = was.as_ref().filter(|p| !p.finished).map_or(0, |p| p.step);
+                // the lesson's own things go on its map once; a lesson picked up again finds them there
+                if !was.is_some_and(|p| p.ready) {
+                    run_requests(world, setup);
+                }
+                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false });
                 save_progress(world);
             }
         }
@@ -723,7 +922,14 @@ pub fn check(world: &mut World) {
         finish(world);
         return;
     };
+    if !step.available() {
+        if let Some(r) = world.resource_mut::<Lessons>().run.as_mut() {
+            r.step += 1;
+        }
+        return;
+    }
     follow_mode(world, (li, si), &step.done);
+    track(world, (li, si));
     if (step.done.rise.is_some() || step.done.dig.is_some() || step.done.painted) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z, _)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
         let (z, a) = ground_now(world);
         world.resource_mut::<Lessons>().ground0 = Some(((li, si), z, a));
@@ -772,6 +978,7 @@ pub fn check(world: &mut World) {
             r.step += 1;
             r.held = None;
             r.said = None;
+            r.ack = false;
             save_progress(world);
         }
         _ => {}
@@ -786,10 +993,11 @@ fn finish(world: &mut World) {
     if let Some(id) = id {
         let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
         let mut s = world.resource_mut::<crate::settings::Settings>();
-        s.lessons.insert(id, Progress { step: 0, map, finished: true });
+        s.lessons.insert(id, Progress { step: 0, map, finished: true, ready: true });
         let _ = s.save();
     }
-    world.resource_mut::<Lessons>().run = None;
+    let mut l = world.resource_mut::<Lessons>();
+    l.ended = l.run.take().map(|r| r.lesson);
 }
 
 fn save_progress(world: &mut World) {
@@ -801,7 +1009,7 @@ fn save_progress(world: &mut World) {
     };
     let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
     let mut s = world.resource_mut::<crate::settings::Settings>();
-    s.lessons.insert(id, Progress { step, map, finished: false });
+    s.lessons.insert(id, Progress { step, map, finished: false, ready: true });
     let _ = s.save();
 }
 
@@ -809,12 +1017,17 @@ fn save_progress(world: &mut World) {
 pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, actions: &mut Actions) {
     let Some(x) = l.list.get(i) else { return };
     l.picker = false;
+    l.ended = None;
+    l.offer = None;
     l.pending = Some(x.id.clone());
     // the empty map that is open already is the lesson's map
     if std::mem::take(&mut l.here) {
         return;
     }
     if let Some(p) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0) {
+        if p.map.is_some() && p.map == l.open_map {
+            return;
+        }
         if let Some(m) = p.map.as_ref().filter(|m| m.exists()) {
             actions.push(Action::Open { path: Some(m.clone()), fresh: false, force: false });
             return;
@@ -843,21 +1056,73 @@ pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
     ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m == name))
 }
 
-/// The picker window and the step card with its highlight.
-pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<UiState>>, settings: Res<crate::settings::Settings>, mut actions: ResMut<Actions>, presets: Res<crate::foliage::Presets>) -> Result {
+const LINKS: &str = "wf_lesson_links";
+const ASK: &str = "wf_start_lesson";
+
+/// The lessons that teach each tool, for its «Справочник» card: (tool id, lesson id, lesson title).
+pub fn links(ctx: &egui::Context) -> Vec<(String, String, String)> {
+    ctx.data(|d| d.get_temp::<Vec<(String, String, String)>>(egui::Id::new(LINKS))).unwrap_or_default()
+}
+
+/// Starts a lesson by its id from anywhere in the interface.
+pub fn ask(ctx: &egui::Context, id: &str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(ASK), id.to_string()));
+}
+
+/// Where a lesson is on its way: «шаг 2 из 5», counting only the steps this build has tools for.
+fn place_of(lesson: &Lesson, si: usize) -> (usize, usize) {
+    let shown = |s: &Step| s.available();
+    (lesson.steps.iter().take(si).filter(|s| shown(s)).count() + 1, lesson.steps.iter().filter(|s| shown(s)).count())
+}
+
+fn offers_on(s: &crate::settings::Settings, cli: Option<&crate::Cli>) -> bool {
+    s.lesson_offers.unwrap_or_else(|| cli.is_none_or(|c| c.control_port.is_none()))
+}
+
+/// The picker, the step card with its highlight, the end card and the offer of a lesson.
+#[allow(clippy::too_many_arguments)]
+pub fn system(
+    mut contexts: EguiContexts,
+    mut l: ResMut<Lessons>,
+    u: Option<Res<UiState>>,
+    mut settings: ResMut<crate::settings::Settings>,
+    mut actions: ResMut<Actions>,
+    presets: Res<crate::foliage::Presets>,
+    cli: Option<Res<crate::Cli>>,
+) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_lessons"))).unwrap_or(false) {
         l.picker = true;
+        l.ended = None;
+        l.offer = None;
     }
+    if let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(ASK))) {
+        if let Some(i) = l.list.iter().position(|x| x.id == id) {
+            start(&mut l, i, &settings, &mut actions);
+        }
+    }
+    let links: Vec<(String, String, String)> = l.list.iter().flat_map(|x| x.guide.iter().map(move |g| (g.clone(), x.id.clone(), x.title.clone()))).collect();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(LINKS), links));
     if l.picker {
         picker(&ctx, &mut l, &settings, &mut actions);
     }
     if actions.ui_report.is_object() {
         let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved})));
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
+        actions.ui_report["lesson_end"] = l.ended.and_then(|i| l.list.get(i)).map_or(Value::Null, |x| Value::from(x.id.clone()));
+        actions.ui_report["lesson_offer"] = l.offer.as_ref().and_then(|(i, _)| l.list.get(*i)).map_or(Value::Null, |x| Value::from(x.id.clone()));
     }
     ctx.data_mut(|d| d.remove_temp::<Vec<String>>(egui::Id::new(POINTED)));
     let Some(u) = u else { return Ok(()) };
+    if let Some(li) = l.ended {
+        end_card(&ctx, &mut l, li, &u, &settings, &mut actions);
+        return Ok(());
+    }
+    if l.run.is_none() {
+        let on = offers_on(&settings, cli.as_deref());
+        offer(&ctx, &mut l, &u, &mut settings, &mut actions, on);
+        return Ok(());
+    }
     let Some((li, si)) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return Ok(()) };
     let Some(lesson) = l.list.get(li).cloned() else { return Ok(()) };
     let Some(step) = lesson.steps.get(si) else { return Ok(()) };
@@ -893,6 +1158,8 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
     let mut back = false;
     let mut show = false;
     let mut stop = false;
+    let mut ack = false;
+    let (at, of) = place_of(&lesson, si);
     let r = egui::Area::new(egui::Id::new("lesson_card"))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::LEFT_BOTTOM)
@@ -901,7 +1168,7 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
                 ui.set_max_width(380.0);
-                ui.label(theme::faint(format!("{} · шаг {} из {}", lesson.title, si + 1, lesson.steps.len())));
+                ui.label(theme::faint(format!("{} · шаг {at} из {of}", lesson.title)));
                 ui.label(egui::RichText::new(&step.say).size(15.5));
                 // why the step does not count yet, so a click that did nothing is never a dead end
                 let fix = if step.show.is_empty() { "" } else { " «Показать» сделает шаг за вас." };
@@ -917,6 +1184,11 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    if step.done.ack {
+                        let b = ui.add(egui::Button::new(egui::RichText::new("Понятно").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)));
+                        theme::mark(ui.ctx(), "lesson:ack", b.rect);
+                        ack = b.clicked();
+                    }
                     if !step.show.is_empty() {
                         let b = ui.button("Показать").on_hover_text("Сделать этот шаг за вас; Ctrl+Z отменит");
                         theme::mark(ui.ctx(), "lesson:show", b.rect);
@@ -941,31 +1213,219 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         l.show_req = Some(step.show.clone());
     }
     if let Some(run) = l.run.as_mut() {
+        if ack {
+            run.ack = true;
+        }
         if skip {
             run.step += 1;
             run.held = None;
             run.said = None;
+            run.ack = false;
         }
         if back {
-            run.step = run.step.saturating_sub(1);
+            // back over the steps this build leaves out, to the last one that was on screen
+            let mut s = run.step;
+            while s > 0 {
+                s -= 1;
+                if lesson.steps.get(s).is_some_and(|x| x.available()) {
+                    break;
+                }
+            }
+            run.step = s;
             run.held = None;
             run.said = None;
+            run.ack = false;
         }
     }
     if stop {
         l.run = None;
+        // the practice map keeps what was done, so the lesson picks up from here
+        actions.push(Action::Save { path: None });
     }
     Ok(())
 }
+
+/// A small card at the bottom left of the view, where the step card goes.
+fn corner_card<R>(ctx: &egui::Context, u: &UiState, id: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let view = u.extra.marks.get("view").copied().unwrap_or(ctx.content_rect());
+    let r = egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(egui::pos2(view.left() + 12.0, view.bottom() - 12.0))
+        .constrain_to(view)
+        .show(ctx, |ui| {
+            egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
+                ui.set_max_width(400.0);
+                add(ui)
+            })
+        });
+    egui::InnerResponse::new(r.inner.inner, r.response)
+}
+
+fn strong_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)))
+}
+
+/// What the lesson taught, its cards in «Справочник» and the lesson to take next.
+fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settings: &crate::settings::Settings, actions: &mut Actions) {
+    let Some(lesson) = l.list.get(li).cloned() else {
+        l.ended = None;
+        return;
+    };
+    let next = lesson.next.as_ref().and_then(|n| l.list.iter().position(|x| &x.id == n));
+    let titles = crate::ui::guide::items();
+    let mut go_next = false;
+    let mut close = false;
+    let mut guide = None;
+    let r = corner_card(ctx, u, "lesson_end", |ui| {
+        ui.label(egui::RichText::new(format!("Урок «{}» пройден", lesson.title)).size(15.5).color(theme::ACCENT));
+        if !lesson.learned.is_empty() {
+            ui.add_space(4.0);
+            ui.label(theme::dim("Теперь вы умеете:"));
+            for line in &lesson.learned {
+                ui.horizontal_top(|ui| {
+                    ui.label(egui::RichText::new("•").color(theme::ACCENT));
+                    ui.add(egui::Label::new(line.as_str()).wrap());
+                });
+            }
+        }
+        let cards: Vec<(&str, &str)> = lesson.guide.iter().filter_map(|g| titles.iter().find(|it| it.id == g).map(|it| (it.id, it.label))).collect();
+        if !cards.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::dim("В справочнике:"));
+                for (id, label) in cards {
+                    let b = ui.link(label).on_hover_text("Открыть карточку этого инструмента в «Справочнике» (F1)");
+                    theme::mark(ui.ctx(), format!("lesson:guide:{id}"), b.rect);
+                    if b.clicked() {
+                        guide = Some(label.to_string());
+                    }
+                }
+            });
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if let Some(n) = next.and_then(|n| l.list.get(n)) {
+                let b = strong_button(ui, &format!("Дальше: «{}»", n.title)).on_hover_text(format!("{} — около {} мин", n.about, n.minutes.max(1)));
+                theme::mark(ui.ctx(), "lesson:next", b.rect);
+                go_next = b.clicked();
+            } else {
+                ui.label(theme::dim("Это последний урок."));
+            }
+            let b = ui.button("Закрыть");
+            theme::mark(ui.ctx(), "lesson:end_close", b.rect);
+            close = b.clicked();
+        });
+    });
+    theme::mark(ctx, "lesson:end", r.response.rect);
+    if let Some(q) = guide {
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("wf_guide_query"), q);
+            d.insert_temp(egui::Id::new("wf_open_guide"), true);
+        });
+    }
+    if close {
+        l.ended = None;
+    }
+    if go_next {
+        if let Some(n) = next {
+            start(l, n, settings, actions);
+        }
+    }
+}
+
+/// «Показать, как этим пользоваться?» the first time a tool a lesson teaches is taken, and on the very first
+/// start an offer of the first lesson.
+fn offer(ctx: &egui::Context, l: &mut Lessons, u: &UiState, s: &mut crate::settings::Settings, actions: &mut Actions, on: bool) {
+    if l.pending.is_some() || l.picker || !u.extra.marks.contains_key("view") {
+        l.offer = None;
+        return;
+    }
+    let row = u.tg.held_row().map(str::to_string);
+    if l.offer.is_none() {
+        if !s.tour_done {
+            s.tour_done = true;
+            let _ = s.save();
+            if on && !l.list.is_empty() {
+                l.offer = Some((0, String::new()));
+            }
+        } else if let Some(r) = row.as_ref().filter(|r| on && !s.lessons_offered.contains(r)) {
+            let found = l.list.iter().position(|x| x.tools.contains(r) && !s.lessons.get(&x.id).is_some_and(|p| p.finished));
+            if let Some(i) = found {
+                // offered once for all the tools of that lesson
+                for t in &l.list[i].tools {
+                    if !s.lessons_offered.contains(t) {
+                        s.lessons_offered.push(t.clone());
+                    }
+                }
+                let _ = s.save();
+                l.offer = Some((i, r.clone()));
+            }
+        }
+    }
+    let Some((li, for_row)) = l.offer.clone() else { return };
+    // a tool's offer goes when the tool is put down
+    if !for_row.is_empty() && row.as_deref() != Some(for_row.as_str()) {
+        l.offer = None;
+        return;
+    }
+    let Some(lesson) = l.list.get(li).cloned() else {
+        l.offer = None;
+        return;
+    };
+    let first = for_row.is_empty();
+    let (mut yes, mut no, mut never) = (false, false, false);
+    let r = corner_card(ctx, u, "lesson_offer", |ui| {
+        if first {
+            ui.label(egui::RichText::new("Впервые в редакторе?").size(15.5));
+            ui.add(egui::Label::new(format!("Короткий урок «{}» покажет, как осмотреться: около {} мин, на отдельной карте.", lesson.title, lesson.minutes.max(1))).wrap());
+        } else {
+            ui.label(egui::RichText::new("Показать, как этим пользоваться?").size(15.5));
+            ui.add(egui::Label::new(theme::dim(format!("Урок «{}»: около {} мин, на отдельной карте. Эта карта останется как есть.", lesson.title, lesson.minutes.max(1)))).wrap());
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let b = strong_button(ui, if first { "Начать урок" } else { "Показать" });
+            theme::mark(ui.ctx(), "lesson:offer:yes", b.rect);
+            yes = b.clicked();
+            let b = ui.button("Не сейчас");
+            theme::mark(ui.ctx(), "lesson:offer:no", b.rect);
+            no = b.clicked();
+            if !first {
+                let b = ui.link(theme::faint("Больше не предлагать")).on_hover_text("Уроки останутся в «Обучении» наверху; включить снова — в настройках");
+                theme::mark(ui.ctx(), "lesson:offer:never", b.rect);
+                never = b.clicked();
+            }
+        });
+    });
+    theme::mark(ctx, "lesson:offer", r.response.rect);
+    if never {
+        s.lesson_offers = Some(false);
+        let _ = s.save();
+    }
+    if no || never {
+        l.offer = None;
+    }
+    if yes {
+        start(l, li, s, actions);
+    }
+}
+
+const TILE: egui::Vec2 = egui::vec2(300.0, 100.0);
 
 fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Settings, actions: &mut Actions) {
     let mut open = true;
     let mut pick = None;
     let r = egui::Window::new("Обучение").open(&mut open).collapsible(false).resizable(false).default_width(640.0).order(egui::Order::Foreground).constrain_to(ctx.content_rect()).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
-        let on = if l.here { "на этой карте" } else { "на новой карте" };
-        ui.label(theme::dim(format!("Выберите, что построить. Урок идёт {on}; шаг засчитывается сам, когда вы его сделали.")));
+        let on = if l.here { "на этой карте" } else { "на своей учебной карте" };
+        ui.label(theme::dim(format!("Каждый урок — одна вещь, несколько минут, {on}. Шаг засчитывается сам, когда вы его сделали; урок можно оставить и продолжить потом.")));
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
+        let room = (ctx.content_rect().height() - 220.0).max(200.0);
+        egui::ScrollArea::vertical().id_salt("lesson_list").max_height(room).show(ui, |ui| {
+            theme::mark(ui.ctx(), "lesson:list", ui.clip_rect());
+            // two tiles a row: a scroll area shrinks to its content, and wrapped tiles would stand in one column
+            ui.set_width(2.0 * TILE.x + 10.0);
+            ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
             for (i, x) in l.list.iter().enumerate() {
                 let ready = !x.steps.is_empty();
@@ -973,10 +1433,13 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
                 let state = match p {
                     _ if !ready => "готовится".to_string(),
                     Some(p) if p.finished => "пройден".to_string(),
-                    Some(p) if p.step > 0 => format!("шаг {} из {}", p.step + 1, x.steps.len()),
+                    Some(p) if p.step > 0 => {
+                        let (at, of) = place_of(x, p.step);
+                        format!("продолжить: шаг {at} из {of}")
+                    }
                     _ => format!("около {} мин", x.minutes.max(1)),
                 };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(300.0, 132.0), if ready { egui::Sense::click() } else { egui::Sense::hover() });
+                let (rect, resp) = ui.allocate_exact_size(TILE, if ready { egui::Sense::click() } else { egui::Sense::hover() });
                 let hov = resp.hovered() && ready;
                 let pa = ui.painter();
                 pa.rect(rect, 8, if hov { theme::SURFACE } else { theme::PANEL }, egui::Stroke::new(1.0, if hov { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
@@ -992,7 +1455,7 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
                     }
                     None => 14.0,
                 };
-                let title = ui.painter().layout(x.title.clone(), egui::FontId::proportional(15.5), col, rect.width() - left - 14.0);
+                let title = ui.painter().layout(format!("{}. {}", i + 1, x.title), egui::FontId::proportional(15.5), col, rect.width() - left - 14.0);
                 let th = title.size().y;
                 pa.galley(rect.min + egui::vec2(left, 10.0), title, col);
                 let about = ui.painter().layout(x.about.clone(), egui::FontId::proportional(12.5), theme::TEXT_DIM, rect.width() - left - 14.0);
@@ -1003,6 +1466,7 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
                     pick = Some(i);
                 }
             }
+            });
         });
         for e in &l.errors {
             ui.colored_label(theme::WARN, format!("Урок не прочитан: {e}"));
@@ -1026,3 +1490,33 @@ pub fn add(app: &mut App) {
 
 /// Progress kept across sessions.
 pub type ProgressMap = BTreeMap<String, Progress>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_lessons_hold_together() {
+        let list: Vec<Lesson> = BUILT_IN.iter().map(|t| serde_json::from_str(t).expect("lesson parses")).collect();
+        let tools: Vec<&str> = crate::ui::guide::items().iter().map(|it| it.id).collect();
+        for (i, l) in list.iter().enumerate() {
+            assert!(list.iter().skip(i + 1).all(|x| x.id != l.id), "{}: id twice", l.id);
+            assert!(!l.steps.is_empty() && !l.learned.is_empty(), "{}: steps and what was learned", l.id);
+            if let Some(n) = &l.next {
+                assert!(list.iter().any(|x| &x.id == n), "{}: next lesson {n} is not there", l.id);
+            }
+            for id in l.guide.iter().chain(&l.tools) {
+                assert!(tools.contains(&id.as_str()), "{}: no tool {id}", l.id);
+            }
+            for s in &l.steps {
+                assert!(!s.say.is_empty(), "{}: a step says nothing", l.id);
+                if let Some(r) = &s.done.row {
+                    assert!(tools.contains(&r.as_str()), "{}: no tool row {r}", l.id);
+                }
+                for v in s.show.iter().chain(&l.setup) {
+                    assert!(v.get("cmd").and_then(|c| c.as_str()).is_some(), "{}: a request without cmd", l.id);
+                }
+            }
+        }
+    }
+}

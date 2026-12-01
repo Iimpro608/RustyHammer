@@ -267,7 +267,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Checkpoint, id: "edit.checkpoint", label: "Сохранить вариант…", words: "чекпоинт снимок версия", icon: Icon::Checkpoint, need: Need::Map, keys: &[ctrl_shift(K::KeyS)], hammer: None },
     Def { cmd: Cmd::Bookmark, id: "view.bookmark", label: "Запомнить вид камеры", words: "закладка позиция камера", icon: Icon::Bookmark, need: Need::Map, keys: &[ctrl(K::KeyB)], hammer: None },
     Def { cmd: Cmd::Search, id: "view.search", label: "Поиск вещей", words: "найти каталог", icon: Icon::Search, need: Need::Always, keys: &[ctrl(K::KeyF)], hammer: None },
-    Def { cmd: Cmd::Tour, id: "view.tour", label: "Знакомство с редактором", words: "обучение тур новичок", icon: Icon::Tour, need: Need::Always, keys: &[], hammer: None },
+    Def { cmd: Cmd::Tour, id: "view.tour", label: "Обучение: короткие уроки", words: "обучение урок уроки тур новичок знакомство как пользоваться", icon: Icon::Tour, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewTop, id: "view.2d_top", label: "2D-вид сверху", words: "план орто hammer top", icon: Icon::View2dTop, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewFront, id: "view.2d_front", label: "2D-вид спереди", words: "орто front", icon: Icon::View2dFront, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewSide, id: "view.2d_side", label: "2D-вид сбоку", words: "орто side", icon: Icon::View2dSide, need: Need::Map, keys: &[], hammer: None },

@@ -1,0 +1,65 @@
+{
+  "id": "build",
+  "title": "Стена, комната и дом",
+  "about": "Стена, комната, дверь, окно, крыша, лестница и ограда",
+  "minutes": 6,
+  "picture": "build_room",
+  "map": { "size": "small", "ground": "grass", "time": "day" },
+  "tools": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"],
+  "steps": [
+    {
+      "say": "Откройте «Строить» — плитка слева.",
+      "point": ["group:build"],
+      "done": { "group": "build" }
+    },
+    {
+      "say": "Возьмите «Стену» и протяните по земле — встанет стена.",
+      "point": ["tool:Стена", "view"],
+      "done": { "house": "wall", "n": 1, "ground": true },
+      "show": [{ "cmd": "house", "op": "wall", "a": [-320, -520], "b": [320, -520] }]
+    },
+    {
+      "say": "Возьмите «Комнату» и протяните по земле прямоугольник — четыре стены сразу.",
+      "point": ["tool:Комната", "view"],
+      "done": { "house": "wall", "n": 5, "ground": true },
+      "show": [{ "cmd": "house", "op": "room", "a": [-320, -160], "b": [-32, 128] }]
+    },
+    {
+      "say": "Возьмите «Проём», выберите справа «Дверь» и щёлкните по стене комнаты.",
+      "point": ["build:op:door", "tool:Проём"],
+      "done": { "opening": "door", "n": 1, "ground": true },
+      "show": [{ "cmd": "house", "op": "opening", "kind": "door", "near": [-176, -160] }]
+    },
+    {
+      "say": "Теперь выберите «Окно» и щёлкните по той же стене в стороне от двери.",
+      "point": ["build:op:window"],
+      "done": { "opening": "window", "n": 1, "ground": true },
+      "show": [{ "cmd": "house", "op": "opening", "kind": "window", "near": [-80, -160] }]
+    },
+    {
+      "say": "Возьмите «Крышу» и щёлкните по комнате.",
+      "point": ["tool:Крыша", "view"],
+      "done": { "house": "roof", "n": 1, "ground": true },
+      "show": [{ "cmd": "house", "op": "roof", "at": [-176, -16] }]
+    },
+    {
+      "say": "Возьмите «Лестницу» и протяните её от земли к двери, снизу вверх.",
+      "point": ["tool:Лестница", "view"],
+      "done": { "house": "stair", "n": 1, "ground": true, "to_door": true },
+      "show": [{ "cmd": "house", "op": "stair", "a": [-176, -260], "b": [-176, -170], "door": true }]
+    },
+    {
+      "say": "«Ограда» — за «…» в ряду. Протяните её вдоль двора.",
+      "point": ["tool:Ограда", "group:more:build"],
+      "done": { "house": "fence", "n": 1, "ground": true },
+      "show": [{ "cmd": "house", "op": "fence", "a": [-420, -420], "b": [320, -420] }]
+    }
+  ],
+  "learned": [
+    "«Стена» — протянуть по земле",
+    "«Комната» — четыре стены одним движением",
+    "«Проём» — дверь или окно щелчком по стене",
+    "«Крыша», «Лестница» к двери и «Ограда»"
+  ],
+  "guide": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"]
+}

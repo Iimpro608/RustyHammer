@@ -39,7 +39,7 @@ pub struct Editor {
 
 impl Editor {
     /// Re-mark one entity after a change or an undo; `prev` is its state just before.
-    fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
+    pub(crate) fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
         let found = self.found.entry(id).or_insert_with(|| prev.clone());
         if self.doc.get(id) == found.as_ref() {
             self.touched.remove(&id);

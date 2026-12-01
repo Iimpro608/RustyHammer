@@ -80,6 +80,8 @@ pub struct JobState {
     pub finished: Option<Value>,
     pub area: Option<Value>,
     pub pak: Option<Value>,
+    /// What the compilers threw away and went on, in words.
+    pub notes: Vec<String>,
     /// What the build kept from the last one, in words for the window.
     pub reused: Vec<String>,
     pub exit: Option<i32>,
@@ -594,7 +596,7 @@ fn status_json(b: &BuildUi) -> Value {
             "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
-            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "reused": s.reused,
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
             "shown": {
                 "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
@@ -1002,6 +1004,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let bytes = st.pak.as_ref().and_then(|p| p.get("workshop_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
                 let r = ui.label(theme::dim(format!("Модели мастерской в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
                 theme::mark(ui.ctx(), "job:workshop", r.rect);
+            }
+            for (k, n) in st.notes.iter().enumerate() {
+                let r = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::WARN).size(12.5)).wrap());
+                theme::mark(ui.ctx(), format!("job:note:{k}"), r.rect);
             }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {

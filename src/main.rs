@@ -32,6 +32,7 @@ mod doc;
 mod editor;
 mod faces;
 mod ground;
+mod groundgrid;
 mod hidden;
 mod daylight;
 mod env;
@@ -66,6 +67,9 @@ mod sound;
 mod stock;
 mod tagger;
 mod terrain;
+mod things;
+mod outputs;
+mod mech;
 mod sculpt;
 mod water;
 mod disp_stale;
@@ -206,13 +210,15 @@ pub struct Restore {
     pub states: Vec<(u64, Option<doc::Ent>)>,
     pub solids: Vec<doc::SolidState>,
     pub world: Vec<(String, String)>,
+    /// Keys and outputs of brush entities of the map, before and as the copy has them.
+    pub heads: Vec<(u64, doc::Head, doc::Head)>,
     /// How many changes the copy itself says it holds, for a copy of another state of the map.
     pub said: usize,
 }
 
 impl Restore {
     pub fn count(&self) -> usize {
-        if self.same { self.states.len() + self.solids.len() + self.world.len() } else { self.said }
+        if self.same { self.states.len() + self.solids.len() + self.world.len() + self.heads.len() } else { self.said }
     }
 }
 
@@ -500,6 +506,7 @@ fn main() {
     embedded_asset!(app, "wf_prepass.wgsl");
     lit::add(&mut app);
     daylight::add(&mut app);
+    groundgrid::add(&mut app);
     litcheck::add(&mut app);
     litglow::add(&mut app);
     eyes::add(&mut app);
@@ -511,6 +518,7 @@ fn main() {
     zones::add(&mut app);
     outline::add(&mut app);
     brushes::add(&mut app);
+    mech::add(&mut app);
     faces::add(&mut app);
     build::add(&mut app);
     lessons::add(&mut app);
@@ -564,6 +572,7 @@ fn main() {
         .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
         .init_resource::<work::Problems>()
+        .init_resource::<mech::Preview>()
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
@@ -1001,7 +1010,7 @@ pub fn check_autosave(world: &mut World) {
                     continue;
                 }
                 if other.is_none() {
-                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), said });
+                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), heads: Vec::new(), said });
                 }
                 continue;
             }
@@ -1045,13 +1054,20 @@ pub fn check_autosave(world: &mut World) {
                 solids.push((id, None, owner.clone()));
             }
         }
+        // a brush entity of the map whose keys or outputs changed while its brushes stayed
+        let heads: Vec<(u64, doc::Head, doc::Head)> = auto
+            .heads()
+            .into_iter()
+            .filter(|(id, _)| ed.doc.has_slot(*id) && ed.doc.is_brush_ent(*id))
+            .filter_map(|(id, h)| ed.doc.head(id).filter(|b| *b != h).map(|b| (id, b, h)))
+            .collect();
         let world_keys: Vec<(String, String)> = id.world.into_iter().filter(|(k, v)| ed.doc.world_key(k).as_deref() != Some(v.as_str())).collect();
-        if states.is_empty() && solids.is_empty() && world_keys.is_empty() {
+        if states.is_empty() && solids.is_empty() && world_keys.is_empty() && heads.is_empty() {
             crashcopy::remove(&f.file);
             continue;
         }
         wlog!("найдена копия несохранённой работы над этой картой: {} ({} вещей, {} блоков, {} настроек мира)", f.file.display(), states.len(), solids.len(), world_keys.len());
-        world.insert_resource(Restore { file: f.file, age_min, same: true, states, solids, world: world_keys, said: id.changes });
+        world.insert_resource(Restore { file: f.file, age_min, same: true, states, solids, world: world_keys, heads, said: id.changes });
         return;
     }
     if let Some(r) = other {

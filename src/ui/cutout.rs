@@ -233,6 +233,12 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
 }
 
 /// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
+/// A chip acts on the press itself: egui counts a click only when the button comes up within 0.8 s of its own
+/// clock, so one slow frame between press and release on a busy machine would drop it.
+pub(crate) fn taken(r: &egui::Response) -> bool {
+    r.clicked() || (r.is_pointer_button_down_on() && r.ctx.input(|i| i.pointer.primary_pressed()))
+}
+
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     theme::section(ui, "Проём в стене");
     ui.horizontal_wrapped(|ui| {
@@ -240,7 +246,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         for s in Shape::ALL {
             let r = theme::chip(ui, &u.icons, None, s.label(), None, u.cut.shape == s);
             theme::mark(ui.ctx(), format!("cut:shape:{}", s.code()), r.rect);
-            if r.clicked() {
+            if taken(&r) {
                 u.cut.shape = s;
             }
         }
@@ -252,7 +258,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             for n in [0u32, 8, 12, 16, 24] {
                 let r = ui.selectable_label(u.cut.sides == n, if n == 0 { "само".to_string() } else { n.to_string() });
                 theme::mark(ui.ctx(), format!("cut:sides:{n}"), r.rect);
-                if r.clicked() {
+                if taken(&r) {
                     u.cut.sides = n;
                 }
             }

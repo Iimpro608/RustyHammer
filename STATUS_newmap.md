@@ -147,6 +147,32 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 - Foreign maps: func_instance contents, info_overlay and infodecal are outlines with names only (not real geometry); Hammer groups select brush by brush, cordons are not shown. A file without a `world` block is refused as before, nothing is written.
 - The limits window reads the last build of the working copy (rp_wf_edit) even on a plain map; plain maps' own BSP is not read there yet.
 
+## Workshop maps, pass 1 (2026-12-01)
+
+Report for the owner: `RustyHammer/docs/WORKSHOP_MAPS_1.md`. Published build be981c0, sandbox `scratchpad/sbws`
+(SteamCMD, `bsp/<id>`, `vmf/` with BSPSource logs), walk copies and `results.jsonl` in `sbnew/ws`, shots `sbnew/shots/ws*`.
+
+- 12 maps, all downloaded anonymously (GMod 8, TF2, L4D2, Portal 2, CS:GO), all decompiled by BSPSource 1.4.8.
+- New check `scripts/checks/newmap_workshop.py <scale> <vmf>...` (`--plain` builds the untouched map, `--drop` drags
+  a .bsp/.gma in): drag in, fly with frame rate, a prop and a small block clicked and carried by the handle, a sculpt
+  stroke on the playable ground, Ctrl+S, block-by-block byte compare (linear, fine on 35 MB), reopen, draft.
+- All 12 open in 0.7–2 s, no crash, no hang, no data change outside the touched blocks (things carried by a block or
+  riding sculpted ground are expected). Drafts: 8 built; dfd_3 and gm_k9 leak only because the walk moved an outer wall
+  piece (reverting that one block removes the leak); rp_downtown_v2 leaks on its own; rp_southside fails vbsp
+  «Too many brushes in one leaf» untouched.
+
+Findings (ranked in the report):
+1. Content inside the .bsp pakfile or the .gma is not seen: checkerboards (southside 722 materials, minecraft 84, bigcity 67, k9 44).
+2. Dropping .bsp / .gma is a dead end; the .gma text says «Это не карта».
+3. gm_fork: sculpt in the 3D sky room (z ≈ -15000) shows the ring, changes nothing, no undo step, no message (1.0 and 1.5).
+4. «Текст сущностей» limit 384 KB is false: vbsp++ wrote 931 KB for rooftops; red 115–514% on maps that build.
+5. vbsp «Too many brushes in one leaf» gets only «vbsp завершился с ошибкой — подробности в журнале».
+6. Night maps open nearly black in «Как в игре»; gm_fork fog whitens the view from 700 units.
+7. Overlay/decal labels cover the view on maps with hundreds of them.
+8. A prop dragged off a roof edge drops silently (788 → 404); «сохранено только что» right after open.
+
+Not verified: clicking props on rp_downtown_v2 (0/8) and blocks on dm1_suburbs (0/10). Not run: game, full builds, 1.5 beyond gm_fork.
+
 ## Foreign-map walk (task 3), stopped mid-way 2026-11-30
 
 - Done: a794213 (build dialog refusal/log/Esc/wording/first estimate; start screen layout), handed to wf-merge.
@@ -155,3 +181,23 @@ Displacement powers seen: 2, 3, 4 only; no patches exist in Source VMF.
 - Found and fixed (src/main.rs, compiled, not yet re-walked): a foreign map without info_player_start opened at the first Widows Field place (2200,-11846), an empty grey view. Places now apply only to the working copy; other maps get an overview of all brushes (`overview`).
 - Next: run `python -I -X utf8 scripts/checks/newmap_walk.py 1.0` (all three maps), look at the shots (opened view of each map), report the findings list to team-lead, send others to owners. Notice «Неизвестное, сохранено как есть» (cordon) shows on the TTT map; judge whether it is too scary.
 - Disk rule: delete the sandbox when a check passes.
+
+## Workshop maps, fixes (2026-12-01)
+
+Only the general problems the pass showed, the ones that also hurt a person's own map.
+
+- «Текст сущностей» in «Лимиты движка» is no longer red past 384 КБ: that figure is from old Source, bspfile.h of the 2013 SDK has no such limit, vbsp++ writes more and Garry's Mod plays 2 МБ (rp_southside). The row has no limit, «проверено до 2 МБ», yellow beyond, never in the headline.
+- A failed build says in words what vbsp said (`plainbuild::SAID`: too many brushes in one leaf, a model that must be dynamic, a missing model, bad planes and sides, MAX_MAP_* overflows, out of memory, a file that does not open), the name of the brush or model when the line has one; lines it does not know are quoted, not hidden behind «подробности в журнале». Known lines of a build that went through show as yellow notes in the build window.
+- Sculpting: a press just off the ground used to start nothing even when dragged onto it (seen in gm_fork's 3D sky room from 700 units, where the patch is small on screen). The press now arms the brush, the stroke begins as soon as the brush is on the ground, and while it is not the cursor says why («Здесь нет земли…» / «Земля здесь закрыта блоком…»).
+- Clicks on props and blocks: not an editor fault. The check clicked the middle of the free view, the camera looks at the middle of the window (136 px apart at 1600×900); on dm1 the small blocks lie under a func_detail roof, which a click rightly picks. The check now clicks the window middle and accepts any small block it picks.
+- Overlay and decal names: written only within 700 units or under the cursor (90 px), at most 12; the rest are dots. `foreign` reports `drawn.dots`.
+- A map just opened reads «без изменений», not «сохранено только что» (the file's own time is not a save).
+- A prop carried off a roof edge still lands on what is below (the drag is «по земле», and things hanging in the air are the worse surprise), but a drop of more than 96 units is said in the status line with the height and «Вернуть — Ctrl+Z».
+- .bsp / .gma refusal texts say what to do: open the .vmf, or decompile the .bsp with BSPSource (third-party, close to the author's source, not it).
+- Mounting a map's own packed content (item 1 of the list) is parked on branch `newmap-mapcontent` (0eab8a6): compiles, never run on maps, not merged.
+
+Dark night maps and fog (not done): «Как в игре» should apply the map's tonemap (env_tonemap_controller / auto exposure) instead of a fixed exposure, so a moon-lit map reads as in the game; and fog in the editor view should start no nearer than the camera's working distance, or be switched off while editing with a toggle «Туман как в игре», since gm_fork's fog_end of a few hundred units whitens everything from 700.
+- An areaportal leak («--- AREAPORTAL LEAKED ---») is told as a portal that does not close its doorway, with the brush number, not as a hole to the void.
+
+Proof (build from fbb6310, `WS_EXE=… newmap_workshop.py`, sandbox sbnew, 1.0 and 1.5): rp_downtown_v2, dm1_suburbs, gm_fork, ttt_rooftops_2016_v1 open with «Текст сущностей» yellow-free (215–831 КБ, level ok) and the status «без изменений»; prop click+carry on all four, block click+carry on all four (dm1 after the candidate spread), sculpt one undo step with the cursor note on a press off the ground (downtown, gm_fork at 1.5 seen in the shots); drafts of dm1, gm_fork, rooftops build with yellow notes for physics models set as static. rp_southside `--plain`: «В одном месте карты слишком много блоков…» in the build window. `fallprobe` (scratch): rooftops handrail carried off the roof lands 2368 units below with the status line saying so, 1.0 and 1.5.
+Known, not fixed: downtown and k9 leak as decompiled (not ours); dm1's draft after the check moves a roof piece hits an areaportal leak (the check's own move); the rooftops' only displacement lies under the map and is not reached by the walk; gm_fork's sky-room stroke changes 14 tiny patches, over the walk's «a few» threshold.

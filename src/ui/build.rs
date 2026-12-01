@@ -12,33 +12,128 @@ use crate::faces::FaceUi;
 use crate::icons::{Icon, IconSet};
 use crate::vfs::Vfs;
 
+/// Width of the name column: every row of the card starts its value at the same place.
+const LABEL_W: f32 = 96.0;
+const ROW_H: f32 = 24.0;
+const CHIP_GAP: f32 = 4.0;
+
+/// Metres for the card: two decimals in the field, short ones on the ready values.
 fn metres(u: f64) -> String {
     format!("{:.2} м", u / UNITS_PER_M).replace('.', ",")
 }
 
-/// A number dragged or typed, with ready values next to it so nothing needs typing.
-fn number(ui: &mut egui::Ui, label: &str, mark: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, presets: &[(f64, &str)]) {
-    ui.label(theme::dim(label));
+fn metres_short(u: f64) -> String {
+    let m = u / UNITS_PER_M;
+    let t = if m.abs() < 1.0 { format!("{m:.2}") } else { format!("{m:.1}") };
+    let t = if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t };
+    format!("{} м", t.replace('.', ","))
+}
+
+/// «2,7», «2.7 м» or «144 ед.» typed into a field, in engine units.
+fn parse_len(s: &str) -> Option<f64> {
+    let t = s.trim().replace(',', ".");
+    if let Some(u) = t.strip_suffix("ед.").or_else(|| t.strip_suffix("ед")) {
+        return u.trim().parse::<f64>().ok();
+    }
+    t.trim_end_matches('м').trim().parse::<f64>().ok().map(|m| m * UNITS_PER_M)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unit {
+    Len,
+    Deg,
+}
+
+/// The name of a row in its column, with what it means in the tooltip.
+fn name_cell(ui: &mut egui::Ui, label: &str, tip: &str) {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(LABEL_W, ROW_H), egui::Sense::hover());
+    let g = ui.painter().layout(label.to_string(), egui::FontId::proportional(13.0), theme::TEXT_DIM, LABEL_W - 6.0);
+    ui.painter().galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, theme::TEXT_DIM);
+    if !tip.is_empty() {
+        resp.on_hover_text(tip);
+    }
+}
+
+fn chip_text(x: f64, name: Option<&str>, unit: Unit) -> String {
+    match (name, unit) {
+        (Some(n), _) => n.to_string(),
+        (None, Unit::Len) => metres_short(x),
+        (None, Unit::Deg) => format!("{x:.0}°"),
+    }
+}
+
+fn chips_width(ui: &egui::Ui, presets: &[(f64, Option<&str>)], unit: Unit) -> f32 {
+    let pad = ui.spacing().button_padding.x * 2.0;
+    presets.iter().map(|(x, n)| ui.painter().layout_no_wrap(chip_text(*x, *n, unit), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + pad + CHIP_GAP).sum()
+}
+
+/// Ready values as chips; true when one was taken.
+fn value_chips(ui: &mut egui::Ui, mark: &str, v: &mut f64, presets: &[(f64, Option<&str>)], unit: Unit) -> bool {
+    let mut took = false;
+    ui.spacing_mut().item_spacing.x = CHIP_GAP;
+    for (x, name) in presets {
+        let r = ui.selectable_label((*v - *x).abs() < 0.01, chip_text(*x, *name, unit));
+        let r = if name.is_some() && unit == Unit::Len { r.on_hover_text(metres(*x)) } else { r };
+        theme::mark(ui.ctx(), format!("build:{mark}:{x}"), r.rect);
+        if r.clicked() {
+            *v = *x;
+            took = true;
+        }
+    }
+    took
+}
+
+/// A row with the value of its own: the name, the value (metres or degrees; engine units only in «Полный»
+/// and in the tooltip), then ready values, which move under the value when the card is too narrow.
+#[allow(clippy::too_many_arguments)]
+fn num_row(ui: &mut egui::Ui, expert: bool, label: &str, tip: &str, mark: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>, presets: &[(f64, Option<&str>)], unit: Unit) {
     ui.horizontal(|ui| {
-        let r = ui.add(egui::DragValue::new(v).range(range).speed(1.0).max_decimals(1).suffix(" ед."));
-        theme::mark(ui.ctx(), format!("build:{mark}"), r.rect);
-        ui.label(theme::faint(metres(*v)));
-    });
-    ui.end_row();
-    ui.label("");
-    // a wrapped row inside a Grid gets the height of one line and overlaps the next row
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (x, name) in presets {
-            let on = (*v - *x).abs() < 0.01;
-            let r = ui.selectable_label(on, *name);
-            theme::mark(ui.ctx(), format!("build:{mark}:{x}"), r.rect);
-            if r.clicked() {
-                *v = *x;
+        name_cell(ui, label, tip);
+        ui.vertical(|ui| {
+            let room = ui.available_width();
+            let units = expert && unit == Unit::Len;
+            let field_w = 72.0 + if units { 58.0 } else { 0.0 };
+            let one_line = field_w + chips_width(ui, presets, unit) + 8.0 <= room;
+            ui.horizontal(|ui| {
+                let dv = egui::DragValue::new(v).range(range).speed(1.0);
+                let dv = match unit {
+                    Unit::Len => dv.custom_formatter(|n, _| metres(n)).custom_parser(parse_len),
+                    Unit::Deg => dv.max_decimals(0).suffix("°"),
+                };
+                let r = ui.add_sized([72.0, ROW_H], dv);
+                let r = if unit == Unit::Len { r.on_hover_text(format!("{} ед. движка. Тяните или впишите в метрах", crate::names::num(*v, 1))) } else { r };
+                theme::mark(ui.ctx(), format!("build:{mark}"), r.rect);
+                if units {
+                    ui.add_sized([54.0, ROW_H], egui::Label::new(theme::faint(format!("{} ед.", crate::names::num(*v, 0)))));
+                }
+                if one_line {
+                    ui.add_space(4.0);
+                    value_chips(ui, mark, v, presets, unit);
+                }
+            });
+            if !one_line && !presets.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    value_chips(ui, mark, v, presets, unit);
+                });
             }
+        });
+    });
+}
+
+/// A switch with, while it is on, ready values for its size.
+#[allow(clippy::too_many_arguments)]
+fn toggle_row(ui: &mut egui::Ui, label: &str, tip: &str, mark: &str, on: &mut bool, size: Option<(&str, &mut f64, &[(f64, Option<&str>)])>) {
+    ui.horizontal(|ui| {
+        name_cell(ui, label, tip);
+        let r = ui.add_sized([24.0, ROW_H], egui::Checkbox::without_text(on)).on_hover_text(tip);
+        theme::mark(ui.ctx(), format!("build:{mark}"), r.rect);
+        if let (true, Some((m, v, presets))) = (*on, size) {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                value_chips(ui, m, v, presets, Unit::Len);
+            });
         }
     });
-    ui.end_row();
 }
 
 fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>, slot: Slot, label: &str, tip: &str) {
@@ -94,49 +189,31 @@ fn material_row(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<
 
 /// A row of named choices.
 fn chips(ui: &mut egui::Ui, label: &str, mark: &str, v: &mut usize, names: &[&str]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(theme::dim(label));
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (k, n) in names.iter().enumerate() {
-            let r = ui.selectable_label(*v == k, *n);
-            theme::mark(ui.ctx(), format!("build:{mark}:{k}"), r.rect);
-            if r.clicked() {
-                *v = k;
+    ui.horizontal(|ui| {
+        name_cell(ui, label, "");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = CHIP_GAP;
+            for (k, n) in names.iter().enumerate() {
+                let r = ui.selectable_label(*v == k, *n);
+                theme::mark(ui.ctx(), format!("build:{mark}:{k}"), r.rect);
+                if r.clicked() {
+                    *v = k;
+                }
             }
-        }
-    });
-}
-
-/// A row of ready values.
-fn value_chips(ui: &mut egui::Ui, label: &str, mark: &str, v: &mut f64, values: &[(f64, &str)]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(theme::dim(label));
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (x, n) in values {
-            let r = ui.selectable_label((*v - *x).abs() < 0.01, *n);
-            theme::mark(ui.ctx(), format!("build:{mark}:{x}"), r.rect);
-            if r.clicked() {
-                *v = *x;
-            }
-        }
+        });
     });
 }
 
 /// «Зубцы» with their height.
 fn crenel_row(ui: &mut egui::Ui, b: &mut BuildUi) {
-    ui.horizontal(|ui| {
-        let r = ui.checkbox(&mut b.crenel, "Зубцы").on_hover_text("Зубцы по верху стены с наружной стороны; на толстой стене за ними остаётся проход");
-        theme::mark(ui.ctx(), "build:crenel", r.rect);
-        if b.crenel {
-            for (v, t) in [(16.0, "16"), (24.0, "24"), (32.0, "32")] {
-                let r = ui.selectable_label((b.crenel_h - v).abs() < 0.5, t);
-                theme::mark(ui.ctx(), format!("build:crenel_h:{t}"), r.rect);
-                if r.clicked() {
-                    b.crenel_h = v;
-                }
-            }
-        }
-    });
+    let tip = "Зубцы по верху стены с наружной стороны; на толстой стене за ними остаётся проход";
+    toggle_row(ui, "Зубцы", tip, "crenel", &mut b.crenel, Some(("crenel_h", &mut b.crenel_h, &[(16.0, None), (24.0, None), (32.0, None)])));
+}
+
+/// «Цоколь» with its height.
+fn plinth_row(ui: &mut egui::Ui, b: &mut BuildUi) {
+    let tip = "Каменное основание под стенами на голой земле: верх над самой высокой землёй, низ под самой низкой, пол не тонет и щелей нет. Без него стены режут грани земли, и швов карты уходит вчетверо больше.";
+    toggle_row(ui, "Цоколь", tip, "plinth", &mut b.plinth, Some(("plinth_h", &mut b.plinth_h, &[(8.0, None), (16.0, None)])));
 }
 
 /// A small plan of a house: its outline split into rooms, with the front door marked.
@@ -253,6 +330,7 @@ pub fn card_seams(b: &BuildUi) -> Option<(String, bool)> {
 pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>) {
     let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10));
     frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         theme::section(ui, "Строить");
         let kinds = [
             (Icon::BuildRoom, Kind::House.name(), "Готовый дом: размер и комнаты на выбор, потом всё правится"),
@@ -280,14 +358,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             }
         }
         if let Some(k) = picked {
-            b.kind = Kind::ALL[k];
-            b.draw = None;
-            b.grab = None;
-            b.slide = None;
-            b.sel = None;
-            b.egrab = None;
-            b.plain = None;
-            b.copy = None;
+            b.set_kind(Kind::ALL[k]);
         }
         if let Some((line, short)) = card_seams(b) {
             let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(
@@ -355,9 +426,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             if s.room && s.tower {
                 ui.add_space(4.0);
                 chips(ui, "Вид", "tower", &mut b.tower_shape, &crate::build::tower::TOWERS.iter().map(|t| t.1).collect::<Vec<_>>());
-                egui::Grid::new("build_tower_edit").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                    number(ui, "Радиус", "tower_r", &mut b.tower_r, 32.0..=1024.0, &[(64.0, "1,2 м"), (96.0, "1,8 м"), (128.0, "2,4 м"), (192.0, "3,7 м")]);
-                });
+                let expert = b.expert;
+                num_row(ui, expert, "Радиус", "От середины башни до наружной стороны стены", "tower_r", &mut b.tower_r, 32.0..=1024.0, &[(64.0, None), (96.0, None), (128.0, None), (192.0, None)], Unit::Len);
             }
             if matches!(s.view, Kind::Wall | Kind::Room) {
                 crenel_row(ui, b);
@@ -382,158 +452,161 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             ui.add_space(4.0);
         }
         let view = b.view_kind();
+        let expert = b.expert;
         if view == Kind::Opening {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (k, p) in OPENINGS.iter().enumerate() {
-                    let r = ui.selectable_label(b.op_kind == k, p.1);
-                    theme::mark(ui.ctx(), format!("build:op:{}", p.0), r.rect);
-                    if r.clicked() {
-                        b.op_kind = k;
-                        (b.op_w, b.op_h, b.op_z0, b.op_arch) = (p.2, p.3, p.4, p.5);
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("build_open").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                number(ui, "Ширина", "op_w", &mut b.op_w, 8.0..=512.0, &[(40.0, "0,8 м"), (56.0, "1,1 м"), (64.0, "1,2 м"), (128.0, "2,4 м")]);
-                number(ui, "Высота", "op_h", &mut b.op_h, 8.0..=512.0, &[(48.0, "0,9 м"), (96.0, "1,8 м"), (112.0, "2,1 м"), (128.0, "2,4 м")]);
-                number(ui, "От пола", "op_z0", &mut b.op_z0, 0.0..=512.0, &[(0.0, "дверь"), (32.0, "0,6 м"), (48.0, "0,9 м"), (64.0, "1,2 м")]);
-            });
-            let r = ui.checkbox(&mut b.op_arch, "Полукруглый верх");
-            theme::mark(ui.ctx(), "build:op_arch", r.rect);
-            let has = crate::build::leaf::model_for(OPENINGS[b.op_kind.min(OPENINGS.len() - 1)].0).is_some();
-            let r = ui.add_enabled(has, egui::Checkbox::new(&mut b.op_leaf, "Со створкой")).on_hover_text("Модель двери, ставня или створки ворот; проём берёт её размер");
-            theme::mark(ui.ctx(), "build:op_leaf", r.rect);
-            ui.label(theme::faint("Откосы проёма берут материал торца стены. Игрок — 72 ед. ростом и 32 шириной: двери ниже 80 он не пройдёт."));
-            ui.label(theme::faint("Над полом или потолком — люк: «Ширина» поперёк, «Высота» вдоль. Лестница на этаж прорезает потолок над собой сама."));
-        }
-        let walls = matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch);
-        if view == Kind::Tower {
-            chips(ui, "Вид", "tower", &mut b.tower_shape, &crate::build::tower::TOWERS.iter().map(|t| t.1).collect::<Vec<_>>());
             ui.horizontal(|ui| {
-                let r = ui.checkbox(&mut b.tower_floor, "Пол");
-                theme::mark(ui.ctx(), "build:tower_floor", r.rect);
-                let r = ui.checkbox(&mut b.tower_deck, "Площадка наверху").on_hover_text("Пол наверху, за зубцами; лестница внутри прорежет в нём люк сама");
-                theme::mark(ui.ctx(), "build:tower_deck", r.rect);
-            });
-        }
-        if view == Kind::Arch {
-            value_chips(ui, "Опоры", "arch_pier", &mut b.arch_pier, &[(16.0, "16"), (24.0, "24"), (32.0, "32"), (48.0, "48")]);
-        }
-        if view == Kind::Roof {
-            chips(ui, "Форма", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
-            ui.add_space(4.0);
-            let mut pitch = b.pitch;
-            value_chips(ui, "Уклон", "pitch", &mut pitch, &[(25.0, "25°"), (35.0, "35°"), (40.0, "40°"), (45.0, "45°"), (55.0, "55°")]);
-            b.pitch = pitch;
-            value_chips(ui, "Свес", "over", &mut b.over, &[(0.0, "нет"), (8.0, "8"), (16.0, "16"), (32.0, "32")]);
-            let r = ui.checkbox(&mut b.gables, "Заложить фронтоны");
-            theme::mark(ui.ctx(), "build:gables", r.rect);
-            ui.label(theme::faint("Крыша встаёт на верх стен комнаты. Две комнаты буквой Г одной высоты получают одну крышу: узкое крыло врезается в широкое (двускатная или плоская). R поворачивает конёк, у односкатной — низкую сторону, у буквы Г с равными крыльями — какое крыло идёт насквозь."));
-            return;
-        }
-        if view == Kind::Stairs {
-            let floor = b.height;
-            value_chips(ui, "Подъём", "rise", &mut b.rise, &[(48.0, "48"), (96.0, "96"), (floor, "на этаж")]);
-            value_chips(ui, "Ширина", "stair_w", &mut b.stair_w, &[(32.0, "32"), (48.0, "48"), (64.0, "64"), (96.0, "96")]);
-            ui.label(theme::faint(format!(
-                "Ступень до {:.0} ед.: игрок без прыжка шагает на {:.0} (sv_stepsize). Лестница начинается с пола или фундамента под первой ступенью.",
-                crate::build::site::RISER,
-                crate::build::site::ENGINE_STEP
-            )));
-            return;
-        }
-        if view == Kind::Fence {
-            chips(ui, "Вид", "fence", &mut b.fence_kind, &crate::build::site::FENCES.iter().map(|s| s.1).collect::<Vec<_>>());
-            value_chips(ui, "Высота", "fence_h", &mut b.fence_h, &[(32.0, "32"), (48.0, "48"), (64.0, "64"), (96.0, "96")]);
-            if !editing {
-                let r = ui.checkbox(&mut b.fence_gate, "Калитка").on_hover_text("Щелчок по готовой ограде — проход в ней; щелчок по проходу — заделать");
-                theme::mark(ui.ctx(), "build:fence_gate", r.rect);
-                if b.fence_gate {
-                    b.draw = None;
-                }
-            }
-            ui.label(theme::faint("Щелчками — ограда вокруг двора, щелчок по первому столбу замыкает её. Столбы и колья уходят под самую низкую землю."));
-            return;
-        }
-        if view == Kind::House && !editing {
-            house_card(ui, b);
-            return;
-        }
-        if view == Kind::Ramp {
-            let floor = b.height;
-            value_chips(ui, "Подъём", "ramp_rise", &mut b.ramp_rise, &[(16.0, "16"), (32.0, "32"), (48.0, "48"), (96.0, "96"), (floor, "на этаж")]);
-            value_chips(ui, "Ширина", "ramp_w", &mut b.ramp_w, &[(16.0, "16"), (32.0, "32"), (64.0, "64"), (128.0, "128")]);
-            ui.label(theme::faint("Игрок стоит на склоне до 45°; круче — съезжает. Начатый на полу или фундаменте клин встаёт на его верх."));
-            return;
-        }
-        if view == Kind::Found {
-            value_chips(ui, "Над землёй", "found_h", &mut b.found_h, &[(8.0, "8"), (16.0, "16"), (32.0, "32"), (48.0, "48")]);
-            ui.label(theme::faint("Верх — над самой высокой землёй под ним, низ — под самой низкой. Потом стены и комнаты встают на его верх."));
-            return;
-        }
-        if view == Kind::Opening {
-            return;
-        }
-        egui::Grid::new("build_nums").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-            if walls || (view == Kind::Ceiling && !editing) {
-                number(ui, "Высота", "height", &mut b.height, 16.0..=1024.0, &[(128.0, "2,4 м"), (144.0, "2,7 м"), (176.0, "3,4 м"), (256.0, "4,9 м")]);
-            }
-            if walls && !(editing && view == Kind::Room) {
-                number(ui, "Толщина", "thick", &mut b.thick, 2.0..=128.0, &[(8.0, "доска"), (12.0, "сруб"), (16.0, "камень"), (32.0, "крепость"), (64.0, "с ходом")]);
-            }
-            if walls && !editing {
-                number(ui, "В землю на", "sink", &mut b.sink, 0.0..=256.0, &[(0.0, "нет"), (16.0, "16"), (48.0, "48")]);
-            }
-        });
-        if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch) && !editing {
-            crenel_row(ui, b);
-        }
-        if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch) && !editing {
-            ui.horizontal(|ui| {
-                let r = ui.checkbox(&mut b.plinth, "Цоколь").on_hover_text(
-                    "Каменное основание под стенами на голой земле: верх над самой высокой землёй, низ под самой низкой. Без него стены режут грани земли, и швов карты уходит вчетверо больше.",
-                );
-                theme::mark(ui.ctx(), "build:plinth", r.rect);
-                if b.plinth {
-                    for (v, t) in [(8.0, "8"), (16.0, "16")] {
-                        let r = ui.selectable_label((b.plinth_h - v).abs() < 0.5, t);
-                        theme::mark(ui.ctx(), format!("build:plinth_h:{t}"), r.rect);
+                name_cell(ui, "Что", "");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = CHIP_GAP;
+                    for (k, p) in OPENINGS.iter().enumerate() {
+                        let r = ui.selectable_label(b.op_kind == k, p.1);
+                        theme::mark(ui.ctx(), format!("build:op:{}", p.0), r.rect);
                         if r.clicked() {
-                            b.plinth_h = v;
+                            b.op_kind = k;
+                            (b.op_w, b.op_h, b.op_z0, b.op_arch) = (p.2, p.3, p.4, p.5);
                         }
                     }
-                }
+                });
             });
+            theme::section(ui, "Размер");
+            let hatch = "Над полом или потолком — люк: «Ширина» поперёк, «Высота» вдоль";
+            num_row(ui, expert, "Ширина", hatch, "op_w", &mut b.op_w, 8.0..=512.0, &[(40.0, None), (56.0, None), (64.0, None), (128.0, None)], Unit::Len);
+            num_row(ui, expert, "Высота", "Игрок ростом 1,4 м (72 ед.): дверь ниже 1,5 м он не пройдёт", "op_h", &mut b.op_h, 8.0..=512.0, &[(48.0, None), (96.0, None), (112.0, None), (128.0, None)], Unit::Len);
+            num_row(ui, expert, "От пола", "Низ проёма над полом; у двери — 0", "op_z0", &mut b.op_z0, 0.0..=512.0, &[(0.0, Some("дверь")), (32.0, None), (48.0, None), (64.0, None)], Unit::Len);
+            theme::section(ui, "Вид");
+            toggle_row(ui, "Полукруглый верх", "Верх проёма аркой", "op_arch", &mut b.op_arch, None);
+            let has = crate::build::leaf::model_for(OPENINGS[b.op_kind.min(OPENINGS.len() - 1)].0).is_some();
+            ui.add_enabled_ui(has, |ui| {
+                toggle_row(ui, "Со створкой", "Модель двери, ставня или створки ворот; проём берёт её размер", "op_leaf", &mut b.op_leaf, None);
+            });
+            ui.add_space(4.0);
+            ui.label(theme::faint("Откосы проёма берут материал торца стены. Лестница на этаж прорезает потолок над собой сама."));
+        }
+        let walls = matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch);
+        let floor = b.floor_h();
+        let floor_tip = format!("«на этаж» — высота стены, {}", metres_short(floor));
+        match view {
+            Kind::Roof => {
+                chips(ui, "Форма", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
+                theme::section(ui, "Размер");
+                num_row(ui, expert, "Уклон", "Наклон скатов", "pitch", &mut b.pitch, 5.0..=75.0, &[(25.0, None), (35.0, None), (40.0, None), (45.0, None), (55.0, None)], Unit::Deg);
+                num_row(ui, expert, "Свес", "Насколько скат выходит за стену", "over", &mut b.over, 0.0..=128.0, &[(0.0, Some("нет")), (8.0, None), (16.0, None), (32.0, None)], Unit::Len);
+                theme::section(ui, "Вид");
+                toggle_row(ui, "Фронтоны", "Заложить треугольники под скатами на торцах", "gables", &mut b.gables, None);
+                ui.add_space(4.0);
+                ui.label(theme::faint("Крыша встаёт на верх стен комнаты; две комнаты буквой Г одной высоты получают одну крышу. R поворачивает конёк."));
+                return;
+            }
+            Kind::Stairs => {
+                let tip = format!(
+                    "Ступень до {}: игрок без прыжка шагает на {}. Лестница начинается с пола или фундамента под первой ступенью. {floor_tip}",
+                    metres_short(crate::build::site::RISER),
+                    metres_short(crate::build::site::ENGINE_STEP)
+                );
+                theme::section(ui, "Размер");
+                num_row(ui, expert, "Подъём", &tip, "rise", &mut b.rise, 8.0..=1024.0, &[(48.0, None), (96.0, None), (floor, Some("на этаж"))], Unit::Len);
+                num_row(ui, expert, "Ширина", "", "stair_w", &mut b.stair_w, 16.0..=512.0, &[(32.0, None), (48.0, None), (64.0, None), (96.0, None)], Unit::Len);
+                ui.add_space(4.0);
+                ui.label(theme::faint("Тяните от низа к верху; к двери — до её порога."));
+                return;
+            }
+            Kind::Fence => {
+                chips(ui, "Вид", "fence", &mut b.fence_kind, &crate::build::site::FENCES.iter().map(|s| s.1).collect::<Vec<_>>());
+                theme::section(ui, "Размер");
+                num_row(ui, expert, "Высота", "Столбы и колья уходят под самую низкую землю", "fence_h", &mut b.fence_h, 16.0..=256.0, &[(32.0, None), (48.0, None), (64.0, None), (96.0, None)], Unit::Len);
+                if !editing {
+                    theme::section(ui, "Проход");
+                    toggle_row(ui, "Калитка", "Щелчок по готовой ограде — проход в ней; щелчок по проходу — заделать", "fence_gate", &mut b.fence_gate, None);
+                    if b.fence_gate {
+                        b.draw = None;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(theme::faint("Щелчками — ограда вокруг двора; щелчок по первому столбу замыкает её."));
+                return;
+            }
+            Kind::House if !editing => {
+                house_card(ui, b);
+                return;
+            }
+            Kind::Ramp => {
+                theme::section(ui, "Размер");
+                num_row(ui, expert, "Подъём", &format!("Игрок стоит на склоне до 45°; круче — съезжает. {floor_tip}"), "ramp_rise", &mut b.ramp_rise, 4.0..=1024.0, &[(16.0, None), (32.0, None), (48.0, None), (96.0, None), (floor, Some("на этаж"))], Unit::Len);
+                num_row(ui, expert, "Ширина", "", "ramp_w", &mut b.ramp_w, 8.0..=1024.0, &[(16.0, None), (32.0, None), (64.0, None), (128.0, None)], Unit::Len);
+                ui.add_space(4.0);
+                ui.label(theme::faint("Начатый на полу или фундаменте клин встаёт на его верх."));
+                return;
+            }
+            Kind::Found => {
+                theme::section(ui, "Размер");
+                num_row(ui, expert, "Над землёй", "Верх — над самой высокой землёй под ним, низ — под самой низкой", "found_h", &mut b.found_h, 0.0..=256.0, &[(8.0, None), (16.0, None), (32.0, None), (48.0, None)], Unit::Len);
+                ui.add_space(4.0);
+                ui.label(theme::faint("Потом стены и комнаты встают на его верх."));
+                return;
+            }
+            Kind::Opening => return,
+            _ => {}
+        }
+        if view == Kind::Tower {
+            chips(ui, "Вид", "tower", &mut b.tower_shape, &crate::build::tower::TOWERS.iter().map(|t| t.1).collect::<Vec<_>>());
+        }
+        if walls || (view == Kind::Ceiling && !editing) {
+            theme::section(ui, "Размер");
+            let tip = if view == Kind::Ceiling { "Верх стен, под которым встаёт потолок" } else { "От земли или пола до верха стены" };
+            num_row(ui, expert, "Высота", tip, "height", &mut b.height, 16.0..=1024.0, &[(128.0, None), (144.0, None), (176.0, None), (256.0, None)], Unit::Len);
+        }
+        if walls && !(editing && view == Kind::Room) {
+            let thick = [(8.0, Some("доска")), (12.0, Some("сруб")), (16.0, Some("камень")), (32.0, Some("крепость")), (64.0, Some("с ходом"))];
+            num_row(ui, expert, "Толщина", "«С ходом» — по верху можно ходить за зубцами", "thick", &mut b.thick, 2.0..=128.0, &thick, Unit::Len);
+        }
+        if view == Kind::Arch {
+            num_row(ui, expert, "Опоры", "Ширина опор по бокам прохода", "arch_pier", &mut b.arch_pier, 8.0..=256.0, &[(16.0, None), (24.0, None), (32.0, None), (48.0, None)], Unit::Len);
+        }
+        if walls && !editing {
+            theme::section(ui, "Низ");
             let slope = match (b.plinth, view) {
-                (true, _) => "На склоне цоколь встаёт над самой высокой землёй под постройкой и уходит под самую низкую: пол не тонет, щелей под стенами нет.",
-                (false, Kind::Room | Kind::Tower) => "На склоне пол встаёт по самой высокой земле под постройкой, стены уходят под самую низкую.",
-                (false, _) => "На склоне стена стоит на земле там, откуда тянули, и уходит под самую низкую землю вдоль себя.",
+                (true, _) => "На склоне цоколь встаёт над самой высокой землёй под постройкой и уходит под самую низкую",
+                (false, Kind::Room | Kind::Tower) => "На склоне пол встаёт по самой высокой земле под постройкой, стены уходят под самую низкую",
+                (false, _) => "Низ стены уходит под самую низкую землю вдоль неё на эту глубину; верх ровный",
             };
-            let r = ui.label(theme::faint(slope));
-            theme::mark(ui.ctx(), "build:slope", r.rect);
+            num_row(ui, expert, "В землю на", slope, "sink", &mut b.sink, 0.0..=256.0, &[(0.0, Some("нет")), (16.0, None), (48.0, None)], Unit::Len);
+            plinth_row(ui, b);
+        }
+        if walls && !editing {
+            theme::section(ui, "Верх");
+            crenel_row(ui, b);
         }
         if editing {
             return;
         }
         match view {
-            Kind::Wall => ui.label(theme::faint("Низ стены уходит под самую низкую землю вдоль неё на эту глубину; верх ровный.")),
             Kind::Room => {
-                ui.horizontal(|ui| {
-                    let r = ui.checkbox(&mut b.room_floor, "Пол");
-                    theme::mark(ui.ctx(), "build:room_floor", r.rect);
-                    let r = ui.checkbox(&mut b.room_ceiling, "Потолок");
-                    theme::mark(ui.ctx(), "build:room_ceiling", r.rect);
-                });
-                ui.label(theme::faint("Стрелки на стенах двигают стену, остальное идёт следом."))
+                theme::section(ui, "Внутри");
+                toggle_row(ui, "Пол", "Пол на всю комнату", "room_floor", &mut b.room_floor, None);
+                toggle_row(ui, "Потолок", "Потолок под верхом стен", "room_ceiling", &mut b.room_ceiling, None);
+                ui.add_space(4.0);
+                ui.label(theme::faint("Стрелки на стенах двигают стену, остальное идёт следом."));
             }
-            Kind::Tower => ui.label(theme::faint("Дверь в башню — «Проём» по её стене. Толстая стена «с ходом» — по верху можно ходить за зубцами.")),
-            Kind::Arch => ui.label(theme::faint("Проход между опорами с полукруглым верхом; «Править» меняет его как стену с проёмом.")),
-            Kind::Floor => ui.label(theme::faint("Пол встаёт на 4 ед. выше основания стен; на земле уходит в неё на 12.")),
-            Kind::Ceiling => ui.label(theme::faint("Потолок толщиной 8 ед., верх на 1 ед. ниже верха стен — следующий этаж встаёт на стены.")),
-            _ => ui.label(""),
-        };
+            Kind::Tower => {
+                theme::section(ui, "Внутри");
+                toggle_row(ui, "Пол", "Пол внутри башни", "tower_floor", &mut b.tower_floor, None);
+                toggle_row(ui, "Площадка", "Пол наверху, за зубцами; лестница внутри прорежет в нём люк сама", "tower_deck", &mut b.tower_deck, None);
+                ui.add_space(4.0);
+                ui.label(theme::faint("Дверь в башню — «Проём» по её стене."));
+            }
+            Kind::Arch => {
+                ui.add_space(4.0);
+                ui.label(theme::faint("Проход между опорами с полукруглым верхом; «Править» меняет его как стену с проёмом."));
+            }
+            Kind::Floor => {
+                ui.label(theme::faint("Пол встаёт чуть выше основания стен (на 0,08 м); на земле уходит в неё на 0,23 м."));
+            }
+            Kind::Ceiling => {
+                ui.add_space(4.0);
+                ui.label(theme::faint("Потолок толщиной 0,15 м, верх чуть ниже верха стен — следующий этаж встаёт на стены."));
+            }
+            _ => {}
+        }
     });
     let editing = b.kind == Kind::Edit;
     let view = b.view_kind();
@@ -542,6 +615,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         let m = format!("{:.1}", d / crate::build::UNITS_PER_M).replace('.', ",");
         ui.add_space(8.0);
         frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
             theme::section(ui, "Склон");
             ui.label(theme::dim(format!("земля здесь падает на {m} м: снизу встанет высокий цоколь, к двери понадобится лестница")));
             let label = if view == Kind::House { "Выровнять площадку под дом" } else { "Выровнять площадку" };
@@ -555,10 +629,11 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
     ui.add_space(8.0);
     if !editing {
     frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
         theme::section(ui, "Уровень");
         let text = match b.level {
             None => "по земле: стена встаёт туда, где щёлкнули".to_string(),
-            Some(z) => format!("этаж на высоте {z:.0} ед.: на стенах и перекрытиях этой высоты; рядом с ними нет — на земле"),
+            Some(z) => format!("этаж на высоте {}: на стенах и перекрытиях этой высоты; рядом с ними нет — на земле", metres_short(z)),
         };
         ui.label(theme::dim(text));
         ui.horizontal(|ui| {
@@ -591,6 +666,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
     ui.add_space(8.0);
     if view != Kind::Opening && !(editing && b.sel.is_none()) {
         frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
             theme::section(ui, "Материал");
             match view {
                 Kind::Stairs => {

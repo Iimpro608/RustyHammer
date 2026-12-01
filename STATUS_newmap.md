@@ -267,3 +267,41 @@ Task list: leak trail, readiness check, cubemaps, full packing, decals — one c
      «Отмена» changes nothing, «Запустить» copies the map to the sandbox maps folder and shows the line. Passes at 1.0
      and 1.5, shots looked at. Not verified: that `-buildcubemaps` with `+map` builds and quits in GMod's engine
      branch, LDR vs HDR (the game builds the pictures for its own HDR setting), how long it takes.
+   After the review: «Запустить» runs only while the window asks about the open map (the control command cannot
+   skip it; another map's window or result is not shown); a map with HDR light gets two passes (`+mat_hdr_level 2`,
+   then `0`) and is taken back only when every point holds a picture in both sets; the row says «собраны не
+   везде: N из M» for a half-built map; only all-zero bodies count as placeholders; a compressed pak entry is not
+   read as blank; shiny detection follows nested `patch` includes and is forgotten when the content changes. Kept
+   against the review: `-buildcubemaps` is a launch option of the Source engine (build on map load, then quit), not
+   only the console command; unverified here because the game is not started.
+   Readiness review fixes: `light_dynamic` and `point_spotlight` no longer count as light (vrad bakes neither); «in
+   the void» only when the thing is outside every brush including the sky room and a displacement's reach, else the
+   ordinary hole; the hole test can be stopped («Остановить», op `stop`) and gives up after 5 min; a start that
+   fails stays in the window with its reason; lonely portals and stuck spawns past 3 get an «И ещё N» row.
+
+4. **«Упаковать карту для отправки»** (`src/content/sendpack.rs`, `src/ui/sendpack.rs`; «Файл → Упаковать карту для
+   отправки…»; control command `send_pack`: state, open, refresh, pack, close).
+   - What the map uses is read from the built BSP itself (texdata materials except tools/, static props, entity
+     models, `skyname` → six sides and the HDR set when it exists, `detailmaterial`, overlay/decal `material`/
+     `texture`, sound file names in any key, `effect_name`), so a foreign map is judged the same way. Each is
+     followed: model → parts (vvd, vtx, phy, ani) → the MDL's texture folders → VMT → its textures (more keys than
+     before: `$detail2`, `$dudvmap`, `$envmap` files, …), `patch` includes, water's `$bottommaterial` and the like.
+   - Everyone has: a file of the game's own VPKs (even when an addon here shadows it). Everything else — the
+     project folder, mounted folders, loose files in garrysmod/, addon folders and .gma packages — is listed with
+     its size, where it is read from and where the map uses it; files found nowhere are listed apart with what
+     names them. Particle files of the map's own folders go in when they hold an effect the map names, with a
+     `maps/<map>_particles.txt` manifest; effects not found in them are named as «если это эффекты игры, всё в
+     порядке» (the game's own particle names are not checked).
+   - «Упаковать» puts the files into the built map's pak (stored zip, as vbsp does) and lists again.
+   - `newmap_sendpack.py [scale]`: a sandbox folder plays an addon only this computer has (the game's crate model
+     under another name with all parts, a wall material and texture, a six-sided sky, a sound, a particle file),
+     mounted in the project; the map uses all of them (the sky through the saved file) plus a sound that is nowhere.
+     Before a build the window says to build first; after «Черновик» it lists every own file with its real size, the
+     addon's name and the use, the missing sound with the thing, nothing of the game; «Упаковать» → the BSP's pak
+     lump read back in Python holds each file byte for byte and the manifest, the build's own entries stay; «Проверить
+     снова» and close → reopen: nothing left to put in, the missing sound still named.
+   - Found while checking: a workshop .gma on this computer shadowed the game's `detail/detailsprites` — it was
+     listed as the map's own. Fixed: the game's VPKs win for the question «does the player have it».
+   - Not covered: a .gma or folder output instead of the pak (the pak is what a player downloads with the map);
+     compressed pak entries written by other tools are kept but not read; the game was not started with the packed
+     map.

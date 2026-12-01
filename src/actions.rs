@@ -724,6 +724,8 @@ pub enum Action {
     Ready(crate::ready::ReadyReq),
     /// «Собрать отражения»: op state, ask, cancel, run (the game takes them), close.
     Cubemaps(crate::cubemaps::CubeReq),
+    /// «Упаковать карту для отправки»: op state, open, refresh, pack, close.
+    SendPack(crate::content::sendpack::SendReq),
     Quit,
 }
 
@@ -831,7 +833,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1606,6 +1608,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Leak(r) => crate::leak::op(world, r),
         Action::Ready(r) => crate::ready::op(world, r),
         Action::Cubemaps(r) => crate::cubemaps::op(world, r),
+        Action::SendPack(r) => crate::content::sendpack::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);

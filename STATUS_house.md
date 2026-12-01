@@ -404,6 +404,23 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Check `scripts/checks/breakable.py [1.0|1.5]`: passes at both. Card → «Ломается» (stone guessed), undo/redo, «стекло», the glass look, «с одного удара», «Когда разбили» → lamp → «Включить», the break preview frame, save (only gains), reopen, draft BSP has the func_breakable with its brush model, material 0, health 1 and OnBreak → the lamp.
 - Not proven without the game: the sound and pieces, and how many hits each strength takes with GMod weapons.
 
+**Lift and drawbridge** (mech keys `lift`, `bridge`; `ui/mech.rs` `lift`, `bridge`, `end_grip`):
+- The block card's «Механизм» row has «Лифт» and «Подъёмный мост»; the mechanism is told apart by `rh_mech`.
+- «Лифт» is a `func_door` going up (`movedir -90 0 0`, `wait -1`, Toggle only, no use or touch). `func_movelinear` was not taken: it has only Open/Close/SetPosition, so one button cannot send it either way. `func_tracktrain` was not taken either: it needs `path_track`s and has no toggle.
+- How high it goes is found by `lift_plan`: the nearest block top beside the platform that is open to the sky; else 128 units. The way is written as `lip` = span − travel.
+- Two `func_button` posts are made in the same undo step: one beside the platform at the bottom, one on the found floor at the top. Each has `OnPressed` → the lift `Toggle`, and its own name («Лифт N: кнопка внизу/наверху»).
+- The lift card: «Поднимается на» (units), speed, «Показать движение».
+- «Подъёмный мост» is a `func_door_rotating` hinged on the top edge at one end of the long side, about X or Y. The reverse flag is set so the free end rises (`bridge_hinge`). Use Opens is on: the player presses E.
+- The bridge card: «Петли у этого края / у того края» (hinge and flags rewritten), angle, speed, «Показать движение».
+- The selected sliding or turning mechanism shows where it ends up: a blue frame of its blocks, with a grip. Dragging the grip moves that end, along the slide line or on the turn's plane (grid 8 units / 5°, Ctrl free).
+  - The release writes `lip` (func_door), `movedistance` (func_movelinear) or `distance` + the reverse flag (func_door_rotating), as one undo step. Esc drops the drag.
+  - The grip works only with the selecting tools and not while a motion plays.
+- Check `scripts/checks/lift.py [1.0|1.5]`: passes at both.
+  - Lift: platform beside a ledge → a lift up to the ledge, both buttons picked by click, one undo takes all three, redo, the grip dragged to 184, one undo.
+  - Bridge: the hinge on its end with the free end rising, «у того края» plus undo, the grip dragged to 45°.
+  - Save (only gains) and reopen; the draft BSP has the lift's lip, both buttons' OnPressed → the lift Toggle, and the bridge's distance, hinge and flags.
+- Not proven without the game: that the lift stops flush with the ledge and both buttons send it, and that the bridge rises the side shown.
+
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.

@@ -667,6 +667,17 @@ pub enum MechReq {
         #[serde(default)]
         ent: Option<u64>,
     },
+    /// The selected blocks (or `ids`) become an invisible wall: for players only, or (`all`) for NPCs too;
+    /// with `material` they become seen again with it.
+    Clip {
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+        #[serde(default)]
+        material: Option<String>,
+    },
+    SideMats { ids: Vec<u64> },
     /// Takes away the row at `index` of `from`.
     Unlink { from: u64, index: usize },
     /// Gives a thing a plain name; its map name and every link to it follow.
@@ -847,6 +858,28 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         MechReq::Make { kind, ids } => make(world, &kind, ids),
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
         MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
+        MechReq::SideMats { ids } => {
+            let ed = world.resource::<Editor>();
+            let mut out = serde_json::Map::new();
+            for id in ids {
+                let t = ed.doc.solid(id).ok_or(format!("нет блока {id}"))?;
+                let m: Vec<String> = crate::brushedit::side_kvs(t).iter().map(|kv| kv.iter().find(|(k, _)| k == "material").map(|(_, v)| crate::vfs::normalize(v)).unwrap_or_default()).collect();
+                out.insert(id.to_string(), json!(m));
+            }
+            Ok(Value::Object(out))
+        }
+        MechReq::Clip { all, ids, material } => {
+            if let Some(ids) = ids {
+                crate::brushes::select(world, ids, false, None, None);
+            }
+            if world.resource::<crate::brushes::BrushSel>().ids.is_empty() {
+                return Err("Сначала выберите блок".into());
+            }
+            match material {
+                Some(m) => crate::faces::material_whole(world, "Видимая стена", &m),
+                None => crate::faces::material_whole(world, "Невидимая стена", if all { crate::layers::CLIP_ALL } else { crate::layers::CLIP_PLAYERS }),
+            }
+        }
         MechReq::LadderPlan { a, top, normal, ent } => {
             let b = world.resource::<crate::brushes::Brushes>();
             let p = match (ent, a, top, normal) {
@@ -1151,6 +1184,12 @@ fn middle(world: &World, id: u64) -> Option<[f64; 3]> {
 fn prepare(world: &mut World) {
     if world.get_resource::<Editor>().is_none() {
         return;
+    }
+    let off = world.get_resource::<crate::editor::ViewState>().is_some_and(|v| v.layers_off.contains(&crate::layers::Layer::Helpers));
+    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+        if u.mech.helpers_off != off {
+            u.mech.helpers_off = off;
+        }
     }
     let sel = selected_entity(world);
     let pv = world.resource::<Preview>().0.map(|p| p.1);

@@ -145,7 +145,7 @@ pub struct Brushes {
     cols: std::sync::OnceLock<HashMap<(i64, i64), Vec<u64>>>,
     pub hidden: HashSet<u64>,
     /// Layer switches of the view: «Блоки мира» off, «Вода» off. What is not drawn is not picked.
-    off: (bool, bool),
+    off: (bool, bool, bool),
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
     pub stale: Vec<Stale>,
@@ -598,7 +598,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         adj: None,
         cols: std::sync::OnceLock::new(),
         hidden: HashSet::new(),
-        off: (false, false),
+        off: (false, false, false),
         moved: Vec::new(),
         stale,
         rev: 1,
@@ -687,21 +687,26 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 
 impl Brushes {
     pub(crate) fn pickable(&self, id: u64) -> bool {
-        self.info.get(&id).is_some_and(|i| !i.geo.disp && (!i.geo.tools || i.geo.trigger) && !self.hidden.contains(&id) && self.shown(i))
+        self.info.get(&id).is_some_and(|i| !i.geo.disp && (!i.geo.tools || i.geo.trigger || i.geo.clip) && !self.hidden.contains(&id) && self.shown(i))
     }
 
     fn shown(&self, i: &Info) -> bool {
-        !(if i.geo.water { self.off.1 } else { self.off.0 })
+        !(if i.geo.trigger || i.geo.clip { self.off.2 } else if i.geo.water { self.off.1 } else { self.off.0 })
     }
 
     /// The nearest brush under a click: like [`Self::ray`], without the layers switched off.
     pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
-        let off: HashSet<u64> = if self.off == (false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
+        let off: HashSet<u64> = if self.off == (false, false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
         self.ray(o, d, &off, false)
     }
 
     /// The nearest pickable brush on a Source ray.
     pub fn ray(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool) -> Option<(u64, f64)> {
+        self.cast(o, d, skip, any_kind, true)
+    }
+
+    /// [Self::ray]; without helpers zones and invisible walls are passed through: nothing stands on them.
+    fn cast(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool, helpers: bool) -> Option<(u64, f64)> {
         let mut best: Option<(u64, f64)> = None;
         // a vertical ray only meets the brushes of its column; the height check fires hundreds of them
         let all: Box<dyn Iterator<Item = (&u64, &Info)>> = if d[0] == 0.0 && d[1] == 0.0 {
@@ -713,7 +718,7 @@ impl Brushes {
             Box::new(self.info.iter())
         };
         for (id, i) in all {
-            if skip.contains(id) || i.geo.disp || self.hidden.contains(id) || (!any_kind && i.geo.tools && !i.geo.trigger) {
+            if skip.contains(id) || i.geo.disp || self.hidden.contains(id) || (!any_kind && i.geo.tools && !i.geo.trigger && !i.geo.clip) || (!helpers && (i.geo.trigger || i.geo.clip)) {
                 continue;
             }
             let Some(t0) = slab(o, d, i.geo.lo, i.geo.hi) else { continue };
@@ -865,7 +870,7 @@ impl Brushes {
         let o = Vec3::from_array(to_bevy32([x as f32, y as f32, from as f32]));
         if let Some(t) = &self.terrain {
             if let Some(up) = t.ray(o, Vec3::Y, reach as f32) {
-                let other = self.ray([x, y, from], [0.0, 0.0, 1.0], skip, false).map(|h| h.1).unwrap_or(f64::MAX);
+                let other = self.cast([x, y, from], [0.0, 0.0, 1.0], skip, false, false).map(|h| h.1).unwrap_or(f64::MAX);
                 if up.t as f64 <= other + 0.5 {
                     return Some(from + up.t as f64);
                 }
@@ -877,7 +882,7 @@ impl Brushes {
                 best = Some(from - h.t as f64);
             }
         }
-        if let Some((_, t)) = self.ray([x, y, from], [0.0, 0.0, -1.0], skip, false) {
+        if let Some((_, t)) = self.cast([x, y, from], [0.0, 0.0, -1.0], skip, false, false) {
             let z = from - t;
             best = Some(best.map_or(z, |b: f64| b.max(z)));
         }
@@ -1348,7 +1353,7 @@ fn update(world: &mut World) {
     }
     let off = {
         let v = world.resource::<ViewState>();
-        (v.layers_off.contains(&crate::layers::Layer::Brushes), v.layers_off.contains(&crate::layers::Layer::Water))
+        (v.layers_off.contains(&crate::layers::Layer::Brushes), v.layers_off.contains(&crate::layers::Layer::Water), v.layers_off.contains(&crate::layers::Layer::Helpers))
     };
     if world.resource::<Brushes>().off != off {
         world.resource_mut::<Brushes>().off = off;

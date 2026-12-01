@@ -1616,7 +1616,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
                 let (shape, sides, material) = {
                     let u = world.resource::<UiState>();
-                    (u.block_shape_now, u.block_sides, u.block_material.clone())
+                    let m = match (u.mech.clip, u.mech.clip_all) {
+                        (true, true) => crate::layers::CLIP_ALL.to_string(),
+                        (true, false) => crate::layers::CLIP_PLAYERS.to_string(),
+                        _ => u.block_material.clone(),
+                    };
+                    (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
@@ -2977,7 +2982,7 @@ fn ui_system(
             theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
         }
         things::cursor_hint(ui.ctx(), u);
-        if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
+        if let (Tool::Block, Some(lib), false) = (&u.tool, lib.as_deref(), u.mech.zone || u.mech.clip) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
         }
         if u.tool == Tool::Build {
@@ -3717,9 +3722,31 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Thing => {}
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, if u.mech.zone { "Новая зона" } else { "Новый блок" });
+                theme::section(ui, if u.mech.zone { "Новая зона" } else if u.mech.clip { "Новая невидимая стена" } else { "Новый блок" });
                 let r = ui.checkbox(&mut u.mech.zone, "Зона: невидимая, срабатывает, когда в неё входят");
                 theme::mark(ui.ctx(), "block:zone", r.rect);
+                if r.changed() && u.mech.zone {
+                    u.mech.clip = false;
+                }
+                let r = ui.checkbox(&mut u.mech.clip, "Невидимая стена здесь");
+                theme::mark(ui.ctx(), "block:clip", r.rect);
+                if r.changed() && u.mech.clip {
+                    u.mech.zone = false;
+                }
+                if u.mech.clip {
+                    ui.label(theme::faint(mech::CLIP_WHAT));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.label(kb("Не пускает"));
+                        for (all, label) in [(false, "только игроков"), (true, "игроков и NPC")] {
+                            let r = theme::chip(ui, &u.icons, None, label, None, u.mech.clip_all == all);
+                            theme::mark(ui.ctx(), format!("block:clip:{}", if all { "all" } else { "players" }), r.rect);
+                            if cutout::taken(&r) {
+                                u.mech.clip_all = all;
+                            }
+                        }
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

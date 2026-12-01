@@ -29,6 +29,64 @@ pub struct MechUi {
     drag: Option<(u64, &'static str, f32)>,
     /// The «Блок» tool draws a zone.
     pub zone: bool,
+    /// The «Блок» tool draws an invisible wall; for NPCs too when `clip_all`.
+    pub clip: bool,
+    pub clip_all: bool,
+    /// The layer of invisible walls and zones is switched off in the view.
+    pub helpers_off: bool,
+}
+
+/// Whether the selected blocks are one kind of invisible wall, every side of every one: Some(true) when it
+/// stops NPCs too. A mix is neither: the card offers to make it one.
+fn clip_of(ed: &Editor, ids: &[u64]) -> Option<bool> {
+    let mut mats: HashSet<String> = HashSet::new();
+    for id in ids {
+        let text = ed.doc.solid(*id)?;
+        mats.extend(crate::brushedit::side_kvs(text).iter().map(|kv| crate::vfs::normalize(kv.iter().find(|(k, _)| k == "material").map(|(_, v)| v.as_str()).unwrap_or(""))));
+    }
+    match (mats.len(), mats.iter().next().map(String::as_str)) {
+        (1, Some(crate::layers::CLIP_ALL)) => Some(true),
+        (1, Some(crate::layers::CLIP_PLAYERS)) => Some(false),
+        _ => None,
+    }
+}
+
+/// What an invisible wall is, in one sentence.
+pub const CLIP_WHAT: &str = "В игре её не видно, но сквозь неё не пройти; пули и брошенные вещи пролетают.";
+
+/// «Невидимая стена» on the card of selected blocks: make them one, switch who it stops, or show them again.
+fn clip_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) {
+    let ids: Vec<u64> = v.ids.iter().copied().collect();
+    let now = clip_of(ed, &ids);
+    theme::rule(ui);
+    theme::section(ui, "Невидимая стена");
+    ui.label(theme::faint(CLIP_WHAT));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        if now.is_some() {
+            ui.label(super::kb("Не пускает"));
+        }
+        for (all, label, tip) in [(false, "только игроков", "Игроки упираются; NPC и машины проходят"), (true, "игроков и NPC", "Не проходит никто живой")] {
+            let label = if now.is_some() { label.to_string() } else { format!("Сделать невидимой: {label}") };
+            if chip(ui, u, &format!("clip:{}", if all { "all" } else { "players" }), &label, now == Some(all), tip) && now != Some(all) {
+                actions.push(Action::Mech(MechReq::Clip { all, ids: None, material: None }));
+            }
+        }
+    });
+    if now.is_some() {
+        let r = ui.button("Сделать видимой").on_hover_text("Блок получит обычный материал и станет виден в игре");
+        named(ui, "mech:clip:show", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Clip { all: false, ids: None, material: Some(u.block_material.clone()) }));
+        }
+    }
+    let mut shown = !u.mech.helpers_off;
+    let r = ui.checkbox(&mut shown, "Показывать в редакторе невидимые стены и зоны");
+    named(ui, "mech:helpers", &r);
+    if shown == u.mech.helpers_off {
+        let l = vec![crate::layers::Layer::Helpers.code().to_string()];
+        actions.push(Action::Layers { show: shown.then(|| l.clone()), hide: (!shown).then_some(l), only: None, only_mine: None });
+    }
 }
 
 fn index<'a>(m: &'a mut MechUi, ed: &Editor) -> &'a Index {
@@ -166,6 +224,9 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     named(ui, "mech:ladder", &r);
     if super::cutout::taken(&r.on_hover_text("Лестница, по которой лезут вверх по этой стене: нажмите на стену внизу и тяните вверх")) {
         actions.tool_req = Some(crate::actions::ToolReq::Ladder);
+    }
+    if head.as_ref().is_none_or(|(_, h)| h.class().eq_ignore_ascii_case("func_detail")) {
+        clip_block(ui, u, actions, ed, v);
     }
     // a foreign brush entity with outputs of its own still shows them
     if let Some((id, h)) = head.filter(|(_, h)| !h.conn.is_empty()) {

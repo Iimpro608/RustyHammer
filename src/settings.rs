@@ -86,6 +86,8 @@ pub struct Settings {
     pub daylight: bool,
     /// The note about editing a dark map in even light was read.
     pub daylight_hint_seen: bool,
+    /// The offer to show a map with its own weather in the game light was answered.
+    pub game_view_hint_seen: bool,
     /// Lines on the ground of the 3D view every few metres, with the edge of the map.
     pub ground_grid: bool,
 }
@@ -133,6 +135,7 @@ impl Default for Settings {
             problems_ignored: Vec::new(),
             daylight: false,
             daylight_hint_seen: false,
+            game_view_hint_seen: false,
             ground_grid: false,
         }
     }

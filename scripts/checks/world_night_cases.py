@@ -9,8 +9,8 @@ Sandbox scratchpad/sbnightc with the maps of nightmap.py: 'bare' (no lamp, no mo
   - N in the game view says where day and night are set;
   - «Добавить туман» after «Туман» was switched off and the fog undone shows the new fog;
   - «Время суток → Ночь» on a map without a moon adds the moon and its disc, saved with Ctrl+S;
-  - the next map opens with its own view: «Светлее» off, the fog on, the flat view for a map without weather,
-    and the bar offers «Добавить туман» on a fogless map opened after a fogged one (both unedited);
+  - the next map opens with its own view: «Светлее» off, the fog on, the flat view (its night for a map with
+    weather, even light without), and the bar offers «Добавить туман» on a fogless map opened after a fogged one (both unedited);
   - the master controller wins: its fog off, its far clip on and switched off by «Край мира»."""
 import json, math, os, shutil, subprocess, sys, time
 
@@ -113,6 +113,16 @@ def look(name, eye, p):
     e.call(cmd='camera', pos=list(eye), ang=nightmap.aim(eye, p))
     settle(8)
     time.sleep(0.4)
+    # the game light adapts its exposure about a stop a second, and only while frames are drawn: draw until
+    # it holds still, so pictures are compared at the same exposure
+    t0, last = time.time(), None
+    while time.time() - t0 < 15:
+        settle(30)
+        x = light().get('exposure')
+        if last is not None and x is not None and abs(x - last) < 0.002:
+            break
+        last = x
+    settle(4)
     return patch(shot(name))
 
 
@@ -251,8 +261,13 @@ try:
     bar_open()
     lt = light()
     out['night_after'] = {k: lt.get(k) for k in ('mode', 'brighter', 'farz', 'lift')}
-    check(lt.get('mode') == FAST, f'the night map opens in the game view: {lt.get("mode")}')
+    night = (e.call(cmd='status').get('env') or {}).get('night')
+    check(lt.get('mode') == FLAT and night, f'the night map opens in the flat view\'s night, not the last map\'s game view: {lt.get("mode")}, night {night}')
     check(not lt.get('brighter') and lt.get('lift') == 1.0, f'«Светлее» does not follow into the next map: {lt.get("brighter")}, lift {lt.get("lift")}')
+    # the fog switch lives in the game light
+    mode(1)
+    wait_light()
+    lt = light()
     check(lt.get('farz') == nightmap.FOG['farz'] and rect('light:fog') is not None, f'the night map\'s fog and far edge are on: farz {lt.get("farz")}')
     shot('night_after')
     # an unedited fogless map after an unedited fogged one: both at revision 0
@@ -266,6 +281,10 @@ try:
     # 7. the master controller: fog off, far clip on; «Край мира» switches the clip off
     open_map('clip')
     bar_open()
+    opened = light().get('mode')
+    check(opened == FLAT, f'the clip map opens in the flat view: {opened}')
+    # the far clip is the game's: seen in the game light
+    mode(1)
     lt = light()
     near = block('clip_500', 0)
     mid = block('clip_1800', 1)

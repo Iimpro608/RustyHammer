@@ -141,7 +141,14 @@ pub fn system(
     if let Some(t) = note {
         ctx.request_repaint_after(NOTE_FOR.saturating_sub(t.elapsed()));
     }
-    let w = (view.width() - 24.0).max(200.0);
+    let mut w = (view.width() - 24.0).max(200.0);
+    // the light bar keeps the top right corner of the view: the line ends short of it, its button stays clickable
+    let light = egui::LayerId::new(egui::Order::Middle, egui::Id::new("light_bar"));
+    if let Some(r) = ctx.memory(|m| m.areas().visible_last_frame(&light).then(|| m.area_rect(light.id)).flatten()) {
+        if r.top() < view.top() + 10.0 + HEIGHT + 8.0 && r.left() > view.left() + 12.0 + 200.0 {
+            w = w.min(r.left() - 8.0 - (view.left() + 12.0));
+        }
+    }
     let tone = if missing || (stale && asked && !reading && !dirty) { Tone::Warn } else { Tone::Note };
     egui::Area::new(egui::Id::new("nogame_view")).order(egui::Order::Middle).fixed_pos(view.left_top() + egui::vec2(12.0, 10.0)).show(&ctx, |ui| {
         bar(ui, w, "nogame:view", tone, |ui, room| {

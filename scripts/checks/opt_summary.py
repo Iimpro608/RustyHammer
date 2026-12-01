@@ -82,7 +82,13 @@ try:
     check(True, 'shot ' + e.shot('1_list'))
     e.click('opt:summary:portal', frames=10)
     p = e.call(cmd='opt', op='portal')
-    r, side = e.rect('opt:portal:scan'), e.rect('opt:tools')
+    # the panel scrolls there smoothly
+    t0 = time.time()
+    while time.time() - t0 < 3:
+        r, side = e.rect('opt:portal:scan'), e.rect('opt:tools')
+        if r and side and side[1] - 2 <= r[1] <= side[3]:
+            break
+        e.settle(4)
     check(p['scanned'] and p['count'] == 1, 'the doors row ran the door search')
     check(bool(r and side and side[1] - 2 <= r[1] <= side[3]), f'and brought «Порталы в дверях» into view: {r} in {side}')
     e.settle(6)

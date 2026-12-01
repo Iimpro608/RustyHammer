@@ -74,18 +74,19 @@ fn start(world: &mut World, rev: (u64, u64)) {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return };
     let text = ed.doc.render();
     let path = ed.doc.path.clone();
-    let portals = super::portal::find(world).0.iter().filter(|f| f.portal.is_ok()).count();
+    // the same count the door search shows as «Дверей без портала»
+    let portals = super::portal::find(world).0.len();
     let facts = super::props::facts(world);
     let doc = &world.resource::<Editor>().doc;
     let still = super::props::changes(doc, &facts, super::props::Kind::Static).len();
-    let fade = super::props::changes(doc, &facts, super::props::Kind::Fade).len();
+    let fade = super::fade::small_count(doc, &facts);
     let slot: Slot = Arc::new(Mutex::new(None));
     *job().lock().unwrap() = Some(slot.clone());
     with(|s| {
         s.busy = true;
         s.counts = Some(Counts { portals, fade, still, ..s.counts.unwrap_or_default() });
     });
-    let _ = std::thread::Builder::new().name("wfedit-optsummary".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("wfedit-optsummary".into()).spawn(move || {
         let Ok(doc) = Doc::from_text(path, text) else {
             *slot.lock().unwrap() = Some((rev, 0, 0));
             return;
@@ -108,22 +109,37 @@ fn start(world: &mut World, rev: (u64, u64)) {
         let detail = super::detail::candidates(&doc, &look).len();
         *slot.lock().unwrap() = Some((rev, hidden, detail));
     });
+    if spawned.is_err() {
+        *job().lock().unwrap() = None;
+        with(|s| s.busy = false);
+    }
 }
 
 fn drive(world: &mut World) {
+    let now = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
     let done = job().lock().unwrap().as_ref().and_then(|s| s.lock().unwrap().take());
     if let Some((rev, hidden, detail)) = done {
         *job().lock().unwrap() = None;
         with(|s| {
             s.busy = false;
-            s.rev = Some(rev);
-            s.counts = Some(Counts { hidden, detail, ..s.counts.unwrap_or_default() });
+            // a count of a map that has changed since is dropped, the next round counts it again
+            if Some(rev) == now {
+                s.rev = Some(rev);
+                s.counts = Some(Counts { hidden, detail, ..s.counts.unwrap_or_default() });
+            }
         });
     }
+    let Some(rev) = now else { return };
+    // another map: its list is not the old map's list
+    with(|s| {
+        if s.rev.is_some_and(|r| r.0 != rev.0) || s.seen.is_some_and(|(r, _)| r.0 != rev.0) {
+            s.counts = None;
+            s.rev = None;
+        }
+    });
     if world.get_resource::<crate::editor::ViewState>().is_none_or(|v| v.mode != crate::modes::Mode::Opt) {
         return;
     }
-    let Some(rev) = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision)) else { return };
     let go = with(|s| {
         if s.busy || s.rev == Some(rev) {
             return false;

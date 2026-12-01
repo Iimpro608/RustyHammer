@@ -103,8 +103,9 @@ fn start(world: &mut World) -> Result<(), String> {
     if !exe.is_file() {
         return Err(format!("Не нашёл сборщик навигации NavGen: {}. Укажите, где лежит NavGen.exe, в поле ниже.", exe.display()));
     }
-    let bsp = crate::lit::find_bsp(world).filter(|p| p.is_file()).ok_or("Сначала соберите карту кнопкой «Собрать»: навигация строится по собранной карте.")?;
+    let bsp = built(world).ok_or("Сначала соберите карту кнопкой «Собрать»: навигация строится по собранной карте.")?;
     let nav = bsp.with_extension("nav");
+    let was = std::fs::metadata(&nav).and_then(|m| m.modified()).ok();
     let name = bsp.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     // reports stay in the editor's own folder, not beside the map the game reads
     let reports = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("RustyHammer").join("navgen").join(&name);
@@ -116,6 +117,7 @@ fn start(world: &mut World) -> Result<(), String> {
     c.current_dir(&reports).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     quiet(&mut c);
     let mut child = c.spawn().map_err(|e| format!("NavGen не запустился: {e}"))?;
+    let pid = child.id();
     let run = Arc::new(Mutex::new(Run { line: "запускаю…".into(), pid: Some(child.id()), result: None }));
     *job().lock().unwrap() = Some(run.clone());
     with(|n| {
@@ -147,7 +149,8 @@ fn start(world: &mut World) -> Result<(), String> {
             let status = child.wait();
             let errs = errs.join().unwrap_or_default();
             let r = match (status, counts) {
-                (Ok(s), Some((areas, links, ladders))) if s.success() && nav.is_file() => Ok(Done { areas, links, ladders, nav, sec: t.elapsed().as_secs_f64() }),
+                (Ok(s), Some((areas, links, ladders))) if s.success() && fresh(&nav, was) => Ok(Done { areas, links, ladders, nav, sec: t.elapsed().as_secs_f64() }),
+                (Ok(s), _) if s.success() => Err("NavGen закончил, но файл навигации не записал.".into()),
                 (Ok(s), _) => Err(format!("NavGen закончил с ошибкой (код {}): {}", s.code().unwrap_or(-1), errs.last().cloned().unwrap_or(last))),
                 (Err(e), _) => Err(format!("NavGen: {e}")),
             };
@@ -155,17 +158,51 @@ fn start(world: &mut World) -> Result<(), String> {
             j.pid = None;
             j.result = Some(r);
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            kill(pid);
+            *job().lock().unwrap() = None;
+            with(|n| n.running = None);
+            e.to_string()
+        })?;
     Ok(())
 }
 
-fn stop() -> Result<(), String> {
-    let pid = job().lock().unwrap().as_ref().and_then(|r| r.lock().unwrap().pid).ok_or("навигация не собирается")?;
+/// The newest build the editor made of this map, or a .bsp of the same name beside the map file. The light
+/// preview override is left out: it may point at a build of another map.
+fn built(world: &World) -> Option<PathBuf> {
+    let mut cands = vec![super::bsp_path(world)];
+    if crate::app::is_plain(world) {
+        cands.push(world.resource::<Editor>().doc.path.with_extension("bsp"));
+    }
+    cands.into_iter().filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max_by_key(|x| x.0).map(|x| x.1)
+}
+
+/// The .nav was written by this run: a nav file, newer than whatever lay there before.
+fn fresh(nav: &Path, was: Option<std::time::SystemTime>) -> bool {
+    let Ok(m) = std::fs::metadata(nav) else { return false };
+    let newer = match (was, m.modified().ok()) {
+        (Some(a), Some(b)) => b > a,
+        (None, _) => true,
+        _ => false,
+    };
+    let magic = std::fs::File::open(nav).ok().and_then(|mut f| {
+        let mut b = [0u8; 4];
+        std::io::Read::read_exact(&mut f, &mut b).ok().map(|_| u32::from_le_bytes(b))
+    });
+    newer && magic == Some(0xFEED_FACE)
+}
+
+fn kill(pid: u32) {
     // only the NavGen this editor started, by its own process id
     let mut c = Command::new("taskkill");
     c.args(["/PID", &pid.to_string(), "/T", "/F"]);
     quiet(&mut c);
-    c.status().map_err(|e| e.to_string())?;
+    let _ = c.status();
+}
+
+fn stop() -> Result<(), String> {
+    let pid = job().lock().unwrap().as_ref().and_then(|r| r.lock().unwrap().pid).ok_or("навигация не собирается")?;
+    kill(pid);
     Ok(())
 }
 
@@ -217,6 +254,7 @@ pub fn op(world: &mut World, op: &str, path: Option<String>) -> Result<Value, St
             let p = path.unwrap_or_default();
             let mut st = world.resource_mut::<crate::settings::Settings>();
             st.navgen_exe = if p.trim() == DEFAULT_EXE { String::new() } else { p.trim().to_string() };
+            st.save().map_err(|e| format!("настройки не записаны: {e}"))?;
             with(|n| {
                 n.path_edit = None;
                 n.result = None;

@@ -37,6 +37,8 @@ pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, 
         crate::opt::detail::panel(ui, ready, rev, actions);
         ui.separator();
         crate::opt::portal::panel(ui, ready, rev, actions);
+        ui.separator();
+        crate::opt::fade::panel(ui, ready, rev, actions);
     });
     theme::mark(ui.ctx(), "opt:tools", tools.inner_rect);
 }

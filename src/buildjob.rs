@@ -89,6 +89,8 @@ pub struct JobState {
     pub stage_started: Option<Instant>,
     /// A line about the map itself shown on the window, not only in the details; true when it warns.
     pub note: Option<(String, bool)>,
+    /// Models the finished build could not load: its static copies are not in the map.
+    pub lost: Vec<String>,
 }
 
 /// The area line of the window, as shown.
@@ -254,7 +256,11 @@ fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], ow
         let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = t1.join();
         let _ = t2.join();
-        s3.lock().unwrap().exit = Some(code);
+        let out = s3.lock().unwrap().finished.as_ref().and_then(|f| f.get("out")?.as_str().map(std::path::PathBuf::from));
+        let lost = out.filter(|_| code == 0).map(|p| crate::opt::lost_of(&p)).unwrap_or_default();
+        let mut s = s3.lock().unwrap();
+        s.lost = lost;
+        s.exit = Some(code);
     });
     Ok((pid, state))
 }
@@ -596,7 +602,7 @@ fn status_json(b: &BuildUi) -> Value {
             "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
-            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "reused": s.reused,
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "lost": s.lost, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
             "shown": {
                 "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
@@ -860,6 +866,18 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     }
 }
 
+/// The models a build could not load, as the build window says it.
+fn lost_words(lost: &[String]) -> String {
+    let names: Vec<&str> = lost.iter().take(3).map(|m| m.rsplit('/').next().unwrap_or(m).trim_end_matches(".mdl")).collect();
+    let more = if lost.len() > 3 { format!(" и ещё {}", lost.len() - 3) } else { String::new() };
+    format!(
+        "Программа сборки не нашла {} ({}{more}) — в игре {} на карте не будет. Обычно это модель, файлов которой нет ни в игре, ни в «Ресурсах».",
+        crate::names::count(lost.len(), "модель", "модели", "моделей"),
+        names.join(", "),
+        if lost.len() == 1 { "её" } else { "их" }
+    )
+}
+
 /// What happened to the map's .nav when the map was put into the game; true when it asks for a step.
 fn nav_words(nav: Option<&Value>) -> Option<(String, bool)> {
     let nav = nav.filter(|v| v.is_object())?;
@@ -905,7 +923,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut copy = None;
     let mut open_log = None;
     let mut launch_now = false;
-    egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
+    // «Что тяжёлое» opens at the left of the 3D view; this window keeps clear of it at the view's bottom right
+    // the anchor counts from the work area the window is kept in
+    let right = crate::ui::theme::view_rect().right() - crate::ui::theme::work_rect().right() - 16.0;
+    let (corner, off) = if crate::opt::shown() { (egui::Align2::RIGHT_BOTTOM, egui::vec2(if right.is_finite() { right.min(-16.0) } else { -16.0 }, -48.0)) } else { (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)) };
+    let win = egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(corner, off).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
         ui.horizontal(|ui| {
@@ -1030,6 +1052,15 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let r = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::WARN).size(12.5)).wrap());
                 theme::mark(ui.ctx(), format!("job:note:{k}"), r.rect);
             }
+            if !st.lost.is_empty() {
+                let r = ui.add(egui::Label::new(egui::RichText::new(lost_words(&st.lost)).color(theme::WARN).size(12.5)).wrap());
+                theme::mark(ui.ctx(), "job:lost", r.rect);
+                let b = ui.small_button("Какие модели и где они стоят");
+                theme::mark(ui.ctx(), "job:lost:show", b.rect);
+                if b.clicked() {
+                    crate::opt::open_models();
+                }
+            }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
                     ui.label(theme::faint("Файлы карты не менялись — упаковка взята из прошлой сборки."));
@@ -1097,6 +1128,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             }
         });
     });
+    if let Some(w) = &win {
+        theme::mark(ctx, "job:win", w.response.rect);
+    }
     // a finished build's window goes with Esc like the other windows; a running one stays, Esc does not cancel
     if !running && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;

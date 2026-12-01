@@ -132,6 +132,13 @@ impl Views {
         &self.v[a.index()]
     }
 
+    /// Forgets a drag in progress in every view: its release then does nothing.
+    pub fn drop_drags(&mut self) {
+        for v in self.v.iter_mut() {
+            v.drag = None;
+        }
+    }
+
     /// Puts the open views side by side along the bottom of the 3D view.
     pub fn arrange(&mut self) {
         for v in self.v.iter_mut() {
@@ -164,7 +171,7 @@ pub struct CamInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: (&[([f32; 3], [f32; 3])], &[u64]), view_rect: Rect, mut zones: Option<&mut crate::zones::Top>) {
+pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: (&[([f32; 3], [f32; 3])], &[u64]), bk: Option<&crate::brushes::Brushes>, view_rect: Rect, mut zones: Option<&mut crate::zones::Top>) {
     let open_n = u.extra.ortho.v.iter().filter(|v| v.on).count();
     let mut slot = 0;
     for a in Axis::ALL {
@@ -182,7 +189,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
             win = win.current_pos(pos);
         }
         let z = if a == Axis::Top { zones.as_deref_mut() } else { None };
-        win.show(ctx, |ui| view_ui(ui, u, cx, a, cam.as_ref(), mm, mm_tex, brushes, z));
+        win.show(ctx, |ui| view_ui(ui, u, cx, a, cam.as_ref(), mm, mm_tex, brushes, bk, z));
         if !open {
             u.extra.ortho.v[a.index()].on = false;
         }
@@ -190,7 +197,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
 }
 
 #[allow(clippy::too_many_arguments)]
-fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: (&[([f32; 3], [f32; 3])], &[u64]), mut zones: Option<&mut crate::zones::Top>) {
+fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option<&CamInfo>, mm: &Minimap, mm_tex: Option<TextureId>, brushes: (&[([f32; 3], [f32; 3])], &[u64]), bk: Option<&crate::brushes::Brushes>, mut zones: Option<&mut crate::zones::Top>) {
     let ai = a.index();
     let mut fit_sel = false;
     let picked: Vec<(u64, [f32; 3], [f32; 3])> = cx
@@ -350,6 +357,8 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         _ => Default::default(),
     };
     let mut best: Option<(f32, f32, u64)> = None;
+    let mut best_other: Option<(f32, f32, u64)> = None;
+    let mode = cx.view.mode;
     for (id, pi) in &cx.ents.pick {
         if !shown(cx, *id) {
             continue;
@@ -392,8 +401,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             if rr.contains(hp) {
                 let area = r.width() * r.height();
                 let d = r.center().distance(hp);
-                if best.is_none_or(|b| area < b.0 || (area == b.0 && d < b.1)) {
-                    best = Some((area, d, *id));
+                // a thing of another mode is not there for the pointer; it is only named when clicked
+                let slot = if crate::modes::ent_ok_in(mode, cx.ents, *id) { &mut best } else { &mut best_other };
+                if slot.is_none_or(|b| area < b.0 || (area == b.0 && d < b.1)) {
+                    *slot = Some((area, d, *id));
                 }
             }
         }
@@ -436,6 +447,9 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
     }
     let hovered_id = best.map(|b| b.2);
+    // a block of another mode is not there for the pointer, as in the 3D view
+    let brush_kind = brush_hover.map(|b| crate::modes::thing_of_brush_in(bk, cx.ed, b.1)).filter(|t| mode != crate::modes::Mode::All && !mode.picks(*t));
+    let brush_hover = brush_hover.filter(|_| brush_kind.is_none());
 
     // the selected brushes: drag inside to move them, a side handle of a single one to move that side
     let mut grab: Option<Drag> = None;
@@ -507,7 +521,8 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             (_, Some(id)) => {
                 let ids = if cx.sel.ids.contains(&id) { cx.sel.ids.iter().copied().collect() } else { cx.groups.expand(&[id]) };
                 if !cx.sel.ids.contains(&id) {
-                    cx.actions.push(Action::Select { ids: Some(ids.clone()), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
+                    // the thing itself, widened to its group by the selection, as a click does
+                    cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
                 }
                 Drag::Move { start, ids }
             }
@@ -522,6 +537,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     }
     if resp.drag_stopped() {
         let end = resp.interact_pointer_pos().or(hover);
+        let mut note = None;
         let v = &u.extra.ortho.v[ai];
         match (v.drag.as_ref(), end) {
             (Some(Drag::Move { start, ids }), Some(p)) => {
@@ -549,6 +565,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             (Some(Drag::Boxed { start }), Some(p)) => {
                 let r = Rect::from_two_pos(*start, p);
                 let mut ids = Vec::new();
+                let mut other: Vec<crate::modes::Thing> = Vec::new();
                 for (id, pi) in &cx.ents.pick {
                     if !shown(cx, *id) {
                         continue;
@@ -559,14 +576,25 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                     }
                     let c = a.flat([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]);
                     if r.contains(to_screen(v, rect, c)) {
-                        ids.push(*id);
+                        if crate::modes::ent_ok_in(mode, cx.ents, *id) {
+                            ids.push(*id);
+                        } else if let Some(t) = cx.ents.thing.get(id).filter(|t| !other.contains(t)) {
+                            other.push(*t);
+                        }
                     }
+                }
+                if ids.is_empty() && !other.is_empty() {
+                    let m = crate::modes::home_of(&other);
+                    note = Some((format!("В рамке только {} — они выбираются в режиме «{}»", crate::modes::words_of(&other), m.def().label), m));
                 }
                 cx.actions.push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: !shift, min: None, max: None, exact: false });
             }
             _ => {}
         }
         u.extra.ortho.v[ai].drag = None;
+        if let Some((text, m)) = note {
+            super::modebar::say_ui(u, text, Some(m));
+        }
     }
     let zone_click = resp.clicked() && hover.is_some_and(|hp| {
         let w = to_world(&u.extra.ortho.v[ai], rect, hp);
@@ -582,6 +610,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             (None, None) if !shift => {
                 cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
                 cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
+                let other = best_other.and_then(|b| cx.ents.thing.get(&b.2).copied()).or(brush_kind);
+                if let Some(t) = other {
+                    super::modebar::say_ui(u, format!("Здесь {} — они выбираются в режиме «{}»", t.words(), t.home().def().label), Some(t.home()));
+                }
             }
             (None, None) => {}
         }

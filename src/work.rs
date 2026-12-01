@@ -204,6 +204,7 @@ pub fn where_find(world: &mut World, q: WhereQuery, step: Option<i64>, select_al
             let v = world.resource::<ViewState>();
             ids.into_iter().filter(|id| !v.hidden.contains(id)).collect()
         };
+        crate::modes::follow(world, &visible, &[]);
         world.resource_mut::<Selection>().ids = visible.into_iter().collect();
     }
     let f = world.resource::<Finder>();

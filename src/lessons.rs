@@ -249,6 +249,8 @@ pub struct Lessons {
     ground0: Option<((usize, usize), Vec<Vec<f64>>, Vec<Vec<f64>>)>,
     /// Since the step began: most the ground rose, sank, and most a blend alpha moved (shown to checks).
     moved: [f64; 3],
+    /// The step the work mode was last switched for: once per step, so a user who leaves the mode keeps it.
+    mode_for: Option<(usize, usize)>,
 }
 
 /// Per patch: vertex heights and blend alphas.
@@ -307,7 +309,10 @@ fn holds(world: &mut World, d: &Done) -> bool {
     let n = d.n.max(1);
     if let Some(g) = &d.group {
         let u = world.resource::<UiState>();
-        if u.tg.shown().map(|x| x.code()) != Some(g.as_str()) {
+        // a work mode lays its group out on the strip itself
+        let m = crate::modes::current(world);
+        let in_mode = m != crate::modes::Mode::All && m.def().groups.iter().any(|x| x.code() == g.as_str());
+        if !in_mode && u.tg.shown().map(|x| x.code()) != Some(g.as_str()) {
             return false;
         }
     }
@@ -653,6 +658,31 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
     v
 }
 
+/// A step that needs a tool of another work mode switches there by itself, once.
+fn follow_mode(world: &mut World, at: (usize, usize), d: &Done) {
+    use crate::modes::{self, Mode};
+    if world.resource::<Lessons>().mode_for == Some(at) {
+        return;
+    }
+    world.resource_mut::<Lessons>().mode_for = Some(at);
+    let cur = modes::current(world);
+    if cur == Mode::All {
+        return;
+    }
+    let group = d.group.as_deref().and_then(|g| crate::ui::toolgroups::Group::ALL.into_iter().find(|x| x.code() == g));
+    let fits_group = group.is_none_or(|g| cur.def().groups.contains(&g));
+    let fits_row = d.row.as_deref().is_none_or(|r| modes::tools(cur, false).iter().any(|t| t.id == r));
+    if fits_group && fits_row {
+        return;
+    }
+    let home = match (d.row.as_deref(), group) {
+        (Some(r), _) => modes::MODES.iter().find(|m| m.mode != Mode::All && modes::tools(m.mode, false).iter().any(|t| t.id == r)).map(|m| m.mode),
+        (None, Some(g)) => modes::home_of_group(g),
+        _ => None,
+    };
+    world.resource_mut::<UiState>().mode_req = Some(home.unwrap_or(Mode::All));
+}
+
 /// Starts a pending lesson once its map is open, and moves a running one on when its step is done.
 pub fn check(world: &mut World) {
     drive_stroke(world);
@@ -693,6 +723,7 @@ pub fn check(world: &mut World) {
         finish(world);
         return;
     };
+    follow_mode(world, (li, si), &step.done);
     if (step.done.rise.is_some() || step.done.dig.is_some() || step.done.painted) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z, _)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
         let (z, a) = ground_now(world);
         world.resource_mut::<Lessons>().ground0 = Some(((li, si), z, a));

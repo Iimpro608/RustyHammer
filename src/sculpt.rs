@@ -1135,7 +1135,7 @@ fn value_noise(x: f64, y: f64) -> f64 {
 }
 
 /// The stroke is over: things on the changed ground follow it, in the same undo step.
-fn finish(world: &mut World) {
+pub(crate) fn finish(world: &mut World) {
     let (id, before) = {
         let mut s = world.resource_mut::<Stroke>();
         s.allow = HashMap::new();

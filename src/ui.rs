@@ -17,7 +17,7 @@ mod grips;
 mod guide;
 mod handles;
 mod lift;
-mod more;
+pub(crate) mod more;
 mod newmap;
 mod nogame;
 mod ortho;
@@ -32,7 +32,9 @@ pub(crate) mod terrain;
 pub(crate) mod theme;
 mod things;
 pub(crate) mod mech;
-mod toolgroups;
+pub(crate) mod toolgroups;
+pub(crate) mod modebar;
+mod optpanel;
 mod windows;
 
 pub use extra::ui_command;
@@ -128,6 +130,8 @@ enum Tab {
     Browser,
     Props,
     World,
+    /// The «Оптимизация» mode's panel.
+    Opt,
 }
 
 #[derive(Component)]
@@ -256,6 +260,14 @@ pub struct UiState {
     pub(crate) extra: extra::ExtraUi,
     /// Esc was taken by the keys this frame.
     esc_done: bool,
+    /// A work mode asked for by its key, the top bar, the command search or a lesson; switched next.
+    pub mode_req: Option<crate::modes::Mode>,
+    /// A command to run once that switch is done.
+    pub mode_then: Option<Cmd>,
+    /// «…» on the strip of a mode in «Простой»: its other tools are shown too.
+    mode_more: bool,
+    /// What the mode did with the last pick, by the cursor.
+    pub mode_note: Option<modebar::Note>,
 }
 
 impl UiState {
@@ -267,6 +279,19 @@ impl UiState {
     /// The 3D view between the panels as of the last frame, in interface points.
     pub fn view_area(&self) -> Option<egui::Rect> {
         self.extra.marks.get("view").copied()
+    }
+
+    /// «Выбор» in hand, no tool row open, no mode switch waiting: a map opens without what was held over
+    /// the one before it.
+    pub fn drop_tool(&mut self) {
+        self.tool = Tool::Select;
+        self.tg.open = None;
+        self.tg.more = false;
+        self.tg.mode_req = None;
+        self.mode_req = None;
+        self.mode_then = None;
+        self.mode_more = false;
+        self.mode_note = None;
     }
 
     /// Bookmarks and variants are read again in a couple of frames.
@@ -350,6 +375,10 @@ impl UiState {
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
             esc_done: false,
+            mode_req: None,
+            mode_then: None,
+            mode_more: false,
+            mode_note: None,
         }
     }
 }
@@ -365,7 +394,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, terrain::label.after(ui_system))
         .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
-        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds).chain().before(actions::run_actions))
+        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
@@ -720,12 +749,19 @@ fn hotkeys(
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     ui.esc_done = false;
-    if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
-        return;
-    }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    // Alt and a number: the work modes, from anywhere and in the middle of a drag too (the switch drops it)
+    if !ui.typing && alt && !ctrl && !shift {
+        if let Some(m) = crate::modes::digit(&keys).and_then(crate::modes::by_key) {
+            ui.mode_req = Some(m);
+            return;
+        }
+    }
+    if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
+        return;
+    }
     let jp = |k| keys.just_pressed(k);
     let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty());
     if jp(KeyCode::Escape) {
@@ -870,8 +906,22 @@ fn hotkeys(
         ui.terrain.stamp_yaw = (ui.terrain.stamp_yaw + if shift { -45.0 } else { 45.0 }).rem_euclid(360.0);
         return;
     }
+    // in a mode the numbers take its tools, in the order of its strip; the same number is another tool in
+    // another mode
+    let mode = view.mode;
+    if mode != crate::modes::Mode::All && !ctrl && !alt && !shift {
+        if let Some(i) = crate::modes::digit(&keys) {
+            let simple = ui.simple && !ui.mode_more;
+            if let Some(d) = crate::modes::tools(mode, simple).get(i) {
+                ui.extra.cmds.push(d.cmd);
+                ui.tg.mode_req = d.mode;
+            }
+            return;
+        }
+    }
     for code in keys.get_just_pressed() {
-        if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt) {
+        // a key of a tool of another mode does nothing here
+        if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt).filter(|c| crate::modes::allows_cmd(mode, *c)) {
             ui.extra.cmds.push(c);
         }
     }
@@ -1711,9 +1761,24 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 } else if tool == Tool::Select {
                     // things and blocks are never selected together, and a frame that caught a thing is
                     // about that thing: blocks only when it caught none, and Shift adds to things already held
-                    let ids = box_pick(world, p0, p1);
+                    let (ids, mut other) = box_pick(world, p0, p1);
                     let adding_things = shift && !world.resource::<Selection>().ids.is_empty();
-                    let blocks = if ids.is_empty() && !adding_things { frame_blocks(world, p0, p1) } else { Vec::new() };
+                    let blocks = if ids.is_empty() && !adding_things {
+                        let (b, o) = frame_blocks(world, p0, p1);
+                        for t in o {
+                            if !other.contains(&t) {
+                                other.push(t);
+                            }
+                        }
+                        b
+                    } else {
+                        Vec::new()
+                    };
+                    if ids.is_empty() && blocks.is_empty() && !other.is_empty() {
+                        // a frame in a mode that caught only other kinds says so, instead of doing nothing
+                        let m = crate::modes::home_of(&other);
+                        crate::ui::modebar::say(world, format!("В рамке только {} — они выбираются в режиме «{}»", crate::modes::words_of(&other), m.def().label), Some(m));
+                    }
                     if !ids.is_empty() || blocks.is_empty() {
                         world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: !shift, min: None, max: None, exact: false });
                     }
@@ -1743,6 +1808,17 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
             u.overlay.cycle = None;
         }
         if crate::brushes::click(world, r.origin, *r.direction, shift, ctrl) {
+            return;
+        }
+        if crate::modes::current(world) != crate::modes::Mode::All {
+            // nothing of this mode under the click: what was picked stays as it was, nothing else is taken
+            let other = overlay::candidates_any(world, p, Some(r)).0.first().and_then(|id| crate::modes::ent_thing(world, *id));
+            if let Some(t) = other {
+                crate::ui::modebar::say(world, format!("Здесь {} — они выбираются в режиме «{}»", t.words(), t.home().def().label), Some(t.home()));
+            }
+            if !shift {
+                world.resource_mut::<Actions>().push(select_one(None, false));
+            }
             return;
         }
         explain::missed(world, r);
@@ -1790,12 +1866,13 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
 /// brushes as big as the map are left out, so a frame over a house takes the house and not the land.
 /// A brush the ground hides on every side (the 3D sky room under the map, a cellar under a hill) is not
 /// taken; one hidden only by other brushes is, as walls under a roof are part of the house.
-fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
+/// The kinds of the brushes the current mode left out come back beside them.
+fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> (Vec<u64>, Vec<crate::modes::Thing>) {
     let (lo, hi) = (a.min(b), a.max(b));
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
-    let Ok((cam, gt)) = q.single(world) else { return vec![] };
+    let Ok((cam, gt)) = q.single(world) else { return (vec![], vec![]) };
     let (cam, gt) = (cam.clone(), *gt);
-    let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return vec![] };
+    let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return (vec![], vec![]) };
     let mut out: Vec<u64> = brushes
         .info
         .iter()
@@ -1829,17 +1906,29 @@ fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
             })
         })
     });
+    let mode = crate::modes::current(world);
+    let mut other = Vec::new();
+    if mode != crate::modes::Mode::All {
+        out.retain(|id| {
+            let t = crate::modes::thing_of_brush(world, *id);
+            if !mode.picks(t) && !other.contains(&t) {
+                other.push(t);
+            }
+            mode.picks(t)
+        });
+    }
     out.sort_unstable();
-    out
+    (out, other)
 }
 
 /// Visible point entities whose origin projects inside the screen rectangle and is not behind
 /// or under the world (sky_camera below the terrain, sounds inside closed rooms).
-fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
+/// The kinds of the things the current mode left out come back beside them.
+fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> (Vec<u64>, Vec<crate::modes::Thing>) {
     let lo = a.min(b);
     let hi = a.max(b);
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
-    let Ok((cam, gt)) = q.single(world) else { return vec![] };
+    let Ok((cam, gt)) = q.single(world) else { return (vec![], vec![]) };
     let (cam, gt) = (cam.clone(), *gt);
     let eye = gt.translation();
     let mut inside = Vec::new();
@@ -1856,7 +1945,7 @@ fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
     }
     let none = HashSet::new();
     let ed = world.resource::<editor::Editor>();
-    inside
+    let seen: Vec<u64> = inside
         .into_iter()
         .filter(|(id, _)| ed.doc.get(*id).map(|e| !e.class().eq_ignore_ascii_case("sky_camera")).unwrap_or(true))
         .filter(|(_, at)| {
@@ -1866,7 +1955,19 @@ fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> Vec<u64> {
             dist < 1.0 || editor::cast(world, eye, to / dist, &none, false).map(|h| h.t > dist - 24.0).unwrap_or(true)
         })
         .map(|(id, _)| id)
-        .collect()
+        .collect();
+    let mut other = Vec::new();
+    let ids = seen
+        .into_iter()
+        .filter(|id| {
+            let ok = crate::modes::ent_ok(world, *id);
+            if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !ok && !other.contains(t)) {
+                other.push(t);
+            }
+            ok
+        })
+        .collect();
+    (ids, other)
 }
 
 /// How far below a point the surface is (brushes, terrain and other things), looking down from a
@@ -2286,7 +2387,7 @@ type ExtraRes<'w, 's> = (
     Res<'w, CamCtl>,
 );
 type MoreRes<'w> = (ResMut<'w, Sounds>, ResMut<'w, Settings>, ResMut<'w, crate::faces::FaceUi>, Res<'w, crate::faces::FaceView>, ResMut<'w, crate::build::BuildUi>);
-type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>, Option<Res<'w, crate::hidden::HideSteps>>);
+type StageRes<'w> = (Res<'w, Finder>, Res<'w, Problems>, Option<Res<'w, work::BrushBoxes>>, Option<Res<'w, crate::brushes::BrushView>>, Option<Res<'w, crate::hidden::HideSteps>>, Option<Res<'w, crate::brushes::Brushes>>);
 
 fn sound_tidy(world: &mut World) {
     crate::sound::tidy(world);
@@ -2311,7 +2412,7 @@ fn ui_system(
     let (loaded, loader, places, diag, autosave, cli) = status_res;
     let (cam_q, mut mm, env, restore, groups, clip, figs, ctl) = extra;
     let (mut sounds, mut settings, mut face_ui, face_view, mut build_ui) = more;
-    let (finder, problems, brush_boxes, brush_view, hide_steps) = stage;
+    let (finder, problems, brush_boxes, brush_view, hide_steps, brush_set) = stage;
     let hide_steps = hide_steps.as_deref();
     // pictures for the rows of the hidden list
     if let (Some(cat), Some(st), true) = (catalog.as_mut(), hide_steps, ui_st.extra.hidden_list) {
@@ -2576,7 +2677,7 @@ fn ui_system(
             // switches into one menu; the saved note keeps to its dot's tooltip when there is no room for it
             let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
             let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), theme::TEXT_FAINT).size().x;
-            let mode_w = theme::segmented_width(ui, &modes);
+            let seg_w = theme::segmented_width(ui, &modes) + 6.0;
             let step_text = crate::names::num(view.grid as f64, if view.grid < 1.0 { 2 } else { 0 });
             let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
             const B: f32 = 28.0;
@@ -2585,10 +2686,16 @@ fn ui_system(
             let row_w = 7.0 * (B + gap) + 6.0;
             let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
             let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
-            let fold_w = B + gap + 12.0;
+            // the folded view switches are a text menu «Вид ▾», wider than one icon
+            let fold_w = ui.painter().layout_no_wrap("Вид ▾".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap + 12.0;
             // the right side is laid out for the wider of the two menu rows, so switching the layout does not
             // fold or unfold it
             let reserve = other_w.map_or(0.0, |w| (w - menus_w).max(0.0));
+            // the work mode switch loses its name before anything would overlap once all else is folded
+            let least = if simple { 0.0 } else { more_w } + fold_w + 14.0;
+            let room = ui.available_width() - reserve - seg_w - 10.0 - 14.0 - help_w - 8.0;
+            let compact = room - modebar::switcher_width(ui, view.mode, false) < least;
+            let mode_w = seg_w + modebar::switcher_width(ui, view.mode, compact);
             let base = ui.available_width() - reserve - mode_w - 10.0 - 14.0 - help_w - 8.0;
             let icons_row = !simple && base >= toggles_w + row_w;
             let windows_w = if simple { 0.0 } else if icons_row { row_w } else { more_w };
@@ -2600,6 +2707,9 @@ fn ui_system(
             if let Some(k) = sw.inner {
                 settings.simple = k == 0;
             }
+            ui.add_space(6.0);
+            let wm = modebar::switcher(ui, &u.icons, view.mode, compact, &mut u.mode_req);
+            u.extra.marks.insert("workmode", wm);
             ui.add_space(8.0);
             // unsaved work: the dot lights up; the file name is in the window title and here in the tooltip
             let saved_tip = format!("{name}\n{note}");
@@ -2774,7 +2884,7 @@ fn ui_system(
             } else if explain.note.is_none() {
                 let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
                 ui.label(egui::RichText::new(name).size(12.5));
-                let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings));
+                let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
                 ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2825,12 +2935,16 @@ fn ui_system(
                 u.tg.press(g, &mut run);
             }
             let groups: Vec<toolgroups::Group> = toolgroups::Group::ALL.into_iter().filter(|g| toolgroups::of(*g).next().is_some()).collect();
+            // in a work mode the strip holds that mode's tools themselves instead of the groups
+            let work = view.mode;
+            let in_mode = work != crate::modes::Mode::All;
+            let strip_n = if in_mode { modebar::tile_count(work, simple, u.mode_more) } else { groups.len() };
             // a short window or a large interface: the tiles shrink, down to icons only, so that Save and
             // Build stay on screen instead of scrolling away
             let tiles = if simple {
-                1 + groups.len() + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
+                1 + strip_n + 1 + st.pinned.iter().filter(|id| cmds::by_id(id).is_some()).count() + 4 + 1
             } else {
-                1 + groups.len() + 4
+                1 + strip_n + 4
             };
             let fixed = 2.0 * 9.0 + 4.0;
             let fit = (ui.available_height() - fixed) / tiles as f32 - 2.0;
@@ -2851,9 +2965,14 @@ fn ui_system(
                     pick = Some(Tool::Select);
                 }
                 theme::rule(ui);
-                for g in &groups {
-                    if toolgroups::tile(ui, &mut u.tg, set, *g, st, h) {
-                        u.tg.press(*g, &mut run);
+                if in_mode {
+                    let row = toolgroups::holding(&t, mode).map(|d| d.id);
+                    modebar::strip(ui, set, work, simple, &mut u.mode_more, row, h, ready, &mut run, &mut u.tg.mode_req);
+                } else {
+                    for g in &groups {
+                        if toolgroups::tile(ui, &mut u.tg, set, *g, st, h) {
+                            u.tg.press(*g, &mut run);
+                        }
                     }
                 }
                 if simple {
@@ -2924,7 +3043,15 @@ fn ui_system(
     {
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
-        let row = toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
+        let row = if view.mode == crate::modes::Mode::All {
+            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run)
+        } else {
+            // no group rows in a mode; «Свет и мир» keeps the light bar beside the strip
+            let world_mode = view.mode == crate::modes::Mode::World;
+            u.tg.light_at = world_mode.then(|| egui::pos2(tools_r.response.rect.right() + 4.0, tools_r.response.rect.top() + 6.0));
+            u.tg.light_row = None;
+            None
+        };
         u.extra.cmds.extend(run);
         // the step of moving and turning, under the tool row; with «Двигать» only once something is picked
         let steps = match u.tool {
@@ -2933,7 +3060,9 @@ fn ui_system(
             _ => false,
         };
         if steps && ready {
-            let top = row.map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
+            // in «Свет и мир» the light bar stands where the row would: the strip goes under it
+            let light_bar = (view.mode == crate::modes::Mode::World).then(|| ctx.memory(|m| m.area_rect(egui::Id::new("light_bar")))).flatten();
+            let top = row.or(light_bar).map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
             let mut out = Vec::new();
             toolgroups::step_strip(&ctx, egui::pos2(tools_r.response.rect.right() + 4.0, top), u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
             for a in out {
@@ -2944,14 +3073,24 @@ fn ui_system(
 
     // right panel
     let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
-        let cur = match u.tab {
-            Tab::Browser => 0,
-            Tab::Props => 1,
-            Tab::World => 2,
-        };
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
-        if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
-            u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
+        if view.mode == crate::modes::Mode::Opt {
+            let cur = if u.tab == Tab::Opt { 0 } else { 1 };
+            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Stats, "Оптимизация", "Что нагружает карту и лимиты"), (Icon::Select, &props, "Карточка выбранного")], cur) {
+                u.tab = [Tab::Opt, Tab::Props][k];
+            }
+        } else {
+            if u.tab == Tab::Opt {
+                u.tab = Tab::Props;
+            }
+            let cur = match u.tab {
+                Tab::Browser => 0,
+                Tab::Props | Tab::Opt => 1,
+                Tab::World => 2,
+            };
+            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
+                u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
+            }
         }
         if let Some(r) = theme::marked(ui.ctx(), "seg:Мир") {
             theme::mark(ui.ctx(), "tab:world", r);
@@ -2994,6 +3133,7 @@ fn ui_system(
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
             Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
+            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds),
         }
     });
 
@@ -3029,6 +3169,7 @@ fn ui_system(
             });
         }
     }
+    modebar::note(&ctx, u, view_rect);
     // hidden things leave no trace in the view: the chip keeps them findable
     if ready {
         hidden_ui::show(&ctx, u, &mut actions, view_rect, hide_steps, &view, brush_hidden, &tex, &settings);
@@ -3417,7 +3558,7 @@ fn ui_system(
             brush: brush_view,
         };
         let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
-        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[])), view_rect, top.as_mut());
+        ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[])), brush_set.as_deref(), view_rect, top.as_mut());
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);
@@ -3540,7 +3681,7 @@ fn ui_system(
             "views": views,
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
-            "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings),
+            "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
@@ -3560,6 +3701,10 @@ fn ui_system(
         actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});
         actions.ui_report["viewbar"] = std::mem::take(&mut u.extra.viewbar);
         actions.ui_report["build_kind"] = serde_json::json!(build_ui.kind.code());
+        actions.ui_report["work_mode"] = serde_json::json!(view.mode.def().code);
+        actions.ui_report["mode_tools"] = serde_json::json!(if view.mode == crate::modes::Mode::All { Vec::new() } else { crate::modes::tools(view.mode, simple && !u.mode_more).iter().map(|d| d.id).collect::<Vec<_>>() });
+        actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code)})));
+        actions.ui_report["tab"] = serde_json::json!(match u.tab { Tab::Browser => "browser", Tab::Props => "props", Tab::World => "world", Tab::Opt => "opt" });
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());

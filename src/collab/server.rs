@@ -56,6 +56,8 @@ pub struct Options {
     pub autosave: Duration,
     /// Where the previous versions of the map go; the editor's usual backup folder when none.
     pub backups: Option<PathBuf>,
+    /// When `port` is taken, take one of the next few instead.
+    pub any_port: bool,
 }
 
 /// What the person who started the server sees of it.
@@ -240,13 +242,32 @@ pub fn start(opts: Options) -> Result<Handle, String> {
     let dir = side_dir(&map);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Не создать папку {}: {e}", dir.display()))?;
     let lock = lock_file(&dir.join("server.lock")).map_err(|_| "Эта карта уже открыта для общей правки (другое окно или сервер на этом компьютере). Закройте его или подключитесь к нему.".to_string())?;
+    let tries = if opts.any_port && opts.port != 0 { 20 } else { 1 };
+    let mut bound = Err("порт не выбран".to_string());
+    for k in 0..tries {
+        let p = opts.port.saturating_add(k);
+        match TcpListener::bind(SocketAddr::new(opts.bind, p)) {
+            Ok(l) => {
+                bound = Ok(l);
+                break;
+            }
+            Err(e) => {
+                let busy = matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied);
+                bound = Err(match e.kind() {
+                    std::io::ErrorKind::AddrInUse if tries > 1 => format!("Порты {}–{p} заняты другими программами", opts.port),
+                    std::io::ErrorKind::AddrInUse => format!("Порт {p} уже занят другой программой. Выберите другой номер порта."),
+                    std::io::ErrorKind::PermissionDenied => format!("Windows не дала открыть порт {p}. Выберите другой номер порта."),
+                    _ => format!("Порт {p} не открылся: {e}"),
+                });
+                if !busy {
+                    break;
+                }
+            }
+        }
+    }
+    let listener = bound?;
     let mut core = Core::open(map.clone(), dir.clone(), opts.clone())?;
     core.lock = Some(lock);
-    let listener = TcpListener::bind(SocketAddr::new(opts.bind, opts.port)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AddrInUse => format!("Порт {} уже занят другой программой. Выберите другой номер порта.", opts.port),
-        std::io::ErrorKind::PermissionDenied => format!("Windows не дала открыть порт {}. Выберите другой номер порта.", opts.port),
-        _ => format!("Порт {} не открылся: {e}", opts.port),
-    })?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     {
         let mut st = core.status.lock().unwrap();
@@ -418,9 +439,17 @@ impl Core {
         let mut log = VecDeque::new();
         let mut log_bytes = 0;
         let mut applied = 0;
+        let mut name_at = HashMap::new();
         for e in entries {
             if e.seq <= base_seq {
                 continue;
+            }
+            // the groups file is written before the map: when the map write failed after it, the file is
+            // ahead of the journal; the journal decides
+            for it in &e.items {
+                if let (NetKey::Aside(k), NetState::Aside(t)) = (&it.key, &it.before) {
+                    doc.set_aside(k, t.clone());
+                }
             }
             if e.seq != seq + 1 || check(&doc, &e.items).is_err() || apply(&mut doc, &e.items).is_err() {
                 let kept = dir.join(format!("journal.{}.broken", crate::doc::chrono_stamp()));
@@ -429,6 +458,11 @@ impl Core {
                 break;
             }
             seq = e.seq;
+            for it in &e.items {
+                if let Some(n) = map_name(&it.after).filter(|n| map_name(&it.before).as_ref() != Some(n)) {
+                    name_at.insert(n, (e.seq, e.session.clone()));
+                }
+            }
             let rec = state.sessions.entry(e.session.clone()).or_default();
             rec.max_op = rec.max_op.max(e.op);
             let n = serde_json::to_vec(&e.items).map(|v| v.len()).unwrap_or(0);
@@ -473,7 +507,7 @@ impl Core {
             reached: HashMap::new(),
             inner,
             owners: Default::default(),
-            name_at: HashMap::new(),
+            name_at,
             wrong: HashMap::new(),
             next_peer: 1,
             last_change: (applied > 0).then(Instant::now),
@@ -857,7 +891,14 @@ impl Core {
     }
 
     fn on_hold(&mut self, id: u32, p: Peer, ids: Vec<u64>) {
-        let want: BTreeSet<u64> = self.whole(ids.into_iter().take(proto::MAX_HOLD).collect());
+        let session = self.conns.get(&id).and_then(|c| c.session.clone()).unwrap_or_default();
+        let leases = self.state.sessions.get(&session).map(|s| s.leases.clone()).unwrap_or_default();
+        let ids: Vec<u64> = ids
+            .into_iter()
+            .take(proto::MAX_HOLD)
+            .filter(|i| self.doc.get(*i).is_some() || self.doc.solid(*i).is_some() || self.doc.head(*i).is_some() || leases.iter().any(|[a, b]| (*a..*b).contains(i)))
+            .collect();
+        let want: BTreeSet<u64> = self.whole(ids);
         let mut denied = Vec::new();
         let mut got = BTreeSet::new();
         for i in want {
@@ -1122,6 +1163,9 @@ impl Core {
             self.truncate_journal();
             return Ok((digest, Some(aside)));
         }
+        if let Some(g) = self.doc.aside(GROUPS) {
+            write_durable(&crate::tools::groups_file(&self.map), g.as_bytes()).map_err(|e| format!("группы не записаны: {e}"))?;
+        }
         self.state.saving = Some(rec.clone());
         self.write_state()?;
         let backups = self.opts.backups.clone().unwrap_or_else(|| crate::app::files::backups_dir(&self.map));
@@ -1130,11 +1174,6 @@ impl Core {
         }
         write_durable(&self.map, text.as_bytes())?;
         self.disk = crate::doc::stamp(&self.map);
-        if let Some(g) = self.doc.aside(GROUPS) {
-            if let Err(e) = write_durable(&crate::tools::groups_file(&self.map), g.as_bytes()) {
-                log_line(&self.dir, &format!("группы не записаны: {e}"));
-            }
-        }
         self.state.saved = Some(rec);
         self.state.saving = None;
         self.write_state()?;
@@ -1261,18 +1300,33 @@ pub fn apply(doc: &mut Doc, items: &[Item]) -> Result<Vec<u64>, String> {
     Ok(touched)
 }
 
-/// `rusty-hammer --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE] [--autosave SECONDS]`: the server
-/// alone, no window and no graphics. Runs until killed or until a line `stop` comes on its input.
+/// `rusty-hammer --serve <map.vmf> ...` (see [`USAGE`]): the server alone, no window and no graphics. Runs
+/// until killed or until a line `stop` comes on its input. `--owned` is for a server an editor started: the
+/// editor gone (its end of the input closed) saves and ends it too.
+pub const USAGE: &str = "rusty-hammer --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE] [--autosave SECONDS] [--any-port] [--owned]";
+
 pub fn run_headless(args: &[String]) -> i32 {
     let mut map = None;
     let mut port = proto::DEFAULT_PORT;
     let mut bind: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let mut code = None;
     let mut autosave = 60u64;
+    let mut any_port = false;
+    let mut owned = false;
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1);
         match (args[i].as_str(), v) {
+            ("--any-port", _) => {
+                any_port = true;
+                i += 1;
+                continue;
+            }
+            ("--owned", _) => {
+                owned = true;
+                i += 1;
+                continue;
+            }
             ("--port", Some(v)) => port = v.parse().unwrap_or(port),
             ("--bind", Some(v)) => bind = v.parse().unwrap_or(bind),
             ("--code", Some(v)) => code = Some(v.clone()),
@@ -1283,19 +1337,19 @@ pub fn run_headless(args: &[String]) -> i32 {
                 continue;
             }
             _ => {
-                eprintln!("rusty-hammer --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE] [--autosave SECONDS]");
+                eprintln!("{USAGE}");
                 return 2;
             }
         }
         i += 2;
     }
     let Some(map) = map else {
-        eprintln!("rusty-hammer --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE] [--autosave SECONDS]");
+        eprintln!("{USAGE}");
         return 2;
     };
     let code = code.map(|c| proto::norm_code(&c)).filter(|c| c.len() >= 6).unwrap_or_else(proto::new_code);
     let backups = std::env::var_os("WF_BACKUP_DIR").map(|d| PathBuf::from(d).join(crate::catalog::copy_key(&map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), &map)));
-    let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups }) {
+    let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups, any_port }) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("общая правка не началась: {e}");
@@ -1309,6 +1363,7 @@ pub fn run_headless(args: &[String]) -> i32 {
     loop {
         line.clear();
         match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) if owned => break,
             Ok(0) | Err(_) => loop {
                 std::thread::sleep(Duration::from_secs(3600));
             },
@@ -1347,7 +1402,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let map = dir.join("m.vmf");
         std::fs::write(&map, MAP).unwrap();
-        let opts = Options { map: map.clone(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, code: "ABCDEF".into(), autosave: Duration::from_secs(60), backups: Some(dir.join("b")) };
+        let opts = Options { map: map.clone(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, code: "ABCDEF".into(), autosave: Duration::from_secs(60), backups: Some(dir.join("b")), any_port: false };
         let core = Core::open(map, dir.clone(), opts).unwrap();
         let cur = doc.net_state(&NetKey::Ent(5));
         let mut moved = doc.get(5).unwrap().clone();
@@ -1375,6 +1430,29 @@ mod tests {
         ];
         assert!(apply(&mut doc, &items).is_err());
         assert_eq!(doc.render(), before);
+    }
+
+    #[test]
+    fn names_from_the_journal_count_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("rh_names_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("m.vmf");
+        std::fs::write(&map, MAP).unwrap();
+        let doc = Doc::from_text("x.vmf".into(), MAP.into()).unwrap();
+        let mut named = doc.get(5).unwrap().clone();
+        named.set("targetname", "vorota");
+        let e = Entry { seq: 1, session: "s1".into(), peer: 1, op: 1, items: vec![Item { key: NetKey::Ent(5), before: doc.net_state(&NetKey::Ent(5)), after: NetState::Ent(Some(named)) }] };
+        std::fs::write(dir.join("journal.log"), serde_json::to_string(&e).unwrap() + "\n").unwrap();
+        let opts = Options { map: map.clone(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, code: "ABCDEF".into(), autosave: Duration::from_secs(60), backups: Some(dir.join("b")), any_port: false };
+        let core = Core::open(map, dir.clone(), opts).unwrap();
+        assert_eq!(core.seq, 1);
+        let mut copy = lamp("0 0 0");
+        copy.set("targetname", "vorota");
+        let new = vec![Item { key: NetKey::Ent(12), before: NetState::Ent(None), after: NetState::Ent(Some(copy)) }];
+        // made before the journal's change reached that editor
+        assert_eq!(core.judge(2, "s2", 0, &[[10, 20]], &new).unwrap_err().0, "name");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

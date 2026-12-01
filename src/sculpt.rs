@@ -380,19 +380,18 @@ pub struct Stroke {
     before: HashMap<usize, Vec<V3>>,
     last: Option<Instant>,
     pub dabs: u32,
-    /// Where the cursor rests and how far the centre has risen or sunk since it came to rest there.
-    hold: Option<(V3, f64)>,
+    /// Per patch, per vertex: how far this stroke may move it from where the stroke found it (HOLD_CAP times
+    /// the highest brush weight it has had). Only patches the stroke reached; dropped at release.
+    allow: HashMap<usize, Vec<f64>>,
     /// The brush centre at the last dab, and seconds since it last moved: «Поднять», «Опустить» and «Шум» work by
     /// the distance the brush travels, and by time only once it has come to rest.
     prev: Option<V3>,
     still: f64,
     /// The cursor's ray last frame, and whether it is the same this frame (None: the dab is not from the mouse).
     /// Rest is judged by the cursor, not by the ground point under it: from a low camera the ground rising under
-    /// a still cursor slides that point along the ray, which would read as a move and lift the hold cap.
+    /// a still cursor slides that point along the ray, which would read as travel.
     ray: Option<Ray3d>,
     cursor_still: Option<bool>,
-    /// The cursor's ray at the last dab.
-    prev_ray: Option<Ray3d>,
     /// Shift held: the stroke smooths whatever brush is chosen.
     pub smoothing: bool,
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
@@ -411,7 +410,7 @@ const RATE: f64 = 1.6;
 const PAINT_PASS: f64 = 170.0 / 35.0;
 /// «Красить» by time: alpha per second at the centre per point of strength.
 const PAINT_RATE: f64 = 8.0;
-/// Holding the button without moving changes the centre by at most this much.
+/// One press moves any point of the ground by at most this much, times the highest brush weight it got.
 const HOLD_CAP: f64 = 48.0;
 
 pub fn add(app: &mut App) {
@@ -508,9 +507,8 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.before.clear();
         s.last = None;
         s.dabs = 0;
-        s.hold = None;
+        s.allow.clear();
         s.prev = None;
-        s.prev_ray = None;
         s.still = 0.0;
         world.resource_mut::<Terrain>().busy = true;
         let _s = info_span!("sculpt_start").entered();
@@ -530,6 +528,11 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
 /// already at its target off it.)
 fn toward(a: f64, to: f64, step: f64) -> f64 {
     if a < to { (a + step).min(to) } else { (a - step).max(to) }
+}
+
+/// `z` moved by `dz`, but no further than `lim` from `base` (where the stroke found it); never moved back.
+fn within(z: f64, dz: f64, base: f64, lim: f64) -> f64 {
+    if dz >= 0.0 { z.max((z + dz).min(base + lim)) } else { z.min((z + dz).max(base - lim)) }
 }
 
 /// Alt+click with «Красить»: the texture showing most under the cursor becomes the swatch in hand.
@@ -561,66 +564,28 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let shift = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::ShiftLeft) || k.pressed(KeyCode::ShiftRight));
     let brush = if shift { Brush::Smooth } else { ui.brush };
     let paint = brush == Brush::Paint;
-    // a press held in one place stops changing the height after HOLD_CAP: one long click cannot make a spike
+    // Raise, Lower and Noise move each point at most HOLD_CAP (times its brush weight) per press: a long press,
+    // a rub or a slow drift cannot build a spike, and a stroke digs evenly however it is drawn.
     let shaping = matches!(brush, Brush::Raise | Brush::Lower | Brush::Noise);
-    let (capped, amount, tint) = {
+    let (amount, tint, mut allow) = {
         let mut st = world.resource_mut::<Stroke>();
         st.smoothing = shift;
         let still_cursor = st.cursor_still.take();
-        // The hand's travel is read where the cursor's ray crosses the level plane through the hold's anchor, not
-        // from the ground under it: from a low camera the ground the brush raises or sinks slides that point
-        // along the ray while the hand stays put, which would count as travel (more height for the same move)
-        // and as leaving the anchor. A ray almost level with the plane falls back to the ground point.
-        let (ray, prev_ray) = (st.ray, st.prev_ray);
-        let on_plane = |ray: Option<Ray3d>, z: f64| {
-            ray.and_then(|ray| {
-                let d = *ray.direction;
-                let t = (z as f32 - ray.origin.y) / d.y;
-                (d.y.abs() > 0.05 && t > 0.0).then(|| to_source(ray.origin + d * t)).map(|q| [q[0] as f64, q[1] as f64])
-            })
-        };
-        let flat = |a: [f64; 2], b: [f64; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
-        let plane_z = st.hold.map_or(c[2], |(at, _)| at[2]);
-        let ds = if still_cursor == Some(true) {
-            0.0
-        } else {
-            match (on_plane(prev_ray, plane_z), on_plane(ray, plane_z)) {
-                (Some(a), Some(b)) if st.prev.is_some() => flat(a, b),
-                _ => st.prev.map_or(0.0, |p| flat([p[0], p[1]], [c[0], c[1]])),
-            }
+        // a still cursor over ground that rises or sinks slides the hit point along the view: that is rest, not travel
+        let ds = match st.prev {
+            Some(p) if still_cursor != Some(true) => ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt(),
+            _ => 0.0,
         };
         st.prev = Some(c);
-        st.prev_ray = ray;
         // the cursor reports a move every few frames: frames between moves are not rest
         st.still = if ds > 0.5 { 0.0 } else { st.still + dt };
         let resting = st.still > 0.2;
         let amount = s * if resting { RATE * dt } else { PASS * ds / r };
         // whichever is more: a quick stroke paints by its length, a slow one or a rub in place by time
         let tint = s * (PAINT_RATE * dt).max(PAINT_PASS * ds / r);
-        let off = |at: V3| flat([at[0], at[1]], on_plane(ray, at[2]).unwrap_or([c[0], c[1]]));
-        let moved = st.hold.is_none_or(|(at, _)| still_cursor != Some(true) && off(at) > r * 0.25);
-        if moved {
-            st.hold = Some((c, 0.0));
-        }
-        let (at, done) = st.hold.unwrap();
-        // what the brush adds while it stays near the anchor counts, moving or not: a cursor or camera jiggled in
-        // place adds by distance and would otherwise slip past the cap
-        if !shaping {
-            (false, amount, tint)
-        } else if done >= HOLD_CAP {
-            (true, amount, tint)
-        } else {
-            // the last dab takes only what is left, so the total lands on the cap and not a dab past it
-            let amount = amount.min(HOLD_CAP - done);
-            st.hold = Some((at, done + amount));
-            (false, amount, tint)
-        }
+        (amount, tint, std::mem::take(&mut st.allow))
     };
-    if capped && shaping {
-        let mut st = world.resource_mut::<Stroke>();
-        st.before = before;
-        return;
-    }
+    let mut stopped = false;
     let pairs: Vec<crate::paint::Pair> = if paint {
         crate::paint::build(world);
         world.resource::<crate::paint::Palette>().pairs.clone()
@@ -742,15 +707,23 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     continue;
                 }
                 let z = v[2];
+                let base = before.get(&pi).map_or(z, |b| b[k][2]);
+                let lim = if shaping {
+                    let a = allow.entry(pi).or_insert_with(|| vec![0.0; old.len()]);
+                    a[k] = a[k].max(HOLD_CAP * w);
+                    a[k]
+                } else {
+                    f64::MAX
+                };
                 let nz = match brush {
-                    Brush::Raise => z + amount * w,
-                    Brush::Lower => z - amount * w,
+                    Brush::Raise => within(z, amount * w, base, lim),
+                    Brush::Lower => within(z, -amount * w, base, lim),
                     Brush::Smooth => z + (neighbour_mean(&old, p.n, k) - z) * ease(s / 100.0 * 8.0, w),
                     Brush::Flatten => z + (flat_z - z) * ease(s / 100.0 * 6.0, w),
                     Brush::Noise => {
                         let scale = (r / 2.5).max(24.0);
                         let (x, y) = ui.mirror.fold(v[0], v[1], mid);
-                        z + amount * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0)
+                        within(z, amount * w * (value_noise(x / scale, y / scale) * 2.0 - 1.0), base, lim)
                     }
                     Brush::Blur => blurred[k],
                     Brush::Plateau => {
@@ -763,6 +736,10 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     }
                     Brush::Paint | Brush::Auto | Brush::Ramp | Brush::Stamp | Brush::Trail | Brush::Erode => z,
                 };
+                // the hint is for the middle of the brush stopping, not its rim reaching a weak limit
+                if shaping && w > 0.8 && amount * w > 1e-6 && (nz - z).abs() < amount * w * 0.5 {
+                    stopped = true;
+                }
                 if (nz - z).abs() > 1e-9 {
                     if !before.contains_key(&pi) {
                         before.insert(pi, old.iter().zip(&p.pos).map(|(z, v)| [v[0], v[1], *z]).collect());
@@ -785,7 +762,20 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             t.close_seams(&changed)
         }
     });
-    world.resource_mut::<Stroke>().paint_to = paint_to;
+    {
+        let mut st = world.resource_mut::<Stroke>();
+        st.paint_to = paint_to;
+        st.allow = allow;
+    }
+    // said again every dab the cap holds the brush, so it stays by the cursor while the press goes on
+    if stopped {
+        let more = match brush {
+            Brush::Raise => "поднять выше",
+            Brush::Lower => "опустить ниже",
+            _ => "продолжить",
+        };
+        world.resource_mut::<UiState>().terrain.wheel_said = Some((format!("Здесь предел одного нажатия. Отпустите кнопку и нажмите снова, чтобы {more}"), Instant::now()));
+    }
     if paint && ui.swatch.is_some() {
         let mut u = world.resource_mut::<UiState>();
         if ask.is_some() && u.terrain.ask.is_none() {
@@ -1033,6 +1023,7 @@ fn value_noise(x: f64, y: f64) -> f64 {
 fn finish(world: &mut World) {
     let (id, before) = {
         let mut s = world.resource_mut::<Stroke>();
+        s.allow = HashMap::new();
         (s.id.take(), std::mem::take(&mut s.before))
     };
     world.resource_mut::<Terrain>().busy = false;
@@ -1251,6 +1242,38 @@ mod tests {
         assert!(rough(&blur) < rough(&z0) * 0.5, "bumps stay: {} of {}", rough(&blur), rough(&z0));
         assert!(blur[crest] > ridge(crest) - 3.0, "crest worn to {}", blur[crest]);
         assert!(plain[crest] < blur[crest] - 3.0, "plain smoothing should wear the crest more: {} vs {}", plain[crest], blur[crest]);
+    }
+
+    /// One press on a row of points, brush radius 100, «Поднять» at strength 35: the per-point cap as `dab` keeps it.
+    fn press(centres: &[f64], amount: f64) -> Vec<f64> {
+        let xs: Vec<f64> = (-200..=1200).step_by(4).map(f64::from).collect();
+        let (base, mut z, mut allow) = (vec![0.0; xs.len()], vec![0.0; xs.len()], vec![0.0; xs.len()]);
+        for &c in centres {
+            for k in 0..xs.len() {
+                let w = super::Falloff::Smooth.w((xs[k] - c).abs() / 100.0);
+                allow[k] = f64::max(allow[k], super::HOLD_CAP * w);
+                z[k] = super::within(z[k], amount * w, base[k], allow[k]);
+            }
+        }
+        z
+    }
+
+    #[test]
+    fn one_press_moves_a_point_at_most_the_cap() {
+        let cap = super::HOLD_CAP + 1e-9;
+        // held in place: a smooth bump whose top stops at the cap
+        let held = press(&[0.0; 2000], 2.0);
+        assert!((held[50] - super::HOLD_CAP).abs() < 1e-6, "centre {}", held[50]);
+        assert!(held.iter().all(|&z| z <= cap));
+        assert!(held[50 + 13] < held[50 + 12] && held[50 + 12] < held[50], "the bump keeps the brush's falloff");
+        // a slow drift in steps just over a quarter radius, resting at each: no point past the cap
+        let drift: Vec<f64> = (0..30).flat_map(|i| std::iter::repeat_n(i as f64 * 26.0, 200)).collect();
+        assert!(press(&drift, 2.0).iter().all(|&z| z <= cap));
+        // a long quick stroke: the middle of it is even, at the cap
+        let stroke: Vec<f64> = (0..=1000).map(f64::from).collect();
+        let z = press(&stroke, 72.0 / 100.0);
+        let mid = &z[150..=250];
+        assert!(mid.iter().all(|&h| h > super::HOLD_CAP - 1e-6 && h <= cap), "{:?}", &mid[..4]);
     }
 
     #[test]

@@ -438,7 +438,7 @@ pub fn make_prop(kind: &Kind, p: Vec3, n: Vec3, yaw: f32, s: f32, lean: bool) ->
     let turn = angles_to_quat(0.0, yaw, 0.0);
     // leaning follows only part of the slope: a full tilt makes trunks look pushed over
     let rot = if lean { Quat::from_rotation_arc(Vec3::Y, Vec3::Y.lerp(n, 0.6).normalize()) * turn } else { turn };
-    let origin = p + rot * Vec3::Y * (-info.min.y * s);
+    let origin = p + rot * Vec3::Y * (info.rest_lift - info.min.y * s);
     let ang = quat_to_angles(rot);
     let r2 = |v: f32| (v * 100.0).round() / 100.0;
     let mut e = editor::new_prop(cls, m, to_source(origin), [r2(ang[0]), r2(ang[1]), r2(ang[2])], 0);

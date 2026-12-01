@@ -934,7 +934,7 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
 
 /// Delete pressed on blocks with things inside: how much goes, and the choice.
 pub fn brush_ask(ctx: &egui::Context, cx: &mut Cx, view_rect: Rect) {
-    let Some((blocks, things)) = cx.brush.and_then(|v| v.ask_delete) else { return };
+    let Some((blocks, things, with_blocks)) = cx.brush.and_then(|v| v.ask_delete) else { return };
     let req = |on: Option<bool>, op: &str| crate::actions::Action::Brush(crate::brushes::BrushReq { op: op.into(), on, ..Default::default() });
     egui::Window::new("Удалить вместе с тем, что внутри?")
         .id(egui::Id::new("brush_ask"))
@@ -948,6 +948,12 @@ pub fn brush_ask(ctx: &egui::Context, cx: &mut Cx, view_rect: Rect) {
                 crate::names::count(blocks, "блок", "блока", "блоков"),
                 crate::names::count(things, "вещь", "вещи", "вещей")
             ));
+            if with_blocks > 0 {
+                ui.label(format!(
+                    "Без этих блоков не останутся наклейки и двери на них: {} — уйдут и с «Только блоки».",
+                    crate::names::count(with_blocks, "вещь", "вещи", "вещей")
+                ));
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let b = ui.button("Удалить всё");

@@ -1872,7 +1872,7 @@ mod tests {
         let mut kv: Vec<(String, String)> = new_keys("lift", lo, hi);
         let h = head("func_door", &kv.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>());
         let span = slide_span(lo, hi, [0.0, 0.0, 1.0]);
-        let e = End { id: 1, c: hi, kind: EndKind::Slide { dir: [0.0, 0.0, 1.0], now: lift_travel(&h, lo, hi), door: Some(span) } };
+        let e = End { id: 1, c: hi, kind: EndKind::Slide { dir: [0.0, 0.0, 1.0], now: lift_travel(&h, lo, hi), door: Some(span), lift: true } };
         // a ray across the line at 200 units up
         let v = e.value_at([hi[0] - 500.0, hi[1], hi[2] + 203.0], [1.0, 0.0, 0.0], false).unwrap();
         assert_eq!(v, 200.0);

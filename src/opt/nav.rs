@@ -49,8 +49,8 @@ pub struct Nav {
     pub result: Option<Result<Done, String>>,
     /// Typed into the setting field, not saved yet.
     pub path_edit: Option<String>,
-    /// The map the result belongs to.
-    epoch: u64,
+    /// The running build is of a map no longer open: its end is not shown.
+    orphan: bool,
 }
 
 fn cell() -> &'static Mutex<Nav> {
@@ -240,14 +240,18 @@ fn drive() {
         (r.line.clone(), r.result.take())
     };
     with(|n| {
-        n.line = line;
+        if !n.orphan {
+            n.line = line;
+        }
         if let Some(r) = result {
             match &r {
                 Ok(d) => crate::wlog!("навигация: {} областей, {} связей, {:.0} с → {}", d.areas, d.links, d.sec, d.nav.display()),
                 Err(e) => crate::wlog!("навигация: {e}"),
             }
             n.running = None;
-            n.result = Some(r);
+            if !std::mem::take(&mut n.orphan) {
+                n.result = Some(r);
+            }
         }
     });
     if with(|n| n.running.is_none()) {
@@ -294,19 +298,20 @@ pub fn op(world: &mut World, op: &str, path: Option<String>) -> Result<Value, St
 }
 
 pub fn add(app: &mut App) {
-    app.add_systems(Update, (drive, forget_other_map)).add_systems(Last, stop_on_exit);
+    app.add_systems(Update, drive).add_systems(Last, stop_on_exit);
 }
 
-/// Another map's result is not this map's.
-fn forget_other_map(ed: Option<Res<Editor>>) {
-    let Some(ed) = ed else { return };
-    with(|n| {
-        if n.epoch != ed.doc.epoch && n.running.is_none() {
-            n.epoch = ed.doc.epoch;
-            n.result = None;
-            n.line.clear();
-        }
+/// Another map's result is not this map's; a build still running for it is stopped.
+pub fn forget() {
+    let running = with(|n| {
+        n.result = None;
+        n.line.clear();
+        n.orphan = n.running.is_some();
+        n.orphan
     });
+    if running {
+        let _ = stop();
+    }
 }
 
 /// NavGen is not left working after the editor closes.
@@ -323,7 +328,7 @@ pub fn panel(ui: &mut egui::Ui, st: &crate::settings::Settings, ready_ui: bool, 
     let exe = exe_of(st);
     let mut n = cell().lock().unwrap();
     ui.label(egui::RichText::new("Навигация для ботов").strong());
-    ui.label(theme::faint("Боты и NPC ходят по карте навигации (.nav). Её строит программа NavGen по собранной карте и кладёт рядом с ней; игра берёт её из папки maps рядом с картой."));
+    ui.label(theme::faint("Боты и NPC ходят по карте навигации (.nav). Её строит программа NavGen по собранной карте и кладёт рядом с ней."));
     let running = n.running.is_some();
     let b = ui.add_enabled(ready_ui && !running, egui::Button::new("Собрать навигацию").min_size(egui::vec2(ui.available_width(), 28.0))).on_hover_text("По последней сборке карты. На большой карте — несколько минут.");
     theme::mark(ui.ctx(), "opt:nav:build", b.rect);
@@ -350,7 +355,8 @@ pub fn panel(ui: &mut egui::Ui, st: &crate::settings::Settings, ready_ui: bool, 
     match &n.result {
         Some(Ok(d)) => {
             ui.label(format!("Готово за {:.0} с: областей, по которым ходят боты, — {}; переходов между ними — {}.", d.sec, crate::limits::fmt_n(d.areas as f64), crate::limits::fmt_n(d.links as f64)));
-            ui.label(theme::dim(&format!("Записано: {}", d.nav.display())));
+            let r = ui.label(format!("Файл навигации: {}. Игра берёт его только рядом с картой в своей папке maps (garrysmod/maps): положите его туда вместе с .bsp.", d.nav.display()));
+            theme::mark(ui.ctx(), "opt:nav:where", r.rect);
             ui.label(theme::faint(GAPS));
         }
         Some(Err(e)) => {

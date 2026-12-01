@@ -128,8 +128,9 @@ pub fn list(bsp: &Path) -> Result<Vec<String>, String> {
     Ok(read_zip(&b[ofs..ofs + len])?.into_iter().map(|o| o.name).collect())
 }
 
-/// Packed files whose name passes `want`, with their bytes (stored entries; others come back empty).
-pub fn read(bsp: &Path, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// Packed files whose name passes `want`, with their bytes. vbsp and this editor store entries as they are; an
+/// entry another tool compressed comes back as None, not as empty bytes.
+pub fn read(bsp: &Path, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Option<Vec<u8>>)>, String> {
     let b = std::fs::read(bsp).map_err(|e| format!("{}: {e}", bsp.display()))?;
     let (ofs, len) = lump(&b, PAK_LUMP)?;
     Ok(read_zip(&b[ofs..ofs + len])?
@@ -138,7 +139,7 @@ pub fn read(bsp: &Path, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Vec<
         .map(|o| {
             let stored = u16_at(&o.local, 8) == Some(0);
             let skip = 30 + u16_at(&o.local, 26).unwrap_or(0) as usize + u16_at(&o.local, 28).unwrap_or(0) as usize;
-            let data = if stored { o.local.get(skip..).unwrap_or_default().to_vec() } else { Vec::new() };
+            let data = stored.then(|| o.local.get(skip..).unwrap_or_default().to_vec());
             (o.name, data)
         })
         .collect())

@@ -60,7 +60,7 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
     let holes = ready::holes();
     let current = ready::holes_fresh();
     let mut open = true;
-    let (mut again, mut build) = (false, false);
+    let (mut again, mut build, mut stop) = (false, false, false);
     let mut go: Option<Row> = None;
     let work = theme::work_rect();
     egui::Window::new("Проверка карты")
@@ -108,9 +108,15 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
             theme::mark(ui.ctx(), "ready:list", list.inner_rect);
             theme::rule(ui);
             ui.horizontal(|ui| {
-                let r = ui.add_enabled(!matches!(holes, Holes::Running), egui::Button::new("Проверить снова"));
-                theme::mark(ui.ctx(), "ready:again", r.rect);
-                again = r.clicked();
+                if matches!(holes, Holes::Running) {
+                    let r = ui.button("Остановить");
+                    theme::mark(ui.ctx(), "ready:stop", r.rect);
+                    stop = r.clicked();
+                } else {
+                    let r = ui.button("Проверить снова");
+                    theme::mark(ui.ctx(), "ready:again", r.rect);
+                    again = r.clicked();
+                }
                 let r = ui.button("Собрать карту…");
                 theme::mark(ui.ctx(), "ready:build", r.rect);
                 build = r.clicked();
@@ -121,6 +127,9 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
     }
     if again {
         actions.push(Action::Ready(ready::ReadyReq { op: Some("holes".into()) }));
+    }
+    if stop {
+        actions.push(Action::Ready(ready::ReadyReq { op: Some("stop".into()) }));
     }
     if build {
         ready::set_open(false);

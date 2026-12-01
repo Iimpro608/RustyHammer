@@ -81,7 +81,8 @@ pub fn holes_current(world: &World) -> bool {
     with(|s| s.holes_key.is_some() && s.holes_key == k)
 }
 
-const LIGHTS: [&str; 5] = ["light", "light_spot", "light_environment", "light_dynamic", "point_spotlight"];
+// what vrad bakes; light_dynamic and point_spotlight light nothing in the built map
+const LIGHTS: [&str; 3] = ["light", "light_spot", "light_environment"];
 /// Rows of one kind beyond this are counted in one row.
 const MANY: usize = 3;
 
@@ -161,6 +162,17 @@ pub fn scan(world: &mut World) -> Vec<Row> {
                     go: vec![json!({"cmd": "brush", "op": "select", "ids": [b]})],
                 });
             }
+            if h.lonely_portals.len() > MANY {
+                let rest: Vec<u64> = h.lonely_portals[MANY..].to_vec();
+                rows.push(Row {
+                    key: "portal_lonely:more".into(),
+                    stop: false,
+                    text: format!("И ещё заслонок не в проёме: {}", rest.len()),
+                    why: "Они тоже ничего не скрывают. Поставьте каждую точно в проём между комнатами.".into(),
+                    button: "Выбрать все".into(),
+                    go: vec![json!({"cmd": "brush", "op": "select", "ids": rest})],
+                });
+            }
         }
     }
 
@@ -184,6 +196,18 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             why: Trouble::SpawnStuck.why().into(),
             button: "Показать".into(),
             go: select_focus(&[p.id]),
+        });
+    }
+    let stuck = of(Trouble::SpawnStuck);
+    if stuck.len() > MANY {
+        let ids: Vec<u64> = stuck[MANY..].iter().map(|p| p.id).collect();
+        rows.push(Row {
+            key: "spawn_stuck:more".into(),
+            stop: true,
+            text: format!("И ещё застрявших точек появления: {}", ids.len()),
+            why: Trouble::SpawnStuck.why().into(),
+            button: "Показать все".into(),
+            go: select_focus(&ids),
         });
     }
     let links = of(Trouble::BrokenLink);
@@ -299,11 +323,12 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             });
         }
         let built = crate::plainbuild::current(world).and_then(|(_, s)| s.ok()).map(|s| s.out.join(format!("{}.bsp", s.name))).filter(|p| p.is_file()).and_then(|p| crate::cubemaps::built(&p).ok());
-        if let Some(b) = built.filter(|b| points > 0 && b.points > 0 && b.taken == 0) {
+        if let Some(b) = built.filter(|b| points > 0 && b.points > 0 && !b.complete()) {
+            let left = b.points - (if b.hdr { b.taken.min(b.taken_hdr) } else { b.taken }).min(b.points);
             rows.push(Row {
                 key: "cubemaps".into(),
                 stop: false,
-                text: format!("Отражения не собраны: точек {}", b.points),
+                text: if left == b.points { format!("Отражения не собраны: точек {}", b.points) } else { format!("Отражения собраны не везде: {left} из {}", b.points) },
                 why: "Сборка ставит точки отражений, но картинку в них снимает только сама игра. Пока она не снята, блестящее в игре ничего не отражает и выглядит матовым.".into(),
                 button: "Собрать отражения…".into(),
                 go: vec![json!({"cmd": "cubemaps", "op": "ask"})],
@@ -393,7 +418,7 @@ pub fn poll(world: &mut World, mut last: Local<Option<std::time::Instant>>, mut 
     let key = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
     let chip = crate::limits::chip().level;
     // a build or the game taking reflections changes the built map, which some rows read
-    let busy = crate::buildjob::running(world) || matches!(crate::cubemaps::run_state(), Some(crate::cubemaps::Run::Running { .. }));
+    let busy = crate::buildjob::running(world) || crate::cubemaps::busy();
     let finished = std::mem::replace(&mut *was_busy, busy) && !busy;
     let stale = with(|s| {
         s.fresh = s.holes_key.is_some() && s.holes_key == key;
@@ -427,7 +452,20 @@ pub fn poll(world: &mut World, mut last: Local<Option<std::time::Instant>>, mut 
     }
 }
 
+/// A start that fails stays in the window as the hole test's result, with its reason.
 fn start_holes(world: &mut World) -> Result<(), String> {
+    let r = try_start_holes(world);
+    if let Err(e) = &r {
+        let key = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
+        with(|s| {
+            s.holes = Holes::Failed(e.clone());
+            s.holes_key = key;
+        });
+    }
+    r
+}
+
+fn try_start_holes(world: &mut World) -> Result<(), String> {
     if with(|s| s.job.is_some()) {
         return Ok(());
     }
@@ -447,7 +485,7 @@ fn start_holes(world: &mut World) -> Result<(), String> {
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ReadyReq {
-    /// state (default), scan, open (scan, window, hole test), close, holes (run the hole test again).
+    /// state (default), scan, open (scan, window, hole test), close, holes (run the hole test again), stop (the hole test).
     #[serde(default)]
     pub op: Option<String>,
 }
@@ -484,6 +522,11 @@ pub fn op(world: &mut World, r: ReadyReq) -> ActionResult {
             scan(world);
             if let Err(e) = start_holes(world) {
                 note = Some(e);
+            }
+        }
+        "stop" => {
+            if with(|s| s.job.is_some()) {
+                crate::plainbuild::stop_hole_test();
             }
         }
         "close" => set_open(false),

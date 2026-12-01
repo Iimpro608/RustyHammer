@@ -160,6 +160,10 @@ def bridge_end(k, p):
     return turn(p, vec(k['origin']), axis, deg)
 
 
+# double clicks split by a slow frame; at least one must take the house by itself
+SPLIT, PICKS = [], [0]
+
+
 def pick_house():
     """A double click on the west wall takes the whole house."""
     ed.call(cmd='tool', name='select')
@@ -167,8 +171,10 @@ def pick_house():
     cam([-40, -620, F + 380], [32, 90])
     q = px((-128, -40, F + 70))
     ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
+    PICKS[0] += 1
     if len(binfo()['ids']) < 4:
         # a busy machine can stretch the two clicks past a double click: Ctrl+click takes the house too
+        SPLIT.append(len(SPLIT))
         print('   the double click took', binfo()['ids'], '- Ctrl+click')
         ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
     return binfo()
@@ -521,6 +527,7 @@ try:
         check(ld and close(vec(ld[0]['point0']), vec(lk1['point0'])), f'BSP: the ladder: {[e.get("point0") for e in ld]}')
         lf = [e for e in es if e.get('classname') == 'func_door' and e.get('model', '').startswith('*')]
         check(lf and lf[0].get('movedir') == '-90 0 0', f'BSP: the lift goes up: {[e.get("movedir") for e in lf]}')
+    check(PICKS[0] > len(SPLIT), f'the double click alone took the house in {PICKS[0] - len(SPLIT)} of {PICKS[0]} picks')
 finally:
     ed.stop()
 if not nmlib.FAILS:

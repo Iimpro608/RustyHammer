@@ -81,9 +81,11 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let edge = |i: usize| ((2 * n - 2 - i % n) % n + n - first) % n;
             r.side = if n == 4 {
                 edge(r.side % 4)
+            } else if n != 6 {
+                r.side
             } else {
                 // an L picks the wing that runs through by the parity of `side` in its local axes, which a
-                // mirror swaps; a T has no such choice
+                // mirror swaps
                 r.side ^ 1
             };
             r.stop = r.stop.iter().map(|i| edge(*i)).collect();

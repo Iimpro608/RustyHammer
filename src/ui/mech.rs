@@ -36,6 +36,8 @@ pub struct MechUi {
     pub helpers_off: bool,
     /// The end of the selected mechanism's way being dragged in the view: entity, way so far.
     pub end_drag: Option<(u64, f64)>,
+    /// Where the pointer pressed on the grip, until it moves.
+    pub end_press: Option<Vec2>,
 }
 
 /// A press on the grip at the end of the selected mechanism's way drags that end: a slide along its line, a
@@ -43,7 +45,9 @@ pub struct MechUi {
 /// Returns whether the view's input was taken.
 fn end_grip(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, esc: bool) -> Option<bool> {
     // the grip is drawn only for the selected mechanism, with the selecting tools, while no motion plays
-    let shown = matches!(world.resource::<UiState>().tool, super::Tool::Select | super::Tool::Move | super::Tool::Rotate) && mech::preview_phase(world.resource::<mech::Preview>()).is_none();
+    let shown = matches!(world.resource::<UiState>().tool, super::Tool::Select | super::Tool::Move | super::Tool::Rotate)
+        && world.resource::<UiState>().mech.pick.is_none()
+        && mech::preview_phase(world.resource::<mech::Preview>()).is_none();
     let end = world.get_resource::<mech::Lines>().and_then(|l| l.end).filter(|_| shown);
     let stale = world.resource::<UiState>().mech.end_drag.is_some_and(|d| end.is_none_or(|e| e.id != d.0));
     if stale {
@@ -75,6 +79,7 @@ fn end_grip(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, presse
             return None;
         }
         world.resource_mut::<UiState>().mech.end_drag = Some((end.id, end.now()));
+        world.resource_mut::<UiState>().mech.end_press = ray.map(|r| r.0);
         return Some(true);
     }
     if esc {
@@ -82,6 +87,13 @@ fn end_grip(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, presse
         return Some(true);
     }
     if held {
+        // the grip moves once the pointer does: a press and release in place leaves the way as it was
+        let at = ray.map(|r| r.0);
+        let still = world.resource::<UiState>().mech.end_press.zip(at).is_some_and(|(a, b)| a.distance(b) < 3.0);
+        if still {
+            return Some(true);
+        }
+        world.resource_mut::<UiState>().mech.end_press = None;
         if let Some(v) = ray.and_then(|(_, r)| end.value_at(src(r.origin), src(*r.direction), free)) {
             world.resource_mut::<UiState>().mech.end_drag = Some((end.id, v));
         }
@@ -212,7 +224,7 @@ fn with_flag(h: &Head, flag: u32, on: bool) -> String {
 fn title(ix: &Index, id: u64) -> String {
     match ix.info.get(&id) {
         Some((_, _, shown)) if !shown.is_empty() => shown.clone(),
-        Some((class, _, _)) => format!("{} №{id}", mech::kind_of(class).word()),
+        Some((class, _, _)) => format!("{} №{id}", ix.heads.get(&id).map_or_else(|| mech::kind_of(class).word(), mech::word_of)),
         None => format!("№{id}"),
     }
 }

@@ -238,7 +238,7 @@ fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
         return n.to_string();
     }
     let mut names = Names::except(doc, Some(id));
-    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| names.next_plain(kind_of(h.class()).word()));
+    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| names.next_plain(word_of(h)));
     let t = names.unique(&translit(&plain));
     h.set(NAME_KEY, plain);
     h.set("targetname", t.clone());
@@ -279,6 +279,15 @@ pub const MECH_KEY: &str = "rh_mech";
 
 pub fn mech_kind(h: &Head) -> &str {
     h.get(MECH_KEY).unwrap_or("")
+}
+
+/// What a thing is in a word: a lift or a bridge by its kind, the rest by its class.
+pub fn word_of(h: &Head) -> &'static str {
+    match mech_kind(h) {
+        "lift" => "Лифт",
+        "bridge" => "Мост",
+        _ => kind_of(h.class()).word(),
+    }
 }
 
 /// How far a new lift goes up when there is no floor beside it to go to.
@@ -322,6 +331,9 @@ pub struct LiftPlan {
     pub top: ([f64; 3], [f64; 3]),
 }
 
+/// Room a player needs over a lift's top stop.
+const HEADROOM: f64 = 72.0;
+
 /// A button post: this wide and this tall.
 const POST: f64 = 12.0;
 const POST_H: f64 = 48.0;
@@ -342,14 +354,28 @@ pub fn lift_plan(b: &crate::brushes::Brushes, lo: [f64; 3], hi: [f64; 3], skip: 
             .filter(|z| *z > hi[2] + 32.0)
             .collect();
         tops.sort_by(f64::total_cmp);
-        let found = tops.into_iter().find(|z| b.ground_z(p[0], p[1], z + 1.0, 0.0, skip).is_some_and(|f| (f - z).abs() < 0.5));
+        // a block over the platform below the stop or a head's height above it: a ceiling, not a floor
+        let blocked = |z: f64| {
+            b.info.iter().any(|(id, i)| {
+                !skip.contains(id) && !i.geo.disp && !i.geo.trigger && !i.geo.clip && i.geo.lo[0] < hi[0] - 0.5 && i.geo.hi[0] > lo[0] + 0.5 && i.geo.lo[1] < hi[1] - 0.5 && i.geo.hi[1] > lo[1] + 0.5 && i.geo.hi[2] > hi[2] + 0.5 && i.geo.lo[2] < z + HEADROOM
+            })
+        };
+        let found = tops.into_iter().find(|z| !blocked(*z) && b.ground_z(p[0], p[1], z + 1.0, 0.0, skip).is_some_and(|f| (f - z).abs() < 0.5));
         if let Some(z) = found {
             if top.is_none_or(|t| z < t.0) {
                 top = Some((z, k));
             }
         }
     }
-    let travel = top.map_or(LIFT_TRAVEL, |t| t.0 - hi[2]);
+    // with no floor to go to, it stops a head's height under whatever is over it
+    let ceiling = b
+        .info
+        .iter()
+        .filter(|(id, i)| !skip.contains(id) && !i.geo.disp && !i.geo.trigger && !i.geo.clip && i.geo.lo[2] >= hi[2] - 0.5)
+        .filter(|(_, i)| i.geo.lo[0] < hi[0] - 0.5 && i.geo.hi[0] > lo[0] + 0.5 && i.geo.lo[1] < hi[1] - 0.5 && i.geo.hi[1] > lo[1] + 0.5)
+        .map(|(_, i)| i.geo.lo[2])
+        .fold(f64::MAX, f64::min);
+    let travel = top.map_or_else(|| LIFT_TRAVEL.min(ceiling - hi[2] - HEADROOM).max(8.0), |t| t.0 - hi[2]);
     let floor_at = |p: [f64; 2], z: f64| b.ground_z(p[0], p[1], z + 8.0, 0.0, skip).filter(|f| (f - z).abs() <= 24.0);
     let low = (0..4).find(|k| floor_at(sides[*k], lo[2]).is_some() || floor_at(sides[*k], hi[2]).is_some()).unwrap_or(0);
     let low_z = floor_at(sides[low], hi[2]).or_else(|| floor_at(sides[low], lo[2])).unwrap_or(lo[2]);
@@ -1038,7 +1064,7 @@ pub fn links_json(ix: &Index, id: u64) -> Value {
     json!({
         "id": id,
         "class": class,
-        "kind": kind_of(&class).word(),
+        "kind": ix.heads.get(&id).map_or_else(|| kind_of(&class).word(), word_of),
         "name": ix.info.get(&id).map(|i| i.2.clone()).unwrap_or_default(),
         "targetname": ix.info.get(&id).map(|i| i.1.clone()).unwrap_or_default(),
         "moments": moments(&class).iter().map(|m| json!([m.0, m.1])).collect::<Vec<_>>(),
@@ -1263,7 +1289,11 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
         if let Some(p) = &lift {
             // named, and a button at each stop that sends it to the other one
             let mut names = Names::of(&ed.doc);
-            let plain = names.next_plain("Лифт");
+            // the buttons of a lift renamed since keep their names: a new lift takes a number none of them has
+            let plain = (1..)
+                .map(|n| format!("Лифт {n}"))
+                .find(|p| [p.clone(), format!("{p}: кнопка внизу"), format!("{p}: кнопка наверху")].iter().all(|c| !names.shown.contains(c)))
+                .unwrap();
             let target = names.unique(&translit(&plain));
             for (k, v) in kv.iter_mut() {
                 if k == "lip" {
@@ -1440,7 +1470,7 @@ pub struct End {
 pub enum EndKind {
     /// Along `dir` by `now` units, back against it when negative; a func_door writes the way as a lip, `span`
     /// less it.
-    Slide { dir: [f64; 3], now: f64, door: Option<f64> },
+    Slide { dir: [f64; 3], now: f64, door: Option<f64>, lift: bool },
     /// About `o` on `axis` by `now` degrees, with the sign of its turn.
     Turn { o: [f64; 3], axis: usize, now: f64 },
 }
@@ -1473,7 +1503,7 @@ impl End {
     /// on the grid (8 units, 5°) unless `free`.
     pub fn value_at(&self, ro: [f64; 3], rd: [f64; 3], free: bool) -> Option<f64> {
         match self.kind {
-            EndKind::Slide { dir, .. } => {
+            EndKind::Slide { dir, lift, .. } => {
                 let w = [0, 1, 2].map(|k| self.c[k] - ro[k]);
                 let (b, cc, dd, e) = (dot3(dir, rd), dot3(rd, rd), dot3(dir, w), dot3(rd, w));
                 let den = cc - b * b;
@@ -1481,9 +1511,17 @@ impl End {
                     return None;
                 }
                 let s = (b * e - cc * dd) / den;
-                let s = if free { s.round() } else { (s / 8.0).round() * 8.0 };
+                // the nearest point of the line behind the eye: the pointer is past the line's horizon
+                if (e + b * s) / cc <= 0.0 {
+                    return None;
+                }
+                let step = if free { 1.0 } else { 8.0 };
+                let s = (s / step).round() * step;
+                if lift {
+                    return Some(s.max(8.0));
+                }
                 // a way back against movedir is a way too; none at all is not
-                Some(if s.abs() < 8.0 { 8.0f64.copysign(s) } else { s })
+                Some(if s.abs() < step { step.copysign(s) } else { s })
             }
             EndKind::Turn { o, axis, .. } => {
                 let ax = match axis {
@@ -1495,8 +1533,13 @@ impl End {
                 if den.abs() < 1e-6 {
                     return None;
                 }
-                let t = dot3([0, 1, 2].map(|k| o[k] - ro[k]), ax) / den;
+                // on the plane the grip turns in, through the grip's point, not the hinge's
+                let t = dot3([0, 1, 2].map(|k| self.c[k] - ro[k]), ax) / den;
+                if t <= 0.0 {
+                    return None;
+                }
                 let q = [0, 1, 2].map(|k| ro[k] + rd[k] * t - o[k]);
+                let q = [0, 1, 2].map(|k| q[k] - ax[k] * dot3(q, ax));
                 let arm = [0, 1, 2].map(|k| self.c[k] - o[k]);
                 let arm = [0, 1, 2].map(|k| arm[k] - ax[k] * dot3(arm, ax));
                 let e1 = unit3(arm)?;
@@ -1512,6 +1555,15 @@ impl End {
     /// The keys that make the way `v`.
     pub fn keys(&self, h: &Head, v: f64) -> Vec<(&'static str, String)> {
         match self.kind {
+            EndKind::Slide { door: Some(span), lift: true, .. } => vec![("lip", fmt_num((span - v.max(8.0)) as f32))],
+            // the engine takes a way of 0 or less as none: against movedir is movedir turned round
+            EndKind::Slide { dir, door, .. } if v < 0.0 => {
+                let back = fmt3(angles_of(dir.map(|c| -c)));
+                match door {
+                    Some(span) => vec![("movedir", back), ("lip", fmt_num((span + v) as f32))],
+                    None => vec![("movedir", back), ("movedistance", fmt_num(-v as f32))],
+                }
+            }
             EndKind::Slide { door: Some(span), .. } => vec![("lip", fmt_num((span - v) as f32))],
             EndKind::Slide { door: None, .. } => vec![("movedistance", fmt_num(v as f32))],
             EndKind::Turn { .. } => {
@@ -1596,13 +1648,25 @@ fn prepare(world: &mut World) {
                     let dir = dir_of(num3(&h, "movedir"));
                     let now = dot3(v, dir);
                     let door = (class == "func_door").then(|| slide_span(lo, hi, dir));
-                    Some(EndKind::Slide { dir, now, door })
+                    Some(EndKind::Slide { dir, now, door, lift: mech_kind(&h) == "lift" })
                 }
                 Some(Motion::Turn(o, axis, deg)) => Some(EndKind::Turn { o, axis, now: deg }),
                 _ => None,
             };
             let corner = [hi[0], lo[1], hi[2]];
-            l.end = end.map(|kind| End { id, c: if matches!(kind, EndKind::Slide { .. }) { corner } else { c }, kind });
+            let grip = |kind: &EndKind| match kind {
+                EndKind::Slide { .. } => corner,
+                EndKind::Turn { o, axis, .. } => {
+                    // the middle when it is off the hinge line, else the farthest corner
+                    let off = |p: [f64; 3]| (0..3).filter(|k| *k != [2, 0, 1][*axis]).map(|k| (p[k] - o[k]).powi(2)).sum::<f64>();
+                    if off(c) > 16.0 {
+                        c
+                    } else {
+                        (0..8).map(|i| [0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] })).max_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(c)
+                    }
+                }
+            };
+            l.end = end.map(|kind| End { id, c: grip(&kind), kind });
             if l.end.is_some() {
                 let b = world.resource::<crate::brushes::Brushes>();
                 l.end_boxes = bids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
@@ -1697,8 +1761,10 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
         }
     }
     let Some((_, s)) = preview_phase(&pv) else {
-        // where the selected mechanism ends up, with a grip to drag that end
-        if let Some(e) = &l.end {
+        // where the selected mechanism ends up, with a grip to drag that end: in the tools that drag it, not
+        // while a link's target is being picked
+        let active = u.as_ref().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Select | crate::ui::Tool::Move | crate::ui::Tool::Rotate) && u.mech.pick.is_none());
+        if let Some(e) = l.end.as_ref().filter(|_| active) {
             let v = u.as_ref().and_then(|u| u.mech.end_drag).filter(|d| d.0 == e.id).map_or(e.now(), |d| d.1);
             let c = Color::srgba(0.45, 0.85, 1.0, 0.55);
             for (lo, hi) in &l.end_boxes {

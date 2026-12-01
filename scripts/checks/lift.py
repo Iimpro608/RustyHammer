@@ -271,6 +271,82 @@ try:
     time.sleep(0.8)
     print(ed.shot('3_preview'))
 
+    # 3b. the grip: in place, down, past the horizon, while a target is picked
+    ed.key('Escape')
+    cam([128, -620, g + 150], [10, 90])
+    click3((80, -80, g))
+    lip0, n0 = head(lift).get('lip'), len(ed.call(cmd='history')['undo'])
+    q = px(grip)
+    ed.inp({'move': q}, {'wait': 3}, {'press': 'left'}, {'wait': 6}, {'release': 'left'}, frames=10)
+    check(head(lift).get('lip') == lip0 and len(ed.call(cmd='history')['undo']) == n0, f'a press and release on the grip in place keeps the way: {head(lift).get("lip")}')
+    drag3(grip, [c[0], c[1], c[2] - 200], frames=20)
+    up = span - float(head(lift).get('lip', 0))
+    check(up == 8, f'dragged below its bottom, a lift still goes up 8: {up}')
+    if len(ed.call(cmd='history')['undo']) > n0:
+        ctrl('z')
+    ed.inp({'move': q}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': [q[0], 50], 'frames': 20}}, {'wait': 3}, {'drag': {'to': [q[0], 8], 'frames': 6}}, {'wait': 3}, {'release': 'left'}, frames=12)
+    up = span - float(head(lift).get('lip', 0))
+    check(8 <= up < 4000, f'dragged past the horizon, the way stays sane: {up}')
+    if len(ed.call(cmd='history')['undo']) > n0:
+        ctrl('z')
+    check(head(lift).get('lip') == lip0, 'and undo puts it back')
+    cclick('mech:add', frames=6)
+    click3(grip, frames=10)
+    check(head(lift).get('lip') == lip0 and len(ed.call(cmd='history')['undo']) == n0, 'while a target is picked, a click on the grip does not drag it')
+    ed.key('Escape', frames=6)
+    ed.key('Escape', frames=4)
+
+    # 3c. a part that moves, its grip dragged back against its way: the way turns round, its length stays positive
+    mv = new_box([800, -80, g + 100], [864, -72, g + 164])
+    ed.call(cmd='mech', op='make', kind='mover', ids=[mv])
+    mid = owner(picked()[0])['id']
+    cam([832, -560, g + 160], [5, 90])
+    corner = [864, -80, g + 164]
+    drag3([corner[0], corner[1], corner[2] + 128], [corner[0], corner[1], corner[2] - 48], frames=24)
+    k = head(mid)
+    check(k.get('movedir') == '90 0 0' and abs(float(k.get('movedistance', 0)) - 48) <= 8, f'func_movelinear dragged back: way down, length positive: {k.get("movedir")} {k.get("movedistance")}')
+    print(ed.shot('3c_mover_back'))
+
+    # 3d. a door turning about its own middle still has a grip to drag
+    ed.key('Escape')
+    sw = new_box([1000, -80, g], [1160, -72, g + 96])
+    ed.call(cmd='mech', op='make', kind='swing', ids=[sw])
+    sid = owner(picked()[0])['id']
+    o = [1080, -76, g + 48]
+    ed.call(cmd='io', op='set', ent=sid, kv={'origin': f'{o[0]} {o[1]} {o[2]}', 'distance': '60', 'spawnflags': str(int(head(sid)['spawnflags']) & ~SF_REV)})
+    ed.call(cmd='tool', name='select')
+    ed.settle(6)
+    cam([1080, -520, g + 400], [35, 90])
+
+    def rz(p, deg):
+        s, cs = math.sin(math.radians(deg)), math.cos(math.radians(deg))
+        d = [p[0] - o[0], p[1] - o[1]]
+        return [o[0] + d[0] * cs - d[1] * s, o[1] + d[0] * s + d[1] * cs, p[2]]
+    far = [1160, -72, g + 96]
+    drag3(rz(far, 60), rz(far, 25), frames=24)
+    k = head(sid)
+    check(abs(float(k.get('distance', 0)) - 25) <= 5, f'a door turning about its middle: its grip dragged from 60 to 25: {k.get("distance")} {k.get("spawnflags")}')
+    print(ed.shot('3d_centre_door'))
+
+    # 3e. a lift under a roof stops a head's height under it, not on the roof
+    ed.key('Escape')
+    plat = new_box([1200, -80, g - 16], [1328, 60, g + 8])
+    new_box([1150, -140, g + 128], [1380, 120, g + 144])
+    ed.call(cmd='mech', op='make', kind='lift', ids=[plat])
+    l2 = owner(picked()[0])['id']
+    t2 = (g + 8) - (g - 16) - 2 - float(head(l2).get('lip', 0))
+    check(t2 == 48, f'under a roof at +120 the lift goes up 48, leaving 72 to stand: {t2}')
+
+    # 3f. a lift renamed keeps its buttons' names; the next lift and its buttons get names of their own
+    ed.call(cmd='io', op='set', ent=l2, kv={'rh_name': 'Подъёмник'})
+    ed.key('Escape')
+    p3 = new_box([1500, -80, g - 16], [1628, 60, g + 8])
+    ed.call(cmd='mech', op='make', kind='lift', ids=[p3])
+    l3 = owner(picked()[0])['id']
+    ed.key('Escape')
+    shown = [head(r['from']).get('rh_name') for x in (lift, l2, l3) for r in links(x).get('incoming', [])]
+    check(len(shown) == len(set(shown)) == 6, f'six buttons, six names: {shown} (third lift {head(l3).get("rh_name")})')
+
     # 4. save: the file only gains; reopen keeps it
     ed.key('Escape')
     ctrl('s')
@@ -293,6 +369,11 @@ try:
     check(head(lift).get('rh_mech') == 'lift' and len(links(lift)['incoming']) == 2, 'reopened: the lift and its buttons')
     rb = head(br)
     check(all(rb.get(x) == kb.get(x) for x in ('distance', 'origin', 'spawnflags')), f'reopened: the bridge as dragged, hinge and turn kept: {rb}')
+    check(links(br).get('kind') == 'Мост', f'reopened: the bridge is called a bridge: {links(br).get("kind")}')
+    cam([496, -620, g + 120], [10, 90])
+    ed.key('Escape')
+    click3((430, -200, g))
+    check(ed.rect('mech:bridge:end:0') is not None, 'reopened: its card is the bridge card')
 
     # 5. a draft build has them
     ed.click('tool:Собрать', frames=10)

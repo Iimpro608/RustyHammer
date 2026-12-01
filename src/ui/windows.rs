@@ -313,18 +313,24 @@ pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, e
             lessons = true;
         }
         ui.add_space(6.0);
+        // both columns scroll, so the window fits a small screen with its buttons on it
+        let h = (ctx.content_rect().height() - 190.0).clamp(200.0, 460.0);
         ui.columns(2, |cols| {
             cols[0].label(egui::RichText::new("Клавиши").strong());
-            egui::ScrollArea::vertical().id_salt("help_keys").max_height(460.0).show(&mut cols[0], |ui| keys_grid(ui, s));
+            egui::ScrollArea::vertical().id_salt("help_keys").max_height(h).show(&mut cols[0], |ui| keys_grid(ui, s));
             cols[1].label(egui::RichText::new("Значки").strong());
-            legend_body(&mut cols[1], &u.icons, ed, ents);
-            cols[1].add_space(10.0);
-            cols[1].label(egui::RichText::new("Режимы").strong());
-            cols[1].label(theme::dim("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд (Ctrl+K) находит всё и сам переключит режим."));
-            cols[1].add_space(10.0);
-            cols[1].label(egui::RichText::new("Сохранность").strong());
-            cols[1].label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
+            egui::ScrollArea::vertical().id_salt("help_right").max_height(h).show(&mut cols[1], |ui| help_right(ui, u, ed, ents));
         });
     });
     !open || lessons
+}
+
+fn help_right(ui: &mut egui::Ui, u: &UiState, ed: Option<&editor::Editor>, ents: &Ents) {
+    legend_body(ui, &u.icons, ed, ents);
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new("Режимы").strong());
+    ui.label(theme::dim("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд (Ctrl+K) находит всё и сам переключит режим."));
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new("Сохранность").strong());
+    ui.label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
 }

@@ -399,10 +399,12 @@ pub enum Trouble {
     BrokenLink,
     /// A hinged door turned so that its hinge lies between the grid's axes: the engine turns it about the nearest one.
     TiltedHinge,
+    /// A picture (info_overlay) whose faces are all gone: deleted or rebuilt away from under it.
+    LostDecal,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 10] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 11] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::LostDecal, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -416,6 +418,7 @@ impl Trouble {
             Trouble::SpawnStuck => "spawn_stuck",
             Trouble::BrokenLink => "broken_link",
             Trouble::TiltedHinge => "tilted_hinge",
+            Trouble::LostDecal => "lost_decal",
         }
     }
 
@@ -431,6 +434,7 @@ impl Trouble {
             Trouble::SpawnStuck => "точка появления в земле или в блоке",
             Trouble::BrokenLink => "действие ни к чему не ведёт",
             Trouble::TiltedHinge => "петли стоят наискось",
+            Trouble::LostDecal => "наклейке не на чем держаться",
         }
     }
 
@@ -443,6 +447,7 @@ impl Trouble {
             Trouble::Outside => Some("удалить"),
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
             Trouble::NoSpawn => Some("поставить точку появления"),
+            Trouble::LostDecal => Some("прикрепить заново"),
             Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => None,
         }
     }
@@ -456,6 +461,7 @@ impl Trouble {
             Trouble::Outside => Some("Удалить"),
             Trouble::NotStatic => Some("Сделать подвижной"),
             Trouble::NoSpawn => Some("Поставить"),
+            Trouble::LostDecal => Some("Прикрепить заново"),
             Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => None,
         }
     }
@@ -473,13 +479,14 @@ impl Trouble {
             Trouble::SpawnStuck => "Игрок появится застрявшим и не сможет сдвинуться. Перенесите точку или поднимите её на землю.",
             Trouble::TiltedHinge => "Дверь на петлях может висеть только прямо или лежать вдоль сетки. Эту повернули наискось: в игре она повернётся вокруг ближайшего прямого направления, как показывает «Показать движение». Поверните её на 90° или поставьте петли заново.",
             Trouble::BrokenLink => "В «Что происходит» есть действие с вещью, которой на карте нет: в игре ничего не случится. Выберите цель заново или уберите строку.",
+            Trouble::LostDecal => "Наклейка держится за стену или пол под ней, а их убрали или передвинули. В игре её не будет. «Прикрепить заново» положит её на поверхность прямо под ней; если там пусто — поставьте наклейку заново.",
         }
     }
 
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::LostDecal => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -499,7 +506,7 @@ impl Trouble {
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
             Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
-            Trouble::BrokenLink | Trouble::TiltedHinge => Icon::WarnOutside,
+            Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::LostDecal => Icon::WarnOutside,
         }
     }
 }
@@ -661,6 +668,19 @@ pub fn scan(world: &mut World) -> ActionResult {
             }
         }
     }
+    {
+        let ed = world.resource::<Editor>();
+        let quads: Vec<(u64, crate::decal::Quad)> = ed.doc.points().filter_map(|(id, e)| crate::decal::quad(e).map(|q| (id, q))).collect();
+        if !quads.is_empty() {
+            let have = crate::decal::side_ids(ed);
+            for (id, q) in quads {
+                if crate::decal::lost(&q, &have) {
+                    let name = q.material.rsplit('/').next().unwrap_or("").to_string();
+                    items.push(Problem { id, kind: Trouble::LostDecal, detail: format!("«{name}»: стены или пола под ней больше нет"), lift: None });
+                }
+            }
+        }
+    }
     if spawns.is_empty() {
         items.push(Problem { id: 0, kind: Trouble::NoSpawn, detail: "игроку негде появиться".into(), lift: None });
     }
@@ -713,11 +733,13 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
     let mut delete: Vec<u64> = Vec::new();
     let mut ground: Vec<u64> = Vec::new();
     let mut dynamic: Vec<u64> = Vec::new();
+    let mut reattach: Vec<u64> = Vec::new();
     for p in &list {
         match p.kind {
             Trouble::Twin | Trouble::Outside => delete.push(p.id),
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
+            Trouble::LostDecal => reattach.push(p.id),
             Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => {}
         }
     }
@@ -752,12 +774,28 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             steps += 1;
         }
     }
-    if steps == 2 {
-        merge_last(world, 2, "Исправить проблемы");
+    let mut attached = 0;
+    let mut why: Option<String> = None;
+    for id in &reattach {
+        match crate::decal::reattach(world, *id) {
+            Ok(_) => {
+                attached += 1;
+                steps += 1;
+            }
+            Err(e) => why = why.or(Some(e)),
+        }
     }
-    let fixed = delete.len() + ground.len() + dynamic.len();
+    if steps >= 2 {
+        merge_last(world, steps, "Исправить проблемы");
+    }
+    let fixed = delete.len() + ground.len() + dynamic.len() + attached;
+    if fixed == 0 {
+        if let Some(e) = why {
+            return Err(e);
+        }
+    }
     scan(world)?;
-    Ok(json!({"fixed": fixed, "deleted": delete.len(), "grounded": ground.len(), "made_dynamic": dynamic.len(), "left": world.resource::<Problems>().items.len()}))
+    Ok(json!({"fixed": fixed, "deleted": delete.len(), "grounded": ground.len(), "made_dynamic": dynamic.len(), "attached": attached, "left": world.resource::<Problems>().items.len()}))
 }
 
 /// Joins the last `n` undo steps into one.

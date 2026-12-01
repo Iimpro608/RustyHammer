@@ -13,6 +13,7 @@ mod card;
 mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
+pub(crate) mod ladder;
 mod grips;
 mod guide;
 mod handles;
@@ -90,6 +91,7 @@ pub enum Tool {
     Vertex,
     Clip,
     Cutout,
+    Ladder,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -117,6 +119,7 @@ impl Tool {
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
+            Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
         }
     }
 
@@ -241,6 +244,8 @@ pub struct UiState {
     pub clip_line: Option<([f64; 3], [f64; 3])>,
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
+    /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
+    pub ladder: ladder::LadderUi,
     pub grips: grips::Grips,
     /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
     pub(crate) lift: lift::Lift,
@@ -361,6 +366,7 @@ impl UiState {
             clip: None,
             clip_line: None,
             cut: Default::default(),
+            ladder: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
             browser: browser::BrowserUi::default(),
@@ -400,6 +406,8 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, ladder::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -462,6 +470,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
             ToolReq::Cutout => Tool::Cutout,
+            ToolReq::Ladder => Tool::Ladder,
         };
     }
 }
@@ -616,7 +625,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout) {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Ladder) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
     } else if let Some(r) = ui.extra.rpress.as_mut() {
         r.frames += 1;
@@ -1661,7 +1670,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 }
                 let (shape, sides, material) = {
                     let u = world.resource::<UiState>();
-                    (u.block_shape_now, u.block_sides, u.block_material.clone())
+                    let m = match (u.mech.clip, u.mech.clip_all) {
+                        (true, true) => crate::layers::CLIP_ALL.to_string(),
+                        (true, false) => crate::layers::CLIP_PLAYERS.to_string(),
+                        _ => u.block_material.clone(),
+                    };
+                    (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
@@ -1677,6 +1691,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Cutout => {
             world.resource_mut::<UiState>().ghost_origin = None;
             cutout::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Ladder => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            ladder::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -3106,7 +3124,7 @@ fn ui_system(
             theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
         }
         things::cursor_hint(ui.ctx(), u);
-        if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
+        if let (Tool::Block, Some(lib), false) = (&u.tool, lib.as_deref(), u.mech.zone || u.mech.clip) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
         }
         if u.tool == Tool::Build {
@@ -3114,8 +3132,11 @@ fn ui_system(
             egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| {
                 // marks of the card are not clipped: what lies inside this rect is what a hand can reach
                 theme::mark(ui.ctx(), "build:view", ui.clip_rect());
-                build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs))
+                build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
             });
+            if std::mem::take(&mut build_ui.want_ladder) {
+                actions.tool_req = Some(ToolReq::Ladder);
+            }
             return;
         }
         if u.tool == Tool::Faces {
@@ -3272,6 +3293,7 @@ fn ui_system(
         }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        extra::brush_ask(&ctx, &mut cx, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;
         extra::finder_bar(&ctx, u, &finder, cx.actions, s, view_rect);
@@ -3845,12 +3867,37 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Cutout => {
             frame.show(ui, |ui| cutout::options(ui, u, actions));
         }
+        Tool::Ladder => {
+            frame.show(ui, |ui| ladder::options(ui, u, actions));
+        }
         Tool::Thing => {}
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, if u.mech.zone { "Новая зона" } else { "Новый блок" });
+                theme::section(ui, if u.mech.zone { "Новая зона" } else if u.mech.clip { "Новая невидимая стена" } else { "Новый блок" });
                 let r = ui.checkbox(&mut u.mech.zone, "Зона: невидимая, срабатывает, когда в неё входят");
                 theme::mark(ui.ctx(), "block:zone", r.rect);
+                if r.changed() && u.mech.zone {
+                    u.mech.clip = false;
+                }
+                let r = ui.checkbox(&mut u.mech.clip, "Невидимая стена здесь");
+                theme::mark(ui.ctx(), "block:clip", r.rect);
+                if r.changed() && u.mech.clip {
+                    u.mech.zone = false;
+                }
+                if u.mech.clip {
+                    ui.label(theme::faint(mech::CLIP_WHAT));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.label(kb("Не пускает"));
+                        for (all, label) in [(false, "только игроков"), (true, "игроков и NPC")] {
+                            let r = theme::chip(ui, &u.icons, None, label, None, u.mech.clip_all == all);
+                            theme::mark(ui.ctx(), format!("block:clip:{}", if all { "all" } else { "players" }), r.rect);
+                            if cutout::taken(&r) {
+                                u.mech.clip_all = all;
+                            }
+                        }
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

@@ -119,7 +119,7 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
     let (os, ds) = (to_source(o), to_source(d));
     let (os, ds) = ([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
     let brushes = world.get_resource::<Brushes>();
-    let picked = brushes.and_then(|b| b.ray(os, ds, &none, false)).filter(|(_, t)| ground.is_none_or(|g| g as f64 + 1.0 >= *t));
+    let picked = brushes.and_then(|b| b.pick_ray(os, ds)).filter(|(_, t)| ground.is_none_or(|g| g as f64 + 1.0 >= *t));
     let front = picked.map(|(_, t)| t as f32).or(ground).unwrap_or(f32::MAX);
     if let Some(w) = filtered_ent(world, o, d, inv, front) {
         return Some(w);

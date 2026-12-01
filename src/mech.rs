@@ -33,6 +33,8 @@ pub enum Kind {
     Zone,
     Light,
     Sound,
+    Ladder,
+    Breakable,
     Other,
 }
 
@@ -44,6 +46,8 @@ pub fn kind_of(class: &str) -> Kind {
         "trigger_multiple" | "trigger_once" => Kind::Zone,
         "light" | "light_spot" => Kind::Light,
         "ambient_generic" => Kind::Sound,
+        "func_useableladder" => Kind::Ladder,
+        "func_breakable" => Kind::Breakable,
         _ => Kind::Other,
     }
 }
@@ -57,6 +61,8 @@ impl Kind {
             Kind::Zone => "Зона",
             Kind::Light => "Свет",
             Kind::Sound => "Звук",
+            Kind::Ladder => "Лестница",
+            Kind::Breakable => "Разбиваемый блок",
             Kind::Other => "Вещь",
         }
     }
@@ -75,6 +81,8 @@ pub fn moments(class: &str) -> &'static [Moment] {
         "trigger_once" => &[("Когда вошли", "OnStartTouch")],
         "func_door" | "func_door_rotating" | "prop_door_rotating" => &[("Когда открылась", "OnFullyOpen"), ("Когда закрылась", "OnFullyClosed")],
         "func_movelinear" => &[("Когда доехала", "OnFullyOpen"), ("Когда вернулась", "OnFullyClosed")],
+        "func_useableladder" => &[("Когда залезли", "OnPlayerGotOnLadder"), ("Когда слезли", "OnPlayerGotOffLadder")],
+        "func_breakable" => &[("Когда разбили", "OnBreak"), ("Когда ударили", "OnTakeDamage")],
         _ => &[],
     }
 }
@@ -86,7 +94,8 @@ pub fn acts(class: &str) -> Vec<Act> {
         Kind::Sound => vec![("Играть", "PlaySound"), ("Остановить", "StopSound")],
         Kind::Mover => vec![("Поехать", "Open"), ("Вернуться", "Close")],
         Kind::Button => vec![("Нажать", "Press"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
-        Kind::Zone => vec![("Включить", "Enable"), ("Выключить", "Disable")],
+        Kind::Zone | Kind::Ladder => vec![("Включить", "Enable"), ("Выключить", "Disable")],
+        Kind::Breakable => vec![("Разбить", "Break")],
         Kind::Other => vec![],
     };
     v.push(("Убрать", "Kill"));
@@ -223,13 +232,21 @@ impl Names {
     }
 }
 
+/// A new thing's plain name («Лестница 2») and its map name.
+pub fn fresh_name(doc: &Doc, word: &str) -> (String, String) {
+    let mut names = Names::of(doc);
+    let plain = names.next_plain(word);
+    let t = names.unique(&translit(&plain));
+    (plain, t)
+}
+
 /// Gives a thing a name when it has none; returns its targetname.
 fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
     if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
         return n.to_string();
     }
     let mut names = Names::except(doc, Some(id));
-    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| names.next_plain(kind_of(h.class()).word()));
+    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| names.next_plain(word_of(h)));
     let t = names.unique(&translit(&plain));
     h.set(NAME_KEY, plain);
     h.set("targetname", t.clone());
@@ -252,14 +269,190 @@ pub struct Mech {
 
 pub static MECHS: &[Mech] = &[
     Mech { key: "slide", class: "func_door", label: "Дверь, которая едет", what: "Отъезжает в сторону, вверх или вниз, когда игрок нажмёт E или по сигналу." },
-    Mech { key: "swing", class: "func_door_rotating", label: "Дверь на петлях", what: "Поворачивается на петлях: дверь, ворота, люк, подъёмный мост." },
+    Mech { key: "swing", class: "func_door_rotating", label: "Дверь на петлях", what: "Поворачивается на петлях: дверь, ворота, люк." },
     Mech { key: "button", class: "func_button", label: "Кнопка", what: "Игрок нажимает E, глядя на неё; в «Что происходит» — что она делает." },
-    Mech { key: "mover", class: "func_movelinear", label: "Подвижная часть", what: "Едет из одного места в другое по сигналу: лифт, платформа, мост." },
+    Mech { key: "mover", class: "func_movelinear", label: "Подвижная часть", what: "Едет из одного места в другое по сигналу: платформа, ворота." },
+    Mech { key: "lift", class: "func_door", label: "Лифт", what: "Площадка ездит вверх и вниз; у каждой остановки кнопка: нажал — лифт едет к другой остановке." },
+    Mech { key: "bridge", class: "func_door_rotating", label: "Подъёмный мост", what: "Поднимается на петлях у одного края и опускается обратно, когда игрок нажмёт E или по сигналу." },
+    Mech { key: "break", class: "func_breakable", label: "Ломается", what: "Разлетается на куски от ударов, выстрелов и взрывов: окно, доски, ящик, стена." },
 ];
 
 pub fn mech(key: &str) -> Option<&'static Mech> {
     MECHS.iter().find(|m| m.key == key)
 }
+
+/// What a door-class mechanism is to a beginner when it is not a door: `lift` or `bridge`. Not in the FGD; the
+/// engine ignores it.
+pub const MECH_KEY: &str = "rh_mech";
+
+pub fn mech_kind(h: &Head) -> &str {
+    h.get(MECH_KEY).unwrap_or("")
+}
+
+/// What a thing is in a word: a lift or a bridge by its kind, the rest by its class.
+pub fn word_of(h: &Head) -> &'static str {
+    match mech_kind(h) {
+        "lift" => "Лифт",
+        "bridge" => "Мост",
+        _ => kind_of(h.class()).word(),
+    }
+}
+
+/// How far a new lift goes up when there is no floor beside it to go to.
+pub const LIFT_TRAVEL: f64 = 128.0;
+
+/// A drawbridge's hinge across its `end` (0 the low end, 1 the high end of its long side), on its top edge so
+/// that, raised, it stands on its own footprint; and the flags that turn it about that edge with the free end
+/// going up.
+pub fn bridge_hinge(lo: [f64; 3], hi: [f64; 3], end: usize) -> ([f64; 3], u32) {
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let long_x = hi[0] - lo[0] >= hi[1] - lo[1];
+    let (o, far, axis, flag) = if long_x {
+        let x = if end == 0 { lo[0] } else { hi[0] };
+        ([x, c[1], hi[2]], [lo[0] + hi[0] - x, c[1], hi[2]], 2, SF_ROT_Y)
+    } else {
+        let y = if end == 0 { lo[1] } else { hi[1] };
+        ([c[0], y, hi[2]], [c[0], lo[1] + hi[1] - y, hi[2]], 1, SF_ROT_X)
+    };
+    let up = turn(far, o, axis, 90.0)[2] > far[2];
+    (o, flag | if up { 0 } else { SF_ROT_REVERSE })
+}
+
+/// Which end of its long side a drawbridge is hinged at, by its origin.
+pub fn bridge_end(h: &Head, lo: [f64; 3], hi: [f64; 3]) -> usize {
+    let o = num3(h, "origin");
+    let k = if hi[0] - lo[0] >= hi[1] - lo[1] { 0 } else { 1 };
+    usize::from((o[k] - hi[k]).abs() < (o[k] - lo[k]).abs())
+}
+
+/// The way a lift goes up, in units, from its lip.
+pub fn lift_travel(h: &Head, lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    slide_span(lo, hi, [0.0, 0.0, 1.0]) - num(h, "lip", 0.0)
+}
+
+/// Where a new lift goes and where its buttons stand. The top stop is the nearest floor above beside it, so a
+/// platform set next to a ledge goes up to the ledge; the buttons are posts beside the platform at each stop,
+/// on a side that has a floor there.
+pub struct LiftPlan {
+    pub travel: f64,
+    pub bottom: ([f64; 3], [f64; 3]),
+    pub top: ([f64; 3], [f64; 3]),
+}
+
+/// Room a player needs over a lift's top stop.
+const HEADROOM: f64 = 72.0;
+
+/// A button post: this wide and this tall.
+const POST: f64 = 12.0;
+const POST_H: f64 = 48.0;
+
+pub fn lift_plan(b: &crate::brushes::Brushes, lo: [f64; 3], hi: [f64; 3], skip: &HashSet<u64>) -> LiftPlan {
+    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    // the middle of each side, a post's width out: front (−Y) first, it faces a camera looking along +Y
+    let gap = 4.0 + POST / 2.0;
+    let sides = [[c[0], lo[1] - gap], [lo[0] - gap, c[1]], [c[0], hi[1] + gap], [hi[0] + gap, c[1]]];
+    let mut top: Option<(f64, usize)> = None;
+    for (k, p) in sides.iter().enumerate() {
+        // the lowest block top above the platform there that is open to the sky, not buried in another block
+        let mut tops: Vec<f64> = b
+            .info
+            .iter()
+            .filter(|(id, i)| !skip.contains(id) && !i.geo.disp && !i.geo.trigger && !i.geo.clip && i.geo.lo[0] <= p[0] && p[0] <= i.geo.hi[0] && i.geo.lo[1] <= p[1] && p[1] <= i.geo.hi[1])
+            .map(|(_, i)| i.geo.hi[2])
+            .filter(|z| *z > hi[2] + 32.0)
+            .collect();
+        tops.sort_by(f64::total_cmp);
+        // a block over the platform below the stop or a head's height above it: a ceiling, not a floor
+        let blocked = |z: f64| {
+            b.info.iter().any(|(id, i)| {
+                !skip.contains(id) && !i.geo.disp && !i.geo.trigger && !i.geo.clip && i.geo.lo[0] < hi[0] - 0.5 && i.geo.hi[0] > lo[0] + 0.5 && i.geo.lo[1] < hi[1] - 0.5 && i.geo.hi[1] > lo[1] + 0.5 && i.geo.hi[2] > hi[2] + 0.5 && i.geo.lo[2] < z + HEADROOM
+            })
+        };
+        let found = tops.into_iter().find(|z| !blocked(*z) && b.ground_z(p[0], p[1], z + 1.0, 0.0, skip).is_some_and(|f| (f - z).abs() < 0.5));
+        if let Some(z) = found {
+            if top.is_none_or(|t| z < t.0) {
+                top = Some((z, k));
+            }
+        }
+    }
+    // with no floor to go to, it stops a head's height under whatever is over it
+    let ceiling = b
+        .info
+        .iter()
+        .filter(|(id, i)| !skip.contains(id) && !i.geo.disp && !i.geo.trigger && !i.geo.clip && i.geo.lo[2] >= hi[2] - 0.5)
+        .filter(|(_, i)| i.geo.lo[0] < hi[0] - 0.5 && i.geo.hi[0] > lo[0] + 0.5 && i.geo.lo[1] < hi[1] - 0.5 && i.geo.hi[1] > lo[1] + 0.5)
+        .map(|(_, i)| i.geo.lo[2])
+        .fold(f64::MAX, f64::min);
+    let travel = top.map_or_else(|| LIFT_TRAVEL.min(ceiling - hi[2] - HEADROOM), |t| t.0 - hi[2]);
+    let floor_at = |p: [f64; 2], z: f64| b.ground_z(p[0], p[1], z + 8.0, 0.0, skip).filter(|f| (f - z).abs() <= 24.0);
+    let low = (0..4).find(|k| floor_at(sides[*k], lo[2]).is_some() || floor_at(sides[*k], hi[2]).is_some()).unwrap_or(0);
+    let low_z = floor_at(sides[low], hi[2]).or_else(|| floor_at(sides[low], lo[2])).unwrap_or(lo[2]);
+    let post = |p: [f64; 2], z: f64| ([p[0] - POST / 2.0, p[1] - POST / 2.0, z], [p[0] + POST / 2.0, p[1] + POST / 2.0, z + POST_H]);
+    let high = top.map_or(low, |t| t.1);
+    LiftPlan { travel, bottom: post(sides[low], low_z), top: post(sides[high], hi[2] + travel) }
+}
+
+/// What a breakable block is made of: the `material` choice of func_breakable, its word, what it breaks into.
+pub struct BreakMat {
+    pub code: i32,
+    pub word: &'static str,
+    pub pieces: &'static str,
+}
+
+pub static BREAK_MATS: &[BreakMat] = &[
+    BreakMat { code: 0, word: "стекло", pieces: "осколки стекла" },
+    BreakMat { code: 1, word: "дерево", pieces: "щепки и доски" },
+    BreakMat { code: 2, word: "металл", pieces: "куски металла" },
+    BreakMat { code: 4, word: "бетон", pieces: "куски бетона" },
+    BreakMat { code: 8, word: "камень", pieces: "камни" },
+    BreakMat { code: 5, word: "плитка потолка", pieces: "куски плитки" },
+];
+
+/// Not every choice of the FGD is offered (flesh, a computer, unbreakable glass…): those read as none of these.
+pub fn break_mat(code: i32) -> Option<&'static BreakMat> {
+    BREAK_MATS.iter().find(|m| m.code == code)
+}
+
+/// The material a breakable most likely is, by the textures on its blocks.
+pub fn guess_break(textures: &[String]) -> i32 {
+    let has = |w: &[&str]| textures.iter().any(|t| w.iter().any(|w| t.contains(w)));
+    if has(&["glass", "window"]) {
+        0
+    } else if has(&["metal", "steel", "iron"]) {
+        2
+    } else if has(&["wood", "plank", "crate"]) {
+        1
+    } else if has(&["concrete", "brick", "plaster", "cinder"]) {
+        4
+    } else if has(&["stone", "rock"]) {
+        8
+    } else if has(&["ceiling"]) {
+        5
+    } else {
+        1
+    }
+}
+
+/// How hard a breakable is, in words, and its `health`: the damage it takes before it breaks.
+pub static STRENGTHS: &[(&str, &str, f64)] = &[
+    ("с одного удара", "Ломается от первого удара или выстрела", 1.0),
+    ("от нескольких ударов", "Пара ударов монтировкой или несколько выстрелов", 40.0),
+    ("крепкий", "Нужно много выстрелов", 150.0),
+    ("очень крепкий", "Проще взорвать", 600.0),
+];
+
+/// A first strength for a material: glass gives way at once, stone holds.
+pub fn strength_of(code: i32) -> f64 {
+    match code {
+        0 | 5 => STRENGTHS[0].2,
+        1 => STRENGTHS[1].2,
+        2 | 4 | 8 => STRENGTHS[2].2,
+        _ => STRENGTHS[1].2,
+    }
+}
+
+/// A glass look offered to a block that breaks as glass.
+pub const GLASS_LOOK: &str = "glass/glasswindow007a";
 
 /// Door flags (Door base): 32 Toggle — stays until used again; 256 Use Opens.
 pub const SF_DOOR_TOGGLE: u32 = 32;
@@ -356,6 +549,35 @@ pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> 
             set("wait", "1".into());
             set("sounds", "14".into());
             set("spawnflags", (SF_BUTTON_STILL | SF_BUTTON_USE).to_string());
+        }
+        "lift" => {
+            // a func_door, not func_movelinear or func_tracktrain: its Toggle input sends it to the other stop,
+            // so one button at each stop is enough; neither of the others has an input that does that
+            set("movedir", "-90 0 0".into());
+            set("speed", "80".into());
+            set("lip", fmt_num((slide_span(lo, hi, [0.0, 0.0, 1.0]) - LIFT_TRAVEL) as f32));
+            set("wait", "-1".into());
+            set("spawnflags", SF_DOOR_TOGGLE.to_string());
+            set("forceclosed", "0".into());
+            set(MECH_KEY, "lift".into());
+        }
+        "bridge" => {
+            let (o, f) = bridge_hinge(lo, hi, 0);
+            set("origin", fmt3(o));
+            set("distance", "90".into());
+            set("speed", "40".into());
+            set("wait", "-1".into());
+            set("spawnflags", (SF_DOOR_USE | SF_DOOR_TOGGLE | f).to_string());
+            set("solidbsp", "0".into());
+            set(MECH_KEY, "bridge".into());
+        }
+        "break" => {
+            set("material", "1".into());
+            set("health", fmt_num(strength_of(1) as f32));
+            set("propdata", "0".into());
+            set("explosion", "0".into());
+            set("PerformanceMode", "0".into());
+            set("spawnflags", "0".into());
         }
         _ => {
             set("movedir", "-90 0 0".into());
@@ -650,6 +872,33 @@ pub enum MechReq {
         #[serde(default)]
         delay: Option<f32>,
     },
+    /// A ladder up the wall whose face passes through `a` with `normal`, from the floor at `a` to `top`.
+    Ladder { a: [f64; 3], top: f64, normal: [f64; 3] },
+    /// A ladder worked out without putting it down, or (`ent`) the problems of one on the map.
+    LadderPlan {
+        #[serde(default)]
+        a: Option<[f64; 3]>,
+        #[serde(default)]
+        top: Option<f64>,
+        #[serde(default)]
+        normal: Option<[f64; 3]>,
+        #[serde(default)]
+        ent: Option<u64>,
+    },
+    /// The selected blocks (or `ids`) become an invisible wall: for players only, or (`all`) for NPCs too;
+    /// with `material` they become seen again with it.
+    Clip {
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+        #[serde(default)]
+        material: Option<String>,
+    },
+    /// Every side of the selected blocks gets `material`: glass on a block that breaks as glass.
+    Look { material: String },
+    /// The materials of every side of these blocks, for checks.
+    SideMats { ids: Vec<u64> },
     /// Takes away the row at `index` of `from`.
     Unlink { from: u64, index: usize },
     /// Gives a thing a plain name; its map name and every link to it follow.
@@ -788,6 +1037,17 @@ pub fn retarget(conn: &str, names: &HashMap<String, String>, nl: &str, sep: char
     if hit { outputs::splice(conn, &rows, nl, sep) } else { conn.to_string() }
 }
 
+/// Keys naming another thing (parent, target…) of a copy, aimed at the copies made with it.
+pub fn retarget_keys(kv: &mut [(String, String)], names: &HashMap<String, String>) {
+    for (k, v) in kv.iter_mut() {
+        if NAME_REFS.iter().any(|r| k.eq_ignore_ascii_case(r)) {
+            if let Some(n) = names.get(&v.to_ascii_lowercase()) {
+                *v = n.clone();
+            }
+        }
+    }
+}
+
 /// The entity the selection is: one point entity, or brushes all of one brush entity.
 pub fn selected_entity(world: &World) -> Option<u64> {
     let sel = world.resource::<crate::editor::Selection>();
@@ -812,7 +1072,7 @@ pub fn links_json(ix: &Index, id: u64) -> Value {
     json!({
         "id": id,
         "class": class,
-        "kind": kind_of(&class).word(),
+        "kind": ix.heads.get(&id).map_or_else(|| kind_of(&class).word(), word_of),
         "name": ix.info.get(&id).map(|i| i.2.clone()).unwrap_or_default(),
         "targetname": ix.info.get(&id).map(|i| i.1.clone()).unwrap_or_default(),
         "moments": moments(&class).iter().map(|m| json!([m.0, m.1])).collect::<Vec<_>>(),
@@ -829,6 +1089,39 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
     match r {
         MechReq::Make { kind, ids } => make(world, &kind, ids),
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
+        MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
+        MechReq::Look { material } => crate::faces::material_whole(world, "Вид блока", &material),
+        MechReq::SideMats { ids } => {
+            let ed = world.resource::<Editor>();
+            let mut out = serde_json::Map::new();
+            for id in ids {
+                let t = ed.doc.solid(id).ok_or(format!("нет блока {id}"))?;
+                let m: Vec<String> = crate::brushedit::side_kvs(t).iter().map(|kv| kv.iter().find(|(k, _)| k == "material").map(|(_, v)| crate::vfs::normalize(v)).unwrap_or_default()).collect();
+                out.insert(id.to_string(), json!(m));
+            }
+            Ok(Value::Object(out))
+        }
+        MechReq::Clip { all, ids, material } => {
+            if let Some(ids) = ids {
+                crate::brushes::select(world, ids, false, None, None);
+            }
+            if world.resource::<crate::brushes::BrushSel>().ids.is_empty() {
+                return Err("Сначала выберите блок".into());
+            }
+            match material {
+                Some(m) => crate::faces::material_whole(world, "Видимая стена", &m),
+                None => crate::faces::material_whole(world, "Невидимая стена", if all { crate::layers::CLIP_ALL } else { crate::layers::CLIP_PLAYERS }),
+            }
+        }
+        MechReq::LadderPlan { a, top, normal, ent } => {
+            let b = world.resource::<crate::brushes::Brushes>();
+            let p = match (ent, a, top, normal) {
+                (Some(id), ..) => crate::ladder::of_entity(&world.resource::<Editor>().doc, b, id).ok_or("это не лестница")?,
+                (None, Some(a), Some(top), Some(n)) => crate::ladder::plan(b, a, top, n),
+                _ => return Err("ladder_plan: ent, или a, top и normal".into()),
+            };
+            Ok(json!({"point0": p.p0, "point1": p.p1, "normal": p.n, "down": p.down, "up": p.up, "warns": p.warns, "refuse": p.refuse}))
+        }
         MechReq::Link { from, event, to, input, delay } => {
             let (mut fh, mut th, nl, sep) = {
                 let ed = world.resource::<Editor>();
@@ -984,14 +1277,73 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
         }
         bx.ok_or("нет блоков")?
     };
+    let lift = (m.key == "lift").then(|| {
+        let skip: HashSet<u64> = ids.iter().copied().collect();
+        lift_plan(world.resource::<crate::brushes::Brushes>(), lo, hi, &skip)
+    });
+    if lift.as_ref().is_some_and(|p| p.travel < 8.0) {
+        return Err(format!("Лифту здесь некуда ехать: над площадкой нужно хотя бы {} ед. до потолка", 8.0 + HEADROOM));
+    }
+    let post_mat = world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone()).unwrap_or_else(|| "metal/metalwall001a".into());
+    if lift.is_some() && !crate::brushes::ensure_material(world, &post_mat) {
+        return Err(format!("нет материала {post_mat}"));
+    }
     // a brush changes entity by leaving its old place and coming back under a new id in the new one
     let mut solids = Vec::new();
     let mut moved = Vec::new();
+    let mut buttons = Vec::new();
     let eid;
     {
         let mut ed = world.resource_mut::<Editor>();
         eid = ed.doc.alloc_id();
-        let owner = SolidOwner::New { id: eid, kv: new_keys(m.key, lo, hi), conn: String::new() };
+        let mut kv = new_keys(m.key, lo, hi);
+        if let Some(p) = &lift {
+            // named, and a button at each stop that sends it to the other one
+            let mut names = Names::of(&ed.doc);
+            // the buttons of a lift renamed since keep their names: a new lift takes a number none of them has
+            let plain = (1..)
+                .map(|n| format!("Лифт {n}"))
+                .find(|p| [p.clone(), format!("{p}: кнопка внизу"), format!("{p}: кнопка наверху")].iter().all(|c| !names.shown.contains(c)))
+                .unwrap();
+            let target = names.unique(&translit(&plain));
+            for (k, v) in kv.iter_mut() {
+                if k == "lip" {
+                    *v = fmt_num((slide_span(lo, hi, [0.0, 0.0, 1.0]) - p.travel) as f32);
+                }
+            }
+            kv.push(("targetname".into(), target.clone()));
+            kv.push((NAME_KEY.into(), plain.clone()));
+            let (nl, sep) = (ed.doc.line_break(), ed.doc.output_sep());
+            for ((a, b), at) in [(p.bottom, "внизу"), (p.top, "наверху")] {
+                let bplain = format!("{plain}: кнопка {at}");
+                let mut bkv = new_keys("button", a, b);
+                bkv.push(("targetname".into(), names.unique(&translit(&bplain))));
+                bkv.push((NAME_KEY.into(), bplain));
+                let conn = outputs::block(&[Output { sep, ..Output::new("OnPressed", &target, "Toggle") }], nl);
+                let bid = ed.doc.alloc_id();
+                buttons.push(bid);
+                let text = crate::brushedit::box_solid(a, b, &post_mat, || ed.doc.alloc_id());
+                let sid = crate::brushedit::key_id(&text).unwrap_or_else(|| ed.doc.alloc_id());
+                solids.push((sid, Some(text), SolidOwner::New { id: bid, kv: bkv, conn }));
+            }
+        }
+        if m.key == "break" {
+            let textures: Vec<String> = ids
+                .iter()
+                .filter_map(|id| ed.doc.solid(*id))
+                .flat_map(|t| crate::brushedit::side_kvs(t).into_iter().filter_map(|kv| kv.into_iter().find(|(k, _)| k == "material").map(|(_, v)| v.to_ascii_lowercase())))
+                .filter(|m| !m.starts_with("tools/"))
+                .collect();
+            let code = guess_break(&textures);
+            for (k, v) in kv.iter_mut() {
+                match k.as_str() {
+                    "material" => *v = code.to_string(),
+                    "health" => *v = fmt_num(strength_of(code) as f32),
+                    _ => {}
+                }
+            }
+        }
+        let owner = SolidOwner::New { id: eid, kv, conn: String::new() };
         for id in &ids {
             let (Some(text), Some(old)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
             let nid = ed.doc.alloc_id();
@@ -1003,7 +1355,7 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
     }
     let (moved, _) = crate::brushes::apply_hand_edit(world, m.label, solids, &moved)?;
     crate::brushes::select(world, moved.clone(), false, None, None);
-    Ok(json!({"id": eid, "class": m.class, "brushes": moved}))
+    Ok(json!({"id": eid, "class": m.class, "brushes": moved, "buttons": buttons, "travel": lift.map(|p| p.travel)}))
 }
 
 fn zone(world: &mut World, a: [f64; 3], b: [f64; 3], once: bool) -> ActionResult {
@@ -1039,6 +1391,9 @@ pub struct Preview(pub Option<(u64, std::time::Instant, f32)>);
 
 fn preview_secs(world: &World, id: u64) -> Option<f32> {
     let h = world.resource::<Editor>().doc.head(id)?;
+    if h.class().eq_ignore_ascii_case("func_breakable") {
+        return Some(0.9);
+    }
     let speed = num(&h, "speed", 100.0).max(1.0);
     let len = if h.class().eq_ignore_ascii_case("prop_door_rotating") {
         num(&h, "distance", 90.0).abs()
@@ -1092,6 +1447,11 @@ pub struct Lines {
     key: Option<(u64, Option<u64>, Option<std::time::Instant>)>,
     /// Names and links, kept while only places change: a thing dragged with its links shown.
     ix: Option<Index>,
+    /// The brushes' revision this was worked out on, and whether one more pass is owed once their boxes
+    /// catch up: they are rebuilt a frame after the document changes. Not part of the key: a sculpt dab
+    /// bumps it every frame.
+    brev: u64,
+    settle: bool,
     /// Source → target of each link of the selected thing, and of those aimed at it.
     links: Vec<(Vec3, Vec3)>,
     /// Hinge of a swinging door: its two ends.
@@ -1106,6 +1466,148 @@ pub struct Lines {
     /// The ghost is a prop door's model box: it stands at the door's origin, turned by its yaw.
     prop: bool,
     ghost_yaw: f64,
+    /// The ghosts break apart instead of moving, coloured by what they are made of.
+    burst: Option<Color>,
+    /// The selected mechanism's way, its end dragged in the view.
+    pub end: Option<End>,
+    /// Its blocks, drawn where the way ends.
+    end_boxes: Vec<([f64; 3], [f64; 3])>,
+}
+
+/// Where a selected sliding or turning mechanism ends up, and how a drag of that end becomes its keys.
+#[derive(Clone, Copy, Debug)]
+pub struct End {
+    pub id: u64,
+    /// The point of its blocks the grip is on: the middle of a turning one; a front top corner of a sliding one,
+    /// off to the side of the bar over the selection.
+    pub c: [f64; 3],
+    pub kind: EndKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum EndKind {
+    /// Along `dir` by `now` units, back against it when negative; a func_door writes the way as a lip, `span`
+    /// less it.
+    Slide { dir: [f64; 3], now: f64, door: Option<f64>, lift: bool },
+    /// About `o` on `axis` by `now` degrees, with the sign of its turn.
+    Turn { o: [f64; 3], axis: usize, now: f64 },
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn unit3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = dot3(a, a).sqrt();
+    (l > 1e-9).then(|| a.map(|c| c / l))
+}
+
+impl End {
+    pub fn now(&self) -> f64 {
+        match self.kind {
+            EndKind::Slide { now, .. } | EndKind::Turn { now, .. } => now,
+        }
+    }
+
+    /// A point of the mechanism moved `v` along its way.
+    pub fn moved(&self, p: [f64; 3], v: f64) -> [f64; 3] {
+        match self.kind {
+            EndKind::Slide { dir, .. } => [0, 1, 2].map(|k| p[k] + dir[k] * v),
+            EndKind::Turn { o, axis, .. } => turn(p, o, axis, v),
+        }
+    }
+
+    /// The way under a Source ray: the nearest point of the slide line, or the angle on the turn's plane;
+    /// on the grid (8 units, 5°) unless `free`.
+    pub fn value_at(&self, ro: [f64; 3], rd: [f64; 3], free: bool) -> Option<f64> {
+        match self.kind {
+            EndKind::Slide { dir, lift, .. } => {
+                let w = [0, 1, 2].map(|k| self.c[k] - ro[k]);
+                let (b, cc, dd, e) = (dot3(dir, rd), dot3(rd, rd), dot3(dir, w), dot3(rd, w));
+                let den = cc - b * b;
+                if den.abs() < 1e-9 {
+                    return None;
+                }
+                let s = (b * e - cc * dd) / den;
+                // the nearest point of the line behind the eye: the pointer is past the line's horizon
+                if (e + b * s) / cc <= 0.0 {
+                    return None;
+                }
+                let step = if free { 1.0 } else { 8.0 };
+                let s = (s / step).round() * step;
+                if lift {
+                    return Some(s.max(8.0));
+                }
+                // a way back against movedir is a way too; none at all is not
+                Some(if s.abs() < step { step.copysign(s) } else { s })
+            }
+            EndKind::Turn { o, axis, .. } => {
+                let ax = match axis {
+                    0 => [0.0, 0.0, 1.0],
+                    1 => [1.0, 0.0, 0.0],
+                    _ => [0.0, 1.0, 0.0],
+                };
+                let den = dot3(rd, ax);
+                if den.abs() < 1e-6 {
+                    return None;
+                }
+                // on the plane the grip turns in, through the grip's point, not the hinge's
+                let t = dot3([0, 1, 2].map(|k| self.c[k] - ro[k]), ax) / den;
+                if t <= 0.0 {
+                    return None;
+                }
+                let q = [0, 1, 2].map(|k| ro[k] + rd[k] * t - o[k]);
+                let q = [0, 1, 2].map(|k| q[k] - ax[k] * dot3(q, ax));
+                let arm = [0, 1, 2].map(|k| self.c[k] - o[k]);
+                let arm = [0, 1, 2].map(|k| arm[k] - ax[k] * dot3(arm, ax));
+                let e1 = unit3(arm)?;
+                let e2 = unit3([0, 1, 2].map(|k| turn([o[0] + e1[0], o[1] + e1[1], o[2] + e1[2]], o, axis, 90.0)[k] - o[k]))?;
+                let a = dot3(q, e2).atan2(dot3(q, e1)).to_degrees();
+                let step = if free { 1.0 } else { 5.0 };
+                let a = (a / step).round() * step;
+                Some(if a.abs() < step { step.copysign(a) } else { a })
+            }
+        }
+    }
+
+    /// The keys that make the way `v`.
+    pub fn keys(&self, h: &Head, v: f64) -> Vec<(&'static str, String)> {
+        match self.kind {
+            EndKind::Slide { door: Some(span), lift: true, .. } => vec![("lip", fmt_num((span - v.max(8.0)) as f32))],
+            // the engine takes a way of 0 or less as none: against movedir is movedir turned round
+            EndKind::Slide { dir, door, .. } if v < 0.0 => {
+                let back = fmt3(angles_of(dir.map(|c| -c)));
+                match door {
+                    Some(span) => vec![("movedir", back), ("lip", fmt_num((span + v) as f32))],
+                    None => vec![("movedir", back), ("movedistance", fmt_num(-v as f32))],
+                }
+            }
+            EndKind::Slide { door: Some(span), .. } => vec![("lip", fmt_num((span - v) as f32))],
+            EndKind::Slide { door: None, .. } => vec![("movedistance", fmt_num(v as f32))],
+            EndKind::Turn { .. } => {
+                let f = flags(h);
+                let f = if v < 0.0 { f | SF_ROT_REVERSE } else { f & !SF_ROT_REVERSE };
+                vec![("distance", fmt_num(v.abs() as f32)), ("spawnflags", f.to_string())]
+            }
+        }
+    }
+}
+
+/// The eight pieces a box breaks into, flown `s` (0..1) of the way out from `c` and fallen, no lower than `floor`.
+fn pieces(lo: [f64; 3], hi: [f64; 3], c: [f64; 3], s: f64, floor: f64) -> Vec<([f64; 3], [f64; 3])> {
+    let mid = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+    (0..8)
+        .map(|i| {
+            let (a, b) = ([0, 1, 2].map(|k| if i >> k & 1 == 1 { mid[k] } else { lo[k] }), [0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { mid[k] }));
+            let pc = [0, 1, 2].map(|k| (a[k] + b[k]) / 2.0);
+            let away = [0, 1, 2].map(|k| (pc[k] - c[k]) * 0.8 * s);
+            let fall = -96.0 * s * s;
+            // shrunk a little, so the pieces read as pieces from the start
+            let shrink = [0, 1, 2].map(|k| (b[k] - a[k]) * 0.08);
+            let off = [away[0], away[1], (away[2] + fall).max(floor - a[2] - shrink[2])];
+            ([0, 1, 2].map(|k| a[k] + shrink[k] + off[k]), [0, 1, 2].map(|k| b[k] - shrink[k] + off[k]))
+        })
+        .collect()
 }
 
 fn bevy(p: [f64; 3]) -> Vec3 {
@@ -1127,14 +1629,29 @@ fn prepare(world: &mut World) {
     if world.get_resource::<Editor>().is_none() {
         return;
     }
+    let off = world.get_resource::<crate::editor::ViewState>().is_some_and(|v| v.layers_off.contains(&crate::layers::Layer::Helpers));
+    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+        if u.mech.helpers_off != off {
+            u.mech.helpers_off = off;
+        }
+    }
     let sel = selected_entity(world);
+    // the motion shown belongs to the selected mechanism: another pick stops it
+    if world.resource::<Preview>().0.is_some_and(|p| Some(p.0) != sel) {
+        world.resource_mut::<Preview>().0 = None;
+    }
     let pv = world.resource::<Preview>().0.map(|p| p.1);
     let key = Some((world.resource::<Editor>().doc.heads_rev(), sel, pv));
-    if world.resource::<Lines>().key == key {
+    let brev = world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.rev);
+    let (same, owed) = {
+        let l = world.resource::<Lines>();
+        (l.key == key, l.settle && l.brev != brev)
+    };
+    if same && !owed {
         return;
     }
     let mut kept = world.resource_mut::<Lines>().ix.take();
-    let mut l = Lines { key, ..Default::default() };
+    let mut l = Lines { key, brev, settle: !same, ..Default::default() };
     if let Some(id) = sel {
         l.from = middle(world, id).map(bevy);
         let links_rev = world.resource::<Editor>().doc.links_rev();
@@ -1149,7 +1666,37 @@ fn prepare(world: &mut World) {
                 l.links.push((bevy(p), bevy(q)));
             }
         }
-        if let (Some(h), (_, Some((lo, hi)))) = (world.resource::<Editor>().doc.head(id), brushes_of(world, id)) {
+        if let (Some(h), (bids, Some((lo, hi)))) = (world.resource::<Editor>().doc.head(id), brushes_of(world, id)) {
+            let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+            let class = h.class().to_ascii_lowercase();
+            let end = match motion(&h, lo, hi) {
+                Some(Motion::Slide(v)) if class != "func_button" => {
+                    let dir = dir_of(num3(&h, "movedir"));
+                    let now = dot3(v, dir);
+                    let door = (class == "func_door").then(|| slide_span(lo, hi, dir));
+                    Some(EndKind::Slide { dir, now, door, lift: mech_kind(&h) == "lift" })
+                }
+                Some(Motion::Turn(o, axis, deg)) => Some(EndKind::Turn { o, axis, now: deg }),
+                _ => None,
+            };
+            let corner = [hi[0], lo[1], hi[2]];
+            let grip = |kind: &EndKind| match kind {
+                EndKind::Slide { .. } => corner,
+                EndKind::Turn { o, axis, .. } => {
+                    // the middle when it is off the hinge line, else the farthest corner
+                    let off = |p: [f64; 3]| (0..3).filter(|k| *k != [2, 0, 1][*axis]).map(|k| (p[k] - o[k]).powi(2)).sum::<f64>();
+                    if off(c) > 16.0 {
+                        c
+                    } else {
+                        (0..8).map(|i| [0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { lo[k] })).max_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(c)
+                    }
+                }
+            };
+            l.end = end.map(|kind| End { id, c: grip(&kind), kind });
+            if l.end.is_some() {
+                let b = world.resource::<crate::brushes::Brushes>();
+                l.end_boxes = bids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+            }
             match motion(&h, lo, hi) {
                 Some(Motion::Turn(o, axis, _)) => {
                     let (a, b) = match axis {
@@ -1182,6 +1729,16 @@ fn prepare(world: &mut World) {
                     l.prop = true;
                     l.ghost_motion = Some(Motion::Turn(o, 0, deg));
                 }
+            } else if h.class().eq_ignore_ascii_case("func_breakable") {
+                let (ids, _) = brushes_of(world, pid);
+                let b = world.resource::<crate::brushes::Brushes>();
+                l.ghosts = ids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+                l.burst = Some(match num(&h, "material", 1.0) as i32 {
+                    0 => Color::srgba(0.6, 0.9, 1.0, 0.95),
+                    1 => Color::srgba(0.85, 0.6, 0.3, 0.95),
+                    2 => Color::srgba(0.75, 0.78, 0.82, 0.95),
+                    _ => Color::srgba(0.8, 0.78, 0.72, 0.95),
+                });
             } else {
                 let (ids, bx) = brushes_of(world, pid);
                 if let Some((lo, hi)) = bx {
@@ -1222,7 +1779,7 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
         g.arrow(a, b, Color::srgb(0.45, 0.85, 1.0));
     }
     // the line to what is under the pointer while the target is chosen
-    if let (Some(u), Some(ed), Some(from)) = (u, ed, l.from) {
+    if let (Some(u), Some(ed), Some(from)) = (u.as_ref(), ed, l.from) {
         if u.mech.pick.is_some() {
             let to = u.mech.hover.and_then(|id| ed.doc.get(id).and_then(|e| e.vec3("origin")).map(|o| Vec3::from_array(crate::scene::to_bevy32(o))));
             if let Some(to) = to.or(u.hit.map(|h| h.0)) {
@@ -1230,7 +1787,38 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
             }
         }
     }
-    let Some((_, s)) = preview_phase(&pv) else { return };
+    let Some((_, s)) = preview_phase(&pv) else {
+        // where the selected mechanism ends up, with a grip to drag that end: in the tools that drag it, not
+        // while a link's target is being picked
+        let active = u.as_ref().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Select | crate::ui::Tool::Move | crate::ui::Tool::Rotate) && u.mech.pick.is_none());
+        if let Some(e) = l.end.as_ref().filter(|_| active) {
+            let v = u.as_ref().and_then(|u| u.mech.end_drag).filter(|d| d.0 == e.id).map_or(e.now(), |d| d.1);
+            let c = Color::srgba(0.45, 0.85, 1.0, 0.55);
+            for (lo, hi) in &l.end_boxes {
+                edges(&mut g, *lo, *hi, |p| e.moved(p, v), c);
+            }
+            let grip = bevy(e.moved(e.c, v));
+            g.line(bevy(e.c), grip, c);
+            g.sphere(Isometry3d::from_translation(grip), 7.0, Color::srgb(0.45, 0.85, 1.0));
+        }
+        return;
+    };
+    if let Some(c) = l.burst {
+        let all = l.ghosts.iter().fold(None, |acc: Option<([f64; 3], [f64; 3])>, (lo, hi)| {
+            Some(match acc {
+                None => (*lo, *hi),
+                Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
+            })
+        });
+        let Some((alo, ahi)) = all else { return };
+        let centre = [0, 1, 2].map(|k| (alo[k] + ahi[k]) / 2.0);
+        for (lo, hi) in &l.ghosts {
+            for (a, b) in pieces(*lo, *hi, centre, s as f64, alo[2]) {
+                edges(&mut g, a, b, |p| p, c);
+            }
+        }
+        return;
+    }
     let Some(m) = l.ghost_motion else { return };
     let ghost = Color::srgba(0.45, 0.85, 1.0, 0.9);
     let yaw = l.ghost_yaw;
@@ -1280,6 +1868,73 @@ mod tests {
         assert_eq!(acts("info_target"), vec![("Убрать", "Kill")]);
         assert_eq!(act_label("func_door", "Unlock"), "Отпереть");
         assert_eq!(moment_label("func_door", "OnUser1"), "OnUser1");
+    }
+
+    fn head(class: &str, kv: &[(&str, &str)]) -> Head {
+        let mut v = vec![("classname".to_string(), class.to_string())];
+        v.extend(kv.iter().filter(|(k, _)| *k != "classname").map(|(k, x)| (k.to_string(), x.to_string())));
+        Head { kv: v, conn: String::new() }
+    }
+
+    #[test]
+    fn a_drawbridge_lifts_its_free_end_from_either_hinge() {
+        for (lo, hi) in [([0.0, 0.0, 0.0], [192.0, 64.0, 16.0]), ([0.0, 0.0, 0.0], [64.0, 192.0, 16.0])] {
+            let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+            for end in 0..2 {
+                let (o, f) = bridge_hinge(lo, hi, end);
+                let h = head("func_door_rotating", &[("origin", &fmt3(o)), ("spawnflags", &f.to_string()), ("distance", "90")]);
+                assert_eq!(bridge_end(&h, lo, hi), end);
+                let Some(Motion::Turn(p, axis, deg)) = motion(&h, lo, hi) else { panic!("{h:?}") };
+                assert!(turn(c, p, axis, deg)[2] > c[2] + 60.0, "{lo:?} {hi:?} end {end}: {:?}", turn(c, p, axis, deg));
+            }
+        }
+    }
+
+    #[test]
+    fn a_dragged_end_writes_the_way() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [128.0, 128.0, 24.0]);
+        let mut kv: Vec<(String, String)> = new_keys("lift", lo, hi);
+        let h = head("func_door", &kv.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>());
+        let span = slide_span(lo, hi, [0.0, 0.0, 1.0]);
+        let e = End { id: 1, c: hi, kind: EndKind::Slide { dir: [0.0, 0.0, 1.0], now: lift_travel(&h, lo, hi), door: Some(span), lift: true } };
+        // a ray across the line at 200 units up
+        let v = e.value_at([hi[0] - 500.0, hi[1], hi[2] + 203.0], [1.0, 0.0, 0.0], false).unwrap();
+        assert_eq!(v, 200.0);
+        for (k, val) in e.keys(&h, v) {
+            kv.retain(|x| x.0 != k);
+            kv.push((k.into(), val));
+        }
+        let h2 = head("func_door", &kv.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>());
+        assert_eq!(lift_travel(&h2, lo, hi), 200.0);
+        // a turn dragged past its hinge the other way flips the turn, the angle stays positive
+        let (blo, bhi) = (lo, [192.0, 64.0, 16.0]);
+        let (o, f) = bridge_hinge(blo, bhi, 0);
+        let b = head("func_door_rotating", &[("origin", &fmt3(o)), ("spawnflags", &f.to_string()), ("distance", "90")]);
+        let t = End { id: 2, c: [96.0, 32.0, 8.0], kind: EndKind::Turn { o, axis: 2, now: 90.0 } };
+        for v in [45.0, -45.0] {
+            let mut kv = b.kv.clone();
+            for (k, val) in t.keys(&b, v) {
+                kv.retain(|x| x.0 != k);
+                kv.push((k.into(), val));
+            }
+            let nb = Head { kv, conn: String::new() };
+            assert_eq!(nb.get("distance"), Some("45"));
+            assert_eq!(motion(&nb, blo, bhi), Some(Motion::Turn(o, 2, v)));
+        }
+    }
+
+    #[test]
+    fn a_breakable_is_what_its_texture_says() {
+        let g = |m: &str| guess_break(&[m.to_string()]);
+        assert_eq!(g("glass/glasswindow007a"), 0);
+        assert_eq!(g("wood/woodwall009a"), 1);
+        assert_eq!(g("metal/metalwall001a"), 2);
+        assert_eq!(g("concrete/concretewall001a"), 4);
+        assert_eq!(g("stone/stonewall006a"), 8);
+        let h = Head { kv: new_keys("break", [0.0; 3], [64.0; 3]), conn: String::new() };
+        assert_eq!(h.class(), "func_breakable");
+        assert_eq!(moments("func_breakable")[0], ("Когда разбили", "OnBreak"));
+        assert!(acts("func_breakable").contains(&("Разбить", "Break")));
     }
 
     #[test]

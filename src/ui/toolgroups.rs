@@ -386,7 +386,9 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let value = if turn {
+                let value = if turn && blocks {
+                    format!("шаг {}° (блоки)", crate::names::num(st.block_turn as f64, 0))
+                } else if turn {
                     format!("шаг {}°", crate::names::num(view.angle_snap as f64, 0))
                 } else if blocks && view.block_grid() != view.grid {
                     // blocks keep a coarser step than things; say which one they are moved by
@@ -399,20 +401,31 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                 let r = ui.label(egui::RichText::new(value).color(col).size(13.0)).on_hover_text(what);
                 theme::mark(ui.ctx(), "step:value", r.rect);
                 let keys = |c: Cmd| cmds::keys_text(c, st);
+                if turn && blocks {
+                    for a in crate::editor::BLOCK_TURN_STEPS {
+                        let r = ui.selectable_label(st.block_turn == a, format!("{}°", crate::names::num(a as f64, 0))).on_hover_text("Блоки поворачиваются этим шагом; Ctrl — без шага");
+                        theme::mark(ui.ctx(), format!("step:turn:{a}"), r.rect);
+                        if r.clicked() {
+                            out.push(crate::actions::Action::Brush(crate::brushes::BrushReq { op: "turn_step".into(), deg: Some(a as f64), ..Default::default() }));
+                        }
+                    }
+                }
                 let (lo_tip, hi_tip) = if turn {
                     ("Меньше угол шага".to_string(), "Больше угол шага".to_string())
                 } else {
                     (format!("Шаг мельче ({})", keys(Cmd::GridSmaller)), format!("Шаг крупнее ({})", keys(Cmd::GridBigger)))
                 };
-                let b = ui.add(egui::Button::new(egui::RichText::new("−").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(lo_tip);
-                theme::mark(ui.ctx(), "step:smaller", b.rect);
-                if b.clicked() {
-                    out.push(if turn { set(None, Some(angle_step(view.angle_snap, false)), None) } else { set(Some(grid_step(view.grid, false)), None, None) });
-                }
-                let b = ui.add(egui::Button::new(egui::RichText::new("+").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(hi_tip);
-                theme::mark(ui.ctx(), "step:bigger", b.rect);
-                if b.clicked() {
-                    out.push(if turn { set(None, Some(angle_step(view.angle_snap, true)), None) } else { set(Some(grid_step(view.grid, true)), None, None) });
+                if !(turn && blocks) {
+                    let b = ui.add(egui::Button::new(egui::RichText::new("−").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(lo_tip);
+                    theme::mark(ui.ctx(), "step:smaller", b.rect);
+                    if b.clicked() {
+                        out.push(if turn { set(None, Some(angle_step(view.angle_snap, false)), None) } else { set(Some(grid_step(view.grid, false)), None, None) });
+                    }
+                    let b = ui.add(egui::Button::new(egui::RichText::new("+").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(hi_tip);
+                    theme::mark(ui.ctx(), "step:bigger", b.rect);
+                    if b.clicked() {
+                        out.push(if turn { set(None, Some(angle_step(view.angle_snap, true)), None) } else { set(Some(grid_step(view.grid, true)), None, None) });
+                    }
                 }
                 ui.add_space(4.0);
                 let mut on = view.snap;

@@ -195,6 +195,8 @@ impl Default for ViewState {
 
 pub const GRID_STEPS: [f32; 9] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 pub const ANGLE_STEPS: [f32; 5] = [1.0, 5.0, 15.0, 45.0, 90.0];
+/// Turning steps offered for blocks.
+pub const BLOCK_TURN_STEPS: [f32; 4] = [5.0, 15.0, 45.0, 90.0];
 
 fn next_step(steps: &[f32], v: f32, bigger: bool) -> f32 {
     let i = steps.iter().position(|s| *s >= v).unwrap_or(steps.len() - 1);
@@ -519,8 +521,10 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
     let mut changes = Vec::new();
     let mut brushes = Vec::new();
+    let mut states = states;
     {
         let mut ed = world.resource_mut::<Editor>();
+        crate::ladder::follow(&mut ed.doc, &mut states);
         for (id, after) in states {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
@@ -641,8 +645,10 @@ pub fn apply_mixed_stroke(
 ) -> Result<(), String> {
     let mut changes = Vec::new();
     let mut sch = Vec::new();
+    let mut ents = ents;
     {
         let mut ed = world.resource_mut::<Editor>();
+        crate::ladder::follow(&mut ed.doc, &mut ents);
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {

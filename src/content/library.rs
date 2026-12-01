@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,8 +77,19 @@ static CHOSEN: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// The library folder: WF_LIBRARY, the folder chosen in «Наборы», beside the settings of a test run, else
 /// Documents/RustyHammer/packs (plain letters: the compilers take it on their command line).
 pub fn root() -> PathBuf {
-    if let Some(p) = std::env::var_os("WF_LIBRARY") {
-        return PathBuf::from(p);
+    static ENV: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let env = ENV.get_or_init(|| {
+        let p = PathBuf::from(std::env::var_os("WF_LIBRARY")?);
+        match root_refused(&p) {
+            Some(why) => {
+                crate::wlog!("наборы: WF_LIBRARY не взят: {why}");
+                None
+            }
+            None => Some(p),
+        }
+    });
+    if let Some(p) = env {
+        return p.clone();
     }
     if let Some(p) = CHOSEN.read().unwrap().clone() {
         return p;
@@ -102,9 +113,18 @@ pub fn choose_root(p: Option<PathBuf>) {
 
 /// The name of the enabled pack a game path is read from, for the card of the selected thing.
 pub fn holder(rel: &str) -> Option<String> {
-    ensure_loaded();
+    // asked every frame the card is shown: the disk is looked at once per path and library state
+    static LAST: Mutex<Option<(String, u64, Option<String>)>> = Mutex::new(None);
     let rel = normalize(rel);
-    CACHE.read().unwrap().packs.iter().filter(|p| p.m.on).find(|p| p.dir.join(&rel).is_file()).map(|p| p.m.name.clone())
+    let rev = rev();
+    if let Some((r, v, got)) = LAST.lock().unwrap().as_ref() {
+        if *r == rel && *v == rev {
+            return got.clone();
+        }
+    }
+    let got = CACHE.read().unwrap().packs.iter().filter(|p| p.m.on).find(|p| p.dir.join(&rel).is_file()).map(|p| p.m.name.clone());
+    *LAST.lock().unwrap() = Some((rel, rev, got.clone()));
+    got
 }
 
 /// Why a folder cannot hold the library: inside the game or Steam the game would load the packs on its own and an
@@ -562,6 +582,8 @@ pub fn export(id: &str, dest: &Path) -> Result<u64, String> {
 
 // ------------------------------------------------------------------------------------------ zip
 
+const ZIP_ENTRY_MAX: u64 = 512 << 20;
+
 #[derive(Clone, Debug)]
 struct ZipEntry {
     name: String,
@@ -625,6 +647,10 @@ impl Zip {
             }
             if local + 30 + csize > len {
                 return Err("оглавление архива испорчено".into());
+            }
+            // no file of a Source pack comes near this; a bigger one is a damaged or hostile archive
+            if size > ZIP_ENTRY_MAX {
+                return Err(format!("в архиве файл больше {} МБ — такие не читаю", ZIP_ENTRY_MAX >> 20));
             }
             let raw = cd.get(k + 46..k + 46 + nl).ok_or("оглавление архива испорчено")?;
             // names are UTF-8 when the archiver says so, else the old DOS code page: Latin is the same in both

@@ -181,7 +181,7 @@ fn blends(vfs: &crate::vfs::Vfs, used: &[String]) -> Vec<Pair> {
         }
     }
     // blends made in the project's own folder or the library join the palette even before the map uses them
-    for f in vfs.project_files().into_iter().map(|(f, _)| f).chain(vfs.library_files()) {
+    for f in vfs.project_files().into_iter().map(|(f, _)| f).chain(vfs.library_files(".vmt")) {
         if let Some(n) = f.strip_suffix(".vmt") {
             let n = n.trim_start_matches("materials/").to_ascii_uppercase();
             if !names.contains(&n) {

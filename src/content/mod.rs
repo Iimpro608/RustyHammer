@@ -502,11 +502,23 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
     for (s, ids) in &r.sounds {
         note(&format!("sound/{s}"), ids);
     }
-    // a model's material or an included material may come from another pack: that pack is needed too
-    for rel in &pack {
-        if let Some((id, name)) = vfs.library_pack(rel) {
-            by_pack.entry(id).or_insert_with(|| (name, BTreeSet::new()));
+    // a model's material or an included material may come from another pack: that pack is needed by the same things
+    let mut deps = |files: BTreeSet<String>, ids: &[u64]| {
+        for f in files {
+            if let Some((id, name)) = vfs.library_pack(&f) {
+                by_pack.entry(id).or_insert_with(|| (name, BTreeSet::new())).1.extend(ids.iter().copied());
+            }
         }
+    };
+    for (m, ids) in &r.models {
+        let mut files = BTreeSet::new();
+        model_files(vfs, m, &mut files);
+        deps(files, ids);
+    }
+    for (m, ids) in r.materials.iter().filter(|(m, _)| !skip(m)) {
+        let mut files = BTreeSet::new();
+        material_files(vfs, m, &mut files, 0);
+        deps(files, ids);
     }
     u.packs = by_pack.into_iter().map(|(id, (name, ids))| (id, name, ids.into_iter().collect())).collect();
     let mut off: BTreeMap<String, (String, Vec<u64>)> = BTreeMap::new();
@@ -832,12 +844,10 @@ pub fn after_save(world: &mut World, map: &Path) {
         .iter()
         .filter_map(|(id, name, ids)| packs.iter().find(|p| &p.id == id).map(|p| library::Used { uid: p.m.uid.clone(), name: name.clone(), things: ids.len() }))
         .collect();
-    // a pack this computer lacks or has switched off cannot be seen in use here, nor one whose new version lost
-    // files the map takes: while the map misses something, the note keeps what it had for the others
-    let missing = !shared().usage.missing.is_empty();
+    // a pack this computer lacks or has switched off cannot be seen in use here: the note keeps it for the others
     for old in library::read_sidecar(map) {
         let here = packs.iter().any(|p| p.m.uid == old.uid && p.m.on);
-        if (!here || missing) && !used.iter().any(|u| u.uid == old.uid) {
+        if !here && !used.iter().any(|u| u.uid == old.uid) {
             used.push(old);
         }
     }

@@ -720,6 +720,8 @@ pub enum Action {
     },
     /// The leak trail of the last build: op state, show (draw it, fly to the hole), hide.
     Leak(crate::leak::LeakReq),
+    /// «Проверить карту»: op state, scan, open (with the hole test), close, holes.
+    Ready(crate::ready::ReadyReq),
     Quit,
 }
 
@@ -1031,12 +1033,17 @@ fn source_angles(tf: &Transform, ctl: &CamCtl) -> (f32, f32) {
 /// Points the view at the entities from a little above, keeping the heading.
 pub(crate) fn focus_ids(world: &mut World, ids: &[u64]) -> ActionResult {
     let ents = world.resource::<Ents>();
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
     for id in ids {
         if let Some(pi) = ents.pick.get(id) {
             lo = lo.min(pi.lo);
             hi = hi.max(pi.hi);
+        } else if let Some(i) = brushes.and_then(|b| b.info.get(id)) {
+            let (a, b) = (Vec3::from_array(to_bevy32(i.geo.lo.map(|v| v as f32))), Vec3::from_array(to_bevy32(i.geo.hi.map(|v| v as f32))));
+            lo = lo.min(a.min(b));
+            hi = hi.max(a.max(b));
         }
     }
     if lo.x > hi.x {
@@ -1595,6 +1602,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Mech(r) => crate::mech::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::Leak(r) => crate::leak::op(world, r),
+        Action::Ready(r) => crate::ready::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -2132,8 +2140,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 None => Err(world.resource_mut::<History>().failed.take().unwrap_or_else(|| if redo { "nothing to redo" } else { "nothing to undo" }.into())),
             }
         }
+        // brush ids are framed as well as things
         Action::Focus { ids } => (|| {
-            let ids = target_ids(world, &ids)?;
+            let ids = match ids {
+                Some(v) if !v.is_empty() && v.iter().all(|id| world.resource::<Editor>().doc.solid(*id).is_some() || world.resource::<Editor>().doc.get(*id).is_some()) => v,
+                other => target_ids(world, &other)?,
+            };
             focus_ids(world, &ids)
         })(),
         Action::Teleport { name } => {

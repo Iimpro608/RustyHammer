@@ -59,6 +59,7 @@ mod heightmap;
 mod visgroups;
 mod foreign;
 mod leak;
+mod ready;
 mod render;
 mod names;
 mod opt;
@@ -528,6 +529,7 @@ fn main() {
     water::add(&mut app);
     bounds::add(&mut app);
     leak::add(&mut app);
+    ready::add(&mut app);
     heightmap::add(&mut app);
     visgroups::add(&mut app);
     foreign::add(&mut app);

@@ -27,6 +27,23 @@ pub struct Trail {
     pub bounds: Option<Bounds>,
 }
 
+impl Trail {
+    /// The thing itself stands in the void, outside every brush: it is the trouble, not a hole in a wall.
+    pub fn thing_outside(&self) -> bool {
+        self.hole == 0
+    }
+
+    /// Things of the map standing where the trail starts (vbsp gives a position, not an id).
+    pub fn things_at_start(&self, doc: &crate::doc::Doc) -> Vec<u64> {
+        let p = self.pts[0];
+        doc.heads()
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| doc.get(*id).and_then(|e| e.vec3("origin")).is_some_and(|o| (0..3).all(|k| (o[k] as f64 - p[k]).abs() < 2.0)))
+            .collect()
+    }
+}
+
 static TRAIL: Mutex<Option<Trail>> = Mutex::new(None);
 
 pub fn get() -> Option<Trail> {
@@ -99,7 +116,7 @@ pub fn brush_box(vmf: &str, skip: Option<Bounds>) -> Option<Bounds> {
 
 /// The trail from the thing to the outside and the index of the hole: the first point, walking out from the
 /// thing, that is no longer inside the box of all brushes. The portal in the hole lies on the outer face of the
-/// wall, which is the box's side for an outer wall.
+/// wall, which is the box's side for an outer wall. A thing already outside the box gets 0: it is the trouble.
 pub fn trail(lin: &str, bounds: Option<Bounds>) -> Option<(Vec<[f64; 3]>, usize)> {
     let mut pts = read_lin(lin);
     if pts.len() < 2 {
@@ -107,6 +124,9 @@ pub fn trail(lin: &str, bounds: Option<Bounds>) -> Option<(Vec<[f64; 3]>, usize)
     }
     pts.reverse();
     let inside = |p: &[f64; 3]| bounds.is_some_and(|(lo, hi)| (0..3).all(|k| p[k] > lo[k] + 1.0 && p[k] < hi[k] - 1.0));
+    if bounds.is_some() && !inside(&pts[0]) {
+        return Some((pts, 0));
+    }
     let hole = (1..pts.len()).find(|&k| !inside(&pts[k])).unwrap_or(pts.len() - 1);
     Some((pts, hole))
 }
@@ -122,6 +142,9 @@ const SHELL: f64 = 32.0;
 /// the trail inside is shorter), a little higher; Source position and [pitch, yaw] in degrees.
 pub fn view(t: &Trail) -> ([f64; 3], [f64; 2]) {
     let hole = t.pts[t.hole];
+    if t.thing_outside() {
+        return look_at(away_from(hole, t.bounds), hole);
+    }
     let mut at = t.pts[0];
     let mut left = BACK;
     for k in (1..=t.hole).rev() {
@@ -150,7 +173,20 @@ pub fn view(t: &Trail) -> ([f64; 3], [f64; 2]) {
         }
     }
     at[2] += 24.0;
-    let d = [hole[0] - at[0], hole[1] - at[1], hole[2] - at[2]];
+    look_at(at, hole)
+}
+
+/// A thing in the void is seen from the map's side of it, `BACK` units off and a little above.
+fn away_from(p: [f64; 3], bounds: Option<Bounds>) -> [f64; 3] {
+    let c = bounds.map(|(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]).unwrap_or([0.0; 3]);
+    let d = [c[0] - p[0], c[1] - p[1], 0.0];
+    let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    let (dx, dy) = if len > 1.0 { (d[0] / len, d[1] / len) } else { (1.0, 0.0) };
+    [p[0] + dx * BACK, p[1] + dy * BACK, p[2] + 64.0]
+}
+
+fn look_at(at: [f64; 3], to: [f64; 3]) -> ([f64; 3], [f64; 2]) {
+    let d = [to[0] - at[0], to[1] - at[1], to[2] - at[2]];
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
     let pitch = -(d[2] / len).clamp(-1.0, 1.0).asin().to_degrees();
     let yaw = d[1].atan2(d[0]).to_degrees();
@@ -285,6 +321,16 @@ mod tests {
         let vmf = format!("world\n{{\n{}{}}}\n", solid(-512.0, 512.0), solid(9000.0, 9500.0));
         assert_eq!(brush_box(&vmf, None), Some(([-512.0; 3], [9500.0; 3])));
         assert_eq!(brush_box(&vmf, Some(([8900.0; 3], [9600.0; 3]))), Some(([-512.0; 3], [512.0; 3])));
+    }
+
+    #[test]
+    fn a_thing_in_the_void_is_the_trouble() {
+        let b = Some(([-1024.0, -1024.0, -64.0], [1024.0, 1024.0, 512.0]));
+        let (pts, hole) = trail("3076 512 3344\n17000 0 0\n", b).unwrap();
+        assert_eq!((pts[0], hole), ([17000.0, 0.0, 0.0], 0));
+        let t = Trail { pts, hole, map: PathBuf::new(), portal: false, shown: false, bounds: b };
+        let (at, _) = view(&t);
+        assert!(dist(at, [17000.0, 0.0, 0.0]) < 300.0 && at[0] < 17000.0);
     }
 
     #[test]

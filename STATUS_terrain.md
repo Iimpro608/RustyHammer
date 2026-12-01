@@ -578,3 +578,24 @@ Each was reproduced first; each check fails on the code before the fix.
   away and toward take ≥ 0.8 of across, every quarter > 0.35 of across. The far end of a toward stroke is
   shallower because the brush slides along the view as the ground sinks under it (same without the cap).
 - Still press with W/S +45.9, slow rub +45.4 (≤ 48). t2h 24/24, t2 23/23, t7s 27/27, tsn new 67/67 at 1.0 and 1.5.
+
+### Hold cap: a limit per ground point, not per cursor travel (2026-12-01)
+
+- Travel-based «same place» could still be fooled (plane vs real ground on cliffs, a jump at the plane/ground
+  switch, a flying camera, slow drift in steps just over r/4). Replaced: during one press the stroke keeps, per
+  touched patch, each vertex's limit = 48 × the highest brush weight it has had in this press, and never moves it
+  further than that from where the press found it (`within`, `Stroke::allow`; dropped at release, only patches
+  the stroke reached). With the falloff in the limit, a held press makes a smooth bump with its top at 48 (no
+  mesa with a step at the rim); a stroke makes a band 48 deep along its middle, falling off smoothly to its edges.
+  Raise, Lower and Noise; Smooth/Flatten/Paint unchanged. Travel (for the stroke rate) is the ground point's,
+  zero while the cursor is still. The anchor, plane and hold code is gone.
+- When the limit holds the middle of the brush, the cursor says «Здесь предел одного нажатия. Отпустите кнопку и
+  нажмите снова, чтобы поднять выше» (опустить ниже / продолжить). A second press gets a fresh limit.
+- Unit test `one_press_moves_a_point_at_most_the_cap` (held, drift in 0.26 r steps, long stroke).
+- `t2h.py` 1.0: still + flying view +47.7, second press +47.7 (+95.5 in all), rub +47.7, drift in 0.3 r steps
+  +47.99 over a 1120-unit strip; strokes at the quarters: across 47.9–48.0, away 47.3, toward 47.2–47.3, up a
+  45° slope 46.7–47.4. The toward stroke's far end is now as deep as the rest.
+- 1.5: same numbers (drift +48.00). The hint by the cursor was seen during the held press at 1.0 and 1.5.
+- Through ownport.py, 1.0 and 1.5: t2h 34/34, t2 23/23 (held press +46.9), t7s 27/27, tsn new 67/67; unit tests
+  in `sculpt::` 3/3.
+- Not covered: Noise brush under the cap with real input (unit-level only); mirror copies under the cap.

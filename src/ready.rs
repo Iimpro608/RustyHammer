@@ -86,8 +86,22 @@ const LIGHTS: [&str; 3] = ["light", "light_spot", "light_environment"];
 /// Rows of one kind beyond this are counted in one row.
 const MANY: usize = 3;
 
-fn select_focus(ids: &[u64]) -> Vec<Value> {
-    vec![json!({"cmd": "select", "ids": ids, "exact": true}), json!({"cmd": "focus", "ids": ids})]
+/// Selects and frames things; a brush thing (door, trigger, areaportal) by its blocks, which is how it is picked.
+fn select_focus(doc: &crate::doc::Doc, ids: &[u64]) -> Vec<Value> {
+    let (points, brushy): (Vec<u64>, Vec<u64>) = ids.iter().partition(|id| doc.is_point(**id));
+    let solids: Vec<u64> = doc.solids().filter(|(_, o)| o.entity().is_some_and(|e| brushy.contains(&e))).map(|(s, _)| s).collect();
+    let mut go = Vec::new();
+    if !points.is_empty() {
+        go.push(json!({"cmd": "select", "ids": points, "exact": true}));
+    }
+    if !solids.is_empty() {
+        go.push(json!({"cmd": "brush", "op": "select", "ids": solids}));
+    }
+    let all: Vec<u64> = points.iter().chain(solids.iter()).copied().collect();
+    if !all.is_empty() {
+        go.push(json!({"cmd": "focus", "ids": all}));
+    }
+    go
 }
 
 fn names(list: &[String]) -> String {
@@ -159,7 +173,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
                     text: format!("Заслонка видимости (блок №{b}) не стоит в проёме"),
                     why: "Она не разделяет две части карты, поэтому ничего не скрывает. Поставьте её точно в проём между комнатами, от стены до стены.".into(),
                     button: "Выбрать".into(),
-                    go: vec![json!({"cmd": "brush", "op": "select", "ids": [b]})],
+                    go: vec![json!({"cmd": "brush", "op": "select", "ids": [b]}), json!({"cmd": "focus", "ids": [b]})],
                 });
             }
             if h.lonely_portals.len() > MANY {
@@ -170,7 +184,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
                     text: format!("И ещё заслонок не в проёме: {}", rest.len()),
                     why: "Они тоже ничего не скрывают. Поставьте каждую точно в проём между комнатами.".into(),
                     button: "Выбрать все".into(),
-                    go: vec![json!({"cmd": "brush", "op": "select", "ids": rest})],
+                    go: vec![json!({"cmd": "brush", "op": "select", "ids": rest.clone()}), json!({"cmd": "focus", "ids": rest})],
                 });
             }
         }
@@ -195,7 +209,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             text: format!("Точка появления: {}", p.detail),
             why: Trouble::SpawnStuck.why().into(),
             button: "Показать".into(),
-            go: select_focus(&[p.id]),
+            go: select_focus(&world.resource::<Editor>().doc, &[p.id]),
         });
     }
     let stuck = of(Trouble::SpawnStuck);
@@ -207,7 +221,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             text: format!("И ещё застрявших точек появления: {}", ids.len()),
             why: Trouble::SpawnStuck.why().into(),
             button: "Показать все".into(),
-            go: select_focus(&ids),
+            go: select_focus(&world.resource::<Editor>().doc, &ids),
         });
     }
     let links = of(Trouble::BrokenLink);
@@ -219,7 +233,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             text: if links.len() == 1 { format!("Связь на несуществующее имя: {}", links[0].detail) } else { format!("Связей на несуществующие имена: {}", links.len()) },
             why: Trouble::BrokenLink.why().into(),
             button: "Показать".into(),
-            go: select_focus(&ids),
+            go: select_focus(&world.resource::<Editor>().doc, &ids),
         });
     }
     let doors = portal_doors(&world.resource::<Editor>().doc);
@@ -231,7 +245,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             text: format!("Заслонка видимости ждёт дверь «{}», а такой двери нет", doors[0].1),
             why: "Заслонка открывается вместе со своей дверью. Без двери она всегда закрыта: за ней ничего не видно. Укажите ей дверь или уберите имя.".into(),
             button: "Показать".into(),
-            go: select_focus(&ids),
+            go: select_focus(&world.resource::<Editor>().doc, &ids),
         });
     }
     let out = of(Trouble::Outside);
@@ -243,7 +257,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             text: format!("Вещи за краем карты: {}", out.len()),
             why: Trouble::Outside.why().into(),
             button: "Показать".into(),
-            go: select_focus(&ids),
+            go: select_focus(&world.resource::<Editor>().doc, &ids),
         });
     }
     let reach = crate::bounds::find(&world.resource::<Editor>().doc, &mut Default::default()).reach;
@@ -301,7 +315,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
                 go.push(json!({"cmd": "focus", "ids": solids}));
             }
             if !points.is_empty() {
-                go.extend(select_focus(&points));
+                go.extend(select_focus(&world.resource::<Editor>().doc, &points));
             }
             rows.push(Row { key: format!("missing_{}", match kind { crate::content::Kind::Model => "model", crate::content::Kind::Material => "material", _ => "sound" }), stop, text: format!("{what}: {}", names(&list)), why: why.into(), button: "Показать".into(), go });
         }
@@ -328,7 +342,7 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             rows.push(Row {
                 key: "cubemaps".into(),
                 stop: false,
-                text: if left == b.points { format!("Отражения не собраны: точек {}", b.points) } else { format!("Отражения собраны не везде: {left} из {}", b.points) },
+                text: if left == b.points { format!("Отражения не собраны: точек {}", b.points) } else { format!("Отражения не сняты в {} из {} точек", left, b.points) },
                 why: "Сборка ставит точки отражений, но картинку в них снимает только сама игра. Пока она не снята, блестящее в игре ничего не отражает и выглядит матовым.".into(),
                 button: "Собрать отражения…".into(),
                 go: vec![json!({"cmd": "cubemaps", "op": "ask"})],
@@ -402,6 +416,16 @@ fn portal_doors(doc: &crate::doc::Doc) -> Vec<(u64, String)> {
         .filter(|(_, h)| h.class().eq_ignore_ascii_case("func_areaportal"))
         .filter_map(|(id, h)| h.get("target").filter(|t| !t.trim().is_empty() && !named.contains(&t.to_ascii_lowercase())).map(|t| (*id, t.to_string())))
         .collect()
+}
+
+/// Saving reads the written text back as a new document (a new epoch) of the same map: a hole test of the map as
+/// it was saved still holds.
+pub fn saved(before: u64, after: u64, revision: u64) {
+    with(|s| {
+        if s.holes_key == Some((before, revision)) {
+            s.holes_key = Some((after, revision));
+        }
+    });
 }
 
 /// Whether the hole test's answer is about the map as it is now (kept by `poll` for the window).

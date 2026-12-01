@@ -503,6 +503,11 @@ fn close_after_shot(world: &mut World) -> AppOut {
 /// Back to the start screen: the map's things leave the scene and the editor forgets the document.
 pub fn close_map(world: &mut World) {
     crate::actions::drop_picture(world);
+    // windows about this map close with it
+    crate::leak::set(None);
+    crate::ready::set_open(false);
+    crate::plainbuild::stop_hole_test();
+    crate::content::sendpack::close();
     project::closed(world);
     if let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
         if let Some(view) = camera_view(world) {

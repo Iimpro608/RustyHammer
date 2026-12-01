@@ -245,7 +245,10 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
                 w.sky(v.trim());
             } else if class == "worldspawn" && k == "detailmaterial" && !v.trim().is_empty() {
                 w.material(v, "травинки на земле", 0);
-            } else if (k == "texture" || k == "material") && !v.trim().is_empty() && class != "worldspawn" {
+            } else if k == "model" && (v.to_ascii_lowercase().ends_with(".vmt") || v.to_ascii_lowercase().ends_with(".spr")) {
+                // a sprite names its material as a model
+                w.material(v.trim().trim_end_matches(".spr"), &why, 0);
+            } else if ["texture", "material", "ropematerial", "texturename"].contains(&k.as_str()) && !v.trim().is_empty() && class != "worldspawn" {
                 w.material(v, &why, 0);
             } else if k == "effect_name" && !v.trim().is_empty() {
                 effects.push(v.trim().to_string());
@@ -362,6 +365,10 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 pub fn is_open() -> bool {
     with(|s| s.open)
+}
+
+pub fn close() {
+    with(|s| *s = State::default());
 }
 
 pub fn snapshot() -> (Option<Result<Plan, String>>, Option<Result<u64, String>>) {

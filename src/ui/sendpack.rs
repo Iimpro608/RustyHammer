@@ -59,7 +59,7 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
                     let head = if p.items.is_empty() {
                         "Класть больше нечего: всё своё уже в карте.".to_string()
                     } else {
-                        format!("Положить в карту: {} файлов, {}", p.items.len(), mb(p.bytes()))
+                        format!("Положить в карту: {}, {}", crate::names::count(p.items.len(), "файл", "файла", "файлов"), mb(p.bytes()))
                     };
                     let r = ui.label(egui::RichText::new(head).size(14.0).color(if p.items.is_empty() { theme::AXIS[1] } else { theme::TEXT }));
                     theme::mark(ui.ctx(), "send:head", r.rect);

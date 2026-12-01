@@ -52,11 +52,12 @@ fn read_zip(z: &[u8]) -> Result<Vec<Old>, String> {
         if u32_at(z, at) != Some(0x0201_4b50) {
             return Err("оглавление упаковки повреждено".into());
         }
-        let csize = u32_at(z, at + 20).unwrap() as usize;
-        let (nl, el, cl) = (u16_at(z, at + 28).unwrap() as usize, u16_at(z, at + 30).unwrap() as usize, u16_at(z, at + 32).unwrap() as usize);
-        let lofs = u32_at(z, at + 42).unwrap() as usize;
-        let name = String::from_utf8_lossy(z.get(at + 46..at + 46 + nl).ok_or("оглавление обрывается")?).into_owned();
-        let central = z[at..at + 46 + nl + el + cl].to_vec();
+        let cut = "оглавление обрывается";
+        let csize = u32_at(z, at + 20).ok_or(cut)? as usize;
+        let (nl, el, cl) = (u16_at(z, at + 28).ok_or(cut)? as usize, u16_at(z, at + 30).ok_or(cut)? as usize, u16_at(z, at + 32).ok_or(cut)? as usize);
+        let lofs = u32_at(z, at + 42).ok_or(cut)? as usize;
+        let name = String::from_utf8_lossy(z.get(at + 46..at + 46 + nl).ok_or(cut)?).into_owned();
+        let central = z.get(at..at + 46 + nl + el + cl).ok_or(cut)?.to_vec();
         let (lnl, lel) = (u16_at(z, lofs + 26).ok_or("запись обрывается")? as usize, u16_at(z, lofs + 28).ok_or("запись обрывается")? as usize);
         let mut end = lofs + 30 + lnl + lel + csize;
         // sizes after the data (flag bit 3): the descriptor goes with the record, with or without its signature

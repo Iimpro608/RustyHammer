@@ -85,6 +85,9 @@ pub struct Settings {
     pub handle_size: f32,
     /// The layer switches stay on screen as a small window.
     pub layers_pinned: bool,
+    /// Last address joined for shared editing, and the name given there.
+    pub collab_addr: String,
+    pub collab_name: String,
     /// Problem kinds (codes) the owner said are not problems.
     pub problems_ignored_kinds: Vec<String>,
     /// Single things whose problems are not counted, as "id:kind".
@@ -145,6 +148,8 @@ impl Default for Settings {
             pinned: Vec::new(),
             handle_size: 1.0,
             layers_pinned: false,
+            collab_addr: String::new(),
+            collab_name: String::new(),
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),
             daylight: false,

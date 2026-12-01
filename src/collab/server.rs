@@ -162,6 +162,8 @@ struct Core {
     /// Every entity and brush id that existed while this server ran: one can be made again (an undone
     /// removal) by anyone, a new one only inside its maker's range.
     known: HashSet<u64>,
+    /// Per session, how far the stream of changes to its last connection went.
+    reached: HashMap<String, u64>,
     wrong: HashMap<IpAddr, (u32, Instant)>,
     next_peer: u32,
     last_change: Option<Instant>,
@@ -424,6 +426,7 @@ impl Core {
             holds: HashMap::new(),
             held: HashMap::new(),
             known,
+            reached: HashMap::new(),
             wrong: HashMap::new(),
             next_peer: 1,
             last_change: (applied > 0).then(Instant::now),
@@ -580,6 +583,9 @@ impl Core {
         let Some(c) = self.conns.remove(&id) else { return };
         live.fetch_sub(1, Ordering::SeqCst);
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(s) = &c.session {
+            self.reached.insert(s.clone(), self.seq);
+        }
         if let Some(p) = c.peer {
             log_line(&self.dir, &format!("ушёл {} ({why})", p.name));
             self.release_all(p.id);
@@ -692,6 +698,7 @@ impl Core {
             if let Some(c) = self.conns.get_mut(&o) {
                 c.peer = None;
             }
+            self.reached.insert(session.clone(), self.seq);
         }
         let mut name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(proto::MAX_NAME).collect();
         if name.is_empty() {
@@ -711,7 +718,10 @@ impl Core {
         let peer = Peer { id: self.next_peer, name, color };
         self.next_peer += 1;
         let log_start = self.log.front().map_or(self.seq, |(e, _)| e.seq - 1);
-        let caught_up = resume.filter(|r| r.line == self.state.line && r.seq >= log_start && r.seq <= self.seq).map(|r| CatchUp {
+        // a session catches up only up to where this server's own stream to it reached; a claim beyond that,
+        // or from a session it never served, gets the whole map
+        let reached = self.reached.get(&session).copied();
+        let caught_up = resume.filter(|r| r.line == self.state.line && r.seq >= log_start && reached.is_some_and(|m| r.seq <= m)).map(|r| CatchUp {
             missed: self.log.iter().filter(|(e, _)| e.seq > r.seq).map(|(e, _)| (e.seq, e.peer, e.session.clone(), e.op, e.items.clone())).collect(),
         });
         // a fresh copy of the map takes a fresh range: ids this session used before may be in it already
@@ -762,6 +772,10 @@ impl Core {
         // the range must be on disk before anyone uses it: after a restart it is not given out twice
         if let Err(e) = self.write_state() {
             log_line(&self.dir, &format!("state.json не записан: {e}"));
+            if let Some(rec) = self.state.sessions.get_mut(session) {
+                rec.leases.pop();
+            }
+            return Err(format!("Сервер не может записать на диск ({e}): новые вещи сейчас ставить нельзя"));
         }
         Ok([a, b])
     }
@@ -829,8 +843,16 @@ impl Core {
         let entry = Entry { seq, session: session.clone(), peer: p.id, op, items };
         let mut line = serde_json::to_vec(&entry).unwrap_or_default();
         line.push(b'\n');
-        if let Err(e) = self.journal.write_all(&line) {
+        if let Err(e) = self.journal.write_all(&line).and_then(|_| self.journal.flush()) {
+            // not in the journal, not accepted: a restart would not know it
             log_line(&self.dir, &format!("журнал не записан: {e}"));
+            self.seq -= 1;
+            let back: Vec<Item> = entry.items.iter().map(|i| Item { key: i.key.clone(), before: i.after.clone(), after: i.before.clone() }).collect();
+            if let Err(e2) = apply(&mut self.doc, &back) {
+                log_line(&self.dir, &format!("изменение не снято после ошибки журнала: {e2}"));
+            }
+            let f = facts(&self.doc, &entry.items);
+            return self.send(id, &ToClient::Reject { op: entry.op, why: "disk".into(), text: format!("Сервер не смог записать изменение на диск: {e}"), facts: f });
         }
         self.journal_dirty = true;
         if let Some(rec) = self.state.sessions.get_mut(&session) {
@@ -1002,22 +1024,36 @@ fn valid_state(key: &NetKey, st: &NetState) -> Result<(), String> {
         }
         d == 0
     };
+    // a key or a value is written between quotes on one line
+    let plain = |s: &str| !s.contains(['"', '\n', '\r', '\0']);
+    let plain_kv = |kv: &[(String, String)]| kv.len() <= 4096 && kv.iter().all(|(k, v)| !k.is_empty() && plain(k) && plain(v));
     match (key, st) {
-        (NetKey::Solid(id), NetState::Solid(Some(t), _)) => {
+        (NetKey::Solid(id), NetState::Solid(Some(t), owner)) => {
             if t.trim_start().split_whitespace().next() != Some("solid") || !closed(t) || crate::doc::solid_id(t) != Some(*id) || !t.ends_with('\n') {
                 return Err(format!("блок {id}: текст не похож на блок"));
+            }
+            if let crate::doc::SolidOwner::New { id: owner, kv, conn } = owner {
+                if *owner == 0 || *owner >= proto::ID_LIMIT || !plain_kv(kv) || !closed(conn) || (!conn.is_empty() && !conn.ends_with('\n')) {
+                    return Err(format!("блок {id}: вещь, к которой он относится, составлена с ошибкой"));
+                }
             }
             Ok(())
         }
         (NetKey::Ent(id), NetState::Ent(Some(e))) => {
-            if !closed(&e.subs) || (!e.subs.is_empty() && !e.subs.ends_with('\n')) {
-                return Err(format!("вещь {id}: вложенные блоки не закрыты"));
+            if !plain_kv(&e.kv) || !closed(&e.subs) || (!e.subs.is_empty() && !e.subs.ends_with('\n')) {
+                return Err(format!("вещь {id}: составлена с ошибкой"));
             }
             Ok(())
         }
         (NetKey::Head(id), NetState::Head(Some(h))) => {
-            if !closed(&h.conn) {
-                return Err(format!("вещь {id}: связи не закрыты"));
+            if !plain_kv(&h.kv) || !closed(&h.conn) || (!h.conn.is_empty() && !h.conn.ends_with('\n')) {
+                return Err(format!("вещь {id}: составлена с ошибкой"));
+            }
+            Ok(())
+        }
+        (NetKey::World(k), NetState::World(v)) => {
+            if k.is_empty() || !plain(k) || v.as_deref().is_some_and(|v| !plain(v)) {
+                return Err("настройка мира составлена с ошибкой".into());
             }
             Ok(())
         }
@@ -1096,7 +1132,7 @@ pub fn run_headless(args: &[String]) -> i32 {
         eprintln!("rusty-hammer --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE] [--autosave SECONDS]");
         return 2;
     };
-    let code = code.map(|c| proto::norm_code(&c)).filter(|c| c.len() >= 4).unwrap_or_else(proto::new_code);
+    let code = code.map(|c| proto::norm_code(&c)).filter(|c| c.len() >= 6).unwrap_or_else(proto::new_code);
     let backups = std::env::var_os("WF_BACKUP_DIR").map(|d| PathBuf::from(d).join(crate::catalog::copy_key(&map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), &map)));
     let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups }) {
         Ok(h) => h,
@@ -1187,5 +1223,24 @@ mod tests {
         assert!(torn);
         assert_eq!(good as usize, t.find('\n').unwrap() + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_that_would_break_the_file_is_refused() {
+        let mut bad = lamp("1 2 3");
+        bad.kv.push(("targetname".into(), "a\" \"b".into()));
+        assert!(valid_state(&NetKey::Ent(7), &NetState::Ent(Some(bad))).is_err());
+        assert!(valid_state(&NetKey::Ent(7), &NetState::Ent(Some(lamp("1 2 3")))).is_ok());
+        assert!(valid_state(&NetKey::World("skyname".into()), &NetState::World(Some("x
+y".into()))).is_err());
+        let solid = "solid
+{
+	\"id\" \"9\"
+}
+".to_string();
+        let owner = crate::doc::SolidOwner::New { id: 10, kv: vec![("classname".into(), "func\"x".into())], conn: String::new() };
+        assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid.clone()), owner)).is_err());
+        let owner = crate::doc::SolidOwner::New { id: 10, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() };
+        assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid), owner)).is_ok());
     }
 }

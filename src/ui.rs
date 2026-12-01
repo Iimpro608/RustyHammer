@@ -1311,7 +1311,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         let hit = match (ray, over_ui) {
             (Some((_, r)), false) => {
                 let with_ents = !tool.is_brush();
-                editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+                // what is put down stands on models and blocks, not on the pick boxes of markers (a spawn's
+                // hull is 72 high and would hold a barrel in the air)
+                let skip: HashSet<u64> = if lift::Which::of(&tool).is_some() {
+                    world.resource::<Ents>().pick.iter().filter(|(_, p)| p.model.is_none()).map(|(id, _)| *id).collect()
+                } else {
+                    HashSet::new()
+                };
+                editor::cast(world, r.origin, *r.direction, &skip, with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
             }
             _ => None,
         };

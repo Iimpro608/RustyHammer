@@ -83,6 +83,9 @@ pub struct Opening {
     pub arch: bool,
     /// A door, window or gate leaf model stands in it.
     pub leaf: bool,
+    /// The leaf stands turned round, hinge at the other side: what a mirror makes of it, since a model
+    /// cannot be mirrored.
+    pub flip: bool,
 }
 
 impl Opening {
@@ -969,8 +972,8 @@ mod tests {
     #[test]
     fn door_and_window_split_into_boxes() {
         let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false });
-        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false, leaf: false });
+        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false, flip: false });
+        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false, leaf: false, flip: false });
         let j = joints(std::slice::from_ref(&w));
         let p = wall_pieces(&w, &j[0]).unwrap();
         // 3 piers, door: threshold + lintel, window: sill + lintel
@@ -978,7 +981,7 @@ mod tests {
         for s in wall_sides(&w, &j[0], 0.0).unwrap() {
             corners(&s);
         }
-        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false };
+        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false, flip: false };
         w.openings.push(bad);
         assert!(wall_pieces(&w, &j[0]).is_err());
     }
@@ -986,7 +989,7 @@ mod tests {
     #[test]
     fn arch_wedges_are_valid_brushes() {
         let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true, leaf: false });
+        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true, leaf: false, flip: false });
         let j = joints(std::slice::from_ref(&w));
         let sides = wall_sides(&w, &j[0], 0.0).unwrap();
         assert_eq!(sides.len(), 2 + 1 + 2 * arch_chords(32.0));
@@ -1003,7 +1006,7 @@ mod tests {
     fn arch_crown_is_closed() {
         for (ow, oh) in [(64.0, 100.0), (56.0, 112.0), (128.0, 112.0), (200.0, 120.0)] {
             let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-            w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: ow, z0: 0.0, h: oh, arch: true, leaf: false });
+            w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: ow, z0: 0.0, h: oh, arch: true, leaf: false, flip: false });
             let j = joints(std::slice::from_ref(&w));
             let solids: Vec<Vec<crate::brush::Face>> = wall_sides(&w, &j[0], 0.0)
                 .unwrap()

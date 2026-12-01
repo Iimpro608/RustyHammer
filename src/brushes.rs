@@ -3683,16 +3683,27 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(-90.0), ..Default::default() }));
         }
-        if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
+        // the same commands the keys run on selected blocks, each with its key
+        let b = |ui: &mut egui::Ui, icon: Icon, tip: &str, c: crate::cmds::Cmd, mark: &str| {
+            // a square button as before, the cap in its corner when short enough
+            let key = crate::ui::keycap::cmd(c);
+            let (r, capped) = theme::icon_button_key(ui, set, icon, tip, false, true, 28.0, key.as_deref());
+            theme::mark(ui.ctx(), mark.to_string(), r.rect);
+            if let Some(k) = key.as_deref().filter(|_| capped) {
+                crate::ui::keycap::note(ui.ctx(), mark.to_string(), k);
+            }
+            r.clicked()
+        };
+        if b(ui, Icon::Copy, "Копия рядом (Ctrl+D)", crate::cmds::Cmd::Duplicate, "brush:duplicate") {
             actions.push(req("duplicate"));
         }
-        if theme::icon_button(ui, set, Icon::Ground, "Поставить на землю по нижней грани", false, true).clicked() {
+        if b(ui, Icon::Ground, "Поставить на землю по нижней грани", crate::cmds::Cmd::Ground, "brush:ground") {
             actions.push(req("ground"));
         }
-        if theme::icon_button(ui, set, Icon::Hide, crate::ui::hidden_tip(), false, true).clicked() {
+        if b(ui, Icon::Hide, crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
             actions.push(req("hide"));
         }
-        if theme::icon_button(ui, set, Icon::Delete, "Удалить", false, true).clicked() {
+        if b(ui, Icon::Delete, "Удалить", crate::cmds::Cmd::Delete, "brush:delete") {
             actions.push(Action::Brush(BrushReq { op: "delete".into(), ask: Some(true), ..Default::default() }));
         }
     });

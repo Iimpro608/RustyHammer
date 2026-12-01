@@ -175,6 +175,13 @@ pub fn marks_json(marks: &[Mark]) -> serde_json::Map<String, serde_json::Value> 
 }
 
 pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32) -> Response {
+    icon_button_key(ui, set, icon, tip, active, enabled, size, None).0
+}
+
+/// [`icon_button_sized`] with a key cap in its bottom right corner, when the key is short enough to leave the
+/// icon readable; the second value tells whether the cap was drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_key(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32, key: Option<&str>) -> (Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = resp.hovered() && enabled;
     let bg = if active {
@@ -201,12 +208,39 @@ pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, acti
         let t: String = icon.meaning().chars().take(2).collect();
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t, FontId::proportional(12.0), fg);
     }
-    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+    let capped = key.is_some_and(|k| super::keycap::icon_corner(ui.painter(), rect, k));
+    (if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }, capped)
+}
+
+/// A wide icon button: the icon, then its key cap beside it. For bars that can grow (the buttons over the
+/// selection), where a corner cap would cover the icon.
+pub fn icon_key_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, size: f32, cap: Option<&super::keycap::Cap>) -> Response {
+    let room = cap.map(|c| super::keycap::size(ui.painter(), &c.slot));
+    let w = size + room.map_or(0.0, |r| r.x + 3.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, size), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if active { ACCENT_BG } else if hovered { SURFACE_HI } else { Color32::TRANSPARENT };
+    let fg = if active { ACCENT } else if hovered { TEXT } else { Color32::from_gray(190) };
+    ui.painter().rect_filled(rect, RADIUS, bg);
+    let isz = (size * 0.62).round();
+    icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(rect.left() + size / 2.0, rect.center().y), vec2(isz, isz)), icon, fg, set);
+    if let Some(k) = cap.and_then(|c| c.text.as_deref()) {
+        let s = super::keycap::size(ui.painter(), k);
+        super::keycap::paint_at(ui.painter(), egui::pos2(rect.left() + size - 1.0, rect.center().y - s.y / 2.0), k, active);
+    }
+    resp.on_hover_text(tip)
 }
 
 /// Icon with a caption under it, for the tool strip.
 #[allow(clippy::too_many_arguments)]
 pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, h: f32) -> bool {
+    tool_tile_key(ui, set, icon, label, tip, active, enabled, h, None)
+}
+
+/// [`tool_tile_sized`] with the key that does the same in the top right corner; a tile too narrow for the cap
+/// beside its icon shows none (the key stays in the tooltip).
+#[allow(clippy::too_many_arguments)]
+pub fn tool_tile_key(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, h: f32, key: Option<&str>) -> bool {
     let size = vec2(ui.available_width(), h);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     mark(ui.ctx(), format!("tool:{label}"), rect);
@@ -247,6 +281,13 @@ pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip:
         let (dy, px) = if big { (9.0, 12.5) } else if compact { (7.5, 10.5) } else { (9.0, 11.5) };
         ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - dy), egui::Align2::CENTER_CENTER, label, FontId::proportional(px), fg);
     }
+    if let Some(k) = key {
+        // the cap stays above the caption
+        let room = Rect::from_min_max(rect.shrink2(vec2(4.0, 1.0)).min, egui::pos2(rect.right() - 4.0, ir.bottom()));
+        if enabled && super::keycap::tile_corner(ui.painter(), room, ir, k, active) {
+            super::keycap::note(ui.ctx(), format!("tool:{label}"), k);
+        }
+    }
     let tip = if bare { format!("{label}\n{tip}") } else { tip.to_string() };
     let resp = if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) };
     enabled && resp.clicked()
@@ -254,6 +295,11 @@ pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip:
 
 /// Rounded chip that switches on and off; an icon goes in front when it has art.
 pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool) -> Response {
+    chip_key(ui, set, icon, text, count, on, None)
+}
+
+/// [`chip`] with the key that does the same, dim, after its words.
+pub fn chip_key(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool, cap: Option<&super::keycap::Cap>) -> Response {
     let font = FontId::proportional(12.5);
     let label = match count {
         Some(n) => format!("{text}  {n}"),
@@ -261,7 +307,8 @@ pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: O
     };
     let galley = ui.painter().layout_no_wrap(label, font, if on { TEXT } else { Color32::from_gray(195) });
     let has_icon = icon.is_some_and(|i| icons::has_art(i, set));
-    let w = galley.size().x + 18.0 + if has_icon { 18.0 } else { 0.0 };
+    let key_w = cap.map_or(0.0, |c| super::keycap::size(ui.painter(), &c.slot).x + 6.0);
+    let w = galley.size().x + 18.0 + if has_icon { 18.0 } else { 0.0 } + key_w;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let bg = if on {
         ACCENT_BG
@@ -277,7 +324,12 @@ pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: O
         icons::paint(ui.painter(), ir, i, if on { ACCENT } else { TEXT_DIM }, set);
         x += 18.0;
     }
+    let text_w = galley.size().x;
     ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    if let Some(k) = cap.and_then(|c| c.text.as_deref()) {
+        let s = super::keycap::size(ui.painter(), k);
+        super::keycap::paint_at(ui.painter(), egui::pos2(x + text_w + 6.0, rect.center().y - s.y / 2.0), k, on);
+    }
     resp
 }
 

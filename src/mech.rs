@@ -375,7 +375,7 @@ pub fn lift_plan(b: &crate::brushes::Brushes, lo: [f64; 3], hi: [f64; 3], skip: 
         .filter(|(_, i)| i.geo.lo[0] < hi[0] - 0.5 && i.geo.hi[0] > lo[0] + 0.5 && i.geo.lo[1] < hi[1] - 0.5 && i.geo.hi[1] > lo[1] + 0.5)
         .map(|(_, i)| i.geo.lo[2])
         .fold(f64::MAX, f64::min);
-    let travel = top.map_or_else(|| LIFT_TRAVEL.min(ceiling - hi[2] - HEADROOM).max(8.0), |t| t.0 - hi[2]);
+    let travel = top.map_or_else(|| LIFT_TRAVEL.min(ceiling - hi[2] - HEADROOM), |t| t.0 - hi[2]);
     let floor_at = |p: [f64; 2], z: f64| b.ground_z(p[0], p[1], z + 8.0, 0.0, skip).filter(|f| (f - z).abs() <= 24.0);
     let low = (0..4).find(|k| floor_at(sides[*k], lo[2]).is_some() || floor_at(sides[*k], hi[2]).is_some()).unwrap_or(0);
     let low_z = floor_at(sides[low], hi[2]).or_else(|| floor_at(sides[low], lo[2])).unwrap_or(lo[2]);
@@ -1273,6 +1273,9 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
         let skip: HashSet<u64> = ids.iter().copied().collect();
         lift_plan(world.resource::<crate::brushes::Brushes>(), lo, hi, &skip)
     });
+    if lift.as_ref().is_some_and(|p| p.travel < 8.0) {
+        return Err(format!("Лифту здесь некуда ехать: над площадкой нужно хотя бы {} ед. до потолка", 8.0 + HEADROOM));
+    }
     let post_mat = world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone()).unwrap_or_else(|| "metal/metalwall001a".into());
     if lift.is_some() && !crate::brushes::ensure_material(world, &post_mat) {
         return Err(format!("нет материала {post_mat}"));

@@ -2828,6 +2828,10 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     if ground.is_some_and(|g| g + 1.0 < t) {
         return false;
     }
+    // a work mode without blocks does not pick them
+    if !crate::modes::brush_ok(world, id) {
+        return false;
+    }
     let split = world.resource::<BrushSel>().split_next;
     // water is taken as the whole body it belongs to
     if !split && !shift && !ctrl {

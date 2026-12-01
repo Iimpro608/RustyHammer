@@ -151,7 +151,8 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - a whole part moved or turned about the vertical takes its recipe and leaves along in the same undo step; its brushes move to a new entity with the new `rh_part`, and the selection follows;
   - a copy of a whole part is a part of its own at the new place;
   - a whole part deleted takes its leaves;
-  - anything else (part of a part, a tilt or mirror) leaves plain func_detail brushes with no recipe, and their leaves become plain props;
+  - a whole part mirrored keeps its recipe too (see «Mirror of built parts» below);
+  - anything else (part of a part, a tilt) leaves plain func_detail brushes with no recipe, and their leaves become plain props; the answer and the card say how many parts became plain blocks;
   - face and material edits keep the recipe, so a rebuild of that part brings back the recipe's materials;
   - check: `scripts/checks/h_follow.py`.
 - **N13, the leaf tag carries the storey:** `ax,ay;bx,by;at;base`. The old three-field tag is still matched when its wall is rebuilt. `h_resave.py` builds a second room straight above the first, with a door at the same place, and checks that both leaves survive saving and replay.
@@ -437,7 +438,7 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - A mirror keeps the planes facing out: two plane points swap under a matrix with a negative determinant (`Rigid::mirrors`). Texture axes move with the face, so the texture is mirrored with it.
 - A mirror keeps mechanisms working: a hinged door's hinge is mirrored and its reverse flag flips, so it opens the mirrored way. A sliding door's direction is mirrored. Outputs and names stay.
 - Things carried along and things mirrored alone get their place and facing (yaw) mirrored. A ladder's climb points and its step-off points are mirrored too. Models are not turned inside out: an unsymmetric model stands turned, not mirrored.
-- A built part (wall, room) under a mirror becomes plain blocks, as with any change its recipe cannot follow. The card says so, and Ctrl+Z brings it back.
+- A built part taken whole stays a part under a mirror (see «Mirror of built parts»). One taken only in part becomes plain blocks; the answer and the card say so, and Ctrl+Z brings it back.
 - Check `scripts/checks/arrange.py [1.0|1.5]`:
   - Blocks: three blocks picked by click and Shift+click; «к хвосту» along Y, where the lamp on a moved block goes with it and the one on the block that stays does not, then one undo; «Поровну вдоль X».
   - Mirror: a hinged door and a block, mirrored from the command search. Both stand mirrored and closed (8 corners each), the hinge is mirrored and the free edge's turn is mirrored. Undo and redo.
@@ -530,3 +531,31 @@ Eight findings on 025656f (`qa_cmp/logs/HOUSE_CARRY1_carbon.md`), each checked a
 7. real — a cellar lamp hanging under a selected floor went along; a thing under a block is not «on» it.
 8. real — each edit anywhere with a house selected ran the whole search and put every brush of the map in a map. World brushes are culled by the box first, and later edits only judge new things. `info.carried_ms` gives the time of the last search.
 Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U and courtyard, delete with empty-sides / counted / hidden decals, shared names and parentname on copy, mirrored wall decal); passes at 1.0. Not covered by input: a thing added while the house stays selected — placing selects the new thing, so the house is picked anew.
+
+## Mirror of built parts (9812fee, b69b948)
+
+- A built part taken whole (double click or Ctrl+click on the house) stays a part under «Расставить» → «Зеркально вдоль X/Y»: its brushes keep the mirrored text (one undo step, decals stay on their faces) and its recipe is mirrored to match, so the next build edit rebuilds the same thing where it stands, the same way round.
+  - Wall: walked the other way (inside stays on the left), openings counted from the other end. A door, window or gate leaf is a model and cannot be mirrored: it is turned round instead, and the opening remembers it (leaf field `2` in `rh_part`; a reader that knows only `1` keeps the wall and drops just the leaf).
+  - Slab: outline and holes reversed. Roof: outline reversed from its lowest corner, ridge side and stopped edges remapped; an L swaps which wing runs through. Stair and ramp: their ends mirrored (they climb the mirrored way). Fence: walked the other way, gates and ground mirrored; with an odd number of stakes the slants start the other way (`sl=1`).
+  - Mechanisms, ladders and decals were already mirrored by `arrange` and `mech::carry_keys`.
+- A part taken only in part still becomes plain blocks under a move, turn or mirror; now the answer and the card say how many and how to keep them (take the whole house), Ctrl+Z brings them back. Built pieces no longer get the off-the-grid hint on the card.
+- `house op=rebuild_preview` (read only): the brushes the recipes would write now, as plane points, for checks.
+- Unit tests: `a_mirrored_recipe_builds_the_mirror_image` (every part kind incl. L and T roofs, both axes: rebuilt from the mirrored recipe = mirror of the original, by vertical-column sampling and face sets; mirrored twice = original), `a_mirrored_door_hangs_on_the_mirrored_side`.
+- Check `scripts/checks/mirror_parts.py`: 49/49 at 1.0. A room with door leaf and window, floor, ceiling with a stairwell, stair, gable roof, loft with a ladder, a lift with buttons, a drawbridge; mirrored by input; every part still a part and where the mirror puts it, recipes mirrored, rebuild preview fills exactly what stands (15 631 columns); leaf, ladder, step-offs, lift, bridge mirrored and working the same way; a real top-grip drag rebuilds the wall with the door gap and outer material in place; one pier mirrored alone says so; save → reopen; draft BSP has the mirrored leaf, ladder and lift.
+- Review (`qa_cmp/logs/HOUSE_MIRROR1_codex.txt`): stake slants with an odd count — fixed (`sl=1`); flip as a separate eighth field — rejected, an old reader drops a wall with eight opening fields, `2` keeps it; stale module comment — fixed.
+
+## One roof over two joined rooms (a4ccf2f)
+
+- «Крыша» on a room next to another of the same wall height: one roof over both when they make an L or a T. The newcomer gets one roof per house to pick and edit, not two roofs to line up.
+- T: gable or flat. The wing with the higher ridge runs through (the crossbar, or the stem carried through it when the stem is wider than the crossbar is deep); the others run into its slopes and end along the valleys. Hip and single-pitch on a T are refused with the reason, as on an L.
+- A room roofed alone first: clicking the room drawn on next to it grows that roof over both, in one undo step, keeping its look. Only a plain roof over just that room grows (gable or flat, nothing stopped short); otherwise the two roofs stay apart with the shared edge stopped, as before. A single room's roof is untouched.
+- Limit seen: the room tool refuses a room whose side lies partly on a shorter wall («сторона частично ложится на стену — поставьте угол на её конец»), so a T is drawn crossbar first.
+- Unit test `t_roof_covers_once_and_meets_at_seams` (four T outlines, gable and flat).
+- Check `scripts/checks/h14_joined_roof.py`: 50/50 at 1.0. A bare T by one click; a wide-stem T and an L whose first room had its roof already; each roof judged from its brushes column by column: nothing below the wall tops inside, every spot under the eaves covered once, no slope under another, no step, nothing past the eave line; save → reopen the same.
+- Review (`qa_cmp/logs/HOUSE_ROOF2_codex.txt`): no P1/P2; P3 a mirror flipped `side` on a T, where it means nothing — now left as is.
+
+## A carried house: the cases left out (7ac816d)
+
+- Check `scripts/checks/carry_more.py`: 28/28 at 1.0 (carry_house 56/56). A lamp placed inside while the house is selected: placing selects the lamp, the house taken again carries it, an arrow drag moves it along. The house mirrored with a wall decal, a ladder and a door leaf: one step, the decal on the mirrored wall, ladder and step-offs mirrored, kept after reopening. Delete → «Только блоки»: the blocks go with the decal and the leaf the question counted («Без этих блоков не останутся наклейки и двери на них: 2 вещи»), lamps, table and ladder stay.
+- Checks now fall back to Ctrl+click when a slow frame splits the double click (it showed as a flaky carry_house case 8); each still fails unless at least one double click took the house by itself.
+- Review (`qa_cmp/logs/HOUSE_CARRY3_codex.txt`): the fallback could hide a broken double click — fixed as above; whole house not proven selected before the mirror and the delete — fixed (every part's blocks must be in the selection); leaf checked only along X — now place across the wall, height and the half turn; ladder looked up after a fixed pause — now waited for. The question's wording matches what «Только блоки» takes (read in `src/ui/extra.rs`).

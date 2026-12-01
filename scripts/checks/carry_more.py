@@ -126,6 +126,10 @@ def close(a, b, tol=0.6):
     return len(a) == len(b) and all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
+# double clicks split by a slow frame; at least one must take the house by itself
+SPLIT, PICKS = [], [0]
+
+
 def pick_house():
     """A double click on the west wall takes the whole house."""
     ed.call(cmd='tool', name='select')
@@ -133,8 +137,10 @@ def pick_house():
     cam([-40, -620, F + 380], [32, 90])
     q = px((-128, -40, F + 70))
     ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
+    PICKS[0] += 1
     if len(info()['ids']) < 4:
         # a busy machine can stretch the two clicks past a double click: Ctrl+click takes the house too
+        SPLIT.append(len(SPLIT))
         print('   the double click took', info()['ids'], '- Ctrl+click')
         ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
     return info()
@@ -249,6 +255,7 @@ try:
     ed.inp({'move': pa}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': pb, 'frames': 16}}, {'wait': 6}, {'release': 'left'}, frames=12)
     ed.call(cmd='tool', name='select')
     ed.key('Escape')
+    wait(lambda: ents('func_useableladder'), 15)
     lad = (ents('func_useableladder') or [None])[0]
     leaf = (ents('prop_door_rotating') or [None])[0]
     west = next(w for w in walls if w['a'][0] == w['b'][0] == -128)
@@ -286,7 +293,10 @@ try:
     lk0 = head(lad)
     dis0 = sorted(origin(d) for d in ents('info_ladder_dismount'))
     leaf0 = origin(leaf)
+    head_leaf0 = head(leaf)
     i = pick_house()
+    house = {s for p in parts() for s in p['solids']}
+    check(house <= set(i['ids']), f'the whole house is taken: {len(house - set(i["ids"]))} of its blocks missing')
     lo, hi = i['bounds']
     c = round((lo[0] + hi[0]) / 2 * 2) / 2
     M = lambda p: [round(2 * c - p[0], 1), p[1], p[2]]  # noqa: E731
@@ -307,7 +317,10 @@ try:
     check(close(vec(lk1['point0']), M(vec(lk0['point0']))) and close(vec(lk1['point1']), M(vec(lk0['point1']))), f'the ladder climbs the mirrored loft: {lk0["point0"]} -> {lk1["point0"]}')
     dis1 = sorted(origin(d) for d in ents('info_ladder_dismount'))
     check(len(dis1) == len(dis0) and all(close(a, b) for a, b in zip(sorted(M(p) for p in dis0), dis1)), f'its step-offs too: {dis0} -> {dis1}')
-    check(abs(origin(leaf)[0] - (2 * c - leaf0[0])) < 0.6, f'the door leaf hangs mirrored: {leaf0} -> {origin(leaf)}')
+    # turned round about the opening's middle: across the wall it moves by the model's own offset only
+    yaw0 = vec(head_leaf0['angles'])[1]
+    check(abs(origin(leaf)[0] - (2 * c - leaf0[0])) < 0.6 and abs(origin(leaf)[1] - leaf0[1]) < 4 and abs(origin(leaf)[2] - leaf0[2]) < 0.01
+          and abs((vec(head(leaf)['angles'])[1] - yaw0) % 360 - 180) < 0.01, f'the door leaf hangs mirrored, turned round: {leaf0} {yaw0} -> {origin(leaf)} {head(leaf)["angles"]}')
     check(sorted(p['kind'] for p in parts()).count('wall') == 4, 'the walls are still walls')
     cam([2 * c, -100, F + 56], [8, 90])
     print(ed.shot('2_mirrored_inside'))
@@ -335,6 +348,8 @@ try:
     ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
     i = info()
     blocks = set(i['ids']) | set(i['carried_solid_ids'])
+    house = {s for p in parts() for s in p['solids']}
+    check(house <= set(i['ids']), f'Ctrl+click takes the whole house: {len(house - set(i["ids"]))} of its blocks missing')
     check(loft in blocks and len(i['ids']) >= 4, f'the house taken with the loft: {len(i["ids"])} blocks')
     before = things_state()
     n0 = undo_len()
@@ -353,6 +368,7 @@ try:
     print(ed.shot('3_blocks_gone'))
     ctrl('z')
     check(undo_len() == n0 and exists(wd) and exists(leaf) and all(ed.try_call(cmd='brush', op='corners', brush=b)[0] for b in blocks), 'Ctrl+Z gives it all back')
+    check(PICKS[0] > len(SPLIT), f'the double click alone took the house in {PICKS[0] - len(SPLIT)} of {PICKS[0]} picks')
 finally:
     ed.stop()
 if not nmlib.FAILS:

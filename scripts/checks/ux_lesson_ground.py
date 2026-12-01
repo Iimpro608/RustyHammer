@@ -76,7 +76,8 @@ if L.wait_mark('model:0', tries=6):
 else:
     L.notes.append('the catalogue has no stock tree: the trees step cannot be done on a new map')
 L.stroke([[-200, 600, Z], [200, 700, Z], [600, 600, Z]], per=10)
-L.done(6, 'trees by the hill')
+# steps 7 and 8 wait for «Река» and «Область» from other builds
+L.done(8, 'trees by the hill')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
 e.shot('ground_trees')
 L.end_card(nxt='light', guide=['tool.terrain'])

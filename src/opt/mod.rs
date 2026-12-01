@@ -8,6 +8,7 @@ pub mod fade;
 pub mod fix;
 pub mod hidden;
 pub mod lod;
+pub mod nav;
 pub mod portal;
 pub mod props;
 pub mod heavy;
@@ -215,6 +216,7 @@ pub fn add(app: &mut App) {
     detail::add(app);
     portal::add(app);
     fade::add(app);
+    nav::add(app);
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -1532,6 +1534,9 @@ pub struct OptReq {
     pub index: Option<usize>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// nav_path: where NavGen.exe is.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 fn lod_json(st: &OptState) -> Value {
@@ -1554,6 +1559,9 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
     if req.op.starts_with("hidden") {
         return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op.starts_with("nav") {
+        return nav::op(world, &req.op, req.path);
     }
     if req.op.starts_with("fade") {
         return fade::op(world, &req.op, req.index);

@@ -1445,6 +1445,16 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
     Some(crate::brushes::BrushReq { op: op.into(), delta, ..Default::default() })
 }
 
+/// Actions that put another map in the editor's place.
+fn replaces_map(a: &Action) -> bool {
+    use crate::app::{AppReq, DialogKind};
+    match a {
+        Action::Open { .. } | Action::NewMap(_) => true,
+        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let mut action = p.action.clone();
     if let Some(mut r) = brush_route(world, &action) {
@@ -1456,6 +1466,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    if crate::collab::active(world) && replaces_map(&action) && !crate::collab::client::is_shared_copy(world, &action) {
+        finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+        return None;
     }
     let hiding = crate::hidden::before(world, &action);
     if let Some(r) = crate::hidden::undo_redo(world, &action) {

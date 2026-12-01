@@ -24,6 +24,12 @@ use crate::editor::{self, Editor, Selection};
 /// Local changes go out at most this often; a drag shows to others at this rate.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
 const LOOK_EVERY: Duration = Duration::from_millis(200);
+/// The drag of held things goes to the others this often.
+const MOVE_EVERY: Duration = Duration::from_millis(125);
+/// A drag not heard of for this long has ended (its last word was lost).
+const MOVE_STALE: Duration = Duration::from_millis(1500);
+/// Held things of one person drawn with frames and counted for «занято».
+const SHOWN: usize = 300;
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// Nothing from the server for this long: the connection is taken as lost.
 const SILENT: Duration = Duration::from_secs(20);
@@ -82,6 +88,9 @@ impl Drop for Link {
 pub struct PeerView {
     pub peer: Peer,
     pub look: Option<([f32; 3], [f32; 2])>,
+    pub moving: Option<(proto::Moving, Instant)>,
+    /// The first of what this person holds, for drawing: the full list can be very long.
+    pub shown: Vec<u64>,
 }
 
 struct Sent {
@@ -96,6 +105,8 @@ pub struct Collab {
     pub addr: String,
     code: String,
     pub name: String,
+    /// The shared map's file name on the server.
+    pub map_name: String,
     session: String,
     pub me: Option<Peer>,
     pub peers: BTreeMap<u32, PeerView>,
@@ -139,6 +150,8 @@ pub struct Collab {
     pinged: Instant,
     flushed: Instant,
     looked: (Instant, Option<([f32; 3], [f32; 2])>),
+    /// When the drag was last sent, and whether one is going on there.
+    moved: (Instant, bool),
     retry_at: Option<Instant>,
     pub lost_since: Option<Instant>,
     pub accepted: u64,
@@ -154,6 +167,7 @@ impl Default for Collab {
             addr: String::new(),
             code: String::new(),
             name: String::new(),
+            map_name: String::new(),
             session: String::new(),
             me: None,
             peers: BTreeMap::new(),
@@ -186,6 +200,7 @@ impl Default for Collab {
             pinged: now,
             flushed: now,
             looked: (now, None),
+            moved: (now, false),
             retry_at: None,
             lost_since: None,
             accepted: 0,
@@ -231,6 +246,14 @@ impl Collab {
 
     pub fn unsent(&self) -> usize {
         self.sent.len()
+    }
+}
+
+/// The open that puts the map from the server in the editor: the one map change allowed while shared.
+pub fn is_shared_copy(world: &World, a: &crate::actions::Action) -> bool {
+    match a {
+        crate::actions::Action::App(crate::app::AppReq::Open { path, .. }) => world.get_resource::<Collab>().and_then(|c| c.cache.as_ref()).is_some_and(|c| c == path),
+        _ => false,
     }
 }
 
@@ -356,7 +379,9 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
     match req {
         CollabReq::Join { addr, code, name } => {
             let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(default_name);
-            parse_addr(&addr)?;
+            if addr.trim().is_empty() {
+                return Err("Не указан адрес".into());
+            }
             if crate::app::has_map(world) && world.resource::<Editor>().needs_save() && !active(world) {
                 return Err("На карте есть несохранённые правки: сохраните её, прежде чем подключаться к общей".into());
             }
@@ -440,6 +465,9 @@ pub fn status(world: &World) -> Value {
         "saved": c.saved.as_ref().map(|s| json!({"seq": s.0, "ok": s.1, "file": s.2, "text": s.3})),
         "refusal": c.refusal,
         "server_build": c.server_build,
+        "map_name": c.map_name,
+        "moving": c.peers.values().filter_map(|p| p.moving.as_ref().filter(|(_, t)| t.elapsed() < MOVE_STALE).map(|(m, _)| json!({"peer": p.peer.id, "t": m.t, "angle": m.angle}))).collect::<Vec<_>>(),
+        "room": world.get_resource::<super::room::Room>().map(|r| r.json()),
         "cache": c.cache.as_ref().map(|p| p.display().to_string()),
         "map": ed.map(|e| e.doc.path.display().to_string()),
     })
@@ -495,7 +523,7 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
     None
 }
 
-fn pump(world: &mut World) {
+pub fn pump(world: &mut World) {
     SHARED.store(active(world), std::sync::atomic::Ordering::Relaxed);
     if world.resource::<Collab>().phase == Phase::Off {
         return;
@@ -540,6 +568,7 @@ fn pump(world: &mut World) {
         flush(world, false);
         watch_holds(world);
         watch_look(world);
+        watch_moving(world);
         let silent = {
             let mut c = world.resource_mut::<Collab>();
             if c.pinged.elapsed() >= PING_EVERY {
@@ -634,6 +663,7 @@ fn on_msg(world: &mut World, m: ToClient) {
         ToClient::Challenge { proto: p, build, nonce, map } => {
             let mut c = world.resource_mut::<Collab>();
             c.server_build = Some(build.clone());
+            c.map_name = map.clone();
             if p != proto::PROTO {
                 let t = format!("У вас и у хозяина разные версии Rusty Hammer (у хозяина {build}, у вас {}). Поставьте всем одну и ту же версию.", proto::build());
                 c.note(t.clone());
@@ -668,7 +698,12 @@ fn on_msg(world: &mut World, m: ToClient) {
             {
                 let mut c = world.resource_mut::<Collab>();
                 c.me = Some(you.clone());
-                c.peers = peers.into_iter().filter(|p| p.id != you.id).map(|p| (p.id, PeerView { peer: p, look: None })).collect();
+                c.peers = peers.into_iter().filter(|p| p.id != you.id).map(|p| (p.id, PeerView { peer: p, look: None, moving: None, shown: Vec::new() })).collect();
+                for (p, ids) in &holds {
+                    if let Some(pv) = c.peers.get_mut(p) {
+                        pv.shown = ids.iter().take(SHOWN).copied().collect();
+                    }
+                }
                 c.holds = holds.into_iter().filter(|(p, _)| *p != you.id).flat_map(|(p, ids)| ids.into_iter().map(move |i| (i, p))).collect();
                 c.my_holds.clear();
                 c.line = line;
@@ -751,6 +786,9 @@ fn on_msg(world: &mut World, m: ToClient) {
                     return;
                 }
                 c.holds.retain(|_, p| *p != peer);
+                if let Some(pv) = c.peers.get_mut(&peer) {
+                    pv.shown = ids.iter().take(SHOWN).copied().collect();
+                }
                 for i in ids {
                     c.holds.insert(i, peer);
                 }
@@ -776,7 +814,7 @@ fn on_msg(world: &mut World, m: ToClient) {
         ToClient::Joined { peer } => {
             let mut c = world.resource_mut::<Collab>();
             c.note(format!("пришёл {}", peer.name));
-            c.peers.insert(peer.id, PeerView { peer, look: None });
+            c.peers.insert(peer.id, PeerView { peer, look: None, moving: None, shown: Vec::new() });
         }
         ToClient::Left { peer } => {
             let mut c = world.resource_mut::<Collab>();
@@ -788,6 +826,11 @@ fn on_msg(world: &mut World, m: ToClient) {
         ToClient::Look { peer, pos, ang } => {
             if let Some(p) = world.resource_mut::<Collab>().peers.get_mut(&peer) {
                 p.look = Some((pos, ang));
+            }
+        }
+        ToClient::Moving { peer, m } => {
+            if let Some(p) = world.resource_mut::<Collab>().peers.get_mut(&peer) {
+                p.moving = m.map(|m| (m, Instant::now()));
             }
         }
         ToClient::Lease { range } => {
@@ -1260,6 +1303,78 @@ fn watch_look(world: &mut World) {
     }
 }
 
+fn watch_moving(world: &mut World) {
+    let m = crate::ui::handles::moving(world).filter(|m| m.finite());
+    let mut c = world.resource_mut::<Collab>();
+    if c.my_holds.is_empty() && !c.moved.1 {
+        return;
+    }
+    match m {
+        Some(m) if c.moved.0.elapsed() >= MOVE_EVERY => {
+            c.moved = (Instant::now(), true);
+            c.send(&ToServer::Moving { m: Some(m) });
+        }
+        None if c.moved.1 => {
+            c.moved = (Instant::now(), false);
+            c.send(&ToServer::Moving { m: None });
+        }
+        _ => {}
+    }
+}
+
+/// The box of a thing as drawn: point things by their picking box, blocks by their bounds.
+fn thing_box(ents: Option<&editor::Ents>, brushes: Option<&crate::brushes::Brushes>, id: u64) -> Option<Transform> {
+    if let Some(pi) = ents.and_then(|e| e.pick.get(&id)) {
+        let ctr = (pi.local_min + pi.local_max) * 0.5;
+        let size = (pi.local_max - pi.local_min).max(Vec3::splat(1.0)) * 1.08;
+        let m = pi.world_from_local * Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, ctr);
+        return Some(Transform::from_matrix(m));
+    }
+    let i = brushes.and_then(|b| b.info.get(&id))?;
+    let lo = Vec3::from_array(crate::scene::to_bevy32([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32]));
+    let hi = Vec3::from_array(crate::scene::to_bevy32([i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]));
+    let (a, b) = (lo.min(hi), lo.max(hi));
+    Some(Transform::from_translation((a + b) * 0.5).with_scale((b - a).max(Vec3::splat(1.0)) + Vec3::splat(2.0)))
+}
+
+/// Where to say «занято: Имя»: the middle of what each of the others holds, shown where their drag has it.
+pub fn held_spots(world: &World) -> Vec<(Vec3, String, [u8; 3])> {
+    let c = world.resource::<Collab>();
+    if c.phase != Phase::Live || c.holds.is_empty() {
+        return Vec::new();
+    }
+    let ents = world.get_resource::<editor::Ents>();
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
+    let mut sum: BTreeMap<u32, (Vec3, Vec3)> = BTreeMap::new();
+    for (p, pv) in &c.peers {
+        for id in &pv.shown {
+            let Some(tf) = thing_box(ents, brushes, *id) else { continue };
+            let e = sum.entry(*p).or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+            let h = tf.scale * 0.5;
+            e.0 = e.0.min(tf.translation - h);
+            e.1 = e.1.max(tf.translation + h);
+        }
+    }
+    sum.into_iter()
+        .filter_map(|(p, (lo, hi))| {
+            let pv = c.peers.get(&p)?;
+            let mut at = Vec3::new((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5);
+            if let Some(g) = pv.moving.as_ref().filter(|(_, t)| t.elapsed() < MOVE_STALE).map(|(m, _)| ghost(m)) {
+                at = g.transform_point(at);
+            }
+            Some((at, pv.peer.name.clone(), pv.peer.color))
+        })
+        .collect()
+}
+
+/// How a drag moves what it holds: turned about the pivot, then shifted.
+fn ghost(m: &proto::Moving) -> Transform {
+    let pivot = Vec3::from_array(m.pivot);
+    let axis = Vec3::from_array(m.axis);
+    let turn = if axis.length_squared() > 0.25 && m.angle != 0.0 { Quat::from_axis_angle(axis.normalize(), m.angle) } else { Quat::IDENTITY };
+    Transform::from_translation(pivot + Vec3::from_array(m.t)) * Transform::from_rotation(turn) * Transform::from_translation(-pivot)
+}
+
 fn color(c: [u8; 3]) -> Color {
     Color::srgb_u8(c[0], c[1], c[2])
 }
@@ -1278,25 +1393,16 @@ fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents
             gizmos.line(at, at + d * 80.0, col);
         }
     }
-    let mut per: HashMap<u32, usize> = HashMap::new();
-    for (id, p) in &c.holds {
-        let n = per.entry(*p).or_default();
-        *n += 1;
-        if *n > 300 {
-            continue;
-        }
-        let Some(pv) = c.peers.get(p) else { continue };
+    for pv in c.peers.values() {
         let col = color(pv.peer.color);
-        if let Some(pi) = ents.as_ref().and_then(|e| e.pick.get(id)) {
-            let ctr = (pi.local_min + pi.local_max) * 0.5;
-            let size = (pi.local_max - pi.local_min).max(Vec3::splat(1.0)) * 1.08;
-            let m = pi.world_from_local * Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, ctr);
-            gizmos.cube(Transform::from_matrix(m), col);
-        } else if let Some(i) = brushes.as_ref().and_then(|b| b.info.get(id)) {
-            let lo = Vec3::from_array(crate::scene::to_bevy32([i.geo.lo[0] as f32, i.geo.lo[1] as f32, i.geo.lo[2] as f32]));
-            let hi = Vec3::from_array(crate::scene::to_bevy32([i.geo.hi[0] as f32, i.geo.hi[1] as f32, i.geo.hi[2] as f32]));
-            let (a, b) = (lo.min(hi), lo.max(hi));
-            gizmos.cube(Transform::from_translation((a + b) * 0.5).with_scale((b - a).max(Vec3::splat(1.0)) + Vec3::splat(2.0)), col);
+        // where their drag has it now: a light copy of the frame
+        let g = pv.moving.as_ref().filter(|(_, t)| t.elapsed() < MOVE_STALE).map(|(m, _)| ghost(m));
+        for id in &pv.shown {
+            let Some(tf) = thing_box(ents.as_deref(), brushes.as_deref(), *id) else { continue };
+            gizmos.cube(tf, col);
+            if let Some(g) = g {
+                gizmos.cube(g * tf, col.with_alpha(0.45));
+            }
         }
     }
 }

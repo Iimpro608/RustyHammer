@@ -102,6 +102,8 @@ def env(who):
         'WF_OWNER_EDITS': base + '/owner_edits.json', 'WF_SETTINGS': base + '/settings.json', 'WF_PREFS': base + '/prefs.json',
         'LOCALAPPDATA': base + '/lad', 'WF_DATA_DIR': base + '/data', 'WF_MAPS_DIR': W + '/maps', 'WF_BACKUP_DIR': base + '/backups',
         'PYTHONIOENCODING': 'utf-8',
+        # a room started from an editor listens on this machine only, on a port of the checks' own
+        'WF_COLLAB_BIND': '127.0.0.1', 'WF_COLLAB_PORT': str(SERVE.start + 10),
     })
     os.makedirs(base, exist_ok=True)
     return e

@@ -16,7 +16,7 @@ pub(crate) mod cutout;
 pub(crate) mod ladder;
 mod grips;
 mod guide;
-mod handles;
+pub(crate) mod handles;
 mod lift;
 pub(crate) mod more;
 mod newmap;
@@ -2114,8 +2114,13 @@ fn icon_occlusion(world: &mut World) {
     }
 }
 
-fn close_requests(mut ev: MessageReader<WindowCloseRequested>, mut ui: ResMut<UiState>, ed: Option<Res<editor::Editor>>, mut exit: MessageWriter<AppExit>) {
+fn close_requests(mut ev: MessageReader<WindowCloseRequested>, mut ui: ResMut<UiState>, ed: Option<Res<editor::Editor>>, room: Option<ResMut<crate::collab::room::Room>>, mut exit: MessageWriter<AppExit>) {
+    let mut room = room;
     for _ in ev.read() {
+        // the room this editor runs is closed (and its map saved) first
+        if room.as_mut().is_some_and(|r| r.close_requested()) {
+            continue;
+        }
         let dirty = ed.as_ref().map(|e| e.needs_save()).unwrap_or(false);
         if dirty {
             ui.confirm_exit = true;
@@ -2576,6 +2581,7 @@ fn ui_system(
                 }
             });
             theme::mark(ui.ctx(), "menu:Места", m.response.rect);
+            crate::collab::room::menu(ui);
             if simple {
                 let r = ui.selectable_label(mm.show, "Карта сверху").on_hover_text(cmds::tip(Cmd::Minimap, &settings));
                 theme::mark(ui.ctx(), "menu:Карта сверху", r.rect);

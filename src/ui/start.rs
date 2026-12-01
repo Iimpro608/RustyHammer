@@ -552,7 +552,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     // the line about a missing game takes its room from the emblem, so the buttons stay where they were
     let es = ((lw * 0.42).clamp(128.0, 236.0) - line).max(64.0);
     // on a short window the emblem gives way so the buttons end above the version line in the corner
-    let buttons = if wf { 4.0 } else { 3.0 };
+    let buttons = if wf { 5.0 } else { 4.0 };
     let below = 14.0 + 56.0 * 1.25 + 46.0 + buttons * (62.0 + 12.0) + 4.0;
     let es = es.min(full.bottom() - m * 0.55 - 8.0 - 24.0 - inner.top() - below).max(48.0);
     let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
@@ -581,6 +581,11 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
     if action_button(ui, set, r, Icon::Help, "Обучение", "Построить дом, замок или поляну по шагам", "", false, "start:lessons").clicked() && !busy {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
+    }
+    y += bh + 12.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
+    if action_button(ui, set, r, Icon::EntSpawn, "Править вместе…", "Подключиться к карте друга по адресу и коду", "", false, "start:together").clicked() && !busy {
+        crate::collab::room::open_join(ui.ctx());
     }
     y += bh + 12.0;
     if wf {

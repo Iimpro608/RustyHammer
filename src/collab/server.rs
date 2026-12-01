@@ -713,6 +713,16 @@ impl Core {
                     self.broadcast(&ToClient::Look { peer: p.id, pos, ang }, Some(id));
                 }
             }
+            (ToServer::Moving { m }, Some(p)) => {
+                let c = self.conns.get_mut(&id).unwrap();
+                if c.looks.0.elapsed() >= Duration::from_secs(1) {
+                    c.looks = (Instant::now(), 0);
+                }
+                c.looks.1 += 1;
+                if c.looks.1 <= 30 && m.is_none_or(|m| m.finite()) {
+                    self.broadcast(&ToClient::Moving { peer: p.id, m }, Some(id));
+                }
+            }
             (ToServer::Lease, Some(_)) => {
                 let session = self.conns[&id].session.clone().unwrap_or_default();
                 match self.new_lease(&session) {

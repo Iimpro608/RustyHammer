@@ -2,6 +2,7 @@
 //! it (Source files at their own game paths, pictures as new materials), the content index sees them at once,
 //! and a build packs the ones the map uses into the BSP.
 
+pub mod clip;
 pub mod import;
 pub mod library;
 pub mod pak;
@@ -191,6 +192,7 @@ enum Done {
     Exported { name: String, to: PathBuf, result: Result<u64, String> },
     Shared { name: String, to: PathBuf, result: Result<u64, String>, notes: Vec<String> },
     Received { from: PathBuf, result: Result<share::Received, String> },
+    Pasted { result: Result<PathBuf, String>, sticker: bool },
 }
 
 static PICKED_PACKS: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
@@ -802,6 +804,14 @@ fn finished(world: &mut World) {
                 });
                 shared().lib_last = Some(text);
             }
+            Done::Pasted { result, sticker } => match result {
+                Ok(p) => {
+                    shared().sticker_next = sticker;
+                    new_card(p);
+                    shared().sticker_next = false;
+                }
+                Err(e) => world.resource_mut::<Actions>().last_ui = Some(format!("Картинка из буфера не взята: {e}")),
+            },
             Done::Received { from, result } => {
                 shared().lib_busy = None;
                 let text = match result {
@@ -870,6 +880,46 @@ fn start_export(id: &str, to: PathBuf) {
         let result = library::export(&id, &to);
         send_done(Done::Exported { name: p.m.name, to, result });
     });
+}
+
+/// Ctrl+V or «Вставить из буфера»: picture files copied in Explorer open their cards at once; pixels are saved as
+/// a PNG on a worker first.
+fn paste_picture(world: &mut World, png: Option<PathBuf>, sticker: bool, or_paste: bool) -> Result<Value, String> {
+    if world.get_resource::<crate::assets::Lib>().is_none() {
+        return Err("Сначала откройте карту".into());
+    }
+    let got = match png {
+        Some(p) => Some(clip::Got::Pixels(clip::decode(&std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?)?)),
+        None => clip::take().inspect_err(|e| world.resource_mut::<Actions>().last_ui = Some(format!("Картинка из буфера не взята: {e}")))?,
+    };
+    match got {
+        Some(clip::Got::Files(files)) => {
+            shared().sticker_next = sticker;
+            let r = import(world, files);
+            shared().sticker_next = false;
+            r
+        }
+        Some(clip::Got::Pixels(img)) => {
+            let (w, h) = img.dimensions();
+            let root = library::root();
+            crate::bg::spawn(move || {
+                let result = clip::save_pixels(&img, &root);
+                send_done(Done::Pasted { result, sticker });
+            });
+            Ok(json!({"pixels": [w, h]}))
+        }
+        None if or_paste => {
+            let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(crate::scene::to_source);
+            world.resource_mut::<Actions>().push(crate::actions::Action::Paste { pos: at });
+            Ok(json!({"pasted": "things"}))
+        }
+        None => {
+            // pressed in the window: the answer goes to the status line, not only to whoever asked by the port
+            let e = "В буфере обмена нет картинки. Скопируйте её (в браузере — «Копировать изображение», в папке — сам файл) и нажмите ещё раз".to_string();
+            world.resource_mut::<Actions>().last_ui = Some(e.clone());
+            Err(e)
+        }
+    }
 }
 
 fn start_receive(p: PathBuf) {
@@ -1274,6 +1324,15 @@ pub enum AssetsReq {
         #[serde(default)]
         whole_mine: bool,
     },
+    /// The picture in the system clipboard as an own texture's card. `png` stands in for the clipboard (tests);
+    /// `sticker` makes the card a sticker's; `or_paste` falls back to pasting the editor's copied things.
+    PastePicture {
+        #[serde(default)]
+        png: Option<PathBuf>,
+        #[serde(default)]
+        sticker: bool,
+        #[serde(default)]
+        or_paste: bool,
     },
     /// What the save dialog of `share_map` answers.
     ShareResult {
@@ -1564,6 +1623,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             Ok(packs_json())
         }
+        AssetsReq::PastePicture { png, sticker, or_paste } => paste_picture(world, png, sticker, or_paste),
         AssetsReq::ShareResult { path } => {
             let whole = shared().share_whole;
             *PICKED_SHARE.lock().unwrap() = Some((whole, path));

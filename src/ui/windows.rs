@@ -129,6 +129,10 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                     s.ui_scale = zoom;
                 }
             });
+            if (zoom - 1.0).abs() > 1e-3 {
+                let r = ui.label(egui::RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0));
+                theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
+            }
             row(ui, "Значки сущностей", |ui| {
                 ui.checkbox(&mut s.markers, "показывать");
             });

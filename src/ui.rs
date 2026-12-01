@@ -588,7 +588,9 @@ pub(crate) fn cam_control(
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
     if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout) {
-        ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
+        ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
+    } else if let Some(r) = ui.extra.rpress.as_mut() {
+        r.frames += 1;
     }
     if looking {
         if let Some(r) = ui.extra.rpress.as_mut() {
@@ -602,7 +604,9 @@ pub(crate) fn cam_control(
         if let Some(r) = ui.extra.rpress.take() {
             // Judged by how far the cursor went in pixels: raw counts of a high-resolution mouse run to dozens
             // under a hand that only clicks. Raw counts only catch a long turn where the cursor stays put.
-            if r.px < 6.0 && r.raw < 400.0 && r.t.elapsed().as_millis() < 900 {
+            // A release a few frames after the press is a click however long those frames took: one slow
+            // frame must not eat the menu.
+            if r.px < 6.0 && r.raw < 400.0 && (r.t.elapsed().as_millis() < 900 || r.frames <= 4) {
                 ui.extra.ctx_req = Some(r.at);
             }
         }
@@ -2329,13 +2333,6 @@ fn ui_system(
     let mm_tex = mm.image.as_ref().map(|h| contexts.add_image(EguiTextureHandle::Weak(h.id())));
     let ctx = contexts.ctx_mut()?.clone();
     ui_st.extra.rects = theme::take_marks(&ctx);
-    // a scale set now is laid out from the next frame on; these marks are of the last one
-    let rects_zoom = ui_st.extra.rects_zoom;
-    if rects_zoom.is_none() {
-        ui_st.extra.rects.clear();
-    }
-    let rects_zoom = rects_zoom.unwrap_or(1.0);
-    ui_st.extra.rects_zoom = Some(ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0));
     if !ui_st.fonts_set {
         theme::setup(&ctx);
         ui_st.icons = icons::load(&ctx);
@@ -2956,8 +2953,7 @@ fn ui_system(
         if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
             u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
         }
-        let seg = ui.ctx().data(|d| d.get_temp::<Vec<(String, egui::Rect)>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _)| n == "seg:Мир").map(|(_, r)| *r));
-        if let Some(r) = seg {
+        if let Some(r) = theme::marked(ui.ctx(), "seg:Мир") {
             theme::mark(ui.ctx(), "tab:world", r);
         }
         world_ui.open = u.tab == Tab::World;
@@ -3521,7 +3517,7 @@ fn ui_system(
             "status_msg": actions.last_ui.clone(),
             "toast": u.toast.as_ref().map(|t| t.0.clone()),
             "kit_for": u.browser.kit_for.clone(),
-            "rects": u.extra.rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * rects_zoom, r.min.y * rects_zoom, r.max.x * rects_zoom, r.max.y * rects_zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
+            "rects": theme::marks_json(&u.extra.rects),
             "hover": titles(&u.overlay.hover),
             "hover_ids": u.overlay.hover.iter().take(12).collect::<Vec<_>>(),
             "pick": u.overlay.pick.as_ref().map(|p| serde_json::json!({"ids": p.ids, "cur": p.cur, "titles": titles(&p.ids)})),

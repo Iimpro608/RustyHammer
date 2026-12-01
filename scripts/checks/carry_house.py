@@ -184,6 +184,10 @@ def pick_house(off=(0, 0)):
     cam([-40 + off[0], -620 + off[1], F + 380], [32, 90])
     q = px((-128 + off[0], -40 + off[1], F + 70))
     ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
+    if len(info()['ids']) < 4:
+        # a busy machine can stretch the two clicks past a double click: Ctrl+click takes the house too
+        print('   the double click took', info()['ids'], '- Ctrl+click')
+        ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
     return info()
 
 

@@ -1765,7 +1765,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
             let bottom = if level_at_point(world, a).is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
             let ground = if level_at_point(world, a).is_some() { Vec::new() } else { fence_ground(world, a, b) };
-            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![], ground };
+            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![], ground, turn: false };
             plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
         "slab" => {

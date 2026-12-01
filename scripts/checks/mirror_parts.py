@@ -167,6 +167,10 @@ def pick_house():
     cam([-40, -620, F + 380], [32, 90])
     q = px((-128, -40, F + 70))
     ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
+    if len(binfo()['ids']) < 4:
+        # a busy machine can stretch the two clicks past a double click: Ctrl+click takes the house too
+        print('   the double click took', binfo()['ids'], '- Ctrl+click')
+        ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
     return binfo()
 
 
@@ -484,7 +488,7 @@ try:
     ctrl('s')
     check(wait(lambda: not ed.call(cmd='status').get('unsaved'), 30), 'Ctrl+S saves')
     text = open(path, encoding='utf-8').read()
-    check(re.search(r'o=door,192,[^ "]*,2', text) is not None, 'the file keeps the turned-round leaf in the wall\'s recipe')
+    check(re.search(r'o=door,192,[^ "|]*,2', text) is not None, 'the file keeps the turned-round leaf in the wall\'s recipe')
     ed.call(cmd='open', path=path, force=True)
     ed.wait_loaded()
     time.sleep(1)

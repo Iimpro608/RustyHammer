@@ -1,9 +1,9 @@
 //! Built parts under the ordinary brush tools. A part is rebuilt from its recipe (`rh_part`), so a
 //! change made to its brushes by hand must reach the recipe in the same step, or the next build edit
-//! puts the old part back. A whole part moved or turned about the vertical takes its recipe and its
-//! leaves along; a whole part deleted takes its leaves; any other change (part of a part, a vertex
-//! edit, a tilt or a mirror) leaves plain func_detail brushes with no recipe, which the build tool no
-//! longer touches.
+//! puts the old part back. A whole part moved, turned about the vertical or mirrored takes its recipe
+//! and its leaves along; a whole part deleted takes its leaves; any other change (part of a part, a
+//! vertex edit, a tilt) leaves plain func_detail brushes with no recipe, which the build tool no longer
+//! touches.
 
 use std::collections::{HashMap, HashSet};
 
@@ -106,6 +106,8 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             x.gates = x.gates.iter().map(|(at, w)| (clean(l - at), *w)).collect();
             x.gates.sort_by(|a, b| a.0.total_cmp(&b.0));
             x.ground = x.ground.iter().rev().map(|g| z(*g)).collect();
+            // stake i becomes stake n - 1 - i and must slant the other way: with n odd that takes a turn
+            x.turn ^= x.post_spans().len() % 2 == 1;
             Part::Fence(x)
         }
         Part::Ramp(r) => {
@@ -457,8 +459,9 @@ mod tests {
                 Part::Stair(Stair { a: [10.0, 20.0], b: [170.0, 40.0], w: 48.0, bottom: -8.0, z0: 0.0, z1: 120.0, tread: "T".into(), side: "S".into() }),
                 Part::Ramp(Ramp { a: [300.0, 10.0], b: [380.0, 90.0], w: 40.0, bottom: 0.0, z0: 0.0, z1: 48.0, top: "T".into(), side: "S".into() }),
             ],
-            vec![Part::Fence(Fence { kind: "stake".into(), a: [0.0, 300.0], b: [200.0, 300.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![(60.0, 48.0)], ground: vec![0.0, 4.0, 10.0, 18.0, 20.0, 24.0, 30.0, 36.0] })],
-            vec![Part::Fence(Fence { kind: "rail".into(), a: [0.0, 400.0], b: [150.0, 460.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![(110.0, 48.0)], ground: vec![] })],
+            vec![Part::Fence(Fence { kind: "stake".into(), a: [0.0, 300.0], b: [200.0, 300.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![(60.0, 48.0)], ground: vec![0.0, 4.0, 10.0, 18.0, 20.0, 24.0, 30.0, 36.0], turn: false })],
+            vec![Part::Fence(Fence { kind: "stake".into(), a: [0.0, 520.0], b: [190.0, 520.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![], ground: vec![], turn: false })],
+            vec![Part::Fence(Fence { kind: "rail".into(), a: [0.0, 400.0], b: [150.0, 460.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![(110.0, 48.0)], ground: vec![], turn: false })],
         ]
     }
 

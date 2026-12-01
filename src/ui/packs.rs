@@ -42,6 +42,7 @@ pub fn window(ctx: &egui::Context, actions: &mut Actions) {
         .open(&mut open)
         .collapsible(false)
         .default_size([560.0, 520.0])
+        .default_pos(theme::work_rect().left_top() + vec2(96.0, 40.0))
         .show(ctx, |ui| {
             theme::mark(ui.ctx(), "packs:window", ui.max_rect());
             ui.add(
@@ -110,7 +111,7 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
             let r = ui.checkbox(&mut on, "");
             theme::mark(ui.ctx(), format!("packs:on:{id}"), r.rect);
             if r.on_hover_text(if p.m.on { "Включён: его вещи в каталоге, сборка их видит. Снять — выключить, файлы останутся" } else { "Выключен: вещей нет в каталоге, на картах они пропадут. Поставить — включить" }).changed() {
-                push(actions, json!({"cmd": "assets", "op": "pack_on", "id": id, "on": on}));
+                push(actions, json!({"cmd": "assets", "op": "pack_on", "pack": id, "on": on}));
             }
             let editing = ui.ctx().data(|d| d.get_temp::<String>(renaming));
             match editing {
@@ -121,7 +122,7 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
                     if done {
                         ui.ctx().data_mut(|d| d.remove::<String>(renaming));
                         if text.trim() != p.m.name && !text.trim().is_empty() {
-                            push(actions, json!({"cmd": "assets", "op": "pack_rename", "id": id, "name": text.trim()}));
+                            push(actions, json!({"cmd": "assets", "op": "pack_rename", "pack": id, "name": text.trim()}));
                         }
                     } else {
                         ui.ctx().data_mut(|d| d.insert_temp(renaming, text));
@@ -138,13 +139,7 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
             }
         });
         let added = if p.m.added > 0 { format!(" · добавлен {}", crate::app::time::when(crate::app::time::from_unix(p.m.added))) } else { String::new() };
-        ui.label(theme::dim(format!(
-            "{} · {} · {} · {}",
-            crate::names::count(p.m.models, "модель", "модели", "моделей"),
-            crate::names::count(p.m.materials, "материал", "материала", "материалов"),
-            crate::names::count(p.m.sounds, "звук", "звука", "звуков"),
-            content::mb(p.m.bytes)
-        )));
+        ui.label(theme::dim(format!("{} · {}", content::pack_counts(p.m.models, p.m.materials, p.m.sounds), content::mb(p.m.bytes))));
         if !p.m.source.is_empty() {
             ui.label(theme::faint(format!("{}{added}", p.m.source)));
         }
@@ -159,20 +154,21 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
             let b = ui.add_enabled(!busy, egui::Button::new("Выгрузить набор…"));
             theme::mark(ui.ctx(), format!("packs:export:{id}"), b.rect);
             if b.on_hover_text("Один файл .zip со всем набором — отдайте его тем, кто делает карту вместе с вами; у них: «Добавить набор…»").clicked() {
-                push(actions, json!({"cmd": "assets", "op": "pack_export", "id": id}));
+                push(actions, json!({"cmd": "assets", "op": "pack_export", "pack": id}));
             }
             if btn(ui, "Папка", &format!("packs:dir:{id}")).clicked() {
-                push(actions, json!({"cmd": "assets", "op": "pack_reveal", "id": id}));
+                push(actions, json!({"cmd": "assets", "op": "pack_reveal", "pack": id}));
             }
             if asking {
                 let warn = if used > 0 {
-                    format!("Открытая карта берёт из него {} — они пропадут. Убрать?", crate::names::count(used, "вещь", "вещи", "вещей"))
+                    let gone = if used == 1 { "она пропадёт" } else { "они пропадут" };
+                    format!("Открытая карта берёт из него {} — {gone}. Убрать?", crate::names::count(used, "вещь", "вещи", "вещей"))
                 } else {
                     "Убрать набор с диска?".to_string()
                 };
                 ui.label(egui::RichText::new(warn).color(theme::WARN));
                 if btn(ui, "Да, убрать", &format!("packs:remove_yes:{id}")).clicked() {
-                    push(actions, json!({"cmd": "assets", "op": "pack_remove", "id": id, "force": true}));
+                    push(actions, json!({"cmd": "assets", "op": "pack_remove", "pack": id, "force": true}));
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
                 if btn(ui, "Отмена", &format!("packs:remove_no:{id}")).clicked() {
@@ -197,7 +193,7 @@ pub fn needs_block(ui: &mut egui::Ui, actions: &mut Actions, needs: &[library::N
                     Some(id) => {
                         ui.label(egui::RichText::new(format!("Набор «{}» выключен — {} на карте не видно", n.name, crate::names::count(n.things, "вещи", "вещей", "вещей"))).color(theme::WARN));
                         if btn(ui, "Включить", &format!("{at}:need_on:{id}")).clicked() {
-                            push(actions, json!({"cmd": "assets", "op": "pack_on", "id": id, "on": true}));
+                            push(actions, json!({"cmd": "assets", "op": "pack_on", "pack": id, "on": true}));
                         }
                         shown.push(id.clone());
                     }
@@ -216,7 +212,7 @@ pub fn needs_block(ui: &mut egui::Ui, actions: &mut Actions, needs: &[library::N
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(format!("Набор «{name}» выключен — {} на карте без файла", crate::names::count(ids.len(), "вещь", "вещи", "вещей"))).color(theme::WARN));
                 if btn(ui, "Включить набор", &format!("{at}:off_on:{id}")).clicked() {
-                    push(actions, json!({"cmd": "assets", "op": "pack_on", "id": id, "on": true}));
+                    push(actions, json!({"cmd": "assets", "op": "pack_on", "pack": id, "on": true}));
                 }
             });
         }

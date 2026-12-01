@@ -96,8 +96,22 @@ pub fn root() -> PathBuf {
 
 /// The folder the owner picked (empty — the default); read once from the settings at start.
 pub fn choose_root(p: Option<PathBuf>) {
-    *CHOSEN.write().unwrap() = p.filter(|p| !p.as_os_str().is_empty());
+    *CHOSEN.write().unwrap() = p.filter(|p| !p.as_os_str().is_empty() && root_refused(p).is_none());
     reload();
+}
+
+/// The name of the enabled pack a game path is read from, for the card of the selected thing.
+pub fn holder(rel: &str) -> Option<String> {
+    ensure_loaded();
+    let rel = normalize(rel);
+    CACHE.read().unwrap().packs.iter().filter(|p| p.m.on).find(|p| p.dir.join(&rel).is_file()).map(|p| p.m.name.clone())
+}
+
+/// Why a folder cannot hold the library: inside the game or Steam the game would load the packs on its own and an
+/// update could wipe them.
+pub fn root_refused(p: &Path) -> Option<String> {
+    let inside = p.ancestors().any(|a| a.join("gameinfo.txt").is_file() || a.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("steamapps")));
+    inside.then(|| format!("{} — это папка игры или Steam; наборы держите вне её, например в Документах", p.display()))
 }
 
 /// Reads the packs from disk again.
@@ -555,10 +569,12 @@ struct ZipEntry {
     csize: u64,
     size: u64,
     local: u64,
+    crc: u32,
 }
 
 struct Zip {
     f: std::fs::File,
+    len: u64,
     entries: Vec<ZipEntry>,
 }
 
@@ -584,6 +600,9 @@ impl Zip {
         if cd_off == 0xffff_ffff || n == 0xffff {
             return Err("архив больше 4 ГБ — такие не читаю, распакуйте его и добавьте папку".into());
         }
+        if cd_off + cd_len > len {
+            return Err("архив обрывается".into());
+        }
         let mut cd = vec![0; cd_len as usize];
         f.seek(SeekFrom::Start(cd_off)).map_err(|e| e.to_string())?;
         f.read_exact(&mut cd).map_err(|_| "архив обрывается".to_string())?;
@@ -595,17 +614,25 @@ impl Zip {
             }
             let flags = u16_at(&cd, k + 8);
             let method = u16_at(&cd, k + 10);
+            let crc = u32_at(&cd, k + 16);
             let csize = u32_at(&cd, k + 20) as u64;
             let size = u32_at(&cd, k + 24) as u64;
             let (nl, xl, cl) = (u16_at(&cd, k + 28) as usize, u16_at(&cd, k + 30) as usize, u16_at(&cd, k + 32) as usize);
             let local = u32_at(&cd, k + 42) as u64;
+            // all-ones sizes mean the real ones are in a zip64 record, which is not read
+            if csize == 0xffff_ffff || size == 0xffff_ffff || local == 0xffff_ffff {
+                return Err("архив больше 4 ГБ — такие не читаю, распакуйте его и добавьте папку".into());
+            }
+            if local + 30 + csize > len {
+                return Err("оглавление архива испорчено".into());
+            }
             let raw = cd.get(k + 46..k + 46 + nl).ok_or("оглавление архива испорчено")?;
             // names are UTF-8 when the archiver says so, else the old DOS code page: Latin is the same in both
             let name = if flags & 0x0800 != 0 { String::from_utf8_lossy(raw).into_owned() } else { raw.iter().map(|&c| c as char).collect() };
-            entries.push(ZipEntry { name: name.replace('\\', "/"), method, csize, size, local });
+            entries.push(ZipEntry { name: name.replace('\\', "/"), method, csize, size, local, crc });
             k += 46 + nl + xl + cl;
         }
-        Ok(Zip { f, entries })
+        Ok(Zip { f, len, entries })
     }
 
     fn read(&mut self, e: &ZipEntry) -> Result<Vec<u8>, String> {
@@ -616,19 +643,23 @@ impl Zip {
             return Err(format!("{}: файл в архиве испорчен", e.name));
         }
         let skip = u16_at(&h, 26) as u64 + u16_at(&h, 28) as u64;
+        if e.local + 30 + skip + e.csize > self.len {
+            return Err("архив обрывается".into());
+        }
         self.f.seek(SeekFrom::Current(skip as i64)).map_err(|x| x.to_string())?;
         let mut c = vec![0; e.csize as usize];
         self.f.read_exact(&mut c).map_err(|_| "архив обрывается".to_string())?;
         let out = match e.method {
             0 => c,
             8 => {
-                let mut out = Vec::with_capacity(e.size as usize);
-                flate2::read::DeflateDecoder::new(&c[..]).read_to_end(&mut out).map_err(|x| format!("{}: {x}", e.name))?;
+                // never more than the table says: a damaged or hostile entry cannot swell without end
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(&c[..]).take(e.size + 1).read_to_end(&mut out).map_err(|x| format!("{}: {x}", e.name))?;
                 out
             }
             m => return Err(format!("{}: сжатие {m} не поддерживается — пересохраните архив обычным zip", e.name)),
         };
-        if out.len() as u64 != e.size {
+        if out.len() as u64 != e.size || crc32fast::hash(&out) != e.crc {
             return Err(format!("{}: файл в архиве испорчен", e.name));
         }
         Ok(out)
@@ -722,8 +753,11 @@ fn write_zip(dest: &Path, manifest: &[u8], files: &[(String, PathBuf)]) -> Resul
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let _ = std::fs::remove_file(dest);
-    std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    // rename replaces an older file in one step, so a failure leaves the old export whole
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", dest.display())
+    })?;
     Ok(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0))
 }
 
@@ -840,6 +874,35 @@ mod tests {
         assert_eq!(r.read(&e).unwrap(), std::fs::read(&a).unwrap());
         let e = r.entries[2].clone();
         assert_eq!(r.read(&e).unwrap(), noise);
+        drop(r);
+        // one byte of the stored noise changed: it no longer decodes to the same bytes
+        let mut bytes = std::fs::read(&z).unwrap();
+        let at = e.local as usize + 30 + "sound/x/b.wav".len() + 40;
+        bytes[at] ^= 0x55;
+        let bad = d.join("bad.zip");
+        std::fs::write(&bad, &bytes).unwrap();
+        let mut r = Zip::open(&bad).unwrap();
+        let e = r.entries[2].clone();
+        assert!(r.read(&e).is_err());
+        // an entry that claims to run past the end of the file
+        let short = d.join("short.zip");
+        let cut = bytes.len() - 22;
+        let mut s = bytes.clone();
+        let cd_off = u32_at(&s, cut + 16) as usize;
+        s[cd_off + 20..cd_off + 24].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
+        std::fs::write(&short, &s).unwrap();
+        assert!(Zip::open(&short).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn library_not_in_game_folders() {
+        let d = tmp("root");
+        let game = d.join("steamapps").join("common").join("GarrysMod").join("garrysmod");
+        std::fs::create_dir_all(&game).unwrap();
+        assert!(root_refused(&game.join("packs")).is_some());
+        let docs = d.join("Documents").join("RustyHammer").join("packs");
+        assert!(root_refused(&docs).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

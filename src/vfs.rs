@@ -386,6 +386,14 @@ impl Vfs {
     }
 
     /// Model files of the library's packs, with the pack's folder name and name.
+    /// Game paths of every file in the enabled library packs.
+    pub fn library_files(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.library.read().unwrap().iter().flat_map(|p| p.files.keys().cloned()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     pub fn library_models(&self) -> Vec<(String, String, String)> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -533,13 +541,14 @@ impl Vfs {
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
             return Some(Origin::Own { from: "проект".into(), bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) });
         }
-        // an addon here may shadow a game file; the player still has the game's own
-        if self.vpks.iter().any(|v| v.contains(&key)) {
-            return Some(Origin::Base);
-        }
+        // a library file is what the editor reads and the build packs, even over a game file of the same path
         if let Some((_, title)) = self.library_pack(&key) {
             let bytes = self.lib_file(&key).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
             return Some(Origin::Own { from: format!("набор «{title}»"), bytes });
+        }
+        // an addon here may shadow a game file; the player still has the game's own
+        if self.vpks.iter().any(|v| v.contains(&key)) {
+            return Some(Origin::Base);
         }
         Some(match self.map.get(&key)? {
             Src::Vpk(_) => Origin::Base,

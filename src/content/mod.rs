@@ -502,6 +502,12 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
     for (s, ids) in &r.sounds {
         note(&format!("sound/{s}"), ids);
     }
+    // a model's material or an included material may come from another pack: that pack is needed too
+    for rel in &pack {
+        if let Some((id, name)) = vfs.library_pack(rel) {
+            by_pack.entry(id).or_insert_with(|| (name, BTreeSet::new()));
+        }
+    }
     u.packs = by_pack.into_iter().map(|(id, (name, ids))| (id, name, ids.into_iter().collect())).collect();
     let mut off: BTreeMap<String, (String, Vec<u64>)> = BTreeMap::new();
     for m in &u.missing {
@@ -743,12 +749,7 @@ fn finished(world: &mut World) {
                     Ok(a) => {
                         crate::wlog!("наборы: {} добавлен из {} ({} моделей, {} материалов, {} звуков)", a.pack.m.name, from.display(), a.pack.m.models, a.pack.m.materials, a.pack.m.sounds);
                         remount(world);
-                        let n = format!(
-                            "{}, {}, {}",
-                            crate::names::count(a.pack.m.models, "модель", "модели", "моделей"),
-                            crate::names::count(a.pack.m.materials, "материал", "материала", "материалов"),
-                            crate::names::count(a.pack.m.sounds, "звук", "звука", "звуков")
-                        );
+                        let n = pack_counts(a.pack.m.models, a.pack.m.materials, a.pack.m.sounds);
                         Ok(if a.replaced { format!("Набор «{}» обновлён: {n}", a.pack.m.name) } else { format!("Набор «{}» добавлен: {n}", a.pack.m.name) })
                     }
                     Err(e) => {
@@ -787,6 +788,16 @@ pub fn needs_line(needs: &[library::Need]) -> String {
     }
 }
 
+/// «1 модель, 3 материала» — only what the pack has.
+pub fn pack_counts(models: usize, materials: usize, sounds: usize) -> String {
+    let parts: Vec<String> = [(models, ["модель", "модели", "моделей"]), (materials, ["материал", "материала", "материалов"]), (sounds, ["звук", "звука", "звуков"])]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| crate::names::count(n, w[0], w[1], w[2]))
+        .collect();
+    if parts.is_empty() { "ни моделей, ни материалов, ни звуков".into() } else { parts.join(", ") }
+}
+
 /// Adds packs one after another on a worker thread.
 pub fn start_add(paths: Vec<PathBuf>) {
     let first = paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -821,10 +832,12 @@ pub fn after_save(world: &mut World, map: &Path) {
         .iter()
         .filter_map(|(id, name, ids)| packs.iter().find(|p| &p.id == id).map(|p| library::Used { uid: p.m.uid.clone(), name: name.clone(), things: ids.len() }))
         .collect();
-    // a pack this computer lacks or has switched off cannot be seen in use here: the note keeps it for the others
+    // a pack this computer lacks or has switched off cannot be seen in use here, nor one whose new version lost
+    // files the map takes: while the map misses something, the note keeps what it had for the others
+    let missing = !shared().usage.missing.is_empty();
     for old in library::read_sidecar(map) {
         let here = packs.iter().any(|p| p.m.uid == old.uid && p.m.on);
-        if !here && !used.iter().any(|u| u.uid == old.uid) {
+        if (!here || missing) && !used.iter().any(|u| u.uid == old.uid) {
             used.push(old);
         }
     }
@@ -1045,22 +1058,33 @@ pub enum AssetsReq {
         #[serde(default)]
         folder: bool,
     },
-    PackOn { id: String, on: bool },
-    PackRename { id: String, name: String },
+    /// Packs are named by `pack`: `id` is the control port's own field.
+    PackOn {
+        #[serde(rename = "pack")]
+        id: String,
+        on: bool,
+    },
+    PackRename {
+        #[serde(rename = "pack")]
+        id: String,
+        name: String,
+    },
     /// Takes a pack out of the library; one the open map uses needs `force`.
     PackRemove {
+        #[serde(rename = "pack")]
         id: String,
         #[serde(default)]
         force: bool,
     },
     /// One file with the pack for a teammate; without `path` the save dialog asks where.
     PackExport {
+        #[serde(rename = "pack")]
         id: String,
         #[serde(default)]
         path: Option<PathBuf>,
     },
     PackReveal {
-        #[serde(default)]
+        #[serde(default, rename = "pack")]
         id: Option<String>,
     },
     /// Another library folder; none — back to the usual one.
@@ -1289,7 +1313,11 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
         }
         AssetsReq::PackRemove { id, force } => {
             refresh_usage(world, true);
-            let things = shared().usage.packs.iter().find(|(p, _, _)| *p == id).map(|(_, _, ids)| ids.len()).unwrap_or(0);
+            // a switched-off pack's things are counted among the missing ones, not the used
+            let things = {
+                let s = shared();
+                s.usage.packs.iter().chain(s.usage.off.iter()).filter(|(p, _, _)| *p == id).map(|(_, _, ids)| ids.len()).sum::<usize>()
+            };
             if things > 0 && !force {
                 return Err(format!("Этот набор использует {} на открытой карте — без него они пропадут из игры", crate::names::count(things, "вещь", "вещи", "вещей")));
             }
@@ -1325,6 +1353,9 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
         }
         AssetsReq::PackRoot { path } => {
             if let Some(p) = &path {
+                if let Some(why) = library::root_refused(p) {
+                    return Err(why);
+                }
                 std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
             }
             if let Some(mut s) = world.get_resource_mut::<crate::settings::Settings>() {

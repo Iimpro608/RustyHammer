@@ -3,7 +3,7 @@ steps while it stays over the same ground point; let go, the ghost follows the c
 the barrel exactly that much above the ground. Ctrl frees the step; the next barrel keeps the height and the chip
 says so; a short tap of Alt and «На землю» on the chip put the next one back on the ground; the Alt hold itself is
 no undo step. The same for a light and for a block (its bottom that much over the floor). Saved, closed and opened
-again, the heights are in the file. Usage: assets_lift.py [scale]"""
+again, the heights are in the file; a height set and then another map opened is gone there. Usage: assets_lift.py [scale]"""
 import os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -220,6 +220,35 @@ try:
     check(any(abs(z - light_z) < 0.01 for z in lz), f'and the lifted light its height ({lz} vs {light_z})')
     ed.settle(6)
     ed.shot('6_reopened')
+
+    # 9. heights belong to their map: another map opened starts on the ground
+    ed.call(cmd='view', grid=GRID, snap=True)
+    ed.call(cmd='camera', pos=[256, 20, 300], ang=[42, 90])
+    # «Блок»: it needs no model, so the fresh map's catalogue does not matter
+    ed.call(cmd='tool', name='block')
+    ed.settle(8)
+    lf, _, _ = hold_lift(ed, pts[1], 60)
+    let_go(ed)
+    check((lf.get('by') or 0) > 0 and 'lift:chip' in (ui(ed).get('rects') or {}), f'a height is set before the other map opens ({lf.get("by")})')
+    other = make_map('rhlift2', roof=False)
+    ed.call(cmd='open', path=other, force=True)
+    t0 = time.time()
+    while time.time() - t0 < 60 and not str(ed.call(cmd='status').get('map', '')).replace('\\', '/').endswith('rhlift2.vmf'):
+        time.sleep(0.5)
+    ed.wait_loaded()
+    ed.call(cmd='view', grid=GRID, snap=True)
+    ed.call(cmd='camera', pos=[256, 20, 300], ang=[42, 90])
+    ed.call(cmd='tool', name='block')
+    ed.settle(8)
+    lf = lift(ed)
+    check(lf.get('by') == 0 and not any(lf.get('all', {}).values()), f'on the other map every height is back to the ground ({lf})')
+    check('lift:chip' not in (ui(ed).get('rects') or {}), 'and the height chip is gone')
+    a, b = pts[1], [pts[1][0] + 120, pts[1][1] - 40]
+    ed.inp({'move': a}, {'wait': 3}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': b, 'frames': 10}}, {'wait': 4}, frames=3)
+    box = (ui(ed).get('block') or {}).get('box')
+    ed.shot('7_other_map')
+    ed.inp({'key': 'Escape'}, {'release': 'left'}, {'wait': 3}, frames=6)
+    check(box and abs(box[0][2]) < 0.01, f'a block drawn there sits on the floor: {box}')
 finally:
     ed.stop()
 finish()

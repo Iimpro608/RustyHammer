@@ -51,7 +51,7 @@ pub static ENTRIES: &[Entry] = &[
         "tool.place",
         "Поставить на карту вещь из каталога: бочку, дерево, дом, забор — сколько угодно раз подряд.",
         &["Найдите вещь в каталоге справа и щёлкните её.", "Наведите мышь на землю — призрак покажет, где она встанет.", "Щёлкните — вещь поставлена; щёлкайте дальше, чтобы ставить ещё.", "Нужно повыше — зажмите Alt и ведите мышь вверх; отпустите Alt и щёлкните."],
-        &["колесо или Z / X — повернуть", "R — на 90°, Shift+R — на 45°", "Alt + мышь вверх-вниз — высота, короткое нажатие Alt — снова на землю", "Ctrl — без привязки", "Esc — хватит"],
+        &["колесо или Z / X — повернуть", "R — на 90°, Shift+R — на 45°", "Alt + мышь вверх-вниз — высота, короткое нажатие Alt — снова на землю", "Ctrl — деталь набора не прилипает к соседним", "Esc — хватит"],
     ),
     e(
         "tool.scatter",
@@ -79,7 +79,7 @@ pub static ENTRIES: &[Entry] = &[
     ),
     e(
         "tool.figure",
-        "Поставить фигуру игрока ростом 72 единицы, чтобы прикинуть размер двери, стола или забора.",
+        "Поставить фигуру игрока ростом 1,4 м, чтобы прикинуть размер двери, стола или забора.",
         &["Щёлкните по земле — встанет фигура.", "«Убрать все фигуры» — в карточке."],
         &["в карту не пишется, только для глаза"],
     ),
@@ -92,7 +92,7 @@ pub static ENTRIES: &[Entry] = &[
     e(
         "build.wall",
         "Стена или цепочка стен, которые сами сходятся в углах.",
-        &["Тяните по земле — одна стена.", "Или щёлкайте точки углов — получится цепочка стен.", "Двойной щелчок или Enter — закончить цепочку."],
+        &["Тяните по земле — одна стена.", "Или щёлкайте точки углов — получится цепочка стен.", "Закончить — двойной щелчок, Enter или щелчок по первому углу: стены замкнутся."],
         &["Enter — закончить", "щелчок правой кнопкой — бросить цепочку", "Ctrl — без привязки", "Esc — шаг назад, потом выйти"],
     ),
     e(
@@ -281,12 +281,18 @@ fn stems(q: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether the item answers every word of the query.
-pub fn matches(it: &Item, q: &str) -> bool {
-    let words = stems(q);
-    if words.is_empty() {
-        return true;
-    }
+/// Whether the item's searchable text answers every word of the query.
+fn hits(text: &str, words: &[String]) -> bool {
+    words.iter().all(|w| text.contains(w.as_str()))
+}
+
+#[cfg(test)]
+fn matches(it: &Item, q: &str) -> bool {
+    hits(&search_text(it), &stems(q))
+}
+
+/// Everything the search looks through for one item, lower-cased.
+fn search_text(it: &Item) -> String {
     let mut text = format!("{} {} {}", it.label, it.group.map_or("", |g| g.label()), cmds::def(it.cmd).words);
     if let Some(d) = toolgroups::def(it.id) {
         text.push(' ');
@@ -300,8 +306,7 @@ pub fn matches(it: &Item, q: &str) -> bool {
             text.push_str(s);
         }
     }
-    let text = text.to_lowercase();
-    words.iter().all(|w| text.contains(w.as_str()))
+    text.to_lowercase()
 }
 
 #[derive(Default)]
@@ -311,6 +316,25 @@ pub struct GuideUi {
     pub keys: bool,
     focus: bool,
     was_open: bool,
+    /// Every item with its searchable text, made once.
+    texts: Vec<(Item, String)>,
+    /// The items the query finds, and the query they were found for.
+    found: Vec<Item>,
+    found_for: Option<String>,
+}
+
+impl GuideUi {
+    fn found(&mut self) -> &[Item] {
+        if self.texts.is_empty() {
+            self.texts = items().into_iter().map(|it| (it, search_text(&it))).collect();
+        }
+        if self.found_for.as_deref() != Some(self.query.as_str()) {
+            let words = stems(&self.query);
+            self.found = self.texts.iter().filter(|(_, t)| hits(t, &words)).map(|(it, _)| *it).collect();
+            self.found_for = Some(self.query.clone());
+        }
+        &self.found
+    }
 }
 
 /// The window, on the start screen as well as over a map.
@@ -319,7 +343,7 @@ pub fn system(
     mut contexts: EguiContexts,
     mut u: ResMut<UiState>,
     mut g: Local<GuideUi>,
-    settings: Res<Settings>,
+    mut settings: ResMut<Settings>,
     session: Res<crate::app::Session>,
     loaded: Res<crate::Loaded>,
     ed: Option<Res<crate::editor::Editor>>,
@@ -343,7 +367,12 @@ pub fn system(
         g.focus = true;
     }
     let ready = !session.start && loaded.done && ed.is_some();
-    let shown = window(&ctx, u, &mut g, &settings, ready, ed.as_deref(), ents.as_deref());
+    let (shown, took) = window(&ctx, u, &mut g, &settings, ready, ed.as_deref(), ents.as_deref());
+    // «Простой» has no tile for this tool: it would be in hand with no button showing it
+    if let Some(it) = took.filter(|it| settings.simple && !toolgroups::in_simple(it.id)) {
+        settings.simple = false;
+        actions.last_ui = Some(format!("«{}» есть только в полном виде — включён «Полный»", it.label));
+    }
     if actions.ui_report.is_object() {
         actions.ui_report["guide"] = serde_json::json!({"query": g.query, "keys": g.keys, "shown": shown, "ready": ready});
         actions.ui_report["help"] = serde_json::json!(u.help);
@@ -351,8 +380,8 @@ pub fn system(
     Ok(())
 }
 
-/// Draws «Справочник»; returns the ids of the tools listed.
-fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, ready: bool, ed: Option<&crate::editor::Editor>, ents: Option<&crate::editor::Ents>) -> Vec<&'static str> {
+/// Draws «Справочник»; returns the ids of the tools listed and the one «Показать» took.
+fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, ready: bool, ed: Option<&crate::editor::Editor>, ents: Option<&crate::editor::Ents>) -> (Vec<&'static str>, Option<Item>) {
     let work = if ready { theme::work_rect() } else { ctx.content_rect() };
     let w = (work.width() - 40.0).clamp(320.0, 760.0);
     let h = (work.height() - 40.0).max(240.0);
@@ -397,7 +426,7 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
                 windows::keys_and_icons(ui, &u.icons, ed, ents, s, room - 30.0);
                 return;
             }
-            let all: Vec<Item> = items().into_iter().filter(|it| matches(it, &g.query)).collect();
+            let all: Vec<Item> = g.found().to_vec();
             if all.is_empty() {
                 ui.label(theme::dim("Ничего не нашлось. Попробуйте другое слово: «дом», «дерево», «вода», «свет»."));
                 return;
@@ -434,7 +463,7 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
     if !open || lessons {
         u.help = false;
     }
-    listed
+    (listed, take)
 }
 
 fn group_head(ui: &mut egui::Ui, u: &UiState, g: Option<Group>) {
@@ -528,5 +557,23 @@ mod tests {
         assert!(find("озеро").contains(&"water.create"));
         assert!(find("крыша").contains(&"build.roof"));
         assert!(find("ыыыы").is_empty());
+    }
+
+    #[test]
+    fn simple_layout_tiles() {
+        assert!(toolgroups::in_simple("tool.place"));
+        assert!(toolgroups::in_simple(SELECT));
+        assert!(!toolgroups::in_simple("tool.block"));
+        // the sixth simple tool of «Вещи» goes behind «…» as well
+        assert!(!toolgroups::in_simple("tool.measure"));
+    }
+
+    #[test]
+    fn search_finds_from_the_cache() {
+        let mut g = GuideUi { query: "крышу".into(), ..Default::default() };
+        let ids: Vec<&str> = g.found().iter().map(|it| it.id).collect();
+        assert!(ids.contains(&"build.roof"), "{ids:?}");
+        g.query.clear();
+        assert_eq!(g.found().len(), items().len());
     }
 }

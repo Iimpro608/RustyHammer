@@ -75,9 +75,18 @@ pub struct Lift {
     pub hold: Option<Hold>,
     /// The ground point and the lifted one this frame, for the line between them.
     pub line: Option<(Vec3, Vec3)>,
+    /// The map the heights were set on (`Loaded::at`).
+    map: Option<Instant>,
 }
 
 impl Lift {
+    /// Heights belong to one map: another one opened or made starts everything on the ground.
+    pub fn follow_map(&mut self, at: Option<Instant>) {
+        if self.map != at {
+            *self = Lift { map: at, ..Default::default() };
+        }
+    }
+
     pub fn by(&self, w: Which) -> f32 {
         self.by[w.idx()]
     }
@@ -116,8 +125,16 @@ fn unit_at(world: &mut World, at: Vec3) -> f32 {
     let Ok((cam, gt)) = q.single(world) else { return 1.0 };
     let side = gt.right().as_vec3();
     let (Ok(a), Ok(up), Ok(across)) = (cam.world_to_viewport(gt, at), cam.world_to_viewport(gt, at + Vec3::Y * 64.0), cam.world_to_viewport(gt, at + side * 64.0)) else { return 1.0 };
-    let (dv, dh) = ((up - a).length(), (across - a).length());
-    64.0 / if dv > 0.35 * dh { dv } else { dh }.max(1e-3)
+    64.0 / screen_len((up - a).length(), (across - a).length())
+}
+
+/// Window points that 64 units of height take, from how long 64 units look upright (`dv`) and across (`dh`).
+/// The vertical fades in between a quarter and 0.45 of the across length, so tilting the camera never
+/// makes the same mouse move suddenly lift several times more.
+fn screen_len(dv: f32, dh: f32) -> f32 {
+    let t = ((dv / dh.max(1e-3) - 0.25) / 0.2).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    (dh + (dv - dh) * t).max(1e-3)
 }
 
 /// One frame of a placing tool: starts, follows and ends the Alt hold. Returns the ground hit the tool should
@@ -158,6 +175,7 @@ pub fn frame(world: &mut World, which: Which, hit: Option<(Vec3, Vec3)>, over_ui
     } else if alt && !over_ui {
         if let (Some(h), Some(p)) = (hit, pointer) {
             let base = lift.by[which.idx()];
+            // taken once: the camera may move during the hold, the feel of the mouse should not
             let unit = unit_at(world, h.0 + Vec3::Y * base);
             lift.hold = Some(Hold { which, hit: h, px0: p, base, unit, at: Instant::now(), moved: false, used: false, block: None });
         }
@@ -268,5 +286,34 @@ mod tests {
     fn height_words() {
         assert_eq!(words(48.0), "+48 (0,9 м)");
         assert!(words(-16.0).starts_with("-16 ("), "{}", words(-16.0));
+    }
+
+    #[test]
+    fn mouse_scale_has_no_jump() {
+        let dh = 100.0;
+        let mut prev = screen_len(0.0, dh);
+        for i in 1..=2000 {
+            let dv = i as f32 * 0.1;
+            let now = screen_len(dv, dh);
+            // a hard switch at 0.35 would jump by 65 here
+            assert!((now - prev).abs() < 1.0, "jump at dv {dv}: {prev} -> {now}");
+            prev = now;
+        }
+        // looking down the ground scale counts, side-on the upright one
+        assert_eq!(screen_len(5.0, dh), dh);
+        assert_eq!(screen_len(80.0, dh), 80.0);
+    }
+
+    #[test]
+    fn heights_stay_with_their_map() {
+        let a = Instant::now();
+        let mut l = Lift::default();
+        l.follow_map(Some(a));
+        l.by = [48.0, 16.0, 64.0];
+        l.follow_map(Some(a));
+        assert_eq!(l.by(Which::Place), 48.0);
+        l.follow_map(Some(a + Duration::from_secs(1)));
+        assert_eq!(l.by, [0.0; 3]);
+        assert!(!l.holding());
     }
 }

@@ -170,7 +170,7 @@ pub fn scatter(world: &mut World, a: ScatterArgs) -> ActionResult {
             let turn = angles_to_quat(0.0, yaw, 0.0);
             let rot = if a.tilt { Quat::from_rotation_arc(Vec3::Y, n) * turn } else { turn };
             let up = rot * Vec3::Y;
-            let origin = p + up * (-info.min.y * s);
+            let origin = p + up * (info.rest_lift - info.min.y * s);
             let ang = quat_to_angles(rot);
             let mut e = editor::new_prop(cls, m, to_source(origin), [r2(ang[0]), r2(ang[1]), r2(ang[2])], 0);
             if (s - 1.0).abs() > 1e-3 {
@@ -276,7 +276,7 @@ pub fn align_to_ground(world: &mut World, ids: &[u64]) -> ActionResult {
         let a = e.vec3("angles").unwrap_or([0.0; 3]);
         let rot = Quat::from_rotation_arc(Vec3::Y, n) * angles_to_quat(0.0, a[1], 0.0);
         let up = rot * Vec3::Y;
-        let origin = ground + up * (-p.local_min.y * tf.scale.x);
+        let origin = ground + up * (crate::ground::lift_of(world, *id) - p.local_min.y * tf.scale.x);
         let mut e2 = e.clone();
         let ang = quat_to_angles(rot);
         e2.set("origin", fmt_vec3(to_source(origin)));

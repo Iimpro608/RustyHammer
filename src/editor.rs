@@ -937,7 +937,7 @@ pub fn ground_origin(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Vec3
     let p = world.resource::<Ents>().pick.get(&id)?.clone();
     let g = crate::ground::under(world, id, skip)?;
     let origin = p.world_from_local.transform_point3(Vec3::ZERO);
-    Some(origin + Vec3::Y * (g.y - p.lo.y))
+    Some(origin + Vec3::Y * (g.y + crate::ground::lift_of(world, id) - p.lo.y))
 }
 
 pub fn snap_value(v: f32, step: f32) -> f32 {

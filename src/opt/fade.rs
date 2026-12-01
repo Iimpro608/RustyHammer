@@ -80,6 +80,28 @@ fn default_metres(sizes: &[f32]) -> u32 {
     ((end * M).round() as u32).clamp(MIN_M, MAX_M)
 }
 
+/// The distance «Все мелкие без дальности» gives this prop, if it takes one.
+fn small_end(e: &crate::doc::Ent, f: &Facts) -> Option<f32> {
+    // a named or parented prop may be a moving part the map's logic drives
+    let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
+    let had = e.get("fademaxdist").and_then(|v| v.trim().parse::<f32>().ok()).is_some_and(|v| v > 0.0);
+    if had || !f.ok || busy("targetname") || busy("parentname") {
+        return None;
+    }
+    props::fade_for(f.size * editor::ent_scale(e)).map(|(_, b)| b as f32)
+}
+
+/// How many props «Все мелкие без дальности» would take.
+pub fn small_count(doc: &crate::doc::Doc, facts: &HashMap<String, Facts>) -> usize {
+    doc.points()
+        .filter(|(_, e)| is_prop(e.class()))
+        .filter(|(_, e)| {
+            let Some(m) = e.get("model").filter(|m| m.ends_with(".mdl")).map(key) else { return false };
+            small_end(e, &facts.get(&m).copied().unwrap_or_default()).is_some()
+        })
+        .count()
+}
+
 fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
     let facts: HashMap<String, Facts> = props::facts(world);
     let sel: Vec<u64> = world.get_resource::<crate::editor::Selection>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
@@ -103,17 +125,10 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
         let size = f.size * editor::ent_scale(e);
         let had = e.get("fademaxdist").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
         let end = match pick {
-            Pick::Small => {
-                // a named or parented prop may be a moving part the map's logic drives
-                let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
-                if had.is_some() || !f.ok || busy("targetname") || busy("parentname") {
-                    continue;
-                }
-                match props::fade_for(size) {
-                    Some((_, b)) => b as f32,
-                    None => continue,
-                }
-            }
+            Pick::Small => match small_end(e, &f) {
+                Some(b) => b,
+                None => continue,
+            },
             _ => 0.0,
         };
         let o = e.vec3("origin").unwrap_or([0.0; 3]);

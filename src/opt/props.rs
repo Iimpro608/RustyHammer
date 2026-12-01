@@ -163,7 +163,7 @@ fn still(e: &Ent, class: &str, f: &Facts) -> bool {
     }
     let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
     let off = |k: &str, def: &str| e.get(k).is_some_and(|v| v.trim() != def);
-    !(busy("targetname") || busy("parentname") || busy("DefaultAnim") || off("RandomAnimation", "0") || off("rendermode", "0") || off("renderfx", "0")
+    !(busy("targetname") || busy("parentname") || busy("DefaultAnim") || off("health", "0") || off("RandomAnimation", "0") || off("rendermode", "0") || off("renderfx", "0")
         || off("renderamt", "255") || off("rendercolor", "255 255 255") || off("modelscale", "1") || off("StartDisabled", "0") || off("spawnflags", "0"))
 }
 

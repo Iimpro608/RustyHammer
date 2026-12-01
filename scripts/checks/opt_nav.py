@@ -78,6 +78,9 @@ try:
     type_path(e, missing)
     n = nav(e)
     check(n['exe'].replace('\\', '/') == missing and not n['exe_found'], f'the typed path is the setting: {n["exe"]}')
+    sf = e.call(cmd='settings')['file']
+    saved = json.load(open(sf, encoding='utf-8')).get('navgen_exe', '')
+    check(saved.replace('\\', '/') == missing, f'and it is saved in the settings file: {saved}')
     reach(e, 'opt:nav:build', frames=8)
     n = nav(e)
     err = (n.get('result') or {}).get('error', '')
@@ -105,7 +108,7 @@ try:
     print('  progress lines:', list(lines)[:6])
     res = n.get('result') or {}
     print('  result:', json.dumps(res, ensure_ascii=False))
-    check('error' not in res and res.get('areas', 0) > 0, f'NavGen finished in {res.get("sec", 0):.0f} s: {res.get("areas")} areas, {res.get("links")} links')
+    check('error' not in res and res.get('areas', 0) > 0 and res.get('links', 0) > 0, f'NavGen finished in {res.get("sec", 0):.0f} s: {res.get("areas")} areas, {res.get("links")} links')
     check(os.path.normcase(os.path.abspath(res.get('nav', ''))) == os.path.normcase(os.path.abspath(nav_path)), f'the .nav lies next to the .bsp: {res.get("nav")}')
     check(len(lines) >= 1, f'progress shown while it ran ({len(lines)} lines)')
     reach(e, 'opt:nav:build', click=False)

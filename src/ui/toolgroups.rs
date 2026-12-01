@@ -197,6 +197,9 @@ pub struct Groups {
     pub light_at: Option<egui::Pos2>,
     /// The open «Свет» row itself: a bar too wide to sit after it goes under it.
     pub light_row: Option<egui::Rect>,
+    /// The light bar stays without its row (no row open): it goes to the top corner of the view, where it
+    /// does not cover what is being picked and moved.
+    pub light_float: bool,
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
@@ -231,7 +234,8 @@ impl Groups {
 
     /// A press on a group's tile or key: opens it and takes its last tool, or closes it when open.
     pub fn press(&mut self, g: Group, run: &mut Vec<Cmd>) {
-        if self.shown() == Some(g) {
+        // the light bar kept on screen alone is not an open row: a press opens «Свет»
+        if self.open == Some(g) {
             self.open = None;
             self.more = false;
             if self.held == Some(g) {
@@ -264,6 +268,10 @@ impl Groups {
 pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
+    g.light_float = g.open.is_none() && g.light_pin;
+    if g.light_float {
+        return None;
+    }
     let open = g.shown()?;
     let tile = g.tiles.get(&open).copied()?;
     let all: Vec<&ToolDef> = of(open).collect();

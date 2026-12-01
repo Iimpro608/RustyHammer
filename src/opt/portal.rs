@@ -34,6 +34,7 @@ const SPARE_H: f64 = 16.0;
 const STEP: f64 = 1.0;
 
 /// A block of the map's walls: outward planes and its box.
+#[derive(Clone)]
 pub struct Wall {
     pub planes: Vec<(V3, f64)>,
     pub lo: V3,
@@ -279,11 +280,17 @@ pub fn find(world: &World) -> (Vec<Found>, usize) {
             covered += 1;
             continue;
         }
-        let reach = ([lo[0] - REACH, lo[1] - REACH, lo[2] - REACH], [hi[0] + REACH, hi[1] + REACH, hi[2] + REACH]);
-        let w = walls(world, &[reach]);
-        let portal = if see_through(world, *id) { Err("дверь прозрачная: портал спрятал бы то, что за ней видно".into()) } else { opening(&w, lo, hi) };
-        let on = portal.is_ok();
-        out.push(Found { door: *id, label, name, open: starts_open(h), lo, hi, portal, on });
+        // the opening is found below, against walls collected once for all the doors
+        let portal = if see_through(world, *id) { Err("дверь прозрачная: портал спрятал бы то, что за ней видно".into()) } else { Ok((lo, hi)) };
+        out.push(Found { door: *id, label, name, open: starts_open(h), lo, hi, portal, on: false });
+    }
+    let reach = |f: &Found| ([f.lo[0] - REACH, f.lo[1] - REACH, f.lo[2] - REACH], [f.hi[0] + REACH, f.hi[1] + REACH, f.hi[2] + REACH]);
+    let all = walls(world, &out.iter().filter(|f| f.portal.is_ok()).map(reach).collect::<Vec<_>>());
+    for f in out.iter_mut().filter(|f| f.portal.is_ok()) {
+        let (a, b) = reach(f);
+        let w: Vec<Wall> = all.iter().filter(|w| (0..3).all(|k| w.lo[k] <= b[k] && a[k] <= w.hi[k])).cloned().collect();
+        f.portal = opening(&w, f.lo, f.hi);
+        f.on = f.portal.is_ok();
     }
     // two leaves in one doorway: a portal aimed at one stays shut while only the other opens
     let boxes: Vec<Option<(V3, V3)>> = out.iter().map(|f| f.portal.as_ref().ok().copied()).collect();
@@ -300,8 +307,16 @@ pub fn find(world: &World) -> (Vec<Found>, usize) {
 
 /// A brush door with any see-through side: glass, bars, cut-out.
 fn see_through(world: &World, id: u64) -> bool {
-    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| &l.vfs) else { return false };
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return false };
+    let vfs = &lib.vfs;
     let ed = world.resource::<Editor>();
+    if let Some(e) = ed.doc.get(id).filter(|e| e.class().eq_ignore_ascii_case("prop_door_rotating")) {
+        // a model door: any blended or cut-out material of its skin (glass panes, bars) shows what is behind
+        let Some(m) = e.get("model").map(crate::vfs::normalize).and_then(|m| lib.models.get(&m)) else { return false };
+        let Some(mats) = world.get_resource::<Assets<crate::render::WfMaterial>>() else { return false };
+        let skin = e.get("skin").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        return m.parts.iter().filter_map(|(_, _, by_skin)| by_skin.get(skin).or_else(|| by_skin.first())).any(|h| mats.get(h).is_some_and(|w| !matches!(w.mode, AlphaMode::Opaque)));
+    }
     mech::brushes_of(world, id).0.iter().filter_map(|s| ed.doc.solid(*s)).flat_map(crate::brushedit::side_kvs).any(|kv| {
         kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")).is_some_and(|(_, m)| {
             let m = m.to_ascii_lowercase();
@@ -503,16 +518,11 @@ pub struct PortalLines;
 
 pub fn add(app: &mut App) {
     app.insert_gizmo_config(PortalLines, GizmoConfig { depth_bias: -0.02, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
-    app.add_systems(Update, (forget_other_map, draw));
+    app.add_systems(Update, draw);
 }
 
-fn forget_other_map(ed: Option<Res<Editor>>) {
-    let Some(e) = ed.map(|e| e.doc.epoch) else { return };
-    with(|p| {
-        if p.scanned && p.rev.0 != e {
-            *p = Portals::default();
-        }
-    });
+pub fn forget() {
+    with(|p| *p = Portals::default());
 }
 
 fn cube(g: &mut Gizmos<PortalLines>, lo: V3, hi: V3, col: Color) {
@@ -522,11 +532,15 @@ fn cube(g: &mut Gizmos<PortalLines>, lo: V3, hi: V3, col: Color) {
     g.cube(Transform::from_translation((l + h) * 0.5).with_scale((h - l) + Vec3::splat(1.0)), col);
 }
 
-fn draw(mut g: Gizmos<PortalLines>, view: Option<Res<crate::editor::ViewState>>) {
+fn draw(mut g: Gizmos<PortalLines>, view: Option<Res<crate::editor::ViewState>>, ed: Option<Res<Editor>>) {
     if view.is_none_or(|v| v.mode != crate::modes::Mode::Opt) {
         return;
     }
+    let now = ed.map(|e| (e.doc.epoch, e.revision));
     let p = cell().lock().unwrap();
+    if now != Some(p.rev) {
+        return;
+    }
     for (i, f) in p.found.iter().enumerate() {
         match &f.portal {
             Ok((lo, hi)) => {

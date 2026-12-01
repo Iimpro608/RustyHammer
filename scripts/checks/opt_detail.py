@@ -120,6 +120,17 @@ def world_solids(path):
     return out
 
 
+def searched(e):
+    """The search runs on a worker: its result once it is in."""
+    t0 = time.time()
+    while time.time() - t0 < 120:
+        d = det(e)
+        if d['scanned'] and not d['busy']:
+            return d
+        time.sleep(0.2)
+    return det(e)
+
+
 e = A.Ed(tag, args=[vmf], scale=scale, size=SIZE)
 try:
     e.wait_loaded(timeout=600)
@@ -127,7 +138,7 @@ try:
     check(to_opt_mode(e) == 'opt', 'Alt+7 → «Оптимизация»')
     e.call(cmd='camera', pos=[150, 150, 400], ang=[40, 40])
     reach(e, 'opt:detail:scan', frames=6)
-    d = det(e)
+    d = searched(e)
     got = {by_id.get(c['id'], c['id']) for c in d.get('cands', [])}
     want = set(SMALL) | SEALING
     check(got == want, f'found the small world blocks ({len(got)}): extra {sorted(map(str, got - want))}, missing {sorted(want - got)}')
@@ -164,9 +175,11 @@ try:
     check(True, 'shot ' + e.shot('3_applied'))
     e.ctrl('z')
     e.call(cmd='opt', op='detail_scan')
+    searched(e)
     check(det(e)['count'] == len(want), 'Ctrl+Z: the blocks are world blocks again')
     e.ctrl('y')
     e.call(cmd='opt', op='detail_scan')
+    searched(e)
     check(det(e)['count'] == len(SEALING), f'Ctrl+Y: only the sealing blocks are left in the world ({det(e)["count"]})')
     e.ctrl('s')
     for _ in range(100):

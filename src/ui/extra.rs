@@ -112,6 +112,10 @@ pub struct ExtraUi {
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
     let sel_n = sel_ids.len();
+    if let Some(what) = crate::collab::client::unshared_cmd(c) {
+        super::modebar::say(world, crate::collab::client::not_shared_text(what), None);
+        return true;
+    }
     let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
     match c {
         Cmd::ToolSelect => u.tool = Tool::Select,

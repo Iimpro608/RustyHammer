@@ -50,6 +50,8 @@ const ITEMS: &[Item] = &[
     it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и Ctrl+K", "простой полный режим"),
     it("general", "autosave_min", "Автокопия каждые", "Карта сама пишется в запасную копию, даже если её не сохранять", "сохранение копия резерв autosave"),
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
+    it("general", "collab_name", "Имя в общей правке", "Так вас видят остальные в «Править вместе»", "вместе общая правка имя сеть"),
+    it("general", "collab_addr", "Адрес общей правки", "Куда «Править вместе» подключалось в прошлый раз", "вместе общая правка адрес сервер сеть"),
     it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
     it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
     it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
@@ -298,6 +300,11 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
         "library_dir" => {
             let shown = if s.library_dir.trim().is_empty() { "Документы\\RustyHammer\\packs".to_string() } else { s.library_dir.clone() };
             let r = ui.add(egui::Label::new(shown).truncate());
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "collab_name" | "collab_addr" => {
+            let v = if field == "collab_name" { &mut s.collab_name } else { &mut s.collab_addr };
+            let r = ui.add(egui::TextEdit::singleline(v).desired_width(ui.available_width()));
             theme::mark(ui.ctx(), mark, r.rect);
         }
         "navgen_exe" => {

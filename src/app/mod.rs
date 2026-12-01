@@ -258,7 +258,7 @@ pub fn is_plain(world: &World) -> bool {
 }
 
 fn dirty(world: &World) -> bool {
-    world.get_resource::<Editor>().map(|e| e.doc.is_dirty()).unwrap_or(false)
+    world.get_resource::<Editor>().map(|e| e.doc.is_dirty() && !crate::collab::active(world)).unwrap_or(false)
 }
 
 pub fn has_map(world: &World) -> bool {

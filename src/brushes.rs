@@ -162,7 +162,7 @@ pub struct BrushSel {
     pub carried: Vec<u64>,
     /// The selection and take-along flag `carried` was found for. It is fixed then: a structure that
     /// moves onto other things must not pick them up on the next step.
-    carried_key: Option<(Vec<u64>, bool)>,
+    carried_key: Option<(Vec<u64>, bool, u64)>,
     pub name: Option<String>,
     pub split_next: bool,
     /// Brushes a hand edit just turned from built parts into plain ones, and how many parts: the card
@@ -240,7 +240,30 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
     Ok((out, fresh))
 }
 
+/// Said wherever «with the things inside» is switched.
+pub const CARRY_TIP: &str = "Мебель, лампы, двери с кнопками, лестницы, наклейки и блоки внутри постройки и на ней едут, поворачиваются, копируются и удаляются вместе с ней. Что поедет — обведено, пока мышь здесь или пока тянете. То, что стоит снаружи на земле, остаётся; то, что торчит наружу больше чем на 16 ед., тоже";
+
+/// The outline of what goes along is drawn while the pointer is over its switch (this frame or the last few).
+static CARRY_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn show_carry() {
+    CARRY_SHOWN.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn carry_shown() -> bool {
+    now_ms().saturating_sub(CARRY_SHOWN.load(std::sync::atomic::Ordering::Relaxed)) < 250
+}
+
 impl BrushView {
+    /// Separate things going along: point things and pieces of blocks (a brush entity is one piece).
+    pub fn carried_things(&self) -> usize {
+        self.carried + self.carried_pieces
+    }
+
     /// What the card calls an opening whose low corner is `lo`.
     pub fn hole_kind(&self, lo: &[f64; 3]) -> &'static str {
         if lo[2] <= self.wall_floor + 0.5 { "дверь" } else { "окно" }
@@ -305,6 +328,8 @@ pub struct BrushView {
     pub cuts: Vec<crate::cutout::HoleRow>,
     /// Blocks and brush entities' blocks going along with the selection, and their boxes.
     pub carried_solids: usize,
+    /// The same blocks as separate pieces: a brush entity counts once.
+    pub carried_pieces: usize,
     pub carry_boxes: Vec<([f64; 3], [f64; 3])>,
     /// Things going along with the selection, for their outline.
     pub carried_ids: Vec<u64>,
@@ -1388,7 +1413,10 @@ fn update(world: &mut World) {
         s.carried.clear();
         world.resource_mut::<Brushes>().rev += 1;
     }
-    let sel: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+    let sel: Vec<u64> = {
+        let s = world.resource::<BrushSel>();
+        s.ids.iter().chain(&s.carried_solids).copied().collect()
+    };
     if !sel.is_empty() && sel.iter().any(|id| !world.resource::<Brushes>().detached.contains(id)) {
         let _s = info_span!("brushes_detach", n = sel.len()).entered();
         detach(world, &sel);
@@ -1449,13 +1477,19 @@ pub struct BrushViewRev(u64);
 fn refresh_view(world: &mut World) {
     let key = {
         let s = world.resource::<BrushSel>();
-        (s.ids.iter().copied().collect::<Vec<u64>>(), s.take_along)
+        // the map's revision too: an undo can put the same blocks back somewhere else
+        (s.ids.iter().copied().collect::<Vec<u64>>(), s.take_along, world.resource::<Editor>().revision)
     };
     // a thing hidden after the list was made stays behind, like one hidden before
-    let carried = if world.resource::<BrushSel>().carried_key.as_ref() == Some(&key) {
+    let (carried, carried_solids) = if world.resource::<BrushSel>().carried_key.as_ref() == Some(&key) {
         let ed = world.resource::<Editor>();
         let hidden = &world.resource::<crate::editor::ViewState>().hidden;
-        world.resource::<BrushSel>().carried.iter().copied().filter(|id| ed.doc.get(*id).is_some() && !hidden.contains(id)).collect()
+        let s = world.resource::<BrushSel>();
+        let b = world.resource::<Brushes>();
+        (
+            s.carried.iter().copied().filter(|id| ed.doc.get(*id).is_some() && !hidden.contains(id)).collect(),
+            s.carried_solids.iter().copied().filter(|id| b.info.contains_key(id) && !b.hidden.contains(id) && !s.ids.contains(id)).collect(),
+        )
     } else {
         let _s = info_span!("brushes_carried").entered();
         carried(world)
@@ -1463,7 +1497,11 @@ fn refresh_view(world: &mut World) {
     {
         let mut s = world.resource_mut::<BrushSel>();
         s.carried = carried.clone();
+        s.carried_solids = carried_solids.clone();
         s.carried_key = Some(key);
+        if s.ask_delete && carried.is_empty() && carried_solids.is_empty() {
+            s.ask_delete = false;
+        }
     }
     let names: Vec<(String, Vec<String>)> = world.get_resource::<crate::catalog::Catalog>().map(|c| c.structures.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     let s = world.resource::<BrushSel>();
@@ -1476,6 +1514,11 @@ fn refresh_view(world: &mut World) {
     });
     let mut v = BrushView { count: s.ids.len(), structure: s.reach.is_some_and(|r| r > 0), reach: s.reach, carried: carried.len(), take_along: s.take_along, name, split_next: s.split_next, hidden: b.hidden.len(), forget: forget.len(), ..Default::default() };
     v.released = s.released.as_ref().filter(|(ids, _)| *ids == s.ids).map_or(0, |x| x.1);
+    v.carried_solids = carried_solids.len();
+    v.carried_pieces = things_of(world.resource::<Editor>(), &carried_solids);
+    v.carry_boxes = carried_solids.iter().filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+    v.carried_ids = carried.clone();
+    v.ask_delete = s.ask_delete.then(|| (s.ids.len(), v.carried_things()));
     v.cutter = s.cutter(b);
     v.hollowed = s.hollowed.as_ref().filter(|(ids, _)| *ids == s.ids).map(|x| x.1);
     // one brush, or pieces of one wall: that wall's openings
@@ -1515,11 +1558,14 @@ fn refresh_view(world: &mut World) {
     if !v.cuts.is_empty() {
         v.cutter = None;
     }
-    if s.ids.len() <= 64 {
+    if s.ids.len() <= 400 {
         let ed = world.resource::<Editor>();
-        v.off_turn = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).filter(|t| !brushedit::has_disp(t)).filter(|t| {
-            let (whole, all) = brushedit::integer_coords(t);
-            whole < all
+        // a side standing across the grid's axes: built pieces may have corners off whole units and still be square
+        v.off_turn = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).filter(|t| !brushedit::has_disp(t)).filter_map(|t| brushedit::parse(t)).filter(|solid| {
+            crate::brush::solid_faces(solid).0.iter().any(|f| {
+                let (x, y) = (f.normal[0].abs(), f.normal[1].abs());
+                x.hypot(y) > 0.05 && x.min(y) / x.hypot(y) > 0.01
+            })
         }).count();
     }
     if s.ids.len() == 1 {
@@ -1623,7 +1669,7 @@ fn refresh_view(world: &mut World) {
     world.insert_resource(v);
 }
 
-fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>, flash: Option<Res<HollowFlash>>) {
+fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>, flash: Option<Res<HollowFlash>>, sel: Option<Res<BrushSel>>, ents: Option<Res<Ents>>, tfs: Query<&Transform>) {
     if let Some(f) = flash.filter(|f| f.live()) {
         // the hollow, through the walls, fading out
         let a = 1.0 - f.at.elapsed().as_secs_f32() / HollowFlash::SECS;
@@ -1640,6 +1686,30 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
         }
     }
     let Some(v) = v else { return };
+    let drag = sel.as_ref().and_then(|s| s.drag.as_ref().map(|d| d.0));
+    if (drag.is_some() || carry_shown()) && v.count > 0 {
+        // faint, through the walls too: most of it stands inside
+        let c = Color::srgba(0.55, 0.9, 0.6, 0.55);
+        let delta = drag.unwrap_or(Transform::IDENTITY);
+        for (lo, hi) in &v.carry_boxes {
+            let a = Vec3::from_array(to_bevy32([lo[0] as f32, lo[1] as f32, lo[2] as f32]));
+            let b = Vec3::from_array(to_bevy32([hi[0] as f32, hi[1] as f32, hi[2] as f32]));
+            let tf = Transform::from_translation((a + b) * 0.5).with_scale((b - a).abs().max(Vec3::splat(1.0)));
+            over.cube(delta * tf, c);
+        }
+        if let Some(ents) = ents {
+            for id in &v.carried_ids {
+                let Some(root) = ents.roots.get(id) else { continue };
+                let Ok(tf) = tfs.get(*root) else { continue };
+                let (lo, hi) = match ents.pick.get(id).filter(|p| p.model.is_some()) {
+                    Some(p) => (p.local_min, p.local_max),
+                    None => (Vec3::splat(-8.0), Vec3::splat(8.0)),
+                };
+                let local = Transform::from_translation((lo + hi) * 0.5).with_scale((hi - lo).abs().max(Vec3::splat(2.0)));
+                over.cube(*tf * local, c);
+            }
+        }
+    }
     // bright where it is in the open, dimmer where geometry covers it
     let ghost = Color::srgba(0.9, 0.55, 0.35, 0.95);
     let hidden = Color::srgba(0.9, 0.55, 0.35, 0.4);
@@ -1682,20 +1752,29 @@ pub fn outline_targets(world: &World) -> Vec<(u64, Entity)> {
 
 // ------------------------------------------------------------------------------------------ carried things
 
-/// Point entities inside or resting on the selected brushes.
-fn carried(world: &mut World) -> Vec<u64> {
+/// What goes along with the selected brushes (see `carry`): point things, and other brushes, whole brush
+/// entities at a time. Ladders take their step-off points; overlays lying on selected faces always go.
+fn carried(world: &mut World) -> (Vec<u64>, Vec<u64>) {
     let s = world.resource::<BrushSel>();
     if s.ids.is_empty() || !s.take_along {
-        return vec![];
+        return (vec![], vec![]);
     }
     let b = world.resource::<Brushes>();
-    let Some((lo, hi)) = b.bounds(&s.ids) else { return vec![] };
     let boxes: Vec<([f64; 3], [f64; 3])> = s.ids.iter().filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+    let Some(shape) = crate::carry::Shape::new(boxes) else { return (vec![], vec![]) };
+    let (lo, hi) = (shape.lo, shape.hi);
+    let reach = crate::carry::BLOCK_PAD.max(CARRY_MARGIN);
     let ed = world.resource::<Editor>();
     let hidden = &world.resource::<crate::editor::ViewState>().hidden;
-    let mut out = Vec::new();
+    let skip: HashSet<u64> = s.ids.iter().copied().collect();
+    let faces: HashSet<u64> = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).flat_map(crate::carry::side_ids).collect();
+    let mut points = Vec::new();
     for (id, e) in ed.doc.points() {
         if GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) {
+            continue;
+        }
+        if crate::carry::is_overlay(e) && crate::carry::overlay_sides(e).iter().any(|f| faces.contains(f)) {
+            points.push(id);
             continue;
         }
         let Some(o) = e.vec3("origin") else { continue };
@@ -1703,17 +1782,50 @@ fn carried(world: &mut World) -> Vec<u64> {
         if (0..3).any(|k| p[k] < lo[k] - CARRY_MARGIN || p[k] > hi[k] + CARRY_MARGIN) {
             continue;
         }
-        let near = boxes.iter().any(|(a, c)| src_box_dist(*a, *c, p) <= CARRY_MARGIN);
-        // inside: walls on at least three of the four sides
-        let enclosed = || {
-            let dirs = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
-            dirs.iter().filter(|d| boxes.iter().any(|(a, c)| p[2] >= a[2] - 1.0 && p[2] <= c[2] + 1.0 && slab(p, **d, *a, *c).is_some())).count() >= 3
-        };
-        if near || enclosed() {
-            out.push(id);
+        // what stands under a thing near a wall: the ground or a block not selected means it is not fixed to the wall
+        let under = || b.ground_z(p[0], p[1], p[2] + 2.0, 4.0, &skip);
+        let take = shape.inside(p) || shape.on_top(p) || (shape.near(p) && shape.takes_point(p, under()));
+        if take {
+            points.push(id);
         }
     }
-    out
+    // a ladder's step-off points go with it, wherever they stand
+    let ladders: Vec<u64> = points.iter().copied().filter(|id| ed.doc.get(*id).is_some_and(|e| e.class().eq_ignore_ascii_case("func_useableladder"))).collect();
+    for l in ladders {
+        for d in crate::ladder::dismounts(&ed.doc, l) {
+            if !points.contains(&d) {
+                points.push(d);
+            }
+        }
+    }
+    // brushes: a brush entity is one piece, a world brush is one piece on its own
+    let mut units: BTreeMap<(u8, u64), (Vec<u64>, [f64; 3], [f64; 3], bool)> = BTreeMap::new();
+    for (id, i) in &b.info {
+        if i.geo.disp || i.huge() || b.hidden.contains(id) {
+            continue;
+        }
+        let key = match i.owner.entity() {
+            Some(e) => (1, e),
+            None => (0, *id),
+        };
+        let u = units.entry(key).or_insert((Vec::new(), i.geo.lo, i.geo.hi, false));
+        u.0.push(*id);
+        for k in 0..3 {
+            u.1[k] = u.1[k].min(i.geo.lo[k]);
+            u.2[k] = u.2[k].max(i.geo.hi[k]);
+        }
+        u.3 |= skip.contains(id);
+    }
+    let mut solids = Vec::new();
+    for (_, (ids, ulo, uhi, part_selected)) in units {
+        if part_selected || (0..3).any(|k| uhi[k] < lo[k] - reach || ulo[k] > hi[k] + reach) {
+            continue;
+        }
+        if shape.takes_box(ulo, uhi) {
+            solids.extend(ids);
+        }
+    }
+    (points, solids)
 }
 
 // ------------------------------------------------------------------------------------------ edits
@@ -1749,8 +1861,24 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 /// The selection moved: new brush texts and carried entity states.
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
-    let ids: Vec<u64> = s.ids.iter().copied().collect();
+    let ids: Vec<u64> = s.ids.iter().chain(s.carried_solids.iter().filter(|id| !s.ids.contains(id))).copied().collect();
     states_of(world, &ids, &s.carried, m)
+}
+
+/// How many separate things a list of brushes is: a brush entity counts once, a plain block each.
+fn things_of(ed: &Editor, solids: &[u64]) -> usize {
+    let mut seen = HashSet::new();
+    solids.iter().filter(|id| ed.doc.solid_owner(**id).map_or(true, |o| o.entity().is_none_or(|e| seen.insert(e)))).count()
+}
+
+/// Old side id → new one, for brushes written again under new ids: the sides keep their order.
+fn side_map(ed: &Editor, pairs: &[(u64, &str)]) -> HashMap<u64, u64> {
+    let mut out = HashMap::new();
+    for (old, new) in pairs {
+        let Some(t) = ed.doc.solid(*old) else { continue };
+        out.extend(crate::carry::side_ids(t).into_iter().zip(crate::carry::side_ids(new)));
+    }
+    out
 }
 
 /// Brushes `ids` and things `carried` (the hidden ones stay) as the motion `m` leaves them.
@@ -1771,11 +1899,25 @@ fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u6
     for id in carried.iter().filter(|id| !hidden.contains(id)) {
         let Some(e) = ed.doc.get(*id) else { continue };
         let mut e = e.clone();
+        if crate::carry::is_overlay(&e) {
+            crate::carry::move_overlay(&mut e, m);
+            ents.push((*id, Some(e)));
+            continue;
+        }
         // no turn makes a mirror image: the place and the facing are mirrored by hand
         if let Some(k) = mirror {
             crate::arrange::mirror_ent(&mut e, m, k);
             ents.push((*id, Some(e)));
             continue;
+        }
+        // a ladder's climb runs between its own two points, turned with it
+        if e.class().eq_ignore_ascii_case("func_useableladder") {
+            for k in ["point0", "point1"] {
+                if let Some(v) = e.vec3(k) {
+                    let q = m.point([v[0] as f64, v[1] as f64, v[2] as f64]);
+                    e.set(k, q.iter().map(|x| brushedit::fmt(*x, 2)).collect::<Vec<_>>().join(" "));
+                }
+            }
         }
         let mut tf = editor::ent_transform(&e);
         let p = to_source(tf.translation);
@@ -1825,6 +1967,31 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         return Err("no brushes selected".into());
     }
     let carried = world.resource::<BrushSel>().carried.clone();
+    let mut moves = moves;
+    {
+        let s = world.resource::<BrushSel>();
+        let b = world.resource::<Brushes>();
+        let taken: HashSet<u64> = moves.iter().flat_map(|g| g.0.iter().copied()).collect();
+        let boxes: Vec<Option<([f64; 3], [f64; 3])>> = moves.iter().map(|g| b.bounds(&g.0.iter().copied().collect())).collect();
+        // a brush entity goes whole with the group its middle is over
+        let mut by_unit: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for id in s.carried_solids.iter().filter(|id| !taken.contains(id) && b.info.contains_key(id)) {
+            let key = b.info[id].owner.entity().unwrap_or(*id);
+            by_unit.entry(key).or_default().push(*id);
+        }
+        for (_, ids) in by_unit {
+            let g = if carry_all && moves.len() == 1 {
+                Some(0)
+            } else {
+                let Some((lo, hi)) = b.bounds(&ids.iter().copied().collect()) else { continue };
+                let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+                boxes.iter().position(|bx| bx.is_some_and(|(a, z)| (0..2).all(|k| a[k] - 1.0 <= c[k] && c[k] <= z[k] + 1.0)))
+            };
+            if let Some(g) = g {
+                moves[g].0.extend(ids);
+            }
+        }
+    }
     let carrier: Vec<Option<usize>> = if carry_all && moves.len() == 1 {
         vec![Some(0); carried.len()]
     } else {
@@ -1872,6 +2039,26 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         ents.extend(e);
         remap.extend(r);
     }
+    if !remap.is_empty() {
+        let ed = world.resource::<Editor>();
+        let texts: HashMap<u64, &str> = solids.iter().filter_map(|(id, t, _)| t.as_deref().map(|t| (*id, t))).collect();
+        let pairs: Vec<(u64, &str)> = remap.iter().filter_map(|(old, new)| texts.get(new).map(|t| (*old, *t))).collect();
+        let map = side_map(ed, &pairs);
+        let mut touched: Vec<(u64, Option<Ent>)> = Vec::new();
+        for (id, e) in ed.doc.points().filter(|(_, e)| crate::carry::is_overlay(e)) {
+            let cur = ents.iter().find(|(i, _)| *i == id).and_then(|(_, x)| x.clone()).unwrap_or_else(|| e.clone());
+            let sides = crate::carry::overlay_sides(&cur);
+            if sides.iter().any(|s| map.contains_key(s)) {
+                let mut n = cur.clone();
+                n.set("sides", sides.iter().map(|s| map.get(s).unwrap_or(s).to_string()).collect::<Vec<_>>().join(" "));
+                touched.push((id, Some(n)));
+            }
+        }
+        for (id, e) in touched {
+            ents.retain(|(i, _)| *i != id);
+            ents.push((id, e));
+        }
+    }
     let n = solids.iter().filter(|s| s.1.is_some()).count();
     let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let ints_before = {
@@ -1880,9 +2067,24 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
     };
     let ints = count(&mut solids.iter().filter_map(|(_, t, _)| t.as_deref()).map(brushedit::integer_coords));
     let ids: Vec<u64> = solids.iter().filter(|x| x.1.is_some()).map(|x| x.0).collect();
+    // the selection follows brushes a built part wrote again under new ids; set before the apply, which drops
+    // ids that are gone from the selection
+    let keep = {
+        let s = world.resource::<BrushSel>();
+        (s.ids.clone(), s.carried_solids.clone())
+    };
+    if !remap.is_empty() {
+        let mut s = world.resource_mut::<BrushSel>();
+        s.ids = s.ids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
+        s.carried_solids = s.carried_solids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
+    }
     {
         let _s = info_span!("brushes_apply_mixed").entered();
-        editor::apply_mixed(world, label, ents.clone(), solids)?;
+        if let Err(e) = editor::apply_mixed(world, label, ents.clone(), solids) {
+            let mut s = world.resource_mut::<BrushSel>();
+            (s.ids, s.carried_solids) = keep;
+            return Err(e);
+        }
     }
     let (mut heads, mut tilted) = (Vec::new(), false);
     for (list, m) in mechs {
@@ -1891,10 +2093,6 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         tilted |= t;
     }
     editor::join_heads(world, heads)?;
-    if !remap.is_empty() {
-        let mut s = world.resource_mut::<BrushSel>();
-        s.ids = s.ids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
-    }
     {
         let mut b = world.resource_mut::<Brushes>();
         let set: HashSet<u64> = ids.iter().copied().collect();
@@ -1927,6 +2125,7 @@ pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u
     s.seed = seed;
     s.reach = reach;
     s.split_next = false;
+    s.ask_delete = false;
     world.resource_mut::<Brushes>().rev += 1;
 }
 
@@ -2617,6 +2816,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let m = Rigid::translate(d);
             let (mut solids, mut ents) = moved_states(world, &m);
+            let picked: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
+            let olds: Vec<u64> = solids.iter().map(|s| s.0).collect();
             let mut new_ids = Vec::new();
             let mut new_owner: HashMap<u64, SolidOwner> = HashMap::new();
             let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
@@ -2654,11 +2855,26 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         }
                     };
                 }
+                // named things copied along get names of their own; ladders and their step-offs name theirs
+                // themselves (ladder::follow)
+                let mut point_heads: Vec<(u64, crate::doc::Head)> = Vec::new();
+                for (src, e) in ents.iter_mut() {
+                    let Some(x) = e.as_mut() else { continue };
+                    let c = x.class().to_ascii_lowercase();
+                    if c == "func_useableladder" || c == "info_ladder_dismount" || x.get("targetname").is_none_or(|n| n.is_empty()) {
+                        continue;
+                    }
+                    let mut h = crate::doc::Head { kv: std::mem::take(&mut x.kv), conn: x.conn() };
+                    names.fresh_copy(&mut h);
+                    x.kv = h.kv.clone();
+                    point_heads.push((*src, h));
+                }
                 // a button copied with its door opens the copied door
-                let heads: Vec<(u64, crate::doc::Head)> = new_owner.iter().filter_map(|(src, o)| match o {
+                let mut heads: Vec<(u64, crate::doc::Head)> = new_owner.iter().filter_map(|(src, o)| match o {
                     SolidOwner::New { kv, conn, .. } => Some((*src, crate::doc::Head { kv: kv.clone(), conn: conn.clone() })),
                     _ => None,
                 }).collect();
+                heads.extend(point_heads);
                 let map = crate::mech::copied_names(&ed.doc, &heads.iter().map(|(s, h)| (*s, h)).collect::<Vec<_>>());
                 if !map.is_empty() {
                     let (nl, sep) = (ed.doc.line_break(), ed.doc.output_sep());
@@ -2674,6 +2890,16 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                             *o = new_owner[&src].clone();
                         }
                     }
+                    for (_, e) in ents.iter_mut() {
+                        let Some(x) = e.as_mut() else { continue };
+                        let conn = x.conn();
+                        if !conn.is_empty() {
+                            let now = crate::mech::retarget(&conn, &map, nl, sep);
+                            aimed |= now != conn;
+                            x.set_conn(&now);
+                        }
+                        crate::mech::retarget_keys(&mut x.kv, &map);
+                    }
                 }
                 for (id, e) in ents.iter_mut() {
                     *id = ed.doc.alloc_id();
@@ -2681,18 +2907,41 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
+            // an overlay copied along lies on the copied faces; one with none of its faces copied is not copied
+            let ents: Vec<(u64, Option<Ent>)> = {
+                let ed = world.resource::<Editor>();
+                let pairs: Vec<(u64, &str)> = olds.iter().zip(&solids).filter_map(|(o, (_, t, _))| t.as_deref().map(|t| (*o, t))).collect();
+                let map = side_map(ed, &pairs);
+                ents.into_iter().filter_map(|(id, e)| match e {
+                    Some(mut x) if crate::carry::is_overlay(&x) => crate::carry::remap_overlay(&mut x, &map).then_some((id, Some(x))),
+                    other => Some((id, other)),
+                }).collect()
+            };
+            let copied_blocks = solids.len();
             let (solids, ents, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
             editor::apply_mixed(world, "Копия блоков", ents.clone(), solids)?;
-            select(world, new_ids.clone(), false, new_ids.first().copied(), None);
+            // the copy of the selection is selected; the copies of the blocks carried along are carried by it
+            let (sel_new, carried_new): (Vec<u64>, Vec<u64>) = {
+                let mut a = Vec::new();
+                let mut c = Vec::new();
+                for (old, new) in olds.iter().zip(&new_ids).take(copied_blocks) {
+                    if picked.contains(old) { a.push(*new) } else { c.push(*new) }
+                }
+                (a, c)
+            };
+            select(world, sel_new.clone(), false, sel_new.first().copied(), None);
+            let rev = world.resource::<Editor>().revision;
             {
                 // the copy carries the copies of the things, not the originals it now stands on
                 let mut s = world.resource_mut::<BrushSel>();
                 s.carried = ents.iter().map(|(id, _)| *id).collect();
-                s.carried_key = Some((s.ids.iter().copied().collect(), s.take_along));
+                s.carried_solids = carried_new;
+                s.carried_key = Some((s.ids.iter().copied().collect(), s.take_along, rev));
             }
             let mut v = info(world)?;
-            v["copies"] = json!(new_ids.len());
+            v["copies"] = json!(sel_new.len());
             v["carried_copies"] = json!(ents.len());
+            v["carried_block_copies"] = json!(new_ids.len() - sel_new.len());
             if tilted {
                 v["notice"] = json!(crate::mech::TILT_NOTICE);
             } else if aimed {
@@ -2703,23 +2952,51 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(v)
         }
         "delete" => {
-            let (ids, carried) = {
+            let (ids, mut carried, mut inner) = {
                 let s = world.resource::<BrushSel>();
-                (s.ids.clone(), s.carried.clone())
+                (s.ids.clone(), s.carried.clone(), s.carried_solids.clone())
             };
             if ids.is_empty() {
                 return Err("no brushes selected".into());
             }
+            // from the interface, what is inside goes only after the person has been told how much
+            if r.on.is_none() && r.ask == Some(true) && !(carried.is_empty() && inner.is_empty()) {
+                world.resource_mut::<BrushSel>().ask_delete = true;
+                world.resource_mut::<Brushes>().rev += 1;
+                let mut v = info(world)?;
+                v["asked"] = json!(true);
+                return Ok(v);
+            }
+            if r.on == Some(false) {
+                carried.clear();
+                inner.clear();
+            }
+            world.resource_mut::<BrushSel>().ask_delete = false;
             let solids: Vec<(u64, Option<String>, SolidOwner)> = {
                 let ed = world.resource::<Editor>();
-                ids.iter().filter_map(|id| ed.doc.solid_owner(*id).map(|o| (*id, None, o.clone()))).collect()
+                ids.iter().chain(inner.iter().filter(|id| !ids.contains(id))).filter_map(|id| ed.doc.solid_owner(*id).map(|o| (*id, None, o.clone()))).collect()
             };
+            // an overlay on a deleted face has nothing left to lie on
+            {
+                let ed = world.resource::<Editor>();
+                let gone: HashSet<u64> = solids.iter().filter_map(|(id, _, _)| ed.doc.solid(*id)).flat_map(crate::carry::side_ids).collect();
+                for (id, e) in ed.doc.points() {
+                    if crate::carry::is_overlay(e) && !carried.contains(&id) && crate::carry::overlay_sides(e).iter().all(|s| gone.contains(s)) {
+                        carried.push(id);
+                    }
+                }
+            }
             let ents: Vec<(u64, Option<Ent>)> = carried.iter().map(|id| (*id, None)).collect();
-            let n = solids.len();
+            let n = ids.len();
             let (solids, ents, _) = crate::build::follow::follow(world, None, solids, ents);
             editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
             select(world, vec![], false, None, None);
-            Ok(json!({"deleted": n, "carried_deleted": ents.len()}))
+            Ok(json!({"deleted": n, "carried_deleted": ents.len(), "carried_blocks_deleted": inner.len()}))
+        }
+        "ask_cancel" => {
+            world.resource_mut::<BrushSel>().ask_delete = false;
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
         }
         "hide" => {
             let ids: Vec<u64> = match &r.ids {
@@ -3010,9 +3287,13 @@ pub fn drag_begin(world: &mut World) {
 pub fn drag_apply(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3) {
     let Some((_, ents)) = world.resource::<BrushSel>().drag.clone() else { return };
     let delta = Transform { translation: pivot + t - rot * pivot, rotation: rot, scale: Vec3::ONE };
+    if let Some(d) = world.resource_mut::<BrushSel>().drag.as_mut() {
+        d.0 = delta;
+    }
     let roots: Vec<Entity> = {
         let b = world.resource::<Brushes>();
-        world.resource::<BrushSel>().ids.iter().filter_map(|id| b.live.get(id).copied()).collect()
+        let s = world.resource::<BrushSel>();
+        s.ids.iter().chain(&s.carried_solids).filter_map(|id| b.live.get(id).copied()).collect()
     };
     for e in roots {
         world.entity_mut(e).insert(delta);
@@ -3265,7 +3546,12 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         }
     });
     let mut take = v.take_along;
-    if ui.checkbox(&mut take, format!("вместе с вещами внутри ({})", v.carried)).on_hover_text("Вещи, свет и звуки внутри постройки и на ней едут, копируются и удаляются вместе с ней").changed() {
+    let r = ui.checkbox(&mut take, format!("вместе с вещами внутри ({})", v.carried_things())).on_hover_text(CARRY_TIP);
+    theme::mark(ui.ctx(), "brush:take_along", r.rect);
+    if r.hovered() {
+        show_carry();
+    }
+    if r.changed() {
         actions.push(Action::Brush(BrushReq { op: "take_along".into(), on: Some(take), ..Default::default() }));
     }
     ui.add_space(6.0);
@@ -3291,7 +3577,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             actions.push(req("hide"));
         }
         if theme::icon_button(ui, set, Icon::Delete, "Удалить", false, true).clicked() {
-            actions.push(req("delete"));
+            actions.push(Action::Brush(BrushReq { op: "delete".into(), ask: Some(true), ..Default::default() }));
         }
     });
     if let Some(h) = v.height {

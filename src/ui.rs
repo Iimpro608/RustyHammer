@@ -3147,6 +3147,7 @@ fn ui_system(
         }
         extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        extra::brush_ask(&ctx, &mut cx, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;
         extra::finder_bar(&ctx, u, &finder, cx.actions, s, view_rect);

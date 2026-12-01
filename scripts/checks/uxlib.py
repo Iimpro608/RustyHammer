@@ -59,13 +59,7 @@ class Ed:
         for _ in range(600):
             s = self.call(cmd='status')
             if s.get('loaded') or s.get('state') == 'ready':
-                # the guided tour opens by itself on a first start
-                for _ in range(20):
-                    self.settle(3)
-                    if self.ui().get('tour') is not None:
-                        self.call(cmd='ui', tour=-1)
-                        self.settle(3)
-                        break
+                self.settle(6)
                 return s
             time.sleep(0.5)
         raise RuntimeError('map did not load')

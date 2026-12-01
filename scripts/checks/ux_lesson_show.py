@@ -10,7 +10,7 @@ import sys, time
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
 from uxlib import Ed, centre
 
-IDS = sys.argv[1:] or ['house']
+IDS = sys.argv[1:] or ['build']
 e = Ed()
 
 
@@ -54,8 +54,6 @@ for n, lid in enumerate(IDS):
             break
         time.sleep(0.5)
     e.settle(30)
-    if e.ui().get('tour') is not None:
-        e.inp({'key': 'Escape'}, frames=6)
     f0 = e.call(cmd='status').get('file')
     e.check(wait_mark('starter:lessons', tries=30) is not None, f'{lid}: the empty map\'s tiles offer «Учиться по шагам…»')
     e.shot(f'{lid}_starter')
@@ -76,6 +74,9 @@ for n, lid in enumerate(IDS):
     shown, skipped, stuck = [], [], []
     for k in range(of):
         ls = lesson()
+        # a step this build has no tool for is passed over by the lesson itself
+        if ls and (ls.get('step') or 0) > k:
+            continue
         if not ls or ls.get('step') != k:
             e.check(False, f'{lid}: step {k + 1} is on the card ({ls})')
             break

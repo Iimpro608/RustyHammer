@@ -798,9 +798,6 @@ pub struct UiReq {
     pub problems: Option<bool>,
     #[serde(default)]
     pub history: Option<bool>,
-    /// Tour step to show; -1 closes it.
-    #[serde(default)]
-    pub tour: Option<i32>,
     /// The 2D views to have open: "top", "front", "side".
     #[serde(default)]
     pub views: Option<Vec<String>>,

@@ -369,7 +369,7 @@ pub fn brushes_of(doc: &Doc) -> Vec<BrushIn> {
         .collect()
 }
 
-fn marks_of(doc: &Doc) -> (HashSet<u64>, Vec<V3>) {
+pub(super) fn marks_of(doc: &Doc) -> (HashSet<u64>, Vec<V3>) {
     let mut sides = HashSet::new();
     let mut decals = Vec::new();
     for (_, e) in doc.points() {
@@ -772,6 +772,9 @@ pub fn panel(ui: &mut egui::Ui, ready: bool, rev: (u64, u64), actions: &mut Acti
         actions.push(Action::Opt(super::OptReq { op: op.into(), index, on, ..Default::default() }));
     };
     let h = cell().lock().unwrap();
+    if super::summary::take_focus("hidden") {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.label(egui::RichText::new("Невидимые грани").strong());
     ui.label(theme::faint("Стороны блоков, которых игрок не увидит ни с какой точки: к ним вплотную приставлен другой блок или они спрятаны внутри него. Игра всё равно их рисует и считает для них свет. Их можно закрасить «пустотой» (nodraw) — в игре ничего не изменится, а карте станет легче."));
     let b = ui.add_enabled(ready && !h.busy, egui::Button::new(if h.busy { "Ищу…" } else { "Найти невидимые грани" }).min_size(egui::vec2(ui.available_width(), 28.0)));

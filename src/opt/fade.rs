@@ -104,7 +104,9 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
         let had = e.get("fademaxdist").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0);
         let end = match pick {
             Pick::Small => {
-                if had.is_some() || !f.ok {
+                // a named or parented prop may be a moving part the map's logic drives
+                let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
+                if had.is_some() || !f.ok || busy("targetname") || busy("parentname") {
                     continue;
                 }
                 match props::fade_for(size) {
@@ -152,9 +154,15 @@ fn set_metres(m: u32) {
 
 fn apply(world: &mut World) -> Result<usize, String> {
     let rev = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision)).ok_or("карта ещё не открыта")?;
-    let (list, srev) = with(|s| (s.copies.clone(), s.rev));
+    let (list, srev, pick) = with(|s| (s.copies.clone(), s.rev, s.pick));
     if srev != rev {
         return Err("карта изменилась — выберите модели заново".into());
+    }
+    if pick == Pick::Selected {
+        let sel: std::collections::BTreeSet<u64> = world.get_resource::<crate::editor::Selection>().map(|s| s.ids.clone()).unwrap_or_default();
+        if !list.iter().all(|c| sel.contains(&c.id)) {
+            return Err("выбор изменился — нажмите «Выбранные модели» снова".into());
+        }
     }
     if list.is_empty() {
         return Err("нечего менять".into());
@@ -260,6 +268,9 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
         actions.push(Action::Opt(super::OptReq { op: op.into(), index, ..Default::default() }));
     };
     let s = cell().lock().unwrap();
+    if super::summary::take_focus("fade") {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.label(egui::RichText::new("Дальность моделей").strong());
     ui.label(theme::faint("Дальше этой дальности игра модель не рисует: мелочь вдали всё равно не разглядеть, а кадр рисуется быстрее. Вблизи всё как было."));
     ui.horizontal_wrapped(|ui| {

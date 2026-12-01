@@ -163,6 +163,9 @@ fb = sum(1 for _, _, b in res['before'] if b > 0)
 fa = [(m, b) for m, _, b in res['after'] if b > 0]
 print(f'  static props with a fade distance: {fb} → {len(fa)} of {len(res["after"])}')
 check(fb == 0 and len(fa) == len(cans) + 3, f'the BSP draws {len(fa)} of {len(res["after"])} props only up to their distance (was {fb})')
+want = sorted([(CAN, 800.0, 1000.0)] * len(cans) + [(DRUM, round(int(dm) * 0.8), float(dm))] * 2 + [(COUCH, 2400.0, 3000.0), (LAMP, 0.0, 0.0)])
+got = sorted((m, round(a), round(b)) for m, a, b in res['after'])
+check([(m, round(a), round(b)) for m, a, b in want] == got, f'each compiled prop has its own distances: {got}')
 check(not any(m == LAMP for m, _ in fa), 'the lamp post is drawn at any distance as before')
 if not A.FAILS:
     shutil.rmtree(cdir, ignore_errors=True)

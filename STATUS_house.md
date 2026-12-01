@@ -484,3 +484,12 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
 - The milbeams003 thumbnail is dark because the texture is: the map ships its own `content-build/iobi_map/materials/wood/milbeams003` (plain LightmappedGeneric, opaque DXT1, mean colour 67,63,52) instead of the HL2 one. Not a thumbnail bug.
 - New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_roof`, `build_stairs`, `build_fence`, `build_found`, `build_level_up`, `build_level_down`.
+
+## Turning blocks by a step (2026-12-01)
+
+- The ring of «Вращать» turns blocks by a step of their own (`Settings.block_turn`, default 15°); things keep the global angle step. The step strip shows the chips 5° 15° 45° 90° for blocks (`step:turn:<n>`, brush op `turn_step`) instead of −/+. Ctrl turns freely, as everywhere.
+- The readout by the cursor says «поворот +N°», and «не прямой угол: углы не на сетке» when the turn is not a multiple of 90°. The ground label by the cursor no longer shows during a drag (it covered the readout).
+- Pivot (`brushes::turn_pivot`): the middle of the selection's bottom on the block step; the rings are drawn there, so the preview is the result. A selection still standing exactly where the last turn left it turns about the same pivot again, so four quarter turns give the block back byte for byte (both the ring and ⟲/⟳ 90°).
+- A free turn whose rounded planes would cost a block a face is refused («Так не повернуть: у блока пропала бы грань…»); quarter turns are exact and not checked. A selected block off the right angle gets a faint line on its card (`brush:off_turn`, `info.off_turn`).
+- Not offered: turning about a picked point (the pivot is always the selection's middle); snapping a free turn to whole-number directions (needs owner_edits.py to change with it, see «Blocks turned with «Повернуть» keep fractional sides»).
+- Check `scripts/checks/turn_blocks.py [scale]` (25 checks) passes at 1.0: strip chips, 15° default, ring drag ends on a multiple of 15° and is one undo step, Ctrl free, 4 × 90° by ring byte-identical with whole-unit corners each time, 15° readout warning, texture coordinates at all 24 face corners unchanged (texture lock), card line, save → reopen, vbsp++ quiet and the BSP has the four 15° planes. Brush op `text` returns a brush's text for checks.

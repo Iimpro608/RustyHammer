@@ -223,8 +223,13 @@ pub fn corner_points(planes: &[Vec<V3>]) -> Vec<Vec<V3>> {
 
 /// Not a quarter turn: the planes are then written through the face corners, with a fourth decimal,
 /// so touching faces of different sizes stay within 0.001 of each other.
-fn free_turn(m: &Rigid) -> bool {
+pub fn free_turn(m: &Rigid) -> bool {
     m.r.iter().flatten().any(|x| *x != -1.0 && *x != 0.0 && *x != 1.0)
+}
+
+/// Faces the brush really has: sides whose plane is sound and leaves a polygon of at least three corners.
+pub fn face_count(text: &str) -> usize {
+    parse(text).map_or(0, |s| crate::brush::solid_faces(&s).0.len())
 }
 
 /// "[x y z shift] scale" moved with the brush: the texture stays where it was on the surface.

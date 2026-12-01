@@ -174,6 +174,13 @@ pub struct BrushSel {
     /// Walls «Сделать полым» just made and their thickness: the card says so while they stay selected.
     pub hollowed: Option<(BTreeSet<u64>, f64)>,
     drag: Option<(Transform, Vec<(Entity, Transform)>)>,
+    /// Blocks inside the selection and on it that go along with it, like `carried`; whole brush entities only.
+    pub carried_solids: Vec<u64>,
+    /// The last turn: the selection, its box after the turn and the pivot. A selection still standing
+    /// exactly there turns about the same pivot again, so four quarter turns bring it back bit for bit.
+    turned: Option<(BTreeSet<u64>, [f64; 3], [f64; 3], [f64; 3])>,
+    /// Delete was asked for with things inside: the question shows until it is answered or the selection changes.
+    pub ask_delete: bool,
 }
 
 /// How near the pulled side of the selection's box a corner must be to go with it, Source units: the end
@@ -296,6 +303,15 @@ pub struct BrushView {
     pub wall_floor: f64,
     /// The openings as the card lists them: those of `holes`, or those of a wall with round ones.
     pub cuts: Vec<crate::cutout::HoleRow>,
+    /// Blocks and brush entities' blocks going along with the selection, and their boxes.
+    pub carried_solids: usize,
+    pub carry_boxes: Vec<([f64; 3], [f64; 3])>,
+    /// Things going along with the selection, for their outline.
+    pub carried_ids: Vec<u64>,
+    /// Selected blocks turned off the right angle: their corners are not on whole units.
+    pub off_turn: usize,
+    /// Delete waits for an answer: blocks and things that would go.
+    pub ask_delete: Option<(usize, usize)>,
 }
 
 /// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
@@ -426,6 +442,9 @@ pub struct BrushReq {
     /// «cut_size», «hole_size»: an opening's width, height and height above the wall's bottom.
     #[serde(default)]
     pub size: Option<[f64; 3]>,
+    /// «delete» from the interface: with things inside, ask first instead of deleting.
+    #[serde(default)]
+    pub ask: Option<bool>,
 }
 
 /// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
@@ -1496,9 +1515,16 @@ fn refresh_view(world: &mut World) {
     if !v.cuts.is_empty() {
         v.cutter = None;
     }
+    if s.ids.len() <= 64 {
+        let ed = world.resource::<Editor>();
+        v.off_turn = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).filter(|t| !brushedit::has_disp(t)).filter(|t| {
+            let (whole, all) = brushedit::integer_coords(t);
+            whole < all
+        }).count();
+    }
     if s.ids.len() == 1 {
         let id = *s.ids.iter().next().unwrap();
-        v.flat_top = world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
+        v.flat_top =world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
     }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
         v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
@@ -1762,13 +1788,28 @@ fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u6
     (solids, ents)
 }
 
-fn pivot_of(world: &World, grid: bool) -> [f64; 3] {
-    let s = world.resource::<BrushSel>();
-    let b = world.resource::<Brushes>();
-    let Some((lo, hi)) = b.bounds(&s.ids) else { return [0.0; 3] };
-    let step = if grid { world.resource::<ViewState>().block_grid() as f64 } else { 1.0 };
-    let r = |v: f64| (v / step).round() * step;
-    [r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()]
+/// Where the selected blocks turn: the middle of their bottom on the move step (whole units with snapping
+/// off), so a quarter turn leaves whole-unit corners on whole units. A selection still standing where the
+/// last turn put it turns about that turn's pivot again.
+pub fn turn_pivot(world: &World) -> Option<[f64; 3]> {
+    let s = world.get_resource::<BrushSel>()?;
+    let b = world.get_resource::<Brushes>()?;
+    let (lo, hi) = b.bounds(&s.ids)?;
+    if let Some((ids, l, h, p)) = &s.turned {
+        if *ids == s.ids && *l == lo && *h == hi {
+            return Some(*p);
+        }
+    }
+    let v = world.resource::<ViewState>();
+    let step = if v.snap { v.block_grid() as f64 } else { 1.0 };
+    let r = |x: f64| (x / step).round() * step;
+    Some([r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()])
+}
+
+fn remember_turn(world: &mut World, pivot: [f64; 3]) {
+    let ids = world.resource::<BrushSel>().ids.clone();
+    let bx = world.resource::<Brushes>().bounds(&ids);
+    world.resource_mut::<BrushSel>().turned = bx.map(|(lo, hi)| (ids, lo, hi, pivot));
 }
 
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
@@ -1812,6 +1853,18 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
             let _s = info_span!("brushes_moved_states").entered();
             states_of(world, ids, &mine, m)
         };
+        // a free turn writes planes through rounded corners: a sliver could lose a face, and such a brush
+        // must never reach the file
+        if brushedit::free_turn(m) {
+            let ed = world.resource::<Editor>();
+            for (id, t, _) in &s {
+                if let (Some(new), Some(old)) = (t.as_deref(), ed.doc.solid(*id)) {
+                    if brushedit::face_count(new) < brushedit::face_count(old) {
+                        return Err("Так не повернуть: у блока пропала бы грань — он слишком тонкий для такого угла. Поверните на угол, кратный 90°, или сделайте блок толще".into());
+                    }
+                }
+            }
+        }
         mechs.push((crate::mech::owners_moving(world, &s.iter().map(|s| s.0).collect()), *m));
         // built parts take their recipe along, or become plain brushes
         let (s, e, r) = crate::build::follow::follow(world, Some(m), s, e);
@@ -1916,7 +1969,6 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
     if !world.contains_resource::<Brushes>() {
         return Err("the map is not loaded".into());
     }
-    let snap = world.resource::<ViewState>().snap;
     match r.op.as_str() {
         "select" => {
             let id = match (r.brush, r.ray, r.at) {
@@ -2078,14 +2130,26 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         }
         "rotate" => {
             let deg = r.deg.ok_or("deg")?;
-            let pivot = r.pivot.unwrap_or_else(|| pivot_of(world, snap));
+            let pivot = r.pivot.or_else(|| turn_pivot(world)).ok_or("no brushes selected")?;
             let mut m = Rigid::rot_z(deg, pivot);
             m.lock = r.lock.unwrap_or(true);
-            commit(world, "Повернуть блоки", &m)
+            let v = commit(world, "Повернуть блоки", &m)?;
+            remember_turn(world, pivot);
+            Ok(v)
         }
         "transform" => {
             let m = Rigid { r: r.r.ok_or("r")?, t: r.t.unwrap_or([0.0; 3]), lock: r.lock.unwrap_or(true) };
-            commit(world, "Переместить блоки", &m)
+            let turn = m.r != Rigid::translate([0.0; 3]).r;
+            let v = commit(world, if turn { "Повернуть блоки" } else { "Переместить блоки" }, &m)?;
+            if let Some(p) = r.pivot.filter(|_| turn) {
+                remember_turn(world, p);
+            }
+            Ok(v)
+        }
+        "turn_step" => {
+            let deg = r.deg.filter(|d| *d >= 1.0 && *d <= 90.0).ok_or("turn_step: deg 1..90")?;
+            world.resource_mut::<crate::settings::Settings>().block_turn = deg as f32;
+            info(world)
         }
         "box" => {
             let (Some(a), Some(b)) = (r.lo, r.hi) else { return Err("box: give lo and hi".into()) };
@@ -2125,6 +2189,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut v = info(world)?;
             v["created"] = json!(sid);
             Ok(v)
+        }
+        "text" => {
+            let Some(id) = r.brush else { return Err("text: give brush".into()) };
+            let ed = world.resource::<Editor>();
+            let text = ed.doc.solid(id).ok_or_else(|| format!("{id}: no such brush"))?;
+            Ok(json!({"text": text, "owner": ed.doc.solid_owner(id).and_then(|o| o.entity())}))
         }
         "corners" => {
             let Some(id) = r.brush else { return Err("corners: give brush".into()) };
@@ -2839,6 +2909,12 @@ pub fn info(world: &mut World) -> ActionResult {
         "cuts": v.cuts,
         "hollowed": v.hollowed,
         "hollow_flash": world.get_resource::<HollowFlash>().filter(|f| f.live()).map(|f| f.boxes.len()),
+        "turn_step": world.get_resource::<crate::settings::Settings>().map(|s| s.block_turn),
+        "turn_pivot": turn_pivot(world),
+        "off_turn": v.off_turn,
+        "carried_solids": v.carried_solids,
+        "carried_solid_ids": s.carried_solids.iter().take(64).collect::<Vec<_>>(),
+        "ask_delete": v.ask_delete,
     }))
 }
 
@@ -2916,7 +2992,8 @@ pub fn handle_pivot(world: &World) -> Option<Vec3> {
         return None;
     }
     let v = world.resource::<BrushView>();
-    let c = [(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, v.lo[2]];
+    // the rings stand on the pivot the turn will really use
+    let c = turn_pivot(world).unwrap_or([(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, v.lo[2]]);
     Some(Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32])))
 }
 
@@ -2972,11 +3049,11 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
     } else {
         bevy_quat_to_src_m3(rot)
     };
-    let pivot = {
+    let pivot = turn_pivot(world).unwrap_or_else(|| {
         let p = to_source(pivot);
         let st = if snap { grid } else { 1.0 };
         [(p[0] as f64 / st).round() * st, (p[1] as f64 / st).round() * st, (p[2] as f64).round()]
-    };
+    });
     let mv = to_source(t);
     let mv = [mv[0] as f64, mv[1] as f64, mv[2] as f64].map(|c| if snap { (c / grid).round() * grid } else { (c * 1000.0).round() / 1000.0 });
     let rp = [
@@ -2986,7 +3063,7 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
     ];
     let m = Rigid { r, t: [pivot[0] - rp[0] + mv[0], pivot[1] - rp[1] + mv[1], pivot[2] - rp[2] + mv[2]], lock: true };
     if !m.is_identity() {
-        world.resource_mut::<crate::actions::Actions>().push(Action::Brush(BrushReq { op: "transform".into(), r: Some(m.r), t: Some(m.t), ..Default::default() }));
+        world.resource_mut::<crate::actions::Actions>().push(Action::Brush(BrushReq { op: "transform".into(), r: Some(m.r), t: Some(m.t), pivot: Some(pivot), ..Default::default() }));
     }
 }
 
@@ -3064,6 +3141,10 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     if let Some(t) = v.hollowed {
         let r = ui.label(egui::RichText::new(format!("Внутри пусто: стены по {t:.0} ед. Снаружи блок выглядит как прежде; голубой контур сквозь стены показал пустоту внутри.")).color(egui::Color32::from_rgb(115, 215, 255)));
         theme::mark(ui.ctx(), "brush:hollowed", r.rect);
+    }
+    if v.off_turn > 0 {
+        let r = ui.label(theme::faint("Повёрнут не на прямой угол: углы блока не на сетке. Так можно; соседние блоки ставьте вплотную к его граням, а не по сетке. ⟲ 90° сохраняет углы на сетке."));
+        theme::mark(ui.ctx(), "brush:off_turn", r.rect);
     }
     if v.released > 0 {
         let r = ui.label(egui::RichText::new(format!("Постройка стала простыми блоками ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));

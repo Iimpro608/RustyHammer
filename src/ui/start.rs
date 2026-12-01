@@ -1041,6 +1041,14 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
                 actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
                 ui.close();
             }
+            let r = ui
+                .add_enabled(ready && !s.dialog_open(), egui::Button::new("Отдать карту товарищу…"))
+                .on_hover_text("Один файл: карта и все наборы, из которых она берёт модели и текстуры. Товарищ перетащит его в окно своего редактора — и карта откроется со всеми вещами");
+            theme::mark(ui.ctx(), "file:share", r.rect);
+            if r.clicked() {
+                actions.push(Action::Assets(crate::content::AssetsReq::ShareMap { path: None, whole_mine: false }));
+                ui.close();
+            }
             let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
             theme::mark(ui.ctx(), "file:buildset", r.rect);
             if r.clicked() {

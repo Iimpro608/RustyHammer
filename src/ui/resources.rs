@@ -14,7 +14,7 @@ use super::theme::{self, ACCENT, TEXT_DIM};
 use super::{Tool, UiState};
 use crate::actions::{Action, Actions};
 use crate::catalog::Catalog;
-use crate::content::import::{SURFACES, Second, Use};
+use crate::content::import::{Clear, SURFACES, Second, Use};
 use crate::content::{self, Kind};
 use crate::editor::Selection;
 use crate::icons::{self, Icon};
@@ -478,15 +478,23 @@ fn push(actions: &mut Actions, v: serde_json::Value) {
 
 // ------------------------------------------------------------------------------------------ the card
 
-/// The «Новый материал» card for the first waiting picture.
+/// Texts to paste into a picture generator: code, what it is for, the text.
+const AI_PROMPTS: &[(&str, &str, &str)] = &[
+    ("wall", "Стена", "Seamless tileable texture of an old plastered brick wall, flat front view, no perspective, even soft lighting, no shadows, no objects, photorealistic, square 1024x1024"),
+    ("window", "Окно", "Front view of a single old wooden window with a white painted frame and dark glass, flat orthographic view, no perspective, the window fills the whole picture edge to edge, even lighting, photorealistic, 512x1024"),
+    ("floor", "Пол", "Seamless tileable texture of worn wooden floor planks, top-down view, no perspective, even lighting, no shadows, photorealistic, square 1024x1024"),
+];
+
+/// The «Своя текстура из картинки» card for the first waiting picture.
 pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette: Option<Res<crate::paint::Palette>>) -> Result {
-    let Some(card) = content::shared().cards.front().cloned() else { return Ok(()) };
     let ctx = contexts.ctx_mut()?.clone();
+    super::packs::window(&ctx, &mut actions);
+    let Some(card) = content::shared().cards.front().cloned() else { return Ok(()) };
     let waiting = content::shared().cards.len();
     let mut tab = TAB.lock().unwrap();
     let mut edit = card.clone();
     let (mut create, mut cancel) = (false, false);
-    egui::Window::new("Новый материал").id(egui::Id::new("res_card")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).default_width(470.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+    egui::Window::new("Своя текстура из картинки").id(egui::Id::new("res_card")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).default_width(500.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
         theme::mark(ui.ctx(), "card:window", ui.max_rect());
         ui.horizontal(|ui| {
             let key = format!("img:{}", card.image.display());
@@ -502,83 +510,159 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 ui.label(theme::faint("Так он будет подписан в списках"));
             });
         });
-        ui.add_space(8.0);
-        ui.label("Для чего");
-        ui.horizontal(|ui| {
-            for (u, label, tip) in [(Use::Wall, "Стены и пол", "Для построек, полов, крыш"), (Use::Ground, "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле")] {
-                let on = edit.usage == u;
-                let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(200.0, 36.0)));
-                theme::mark(ui.ctx(), format!("card:use:{}", if u == Use::Wall { "wall" } else { "ground" }), b.rect);
-                if b.on_hover_text(tip).clicked() {
-                    edit.usage = u;
-                    if u == Use::Ground && edit.surface == "stone" {
-                        edit.surface = "dirt".into();
-                    }
-                }
-            }
-        });
-        if edit.usage == Use::Ground {
-            ui.add_space(8.0);
-            ui.label("С чем смешивать");
-            ui.horizontal(|ui| {
-                let t = match &edit.second {
-                    Some(Second::Image(p)) => {
-                        let vtf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtf"));
-                        tab.pic(&ctx, &format!("img:{}", p.display()), p, vtf)
-                    }
-                    _ => None,
-                };
-                preview(ui, t, 72.0);
-                ui.vertical(|ui| {
-                    match &edit.second {
-                        Some(Second::Image(p)) => {
-                            ui.label(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                        }
-                        Some(Second::Texture(tx)) => {
-                            ui.label(format!("с карты: {}", crate::paint::name_of(tx)));
-                        }
-                        None => {
-                            ui.label(egui::RichText::new("Перетащите сюда вторую картинку").color(ACCENT));
-                        }
-                    }
-                    let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
-                    if !swatches.is_empty() {
-                        let cur = match &edit.second {
-                            Some(Second::Texture(t)) => swatches.iter().find(|s| &s.0 == t).map(|s| s.1.clone()).unwrap_or_default(),
-                            _ => "или текстура с карты…".into(),
-                        };
-                        let c = egui::ComboBox::from_id_salt("card_second").selected_text(cur).width(220.0).show_ui(ui, |ui| {
-                            for (tx, name) in &swatches {
-                                if ui.selectable_label(matches!(&edit.second, Some(Second::Texture(t)) if t == tx), name).clicked() {
-                                    edit.second = Some(Second::Texture(tx.clone()));
-                                }
-                            }
-                        });
-                        theme::mark(ui.ctx(), "card:second_map", c.response.rect);
-                        ui.label(theme::faint("Текстура с карты — тогда новую можно рисовать прямо по старой земле"));
-                    }
-                });
-            });
+        if let Some((w, h)) = card.size {
+            let (tw, th) = (crate::content::vtf::target_side(w), crate::content::vtf::target_side(h));
+            let text = if (tw, th) == (w, h) {
+                format!("Картинка {w}×{h} — подходит как есть.")
+            } else {
+                format!("Картинка {w}×{h} станет {tw}×{th}: игра берёт стороны 4, 8, 16 … 1024 точек.")
+            };
+            ui.label(theme::faint(text));
         }
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Звук шагов");
-            let cur = SURFACES.iter().find(|(k, _)| *k == edit.surface).map(|(_, r)| *r).unwrap_or("камень");
-            let c = egui::ComboBox::from_id_salt("card_surface").selected_text(cur).width(140.0).show_ui(ui, |ui| {
-                for (k, r) in SURFACES {
-                    if ui.selectable_label(edit.surface == *k, *r).clicked() {
-                        edit.surface = k.to_string();
+        // only the choices scroll: «Создать» stays in sight on a small window
+        let body = (theme::work_rect().height() - 300.0).max(160.0);
+        egui::ScrollArea::vertical().id_salt("card_body").max_height(body).auto_shrink([false, true]).show(ui, |ui| {
+            ui.label("Для чего");
+            ui.horizontal_wrapped(|ui| {
+                for (u, code, label, tip) in [
+                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: щёлкните грань и выберите текстуру"),
+                    (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
+                    (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
+                ] {
+                    let on = edit.usage == u;
+                    let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
+                    theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
+                    if b.on_hover_text(tip).clicked() {
+                        edit.usage = u;
+                        if u == Use::Ground && edit.surface == "rock" {
+                            edit.surface = "dirt".into();
+                        }
                     }
                 }
             });
-            theme::mark(ui.ctx(), "card:surface", c.response.rect);
+            if edit.usage == Use::Wall {
+                ui.add_space(6.0);
+                ui.label("Как ляжет на грань");
+                ui.horizontal(|ui| {
+                    for (fit, code, label, tip) in
+                        [(false, "tile", "Повторять плиткой", "Рисунок повторяется по грани, как кирпич или доски"), (true, "fit", "Одна картинка на всю грань", "Картинка растягивается ровно на грань, на которую её положили: окно, ворота, вывеска")]
+                    {
+                        let r = ui.radio(edit.fit == fit, label).on_hover_text(tip);
+                        theme::mark(ui.ctx(), format!("card:fit:{code}"), r.rect);
+                        if r.clicked() {
+                            edit.fit = fit;
+                        }
+                    }
+                });
+            }
+            if edit.usage != Use::Ground {
+                if card.alpha {
+                    ui.add_space(6.0);
+                    ui.label("Прозрачные места картинки");
+                    ui.horizontal(|ui| {
+                        for (c, code, label, tip) in [
+                            (Clear::Cut, "cut", "Дырки", "Прозрачное станет сквозным, с чёткими краями: решётка, листва, забор"),
+                            (Clear::Soft, "soft", "Полупрозрачно", "Видно насквозь настолько, насколько прозрачна картинка: стекло, дым"),
+                            (Clear::None, "none", "Не нужны", "Картинка без дырок"),
+                        ] {
+                            let r = ui.radio(edit.clear == c, label).on_hover_text(tip);
+                            theme::mark(ui.ctx(), format!("card:clear:{code}"), r.rect);
+                            if r.clicked() {
+                                edit.clear = c;
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                let r = ui.checkbox(&mut edit.glow, "Светится в темноте").on_hover_text("Картинка видна и без ламп: светящееся окно, вывеска. Сама вокруг не светит — для этого поставьте рядом лампу");
+                theme::mark(ui.ctx(), "card:glow", r.rect);
+            }
+            if edit.usage == Use::Ground {
+                ui.add_space(8.0);
+                ui.label("С чем смешивать");
+                ui.horizontal(|ui| {
+                    let t = match &edit.second {
+                        Some(Second::Image(p)) => {
+                            let vtf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtf"));
+                            tab.pic(&ctx, &format!("img:{}", p.display()), p, vtf)
+                        }
+                        _ => None,
+                    };
+                    preview(ui, t, 72.0);
+                    ui.vertical(|ui| {
+                        match &edit.second {
+                            Some(Second::Image(p)) => {
+                                ui.label(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                            }
+                            Some(Second::Texture(tx)) => {
+                                ui.label(format!("с карты: {}", crate::paint::name_of(tx)));
+                            }
+                            None => {
+                                ui.label(egui::RichText::new("Перетащите сюда вторую картинку").color(ACCENT));
+                            }
+                        }
+                        let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
+                        if !swatches.is_empty() {
+                            let cur = match &edit.second {
+                                Some(Second::Texture(t)) => swatches.iter().find(|s| &s.0 == t).map(|s| s.1.clone()).unwrap_or_default(),
+                                _ => "или текстура с карты…".into(),
+                            };
+                            let c = egui::ComboBox::from_id_salt("card_second").selected_text(cur).width(220.0).show_ui(ui, |ui| {
+                                for (tx, name) in &swatches {
+                                    if ui.selectable_label(matches!(&edit.second, Some(Second::Texture(t)) if t == tx), name).clicked() {
+                                        edit.second = Some(Second::Texture(tx.clone()));
+                                    }
+                                }
+                            });
+                            theme::mark(ui.ctx(), "card:second_map", c.response.rect);
+                            ui.label(theme::faint("Текстура с карты — тогда новую можно рисовать прямо по старой земле"));
+                        }
+                    });
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Звук шагов");
+                let cur = SURFACES.iter().find(|(k, _)| *k == edit.surface).map(|(_, r)| *r).unwrap_or("камень");
+                let c = egui::ComboBox::from_id_salt("card_surface").selected_text(cur).width(140.0).show_ui(ui, |ui| {
+                    for (k, r) in SURFACES {
+                        if ui.selectable_label(edit.surface == *k, *r).clicked() {
+                            edit.surface = k.to_string();
+                        }
+                    }
+                });
+                theme::mark(ui.ctx(), "card:surface", c.response.rect);
+            });
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new("Картинка из генератора по описанию").id_salt("card_ai").show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        "Лучше всего подходит квадратная картинка, например 1024×1024, снятая прямо, без перспективы и теней от солнца. \
+                     Если она будет повторяться плиткой, попросите бесшовную — края должны сходиться.",
+                    )
+                    .wrap(),
+                );
+                ui.label(theme::faint("Готовый текст для любого генератора картинок — скопируйте и допишите своё:"));
+                for (code, label, text) in AI_PROMPTS {
+                    ui.horizontal(|ui| {
+                        let b = ui.small_button("Копировать");
+                        theme::mark(ui.ctx(), format!("card:ai:{code}"), b.rect);
+                        if b.clicked() {
+                            ui.ctx().copy_text(text.to_string());
+                        }
+                        ui.label(*label);
+                    });
+                    ui.add(egui::Label::new(theme::faint(*text)).wrap());
+                }
+            });
         });
         if let Some(e) = &card.error {
             ui.colored_label(theme::ERROR, e);
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let ready = !edit.title.trim().is_empty() && (edit.usage == Use::Wall || edit.second.is_some());
+            let ready = !edit.title.trim().is_empty() && (edit.usage != Use::Ground || edit.second.is_some());
             let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Создать").size(16.0)).min_size(vec2(140.0, 36.0)));
             theme::mark(ui.ctx(), "card:create", b.rect);
             create = b.clicked();
@@ -594,11 +678,14 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            if c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface {
+            if c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
                 c.second = edit.second;
                 c.surface = edit.surface;
+                c.fit = edit.fit;
+                c.clear = edit.clear;
+                c.glow = edit.glow;
                 c.error = None;
             }
         }

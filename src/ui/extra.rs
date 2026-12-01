@@ -1361,6 +1361,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         ui.label(theme::faint("То, что в игре будет выглядеть или работать неправильно. Наведите на кнопку — в 3D-виде видно, что она сделает. Любое исправление отменяется Ctrl+Z."));
         ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
         crate::ui::resources::workshop_block(ui, cx.actions, "problems");
+        crate::ui::packs::problems_block(ui, cx.actions);
         let mut by_kind: HashMap<Trouble, Vec<&work::Problem>> = HashMap::new();
         for p in &pr.items {
             by_kind.entry(p.kind).or_default().push(p);

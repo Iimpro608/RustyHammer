@@ -363,6 +363,10 @@ fn header(ui: &mut egui::Ui, u: &UiState, e: &Ent, id: u64, groups: &Groups, cat
             ui.label(theme::dim(tech));
             if let Some(m) = &model {
                 ui.label(theme::faint(m));
+                if let Some(p) = crate::content::library::holder(m) {
+                    let r = ui.label(theme::dim(format!("из набора «{p}»")));
+                    theme::mark(ui.ctx(), "card:pack", r.rect);
+                }
             }
         });
     });

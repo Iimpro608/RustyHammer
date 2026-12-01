@@ -478,6 +478,7 @@ pub fn copy(world: &mut World, ids: &[u64]) -> ActionResult {
     let list: Vec<Ent> = ids.iter().map(|id| editor::clone_for_copy(&actions::get_ent(world, *id))).collect();
     let n = list.len();
     world.insert_resource(Clip { ents: list, anchor });
+    crate::content::clip::mark_copy();
     Ok(json!({"copied": n, "anchor": anchor}))
 }
 

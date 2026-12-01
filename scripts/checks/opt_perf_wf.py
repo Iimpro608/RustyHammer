@@ -49,7 +49,16 @@ def measure(e, what, start, done, limit=600):
     sec = time.time() - t0
     p = perf(e)
     print(f'  {what}: {sec:.1f} s, longest frame {worst(p)} ms, result {json.dumps(r, ensure_ascii=False)[:160]}')
+    check(r is not None, f'{what}: finished in {sec:.1f} s')
     return sec, p, r
+
+
+def longest(p):
+    return p.get('ms_max') or 0
+
+
+# a worker search must not show as a pause; the doors and models searches run on the main thread once per press
+WORKER_MS, MAIN_MS = 50, 150
 
 
 e = A.Ed('perf', args=[vmf])
@@ -70,29 +79,35 @@ try:
     time.sleep(8)
     p2 = perf(e)
     print('  idle, «Оптимизация» open:', worst(p2))
+    check(longest(p1) <= MAIN_MS, f'opening the mode and counting: longest frame {longest(p1)} ms (limit {MAIN_MS})')
+    check(longest(p2) <= WORKER_MS, f'the mode open and idle does not stutter: longest frame {longest(p2)} ms')
 
     def hidden_done():
         h = e.call(cmd='opt', op='hidden')
         return {'count': h['count'], 'ms': h['ms']} if h['scanned'] and not h['busy'] else None
-    measure(e, 'hidden faces', lambda: e.call(cmd='opt', op='hidden_scan'), hidden_done)
+    _, ph, _ = measure(e, 'hidden faces', lambda: e.call(cmd='opt', op='hidden_scan'), hidden_done)
+    check(longest(ph) <= WORKER_MS, f'hidden faces search holds no frame: {longest(ph)} ms')
 
     def detail_done():
         x = e.call(cmd='opt', op='detail')
         return {'count': x['count'], 'ms': x['ms']} if x['scanned'] and not x['busy'] else None
-    measure(e, 'small blocks', lambda: e.call(cmd='opt', op='detail_scan'), detail_done)
+    _, pd, _ = measure(e, 'small blocks', lambda: e.call(cmd='opt', op='detail_scan'), detail_done)
+    check(longest(pd) <= WORKER_MS, f'small blocks search holds no frame: {longest(pd)} ms')
 
     def portal_done():
         x = e.call(cmd='opt', op='portal')
         return {'count': x['count'], 'covered': x.get('covered')} if x['scanned'] else None
-    t = time.time()
-    measure(e, 'doors (main thread)', lambda: e.call(cmd='opt', op='portal_scan'), portal_done)
+    _, pp, _ = measure(e, 'doors (main thread)', lambda: e.call(cmd='opt', op='portal_scan'), portal_done)
+    check(longest(pp) <= MAIN_MS, f'doors search: longest frame {longest(pp)} ms (limit {MAIN_MS})')
 
     def fade_done():
         x = e.call(cmd='opt', op='fade')
         return {'count': x['count'], 'tris': x.get('tris'), 'note': x.get('note')}
-    measure(e, 'small models (main thread)', lambda: e.try_call(cmd='opt', op='fade_small'), fade_done)
+    _, pf, _ = measure(e, 'small models (main thread)', lambda: e.try_call(cmd='opt', op='fade_small'), fade_done)
+    check(longest(pf) <= MAIN_MS, f'small models: longest frame {longest(pf)} ms (limit {MAIN_MS})')
     s = e.call(cmd='opt', op='summary')
     print('  summary timing: main', s.get('main_ms'), 'ms, worker', s.get('worker_ms'), 'ms; counts', s.get('counts'))
+    check(s.get('counts') is not None and (s.get('main_ms') or 0) <= MAIN_MS, f'summary counted, {s.get("main_ms")} ms on the main thread')
     check(True, 'shot ' + e.shot('1_opt'))
 finally:
     e.stop()

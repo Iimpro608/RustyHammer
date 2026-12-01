@@ -65,7 +65,7 @@ struct Overlay {
 }
 
 /// Top-level content folders that are indexed.
-const INDEXED: [&str; 4] = ["materials", "models", "sound", "scripts"];
+const INDEXED: [&str; 5] = ["materials", "models", "sound", "scripts", "particles"];
 
 fn indexed(n: &str) -> bool {
     INDEXED.iter().any(|d| n.len() > d.len() && n.starts_with(d) && n.as_bytes()[d.len()] == b'/')
@@ -337,6 +337,16 @@ impl Vfs {
     pub fn rescan_project(&self) {
         let root = self.project.read().unwrap().root.clone();
         self.set_project(root);
+    }
+
+    /// Every path under a folder (`particles/`), from the project and from everything mounted.
+    pub fn files_under(&self, prefix: &str) -> Vec<String> {
+        let p = normalize(prefix);
+        let mut v: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(&p)).cloned().collect();
+        v.extend(self.map.keys().filter(|k| k.starts_with(&p)).cloned());
+        v.sort();
+        v.dedup();
+        v
     }
 
     pub fn project_root(&self) -> Option<PathBuf> {

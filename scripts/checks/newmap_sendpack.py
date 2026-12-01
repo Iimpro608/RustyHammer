@@ -212,7 +212,7 @@ try:
         check(got.get(r) == src, f'in the map byte for byte: {r}')
     man = got.get('maps/посылка_particles.txt') or next((v for k, v in got.items() if k.endswith('_particles.txt')), None)
     check(man is not None and b'particles/rh_pack.pcf' in man, f'the particle manifest is in the map: {[k for k in got if k.endswith(".txt")]}')
-    check(all(k in got for k in before), 'what the build packed stays')
+    check(all(got.get(k) == v for k, v in before.items()), f'what the build packed stays byte for byte: {len(before)} entries')
     after = st.get('plan') or {}
     check(not after.get('items') and after.get('packed', 0) >= len(want), f'after packing nothing is left to put in: {len(after.get("items", []))} packed {after.get("packed")}')
     e.click('send:again', frames=8)

@@ -398,7 +398,7 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                     (format!("Шаг мельче ({})", keys(Cmd::GridSmaller)), format!("Шаг крупнее ({})", keys(Cmd::GridBigger)))
                 };
                 // with blocks selected [ and ] take more or less of the building instead of the step
-                let key = |c: Cmd| if turn || blocks { None } else { keycap::cmd(c) };
+                let key = |c: Cmd| keycap::cap(c).map(|k| if turn || blocks { keycap::Cap { text: None, ..k } } else { k });
                 let b = step_button(ui, "−", key(Cmd::GridSmaller)).on_hover_text(lo_tip);
                 theme::mark(ui.ctx(), "step:smaller", b.rect);
                 if b.clicked() {
@@ -424,16 +424,19 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
     theme::mark(ctx, "step:strip", r.response.rect);
 }
 
-/// «−» or «+» of the step strip, with its key cap after the sign.
-fn step_button(ui: &mut egui::Ui, sign: &str, key: Option<String>) -> egui::Response {
+/// «−» or «+» of the step strip, with its key after the sign. A dead key leaves its room empty, so the strip
+/// keeps its width when blocks get selected.
+fn step_button(ui: &mut egui::Ui, sign: &str, cap: Option<keycap::Cap>) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     job.append(sign, 0.0, egui::TextFormat::simple(egui::FontId::proportional(15.0), theme::TEXT));
-    if let Some(k) = key.as_deref() {
-        let f = egui::TextFormat { valign: egui::Align::Center, ..egui::TextFormat::simple(egui::FontId::proportional(10.0), theme::TEXT_DIM) };
-        job.append(k, 5.0, f);
+    let live = cap.as_ref().and_then(|c| c.text.clone());
+    if let Some(c) = &cap {
+        let ink = if live.is_some() { theme::TEXT_DIM } else { egui::Color32::TRANSPARENT };
+        let f = egui::TextFormat { valign: egui::Align::Center, ..egui::TextFormat::simple(egui::FontId::proportional(10.0), ink) };
+        job.append(live.as_deref().unwrap_or(&c.slot), 5.0, f);
     }
     let b = ui.add(egui::Button::new(job).min_size(egui::vec2(26.0, 22.0)));
-    if let Some(k) = key.as_deref() {
+    if let Some(k) = live.as_deref() {
         keycap::note(ui.ctx(), if sign == "−" { "step:smaller" } else { "step:bigger" }, k);
     }
     b

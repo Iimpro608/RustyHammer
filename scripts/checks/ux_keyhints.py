@@ -430,6 +430,72 @@ e.key('Escape', frames=4)
 to_mode(1)
 e.check(e.ui().get('work_mode') == 'all', 'Alt+1 goes back to «Всё»')
 
+# ---------------------------------------------------------------- a cap never claims a key that does something else
+def sizes(*prefixes):
+    r = e.ui().get('rects') or {}
+    return {k: [round(v[2] - v[0], 1), round(v[3] - v[1], 1)] for k, v in r.items() if k.startswith(prefixes)}
+
+
+BARS = ('bar:', 'card:', 'step:')
+# the right button held over the view: the letters fly the camera, so no button shows one; nothing moves
+selected()
+c0, s0 = caps(), sizes(*BARS)
+vr = e.ui().get('view_rect') or [80, 60, 900, 760]
+e.inp({'move': [vr[0] + 60, vr[3] - 90]}, {'press': 'right'}, {'wait': 6}, frames=2)
+held, s1 = caps(), sizes(*BARS)
+frame('flying')
+e.inp({'release': 'right'}, frames=4)
+e.key('Escape', frames=4)
+e.check(c0 and not held, f'right button held: no caps ({held})')
+e.check(s0 and s0 == s1, f'right button held: the bars over the selection and the card keep every button size ({ {k: (s0.get(k), s1.get(k)) for k in set(s0) | set(s1) if s0.get(k) != s1.get(k)} })')
+
+# typing in the catalogue search: the keys type, no cap
+selected()
+press('Ctrl+F')
+e.settle(6)
+u = e.ui()
+typing_caps = caps()
+e.check(u.get('typing') is True and not typing_caps, f'typing in a text field: no caps (typing {u.get("typing")}, {typing_caps})')
+e.key('Escape', frames=4)
+e.key('Escape', frames=4)
+base()
+e.settle(4)
+e.check(bool(caps()), 'out of the field, the caps are back')
+
+# a block selected: [ and ] grow the building there, so the step strip shows no key but keeps its width
+selected()
+st0 = sizes('step:')
+e.call(cmd='select', ids=[], clear=True)
+e.call(cmd='brush', op='select', brush=7387)
+e.settle(6)
+st1, c = sizes('step:'), caps()
+if e.check(bool(st1) and (e.call(cmd='brush', op='info').get('selected') or 0) > 0, f'a block selected, the step strip is up ({st1})'):
+    e.check('step:smaller' not in c and 'step:bigger' not in c, f'a block selected: no [ ] caps ({ {k: v for k, v in c.items() if k.startswith("step:")} })')
+    same = {k: (st0.get(k), st1.get(k)) for k in ('step:smaller', 'step:bigger', 'step:strip') if st0.get(k) != st1.get(k)}
+    e.check(not same, f'a block selected: the step strip keeps its size ({same})')
+    frame('block_step')
+e.call(cmd='brush', op='clear')
+
+# a pinned tool with nothing to work on is dimmed and has no cap; with a selection it shows its key (one letter:
+# a longer key does not fit the corner of a short strip tile)
+e.call(cmd='settings', set={'simple': True, 'pinned': []})
+base()
+e.settle(6)
+plain = {k for k in (e.ui().get('rects') or {}) if k.startswith('tool:')}
+e.call(cmd='settings', set={'simple': True, 'pinned': ['sel.focus']})
+e.settle(6)
+pinned = [k for k in (e.ui().get('rects') or {}) if k.startswith('tool:') and k not in plain]
+e.check(len(pinned) == 1, f'the pinned tile is on the strip ({pinned})')
+c = caps()
+empty_caps = {k: c.get(k) for k in pinned if c.get(k)}
+selected()
+c = caps()
+sel_caps = {k: c.get(k) for k in pinned if c.get(k)}
+e.check(not empty_caps and 'F' in sel_caps.values(), f'pinned «Показать выбранное»: no cap with nothing selected ({empty_caps}), F with a selection ({sel_caps})')
+frame('pinned_simple')
+e.call(cmd='settings', set={'simple': False, 'pinned': []})
+base()
+
 # ---------------------------------------------------------------- the setting
 def settings_row():
     e.call(cmd='ui', settings=True)

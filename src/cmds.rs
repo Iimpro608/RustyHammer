@@ -273,7 +273,7 @@ pub fn keys_of(c: Cmd, set: &Settings) -> &'static [Key] {
     keys_in(c, set.hotkeys == "hammer")
 }
 
-fn keys_in(c: Cmd, hammer: bool) -> &'static [Key] {
+pub(crate) fn keys_in(c: Cmd, hammer: bool) -> &'static [Key] {
     let d = def(c);
     if hammer { d.hammer.unwrap_or(d.keys) } else { d.keys }
 }
@@ -340,20 +340,26 @@ pub fn bound(set: &Settings, code: KeyCode, ctrl: bool, shift: bool, alt: bool) 
 }
 
 fn bound_in(hammer: bool, key: &Key) -> Option<Cmd> {
-    DEFS.iter().find_map(|d| keys_in(d.cmd, hammer).contains(key).then_some(d.cmd))
+    DEFS.iter().find_map(|d| d.hammer.filter(|_| hammer).unwrap_or(d.keys).contains(key).then_some(d.cmd))
 }
 
 pub const DIGITS: [KeyCode; 9] = [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
 
 /// What the key presses reach in the editor's current state, besides the table itself.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyCtx {
     pub hammer: bool,
     pub mode: crate::modes::Mode,
     /// How many tools the strip of a work mode shows: its number keys take them.
     pub mode_tools: usize,
-    /// Keys without Ctrl and Alt that the tool in hand keeps for itself (R turns what it carries…).
+    /// Keys without Ctrl and Alt that the tool in hand keeps for itself (R turns the model in hand…).
     pub kept: Vec<KeyCode>,
+    /// Keys taken with any modifiers (R while a handle drag carries something).
+    pub held: Vec<KeyCode>,
+    /// A text field has the keyboard: no key runs anything.
+    pub typing: bool,
+    /// A drag or the right button is down (the keys fly the camera): only the work modes switch.
+    pub busy: bool,
     /// The large catalogue covers the view: only the keys that do not touch the map behind it work.
     pub covered: bool,
 }
@@ -374,11 +380,17 @@ pub enum Press {
 /// The one answer to «what does this key do now», used by the key handler and by the key caps on buttons.
 /// Esc, Tab, the keys of the large catalogue and the fly keys under the right button are handled before it.
 pub fn resolve(kc: &KeyCtx, key: &Key) -> Option<Press> {
+    if kc.typing {
+        return None;
+    }
     let digit = DIGITS.iter().position(|d| *d == key.code);
     if key.alt && !key.ctrl && !key.shift {
         if let Some(m) = digit.and_then(crate::modes::by_key) {
             return Some(Press::Mode(m));
         }
+    }
+    if kc.busy || kc.held.contains(&key.code) {
+        return None;
     }
     if kc.covered {
         return bound_in(kc.hammer, key).filter(|c| OVER_CATALOGUE.contains(c)).map(Press::Cmd);

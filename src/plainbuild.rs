@@ -905,7 +905,7 @@ fn close_work(work: &Path, out: &Path, name: &str) {
 }
 
 /// `to` replaced by `from` only once the new file is whole: a copy beside it, then a rename over it.
-fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d)?;
     }

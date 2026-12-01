@@ -283,8 +283,36 @@ pub fn scan(world: &mut World) -> Vec<Row> {
         }
     }
 
+    // reflections: shiny brushes with no point to reflect from, or points whose pictures the game has not taken
+    if let Some(lib) = world.get_resource::<crate::assets::Lib>().filter(|_| !game_missing) {
+        let doc = &world.resource::<Editor>().doc;
+        let shiny = crate::cubemaps::shiny(&lib.vfs, doc);
+        let points = crate::cubemaps::points(doc);
+        if !shiny.is_empty() && points == 0 {
+            rows.push(Row {
+                key: "no_cubemap".into(),
+                stop: false,
+                text: format!("Блестящее без точки отражений: {}", names(&shiny)),
+                why: "Металл, плитка, стекло и вода отражают картинку из ближайшей точки отражений. Без неё в игре они не отразят то, что вокруг. Поставьте точку посреди комнаты на высоте глаз.".into(),
+                button: "Поставить точку".into(),
+                go: vec![json!({"cmd": "tool", "name": "thing", "kind": "cubemap"})],
+            });
+        }
+        let built = crate::plainbuild::current(world).and_then(|(_, s)| s.ok()).map(|s| s.out.join(format!("{}.bsp", s.name))).filter(|p| p.is_file()).and_then(|p| crate::cubemaps::built(&p).ok());
+        if let Some(b) = built.filter(|b| points > 0 && b.points > 0 && b.taken == 0) {
+            rows.push(Row {
+                key: "cubemaps".into(),
+                stop: false,
+                text: format!("Отражения не собраны: точек {}", b.points),
+                why: "Сборка ставит точки отражений, но картинку в них снимает только сама игра. Пока она не снята, блестящее в игре ничего не отражает и выглядит матовым.".into(),
+                button: "Собрать отражения…".into(),
+                go: vec![json!({"cmd": "cubemaps", "op": "ask"})],
+            });
+        }
+    }
+
     let doc = &world.resource::<Editor>().doc;
-    let lit = doc.heads().iter().any(|(_, h)| LIGHTS.iter().any(|c| h.class().eq_ignore_ascii_case(c)));
+    let lit =doc.heads().iter().any(|(_, h)| LIGHTS.iter().any(|c| h.class().eq_ignore_ascii_case(c)));
     if !lit {
         rows.push(Row {
             key: "no_light".into(),
@@ -361,11 +389,17 @@ const RESCAN: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// Looks after a running hole test: its answer goes into the state and, for a leak, the trail. Keeps the open
 /// window's rows up with the map.
-pub fn poll(world: &mut World, mut last: Local<Option<std::time::Instant>>) {
+pub fn poll(world: &mut World, mut last: Local<Option<std::time::Instant>>, mut was_busy: Local<bool>) {
     let key = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
     let chip = crate::limits::chip().level;
+    // a build or the game taking reflections changes the built map, which some rows read
+    let busy = crate::buildjob::running(world) || matches!(crate::cubemaps::run_state(), Some(crate::cubemaps::Run::Running { .. }));
+    let finished = std::mem::replace(&mut *was_busy, busy) && !busy;
     let stale = with(|s| {
         s.fresh = s.holes_key.is_some() && s.holes_key == key;
+        if finished {
+            s.key = None;
+        }
         s.key != key || s.chip != chip
     });
     if is_open() && stale && key.is_some() && last.is_none_or(|t| t.elapsed() > RESCAN) {

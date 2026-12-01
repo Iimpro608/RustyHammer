@@ -3065,7 +3065,7 @@ fn ui_system(
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
             Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
-            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds),
+            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, ed.as_deref().map_or(0, |e| e.revision)),
         }
     });
 

@@ -1697,7 +1697,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 let ed = world.resource::<Editor>();
                 chosen.into_iter().filter(|id| ed.doc.get(*id).is_some() && ed.doc.is_point(*id)).collect()
             };
-            let ed_ok = if exact { ed_ok } else { world.resource::<tools::Groups>().expand(&ed_ok) };
+            if !remove && !toggle {
+                crate::modes::follow(world, &ed_ok, &[]);
+            }
+            let ed_ok = if exact { ed_ok } else { group_note(world, ed_ok, remove) };
             let mut sel = world.resource_mut::<Selection>();
             if clear {
                 sel.ids.clear();
@@ -2215,7 +2218,15 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 return Err("give same_model, radius or layers".into());
             }
             let ls = layer_list(&layers)?;
-            let found = tools::select_like(world, same_model, radius, center, ls)?;
+            let mut found = tools::select_like(world, same_model, radius, center, ls)?;
+            // run inside a mode it stays with the mode's kind; when that leaves nothing, it is a way to
+            // the things it found, and the mode follows them
+            let fits: Vec<u64> = found.iter().copied().filter(|id| crate::modes::ent_ok(world, *id)).collect();
+            if fits.is_empty() {
+                crate::modes::follow(world, &found, &[]);
+            } else {
+                found = fits;
+            }
             let mut sel = world.resource_mut::<Selection>();
             if !add {
                 sel.ids.clear();
@@ -2794,6 +2805,28 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     let proc = owner::spawn(&python, &script, &args)?;
     world.resource_mut::<Actions>().build = Some(BuildState { proc, started: Instant::now() });
     Ok(json!({"started": true, "install": install, "gentle": gentle}))
+}
+
+/// `ids` widened to their whole groups. A group is one thing even in a work mode that picks only some of
+/// its kinds: all of it is selected, and the note by the cursor says what else came along.
+fn group_note(world: &mut World, ids: Vec<u64>, remove: bool) -> Vec<u64> {
+    let all = world.resource::<tools::Groups>().expand(&ids);
+    let m = crate::modes::current(world);
+    if remove || m == crate::modes::Mode::All || all.len() == ids.len() {
+        return all;
+    }
+    let mut other: Vec<crate::modes::Thing> = Vec::new();
+    for id in all.iter().filter(|id| !ids.contains(id) && !crate::modes::ent_ok(world, **id)) {
+        if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !other.contains(t)) {
+            other.push(t);
+        }
+    }
+    if !other.is_empty() {
+        let before = world.resource::<crate::ui::UiState>().mode_note.as_ref().map(|n| n.text.clone()).filter(|t| t.starts_with("Режим:"));
+        let text = format!("Выбрана вся группа: в ней есть и {}. «Удалить» и «Скрыть» действуют на всю группу", crate::modes::words_of(&other));
+        crate::ui::modebar::say(world, before.map_or(text.clone(), |b| format!("{b}. {text}")), None);
+    }
+    all
 }
 
 fn finish(world: &mut World, p: Pending, r: ActionResult) {

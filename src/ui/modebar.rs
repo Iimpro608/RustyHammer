@@ -128,7 +128,7 @@ pub fn apply(world: &mut World) {
     let cur = modes::current(world);
     if let Some(m) = world.resource_mut::<UiState>().mode_req.take() {
         if m != cur {
-            switch(world, m, true);
+            switch(world, m, true, true);
         }
         let mut u = world.resource_mut::<UiState>();
         if let Some(c) = u.mode_then.take() {
@@ -147,14 +147,16 @@ pub fn apply(world: &mut World) {
     };
     if !modes::holds_tool(cur, &tool, row) {
         if let Some(m) = modes::home_of_tool(&tool, row) {
-            switch(world, m, false);
+            switch(world, m, false, true);
         }
     }
 }
 
 /// Into mode `m`. With `end_tool` the tool in hand is put down and whatever it was dragging is dropped,
-/// not applied; a tool that brought the mode along stays in hand.
-pub fn switch(world: &mut World, m: Mode, end_tool: bool) {
+/// not applied; a tool that brought the mode along stays in hand. With `trim` the selection keeps only
+/// what the new mode picks (a group stays whole while one of its things fits); navigation that chose the
+/// mode for its selection passes false.
+pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
     if end_tool {
         handles::cancel(world);
         let stroke = world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some());
@@ -187,6 +189,7 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool) {
         u.drag = None;
         u.overlay.pick = None;
         u.overlay.cycle = None;
+        u.extra.ortho.drop_drags();
         u.tool = Tool::Select;
         u.tg.open = None;
         u.tg.more = false;
@@ -206,15 +209,90 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool) {
         }
     }
     world.resource_mut::<crate::editor::ViewState>().mode = m;
-    // the selection keeps only what the new mode can pick
-    let gone: Vec<u64> = world.resource::<Selection>().ids.iter().copied().filter(|id| !modes::ent_ok(world, *id)).collect();
-    if !gone.is_empty() {
-        world.resource_mut::<Actions>().push(Action::Select { ids: Some(gone), add: false, remove: true, toggle: false, clear: false, min: None, max: None, exact: true });
-    }
-    let bad_brush = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.ids.iter().any(|id| !modes::brush_ok(world, *id)));
-    if bad_brush {
-        world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
+    world.resource_mut::<UiState>().mode_note = None;
+    if trim {
+        // a group is one thing: it stays selected while any of its things fits the new mode
+        let sel: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+        let fits: Vec<u64> = sel.iter().copied().filter(|id| modes::ent_ok(world, *id)).collect();
+        let keep: std::collections::HashSet<u64> = world.get_resource::<crate::tools::Groups>().map_or_else(|| fits.clone(), |g| g.expand(&fits)).into_iter().collect();
+        let gone: Vec<u64> = sel.into_iter().filter(|id| !keep.contains(id)).collect();
+        if !gone.is_empty() {
+            world.resource_mut::<Actions>().push(Action::Select { ids: Some(gone), add: false, remove: true, toggle: false, clear: false, min: None, max: None, exact: true });
+        }
+        let bad_brush = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.ids.iter().any(|id| !modes::brush_ok(world, *id)));
+        if bad_brush {
+            world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
+        }
     }
     let tip = keys_line(m, world.resource::<Settings>().simple);
     crate::wlog!("режим: {} ({})", m.def().label, tip.unwrap_or_default());
+}
+
+/// A short note by the cursor about what the mode did or did not pick; `go` makes the mode's name a
+/// button that switches to it.
+pub struct Note {
+    pub text: String,
+    pub go: Option<Mode>,
+    at: Option<egui::Pos2>,
+    since: std::time::Instant,
+}
+
+const NOTE_FOR: f32 = 6.0;
+
+pub fn say(world: &mut World, text: String, go: Option<Mode>) {
+    if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        say_ui(&mut u, text, go);
+    }
+}
+
+/// [`say`] from the interface, which holds `UiState` itself.
+pub fn say_ui(u: &mut UiState, text: String, go: Option<Mode>) {
+    u.mode_note = Some(Note { text, go, at: None, since: std::time::Instant::now() });
+}
+
+/// The note, where the pointer was when it was said, kept inside the view; it stays while the pointer is on it.
+pub fn note(ctx: &egui::Context, u: &mut UiState, view: egui::Rect) {
+    let Some(n) = u.mode_note.as_mut() else { return };
+    let pointer = ctx.pointer_latest_pos();
+    let at = *n.at.get_or_insert_with(|| pointer.filter(|p| view.contains(*p)).unwrap_or(view.center()) + egui::vec2(16.0, -16.0));
+    let over = egui::Id::new("mode_note");
+    if ctx.memory(|m| m.area_rect(over.with("go"))).is_some_and(|r| pointer.is_some_and(|p| r.expand(6.0).contains(p))) {
+        n.since = std::time::Instant::now();
+    }
+    let age = n.since.elapsed().as_secs_f32();
+    if age > NOTE_FOR {
+        u.mode_note = None;
+        return;
+    }
+    ctx.request_repaint();
+    let alpha = ((NOTE_FOR - age) / 0.5).clamp(0.0, 1.0);
+    let (text, go) = (n.text.clone(), n.go);
+    let mut switch_to = None;
+    let max_w = (view.width() * 0.6).clamp(200.0, 420.0);
+    // above the pointer, clear of the hover label that egui puts below it
+    let at = egui::pos2(at.x.min(view.right() - max_w - 8.0).max(view.left() + 8.0), at.y.min(view.bottom() - 40.0).max(view.top() + 120.0));
+    // the text lets clicks through to the view under it: the note sits where the next click may well go;
+    // only its button takes the pointer
+    let r = egui::Area::new(over).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(at).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_max_width(max_w);
+            ui.add(egui::Label::new(egui::RichText::new(&text).size(13.0).color(theme::TEXT.gamma_multiply(alpha))).wrap());
+        });
+    });
+    let mut rect = r.response.rect;
+    if let Some(m) = go {
+        let b = egui::Area::new(over.with("go")).order(egui::Order::Foreground).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(rect.left_top() - egui::vec2(0.0, 3.0)).show(ctx, |ui| {
+            ui.add(egui::Button::new(format!("Перейти в «{}» ({})", m.def().label, m.key_text())).wrap_mode(egui::TextWrapMode::Extend))
+        });
+        theme::mark(ctx, "modenote:go", b.inner.rect);
+        if b.inner.clicked() {
+            switch_to = Some(m);
+        }
+        rect = rect.union(b.response.rect);
+    }
+    theme::mark(ctx, "modenote", rect);
+    if let Some(m) = switch_to {
+        u.mode_req = Some(m);
+        u.mode_note = None;
+    }
 }

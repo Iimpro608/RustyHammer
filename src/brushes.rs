@@ -1866,6 +1866,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 _ => None,
             };
             if let Some(ids) = r.ids {
+                crate::modes::follow(world, &[], &ids);
                 select(world, ids, r.add, None, None);
                 return info(world);
             }
@@ -1875,6 +1876,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 Some(i) if i.geo.disp => return Err(format!("{id}: not an editable brush (displacements are read-only)")),
                 Some(_) => {}
             }
+            crate::modes::follow(world, &[], &[id]);
             if r.structure {
                 let mut reach = r.reach.unwrap_or(REACH_DEFAULT).min(REACH.len() - 1);
                 let mut ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
@@ -1984,6 +1986,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ids: Vec<u64> = world.resource::<Brushes>().info.iter().filter(|(_, i)| set.contains(i.key.hash.as_str())).map(|(id, _)| *id).collect();
             let found = ids.len();
             let seed = ids.first().copied();
+            crate::modes::follow(world, &[], &ids);
             select(world, ids, false, seed, None);
             world.resource_mut::<BrushSel>().name = Some(name);
             let mut v = info(world)?;

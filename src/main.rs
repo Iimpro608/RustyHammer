@@ -80,6 +80,8 @@ mod mech;
 mod ladder;
 mod sculpt;
 mod water;
+mod points;
+mod shape;
 mod disp_stale;
 mod disp_make;
 mod disp_new;
@@ -534,6 +536,7 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);
+    shape::add(&mut app);
     bounds::add(&mut app);
     leak::add(&mut app);
     ready::add(&mut app);

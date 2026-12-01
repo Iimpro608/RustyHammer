@@ -14,7 +14,9 @@ mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
 mod grips;
+mod guide;
 mod handles;
+mod lift;
 mod more;
 mod newmap;
 mod nogame;
@@ -95,10 +97,10 @@ impl Tool {
     fn hint(&self) -> (&'static str, &'static str) {
         match self {
             Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
-            Tool::Move => ("Переместить", "тяните стрелки; Shift — копия"),
+            Tool::Move => ("Переместить", "тяните стрелки; Alt при нажатии — копия"),
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
-            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Esc — хватит"),
-            Tool::Light => ("Свет", "щелчок ставит источник, Esc — хватит"),
+            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Alt + мышь вверх-вниз — высота, Esc — хватит"),
+            Tool::Light => ("Свет", "щелчок ставит источник, Alt + мышь вверх-вниз — выше или ниже, Esc — хватит"),
             Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
@@ -108,7 +110,7 @@ impl Tool {
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
-            Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — над землёй; форма и высота — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
@@ -234,6 +236,8 @@ pub struct UiState {
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
     pub grips: grips::Grips,
+    /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
+    pub(crate) lift: lift::Lift,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -328,6 +332,7 @@ impl UiState {
             clip_line: None,
             cut: Default::default(),
             grips: Default::default(),
+            lift: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -360,7 +365,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -719,6 +724,8 @@ fn hotkeys(
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
             ui.extra.palette = None;
+        } else if ui.help {
+            ui.help = false;
         } else if ui.more_open {
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
@@ -764,8 +771,6 @@ fn hotkeys(
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
-        } else if ui.help {
-            ui.help = false;
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
         } else if ui.tg.open.is_some() {
@@ -1313,6 +1318,19 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let map = world.resource::<crate::Loaded>().at;
+    world.resource_mut::<UiState>().lift.follow_map(map);
+    // a placing tool with Alt down keeps the ground point the ghost was over
+    let lifting = lift::Which::of(&tool);
+    let hit = match lifting {
+        Some(w) => lift::frame(world, w, hit, over_ui),
+        None => {
+            lift::idle(&mut world.resource_mut::<UiState>());
+            hit
+        }
+    };
+    let lift_by = lifting.map_or(0.0, |w| world.resource::<UiState>().lift.by(w));
+    let lift_shown = lift_by != 0.0 || world.resource::<UiState>().lift.holding();
 
     match &tool {
         Tool::Place(_) | Tool::Light => {
@@ -1340,6 +1358,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         o += h.by;
                     }
                     crate::kit::set_last(kit);
+                    if lift_shown {
+                        let ground = Vec3::new(o.x, p.y, o.z);
+                        world.resource_mut::<UiState>().lift.line = Some((ground, ground + Vec3::Y * lift_by));
+                    }
+                    o.y += lift_by;
                     ghost_origin = Some(o);
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -1349,7 +1372,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
                 let at = if n.y.abs() < 0.7 { hp } else { p };
                 let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
-                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
+                let o = world.resource::<UiState>().lamp.fit(at, n, up);
+                if lift_shown {
+                    world.resource_mut::<UiState>().lift.line = Some((o, o + Vec3::Y * lift_by));
+                }
+                ghost_origin = Some(o + Vec3::Y * lift_by);
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1506,10 +1533,28 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let t = (a.y - r.origin.y) / d;
                 (d.abs() > 1e-3 && t > 0.0 && t < 60000.0).then(|| r.origin + *r.direction * t)
             });
-            let shaped = match (start, far.or(hit.map(|h| h.0))) {
+            let mut shaped = match (start, far.or(hit.map(|h| h.0))) {
                 (Some(a), Some(b)) => block_box(world, a, b, grid, height),
                 _ => None,
             };
+            // Alt down: the base stays as it was, only its height over the ground changes
+            if let Some(h) = world.resource_mut::<UiState>().lift.hold.as_mut() {
+                match h.block {
+                    Some((lo, hi, stuck)) if start.is_some() => shaped = Some(((lo, hi), stuck)),
+                    _ => h.block = shaped.map(|((lo, hi), s)| (lo, hi, s)),
+                }
+            }
+            if lift_shown {
+                let ground = match (shaped, hit) {
+                    (Some(((lo, hi), _)), _) => Some(Vec3::from_array(crate::scene::to_bevy([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]]))),
+                    (None, Some((p, _))) if start.is_none() => Some(p),
+                    _ => None,
+                };
+                world.resource_mut::<UiState>().lift.line = ground.map(|g| (g, g + Vec3::Y * lift_by));
+            }
+            // whole units, as every block plane is
+            let lift_z = lift_by.round() as f64;
+            let shaped = shaped.map(|((lo, hi), s)| (([lo[0], lo[1], lo[2] + lift_z], [hi[0], hi[1], hi[2] + lift_z]), s));
             {
                 let end = far.or(hit.map(|h| h.0));
                 let mut u = world.resource_mut::<UiState>();
@@ -2061,6 +2106,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    lift::gizmos(&ui.lift, &mut gizmos);
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
             let lc = ui.lamp.color();
@@ -2880,6 +2926,8 @@ fn ui_system(
                 theme::mark(&ctx, "block:size", rr);
             }
         }
+        u.lift.follow_map(loaded.at);
+        lift::overlay(&ctx, u, view_rect, settings.hints);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
             if view_rect.contains(cp) {
@@ -3185,11 +3233,6 @@ fn ui_system(
     if settings.legend && !u.help && windows::legend(&ctx, &u.icons, ed.as_deref(), &ents, view_rect) {
         settings.legend = false;
     }
-    if u.help {
-        if windows::help(&ctx, u, ed.as_deref(), &ents, &settings) {
-            u.help = false;
-        }
-    }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
         let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
         let mut cx = extra::Cx {
@@ -3342,6 +3385,8 @@ fn ui_system(
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
+        actions.ui_report["lift"] = u.lift.json(&u.tool);
+        actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
         actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));

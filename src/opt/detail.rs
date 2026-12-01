@@ -34,6 +34,7 @@ const PLATE: f64 = 128.0;
 /// A block this close to a leak path stays world, units.
 const NEAR_LEAK: f64 = 24.0;
 const ROUNDS: usize = 12;
+const MAX_DRAWN: usize = 1500;
 
 #[derive(Clone, Debug)]
 pub struct Cand {
@@ -226,6 +227,8 @@ fn values(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str
 
 fn check(how: &Checker, dir: &Path, text: &str, path: PathBuf, cands: &[Cand], ents: &[V3]) -> Result<Checked, String> {
     let t = Instant::now();
+    // a leak line left by an earlier run would point at the wrong block
+    let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let bv = dir.join("before.vmf");
     std::fs::write(&bv, text).map_err(|e| e.to_string())?;
@@ -246,6 +249,7 @@ fn check(how: &Checker, dir: &Path, text: &str, path: PathBuf, cands: &[Cand], e
         let av = dir.join("after.vmf");
         std::fs::write(&av, d.render()).map_err(|e| e.to_string())?;
         let adir = dir.join("after");
+        let _ = std::fs::remove_dir_all(&adir);
         let (after, leaked) = values(how, &av, &adir)?;
         if !leaked {
             return Ok(Checked { before, after, sealing, moved: ids, rounds: round, sec: (t.elapsed().as_secs_f64() * 10.0).round() / 10.0 });
@@ -459,6 +463,7 @@ pub fn op(world: &mut World, op: &str, index: Option<usize>, on: Option<bool>) -
             return Ok(json!({"applied": n}));
         }
         "detail_show" => return show(world, index.unwrap_or_else(|| with(|d| d.cur))),
+        "detail_toggle" if with(|d| d.checking.is_some()) => return Err("идёт проверка — дождитесь её".into()),
         "detail_toggle" => with(|d| {
             let i = index.unwrap_or(d.cur);
             if let Some(c) = d.cands.get_mut(i) {
@@ -492,7 +497,12 @@ fn draw(mut g: Gizmos<DetailLines>, view: Option<Res<crate::editor::ViewState>>)
         Some(Ok(c)) => c.sealing.iter().copied().collect(),
         _ => HashSet::new(),
     };
+    // thousands of boxes a frame would slow the view down: past the cap only the current and the kept ones
+    let many = d.cands.len() > MAX_DRAWN;
     for (i, c) in d.cands.iter().enumerate() {
+        if many && i != d.cur && !sealing.contains(&c.id) && i >= MAX_DRAWN {
+            continue;
+        }
         let col = if i == d.cur {
             Color::srgb(0.2, 0.95, 1.0)
         } else if sealing.contains(&c.id) {
@@ -565,7 +575,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     let s = c.size();
     ui.label(theme::dim(&format!("{} · {} × {} × {}", super::mat_words(&c.material), metres(s[0]), metres(s[1]), metres(s[2]))));
     let mut on1 = c.on;
-    let t = ui.checkbox(&mut on1, "Сделать этот блок деталью");
+    let t = ui.add_enabled(d.checking.is_none(), egui::Checkbox::new(&mut on1, "Сделать этот блок деталью"));
     theme::mark(ui.ctx(), "opt:detail:tick", t.rect);
     if t.changed() {
         send(actions, "detail_toggle", Some(d.cur), Some(on1));

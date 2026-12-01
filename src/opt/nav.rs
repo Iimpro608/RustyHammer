@@ -261,10 +261,14 @@ fn start(world: &mut World) -> Result<(), String> {
     let stamp = stamp_of(&src);
     let name = bsp.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     // reports stay in the editor's own folder, not beside the map the game reads
-    let reports = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("RustyHammer").join("navgen").join(&name);
+    let reports = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("RustyHammer").join("navgen").join(format!("{name}.{}", std::process::id()));
     std::fs::create_dir_all(&reports).map_err(|e| format!("{}: {e}", reports.display()))?;
+    // a report left from the last run would be read as this one's
     for f in REPORTS {
-        let _ = std::fs::remove_file(reports.join(f));
+        let p = reports.join(f);
+        if p.exists() {
+            std::fs::remove_file(&p).map_err(|e| format!("Не удалось убрать прошлый отчёт NavGen {}: {e}", p.display()))?;
+        }
     }
     let (game, roots) = content(world);
     let target = installed(world);
@@ -377,14 +381,14 @@ fn failure(code: i32, errs: &[String], last: &str) -> String {
 #[derive(Default, Debug)]
 struct Facts {
     /// Player spawns of the map: where, and why NavGen could not start from one (None — it could).
-    spawns: Vec<([f64; 3], Option<String>)>,
+    spawns: Vec<(Option<[f64; 3]>, Option<String>)>,
     whole: bool,
     game: Option<String>,
     degraded: bool,
     /// Models NavGen did not find, with the number of copies.
     missing: Vec<(String, usize)>,
     /// Ladders not joined to any floor: their bottom, and what was in the way.
-    loose: Vec<([f64; 3], Option<String>)>,
+    loose: Vec<(Option<[f64; 3]>, Option<String>)>,
     no_dir: Vec<String>,
     pak_bad: bool,
     other: Vec<String>,
@@ -427,7 +431,7 @@ impl Facts {
             if !s.get("Key").and_then(|k| k.as_str()).is_some_and(|k| k.starts_with("BSP_")) {
                 continue;
             }
-            let p = v3(s.get("position")).unwrap_or_default();
+            let p = v3(s.get("position"));
             let why = if s.get("node").is_some_and(|n| !n.is_null()) {
                 None
             } else {
@@ -445,7 +449,7 @@ impl Facts {
             if l.get("attached").and_then(|a| a.as_bool()) != Some(false) {
                 continue;
             }
-            let p = v3(l.get("bottom")).unwrap_or_default();
+            let p = v3(l.get("bottom"));
             let block = l.get("searches").and_then(|s| s.as_array()).and_then(|s| s.iter().filter_map(|x| x.get("reason")?.as_str()).find_map(model_in));
             f.loose.push((p, block));
         }
@@ -496,7 +500,7 @@ impl Facts {
             });
         }
         for (p, why) in self.spawns.iter().filter_map(|(p, w)| Some((p, w.as_ref()?))).take(3) {
-            notes.push(Note { text: format!("Точка появления {why}: отсюда боты путь не начнут. Передвиньте её на открытый пол."), act: Act::Show(*p) });
+            notes.push(Note { text: format!("Точка появления {why}: отсюда боты путь не начнут. Передвиньте её на открытый пол."), act: p.map_or(Act::None, Act::Show) });
         }
         if self.degraded {
             notes.push(Note {
@@ -520,7 +524,7 @@ impl Facts {
         }
         for (i, (p, block)) in self.loose.iter().enumerate().take(3) {
             let why = block.as_ref().map(|m| format!(": у её концов мешает модель {m}")).unwrap_or_else(|| ": у её концов нет пола, на который с неё сойти".into());
-            notes.push(Note { text: format!("Лестница {} не подключена — боты по ней не полезут{why}.", i + 1), act: Act::Show(*p) });
+            notes.push(Note { text: format!("Лестница {} не подключена — боты по ней не полезут{why}.", i + 1), act: p.map_or(Act::None, Act::Show) });
         }
         if self.loose.len() > 3 {
             notes.push(Note { text: format!("И ещё {} не подключено.", crate::names::count(self.loose.len() - 3, "лестница", "лестницы", "лестниц")), act: Act::None });

@@ -111,6 +111,20 @@ pub fn candidates_split(world: &World, at: Vec2, ray: Option<Ray3d>) -> (Vec<u64
     let mut models = out.split_off(markers);
     models.retain(|id| seen.insert(*id));
     out.extend(models);
+    // a work mode picks only its own kind of thing: the rest is not there for the pointer
+    if crate::modes::current(world) != crate::modes::Mode::All {
+        let mut k = 0;
+        let mut kept_markers = 0;
+        out.retain(|id| {
+            let ok = crate::modes::ent_ok(world, *id);
+            if ok && k < markers {
+                kept_markers += 1;
+            }
+            k += 1;
+            ok
+        });
+        return (out, kept_markers);
+    }
     (out, markers)
 }
 

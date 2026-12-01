@@ -517,7 +517,7 @@ pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidC
     let mechs = crate::mech::owners_moving(world, &solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect());
     editor::apply_mixed(world, label, leaves, solids)?;
     // a reshaped hinged door keeps its hinge on the same edge
-    let heads = crate::mech::moved_heads(world, mechs.into_iter().map(|m| m.partly()).collect(), &brushedit::Rigid::translate([0.0; 3]));
+    let (heads, _) = crate::mech::moved_heads(world, mechs.into_iter().map(|m| m.partly()).collect(), &brushedit::Rigid::translate([0.0; 3]));
     editor::join_heads(world, heads)?;
     let ids: Vec<u64> = ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect();
     if parts > 0 {
@@ -1777,7 +1777,7 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let _s = info_span!("brushes_apply_mixed").entered();
         editor::apply_mixed(world, label, ents.clone(), solids)?;
     }
-    let heads = crate::mech::moved_heads(world, mechs, m);
+    let (heads, tilted) = crate::mech::moved_heads(world, mechs, m);
     editor::join_heads(world, heads)?;
     if !remap.is_empty() {
         let mut s = world.resource_mut::<BrushSel>();
@@ -1794,7 +1794,11 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let b = world.resource::<Brushes>();
         b.height(&ids.iter().copied().collect())
     };
-    Ok(json!({"brushes": n, "whole_coords_before": [ints_before.0, ints_before.1], "whole_coords": [ints.0, ints.1], "carried": ents.len(), "height": h.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()}))}))
+    let mut v = json!({"brushes": n, "whole_coords_before": [ints_before.0, ints_before.1], "whole_coords": [ints.0, ints.1], "carried": ents.len(), "height": h.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()}))});
+    if tilted {
+        v["notice"] = json!(crate::mech::TILT_NOTICE);
+    }
+    Ok(v)
 }
 
 pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach: Option<usize>) {
@@ -2488,6 +2492,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut new_owner: HashMap<u64, SolidOwner> = HashMap::new();
             let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
             let mut linked = false;
+            let mut tilted = false;
+            let mut aimed = false;
             {
                 let mut ed = world.resource_mut::<Editor>();
                 for (_, t, o) in solids.iter_mut() {
@@ -2506,7 +2512,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                                         // the copy is a thing of its own: its keys stand where it does, under a name
                                         // of its own; what it does stays (a second button for the same door)
                                         let mut h = crate::doc::Head { kv, conn };
-                                        crate::mech::carry_keys(&mut h, &m);
+                                        tilted |= crate::mech::carry_keys(&mut h, &m);
                                         names.fresh_copy(&mut h);
                                         linked |= !h.conn.is_empty();
                                         SolidOwner::New { id, kv: h.kv, conn: h.conn }
@@ -2518,6 +2524,27 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                             new_owner[&src].clone()
                         }
                     };
+                }
+                // a button copied with its door opens the copied door
+                let heads: Vec<(u64, crate::doc::Head)> = new_owner.iter().filter_map(|(src, o)| match o {
+                    SolidOwner::New { kv, conn, .. } => Some((*src, crate::doc::Head { kv: kv.clone(), conn: conn.clone() })),
+                    _ => None,
+                }).collect();
+                let map = crate::mech::copied_names(&ed.doc, &heads.iter().map(|(s, h)| (*s, h)).collect::<Vec<_>>());
+                if !map.is_empty() {
+                    let (nl, sep) = (ed.doc.line_break(), ed.doc.output_sep());
+                    for o in new_owner.values_mut() {
+                        if let SolidOwner::New { conn, .. } = o {
+                            let now = crate::mech::retarget(conn, &map, nl, sep);
+                            aimed |= now != *conn;
+                            *conn = now;
+                        }
+                    }
+                    for (_, _, o) in solids.iter_mut() {
+                        if let Some(src) = new_owner.iter().find(|(_, n)| matches!((n, &*o), (SolidOwner::New { id: a, .. }, SolidOwner::New { id: b, .. }) if a == b)).map(|(s, _)| *s) {
+                            *o = new_owner[&src].clone();
+                        }
+                    }
                 }
                 for (id, e) in ents.iter_mut() {
                     *id = ed.doc.alloc_id();
@@ -2537,7 +2564,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut v = info(world)?;
             v["copies"] = json!(new_ids.len());
             v["carried_copies"] = json!(ents.len());
-            if linked {
+            if tilted {
+                v["notice"] = json!(crate::mech::TILT_NOTICE);
+            } else if aimed {
+                v["notice"] = json!("Копии связаны между собой, как оригиналы: скопированная кнопка открывает скопированную дверь, а не старую. У копий свои имена");
+            } else if linked {
                 v["notice"] = json!("Копия делает то же, что и оригинал; у неё своё имя, и то, что было направлено на оригинал, её не касается");
             }
             Ok(v)

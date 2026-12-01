@@ -244,8 +244,8 @@ if res['before'] and res['after']:
                 eyes.append(p)
     dirs = bspray.directions(400)
     t0 = time.time()
-    hb = bspray.first_hits(res['before'].drawn_faces(), eyes, dirs)
-    ha = bspray.first_hits(res['after'].drawn_faces(), eyes, dirs)
+    hb = bspray.first_hits(res['before'].drawn_faces(), eyes, dirs, see_through=(GLASS,))
+    ha = bspray.first_hits(res['after'].drawn_faces(), eyes, dirs, see_through=(GLASS,))
     diff = [(i, a, b) for i, (a, b) in enumerate(zip(hb, ha)) if a[0] != b[0] or (a[1] is not None and b[1] is not None and abs(a[1] - b[1]) > 0.5)]
     seen = sum(1 for x in hb if x[0])
     check(seen > len(hb) * 0.9, f'rays meet faces: {seen} of {len(hb)}')
@@ -258,7 +258,7 @@ if res['before'] and res['after']:
     ctl[k] = ctl[k].replace(WOOD, 'TOOLS/TOOLSNODRAW')
     open(f'{cdir}/control.vmf', 'w', encoding='utf-8', newline='').write('\n'.join(ctl))
     cb, _ = bspray.compile_map(f'{cdir}/control.vmf', vis=False, rad=False)
-    hc = bspray.first_hits(bspray.Bsp(cb).drawn_faces(), eyes, dirs) if cb else []
+    hc = bspray.first_hits(bspray.Bsp(cb).drawn_faces(), eyes, dirs, see_through=(GLASS,)) if cb else []
     nctl = sum(1 for a, b in zip(hb, hc) if a[0] != b[0] or (a[1] is not None and b[1] is not None and abs(a[1] - b[1]) > 0.5))
     check(nctl > 0, f'control: a visible crate top painted nodraw changes {nctl} rays')
 

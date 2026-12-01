@@ -32,6 +32,8 @@ pub const BACK_LABEL: &str = "Вернуть грани как были";
 
 /// Points this close to a covering plane count as on it, units.
 const EPS: f64 = 0.02;
+/// A cover is taken this much bigger than it is: float noise only, so a real gap of any width keeps the face.
+const GROW: f64 = 0.001;
 /// What is left of a face smaller than this is a rounding sliver, square units.
 const SLIVER: f64 = 0.05;
 /// An infodecal this close to a face may land on it, units.
@@ -170,8 +172,7 @@ fn minus(poly: &[V3], fn_: V3, c: &Cover) -> Option<(Vec<Vec<V3>>, bool)> {
     let mut out = Vec::new();
     let mut inside = poly.to_vec();
     for (n, d) in &c.planes {
-        // a little outward: a block flush with the face edge covers it
-        let d = d + EPS;
+        let d = d + GROW;
         let outside = clip(&inside, *n, d, false);
         if area(&outside) > SLIVER {
             out.push(outside);
@@ -480,7 +481,8 @@ pub fn restorable(doc: &Doc, kept: &[Kept]) -> Vec<(usize, u64, usize)> {
 // ------------------------------------------------------------------------------------------ state
 
 pub struct Hidden {
-    pub rev: u64,
+    /// The document the search ran on: (epoch, revision).
+    pub rev: (u64, u64),
     pub found: Vec<Found>,
     pub skipped: Skipped,
     pub cur: usize,
@@ -488,18 +490,18 @@ pub struct Hidden {
     pub busy: bool,
     /// Kept faces that can go back now.
     pub back: usize,
-    pub back_rev: Option<u64>,
+    pub back_rev: Option<(u64, u64)>,
     pub note: Option<String>,
     pub scanned: bool,
 }
 
 impl Default for Hidden {
     fn default() -> Self {
-        Hidden { rev: 0, found: Vec::new(), skipped: Skipped::default(), cur: 0, ms: 0, busy: false, back: 0, back_rev: None, note: None, scanned: false }
+        Hidden { rev: (0, 0), found: Vec::new(), skipped: Skipped::default(), cur: 0, ms: 0, busy: false, back: 0, back_rev: None, note: None, scanned: false }
     }
 }
 
-type Slot = Arc<Mutex<Option<(u64, Scan, u64)>>>;
+type Slot = Arc<Mutex<Option<((u64, u64), Scan, u64)>>>;
 
 fn cell() -> &'static Mutex<Hidden> {
     static C: OnceLock<Mutex<Hidden>> = OnceLock::new();
@@ -517,7 +519,7 @@ pub fn with<R>(f: impl FnOnce(&mut Hidden) -> R) -> R {
 
 fn start(world: &mut World) -> Result<(), String> {
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
-    let rev = ed.revision;
+    let rev = (ed.doc.epoch, ed.revision);
     let brushes = brushes_of(&ed.doc);
     let (sides, decals) = marks_of(&ed.doc);
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("игра ещё не прочитана")?;
@@ -568,7 +570,15 @@ pub fn drive(world: &mut World) {
         });
     }
     let Some(ed) = world.get_resource::<Editor>() else { return };
-    let rev = ed.revision;
+    let rev = (ed.doc.epoch, ed.revision);
+    // another map was opened: what was found on the last one means nothing here
+    with(|h| {
+        if h.scanned && h.rev.0 != rev.0 {
+            h.found.clear();
+            h.scanned = false;
+            h.note = None;
+        }
+    });
     if with(|h| h.back_rev) != Some(rev) {
         let n = restorable(&ed.doc, &read_kept(&ed.doc.path)).len();
         with(|h| {
@@ -579,12 +589,12 @@ pub fn drive(world: &mut World) {
 }
 
 fn apply(world: &mut World) -> Result<usize, String> {
-    let (rev, picked): (u64, Vec<Found>) = with(|h| (h.rev, h.found.iter().filter(|f| f.on).cloned().collect()));
+    let (rev, picked): ((u64, u64), Vec<Found>) = with(|h| (h.rev, h.found.iter().filter(|f| f.on).cloned().collect()));
     if picked.is_empty() {
         return Err("нечего перекрашивать: ни одна грань не отмечена".into());
     }
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
-    if ed.revision != rev {
+    if (ed.doc.epoch, ed.revision) != rev {
         return Err("карта изменилась после поиска — найдите заново".into());
     }
     let mut by: HashMap<u64, Vec<&Found>> = HashMap::new();
@@ -605,9 +615,14 @@ fn apply(world: &mut World) -> Result<usize, String> {
         solids.push((*id, Some(t), owner.clone()));
     }
     let path = ed.doc.path.clone();
-    crate::brushes::ensure_material(world, NODRAW);
-    editor::apply_mixed(world, LABEL, Vec::new(), solids)?;
+    // the old materials go to disk first: a map repainted without them could not be given back
+    let was = read_kept(&path);
     write_kept(&path, &kept)?;
+    crate::brushes::ensure_material(world, NODRAW);
+    if let Err(e) = editor::apply_mixed(world, LABEL, Vec::new(), solids) {
+        let _ = write_kept(&path, &was);
+        return Err(e);
+    }
     let n = picked.len();
     with(|h| {
         h.found.clear();
@@ -667,7 +682,7 @@ fn show(world: &mut World, i: usize) -> Result<Value, String> {
 pub fn json_of(h: &Hidden) -> Value {
     let on: Vec<&Found> = h.found.iter().filter(|f| f.on).collect();
     json!({
-        "busy": h.busy, "scanned": h.scanned, "rev": h.rev, "ms": h.ms, "cur": h.cur,
+        "busy": h.busy, "scanned": h.scanned, "rev": h.rev.1, "ms": h.ms, "cur": h.cur,
         "count": h.found.len(), "on": on.len(),
         "area": on.iter().map(|f| f.area).sum::<f64>().round(),
         "luxels": on.iter().map(|f| f.luxels).sum::<f64>(),
@@ -752,7 +767,7 @@ fn sq_m(a: f64) -> f64 {
 }
 
 /// The «Невидимые грани» part of the «Оптимизация» panel.
-pub fn panel(ui: &mut egui::Ui, ready: bool, rev: u64, actions: &mut Actions) {
+pub fn panel(ui: &mut egui::Ui, ready: bool, rev: (u64, u64), actions: &mut Actions) {
     let send = |actions: &mut Actions, op: &str, index: Option<usize>, on: Option<bool>| {
         actions.push(Action::Opt(super::OptReq { op: op.into(), index, on, ..Default::default() }));
     };
@@ -908,6 +923,18 @@ mod tests {
         let s = run(&[b(1, Kind::World, [0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "a"), b(2, Kind::Detail, [64.0, 0.0, 0.0], [128.0, 64.0, 64.0], "a")]);
         assert_eq!(found(&s), vec![(1, 3)]);
         assert_eq!(s.skipped.compiler, 1, "the detail face against the world");
+    }
+
+    #[test]
+    fn a_hair_gap_keeps_the_face() {
+        let s = run(&[b(1, Kind::World, [0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "a"), b(2, Kind::Detail, [64.01, 0.0, 0.0], [128.0, 64.0, 64.0], "a")]);
+        assert!(s.found.is_empty(), "0.01 units of air in front of the face: {:?}", found(&s));
+        let s = run(&[
+            b(1, Kind::World, [0.0, 0.0, 0.0], [64.0, 64.0, 64.0], "a"),
+            b(2, Kind::Detail, [64.0, 0.0, 0.0], [128.0, 31.99, 64.0], "a"),
+            b(3, Kind::Detail, [64.0, 32.0, 0.0], [128.0, 64.0, 64.0], "a"),
+        ]);
+        assert!(s.found.is_empty(), "a 0.01 slit between two covers shows the face: {:?}", found(&s));
     }
 
     #[test]

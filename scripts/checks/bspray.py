@@ -154,11 +154,13 @@ def directions(n):
     return out
 
 
-def first_hits(faces, eyes, dirs):
-    """For each eye and direction: (material, distance rounded to 0.1) of the first face seen from its front."""
+def first_hits(faces, eyes, dirs, see_through=()):
+    """For each eye and direction: (material, distance rounded to 0.1) of the first face seen from its front.
+    Faces of `see_through` materials (glass) do not stop a ray: what is behind them counts as seen."""
     pre = []
+    clear = {m.upper() for m in see_through}
     for mat, poly, n in faces:
-        if _dot(n, n) < 0.5:
+        if _dot(n, n) < 0.5 or mat.upper() in clear:
             continue
         d = _dot(n, poly[0])
         edges = [(poly[k], _cross(n, _sub(poly[(k + 1) % len(poly)], poly[k]))) for k in range(len(poly))]

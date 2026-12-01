@@ -582,11 +582,13 @@ pub enum Rim {
 
 /// A convex piece of a wall drawn in the wall's elevation: (u along the wall from `a`, z), counter-clockwise,
 /// each corner with the edge leaving it. It runs through the thickness between `band` (from the wall's middle
-/// towards its inner side; ±t/2 are the faces).
+/// towards its inner side; ±t/2 are the faces). `back`: its inner side is seen above the wall top (the back of
+/// a merlon on a thick wall's outer band); below the top it lies against the inner band, where vbsp drops it.
 #[derive(Clone, Debug)]
 pub struct Cell {
     pub elev: Vec<(V2, Rim)>,
     pub band: [f64; 2],
+    pub back: bool,
 }
 
 /// Merlons along the stretch ua..ub between a wall's joints, the first and the last carried on to its ends.
@@ -929,38 +931,143 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<WallCut, String> {
         }
         stones.push([from, s[1]]);
     }
-    // upright cuts under every merlon edge
-    for e in spans.iter().flat_map(|s| [s[0], s[1]]).filter(|e| *e > ua + 0.5 && *e < ub - 0.5) {
-        cells = cells
-            .into_iter()
-            .flat_map(|p| {
-                let (lo, hi) = p.iter().fold((f64::MAX, f64::MIN), |(lo, hi), (q, _)| (lo.min(q[0]), hi.max(q[0])));
-                if lo < e - 1e-6 && hi > e + 1e-6 {
-                    vec![clip_poly(&p, [e, 0.0], [1.0, 0.0], Rim::Joint), clip_poly(&p, [e, 0.0], [-1.0, 0.0], Rim::Joint)]
+    // Every merlon edge needs a corner of the wall under it. The piece whose top runs under the edge is split
+    // there by one cut down to a corner it already has, or to a new one on the foot (never seen), so no other
+    // piece is touched. Under a merlon on plain wall the two cuts lean in and meet on the foot: the column
+    // narrows to a point and the gap beside it widens downwards, and the merlon then makes one convex piece
+    // with its column, its corners on the top being the column's own. A wall takes a piece per merlon and one
+    // per gap that way. On a turned wall the planes are written to a thousandth off whole units and a leaning
+    // cut would carry that into the corners on the top: there the cut is upright through the whole wall.
+    let square = d[0].abs() < 1e-9 || d[1].abs() < 1e-9;
+    let half = (MERLON_W / 2.0).round();
+    for s in &spans {
+        let m = match (s[0].is_finite(), s[1].is_finite()) {
+            (true, true) => ((s[0] + s[1]) / 2.0).round(),
+            (false, true) => s[1] - half,
+            (true, false) => s[0] + half,
+            (false, false) => continue,
+        };
+        for e in [s[0], s[1]].into_iter().filter(|e| e.is_finite() && *e > ua + 0.5 && *e < ub - 0.5) {
+            let p = [e, zt];
+            let under = (0..cells.len()).find(|&i| {
+                let c = &cells[i];
+                (0..c.len()).any(|k| {
+                    let (a, b) = (c[k], c[(k + 1) % c.len()].0);
+                    a.1 == Rim::Top && (a.0[1] - zt).abs() < 1e-6 && (b[1] - zt).abs() < 1e-6 && e > a.0[0].min(b[0]) + 1e-6 && e < a.0[0].max(b[0]) - 1e-6
+                })
+            });
+            if square {
+                let Some(i) = under else { continue };
+                let c = &cells[i];
+                let n = c.len();
+                let on_foot = (0..n).any(|k| c[k].1 == Rim::Foot && seg_dist([m, zb], c[k].0, c[(k + 1) % n].0).0 < 1e-6);
+                let q = if on_foot {
+                    [m, zb]
                 } else {
-                    vec![p]
+                    let Some(v) = c.iter().map(|(v, _)| *v).filter(|v| v[1] < zt - 1e-6).min_by(|a, b| (a[0] - e).abs().total_cmp(&(b[0] - e).abs()).then(a[1].total_cmp(&b[1]))) else { continue };
+                    v
+                };
+                let c = cells.swap_remove(i);
+                let side = [q[1] - p[1], p[0] - q[0]];
+                for k in [1.0, -1.0] {
+                    let mut part = clip_poly(&c, p, mul2(side, k), Rim::Joint);
+                    for v in part.iter_mut() {
+                        for x in [p, q] {
+                            if len2(sub2(v.0, x)) < 1e-6 {
+                                v.0 = x;
+                            }
+                        }
+                    }
+                    cells.push(part);
                 }
-            })
-            .collect();
+                continue;
+            }
+            cells = cells
+                .into_iter()
+                .flat_map(|p| {
+                    let (lo, hi) = p.iter().fold((f64::MAX, f64::MIN), |(lo, hi), (q, _)| (lo.min(q[0]), hi.max(q[0])));
+                    if lo < e - 1e-6 && hi > e + 1e-6 {
+                        vec![clip_poly(&p, [e, 0.0], [1.0, 0.0], Rim::Joint), clip_poly(&p, [e, 0.0], [-1.0, 0.0], Rim::Joint)]
+                    } else {
+                        vec![p]
+                    }
+                })
+                .collect();
+        }
     }
     let h2 = w.t / 2.0;
     let depth = if full { w.t } else { (w.t * 0.35).clamp(8.0, 16.0) };
     // on a thick wall the parapet's back stands on the top: the wall is cut along it too
     let bands: Vec<[f64; 2]> = if spans.is_empty() || full { vec![[-h2, h2]] } else { vec![[-h2, depth - h2], [depth - h2, h2]] };
-    let cells: Vec<Cell> = cells
-        .into_iter()
-        .map(tidy)
-        .filter(|p| p.len() >= 3 && elev_area(p) > 0.5)
-        .flat_map(|elev| bands.iter().map(move |b| Cell { elev: elev.clone(), band: *b }))
-        .collect();
-    let merlons = merlons(w, &foot, zt, &stones, depth);
+    let elevs: Vec<Vec<(V2, Rim)>> = cells.into_iter().map(tidy).filter(|p| p.len() >= 3 && elev_area(p) > 0.5).collect();
+    // a side against the next merlon with no gap between is never seen
+    let open = |x: f64| stones.iter().filter(|o| (o[0] - x).abs() < 1e-6 || (o[1] - x).abs() < 1e-6).count() < 2;
+    let side = |x: f64| if !x.is_finite() { Rim::Beyond } else if open(x) { Rim::Reveal } else { Rim::Joint };
+    let mut topped: Vec<Option<Vec<(V2, Rim)>>> = vec![None; elevs.len()];
+    let mut alone = vec![true; stones.len()];
+    for (k, s) in stones.iter().enumerate() {
+        // At an end a corner of the top would lie on the edge of a face the merlon went down with: the inner
+        // band's on a thick wall's end, the next wall's top at a corner (its merlon there may stand alone).
+        let end_ok = |k: usize| if s[k].is_finite() { s[k] > ua + 0.5 && s[k] < ub - 0.5 } else { bands.len() == 1 && !cuts[k].contact };
+        if !(end_ok(0) && end_ok(1)) {
+            continue;
+        }
+        for (i, e) in elevs.iter().enumerate() {
+            if topped[i].is_none() {
+                if let Some(t) = with_merlon(e, *s, zt, zt + w.crenel, side(s[0]), side(s[1]), (ua, ub)) {
+                    topped[i] = Some(t);
+                    alone[k] = false;
+                    break;
+                }
+            }
+        }
+    }
+    let mut cells: Vec<Cell> = Vec::with_capacity(elevs.len() * bands.len());
+    for (elev, top) in elevs.into_iter().zip(topped) {
+        for (k, b) in bands.iter().enumerate() {
+            match (&top, k) {
+                // the merlon stands on the outer band; its back, over the walkway, is the band's inner side
+                (Some(t), 0) => cells.push(Cell { elev: t.clone(), band: *b, back: bands.len() > 1 }),
+                _ => cells.push(Cell { elev: elev.clone(), band: *b, back: false }),
+            }
+        }
+    }
+    let stones: Vec<[f64; 2]> = stones.iter().zip(&alone).filter(|(_, a)| **a).map(|(s, _)| *s).collect();
+    let merlons = merlons(w, &foot, zt, &stones, depth, &open);
     Ok(WallCut { cells, merlons })
+}
+
+/// The piece `elev` with the merlon over `s` on it, when the merlon's foot is exactly the piece's top edge and
+/// the two stay one convex piece with the merlon's corners on the top as corners of their own.
+fn with_merlon(elev: &[(V2, Rim)], s: [f64; 2], zt: f64, zm: f64, left: Rim, right: Rim, (ua, ub): (f64, f64)) -> Option<Vec<(V2, Rim)>> {
+    let n = elev.len();
+    let i = (0..n).find(|&i| {
+        let (a, b) = (elev[i], elev[(i + 1) % n]);
+        let at = |x: V2, end: f64, far: bool| (x[1] - zt).abs() < 1e-6 && if end.is_finite() { (x[0] - end).abs() < 1e-6 } else if far { x[0] > ub - 1e-6 } else { x[0] < ua + 1e-6 };
+        a.1 == Rim::Top && at(a.0, s[1], true) && at(b.0, s[0], false)
+    })?;
+    let (a, b) = (elev[i].0, elev[(i + 1) % n].0);
+    let mut p: Vec<(V2, Rim)> = Vec::with_capacity(n + 2);
+    for k in 0..n {
+        let (v, r) = elev[(i + 1 + k) % n];
+        if k + 1 == n {
+            p.push((v, right));
+            p.push(([a[0], zm], Rim::Top));
+            p.push(([b[0], zm], left));
+        } else {
+            p.push((v, r));
+        }
+    }
+    let p = tidy(p);
+    let pts: Vec<V2> = p.iter().map(|(v, _)| *v).collect();
+    let kept = |x: f64| !x.is_finite() || pts.iter().any(|v| (v[0] - x).abs() < 1e-6 && (v[1] - zt).abs() < 1e-6);
+    (convex_elev(&pts) && kept(s[0]) && kept(s[1])).then_some(p)
 }
 
 /// Merlons standing on the wall top along its outer face over `spans`: the full thickness on a thin wall,
 /// an outer parapet `depth` deep on a thick one so the top stays a walkway. Their faces are the wall's own:
 /// flush with its faces and meeting the next wall's merlons on the joint.
-fn merlons(w: &Wall, foot: &[(V2, Lab)], z0: f64, spans: &[[f64; 2]], depth: f64) -> Vec<Piece> {
+fn merlons(w: &Wall, foot: &[(V2, Lab)], z0: f64, spans: &[[f64; 2]], depth: f64, open: &dyn Fn(f64) -> bool) -> Vec<Piece> {
     let (d, n, h) = (w.dir(), w.normal(), w.t / 2.0);
     let strip = if depth >= w.t { foot.to_vec() } else { clip_poly(foot, add2(w.a, mul2(n, depth - h)), n, Lab::Cut { reveal: true }) };
     if strip.len() < 3 {
@@ -968,8 +1075,6 @@ fn merlons(w: &Wall, foot: &[(V2, Lab)], z0: f64, spans: &[[f64; 2]], depth: f64
     }
     let at = |u: f64| add2(w.a, mul2(d, u));
     let (lo, hi) = (ZPlane::flat(z0), ZPlane::flat(z0 + w.crenel));
-    // a side against the next merlon with no gap between is never seen
-    let open = |x: f64| spans.iter().filter(|o| (o[0] - x).abs() < 1e-6 || (o[1] - x).abs() < 1e-6).count() < 2;
     spans
         .iter()
         .map(|s| {
@@ -1115,7 +1220,7 @@ pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<Sid
     let up = |p: V2, z: f64| [p[0], p[1], z];
     // the wall's faces, the planes it is cut along through its thickness, and its end cuts, written the same
     // way for every piece
-    let lengthwise = |s: f64, sign: f64| {
+    let lengthwise = |s: f64, sign: f64, seen: bool| {
         let (p, q) = (add2(w.a, mul2(n, s)), add2(w.b, mul2(n, s)));
         let out = mul3(n3, sign);
         let pts = oriented([up(p, zh), up(q, zh), up(q, zl)], out);
@@ -1125,7 +1230,7 @@ pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<Sid
             SideSpec { pts, mat: mat(lab), u, v }
         } else {
             let (u, v) = world(out);
-            SideSpec { pts, mat: NODRAW.into(), u, v }
+            SideSpec { pts, mat: if seen { w.mats.edge.clone() } else { NODRAW.into() }, u, v }
         }
     };
     let mut own: Vec<SideSpec> = Vec::new();
@@ -1148,8 +1253,8 @@ pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<Sid
     let mut out = Vec::with_capacity(cut.cells.len() + cut.merlons.len());
     for c in &cut.cells {
         let mut sides = own.clone();
-        sides.push(lengthwise(c.band[0], -1.0));
-        sides.push(lengthwise(c.band[1], 1.0));
+        sides.push(lengthwise(c.band[0], -1.0, false));
+        sides.push(lengthwise(c.band[1], 1.0, c.back));
         let k = c.elev.len();
         for i in 0..k {
             let (p, rim) = c.elev[i];
@@ -1389,10 +1494,15 @@ mod tests {
             ];
             let cuts = joints(&ws);
             let p = wall_pieces(&ws[0], &cuts[0]).unwrap();
-            let m = &p.merlons;
-            // laid out between the free end and the inner corner, the last one carried on to the outer corner
-            assert_eq!(m.len(), 5, "merlons on 200 units at t={t}");
-            for x in m {
+            // laid out between the free end and the inner corner, the last one carried on to the outer corner;
+            // on a plain wall each one is the top of the column under it: a piece per merlon and per gap; the
+            // one at the corner stays a block of its own, on a thick wall the one at the free end too
+            let topped: Vec<&Cell> = p.cells.iter().filter(|c| c.band[0] < -t / 2.0 + 1e-9 && c.elev.iter().any(|(q, _)| (q[1] - 152.0).abs() < 1e-9)).collect();
+            let alone = if t > 20.0 { 2 } else { 1 };
+            assert_eq!((topped.len(), p.merlons.len()), (5 - alone, alone), "merlons on 200 units at t={t}");
+            assert_eq!(p.cells.len(), if t > 20.0 { 18 } else { 9 }, "pieces at t={t}");
+            assert!(topped.iter().all(|c| c.back == (t > 20.0)));
+            for x in &p.merlons {
                 assert!((x.lo.c - 128.0).abs() < 1e-9 && (x.hi.c - 152.0).abs() < 1e-9);
                 for (q, _) in &x.poly {
                     // flush with the outer face, a parapet on the outer side of a thick wall

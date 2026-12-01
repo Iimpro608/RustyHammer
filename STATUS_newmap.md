@@ -245,3 +245,25 @@ Task list: leak trail, readiness check, cubemaps, full packing, decals — one c
      reopen → the same rows; a real material on the faces → its row goes. Passes at 1.0 and 1.5, shots looked at.
    - Only unit-tested: areaportal rows (`portal_without_its_door`; the portal leak and lonely-portal parsing come
      from vbsp's text, not run on a real portal map).
+
+3. **Reflections** (`src/cubemaps.rs`, `src/ui/cubemaps.rs`; two rows of «Проверить карту»).
+   - Research (read-only, sandbox vbsp runs): tools++ has no cubemap builder (bspzip++ only extracts or deletes
+     them). vbsp++ «fixes up env_cubemap materials» (patched VMTs `materials/maps/<map>/<mat>_x_y_z.vmt`) and writes
+     «blank default cubemaps»: `c<x>_<y>_<z>.vtf` and `cubemapdefault.vtf`, 32×32, every byte 0 (black). With no
+     env_cubemap only the blank default is written. The pictures are rendered by the engine (`buildcubemaps`). Without
+     the game it could only be done by rendering the six faces in the editor's own renderer and writing VTFs — not
+     done: the editor's preview light is not vrad's, the reflections would not match the game.
+   - Rows: «Блестящее без точки отражений: «…»» (brush materials whose VMT, or its `patch` include, has `$envmap
+     env_cubemap`; no env_cubemap on the map) → the thing tool with the reflection point; «Отражения не собраны:
+     точек N» (the built map's c*.vtf are all blank) → «Собрать отражения…».
+   - «Собрать отражения»: a window says what will happen (map into the game's maps folder, Garry's Mod windowed on
+     it, buildcubemaps, it closes, the map comes back) and waits for «Запустить игру и снять» / «Отмена». The run:
+     refuses when gmod.exe is already running; copies the map; starts `gmod.exe -windowed -w 1280 -h 720 -novid
+     -buildcubemaps +sv_cheats 1 +map <name>`; waits up to 10 min for it to exit; takes the map back only when its
+     c*.vtf hold pictures (`take_back`, unit-tested on a synthetic BSP). Control command `cubemaps`.
+   - **The game was never started.** `newmap_cubemaps.py [scale]` runs the dry path (WF_LAUNCH_DRY, maps folder in
+     the sandbox): shiny tile block → row names it → the row's tool, a click in the view puts the point → row gone →
+     draft build: the BSP pak holds one placeholder, every byte the same → «Отражения не собраны» → the window,
+     «Отмена» changes nothing, «Запустить» copies the map to the sandbox maps folder and shows the line. Passes at 1.0
+     and 1.5, shots looked at. Not verified: that `-buildcubemaps` with `+map` builds and quits in GMod's engine
+     branch, LDR vs HDR (the game builds the pictures for its own HDR setting), how long it takes.

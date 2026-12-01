@@ -60,6 +60,7 @@ mod visgroups;
 mod foreign;
 mod leak;
 mod ready;
+mod cubemaps;
 mod render;
 mod names;
 mod opt;

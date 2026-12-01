@@ -114,6 +114,10 @@ def cclick(name, frames=8):
     ed.click(name, frames)
 
 
+def fmt(v):
+    return str(int(v)) if float(v).is_integer() else f'{v:g}'
+
+
 def type_name(mark, text):
     cclick(mark, frames=4)
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': text}, {'key': 'Enter'}, frames=12)
@@ -373,6 +377,29 @@ try:
         time.sleep(0.4)
         print(ed.shot('7_prop_door'))
 
+    # 7b. a hinged door moved and turned takes its hinge along
+    ed.key('Escape')
+    ed.call(cmd='mech', op='select', ent=swing)
+    ed.settle(6)
+    ed.call(cmd='brush', op='move', delta=[256, 0, 0])
+    k = head(swing)['k']
+    check(k.get('origin') == f'352 -4 {g + 48}', f'moved 256: the hinge moved with it: {k.get("origin")}')
+    cclick('brush:rot_r', frames=10)
+    k = head(swing)['k']
+    lo, hi = ed.call(cmd='brush', op='info')['bounds']
+    ends = [f'{fmt((lo[0] + hi[0]) / 2)} {fmt(y)} {fmt((lo[2] + hi[2]) / 2)}' for y in (lo[1], hi[1])]
+    check(hi[1] - lo[1] > hi[0] - lo[0] and k.get('origin') in ends and not int(k['spawnflags']) & 192,
+          f'turned 90: the hinge is on an end of the turned door, still upright: {k.get("origin")} {ends}')
+    swing_origin = k.get('origin')
+    ctrl('z')
+    check(head(swing)['k'].get('origin') == f'352 -4 {g + 48}', 'one undo turns the hinge back with the door')
+    ctrl('y')
+    check(head(swing)['k'].get('origin') == swing_origin, 'redo turns it again')
+    cam([384, -260, g + 120], [12, 90])
+    cclick('mech:preview', frames=2)
+    time.sleep(0.5)
+    print(ed.shot('7_swing_moved'))
+
     # 8. save: the file only gains; reopen keeps the links
     ctrl('s')
     check(wait(lambda: not ed.call(cmd='status').get('unsaved'), 30), 'Ctrl+S saves')
@@ -391,6 +418,8 @@ try:
     classes = [re.search(r'"classname" "([^"]+)"', b).group(1) for n, b in blocks(after) if n == 'entity']
     for c in ('func_door', 'func_door_rotating', 'func_button', 'trigger_once', 'prop_door_rotating', 'light'):
         check(c in classes, f'saved: {c}')
+    rot = [b for n, b in blocks(after) if n == 'entity' and '"func_door_rotating"' in b]
+    check(rot and f'"origin" "{swing_origin}"' in rot[0], f'the file has the hinge where the turned door is: {swing_origin}')
     ed.call(cmd='open', path=path, force=True)
     ed.wait_loaded()
     time.sleep(1)

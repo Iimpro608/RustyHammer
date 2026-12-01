@@ -514,7 +514,11 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
 /// ids after the step.
 pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
     let (solids, leaves, renames, parts) = release_parts(world, solids);
+    let mechs = crate::mech::owners_moving(world, &solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect());
     editor::apply_mixed(world, label, leaves, solids)?;
+    // a reshaped hinged door keeps its hinge on the same edge
+    let heads = crate::mech::moved_heads(world, mechs.into_iter().map(|m| m.partly()).collect(), &brushedit::Rigid::translate([0.0; 3]));
+    editor::join_heads(world, heads)?;
     let ids: Vec<u64> = ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect();
     if parts > 0 {
         crate::build::refresh(world);
@@ -1758,6 +1762,7 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let _s = info_span!("brushes_moved_states").entered();
         moved_states(world, m)
     };
+    let mechs = crate::mech::owners_moving(world, &solids.iter().map(|s| s.0).collect());
     // built parts take their recipe along, or become plain brushes
     let (solids, ents, remap) = crate::build::follow::follow(world, Some(m), solids, ents);
     let n = solids.iter().filter(|s| s.1.is_some()).count();
@@ -1772,6 +1777,8 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let _s = info_span!("brushes_apply_mixed").entered();
         editor::apply_mixed(world, label, ents.clone(), solids)?;
     }
+    let heads = crate::mech::moved_heads(world, mechs, m);
+    editor::join_heads(world, heads)?;
     if !remap.is_empty() {
         let mut s = world.resource_mut::<BrushSel>();
         s.ids = s.ids.iter().map(|id| remap.get(id).copied().unwrap_or(*id)).collect();
@@ -2478,7 +2485,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let m = Rigid::translate(d);
             let (mut solids, mut ents) = moved_states(world, &m);
             let mut new_ids = Vec::new();
-            let mut new_owner: HashMap<u64, u64> = HashMap::new();
+            let mut new_owner: HashMap<u64, SolidOwner> = HashMap::new();
             {
                 let mut ed = world.resource_mut::<Editor>();
                 for (_, t, o) in solids.iter_mut() {
@@ -2490,8 +2497,20 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         SolidOwner::World => SolidOwner::World,
                         own => {
                             let src = own.entity().unwrap();
-                            let id = *new_owner.entry(src).or_insert_with(|| ed.doc.alloc_id());
-                            ed.doc.copy_owner(&own, id)
+                            if !new_owner.contains_key(&src) {
+                                let id = ed.doc.alloc_id();
+                                let copy = match ed.doc.copy_owner(&own, id) {
+                                    SolidOwner::New { id, kv, conn } => {
+                                        // the copy is a thing of its own: its keys stand where it does
+                                        let mut h = crate::doc::Head { kv, conn };
+                                        crate::mech::carry_keys(&mut h, &m);
+                                        SolidOwner::New { id, kv: h.kv, conn: h.conn }
+                                    }
+                                    other => other,
+                                };
+                                new_owner.insert(src, copy);
+                            }
+                            new_owner[&src].clone()
                         }
                     };
                 }

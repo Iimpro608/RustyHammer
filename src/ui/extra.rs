@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use bevy_egui::egui::{self, Color32, Rect, Sense, vec2};
 
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
-use super::{Tab, Tool, UiState, browser, ortho};
+use super::{Tab, Tool, UiState, browser, keycap, ortho};
 use crate::actions::{Action, Actions};
 use crate::assets::Lib;
 use crate::catalog::Catalog;
@@ -97,6 +97,9 @@ pub struct ExtraUi {
     pub hide_plate: Option<(u64, std::time::Instant)>,
     /// Widgets marked last frame, for the control port.
     pub rects: Vec<(String, egui::Rect)>,
+    /// Key caps drawn last frame by the mark of their button, and the keys of menu rows.
+    pub key_caps: Vec<(String, String)>,
+    pub menu_keys: Vec<(String, String)>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.
     pub problem_hover: Option<(u64, Trouble)>,
     /// What the view switches on the top bar showed this frame, for the `ui` report.
@@ -374,6 +377,7 @@ fn on_selected_brush(world: &World, o: Vec3, d: Vec3, t: f32) -> bool {
 const MENU_W: f32 = 290.0;
 
 fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys: &str, enabled: bool) -> bool {
+    keycap::note_menu(ui.ctx(), format!("ctx:{label}"), keys);
     let col = if enabled { TEXT } else { TEXT_FAINT };
     let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), col);
     let keys = (!keys.is_empty()).then(|| ui.painter().layout_no_wrap(keys.to_string(), egui::FontId::proportional(11.5), TEXT_FAINT));
@@ -395,9 +399,9 @@ fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys:
     resp.clicked()
 }
 
-fn cmd_item(ui: &mut egui::Ui, set: &IconSet, s: &Settings, c: Cmd, enabled: bool, out: &mut Vec<Cmd>) -> bool {
+fn cmd_item(ui: &mut egui::Ui, set: &IconSet, c: Cmd, enabled: bool, out: &mut Vec<Cmd>) -> bool {
     let d = cmds::def(c);
-    let hit = item(ui, set, Some(d.icon), d.label, &cmds::keys_text(c, s), enabled);
+    let hit = item(ui, set, Some(d.icon), d.label, &keycap::menu(c), enabled);
     if hit {
         out.push(c);
     }
@@ -540,16 +544,16 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(req("ground", None));
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Copy), "Копия рядом", &cmds::keys_text(Cmd::Duplicate, set_ref), true) {
+                    if item(ui, icons, Some(Icon::Copy), "Копия рядом", &keycap::menu(Cmd::Duplicate), true) {
                         push.push(req("duplicate", None));
                         close = true;
                     }
                     ui.separator();
-                    if item(ui, icons, Some(Icon::Hide), "Скрыть", &cmds::keys_text(Cmd::Hide, set_ref), true) {
+                    if item(ui, icons, Some(Icon::Hide), "Скрыть", &keycap::menu(Cmd::Hide), true) {
                         push.push(req("hide", None));
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Delete), "Удалить", &cmds::keys_text(Cmd::Delete, set_ref), true) {
+                    if item(ui, icons, Some(Icon::Delete), "Удалить", &keycap::menu(Cmd::Delete), true) {
                         push.push(req("delete", None));
                         close = true;
                     }
@@ -573,11 +577,11 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         close = true;
                     }
                     for c in [Cmd::Focus, Cmd::Where] {
-                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                        close |= cmd_item(ui, icons, c, true, &mut out);
                     }
                     ui.separator();
                     for c in [Cmd::ToolMove, Cmd::ToolRotate, Cmd::Ground, Cmd::Align, Cmd::Natural, Cmd::RandomYaw] {
-                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                        close |= cmd_item(ui, icons, c, true, &mut out);
                     }
                     match single(cx) {
                         Single::Sound(f) => {
@@ -612,13 +616,13 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.separator();
                     for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
                         let ok = cmds::enabled(c, true, n, if matches!(single(cx), Single::Prop(..)) || n > 1 { n } else { 0 });
-                        close |= cmd_item(ui, icons, set_ref, c, ok, &mut out);
+                        close |= cmd_item(ui, icons, c, ok, &mut out);
                     }
                     let grouped = cx.sel.ids.iter().any(|id| cx.groups.of.contains_key(id));
-                    close |= cmd_item(ui, icons, set_ref, if grouped { Cmd::Ungroup } else { Cmd::Group }, n > 1 || grouped, &mut out);
+                    close |= cmd_item(ui, icons, if grouped { Cmd::Ungroup } else { Cmd::Group }, n > 1 || grouped, &mut out);
                     ui.separator();
                     for c in [Cmd::Hide, Cmd::Isolate, Cmd::Delete] {
-                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                        close |= cmd_item(ui, icons, c, true, &mut out);
                     }
                 }
                 Some(p) => {
@@ -665,7 +669,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.painter().text(r.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, "Поставить сюда…", egui::FontId::proportional(13.0), TEXT);
                     ui.painter().text(r.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "›", egui::FontId::proportional(14.0), TEXT_FAINT);
                     theme::mark(ui.ctx(), "ctx:Поставить сюда…", r);
-                    if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &cmds::keys_text(Cmd::Paste, set_ref), cx.clip) {
+                    if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &keycap::menu(Cmd::Paste), cx.clip) {
                         push.push(Action::Paste { pos: Some(s) });
                         close = true;
                     }
@@ -696,7 +700,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(Action::Figure { pos: Some(s), clear: false });
                         close = true;
                     }
-                    if full && item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
+                    if full && item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &keycap::menu(Cmd::Bookmark), true) {
                         out.push(Cmd::Bookmark);
                         bookmark = true;
                         close = true;
@@ -790,8 +794,13 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let icons = &u.icons;
                 let b = |ui: &mut egui::Ui, c: Cmd, active: bool, out: &mut Vec<Cmd>| {
-                    let r = theme::icon_button_sized(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, true, 24.0);
-                    theme::mark(ui.ctx(), format!("bar:{}", cmds::def(c).id), r.rect);
+                    let key = keycap::cmd(c);
+                    let r = theme::icon_key_button(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, 24.0, key.as_deref());
+                    let mark = format!("bar:{}", cmds::def(c).id);
+                    theme::mark(ui.ctx(), mark.clone(), r.rect);
+                    if let Some(k) = key.as_deref() {
+                        keycap::note(ui.ctx(), mark, k);
+                    }
                     if r.clicked() {
                         out.push(c);
                     }
@@ -877,8 +886,12 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if r.clicked() {
                     out.push(Cmd::ToolCutout);
                 }
-                let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false).on_hover_text("Материал и текстура выбранных блоков");
+                let key = keycap::cmd(Cmd::ToolFaces);
+                let r = theme::chip_key(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false, key.as_deref()).on_hover_text("Материал и текстура выбранных блоков");
                 theme::mark(ui.ctx(), "bar:faces", r.rect);
+                if let Some(k) = key.as_deref() {
+                    keycap::note(ui.ctx(), "bar:faces", k);
+                }
                 if r.clicked() {
                     out.push(Cmd::ToolFaces);
                 }
@@ -951,11 +964,19 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
                 if let Some(c) = f.cur {
                     ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format!("· {} из {n}", c + 1), font, TEXT_FAINT);
                 }
-                if theme::icon_button_sized(ui, icons, Icon::Prev, &cmds::tip(Cmd::WherePrev, s), false, true, 22.0).clicked() {
+                let step_button = |ui: &mut egui::Ui, icon: Icon, c: Cmd, mark: &str| {
+                    let key = keycap::cmd(c);
+                    let r = theme::icon_key_button(ui, icons, icon, &cmds::tip(c, s), false, 22.0, key.as_deref());
+                    theme::mark(ui.ctx(), mark.to_string(), r.rect);
+                    if let Some(k) = key.as_deref() {
+                        keycap::note(ui.ctx(), mark.to_string(), k);
+                    }
+                    r
+                };
+                if step_button(ui, Icon::Prev, Cmd::WherePrev, "finder:prev").clicked() {
                     step = Some(-1);
                 }
-                let next = theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0);
-                theme::mark(ui.ctx(), "finder:next", next.rect);
+                let next = step_button(ui, Icon::Next, Cmd::WhereNext, "finder:next");
                 if next.clicked() {
                     step = Some(1);
                 }

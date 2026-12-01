@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use bevy_egui::egui;
 
-use super::{more, theme, Tool};
+use super::{keycap, more, theme, Tool};
 use crate::build::Kind;
 use crate::cmds::{self, Cmd};
 use crate::icons::{Icon, IconSet};
@@ -173,6 +173,15 @@ pub static TOOLS: &[ToolDef] = &[
     t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];
 
+/// The cap of a tool row: its command's key, unless rows share the command (the kinds of «Строить» all take
+/// the build tool; its key brings back the last kind, not this row's).
+fn row_key(d: &ToolDef) -> Option<String> {
+    if TOOLS.iter().filter(|t| t.cmd == d.cmd).count() > 1 {
+        return None;
+    }
+    keycap::cmd(d.cmd)
+}
+
 /// At most this many tools of a group in «Простой»; the rest behind «…».
 pub const SIMPLE_ROW: usize = 5;
 
@@ -336,7 +345,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                     for d in shown {
                         let on = held == Some(d.id);
                         let tip = format!("{}\n{}", cmds::tip(d.cmd, st), d.hint);
-                        let clicked = ui.allocate_ui(egui::vec2(tile_w(d.label), h),|ui| theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h)).inner;
+                        let clicked = ui.allocate_ui(egui::vec2(tile_w(d.label), h), |ui| theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, row_key(d).as_deref())).inner;
                         if clicked {
                             run.push(d.cmd);
                             g.mode_req = d.mode;
@@ -388,12 +397,14 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                 } else {
                     (format!("Шаг мельче ({})", keys(Cmd::GridSmaller)), format!("Шаг крупнее ({})", keys(Cmd::GridBigger)))
                 };
-                let b = ui.add(egui::Button::new(egui::RichText::new("−").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(lo_tip);
+                // with blocks selected [ and ] take more or less of the building instead of the step
+                let key = |c: Cmd| if turn || blocks { None } else { keycap::cmd(c) };
+                let b = step_button(ui, "−", key(Cmd::GridSmaller)).on_hover_text(lo_tip);
                 theme::mark(ui.ctx(), "step:smaller", b.rect);
                 if b.clicked() {
                     out.push(if turn { set(None, Some(angle_step(view.angle_snap, false)), None) } else { set(Some(grid_step(view.grid, false)), None, None) });
                 }
-                let b = ui.add(egui::Button::new(egui::RichText::new("+").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(hi_tip);
+                let b = step_button(ui, "+", key(Cmd::GridBigger)).on_hover_text(hi_tip);
                 theme::mark(ui.ctx(), "step:bigger", b.rect);
                 if b.clicked() {
                     out.push(if turn { set(None, Some(angle_step(view.angle_snap, true)), None) } else { set(Some(grid_step(view.grid, true)), None, None) });
@@ -413,12 +424,27 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
     theme::mark(ctx, "step:strip", r.response.rect);
 }
 
+/// «−» or «+» of the step strip, with its key cap after the sign.
+fn step_button(ui: &mut egui::Ui, sign: &str, key: Option<String>) -> egui::Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(sign, 0.0, egui::TextFormat::simple(egui::FontId::proportional(15.0), theme::TEXT));
+    if let Some(k) = key.as_deref() {
+        let f = egui::TextFormat { valign: egui::Align::Center, ..egui::TextFormat::simple(egui::FontId::proportional(10.0), theme::TEXT_DIM) };
+        job.append(k, 5.0, f);
+    }
+    let b = ui.add(egui::Button::new(job).min_size(egui::vec2(26.0, 22.0)));
+    if let Some(k) = key.as_deref() {
+        keycap::note(ui.ctx(), if sign == "−" { "step:smaller" } else { "step:bigger" }, k);
+    }
+    b
+}
+
 /// A group's tile on the strip; true when pressed.
 pub fn tile(ui: &mut egui::Ui, g: &mut Groups, set: &IconSet, group: Group, st: &Settings, h: f32) -> bool {
     let before = ui.cursor().min;
     let on = g.shown() == Some(group);
     let tip = format!("{}\n{}", cmds::tip(group.cmd(), st), group.about());
-    let clicked = theme::tool_tile_sized(ui, set, group.icon(), group.label(), &tip, on, true, h);
+    let clicked = theme::tool_tile_key(ui, set, group.icon(), group.label(), &tip, on, true, h, keycap::cmd(group.cmd()).as_deref());
     let r = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
     theme::mark(ui.ctx(), format!("group:{}", group.code()), r);
     g.tiles.insert(group, r);

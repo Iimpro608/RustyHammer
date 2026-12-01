@@ -73,7 +73,7 @@ def audit(name, rs=None, grid=True):
             f = rs.get(k[len('prop:unit:'):])
             if f:
                 e.check(abs((r[1] + r[3]) / 2 - (f[1] + f[3]) / 2) <= 2.5 and r[0] >= f[2] - TOL, f'{name}: {k} beside its field')
-    out = [k for k, r in rs.items() if (k.startswith('prop:') or k.startswith('build:') and k not in ('build:view',)) and (r[0] < s[0] - TOL or r[2] > s[2] + TOL)]
+    out = [k for k, r in rs.items() if (k.startswith('prop:') or k.startswith('build:') and not k.startswith('build:view')) and (r[0] < s[0] - TOL or r[2] > s[2] + TOL)]
     e.check(not out, f'{name}: nothing sticks out of the panel ({out[:6]})')
 
 
@@ -125,9 +125,22 @@ for k in KINDS:
     e.check(e.call(cmd='house', op='info')['kind'] is not None, f'{k}: picked')
     audit(f'Строить/{k}', rs)
     if 'build:seams' in rs:
-        others = [r[3] for n, r in rs.items() if n.startswith('build:') and n not in ('build:seams', 'build:view') or n.startswith('prop:') and r[0] >= rs['side'][0]]
+        others = [r[3] for n, r in rs.items() if n.startswith('build:') and n != 'build:seams' and not n.startswith('build:view') or n.startswith('prop:') and r[0] >= rs['side'][0]]
         e.check(rs['build:seams'][1] >= max(others) - TOL, f'{k}: the seam line is the last line of the panel')
     shot(f'build_{k}')
+    # every control a hand can get to: the card scrolls inside the window and brings the lowest one into sight
+    view, win = rs.get('build:view'), (e.call(cmd='status').get('camera_view') or {}).get('size')
+    e.check(view is not None and (not win or view[3] <= win[1] + 1), f'{k}: the card\'s scrolling part ends inside the window ({view}, window {win})')
+    ctl = [n for n, r in rs.items() if (n.startswith('build:') or n.startswith('prop:cell:') or n.startswith('prop:menu:')) and not n.startswith('build:view') and r[0] >= rs['side'][0] - TOL]
+    hidden = [n for n in ctl if view and rs[n][3] > view[3] + 1]
+    e.check(not hidden or 'build:view:more' in rs, f'{k}: rows below the edge ({len(hidden)}) and the card shows «ещё ниже» there')
+    for n in [m for m in ('build:level_up', 'build:level_ground') if m in rs] + sorted(ctl, key=lambda n: rs[n][3])[-2:]:
+        e.check(e.reach(n) is not None, f'{k}: «{n}» scrolls into sight ({rs[n]}, area {view})')
+    if hidden:
+        e.inp({'move': [(view[0] + view[2]) / 2, (view[1] + view[3]) / 2]}, {'wait': 2}, {'wheel': -40}, frames=8)
+        e.check('build:view:more' not in rects(), f'{k}: at the bottom of the card «ещё ниже» is gone')
+    if view:
+        e.inp({'move': [(view[0] + view[2]) / 2, (view[1] + view[3]) / 2]}, {'wait': 2}, {'wheel': 40}, frames=6)
 
 # numbers: drag, type, ready value
 tap('seg:Стена')

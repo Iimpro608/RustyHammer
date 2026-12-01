@@ -31,6 +31,45 @@ pub fn frame() -> egui::Frame {
     egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(10))
 }
 
+/// A tool card taller than the panel: a solid scroll bar whenever it does not fit (egui's floating one shows
+/// only under the pointer), and while more lies below the edge, a fade with «ещё ниже ▾» there. `mark` names
+/// the part that shows; marks inside are not clipped, so it tells checks what a hand can reach.
+pub fn scroll<R>(ui: &mut Ui, id: &str, mark: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let out = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+        theme::mark(ui.ctx(), mark, ui.clip_rect());
+        add(ui)
+    });
+    let r = out.inner_rect;
+    let below = out.content_size.y - out.state.offset.y - r.height();
+    // the frame's own margin below the last row is not "more"
+    if below > 16.0 {
+        // a gradient over the last rows, then a solid strip the words stand on
+        let strip = Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 22.0), r.right_bottom());
+        let fade = Rect::from_min_max(egui::pos2(r.left(), strip.top() - 30.0), strip.right_top());
+        let mut mesh = egui::Mesh::default();
+        let clear = Color32::from_rgba_unmultiplied(theme::SURFACE.r(), theme::SURFACE.g(), theme::SURFACE.b(), 0);
+        for (p, c) in [(fade.left_top(), clear), (fade.right_top(), clear), (fade.right_bottom(), theme::SURFACE), (fade.left_bottom(), theme::SURFACE)] {
+            mesh.colored_vertex(p, c);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        let p = ui.painter_at(r);
+        p.add(egui::Shape::mesh(mesh));
+        p.rect_filled(strip, 0, theme::SURFACE);
+        let words = p.layout_no_wrap("ещё ниже".to_string(), FontId::proportional(12.0), theme::TEXT_DIM);
+        let w = words.size().x + 14.0;
+        let at = egui::pos2(strip.center().x - w / 2.0, strip.center().y - words.size().y / 2.0);
+        p.galley(at, words, theme::TEXT_DIM);
+        // the arrow is drawn: the panel font has no ▾
+        let c = egui::pos2(at.x + w - 5.0, strip.center().y + 1.0);
+        p.add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 2.5)], theme::TEXT_DIM, Stroke::NONE));
+        let fade = fade.union(strip);
+        theme::mark(ui.ctx(), format!("{mark}:more"), fade);
+    }
+    out.inner
+}
+
 /// The panel's title, first in the frame.
 pub fn title(ui: &mut Ui, text: &str) {
     heading(ui, text, false);

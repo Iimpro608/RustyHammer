@@ -232,12 +232,16 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     painter.galley(at, g, theme::TEXT);
 }
 
-/// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
 /// A chip acts on the press itself: egui counts a click only when the button comes up within 0.8 s of its own
-/// clock, so one slow frame between press and release on a busy machine would drop it.
+/// clock, so one slow frame between press and release on a busy machine would drop it. The release that follows
+/// also reports `clicked`, which would toggle a switch back or run a command twice, so `clicked` counts only for
+/// keyboard activation, where no pointer comes up.
 pub(crate) fn taken(r: &egui::Response) -> bool {
-    r.clicked() || (r.is_pointer_button_down_on() && r.ctx.input(|i| i.pointer.primary_pressed()))
+    let (pressed, released) = r.ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.any_released()));
+    (r.is_pointer_button_down_on() && pressed) || (r.clicked() && !released)
 }
+
+/// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     prop::title(ui, "Проём в стене");

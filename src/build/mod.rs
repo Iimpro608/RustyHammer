@@ -1887,12 +1887,17 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let (lp, ws) = loops.first().ok_or("вокруг точки нет замкнутых стен")?;
             let mut rect = room::simplify(lp);
             let mut ws: Vec<usize> = ws.clone();
-            let roofed = |poly: &[V2], z: f64| {
-                parts.iter().any(|f| matches!(&f.built.part, Part::Roof(o) if (o.zb - z).abs() < 1.0 && (room::inside(poly, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(poly)))))
+            let roof_over = |poly: &[V2], z: f64| {
+                parts.iter().find(|f| matches!(&f.built.part, Part::Roof(o) if (o.zb - z).abs() < 1.0 && (room::inside(poly, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(poly)))))
             };
+            let roofed = |poly: &[V2], z: f64| roof_over(poly, z).is_some();
+            // the next room's roof, when it grows over this room too
+            let mut grown: Option<&Found> = None;
             if rect.len() == 4 {
-                // two rooms of the same height making an L get one roof over both
+                // two rooms of the same height making an L or a T get one roof over both; one already on
+                // the other room is carried over both when it is a plain roof over just that room
                 let top = |ws: &[usize]| ws.iter().map(|i| walls[*i].top).fold(f64::MAX, f64::min);
+                let same = |a: &[V2], b: &[V2]| a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| len2(sub2(*p, *q)) < 0.5));
                 let z0 = top(&ws);
                 let reach = ws.iter().map(|i| walls[*i].t).fold(8.0, f64::max);
                 'find: for i in 0..4 {
@@ -1903,11 +1908,16 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                         let q = add2(add2(a, mul2(d, t)), mul2(out, reach));
                         let Some((lp2, ws2)) = room::loops_at(&walls, q).into_iter().next() else { continue };
                         let r2 = room::simplify(&lp2);
-                        if r2.len() != 4 || (top(&ws2) - z0).abs() >= 1.0 || roofed(&rect, z0) || roofed(&r2, z0) {
+                        if r2.len() != 4 || (top(&ws2) - z0).abs() >= 1.0 || roofed(&rect, z0) {
                             continue;
                         }
-                        if let Some(l) = room::l_union(&rect, &r2) {
+                        let old = roof_over(&r2, z0);
+                        if old.is_some_and(|f| !matches!(&f.built.part, Part::Roof(o) if o.stop.is_empty() && matches!(o.shape.as_str(), "gable" | "flat") && same(&o.rect, &r2))) {
+                            continue;
+                        }
+                        if let Some(l) = room::joined(&rect, &r2).filter(|l| roof::fits(l)) {
                             rect = l;
+                            grown = old;
                             for k in ws2 {
                                 if !ws.contains(&k) {
                                     ws.push(k);
@@ -1918,7 +1928,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     }
                 }
             }
-            if rect.len() != 4 && rect.len() != 6 {
+            if !roof::fits(&rect) {
                 return Err(roof::NOT_RECT.into());
             }
             let n = rect.len();
@@ -1933,7 +1943,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let side = match r.idx {
                 Some(s) => s,
                 // an L with equal wings: which one runs through
-                None if n == 6 => u.roof_turn,
+                None if n != 4 => u.roof_turn,
                 None if shape == "shed" => {
                     // the low eave on the side nearest the cursor
                     (0..4).min_by(|&i, &j| seg_dist(at, rect[i], rect[(i + 1) % 4]).0.total_cmp(&seg_dist(at, rect[j], rect[(j + 1) % 4]).0)).unwrap_or(0) + u.roof_turn
@@ -1943,7 +1953,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     long + u.roof_turn
                 }
             } % 4;
-            if roofed(&rect, zb) {
+            if parts.iter().any(|f| grown.is_none_or(|g| g.ent != f.ent) && matches!(&f.built.part, Part::Roof(o) if (o.zb - zb).abs() < 1.0 && (room::inside(&rect, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(&rect))))) {
                 return Err("здесь уже есть крыша".into());
             }
             let all = walls_of(parts);
@@ -1986,7 +1996,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             }
             stop.sort();
-            let roof = roof::Roof {
+            let mut roof = roof::Roof {
                 shape,
                 rect,
                 side,
@@ -2003,8 +2013,17 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 out: wl[0].mats.out.clone(),
                 inn: wl[0].mats.inn.clone(),
             };
-            let gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();
-            let mut add = vec![Built { part: Part::Roof(roof), group: Some(group) }];
+            let mut gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();
+            let mut group = Some(group);
+            if let Some(g) = grown {
+                // the house keeps the look of the roof it had
+                if let Part::Roof(o) = &g.built.part {
+                    roof = roof::Roof { rect: roof.rect, side: roof.side, zb: roof.zb, wt: roof.wt, stop: Vec::new(), ..o.clone() };
+                }
+                gone.push(g.ent);
+                group = g.built.group.clone().or(group);
+            }
+            let mut add = vec![Built { part: Part::Roof(roof), group }];
             add.extend(nb.into_iter().map(|(_, b)| b));
             plan(parts, &gone, add)
         }
@@ -2933,7 +2952,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         u.hint = if ok {
             "щелчок — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
         } else {
-            "наведите на комнату из стен: прямоугольную или две буквой Г · Esc — выйти".into()
+            "наведите на комнату из стен: прямоугольную или две буквой Г или Т · Esc — выйти".into()
         };
     }
     if f.left_down {

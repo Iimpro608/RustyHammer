@@ -83,7 +83,7 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
                 edge(r.side % 4)
             } else {
                 // an L picks the wing that runs through by the parity of `side` in its local axes, which a
-                // mirror swaps
+                // mirror swaps; a T has no such choice
                 r.side ^ 1
             };
             r.stop = r.stop.iter().map(|i| edge(*i)).collect();
@@ -455,6 +455,8 @@ mod tests {
             vec![roof("gable", l.clone(), 1, vec![])],
             vec![roof("gable", l2, 0, vec![])],
             vec![roof("flat", l, 1, vec![])],
+            vec![roof("gable", vec![[0.0, 0.0], [512.0, 0.0], [512.0, 192.0], [352.0, 192.0], [352.0, 448.0], [160.0, 448.0], [160.0, 192.0], [0.0, 192.0]], 0, vec![])],
+            vec![roof("gable", vec![[0.0, 0.0], [512.0, 0.0], [512.0, 128.0], [416.0, 128.0], [416.0, 448.0], [96.0, 448.0], [96.0, 128.0], [0.0, 128.0]], 0, vec![])],
             vec![
                 Part::Stair(Stair { a: [10.0, 20.0], b: [170.0, 40.0], w: 48.0, bottom: -8.0, z0: 0.0, z1: 120.0, tread: "T".into(), side: "S".into() }),
                 Part::Ramp(Ramp { a: [300.0, 10.0], b: [380.0, 90.0], w: 40.0, bottom: 0.0, z0: 0.0, z1: 48.0, top: "T".into(), side: "S".into() }),

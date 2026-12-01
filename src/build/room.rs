@@ -263,8 +263,9 @@ pub fn simplify(p: &[V2]) -> Vec<V2> {
     }
 }
 
-/// The outline of two rectangles side by side, counter-clockwise, when it is an L (six corners).
-pub fn l_union(a: &[V2], b: &[V2]) -> Option<Vec<V2>> {
+/// The outline of two rectangles side by side, counter-clockwise, when it is one loop of six or eight
+/// corners (an L, a T or a step).
+pub fn joined(a: &[V2], b: &[V2]) -> Option<Vec<V2>> {
     if a.len() != 4 || b.len() != 4 {
         return None;
     }
@@ -330,7 +331,7 @@ pub fn l_union(a: &[V2], b: &[V2]) -> Option<Vec<V2>> {
         return None;
     }
     let s = simplify(&pts);
-    (s.len() == 6).then_some(s)
+    (s.len() == 6 || s.len() == 8).then_some(s)
 }
 
 /// A point inside a simple polygon: its centroid, or else the middle of a diagonal that stays inside.

@@ -339,7 +339,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildFloor, Kind::Floor.name(), "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник"),
             (Icon::BuildCeiling, Kind::Ceiling.name(), "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник"),
             (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
-            (Icon::BuildRoof, Kind::Roof.name(), "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу"),
+            (Icon::BuildRoof, Kind::Roof.name(), "Щелчок по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу"),
             (Icon::BuildStairs, Kind::Stairs.name(), "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога"),
             (Icon::BuildFence, Kind::Fence.name(), "Тяните по земле — жерди или частокол"),
             (Icon::BuildFound, Kind::Found.name(), "Тяните прямоугольник — каменное основание, стены встанут на него"),
@@ -502,7 +502,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                 theme::section(ui, "Вид");
                 toggle_row(ui, "Фронтоны", "Заложить треугольники под скатами на торцах", "gables", &mut b.gables, None);
                 ui.add_space(4.0);
-                ui.label(theme::faint("Крыша встаёт на верх стен комнаты; две комнаты буквой Г одной высоты получают одну крышу. R поворачивает конёк."));
+                ui.label(theme::faint("Крыша встаёт на верх стен комнаты; две комнаты буквой Г или Т одной высоты получают одну крышу; крыша, уже стоящая на соседней комнате, разрастается на обе. R поворачивает конёк."));
                 return;
             }
             Kind::Stairs => {

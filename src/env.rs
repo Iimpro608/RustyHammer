@@ -78,7 +78,7 @@ impl EnvState {
 }
 
 /// Why «Ночь» and «Небо карты» do nothing in the game-light views.
-pub const GAME_LOCK: &str = "В виде «Как в игре» свет, небо и туман берутся из самой карты (свет окружения, небо, туман). «Ночь» и «Небо карты» переключаются в «Ровном свете»";
+pub const GAME_LOCK: &str = "В виде «Как в игре» свет, небо и туман берутся из самой карты. День или ночь на карте — «Время суток…» на полосе «Свет»; «Ночь» (N) и «Небо карты» работают только в «Ровном свете»";
 
 /// Everything the picture depends on. `sync` rebuilds the light whenever this differs from the last one.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -121,7 +121,7 @@ fn read_params(ed: &Editor, game: bool) -> NightParams {
     let find = |cls: &str| ed.doc.points().find(|(_, e)| e.class().eq_ignore_ascii_case(cls)).map(|(_, e)| e.clone());
     let le = find("light_environment");
     let off = if game && le.is_none() { Some([0.0, 0.0, 0.0, 0.0]) } else { None };
-    let fogc = find("env_fog_controller");
+    let fogc = crate::world::fog_controller(&ed.doc).map(|(_, e)| e.clone());
     let get = |e: &Option<crate::doc::Ent>, k: &str| e.as_ref().and_then(|e| e.get(k).map(|s| s.to_string()));
     let ang = le.as_ref().and_then(|e| e.vec3("angles")).unwrap_or([0.0, 35.0, 0.0]);
     // light_environment: negative pitch points down; the separate pitch key wins over angles
@@ -210,12 +210,6 @@ pub fn sync(world: &mut World) {
         return;
     }
     let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
-    // the far clip rides in the game light's buffer
-    if world.resource::<EnvState>().applied.is_some_and(|a| a.no_fog != v.no_fog || a.fog_off != v.fog_off) {
-        if let Some(mut l) = world.get_resource_mut::<crate::lit::Lit>() {
-            l.refresh();
-        }
-    }
     if map_changed {
         // a freshly opened map shows its own weather at once, unless this person edits in even light: its
         // lamps too, so in the game view and not the flat night preview, which has none
@@ -226,8 +220,17 @@ pub fn sync(world: &mut World) {
         st.sky_error = None;
         st.night = false;
         st.sky = false;
-        if weather {
-            game_view(world);
+        // the view's own switches belong to the map they were set on
+        st.fog_off = false;
+        if let Some(mut l) = world.get_resource_mut::<crate::lit::Lit>() {
+            l.set_brighter(false);
+            // a pending choice (the light bar, WF_LIGHT_MODE) stands; a view left over from the last map does not
+            if l.want.is_none() {
+                let to = if weather { crate::lit::Mode::Fast } else { crate::lit::Mode::Flat };
+                if v.map.is_some() && l.mode != to {
+                    l.want = Some(to);
+                }
+            }
         }
         v = want(world);
     }
@@ -275,6 +278,11 @@ pub fn sync(world: &mut World) {
                 info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});
             } else {
                 info["fog"] = Value::Null;
+                // switched off in the view only: a fog of no density instead of none, since adding or removing the
+                // component respecialises every mesh pipeline, a stall of up to seconds on a big map
+                if let Some((c, start, end, _)) = p.fog {
+                    fog = Some(DistanceFog { color: Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, 0.0), falloff: FogFalloff::Linear { start, end }, ..default() });
+                }
             }
         }
         None => {

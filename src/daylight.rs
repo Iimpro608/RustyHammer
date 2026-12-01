@@ -45,7 +45,9 @@ fn dark(ed: &Editor) -> bool {
         let score = l.iter().take(3).sum::<f32>() / 3.0 * l.get(3).copied().unwrap_or(200.0) / 255.0;
         return score < 170.0;
     }
-    find("env_fog_controller").is_some_and(|f| {
+    // no lamp either: the game draws the map fullbright
+    let lamps = ed.doc.points().any(|(_, e)| e.class().eq_ignore_ascii_case("light") || e.class().eq_ignore_ascii_case("light_spot"));
+    lamps && crate::world::fog_controller(&ed.doc).is_some_and(|(_, f)| {
         let c = nums(f.get("fogcolor"));
         c.len() >= 3 && (c[0] + c[1] + c[2]) / 3.0 < 100.0
     })

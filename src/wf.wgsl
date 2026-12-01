@@ -252,10 +252,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let flag = lights.ambient_color.a;
     // depth along the view: Source fogs and cuts the far view by it, not by the distance to the eye
     let depth = -dot(vec4<f32>(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
+    // ambient g: the light-level overlay (0, 1, 2 debug), +4 while the person has the far clip off
+    let clip_off = lights.ambient_color.g > 3.5;
+    let overlay = lights.ambient_color.g - select(0.0, 4.0, clip_off);
     if (flag < -0.5 && flag > -1.5) {
         // env_fog_controller farz: the game draws nothing of the map past it (lit.rs header 29, 0 = off)
         let farz = rd(29u);
-        if (farz > 0.0 && depth > farz) {
+        if (farz > 0.0 && !clip_off && depth > farz) {
             discard;
         }
     }
@@ -290,20 +293,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         if (!baked) {
             light = fast_light(wp, n, ns, in.position, view_z);
         }
+        // a map without a single world light: the engine sets mat_fullbright 1 (lit.rs header 30)
+        let full = rd(30u) > 0.5;
+        if (full) {
+            light = vec3<f32>(1.0);
+        }
         let eb = lights.ambient_color.b;
         let hatch = eb < 0.0;
         let expo = select(abs(eb), 1.0, abs(eb) < 0.01);
         var rgb = c.rgb * light * expo;
         // models are lit per vertex in float, with no lightmap byte and so no sRGB toe: plain product
-        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5 && tag == 0u) {
+        if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5 && tag == 0u && !full) {
             rgb = c.rgb * ldr_lightmap(light * expo);
         }
         // the fast light on blocks and ground is what their lightmap will hold after a build: the same byte
         // and toe, or a dark night comes out two to three times darker than the game shows it
-        if (!baked && p.xf1a.w < 0.5) {
+        if (!baked && p.xf1a.w < 0.5 && !full) {
             rgb = c.rgb * ldr_lightmap(light * expo);
         }
-        if (lights.ambient_color.g > 0.5) {
+        if (overlay > 0.5) {
             // light level overlay: the light that falls on the surface, albedo left out
             rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
         }
@@ -313,11 +321,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
             rgb = mix(rgb, vec3<f32>(0.55, 0.25, 0.65) * max(dot(rgb, vec3<f32>(0.33)), 0.04), select(0.0, 0.35, s < 0.5));
         }
         out = vec4<f32>(rgb, c.a);
-        if (lights.ambient_color.g > 1.5) {
+        if (overlay > 1.5) {
             // debug: red = model with a light record, green = baked lightmap, blue = fast light
             out = vec4<f32>(select(0.0, 1.0, tag > 0u), select(0.0, 1.0, baked && tag == 0u), select(0.0, 1.0, !baked), 1.0);
         }
-    } else if (lights.n_directional_lights > 0u) {
+    } else if (lights.n_directional_lights > 0u && flag > -2.5) {
         // the night preview of env.rs
         let moon = lights.directional_lights[0];
         light = lights.ambient_color.rgb * (0.55 + 0.45 * sky) + moon.color.rgb * max(dot(n, moon.direction_to_light), 0.0);

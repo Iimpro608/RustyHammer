@@ -112,7 +112,8 @@ pub fn hover(world: &mut World) {
     let pos = world.resource::<crate::input::Pointer>().pos;
     let (tool_ok, over_ui) = {
         let u = world.resource::<UiState>();
-        (matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate), u.over_ui)
+        // a drag has its own readout by the cursor
+        (matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) && u.drag.is_none(), u.over_ui)
     };
     let Some(pos) = pos.filter(|_| tool_ok && !over_ui) else {
         let mut h = world.resource_mut::<SurfaceHover>();

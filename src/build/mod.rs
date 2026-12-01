@@ -161,6 +161,8 @@ pub struct Grab {
 #[derive(Resource)]
 pub struct BuildUi {
     pub kind: Kind,
+    /// «Приставная лестница» was pressed on the card: the window switches to that tool.
+    pub want_ladder: bool,
     pub height: f64,
     pub thick: f64,
     pub sink: f64,
@@ -330,6 +332,7 @@ impl Default for BuildUi {
     fn default() -> Self {
         Self {
             kind: Kind::Wall,
+            want_ladder: false,
             height: 144.0,
             thick: 12.0,
             sink: 16.0,

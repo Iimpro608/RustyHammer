@@ -365,6 +365,11 @@ pub enum Action {
         #[serde(default)]
         seed: Option<u64>,
     },
+    /// Mirror, line up or space out the selected blocks, or else the selected things: op is mirror_x|y,
+    /// align_x|y|z_min|mid|max or spread_x|y.
+    Arrange {
+        op: String,
+    },
     /// Stand each entity on the slope under it: up follows the ground normal, yaw stays.
     Align {
         #[serde(default)]
@@ -887,6 +892,8 @@ pub enum ToolReq {
     Clip,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    /// «Приставная лестница»: a climb dragged up a wall.
+    Ladder,
 }
 
 #[derive(Resource)]
@@ -1437,7 +1444,11 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
 
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let mut action = p.action.clone();
-    if let Some(r) = brush_route(world, &action) {
+    if let Some(mut r) = brush_route(world, &action) {
+        // Delete pressed in the editor asks before taking what is inside; the control port deletes at once
+        if r.op == "delete" && p.reply.is_none() {
+            r.ask = Some(true);
+        }
         action = Action::Brush(r);
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
@@ -2236,6 +2247,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)
         })(),
+        Action::Arrange { op } => crate::arrange::run(world, &op),
         Action::Align { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::align_to_ground(world, &ids)
@@ -2500,6 +2512,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "ladder" => Some(ToolReq::Ladder),
                 _ => None,
             };
             match t {

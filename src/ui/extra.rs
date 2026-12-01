@@ -140,6 +140,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolLadder => u.tool = Tool::Ladder,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -828,6 +829,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                     }
                     _ => {}
                 }
+                arrange_menu(ui, cx.sel.ids.len(), &mut out);
                 b(ui, Cmd::Delete, false, &mut out);
             });
         });
@@ -839,6 +841,36 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
         cx.actions.push(a);
     }
     u.extra.cmds.extend(out);
+}
+
+/// «Расставить» on the bars over a selection: mirror, line up, space out. Each is a command of the search too.
+fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
+    let m = ui.menu_button("Расставить", |ui| {
+        ui.set_min_width(330.0);
+        ui.label(theme::faint("X — красная стрелка у выбранного в окне, Y — зелёная. Всё одним шагом: Ctrl+Z вернёт."));
+        let row = |ui: &mut egui::Ui, title: &str, need: usize, items: &[(Cmd, &str)], out: &mut Vec<Cmd>| {
+            ui.horizontal(|ui| {
+                ui.add_sized([118.0, 20.0], egui::Label::new(theme::dim(title)));
+                for (c, short) in items {
+                    let ok = n >= need;
+                    let tip = if ok { cmds::def(*c).label.to_string() } else { format!("{} — выберите хотя бы {need}", cmds::def(*c).label) };
+                    let r = ui.add_enabled(ok, egui::Button::new(*short)).on_hover_text(&tip).on_disabled_hover_text(&tip);
+                    theme::mark(ui.ctx(), format!("arrange:{}", cmds::def(*c).id), r.rect);
+                    if r.clicked() {
+                        out.push(*c);
+                        ui.close();
+                    }
+                }
+            });
+        };
+        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y")], out);
+        row(ui, "Выровнять по X", 2, &[(Cmd::AlignXMin, "к хвосту"), (Cmd::AlignXMid, "середины"), (Cmd::AlignXMax, "к острию")], out);
+        row(ui, "Выровнять по Y", 2, &[(Cmd::AlignYMin, "к хвосту"), (Cmd::AlignYMid, "середины"), (Cmd::AlignYMax, "к острию")], out);
+        row(ui, "По высоте", 2, &[(Cmd::AlignZMin, "низ к низу")], out);
+        row(ui, "Поровну", 3, &[(Cmd::SpreadX, "вдоль X"), (Cmd::SpreadY, "вдоль Y")], out);
+    });
+    theme::mark(ui.ctx(), "bar:arrange", m.response.rect);
+    m.response.on_hover_text("Отразить зеркально, выровнять по линии, расставить с равными промежутками");
 }
 
 /// Over selected blocks: the things done to a wall, by name.
@@ -886,10 +918,66 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if r.clicked() {
                     out.push(Cmd::ToolFaces);
                 }
+                arrange_menu(ui, v.count, &mut out);
+                let n = v.carried_things();
+                if n > 0 || !v.take_along {
+                    let label = if v.take_along { format!("с вещами внутри: {n}") } else { "без вещей внутри".to_string() };
+                    let r = theme::chip(ui, &u.icons, Some(Icon::TakeAlong), &label, None, v.take_along).on_hover_text(crate::brushes::CARRY_TIP);
+                    theme::mark(ui.ctx(), "bar:carry", r.rect);
+                    if r.hovered() {
+                        crate::brushes::show_carry();
+                    }
+                    if r.clicked() {
+                        cx.actions.push(crate::actions::Action::Brush(crate::brushes::BrushReq { op: "take_along".into(), on: Some(!v.take_along), ..Default::default() }));
+                    }
+                }
             });
         });
     });
     u.extra.cmds.extend(out);
+}
+
+/// Delete pressed on blocks with things inside: how much goes, and the choice.
+pub fn brush_ask(ctx: &egui::Context, cx: &mut Cx, view_rect: Rect) {
+    let Some((blocks, things, with_blocks)) = cx.brush.and_then(|v| v.ask_delete) else { return };
+    let req = |on: Option<bool>, op: &str| crate::actions::Action::Brush(crate::brushes::BrushReq { op: op.into(), on, ..Default::default() });
+    egui::Window::new("Удалить вместе с тем, что внутри?")
+        .id(egui::Id::new("brush_ask"))
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .fixed_pos(view_rect.center())
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Уйдут {} и всё, что внутри и на них: {}. Ctrl+Z вернёт всё одним шагом.",
+                crate::names::count(blocks, "блок", "блока", "блоков"),
+                crate::names::count(things, "вещь", "вещи", "вещей")
+            ));
+            if with_blocks > 0 {
+                ui.label(format!(
+                    "Без этих блоков не останутся наклейки и двери на них: {} — уйдут и с «Только блоки».",
+                    crate::names::count(with_blocks, "вещь", "вещи", "вещей")
+                ));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.button("Удалить всё");
+                theme::mark(ui.ctx(), "ask:all", b.rect);
+                if b.clicked() {
+                    cx.actions.push(req(Some(true), "delete"));
+                }
+                let b = ui.button("Только блоки").on_hover_text("Вещи внутри останутся стоять, где стоят");
+                theme::mark(ui.ctx(), "ask:blocks", b.rect);
+                if b.clicked() {
+                    cx.actions.push(req(Some(false), "delete"));
+                }
+                let b = ui.button("Отмена");
+                theme::mark(ui.ctx(), "ask:cancel", b.rect);
+                if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cx.actions.push(req(None, "ask_cancel"));
+                }
+            });
+        });
 }
 
 // ------------------------------------------------------------------------------------------ where on the map

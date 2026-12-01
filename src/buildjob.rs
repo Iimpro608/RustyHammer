@@ -565,6 +565,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_nav_line_says_an_old_one_stays_in_the_game() {
+        let said = |v: Value| nav_words(Some(&v)).unwrap();
+        assert!(!said(json!({"put": "x.nav"})).1);
+        assert!(said(json!({"old": true, "stale": true})).0.contains("остаётся старая"));
+        assert!(said(json!({"failed": "x.nav: занят", "stale": true})).0.contains("остаётся старая"));
+        assert!(!said(json!({"failed": "x.nav: занят", "stale": false})).0.contains("остаётся старая"));
+        assert!(nav_words(Some(&Value::Null)).is_none());
+    }
+
+    #[test]
     fn a_late_stage_shows_even_when_a_later_stage_has_no_time() {
         let mut st = JobState { stages: ["vbsp", "vvis", "vrad", "install"].map(String::from).to_vec(), ..Default::default() };
         st.estimate = [("vbsp", 1.0), ("vvis", 1.0), ("vrad", 2.0)].map(|(k, v)| (k.to_string(), v)).into();
@@ -893,7 +903,7 @@ fn nav_words(nav: Option<&Value>) -> Option<(String, bool)> {
     } else {
         format!("В игре лежит навигация от прошлой сборки этой карты — боты будут ходить по ней. {AGAIN}")
     };
-    if stale && nav.get("old").is_some() {
+    if stale && (nav.get("old").is_some() || nav.get("failed").is_some()) {
         s += " Пока в игре остаётся старая — боты ходят по ней.";
     }
     Some((s, true))

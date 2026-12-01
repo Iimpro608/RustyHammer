@@ -72,6 +72,23 @@ pub struct PackInfo {
     pub bytes: u64,
 }
 
+/// A drag going on in someone's editor (Bevy space): what they hold is shown moved by it until they let go.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Moving {
+    pub t: [f32; 3],
+    pub pivot: [f32; 3],
+    pub axis: [f32; 3],
+    pub angle: f32,
+}
+
+impl Moving {
+    /// Numbers a real drag can give: inside the largest map, a turn of a few rounds at most.
+    pub fn finite(&self) -> bool {
+        let near = |v: &f32| v.is_finite() && v.abs() <= 1.0e6;
+        self.t.iter().chain(self.pivot.iter()).all(near) && self.axis.iter().all(|v| v.is_finite() && v.abs() <= 2.0) && near(&self.angle) && self.angle.abs() <= 100.0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Resume {
     /// The server's history line the editor was on.
@@ -106,6 +123,8 @@ pub enum ToServer {
     Hold { ids: Vec<u64> },
     /// Where this person looks from: Source position, pitch and yaw.
     Look { pos: [f32; 3], ang: [f32; 2] },
+    /// The drag of what this editor holds, a few times a second; none when it ends. Not a change.
+    Moving { m: Option<Moving> },
     /// A new range of ids.
     Lease,
     Save,
@@ -154,6 +173,7 @@ pub enum ToClient {
     Joined { peer: Peer },
     Left { peer: u32 },
     Look { peer: u32, pos: [f32; 3], ang: [f32; 2] },
+    Moving { peer: u32, m: Option<Moving> },
     Lease { range: [u64; 2] },
     Saved { seq: u64, file: String, digest: String, ok: bool, text: String },
     Facts { facts: Vec<Fact> },

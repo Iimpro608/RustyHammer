@@ -552,6 +552,7 @@ fn main() {
     trail::add(&mut app);
     input::add(&mut app);
     collab::client::add(&mut app);
+    collab::room::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
         idle::add(&mut app);

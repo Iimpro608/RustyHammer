@@ -357,6 +357,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         _ => Default::default(),
     };
     let mut best: Option<(f32, f32, u64)> = None;
+    let mut best_other: Option<(f32, f32, u64)> = None;
     let mode = cx.view.mode;
     for (id, pi) in &cx.ents.pick {
         if !shown(cx, *id) {
@@ -395,13 +396,15 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             painter.rect_stroke(r, 0.0, egui::Stroke::new(if sel { 1.6 } else { 1.0 }, col.gamma_multiply(if sel { 1.0 } else { 0.8 })), egui::StrokeKind::Middle);
         }
         drawn += 1;
-        if let Some(hp) = hover.filter(|_| crate::modes::ent_ok_in(mode, cx.ents, *id)) {
+        if let Some(hp) = hover {
             let rr = r.expand(4.0);
             if rr.contains(hp) {
                 let area = r.width() * r.height();
                 let d = r.center().distance(hp);
-                if best.is_none_or(|b| area < b.0 || (area == b.0 && d < b.1)) {
-                    best = Some((area, d, *id));
+                // a thing of another mode is not there for the pointer; it is only named when clicked
+                let slot = if crate::modes::ent_ok_in(mode, cx.ents, *id) { &mut best } else { &mut best_other };
+                if slot.is_none_or(|b| area < b.0 || (area == b.0 && d < b.1)) {
+                    *slot = Some((area, d, *id));
                 }
             }
         }
@@ -445,7 +448,8 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     }
     let hovered_id = best.map(|b| b.2);
     // a block of another mode is not there for the pointer, as in the 3D view
-    let brush_hover = brush_hover.filter(|b| mode == crate::modes::Mode::All || mode.picks(crate::modes::thing_of_brush_in(bk, cx.ed, b.1)));
+    let brush_kind = brush_hover.map(|b| crate::modes::thing_of_brush_in(bk, cx.ed, b.1)).filter(|t| mode != crate::modes::Mode::All && !mode.picks(*t));
+    let brush_hover = brush_hover.filter(|_| brush_kind.is_none());
 
     // the selected brushes: drag inside to move them, a side handle of a single one to move that side
     let mut grab: Option<Drag> = None;
@@ -606,6 +610,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
             (None, None) if !shift => {
                 cx.actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
                 cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
+                let other = best_other.and_then(|b| cx.ents.thing.get(&b.2).copied()).or(brush_kind);
+                if let Some(t) = other {
+                    super::modebar::say_ui(u, format!("Здесь {} — они выбираются в режиме «{}»", t.words(), t.home().def().label), Some(t.home()));
+                }
             }
             (None, None) => {}
         }

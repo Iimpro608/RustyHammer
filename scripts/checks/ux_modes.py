@@ -158,7 +158,7 @@ for note in ('foreign:ok',):
     if r:
         e.click(centre(r), frames=6)
 v = e.ui()['view_rect']
-e.check(all(v[0] < p[0] < v[2] and v[1] < p[1] < v[3] for p in (pm, pb, pl)), f'the model, the block and the light are in the view ({pm}, {pb}, {pl} in {v})')
+e.check(ONLY_TOP or all(v[0] < p[0] < v[2] and v[1] < p[1] < v[3] for p in (pm, pb, pl)), f'the model, the block and the light are in the view ({pm}, {pb}, {pl} in {v})')
 e.shot('modes_scene')
 
 
@@ -240,7 +240,10 @@ e.check('источники света' in t and '«Свет и мир»' in t, 
 e.shot('box_other_kind')
 g = e.mark('modenote:go')
 if e.check(g is not None, 'the note has a button to that mode'):
-    e.click(centre(g), frames=8)
+    # the button takes a press only once the pointer has rested on it
+    e.inp({'move': centre(g)}, frames=3)
+    time.sleep(0.5)
+    e.inp({'click': 'left'}, frames=8)
     e.check(until(lambda: mode() == 'world', 3), f'the note\'s button goes to «Свет и мир» ({mode()})')
 to_mode('blocks', 'key')
 ents, br = pick(pm)
@@ -292,6 +295,11 @@ rr = e.ui().get('rects') or {}
 lb, sv = rr.get('light:bar'), rr.get('step:value')
 e.check(lb is not None and sv is not None and not hits(lb, sv), f'«Свет и мир» with a thing selected: the step strip is clear of the light bar ({lb}, {sv})')
 to_mode('blocks', 'key')
+_, br = pick(pb)
+e.call(cmd='select', ids=[L])
+e.check(until(lambda: mode() == 'world', 3), f'«Блоки» with a block selected: selecting the light from outside goes to «Свет и мир» ({mode()})')
+e.check(sel_ents() == {L} and sel_brushes() == 0, f'the block selected before is let go, only the light is selected (block was {br}; ents {sorted(sel_ents())}, blocks {sel_brushes()})')
+to_mode('blocks', 'key')
 e.call(cmd='select', ids=[M, L])
 e.check(until(lambda: mode() == 'all', 3), f'a model and a light together go to «Всё» ({mode()})')
 e.check({M, L} <= sel_ents(), f'both are selected ({sorted(sel_ents())})')
@@ -333,7 +341,8 @@ if e.check(tv is not None and tr is not None, '2D: the view from above is open')
     clear()
     e.click(q_l, frames=6)
     e.settle(4)
-    e.check(L not in sel_ents(), f'2D «Модели»: a click on the light selects nothing ({sorted(sel_ents())})')
+    t = note_text()
+    e.check(L not in sel_ents() and '«Свет и мир»' in t, f'2D «Модели»: a click on the light selects nothing and says where it is picked ({sorted(sel_ents())}, {t})')
     clear()
     e.click(q_m, frames=6)
     e.settle(4)

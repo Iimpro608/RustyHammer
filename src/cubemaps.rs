@@ -122,8 +122,8 @@ pub fn built(bsp: &Path) -> Result<Built, String> {
         }
     }
     let files = crate::content::pak::read(bsp, |n| point_file(n).is_some())?;
-    // an entry another tool compressed is counted as a picture: it is not vbsp's placeholder
-    let taken = |hdr: bool| files.iter().filter(|(n, d)| point_file(n) == Some(hdr) && d.as_ref().is_none_or(|d| !is_blank(d))).count();
+    // an entry that cannot be read is not counted as a picture
+    let taken = |hdr: bool| files.iter().filter(|(n, d)| point_file(n) == Some(hdr) && d.as_ref().is_some_and(|d| !is_blank(d))).count();
     let b = Built { points: files.iter().filter(|(n, _)| point_file(n) == Some(false)).count(), taken: taken(false), taken_hdr: taken(true), hdr: has_hdr(bsp) };
     *LAST.lock().unwrap() = Some((key, b));
     Ok(b)
@@ -229,6 +229,9 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
     let dry = std::env::var_os("WF_LAUNCH_DRY").is_some();
     // a dry run never writes into the real game: only into the checks' own maps folder
     let sandboxed = std::env::var_os("WF_INSTALL_DIR").is_some();
+    if crate::buildjob::busy() || crate::buildjob::running(world) {
+        return Err("Идёт сборка. Отражения снимаются в готовой карте — дождитесь конца сборки.".into());
+    }
     if !dry && game_running() {
         return Err("Garry's Mod уже запущен. Закройте игру: отражения снимаются в отдельном её запуске.".into());
     }
@@ -238,6 +241,8 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
     if !dry || sandboxed {
         crate::plainbuild::replace_with_copy(&out, &installed).map_err(|e| format!("Карта не легла в папку карт игры ({}): {e}", installed.display()))?;
     }
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+    let built_as = stamp(&out);
     let lines: Vec<String> = passes.iter().map(|h| format!("{} {}", exe.display(), game_args(&setup.name, *h).join(" "))).collect();
     if dry {
         crate::wlog!("отражения: не запускалось (проверка): {}", lines.join(" ; "));
@@ -267,6 +272,10 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
                             Err(e) => return Err(e.to_string()),
                         }
                     }
+                }
+                // a build while the game ran made a newer map: the old one with pictures must not replace it
+                if stamp(&out) != built_as {
+                    return Err("Карту пересобрали, пока игра снимала отражения. Нажмите «Собрать отражения» ещё раз.".into());
                 }
                 take_back(&installed, &out)
             })();

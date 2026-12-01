@@ -305,3 +305,9 @@ Task list: leak trail, readiness check, cubemaps, full packing, decals — one c
    - Not covered: a .gma or folder output instead of the pak (the pak is what a player downloads with the map);
      compressed pak entries written by other tools are kept but not read; the game was not started with the packed
      map.
+   After the review (NM_PACK1): particle files inside .gma packages are found through the content (not only loose
+   folders); a model already in the map's pak still has its parts and materials followed; packing and «Собрать
+   отражения» refuse while a build runs, and a map rebuilt while the game took pictures is not overwritten by the
+   old one; the pak reader decodes the game's LZMA entries (a compressed placeholder is no longer counted as a
+   picture; an entry it cannot read is not a picture), and a rewrite keeps other tools' zip data descriptors
+   (unit test with a hand-made LZMA entry); the check compares the build's own pak entries byte for byte.

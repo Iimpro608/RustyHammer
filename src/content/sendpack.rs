@@ -73,6 +73,7 @@ struct Walk<'a> {
     /// Names in the map's pak (lower case) and the text of its materials.
     pak: HashSet<String>,
     pak_vmt: BTreeMap<String, String>,
+    pak_mdl: BTreeMap<String, Vec<u8>>,
     seen: HashSet<String>,
     plan: Plan,
 }
@@ -142,7 +143,8 @@ impl Walk<'_> {
         for p in super::import::MODEL_PARTS {
             self.file(&format!("{base}.{p}"), &part_why, false);
         }
-        let Some(head) = self.vfs.read(&m).and_then(|b| super::import::mdl_head(&b).ok()) else { return };
+        let bytes = self.vfs.read(&m).or_else(|| self.pak_mdl.get(&m).cloned());
+        let Some(head) = bytes.and_then(|b| super::import::mdl_head(&b).ok()) else { return };
         let mat_why = format!("материал модели {m}");
         for cands in head.textures {
             match cands.iter().find(|c| self.exists(&format!("materials/{c}.vmt"))) {
@@ -194,34 +196,28 @@ fn sound_rel(v: &str) -> Option<String> {
     ([".wav", ".mp3", ".ogg"].iter().any(|e| l.ends_with(e))).then(|| format!("sound/{}", normalize(&l).trim_start_matches("sound/")))
 }
 
-/// Folders where a map's own particle files can be: the project's and the mounted ones, not the game itself.
-fn particle_files(vfs: &Vfs, game: Option<&Path>) -> Vec<(String, PathBuf)> {
-    let mut roots: Vec<PathBuf> = vfs.project_root().into_iter().collect();
-    roots.extend(vfs.roots.iter().filter(|r| game.is_none_or(|g| !r.starts_with(g) || r.parent().is_some_and(|p| p.ends_with("addons")))).cloned());
-    let mut out = Vec::new();
-    for r in roots {
-        let Ok(rd) = std::fs::read_dir(r.join("particles")) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pcf")) {
-                let rel = format!("particles/{}", p.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
-                if !out.iter().any(|(r, _)| *r == rel) {
-                    out.push((rel, p));
-                }
-            }
-        }
-    }
-    out
+/// Particle files players do not have: the project's, mounted folders', addons' and packages' — not the game's.
+fn particle_files(vfs: &Vfs) -> Vec<(String, String)> {
+    vfs.files_under("particles/")
+        .into_iter()
+        .filter(|r| r.ends_with(".pcf"))
+        .filter_map(|r| match vfs.source_of(&r) {
+            Some(Origin::Own { from, .. }) => Some((r, from)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What packing the built map needs. `game` is the game's own folder (garrysmod), whose loose particle files
 /// are its own.
-pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str, game: Option<&Path>) -> Result<Plan, String> {
+pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
     let b = crate::litbsp::Bsp::open(bsp)?;
     let names = super::pak::list(bsp)?;
     let pak_vmt = super::pak::read(bsp, |n| n.to_ascii_lowercase().ends_with(".vmt"))?.into_iter().filter_map(|(n, d)| Some((normalize(&n), String::from_utf8_lossy(&d?).into_owned()))).collect();
+    let pak_mdl = super::pak::read(bsp, |n| n.to_ascii_lowercase().ends_with(".mdl"))?.into_iter().filter_map(|(n, d)| Some((normalize(&n), d?))).collect();
     let mut w = Walk {
         vfs,
+        pak_mdl,
         pak: names.iter().map(|n| normalize(n)).collect(),
         pak_vmt,
         seen: HashSet::new(),
@@ -261,11 +257,11 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str, game: Option<&Path>) -> Resul
     // a particle file of the map's own folders goes in when it holds an effect the map names
     effects.sort();
     effects.dedup();
-    let files = particle_files(vfs, game);
+    let files = particle_files(vfs);
     let mut packed_pcf = Vec::new();
     let mut known = HashSet::new();
-    for (rel, p) in &files {
-        let Ok(data) = std::fs::read(p) else { continue };
+    for (rel, from) in &files {
+        let Some(data) = vfs.read(rel) else { continue };
         let hits: Vec<&String> = effects.iter().filter(|fx| holds_name(&data, fx)).collect();
         if hits.is_empty() {
             continue;
@@ -279,7 +275,7 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str, game: Option<&Path>) -> Resul
             w.plan.packed += 1;
         } else {
             let why = format!("частицы «{}»", hits.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("», «"));
-            w.plan.items.push(Item { rel: rel.clone(), kind: "particles", bytes: data.len() as u64, from: p.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), why });
+            w.plan.items.push(Item { rel: rel.clone(), kind: "particles", bytes: data.len() as u64, from: from.clone(), why });
         }
     }
     w.plan.effects_unknown = effects.into_iter().filter(|e| !known.contains(e)).collect();
@@ -306,12 +302,7 @@ fn holds_name(data: &[u8], name: &str) -> bool {
 pub fn pack(vfs: &Vfs, plan: &Plan) -> Result<u64, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(plan.items.len() + 1);
     for i in &plan.items {
-        let data = if i.kind == "particles" {
-            particle_bytes(vfs, &i.rel)
-        } else {
-            vfs.read(&i.rel)
-        };
-        files.push((i.rel.clone(), data.ok_or_else(|| format!("{} не читается", i.rel))?));
+        files.push((i.rel.clone(), vfs.read(&i.rel).ok_or_else(|| format!("{} не читается", i.rel))?));
     }
     if let Some((rel, text)) = &plan.manifest {
         files.push((rel.clone(), text.clone().into_bytes()));
@@ -319,9 +310,6 @@ pub fn pack(vfs: &Vfs, plan: &Plan) -> Result<u64, String> {
     super::pak::add(&plan.bsp, &files)
 }
 
-fn particle_bytes(vfs: &Vfs, rel: &str) -> Option<Vec<u8>> {
-    particle_files(vfs, None).into_iter().find(|(r, _)| r == rel).and_then(|(_, p)| std::fs::read(p).ok())
-}
 
 #[cfg(test)]
 mod tests {
@@ -388,7 +376,7 @@ fn compute(world: &World) -> Result<(Plan, std::sync::Arc<Vfs>), String> {
         return Err("Карта ещё не собрана. Соберите её («Собрать»), затем упакуйте.".into());
     }
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("Содержимое игры ещё читается.")?;
-    Ok((plan(&vfs, &bsp, &setup.name, Some(&setup.game))?, vfs))
+    Ok((plan(&vfs, &bsp, &setup.name)?, vfs))
 }
 
 #[derive(serde::Deserialize, Debug, Clone, PartialEq, Default)]
@@ -424,7 +412,8 @@ pub fn op(world: &mut World, r: SendReq) -> crate::actions::ActionResult {
             });
         }
         "pack" => {
-            let r = compute(world).and_then(|(p, vfs)| {
+            let building = crate::buildjob::busy() || crate::buildjob::running(world) || crate::cubemaps::busy();
+            let r = if building { Err("Идёт сборка или съёмка отражений: упакую, когда карта будет готова.".to_string()) } else { compute(world) }.and_then(|(p, vfs)| {
                 if p.items.is_empty() && p.manifest.is_none() {
                     return Ok(0);
                 }

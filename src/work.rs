@@ -397,10 +397,12 @@ pub enum Trouble {
     SpawnStuck,
     /// An action aimed at a name no thing in the map carries.
     BrokenLink,
+    /// A hinged door turned so that its hinge lies between the grid's axes: the engine turns it about the nearest one.
+    TiltedHinge,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 9] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 10] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -413,6 +415,7 @@ impl Trouble {
             Trouble::NoSpawn => "no_spawn",
             Trouble::SpawnStuck => "spawn_stuck",
             Trouble::BrokenLink => "broken_link",
+            Trouble::TiltedHinge => "tilted_hinge",
         }
     }
 
@@ -427,6 +430,7 @@ impl Trouble {
             Trouble::NoSpawn => "на карте нет точки появления",
             Trouble::SpawnStuck => "точка появления в земле или в блоке",
             Trouble::BrokenLink => "действие ни к чему не ведёт",
+            Trouble::TiltedHinge => "петли стоят наискось",
         }
     }
 
@@ -439,7 +443,7 @@ impl Trouble {
             Trouble::Outside => Some("удалить"),
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
             Trouble::NoSpawn => Some("поставить точку появления"),
-            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => None,
         }
     }
 
@@ -452,7 +456,7 @@ impl Trouble {
             Trouble::Outside => Some("Удалить"),
             Trouble::NotStatic => Some("Сделать подвижной"),
             Trouble::NoSpawn => Some("Поставить"),
-            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => None,
         }
     }
 
@@ -467,6 +471,7 @@ impl Trouble {
             Trouble::Outside => "Вещь далеко за краем карты: её никто не увидит, а сборка карты может на неё ругаться.",
             Trouble::NoSpawn => "Игроку негде появиться: игра поставит его в случайное место, часто внутри стены или под землёй.",
             Trouble::SpawnStuck => "Игрок появится застрявшим и не сможет сдвинуться. Перенесите точку или поднимите её на землю.",
+            Trouble::TiltedHinge => "Дверь на петлях может висеть только прямо или лежать вдоль сетки. Эту повернули наискось: в игре она повернётся вокруг ближайшего прямого направления, как показывает «Показать движение». Поверните её на 90° или поставьте петли заново.",
             Trouble::BrokenLink => "В «Что происходит» есть действие с вещью, которой на карте нет: в игре ничего не случится. Выберите цель заново или уберите строку.",
         }
     }
@@ -474,7 +479,7 @@ impl Trouble {
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -494,7 +499,7 @@ impl Trouble {
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
             Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
-            Trouble::BrokenLink => Icon::WarnOutside,
+            Trouble::BrokenLink | Trouble::TiltedHinge => Icon::WarnOutside,
         }
     }
 }
@@ -650,6 +655,11 @@ pub fn scan(world: &mut World) -> ActionResult {
             let class = ix.info.get(&from).map(|i| i.0.as_str()).unwrap_or("");
             items.push(Problem { id: from, kind: Trouble::BrokenLink, detail: format!("{} → «{}» — такой вещи нет", crate::mech::moment_label(class, &r.event), r.target), lift: None });
         }
+        for (id, h) in &ix.heads {
+            if h.get(crate::mech::TILT_KEY).is_some() {
+                items.push(Problem { id: *id, kind: Trouble::TiltedHinge, detail: format!("{}: петли наискось", crate::mech::shown_name(h)), lift: None });
+            }
+        }
     }
     if spawns.is_empty() {
         items.push(Problem { id: 0, kind: Trouble::NoSpawn, detail: "игроку негде появиться".into(), lift: None });
@@ -708,7 +718,7 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             Trouble::Twin | Trouble::Outside => delete.push(p.id),
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
-            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink => {}
+            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => {}
         }
     }
     ground.retain(|id| !delete.contains(id));

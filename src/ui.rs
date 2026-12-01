@@ -2080,13 +2080,17 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
         let resting = lift.is_none();
         let lift = lift.unwrap_or(0.0);
         let flat = crate::ground::lift_of(world, it.id) > 0.0;
-        // a flat thing resting on the ground is set by its whole footprint at the new place
+        let s0 = world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0);
+        let s = it.scale.unwrap_or(s0);
+        // a flat thing resting on the ground is set by its whole footprint at the new place and size
         let found = match found {
-            Some(g) if resting && flat => Some(crate::ground::flat_rest(world, p.lo + (b - b0), p.hi + (b - b0), g, &skip)),
+            Some(g) if resting && flat => {
+                let k = if s0 > 0.0 { s / s0 } else { 1.0 };
+                Some(crate::ground::flat_rest(world, b + (p.lo - b0) * k, b + (p.hi - b0) * k, g, &skip))
+            }
             f => f,
         };
         if let Some(ground) = found {
-            let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
             let y = ground + lift + crate::ground::lift_of(world, it.id) - p.local_min.y * s;
             fell = fell.max(b.y - y);
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));

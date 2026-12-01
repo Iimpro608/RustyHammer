@@ -59,7 +59,7 @@ impl Group {
         }
     }
 
-    fn about(self) -> &'static str {
+    pub fn about(self) -> &'static str {
         match self {
             Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, игровые вещи, линейка",
             Group::Build => "Стены, комнаты, грани и материалы",
@@ -122,10 +122,10 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
     t("tool.thing", Group::Things, Cmd::ToolThing, Icon::EntSpawn, "Игровые", "Точка появления, звук, огонь, дым, пар, искры, свечение — щелчком по месту", true, false),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
-    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; колесо — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
-    t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
+    t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока ростом 1,4 м", false, false),
     tm("build.room", Group::Build, Cmd::ToolBuild, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
     tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
@@ -161,6 +161,13 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
 
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
+}
+
+/// Whether «Простой» gives the tool a tile of its own: the first [`SIMPLE_ROW`] simple tools of its group,
+/// as [`row`] lays them out. A tool not on the strip at all counts as shown.
+pub fn in_simple(id: &str) -> bool {
+    let Some(d) = def(id) else { return true };
+    of(d.group).filter(|t| t.simple).take(SIMPLE_ROW).any(|t| t.id == id)
 }
 
 fn same(a: &Tool, b: &Tool) -> bool {

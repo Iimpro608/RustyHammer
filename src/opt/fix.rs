@@ -193,12 +193,12 @@ pub fn apply(world: &mut World, ids: &[u64]) -> Result<usize, String> {
 }
 
 /// How a check build compiles: the working copy through edits.py, any other map with its project's own vbsp.
-enum Checker {
+pub(super) enum Checker {
     Wf { python: PathBuf, script: PathBuf },
     Plain(crate::plainbuild::Setup),
 }
 
-fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str, f64>, bool), String> {
+pub(super) fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str, f64>, bool), String> {
     let (exit, leaked) = match how {
         Checker::Wf { python, script } => {
             let (code, lines) = crate::owner::run(python, script, &["check", &vmf.display().to_string(), &dir.display().to_string()])?;
@@ -228,8 +228,9 @@ fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static 
 }
 
 /// Compiles the document as it is and with the change, in `out`/check, on a thread.
-pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
-    let (how, dir) = if crate::app::is_plain(world) {
+/// How this map is check-built, and the folder under its build output where check builds go.
+pub(super) fn checker(world: &World) -> Result<(Checker, PathBuf), String> {
+    Ok(if crate::app::is_plain(world) {
         let (_, s) = crate::plainbuild::current(world).ok_or("карта ещё не открыта")?;
         let s = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
         let dir = s.out.join("check");
@@ -237,7 +238,11 @@ pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
     } else {
         let paths = &world.resource::<crate::AppPaths>().0;
         (Checker::Wf { python: paths.python.clone(), script: paths.edits_py.clone() }, crate::limits::out_dir(paths).join("check"))
-    };
+    })
+}
+
+pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
+    let (how, dir) = checker(world)?;
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
     let rev = ed.revision;
     let text = ed.doc.render();

@@ -400,10 +400,12 @@ pub enum Trouble {
     BrokenLink,
     /// A hinged door turned so that its hinge lies between the grid's axes: the engine turns it about the nearest one.
     TiltedHinge,
+    /// A func_areaportal the walls do not close on every edge, or aimed at a door that is not there.
+    Portal,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 10] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 11] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Portal, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -417,6 +419,7 @@ impl Trouble {
             Trouble::SpawnStuck => "spawn_stuck",
             Trouble::BrokenLink => "broken_link",
             Trouble::TiltedHinge => "tilted_hinge",
+            Trouble::Portal => "portal",
         }
     }
 
@@ -432,6 +435,7 @@ impl Trouble {
             Trouble::SpawnStuck => "точка появления в земле или в блоке",
             Trouble::BrokenLink => "действие ни к чему не ведёт",
             Trouble::TiltedHinge => "петли стоят наискось",
+            Trouble::Portal => "портал в двери не работает",
         }
     }
 
@@ -444,7 +448,7 @@ impl Trouble {
             Trouble::Outside => Some("удалить"),
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
             Trouble::NoSpawn => Some("поставить точку появления"),
-            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => None,
         }
     }
 
@@ -457,7 +461,7 @@ impl Trouble {
             Trouble::Outside => Some("Удалить"),
             Trouble::NotStatic => Some("Сделать подвижной"),
             Trouble::NoSpawn => Some("Поставить"),
-            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => None,
         }
     }
 
@@ -473,6 +477,7 @@ impl Trouble {
             Trouble::NoSpawn => "Игроку негде появиться: игра поставит его в случайное место, часто внутри стены или под землёй.",
             Trouble::SpawnStuck => "Игрок появится застрявшим и не сможет сдвинуться. Перенесите точку или поднимите её на землю.",
             Trouble::TiltedHinge => "Дверь на петлях может висеть только прямо или лежать вдоль сетки. Эту повернули наискось: в игре она повернётся вокруг ближайшего прямого направления, как показывает «Показать движение». Поверните её на 90° или поставьте петли заново.",
+            Trouble::Portal => "Портал прячет то, что за закрытой дверью, только когда стены проёма закрывают его со всех сторон и дверь с его именем есть на карте. Иначе сборка карты разобьёт её неправильно: за дверью будут пропадать или просвечивать места. Удалите портал и поставьте заново в «Оптимизация» → «Порталы в дверях».",
             Trouble::BrokenLink => "В «Что происходит» есть действие с вещью, которой на карте нет: в игре ничего не случится. Выберите цель заново или уберите строку.",
         }
     }
@@ -480,7 +485,7 @@ impl Trouble {
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -500,7 +505,7 @@ impl Trouble {
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
             Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
-            Trouble::BrokenLink | Trouble::TiltedHinge => Icon::WarnOutside,
+            Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => Icon::WarnOutside,
         }
     }
 }
@@ -662,6 +667,9 @@ pub fn scan(world: &mut World) -> ActionResult {
             }
         }
     }
+    for (id, why) in crate::opt::portal::troubles(world) {
+        items.push(Problem { id, kind: Trouble::Portal, detail: why, lift: None });
+    }
     if spawns.is_empty() {
         items.push(Problem { id: 0, kind: Trouble::NoSpawn, detail: "игроку негде появиться".into(), lift: None });
     }
@@ -719,7 +727,7 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             Trouble::Twin | Trouble::Outside => delete.push(p.id),
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
-            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge => {}
+            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => {}
         }
     }
     ground.retain(|id| !delete.contains(id));

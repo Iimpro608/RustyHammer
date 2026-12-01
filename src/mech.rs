@@ -201,6 +201,14 @@ impl Names {
         (1..).map(|n| format!("{word} {n}")).find(|c| !self.shown.contains(c)).unwrap()
     }
 
+    /// Names for a thing that has none: «Дверь 3» and its map name, both taken from then on.
+    pub fn fresh(&mut self, word: &str) -> (String, String) {
+        let plain = self.next_plain(word);
+        self.shown.insert(plain.clone());
+        let t = self.unique(&translit(&plain));
+        (plain, t)
+    }
+
     /// A copy of a named thing gets names of its own: «Кнопка у входа 2» and its map name.
     pub fn fresh_copy(&mut self, h: &mut Head) {
         if h.get("targetname").is_none_or(|n| n.is_empty()) {

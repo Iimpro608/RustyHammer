@@ -2,10 +2,16 @@
 //! with the hot faces drawn over the 3D view.
 
 pub mod cost;
+pub mod detail;
 pub mod disp;
+pub mod fade;
 pub mod fix;
+pub mod hidden;
 pub mod lod;
+pub mod nav;
+pub mod portal;
 pub mod props;
+pub mod summary;
 pub mod heavy;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -206,7 +212,53 @@ pub fn open_window() {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<OptState>().add_systems(Update, drive).add_systems(EguiPrimaryContextPass, window_system);
+    app.init_resource::<OptState>().add_systems(Update, (forget_other_map, drive).chain()).add_systems(EguiPrimaryContextPass, window_system);
+    hidden::add(app);
+    detail::add(app);
+    portal::add(app);
+    fade::add(app);
+    nav::add(app);
+    summary::add(app);
+}
+
+/// On another map nothing read, measured or checked for the last one is shown or can be applied; the window stays
+/// as it was set (open, measure, view) and reads the new map's build.
+fn forget_other_map(world: &mut World, mut seen: Local<Option<u64>>) {
+    let Some(e) = world.get_resource::<Editor>().map(|e| e.doc.opened) else { return };
+    if *seen == Some(e) {
+        return;
+    }
+    let first = seen.is_none();
+    *seen = Some(e);
+    if first {
+        return;
+    }
+    hidden::forget();
+    detail::forget();
+    fade::forget();
+    portal::forget();
+    nav::forget();
+    summary::forget();
+    let old = {
+        let mut st = world.resource_mut::<OptState>();
+        let keep = OptState {
+            open: st.open,
+            measure: st.measure,
+            view: st.view,
+            heat: st.heat,
+            models: st.models,
+            heat_mat: st.heat_mat.take(),
+            lod_tex: std::mem::take(&mut st.lod_tex),
+            want: st.open,
+            ..Default::default()
+        };
+        std::mem::replace(&mut *st, keep).heat_ents
+    };
+    for ent in old {
+        if let Ok(em) = world.get_entity_mut(ent) {
+            em.despawn();
+        }
+    }
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -1519,6 +1571,14 @@ pub struct OptReq {
     /// Switch to «Модели» (true) or «Блоки и швы».
     #[serde(default)]
     pub models: Option<bool>,
+    /// hidden_show / hidden_toggle: which found face.
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub on: Option<bool>,
+    /// nav_path: where NavGen.exe is.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 fn lod_json(st: &OptState) -> Value {
@@ -1539,6 +1599,24 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 }
 
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
+    if req.op.starts_with("hidden") {
+        return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op == "summary" {
+        return summary::op(world, &req.op);
+    }
+    if req.op.starts_with("nav") {
+        return nav::op(world, &req.op, req.path);
+    }
+    if req.op.starts_with("fade") {
+        return fade::op(world, &req.op, req.index);
+    }
+    if req.op.starts_with("portal") {
+        return portal::op(world, &req.op, req.index, req.on);
+    }
+    if req.op.starts_with("detail") {
+        return detail::op(world, &req.op, req.index, req.on);
+    }
     {
         let mut st = world.resource_mut::<OptState>();
         if let Some(o) = req.open {

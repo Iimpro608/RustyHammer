@@ -101,7 +101,14 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         return;
     }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
-        egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple)));
+        egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
+            theme::mark(ui.ctx(), "card:view", ui.clip_rect());
+            let first = super::mech::brush_first(ui, u, actions, ed, b);
+            u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
+            if !first {
+                super::mech::brush_block(ui, u, actions, ed, b);
+            }
+        });
         return;
     }
     if sel.ids.is_empty() {
@@ -109,6 +116,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         return;
     }
     egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
+        theme::mark(ui.ctx(), "card:view", ui.clip_rect());
         if sel.ids.len() > 1 {
             multi(ui, u, actions, ed, &c);
             return;
@@ -409,7 +417,9 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     theme::rule(ui);
     transform(ui, u, actions, id, e, ed.revision, model.is_some());
     let lc = e.class().to_ascii_lowercase();
-    if let (Some(m), Some(info)) = (&model, &info) {
+    // a working door is what it is; «decoration or movable» would only turn it into a still one
+    let door = lc == "prop_door_rotating";
+    if let (Some(m), Some(info), false) = (&model, &info, door) {
         theme::rule(ui);
         super::things::model_kind(ui, u, actions, e, m, info);
     }
@@ -449,6 +459,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         }
         _ => {}
     }
+    super::mech::point_block(ui, u, actions, ed, id);
 }
 
 fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {

@@ -259,6 +259,8 @@ pub struct Doc {
     /// The same for what names and links read: an entity coming or going, its keyvalues other than its place
     /// and turn, its outputs. Dragging a thing about leaves it alone.
     links_rev: u64,
+    /// Which opening of a map this is: a save rebases the Doc (new epoch) but keeps it.
+    pub opened: u64,
     /// Size and time of `path` on disk when it was read or last written here; None when not known.
     pub disk: Option<Stamp>,
 }
@@ -510,7 +512,8 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed), heads_rev: next_heads(), solids_rev: next_heads(), links_rev: next_heads() })
+        let epoch = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch, opened: epoch, heads_rev: next_heads(), solids_rev: next_heads(), links_rev: next_heads() })
     }
 
     /// The file as it was read or last saved.
@@ -1189,6 +1192,7 @@ impl Doc {
     pub fn rebase(&mut self, text: String) -> Result<(), String> {
         let mut fresh = Doc::from_text(self.path.clone(), text)?;
         fresh.disk = self.disk;
+        fresh.opened = self.opened;
         *self = fresh;
         Ok(())
     }

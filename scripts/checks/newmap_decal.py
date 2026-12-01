@@ -6,7 +6,8 @@
 - an opening cut through the wall under it: the picture is bound to the pieces round the hole in the same undo
   step; Ctrl+Z gives back the whole wall and the old face, Ctrl+Y the pieces again;
 - the wall pushed forward: the picture goes with its face; a copy of the wall elsewhere leaves it alone;
-- the wall deleted: «Проблемы» lists the picture (lost_decal), the card says so; a new wall a little behind and
+- the wall deleted: its picture goes with it, Ctrl+Z brings both back; deleted while the picture is hidden, the
+  picture stays: «Проблемы» lists it (lost_decal), the card says so; a new wall a little behind and
   «Прикрепить заново» on the card lay it on the new face;
 - a drag on the ground (terrain) lays a picture bound to the terrain face;
 - save → close → reopen keeps both; the draft build has both overlays in the BSP with their materials and faces.
@@ -244,12 +245,21 @@ try:
     keys(e, 'Control', 'z')
 
     # deleted: «Проблемы» and the card say so; a new wall behind and «Прикрепить заново»
+    # a picture whose faces all go goes with them; Ctrl+Z brings both back
     e.call(cmd='brush', op='select', ids=walls)
-    # with «Брать с собой» on the picture would go with its wall; off, it stays behind lost
-    e.call(cmd='brush', op='take_along', on=False)
     e.call(cmd='brush', op='delete')
     e.settle(6)
-    check(info(e, did).get('material') == 'decals/lambdaspray_1a', 'the wall deleted on its own: the picture stays')
+    check(not info(e, did), 'the wall deleted: its picture went with it')
+    keys(e, 'Control', 'z')
+    e.settle(6)
+    check(info(e, did).get('material') == 'decals/lambdaspray_1a' and not info(e, did).get('lost'), 'Ctrl+Z: the wall and its picture are back')
+    # a hidden picture is left alone by the delete: shown again, it has lost its wall
+    e.call(cmd='hide', ids=[did])
+    e.call(cmd='brush', op='select', ids=walls)
+    e.call(cmd='brush', op='delete')
+    e.call(cmd='show', ids=[did])
+    e.settle(6)
+    check(info(e, did).get('material') == 'decals/lambdaspray_1a', 'the wall deleted while its picture was hidden: the picture stays')
     pr = e.call(cmd='problems')
     lostp = [p for p in pr['items'] if p['kind'] == 'lost_decal' and p['id'] == did]
     check(len(lostp) == 1 and lostp[0].get('fix') == 'прикрепить заново', f'«Проблемы» lists it with «прикрепить заново»: {lostp}')

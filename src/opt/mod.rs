@@ -211,6 +211,20 @@ pub fn open_window() {
     *open_cell().lock().unwrap() = true;
 }
 
+static MODELS_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens the window on «Модели» (from the build window's line about models the build lost).
+pub fn open_models() {
+    MODELS_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+    open_window();
+}
+
+/// The window is on screen: the build window moves aside for it.
+pub fn shown() -> bool {
+    SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<OptState>().add_systems(Update, (forget_other_map, drive).chain()).add_systems(EguiPrimaryContextPass, window_system);
     hidden::add(app);
@@ -354,6 +368,11 @@ fn vbsp_record(dir: &std::path::Path, raw: &std::path::Path) -> Option<String> {
     let k = recs.iter().rposition(|r| r.1)?;
     let end = recs.get(k + 1).map_or(all.len(), |r| r.0);
     Some(all[recs[k].0..end].to_string())
+}
+
+/// Models the finished build at `bsp` could not load, for the build window; read off the main thread.
+pub fn lost_of(bsp: &std::path::Path) -> Vec<String> {
+    crate::bsp::Bsp::read(bsp).map(|b| lost_models(bsp, &placed_models(bsp, &b))).unwrap_or_default()
 }
 
 /// Models the build that wrote `bsp` could not load: vbsp drops their static copies and still finishes. Only the
@@ -570,7 +589,11 @@ fn sub(p: &Piece, places: &[(String, [f32; 2])]) -> String {
 
 fn drive(world: &mut World) {
     if std::mem::take(&mut *open_cell().lock().unwrap()) {
-        world.resource_mut::<OptState>().open = true;
+        let mut st = world.resource_mut::<OptState>();
+        st.open = true;
+        if MODELS_REQ.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            st.models = true;
+        }
     }
     let (open, have, busy, mut want) = {
         let st = world.resource::<OptState>();
@@ -1374,6 +1397,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
 }
 
 fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actions: ResMut<crate::actions::Actions>, ed: Option<Res<Editor>>) -> Result {
+    SHOWN.store(st.open, std::sync::atomic::Ordering::Relaxed);
     if !st.open {
         return Ok(());
     }
@@ -1381,7 +1405,9 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let mut open = st.open;
     let brushes = ed.as_ref().map(|e| e.doc.solids().count()).unwrap_or(0);
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
-    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
+    // the left of the 3D view: the build window keeps its bottom right while this one is open
+    let at = theme::view_rect().left_top() + egui::vec2(16.0, 16.0);
+    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_pos(at).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
         ui.horizontal(|ui| {
             for (on, name, code) in [(false, "Блоки и швы", "brushes"), (true, "Модели", "models")] {
@@ -1606,7 +1632,7 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         return summary::op(world, &req.op);
     }
     if req.op.starts_with("nav") {
-        return nav::op(world, &req.op, req.path);
+        return nav::op(world, &req.op, req.path, req.index);
     }
     if req.op.starts_with("fade") {
         return fade::op(world, &req.op, req.index);

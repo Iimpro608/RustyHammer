@@ -3246,6 +3246,8 @@ fn ui_system(
     theme::mark(&ctx, "side", side_r.response.rect);
     let view_rect = root.available_rect_before_wrap();
     u.extra.marks.insert("view", view_rect);
+    theme::set_view_rect(view_rect);
+    theme::mark(&ctx, "view", view_rect);
     if actions.last_ui != u.toast_src {
         u.toast_src = actions.last_ui.clone();
         // plain confirmations stay in the status line; a refusal is easy to miss there

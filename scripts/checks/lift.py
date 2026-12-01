@@ -336,6 +336,11 @@ try:
     l2 = owner(picked()[0])['id']
     t2 = (g + 8) - (g - 16) - 2 - float(head(l2).get('lip', 0))
     check(t2 == 48, f'under a roof at +120 the lift goes up 48, leaving 72 to stand: {t2}')
+    ed.key('Escape')
+    low = new_box([1200, 200, g - 16], [1328, 340, g + 8])
+    new_box([1150, 140, g + 64], [1380, 400, g + 80])
+    ok, r = ed.try_call(cmd='mech', op='make', kind='lift', ids=[low])
+    check(not ok and 'некуда' in str(r), f'under a ceiling 56 over the platform no lift is made: {r}')
 
     # 3f. a lift renamed keeps its buttons' names; the next lift and its buttons get names of their own
     ed.call(cmd='io', op='set', ent=l2, kv={'rh_name': 'Подъёмник'})

@@ -1,6 +1,7 @@
 //! Tool groups on the left strip: «Вещи», «Строить», «Земля», «Свет». A group's row of tools opens to the
 //! right of the strip and stays while one of its tools is in hand; keys 1–4 open them, Esc goes back to
-//! «Двигать». A new tool is one row in [`TOOLS`].
+//! «Двигать». A new tool is one row in [`TOOLS`]; the work modes (`crate::modes`) take their tools from
+//! the same rows.
 
 use std::collections::HashMap;
 
@@ -18,10 +19,15 @@ pub enum Group {
     Build,
     Ground,
     Light,
+    /// Doors, buttons and links: shown once it has tools.
+    Game,
+    /// Only in the «Оптимизация» mode, never on the strip of «Всё».
+    Opt,
 }
 
 impl Group {
-    pub const ALL: [Group; 4] = [Group::Things, Group::Build, Group::Ground, Group::Light];
+    /// The groups on the strip of «Всё»; one without tools is not shown.
+    pub const ALL: [Group; 5] = [Group::Things, Group::Build, Group::Ground, Group::Light, Group::Game];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -29,6 +35,8 @@ impl Group {
             Group::Build => "Строить",
             Group::Ground => "Земля",
             Group::Light => "Свет",
+            Group::Game => "Игровое",
+            Group::Opt => "Оптимизация",
         }
     }
 
@@ -38,6 +46,8 @@ impl Group {
             Group::Build => "build",
             Group::Ground => "ground",
             Group::Light => "light",
+            Group::Game => "game",
+            Group::Opt => "opt",
         }
     }
 
@@ -47,15 +57,21 @@ impl Group {
             Group::Build => Icon::GroupBuild,
             Group::Ground => Icon::GroupGround,
             Group::Light => Icon::GroupLight,
+            Group::Game => Icon::EntSpawn,
+            Group::Opt => Icon::Stats,
         }
     }
 
+    /// The command that opens the group's row.
     pub fn cmd(self) -> Cmd {
         match self {
             Group::Things => Cmd::GroupThings,
             Group::Build => Cmd::GroupBuild,
             Group::Ground => Cmd::GroupGround,
             Group::Light => Cmd::GroupLight,
+            Group::Game => Cmd::GroupGame,
+            // never on the strip: only the «Оптимизация» mode shows its tools
+            Group::Opt => Cmd::Heavy,
         }
     }
 
@@ -65,6 +81,8 @@ impl Group {
             Group::Build => "Стены, комнаты, грани и материалы",
             Group::Ground => "Рельеф и вода",
             Group::Light => "Источники света и как карта выглядит в игре",
+            Group::Game => "Двери, кнопки и связи",
+            Group::Opt => "Что нагружает карту и лимиты",
         }
     }
 }
@@ -149,6 +167,10 @@ pub static TOOLS: &[ToolDef] = &[
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
+    // doors, buttons and links go here as Group::Game rows
+    t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Stats, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.limits", Group::Opt, Cmd::Limits, Icon::Problems, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
+    t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];
 
 /// At most this many tools of a group in «Простой»; the rest behind «…».

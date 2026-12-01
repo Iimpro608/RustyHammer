@@ -179,11 +179,13 @@ pub struct ViewState {
     pub snap: bool,
     pub grid: f32,
     pub angle_snap: f32,
+    /// The work mode: what the strip offers and what a click picks; kept per map.
+    pub mode: crate::modes::Mode,
 }
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0 }
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0, mode: Default::default() }
     }
 }
 

@@ -48,6 +48,7 @@ mod limits;
 mod log;
 mod material;
 mod minimap;
+mod modes;
 mod model;
 mod outline;
 mod owner;

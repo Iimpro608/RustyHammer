@@ -41,6 +41,8 @@ pub struct GroundGrid {
     found_key: Option<(u64, u64)>,
     cache: InfoCache,
     found: Option<Found>,
+    /// Counts the times `found` came out different.
+    found_gen: u64,
     lines: Vec<(Vec<Vec3>, bool)>,
     edge: Vec<Vec<Vec3>>,
     labels: Vec<(Vec3, String)>,
@@ -105,12 +107,22 @@ fn build(
         return;
     };
     let Ok(gt) = cam.single() else { return };
-    let edit = (ed.doc.epoch, ed.revision);
-    if gg.found_key != Some(edit) {
-        let gg = &mut *gg;
-        gg.found = Some(bounds::find(&ed.doc, &mut gg.cache));
-        gg.found_key = Some(edit);
+    // every dab of a stroke changes the ground: the lines catch up once the stroke ends
+    if gg.key.is_some() && terrain.as_deref().is_some_and(|t| t.busy) {
+        return;
     }
+    // only brushes move the area and the ground squares; a thing dragged about changes neither
+    let solids = (ed.doc.epoch, ed.doc.solids_rev());
+    if gg.found_key != Some(solids) {
+        let gg = &mut *gg;
+        let found = bounds::find(&ed.doc, &mut gg.cache);
+        if gg.found.as_ref() != Some(&found) {
+            gg.found = Some(found);
+            gg.found_gen += 1;
+        }
+        gg.found_key = Some(solids);
+    }
+    let edit = (ed.doc.epoch, gg.found_gen);
     let t = terrain.as_deref();
     let found = gg.found.as_ref();
     let area = found.and_then(usable);

@@ -223,6 +223,11 @@ pub fn solid_id(text: &str) -> Option<u64> {
 }
 
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static HEADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_heads() -> u64 {
+    HEADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 pub struct Doc {
     pub path: PathBuf,
@@ -246,6 +251,14 @@ pub struct Doc {
     ch_solids: BTreeSet<u64>,
     /// Different for every Doc made in this run, so a per-brush cache never mixes two documents.
     pub epoch: u64,
+    /// Changes whenever an entity's keyvalues, outputs or brushes change, never for world brushes alone, and
+    /// differs between documents: sculpting the ground and painting must not rebuild what reads entities.
+    heads_rev: u64,
+    /// The same for brushes, of the world and of entities.
+    solids_rev: u64,
+    /// The same for what names and links read: an entity coming or going, its keyvalues other than its place
+    /// and turn, its outputs. Dragging a thing about leaves it alone.
+    links_rev: u64,
     /// Size and time of `path` on disk when it was read or last written here; None when not known.
     pub disk: Option<Stamp>,
 }
@@ -497,7 +510,7 @@ impl Doc {
         if pos < text.len() {
             segs.push(Seg::Raw(pos..text.len()));
         }
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
+        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch: EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed), heads_rev: next_heads(), solids_rev: next_heads(), links_rev: next_heads() })
     }
 
     /// The file as it was read or last saved.
@@ -603,7 +616,12 @@ impl Doc {
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        let before = self.link_sig(id);
         let r = self.put_inner(id, ent);
+        self.heads_rev = next_heads();
+        if self.link_sig(id) != before {
+            self.links_rev = next_heads();
+        }
         if let Some(s) = self.slots.get(&id) {
             if s.orig != s.cur {
                 self.ch_ents.insert(id);
@@ -696,6 +714,8 @@ impl Doc {
             return Ok(self.solids.iter().filter(|(_, s)| s.owner == SolidOwner::Entity(id)).map(|(k, _)| *k).collect());
         }
         let kv: Vec<(String, String)> = h.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        self.heads_rev = next_heads();
+        self.links_rev = next_heads();
         let mut touched = Vec::new();
         for (sid, s) in self.solids.iter_mut() {
             if let SolidOwner::New { id: e, .. } = &s.owner {
@@ -783,6 +803,25 @@ impl Doc {
         self.text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 
+    /// See the field: compare it, never order by it.
+    pub fn heads_rev(&self) -> u64 {
+        self.heads_rev
+    }
+
+    pub fn solids_rev(&self) -> u64 {
+        self.solids_rev
+    }
+
+    pub fn links_rev(&self) -> u64 {
+        self.links_rev
+    }
+
+    fn link_sig(&self, id: u64) -> Option<(Vec<(String, String)>, String)> {
+        let e = self.get(id)?;
+        let kv = e.kv.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("angles")).cloned().collect();
+        Some((kv, e.conn()))
+    }
+
     pub fn has_slot(&self, id: u64) -> bool {
         self.slots.contains_key(&id)
     }
@@ -790,6 +829,14 @@ impl Doc {
     /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
         let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
+        if s.owner != SolidOwner::World {
+            self.heads_rev = next_heads();
+            // removing or restoring a brush can take its entity away or bring it back
+            if s.cur.is_some() != text.is_some() {
+                self.links_rev = next_heads();
+            }
+        }
+        self.solids_rev = next_heads();
         s.cur = text;
         s.ver += 1;
         if s.orig != s.cur {
@@ -808,6 +855,11 @@ impl Doc {
         if let SolidOwner::New { id: e, .. } = &owner {
             self.next_id = self.next_id.max(e + 1);
         }
+        if owner != SolidOwner::World {
+            self.heads_rev = next_heads();
+            self.links_rev = next_heads();
+        }
+        self.solids_rev = next_heads();
         self.next_id = self.next_id.max(id + 1);
         self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
         self.ch_solids.insert(id);

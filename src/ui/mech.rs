@@ -32,8 +32,8 @@ pub struct MechUi {
 }
 
 fn index<'a>(m: &'a mut MechUi, ed: &Editor) -> &'a Index {
-    if m.ix.as_ref().is_none_or(|ix| ix.rev != ed.revision) {
-        m.ix = Some(mech::index(&ed.doc, ed.revision));
+    if m.ix.as_ref().is_none_or(|ix| ix.rev != ed.doc.links_rev()) {
+        m.ix = Some(mech::index(&ed.doc, ed.doc.links_rev()));
     }
     m.ix.as_ref().unwrap()
 }

@@ -1082,6 +1082,8 @@ pub fn turn(p: [f64; 3], hinge: [f64; 3], axis: usize, deg: f64) -> [f64; 3] {
 #[derive(Resource, Default)]
 pub struct Lines {
     key: Option<(u64, Option<u64>, Option<std::time::Instant>)>,
+    /// Names and links, kept while only places change: a thing dragged with its links shown.
+    ix: Option<Index>,
     /// Source → target of each link of the selected thing, and of those aimed at it.
     links: Vec<(Vec3, Vec3)>,
     /// Hinge of a swinging door: its two ends.
@@ -1119,14 +1121,19 @@ fn prepare(world: &mut World) {
     }
     let sel = selected_entity(world);
     let pv = world.resource::<Preview>().0.map(|p| p.1);
-    let key = Some((world.resource::<Editor>().revision, sel, pv));
+    let key = Some((world.resource::<Editor>().doc.heads_rev(), sel, pv));
     if world.resource::<Lines>().key == key {
         return;
     }
+    let mut kept = world.resource_mut::<Lines>().ix.take();
     let mut l = Lines { key, ..Default::default() };
     if let Some(id) = sel {
         l.from = middle(world, id).map(bevy);
-        let ix = index(&world.resource::<Editor>().doc, 0);
+        let links_rev = world.resource::<Editor>().doc.links_rev();
+        if kept.as_ref().is_none_or(|ix| ix.rev != links_rev) {
+            kept = Some(index(&world.resource::<Editor>().doc, links_rev));
+        }
+        let ix = kept.as_ref().unwrap();
         let mut pairs: Vec<(u64, u64)> = ix.links(id).iter().flat_map(|k| k.targets.iter().map(move |t| (id, *t))).collect();
         pairs.extend(ix.incoming(id).into_iter().map(|(f, _)| (f, id)));
         for (a, b) in pairs {
@@ -1177,6 +1184,7 @@ fn prepare(world: &mut World) {
             }
         }
     }
+    l.ix = kept;
     world.insert_resource(l);
 }
 

@@ -28,6 +28,7 @@ mod newmap;
 mod nogame;
 mod ortho;
 pub(crate) mod overlay;
+pub(crate) mod packs;
 pub(crate) mod resources;
 pub(crate) mod kitbar;
 mod hidden_ui;

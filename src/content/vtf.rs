@@ -20,7 +20,7 @@ pub struct Encoded {
 /// The largest power of two not above `v`, at least 4.
 fn pow2_floor(v: u32) -> u32 {
     let mut p = 4;
-    while p * 2 <= v {
+    while p <= v / 2 {
         p *= 2;
     }
     p
@@ -28,7 +28,8 @@ fn pow2_floor(v: u32) -> u32 {
 
 /// Side for a picture side: the nearest power of two (rounding 0.75 up), capped.
 pub fn target_side(v: u32) -> u32 {
-    let lo = pow2_floor(v.max(4));
+    let v = v.clamp(4, MAX_SIDE * 2);
+    let lo = pow2_floor(v);
     let s = if (v as f32) >= lo as f32 * 1.5 { lo * 2 } else { lo };
     s.min(MAX_SIDE)
 }
@@ -36,8 +37,14 @@ pub fn target_side(v: u32) -> u32 {
 /// RGBA8 picture of any size into a VTF.
 pub fn encode(rgba: &image::RgbaImage) -> Encoded {
     let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
-    let img = if (w, h) == rgba.dimensions() { rgba.clone() } else { image::imageops::resize(rgba, w, h, image::imageops::FilterType::Lanczos3) };
-    let alpha = img.pixels().any(|p| p.0[3] < 250);
+    // judged on the picture itself: scaling down can blur a grate's thin holes away
+    let alpha = rgba.pixels().any(|p| p.0[3] < 250);
+    // a big photo is halved first, so the fine filter only ever spans a few source pixels
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
     let mut mips: Vec<image::RgbaImage> = vec![img];
     while {
         let l = mips.last().unwrap();
@@ -242,6 +249,23 @@ mod tests {
         assert_eq!(target_side(4000), 1024);
         assert_eq!(target_side(3), 4);
         assert_eq!(target_side(256), 256);
+        assert_eq!(target_side(u32::MAX), 1024);
+        assert_eq!(target_side(1), 4);
+    }
+
+    #[test]
+    fn edge_sizes() {
+        // 1×1, a thin strip, and a grate whose one-pixel holes a downscale would blur away
+        for (w, h) in [(1, 1), (1, 300), (5, 3)] {
+            let e = encode(&image::RgbaImage::from_pixel(w, h, image::Rgba([10, 200, 30, 255])));
+            assert!(!e.alpha && e.w >= 4 && e.h >= 4 && e.w.is_power_of_two() && e.h.is_power_of_two(), "{w}×{h}");
+            let (rw, rh, px) = crate::texture::load_rgba(&e.bytes).unwrap();
+            assert_eq!((rw, rh), (e.w, e.h));
+            assert!(px.chunks(4).all(|p| p[1] > 180), "{w}×{h}");
+        }
+        let grate = image::RgbaImage::from_fn(4000, 4000, |x, y| image::Rgba([90, 90, 90, if x % 9 == 0 && y % 9 == 0 { 0 } else { 255 }]));
+        let e = encode(&grate);
+        assert!(e.alpha && e.w == 1024);
     }
 
     #[test]

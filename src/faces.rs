@@ -202,6 +202,8 @@ fn span(poly: &[V3], axis: V3) -> (f64, f64) {
 #[derive(Clone, Debug)]
 enum Edit {
     Material(String),
+    /// A picture made to cover a face once: the material, stretched to the face.
+    MaterialFit(String),
     Set { shift: [Option<f64>; 2], scale: [Option<f64>; 2], rot: Option<f64> },
     Nudge { shift: [f64; 2], frac: [f64; 2], scale: [f64; 2], rot: f64, grow: f64 },
     Fit,
@@ -229,6 +231,11 @@ fn apply_edit(e: &Edit, m: &Mapping, poly: &[V3], n: V3, size: (u32, u32)) -> Ve
     };
     match e {
         Edit::Material(name) => return vec![("material", name.to_ascii_uppercase())],
+        Edit::MaterialFit(name) => {
+            let mut kv = apply_edit(&Edit::Fit, &m, poly, n, size);
+            kv.insert(0, ("material", name.to_ascii_uppercase()));
+            return kv;
+        }
         Edit::Look { material, scale, rot } => {
             m.scale = *scale;
             turn_to(&mut m, *rot);
@@ -371,7 +378,10 @@ fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bo
                 let Some(kv) = kvs.get(*s) else { continue };
                 let Some(m) = mapping(kv) else { continue };
                 let Some((poly, n)) = face_poly(text, *s) else { continue };
-                let mat = get(kv, "material").unwrap_or("");
+                let mat = match e {
+                    Edit::MaterialFit(new) => new.as_str(),
+                    _ => get(kv, "material").unwrap_or(""),
+                };
                 let size = brushes::tex_size(world, mat);
                 t = brushedit::set_side(&t, *s, &apply_edit(e, &m, &poly, n, size));
             }
@@ -466,7 +476,9 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             if !brushes::ensure_material(world, &name) {
                 return Err(format!("no material {name}"));
             }
-            let res = edit(world, "Материал", &Edit::Material(name.clone()), None, whole)?;
+            let fit = crate::content::library::note_of(&name).is_some_and(|n| n.fit);
+            let e = if fit { Edit::MaterialFit(name.clone()) } else { Edit::Material(name.clone()) };
+            let res = edit(world, if fit { "Материал по размеру грани" } else { "Материал" }, &e, None, whole)?;
             world.resource_mut::<FaceUi>().remember(&name);
             Ok(res)
         }
@@ -666,6 +678,8 @@ pub struct FaceUi {
     pub target: bool,
     pub picked: Option<String>,
     own_rev: u64,
+    /// Where the browser's materials come from: "" all, "game", "project", or a library pack's folder name.
+    pub pack: String,
 }
 
 /// Folders of materials that never go on a brush.
@@ -681,11 +695,14 @@ impl FaceUi {
 
     fn list(&mut self, vfs: &Vfs) -> &[String] {
         // an import adds materials: the list is read again, and pictures of the project's own are redrawn
-        let rev = crate::content::rev();
+        let rev = crate::content::rev() ^ (crate::content::library::rev() << 32);
         if self.own_rev != rev {
             self.own_rev = rev;
             self.all.clear();
-            self.thumbs.retain(|n, _| !vfs.is_project(&format!("materials/{n}.vmt")));
+            self.thumbs.retain(|n, _| {
+                let r = format!("materials/{n}.vmt");
+                !(vfs.is_project(&r) || vfs.is_library(&r))
+            });
         }
         if self.all.is_empty() {
             self.all = vfs
@@ -817,6 +834,16 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
             });
         });
     });
+    ui.add_space(4.0);
+    let b = ui
+        .button("Окно-картинка")
+        .on_hover_text("Окно, нарисованное на стене, без проёма: в игре дом не рисует комнату за ним, это быстро. Щёлкните потом по стене, куда его поставить.");
+    theme::mark(ui.ctx(), "face:window", b.rect);
+    if b.clicked() {
+        if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "windows", "take": true})) {
+            actions.push(a);
+        }
+    }
     crate::disp_make::card(ui, actions);
     if v.map.is_none() && v.brushes == 0 {
         return;
@@ -928,11 +955,68 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                 f.only_map = !f.only_map;
             }
         });
+        ui.horizontal(|ui| {
+            let packs = crate::content::library::packs();
+            // a pack switched off or removed since it was chosen: back to all of them, as the label already says
+            if !matches!(f.pack.as_str(), "" | "game" | "project") && !packs.iter().any(|p| p.id == f.pack && p.m.on) {
+                f.pack.clear();
+            }
+            let label = |code: &str| match code {
+                "" => "Все наборы".to_string(),
+                "game" => "Игра".to_string(),
+                "project" => "Свои ресурсы проекта".to_string(),
+                id => packs.iter().find(|p| p.id == id).map(|p| format!("Набор «{}»", p.m.name)).unwrap_or_else(|| "Все наборы".into()),
+            };
+            let c = egui::ComboBox::from_id_salt("mat_pack").selected_text(label(&f.pack)).width(220.0).show_ui(ui, |ui| {
+                let mut codes: Vec<String> = vec!["".into(), "game".into(), "project".into()];
+                codes.extend(packs.iter().filter(|p| p.m.on).map(|p| p.id.clone()));
+                for code in codes {
+                    let r = ui.selectable_label(f.pack == code, label(&code));
+                    theme::mark(ui.ctx(), format!("mat:pack:{code}"), r.rect);
+                    if r.clicked() {
+                        f.pack = code;
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "mat:pack", c.response.rect);
+            let b = ui.button("Своя текстура из картинки…").on_hover_text("PNG, JPG или TGA с диска станет текстурой для стен и полов. Картинку можно и просто перетащить в окно.");
+            theme::mark(ui.ctx(), "mat:own_picture", b.rect);
+            if b.clicked() {
+                if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "pick_picture"})) {
+                    actions.push(a);
+                }
+            }
+            let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — Ctrl+V");
+            theme::mark(ui.ctx(), "mat:paste_picture", b.rect);
+            if b.clicked() {
+                if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "paste_picture"})) {
+                    actions.push(a);
+                }
+            }
+        });
         let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let hit = |n: &str| words.iter().all(|w| n.contains(w.as_str()));
+        let pack = f.pack.clone();
+        let from = |n: &str| -> bool {
+            let r = format!("materials/{n}.vmt");
+            match pack.as_str() {
+                "" => true,
+                "game" => !vfs.is_project(&r) && !vfs.is_library(&r),
+                "project" => vfs.is_project(&r),
+                id => vfs.library_pack(&r).is_some_and(|(p, _)| p == id),
+            }
+        };
+        let hit = |n: &str| words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str()))) && from(n);
         let mut list: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let own: Vec<String> = f.list(vfs).iter().filter(|n| vfs.is_project(&format!("materials/{n}.vmt"))).cloned().collect();
+        let own: Vec<String> = f
+            .list(vfs)
+            .iter()
+            .filter(|n| {
+                let r = format!("materials/{n}.vmt");
+                vfs.is_project(&r) || vfs.is_library(&r)
+            })
+            .cloned()
+            .collect();
         for n in own.iter().chain(f.recent.iter()).chain(v.map_mats.iter()) {
             if hit(n) && seen.insert(n.clone()) {
                 list.push(n.clone());
@@ -961,9 +1045,18 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                                 crate::ui::resources::own_badge(ui.painter(), r.rect);
                             }
                             theme::mark(ui.ctx(), format!("mat:{n}"), r.rect);
-                            let short = n.rsplit('/').next().unwrap_or(n);
+                            let title = crate::content::material_title(n);
+                            let short = title.clone().unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_string());
                             ui.add(egui::Label::new(theme::faint(short)).truncate());
-                            if r.on_hover_text(n.as_str()).clicked() {
+                            let r_vmt = format!("materials/{n}.vmt");
+                            let whence = match vfs.library_pack(&r_vmt) {
+                                Some((_, p)) => format!("набор «{p}»"),
+                                None if vfs.is_project(&r_vmt) => "свои ресурсы проекта".into(),
+                                None => "игра".into(),
+                            };
+                            let fit = crate::content::library::note_of(n).is_some_and(|x| x.fit);
+                            let tip = format!("{}{n}\nоткуда: {whence}{}", title.map(|t| format!("{t}\n")).unwrap_or_default(), if fit { "\nложится одной картинкой на всю грань" } else { "" });
+                            if r.on_hover_text(tip).clicked() {
                                 pick = Some(n.clone());
                             }
                         });

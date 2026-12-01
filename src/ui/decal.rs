@@ -31,6 +31,8 @@ pub struct DecalUi {
     sel_key: Option<(u64, u64)>,
     pub last: Option<String>,
     preview: Option<[V3; 4]>,
+    /// The «Окна» shelf is shown above the pictures.
+    pub shelf: bool,
 }
 
 #[derive(Clone)]
@@ -313,9 +315,75 @@ fn short(m: &str) -> &str {
     m.rsplit('/').next().unwrap_or(m)
 }
 
+fn push_json(actions: &mut Actions, v: serde_json::Value) {
+    if let Ok(a) = serde_json::from_value::<Action>(v) {
+        actions.push(a);
+    }
+}
+
+/// «Окна»: window pictures drawn by the editor and one's own pictures made «для наклейки или окна».
+fn shelf(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &Arc<crate::vfs::Vfs>, actions: &mut Actions) {
+    ui.horizontal(|ui| {
+        let r = ui.selectable_label(u.decal.shelf, "Окна и свои картинки");
+        theme::mark(ui.ctx(), "decal:shelf", r.rect);
+        if r.on_hover_text("Окно на стене без проёма: дом не рисует комнату за ним — это быстрее в игре").clicked() {
+            u.decal.shelf = !u.decal.shelf;
+            if u.decal.shelf {
+                push_json(actions, serde_json::json!({"cmd": "assets", "op": "windows"}));
+            }
+        }
+        let b = ui.button("Своя картинка…").on_hover_text("PNG или JPG с диска станет наклейкой: окно, вывеска, пятно. Картинку можно и перетащить в окно редактора.");
+        theme::mark(ui.ctx(), "decal:own_picture", b.rect);
+        if b.clicked() {
+            crate::content::shared().sticker_next = true;
+            push_json(actions, serde_json::json!({"cmd": "assets", "op": "pick_picture"}));
+        }
+        let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере, снимок экрана или файл картинки из папки станет наклейкой. То же — Ctrl+V");
+        theme::mark(ui.ctx(), "decal:paste_picture", b.rect);
+        if b.clicked() {
+            push_json(actions, serde_json::json!({"cmd": "assets", "op": "paste_picture", "sticker": true}));
+        }
+    });
+    if !u.decal.shelf {
+        return;
+    }
+    let mine: Vec<String> = u.decal.all.iter().filter(|m| m.starts_with("overlays/mytex_") || vfs.library_pack(&format!("materials/{m}.vmt")).is_some()).cloned().collect();
+    if mine.is_empty() {
+        ui.label(theme::dim("Рисую окна…"));
+        return;
+    }
+    let cur = u.decal.material.clone();
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for m in &mine {
+            ui.vertical(|ui| {
+                ui.set_width(64.0);
+                let tex = f.thumb(ui.ctx(), vfs, m);
+                let title = crate::content::material_title(m).unwrap_or_else(|| short(m).to_string());
+                let r = crate::faces::swatch(ui, tex, 64.0).on_hover_text(format!("{title}\n{m}"));
+                if *m == cur {
+                    ui.painter().rect_stroke(r.rect.expand(1.0), 3.0, egui::Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Outside);
+                }
+                theme::mark(ui.ctx(), format!("decal:shelf:{m}"), r.rect);
+                ui.add(egui::Label::new(theme::faint(title)).truncate());
+                if super::cutout::taken(&r) {
+                    chosen = Some(m.clone());
+                }
+            });
+        }
+    });
+    if let Some(m) = chosen {
+        if let Some(id) = u.decal.sel.as_ref().map(|s| s.id) {
+            actions.push(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(id), material: Some(m.clone()), ..Default::default() }));
+        }
+        u.decal.material = m;
+    }
+}
+
 /// The card: the chosen picture's size and turn, and the pictures to choose from.
 pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &Arc<crate::vfs::Vfs>, actions: &mut Actions) {
-    let rev = crate::content::rev();
+    let rev = crate::content::rev() ^ (crate::content::library::rev() << 32);
     if u.decal.all_rev != Some(rev) {
         u.decal.all = decal::materials(vfs);
         u.decal.all_rev = Some(rev);
@@ -379,6 +447,8 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
                 actions.push(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(s.id), size, angle: turn, stroke: Some(u.decal.stroke), ..Default::default() }));
             }
         }
+        ui.add_space(6.0);
+        shelf(ui, u, f, vfs, actions);
         ui.add_space(6.0);
         let r = ui.add(egui::TextEdit::singleline(&mut u.decal.query).hint_text("Поиск картинки").desired_width(f32::INFINITY));
         theme::mark(ui.ctx(), "decal:search", r.rect);

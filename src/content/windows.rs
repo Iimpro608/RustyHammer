@@ -105,9 +105,16 @@ pub fn ensure(dir: &Path, folder: &str) -> Result<Vec<(String, &'static Kind)>, 
             if let Some(d) = vtf.parent() {
                 std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
             }
+            // the material file goes last and both under a temporary name first: a write cut short leaves no
+            // half file that would count as done next time
             let e = super::vtf::encode(&draw(k));
-            std::fs::write(&vtf, &e.bytes).map_err(|e| format!("{}: {e}", vtf.display()))?;
-            std::fs::write(&vmt_p, vmt(&m, k)).map_err(|e| format!("{}: {e}", vmt_p.display()))?;
+            for (p, b) in [(&vtf, e.bytes), (&vmt_p, vmt(&m, k).into_bytes())] {
+                let part = p.with_extension("rh_part");
+                std::fs::write(&part, &b).and_then(|_| std::fs::rename(&part, p)).map_err(|e| {
+                    let _ = std::fs::remove_file(&part);
+                    format!("{}: {e}", p.display())
+                })?;
+            }
         }
         out.push((m, k));
     }

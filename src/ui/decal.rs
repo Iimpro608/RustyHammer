@@ -383,7 +383,7 @@ fn shelf(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: 
 
 /// The card: the chosen picture's size and turn, and the pictures to choose from.
 pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &Arc<crate::vfs::Vfs>, actions: &mut Actions) {
-    let rev = crate::content::rev();
+    let rev = crate::content::rev() ^ (crate::content::library::rev() << 32);
     if u.decal.all_rev != Some(rev) {
         u.decal.all = decal::materials(vfs);
         u.decal.all_rev = Some(rev);

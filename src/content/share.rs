@@ -133,18 +133,20 @@ pub fn receive(zip: &Path) -> Result<Received, String> {
 
     let root = library::root();
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let mut merged = Vec::new();
-    let mut seen_dirs = BTreeSet::new();
-    for p in &about.packs {
-        let dir = p.dir.trim_end_matches('/');
-        let simple = dir.strip_prefix("packs/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        if !simple || !seen_dirs.insert(dir.to_string()) {
-            return Err(format!("описание архива испорчено: набор в «{}»", p.dir));
-        }
-        let prefix = format!("{dir}/");
-        let stage = root.join(format!(".adding_{}", library::new_uid()));
-        let res = (|| -> Result<Merged, String> {
+    // every pack is unpacked and checked before any goes into the library: a damaged archive changes nothing
+    let mut staged: Vec<(PathBuf, Manifest)> = Vec::new();
+    let unpacked = (|| -> Result<(), String> {
+        let mut seen_dirs = BTreeSet::new();
+        for p in &about.packs {
+            let dir = p.dir.trim_end_matches('/');
+            let simple = dir.strip_prefix("packs/").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            if !simple || !seen_dirs.insert(dir.to_string()) {
+                return Err(format!("описание архива испорчено: набор в «{}»", p.dir));
+            }
+            let prefix = format!("{dir}/");
+            let stage = root.join(format!(".adding_{}", library::new_uid()));
             std::fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+            staged.push((stage.clone(), Manifest::default()));
             let mut manifest: Option<Manifest> = None;
             for e in entries.iter().filter(|e| e.name.starts_with(&prefix) && !e.name.ends_with('/')) {
                 let rest = &e.name[prefix.len()..];
@@ -159,10 +161,30 @@ pub fn receive(zip: &Path) -> Result<Received, String> {
                 return Err(format!("описание архива испорчено: набор «{}»", p.name));
             }
             m.on = true;
-            library::merge_in(&stage, m, &stem)
-        })();
+            staged.last_mut().unwrap().1 = m;
+        }
+        Ok(())
+    })();
+    if let Err(e) = unpacked {
+        for (stage, _) in &staged {
+            let _ = std::fs::remove_dir_all(stage);
+        }
+        return Err(e);
+    }
+    let mut merged = Vec::new();
+    let mut failed = None;
+    for (stage, m) in staged {
+        if failed.is_none() {
+            match library::merge_in(&stage, m, &stem) {
+                Ok(r) => merged.push(r),
+                Err(e) => failed = Some(e),
+            }
+        }
         let _ = std::fs::remove_dir_all(&stage);
-        merged.push(res?);
+    }
+    if let Some(e) = failed {
+        library::reload();
+        return Err(e);
     }
 
     // the map: a folder of its own; the same map received again opens the file already here
@@ -180,7 +202,14 @@ pub fn receive(zip: &Path) -> Result<Received, String> {
         k += 1;
     };
     let map = dir.join(format!("{stem}.vmf"));
-    if !same_as_before {
+    if same_as_before {
+        // the map is the same, its groups or note of packs may be newer
+        for (n, b) in &beside {
+            if std::fs::read(dir.join(n)).ok().as_deref() != Some(b.as_slice()) {
+                std::fs::write(dir.join(n), b).map_err(|e| format!("{n}: {e}"))?;
+            }
+        }
+    } else {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let res = (|| -> Result<(), String> {
             std::fs::write(&map, &vmf).map_err(|e| format!("{}: {e}", map.display()))?;

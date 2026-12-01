@@ -522,19 +522,44 @@ pub fn load_picture(p: &Path) -> Result<image::RgbaImage, String> {
         let (w, h, px) = crate::texture::load_rgba(&b).ok_or("эта текстура VTF не читается")?;
         return image::RgbaImage::from_raw(w, h, px).ok_or_else(|| "эта текстура VTF не читается".to_string());
     }
-    let img = image::open(p).map_err(|e| format!("картинка не читается: {e}"))?;
+    // a photo of 16000×16000 still opens; a crafted file that claims more is refused before memory is taken
+    let mut r = image::ImageReader::open(p).map_err(|e| format!("картинка не читается: {e}"))?.with_guessed_format().map_err(|e| format!("картинка не читается: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(1 << 30);
+    r.limits(limits);
+    let img = r.decode().map_err(|e| format!("картинка не читается: {e}"))?;
     Ok(img.to_rgba8())
 }
 
 /// The material's files in the project folder. Returns the paths written.
 pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
     let mut written = Vec::new();
+    let r = write_material(root, job, &mut written);
+    if r.is_err() {
+        // a material half made (the disk filled up, the second picture did not open) leaves nothing behind
+        for rel in &written {
+            let _ = std::fs::remove_file(root.join(rel));
+        }
+    }
+    r.map(|_| written)
+}
+
+fn write_material(root: &Path, job: &MaterialJob, written: &mut Vec<String>) -> Result<(), String> {
+    if job.usage == Use::Ground && job.second.is_none() {
+        return Err("для земли нужна вторая картинка: её смешивают с первой".into());
+    }
     let mut write = |rel: &str, bytes: &[u8]| -> Result<(), String> {
         let dst = root.join(rel);
         if let Some(d) = dst.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        std::fs::write(&dst, bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+        let part = dst.with_extension("rh_part");
+        std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, &dst)).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("{}: {e}", dst.display())
+        })?;
         written.push(rel.to_string());
         Ok(())
     };
@@ -577,8 +602,7 @@ pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, Stri
             format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n{extra}}}\r\n", job.surface)
         }
     };
-    write(&format!("materials/{}.vmt", job.material), vmt.as_bytes())?;
-    Ok(written)
+    write(&format!("materials/{}.vmt", job.material), vmt.as_bytes())
 }
 
 #[cfg(test)]

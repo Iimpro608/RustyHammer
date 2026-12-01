@@ -35,10 +35,14 @@ pub fn mark_copy() {
     COPY_SEQ.store(seq(), Ordering::Relaxed);
 }
 
-/// Something was put into the system clipboard after the editor's own last copy.
+/// Something was put into the system clipboard after the editor's own last copy. When the counter cannot be read
+/// the editor's own copy wins, if there is one.
 pub fn newer_than_copy() -> bool {
-    let s = seq();
-    s == 0 || s != COPY_SEQ.load(Ordering::Relaxed)
+    let (s, copied) = (seq(), COPY_SEQ.load(Ordering::Relaxed));
+    if s == 0 {
+        return copied == 0;
+    }
+    s != copied
 }
 
 pub enum Got {
@@ -76,13 +80,15 @@ pub fn take() -> Result<Option<Got>, String> {
     let mut c = arboard::Clipboard::new().map_err(|e| format!("буфер обмена недоступен: {e}"))?;
     if let Ok(files) = c.get().file_list() {
         let pics: Vec<PathBuf> = files.into_iter().filter(|p| is_picture(p) && p.is_file()).collect();
-        if !pics.is_empty() {
-            return Ok(Some(Got::Files(pics)));
-        }
+        // files that are not pictures: the pixels Explorer adds are their icon, not something to paste
+        return Ok((!pics.is_empty()).then_some(Got::Files(pics)));
     }
     match c.get_image() {
         Ok(img) => {
             let (w, h) = (img.width as u32, img.height as u32);
+            if w > 16384 || h > 16384 {
+                return Err(format!("картинка {w}×{h} слишком большая — сохраните её файлом и перетащите в окно"));
+            }
             image::RgbaImage::from_raw(w, h, img.bytes.into_owned()).map(|i| Some(Got::Pixels(i))).ok_or_else(|| "картинка в буфере обмена испорчена".to_string())
         }
         Err(arboard::Error::ContentNotAvailable) => Ok(None),
@@ -91,13 +97,13 @@ pub fn take() -> Result<Option<Got>, String> {
 }
 
 /// Where pasted pixels wait for their card: a hidden folder of the library, one folder per paste so the card's
-/// title stays «Картинка из буфера». Pastes older than a day are cleared away.
-pub fn save_pixels(img: &image::RgbaImage, root: &Path) -> Result<PathBuf, String> {
+/// title stays «Картинка из буфера». Pastes older than a day are cleared away, except those `keep` (open cards) uses.
+pub fn save_pixels(img: &image::RgbaImage, root: &Path, keep: &[PathBuf]) -> Result<PathBuf, String> {
     let base = root.join(".pasted");
     if let Ok(rd) = std::fs::read_dir(&base) {
         for e in rd.flatten() {
             let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86_400);
-            if old {
+            if old && !keep.iter().any(|k| k.starts_with(e.path())) {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
@@ -123,7 +129,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("rh_clip_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let img = image::RgbaImage::from_fn(37, 19, |x, y| image::Rgba([x as u8 * 6, y as u8 * 13, 90, if x < 5 { 0 } else { 255 }]));
-        let p = save_pixels(&img, &d).unwrap();
+        let p = save_pixels(&img, &d, &[]).unwrap();
         assert_eq!(p.file_stem().unwrap().to_string_lossy(), "Картинка из буфера");
         let back = decode(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(back, img);

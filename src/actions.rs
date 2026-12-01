@@ -726,6 +726,9 @@ pub enum Action {
     Cubemaps(crate::cubemaps::CubeReq),
     /// «Упаковать карту для отправки»: op state, open, refresh, pack, close.
     SendPack(crate::content::sendpack::SendReq),
+    /// «Наклейка» (info_overlay): op place (from, dir, material, size, angle), shape (overlay, size, angle, material,
+    /// stroke), reattach (overlay), info, materials (query).
+    Decal(crate::decal::DecalReq),
     Quit,
 }
 
@@ -833,7 +836,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -895,6 +898,7 @@ pub enum ToolReq {
     Clip,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    Decal,
 }
 
 #[derive(Resource)]
@@ -1609,6 +1613,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Ready(r) => crate::ready::op(world, r),
         Action::Cubemaps(r) => crate::cubemaps::op(world, r),
         Action::SendPack(r) => crate::content::sendpack::op(world, r),
+        Action::Decal(r) => crate::decal::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -2510,6 +2515,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "decal" => Some(ToolReq::Decal),
                 _ => None,
             };
             match t {

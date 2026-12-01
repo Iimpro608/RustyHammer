@@ -61,6 +61,7 @@ mod foreign;
 mod leak;
 mod ready;
 mod cubemaps;
+mod decal;
 mod render;
 mod names;
 mod opt;
@@ -534,6 +535,7 @@ fn main() {
     heightmap::add(&mut app);
     visgroups::add(&mut app);
     foreign::add(&mut app);
+    decal::add(&mut app);
     disp_make::add(&mut app);
     disp_new::add(&mut app);
     paint::add(&mut app);

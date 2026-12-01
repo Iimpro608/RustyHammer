@@ -17,6 +17,7 @@ mod card;
 mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
+mod decal;
 mod grips;
 mod guide;
 mod handles;
@@ -92,6 +93,7 @@ pub enum Tool {
     Vertex,
     Clip,
     Cutout,
+    Decal,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -119,6 +121,7 @@ impl Tool {
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
+            Tool::Decal => ("Наклейка", "щелчок по стене, полу или земле кладёт картинку, потяните — размер; кружок — повернуть; Esc — хватит"),
         }
     }
 
@@ -241,6 +244,8 @@ pub struct UiState {
     pub clip_line: Option<([f64; 3], [f64; 3])>,
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
+    /// «Наклейка»: the picture chosen, the one being laid or turned.
+    pub decal: decal::DecalUi,
     pub grips: grips::Grips,
     /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
     pub(crate) lift: lift::Lift,
@@ -340,6 +345,7 @@ impl UiState {
             clip: None,
             clip_line: None,
             cut: Default::default(),
+            decal: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
             browser: browser::BrowserUi::default(),
@@ -375,6 +381,8 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, decal::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, decal::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), cubemaps::system.after(ui_system), sendpack::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -437,6 +445,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
             ToolReq::Cutout => Tool::Cutout,
+            ToolReq::Decal => Tool::Decal,
         };
     }
 }
@@ -591,7 +600,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout) {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Decal) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
@@ -1627,6 +1636,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Cutout => {
             world.resource_mut::<UiState>().ghost_origin = None;
             cutout::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Decal => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            decal::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -2970,6 +2983,9 @@ fn ui_system(
         things::cursor_hint(ui.ctx(), u);
         if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
+        }
+        if let (Tool::Decal, Some(lib)) = (&u.tool, lib.as_deref()) {
+            decal::card(ui, u, &mut face_ui, &lib.vfs, &mut actions);
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;

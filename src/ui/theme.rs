@@ -73,6 +73,10 @@ pub fn setup(ctx: &egui::Context) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(78, 82, 90));
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
+    // egui drops a click whose button stayed down longer than 0.8 s by its frame clock: one slow frame
+    // between press and release lost the press of a button or chip. A click is decided by distance only;
+    // a drag is still a drag once the pointer moves past max_click_dist (in points, so it scales with the UI).
+    ctx.options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = vec2(6.0, 6.0);
         s.spacing.button_padding = vec2(8.0, 4.0);

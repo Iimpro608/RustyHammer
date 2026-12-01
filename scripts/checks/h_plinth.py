@@ -74,6 +74,9 @@ try:
     line = info().get('seams_line') or ''
     check('без цоколя: около 36 швов' in line.lower(), f'the wall card names the cost without a plinth: {line}')
     ed.click('seg:Комната')
+    # the card keeps the plinth per kind: the room's is still on
+    if info().get('plinth'):
+        ed.click('build:plinth')
     line = info().get('seams_line') or ''
     check('без цоколя: около 156 швов' in line.lower(), f'so does the room card: {line}')
     ed.click('seg:Стена')

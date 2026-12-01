@@ -168,6 +168,8 @@ pub static TOOLS: &[ToolDef] = &[
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
     t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::ToolTerrain, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
+    t("water.points", Group::Ground, Cmd::WaterPoints, Icon::WaterPoints, "Река по точкам", "Щёлкайте точки по земле — река по линии; замкните — озеро. Русло выкопается само", true, false),
+    t("ground.flat_points", Group::Ground, Cmd::FlatPoints, Icon::FlatPoints, "Площадка", "Щёлкайте углы по земле — земля внутри станет ровной", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     // doors, buttons and links go here as Group::Game rows

@@ -351,7 +351,7 @@ fn select(world: &mut World, ids: Vec<u64>) {
 }
 
 /// The map's water material: the one most of its water brushes show on top.
-fn water_material(world: &World) -> String {
+pub(crate) fn water_material(world: &World) -> String {
     let b = world.resource::<Brushes>();
     let ed = world.resource::<Editor>();
     let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();

@@ -653,6 +653,9 @@ pub enum Action {
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
     Water(crate::water::WaterReq),
+    /// Things by points: op arm (what water|flat, width, depth, bank), make (pts [[x,y,z,width]…], closed, level),
+    /// enter, pop, cancel, info, probe (at).
+    Shape(crate::shape::ShapeReq),
     /// The «Мир» panel: op info, set (part, keys), moon (height, bearing), preset (preset), add (part),
     /// overview (on); stroke joins changes into one undo step.
     World(crate::world::WorldReq),
@@ -841,7 +844,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "shape",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1483,6 +1486,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Water(req) => crate::water::op(world, req),
+        Action::Shape(req) => crate::shape::op(world, req),
         Action::World(req) => crate::world::op(world, req),
         Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),

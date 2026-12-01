@@ -142,6 +142,11 @@ def wait_light(timeout=180):
 
 def mode(k):
     q = rect('light:mode')
+    if q is None:
+        # a map with its own weather opens in the game light with the bar alone; in the flat view the bar
+        # lives only in the open «Свет» row
+        click('group:light', frames=10)
+        q = rect('light:mode')
     w = (q[2] - q[0]) / 3
     click_at(q[0] + w * (k + 0.5), (q[1] + q[3]) / 2)
 

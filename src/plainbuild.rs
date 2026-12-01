@@ -1055,6 +1055,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
     let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
+    let mut nav_said = Value::Null;
     if let Some(t) = target {
         {
             let mut s = st.lock().unwrap();
@@ -1080,13 +1081,36 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
             s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана и лежит в папке сборки, но в игру не легла. {why}"), "line": ""}));
             return 1;
         }
+        drop(s);
+        let nav = nav_to_game(&published, t);
+        let mut s = st.lock().unwrap();
         s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
         installed = Some(t.display().to_string());
+        nav_said = nav;
     }
     let mut s = st.lock().unwrap();
     save_times(&setup.out, m, &s.done);
-    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
+    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "nav": nav_said, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
     0
+}
+
+/// The .nav beside the build goes into the game with the map when it was made for this very map file; a .nav of an
+/// earlier build is left where it is and said. The game takes a .nav of another build without a word, so an old
+/// one already in the game is said too.
+fn nav_to_game(published: &Path, target: &Path) -> Value {
+    let nav = published.with_extension("nav");
+    let to = target.with_extension("nav");
+    let stale = to.is_file() && !crate::opt::nav::nav_fits(&to, target);
+    if !nav.is_file() {
+        return if stale { json!({"stale": true}) } else { Value::Null };
+    }
+    if !crate::opt::nav::nav_fits(&nav, published) {
+        return json!({"old": true, "stale": stale});
+    }
+    match replace_with_copy(&nav, &to) {
+        Ok(()) => json!({"put": to.display().to_string()}),
+        Err(e) => json!({"failed": format!("{}: {e}", to.display()), "stale": stale}),
+    }
 }
 
 /// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's

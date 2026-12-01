@@ -95,8 +95,9 @@ pub struct ExtraUi {
     pub ghost_hidden: bool,
     pub hide_seen: u64,
     pub hide_plate: Option<(u64, std::time::Instant)>,
-    /// Widgets marked last frame, for the control port.
+    /// Widgets marked last frame, for the control port, and the interface scale they were laid out at.
     pub rects: Vec<(String, egui::Rect)>,
+    pub rects_zoom: Option<f32>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.
     pub problem_hover: Option<(u64, Trouble)>,
     /// What the view switches on the top bar showed this frame, for the `ui` report.

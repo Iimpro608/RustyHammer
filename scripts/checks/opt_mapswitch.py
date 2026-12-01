@@ -79,7 +79,8 @@ try:
     opt(e, 'fade_small')
     f = opt(e, 'fade')
     e.try_call(cmd='opt', op='nav_build')
-    n = opt(e, 'nav')
+    n = until(lambda: (lambda n: n if n.get('result') else None)(opt(e, 'nav')), 'the navigation answer') or {}
+    print('  nav on the first map:', json.dumps(n.get('result'), ensure_ascii=False)[:200])
     opt(e, 'heavy', open=True, models=True)
     m = until(lambda: (lambda m: m if m['ready'] and m['rows'] else None)(opt(e, 'models')), 'the «Модели» list')
     s = until(lambda: (lambda s: s if s['counts'] and not s['busy'] and s['rev'] == s['now'] else None)(opt(e, 'summary')), 'the summary')
@@ -100,7 +101,7 @@ try:
     check(d2['count'] == 0 and not d2['scanned'], f'small blocks: nothing ({d2["count"]})')
     check(p2['count'] == 0 and not p2['scanned'], f'doors: nothing ({p2["count"]})')
     check(f2['count'] == 0 and not f2.get('note'), f'fade distance: nothing ({f2["count"]}, {f2.get("note")})')
-    check(not n2.get('result'), f'navigation: no result of the first map ({n2.get("result")})')
+    check(not n2.get('result') and not n2.get('running') and not n2.get('line'), f'navigation: no result, run or line of the first map ({n2.get("result")}, {n2.get("running")})')
     for op in ('hidden_apply', 'detail_apply', 'portal_apply', 'fade_apply'):
         ok, r = e.try_call(cmd='opt', op=op)
         check(not ok or not any(v for k, v in (r or {}).items() if k in ('applied', 'placed', 'changed')), f'{op} does nothing here: {r}')

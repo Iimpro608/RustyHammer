@@ -70,6 +70,7 @@ mod terrain;
 mod things;
 mod outputs;
 mod mech;
+mod ladder;
 mod sculpt;
 mod water;
 mod disp_stale;
@@ -519,6 +520,7 @@ fn main() {
     outline::add(&mut app);
     brushes::add(&mut app);
     mech::add(&mut app);
+    ladder::add_systems(&mut app);
     faces::add(&mut app);
     build::add(&mut app);
     lessons::add(&mut app);

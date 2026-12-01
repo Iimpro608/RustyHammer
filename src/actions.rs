@@ -887,6 +887,8 @@ pub enum ToolReq {
     Clip,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    /// «Приставная лестница»: a climb dragged up a wall.
+    Ladder,
 }
 
 #[derive(Resource)]
@@ -2489,6 +2491,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "ladder" => Some(ToolReq::Ladder),
                 _ => None,
             };
             match t {

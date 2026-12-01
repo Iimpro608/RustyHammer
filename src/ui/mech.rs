@@ -108,6 +108,9 @@ pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
         theme::rule(ui);
         door(ui, u, actions, id, &h);
     }
+    if h.class().eq_ignore_ascii_case(crate::ladder::CLASS) {
+        super::ladder::card(ui, u, actions, ed, id);
+    }
     links(ui, u, actions, ed, id, &h);
 }
 
@@ -159,6 +162,11 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
             }
         }
     });
+    let r = theme::chip(ui, &u.icons, None, "Приставить лестницу…", None, false);
+    named(ui, "mech:ladder", &r);
+    if super::cutout::taken(&r.on_hover_text("Лестница, по которой лезут вверх по этой стене: нажмите на стену внизу и тяните вверх")) {
+        actions.tool_req = Some(crate::actions::ToolReq::Ladder);
+    }
     // a foreign brush entity with outputs of its own still shows them
     if let Some((id, h)) = head.filter(|(_, h)| !h.conn.is_empty()) {
         links(ui, u, actions, ed, id, &h);

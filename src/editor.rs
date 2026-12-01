@@ -513,8 +513,10 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
     let mut changes = Vec::new();
     let mut brushes = Vec::new();
+    let mut states = states;
     {
         let mut ed = world.resource_mut::<Editor>();
+        crate::ladder::follow(&mut ed.doc, &mut states);
         for (id, after) in states {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
@@ -635,8 +637,10 @@ pub fn apply_mixed_stroke(
 ) -> Result<(), String> {
     let mut changes = Vec::new();
     let mut sch = Vec::new();
+    let mut ents = ents;
     {
         let mut ed = world.resource_mut::<Editor>();
+        crate::ladder::follow(&mut ed.doc, &mut ents);
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {

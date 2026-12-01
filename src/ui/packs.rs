@@ -67,6 +67,22 @@ pub fn window(ctx: &egui::Context, actions: &mut Actions) {
                     push(actions, json!({"cmd": "assets", "op": "pack_reveal"}));
                 }
             });
+            if content::accepting() {
+                ui.horizontal_wrapped(|ui| {
+                    let whole_id = egui::Id::new("share_whole_mine");
+                    let mut whole = ui.ctx().data(|d| d.get_temp::<bool>(whole_id)).unwrap_or(false);
+                    let b = ui.add_enabled(busy.is_none(), egui::Button::new("Отдать карту товарищу…"));
+                    theme::mark(ui.ctx(), "packs:share", b.rect);
+                    if b.on_hover_text("Один файл .zip: открытая карта и все наборы, из которых она берёт вещи. Товарищ перетащит его в окно своего редактора — наборы добавятся, карта откроется").clicked() {
+                        push(actions, json!({"cmd": "assets", "op": "share_map", "whole_mine": whole}));
+                    }
+                    let r = ui.checkbox(&mut whole, "«Мои текстуры» целиком");
+                    theme::mark(ui.ctx(), "packs:share_whole", r.rect);
+                    if r.on_hover_text("Без галочки из «Моих текстур» в файл идут только те, что есть на этой карте").changed() {
+                        ui.ctx().data_mut(|d| d.insert_temp(whole_id, whole));
+                    }
+                });
+            }
             if let Some(b) = &busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -200,7 +216,7 @@ pub fn needs_block(ui: &mut egui::Ui, actions: &mut Actions, needs: &[library::N
                     None => {
                         let r = ui.label(egui::RichText::new(format!("Нет набора «{}» — {} не видно", n.name, crate::names::count(n.things, "вещи", "вещей", "вещей"))).color(theme::WARN));
                         theme::mark(ui.ctx(), format!("{at}:need:{}", n.uid), r.rect);
-                        r.on_hover_text("Карта брала эти вещи из набора, которого на этом компьютере нет. Попросите у автора карты файл набора («Выгрузить набор…» у него) и добавьте его здесь.");
+                        r.on_hover_text("Карта брала эти вещи из набора, которого на этом компьютере нет. Попросите автора отдать вам карту («Файл → Отдать карту товарищу…» у него) или прислать файл набора — и перетащите полученный файл в окно редактора.");
                         if btn(ui, "Добавить набор…", &format!("{at}:need_add:{}", n.uid)).clicked() {
                             push(actions, json!({"cmd": "assets", "op": "pack_pick"}));
                         }

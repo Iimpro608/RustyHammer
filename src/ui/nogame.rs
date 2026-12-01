@@ -72,7 +72,7 @@ pub fn system(
     u: Res<super::UiState>,
     s: Res<crate::app::Session>,
     mut actions: ResMut<Actions>,
-    mut read_with: Local<Option<(Option<PathBuf>, String)>>,
+    mut read_with: Local<Option<(Option<PathBuf>, PathBuf, String)>>,
 ) -> Result {
     if s.start {
         return Ok(());
@@ -84,11 +84,11 @@ pub fn system(
     }
     let game = l.game_dir().filter(|g| project::is_gmod(g));
     let missing = game.is_none();
-    // the content key with this game, worked out again only when the game changes
-    if read_with.as_ref().is_none_or(|(g, _)| *g != game) {
-        *read_with = Some((game.clone(), project::content(l).key));
+    // the content key with this game, worked out again only when the game or the project changes
+    if read_with.as_ref().is_none_or(|(g, f, _)| *g != game || *f != l.file) {
+        *read_with = Some((game.clone(), l.file.clone(), project::content(l).key));
     }
-    let stale = !missing && !st.loaded_key.is_empty() && read_with.as_ref().is_some_and(|(_, k)| *k != st.loaded_key);
+    let stale = !missing && !st.loaded_key.is_empty() && read_with.as_ref().is_some_and(|(_, _, k)| *k != st.loaded_key);
     if !missing && !stale {
         return Ok(());
     }

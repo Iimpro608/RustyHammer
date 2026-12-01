@@ -323,7 +323,7 @@ fn holds(world: &mut World, d: &Done) -> bool {
         }
     }
     if let Some(m) = &d.mark {
-        if !world.resource::<UiState>().extra.rects.iter().any(|(k, _)| k == m) {
+        if !world.resource::<UiState>().extra.rects.iter().any(|(k, _, _)| k == m) {
             return false;
         }
     }
@@ -835,7 +835,7 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
     if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));
     }
-    let target =step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _)| k == m).map(|(_, r)| *r));
+    let target = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _, _)| k == m).map(|(_, r, _)| *r));
     if let Some(t) = target {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;

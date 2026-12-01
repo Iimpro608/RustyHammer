@@ -10,7 +10,7 @@ press and release made a button do nothing. Here every press is held 1.5 s of wa
 
 usage: ux_slowclick.py   (env WF_PORT, WF_SHOTS, WF_TAG)
 """
-import os, sys
+import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from uxlib import Ed, centre, until
 
@@ -92,9 +92,32 @@ e.call(cmd='select', ids=[M])
 e.settle(4)
 n0 = len(e.call(cmd='list', expr=f'class=prop_static & model~{barrel.rsplit("/", 1)[-1]}', limit=5000)['entities'])
 o = e.ent(M)['origin']
+# the spot depends on where the run started, often among trees and houses: look from the first side where
+# the click's own ray meets the barrel
+aim = [o[0], o[1], o[2] + 18]
+
+
+def clear_side():
+    # under a tree the crown hides the barrel from above: low and near come later
+    for up, back in ((60, 110), (25, 110), (25, 70), (12, 50)):
+        for yaw in range(0, 360, 30):
+            a = math.radians(yaw)
+            cam = [aim[0] - back * math.cos(a), aim[1] - back * math.sin(a), aim[2] + up]
+            h = e.call(cmd='raycast', **{'from': cam}, dir=[aim[i] - cam[i] for i in range(3)])
+            if h.get('hit') and (h.get('entity') or {}).get('id') == M:
+                return cam, [math.degrees(math.atan2(up, back)), yaw]
+    return None
+
+
+side = clear_side()
+print(f'start camera {c0}, barrel at {o}, seen from {side}', flush=True)
+if side:
+    e.call(cmd='camera', pos=side[0], ang=side[1])
+e.settle(10)
 p = e.call(cmd='house', op='screen', pts=[[o[0], o[1], o[2] + 18]])['px'][0]
 e.rclick(p, frames=8)
 it = until(lambda: e.mark('ctx:Копия рядом'), 4)
+e.check(e.call(cmd='status').get('selection') == [M], f"the right click is on the barrel ({e.call(cmd='status').get('selection')})")
 if e.check(it is not None, "the model's menu has «Копия рядом»"):
     hold(centre(it))
     n1 = len(e.call(cmd='list', expr=f'class=prop_static & model~{barrel.rsplit("/", 1)[-1]}', limit=5000)['entities'])

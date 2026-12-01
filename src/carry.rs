@@ -3,8 +3,10 @@
 //! standing on the ground next to it.
 //!
 //! «Inside» is a point within the plan outline of the selection (the convex hull of its blocks' boxes)
-//! that has selected blocks on at least three of its four sides at its own height: a room with a door gap
-//! still holds its table, while the yard in the crook of an L-shaped house holds nothing.
+//! that has selected blocks on at least three of its four sides at its own height and a selected floor
+//! under it or a roof over it: a room with a door gap still holds its table, while the yard in the crook
+//! of an L-shaped house, of a U-shaped one or of a courtyard holds nothing. Walled in but open to the sky
+//! and on bare ground is doubtful: it stays, and the outline shows it as staying.
 
 use crate::brushedit::Rigid;
 use crate::doc::Ent;
@@ -112,9 +114,25 @@ impl Shape {
         dirs.iter().filter(|d| self.boxes.iter().any(|(a, c)| p[2] >= a[2] - 1.0 && p[2] <= c[2] + 1.0 && hits(p, **d, *a, *c))).count() >= 3
     }
 
-    /// Within the outline, between the lowest bottom and a little over the highest top, walled in.
-    pub fn inside(&self, p: V3) -> bool {
+    /// A selected block over the point's plan with its top at or under the point (a floor), or its bottom over
+    /// it (a roof, a ceiling).
+    fn covered(&self, p: V3) -> bool {
+        self.boxes.iter().any(|(a, c)| p[0] >= a[0] - 1.0 && p[0] <= c[0] + 1.0 && p[1] >= a[1] - 1.0 && p[1] <= c[1] + 1.0 && (c[2] <= p[2] + 1.0 || a[2] >= p[2] - 1.0))
+    }
+
+    fn walled(&self, p: V3) -> bool {
         p[2] >= self.lo[2] - 1.0 && p[2] <= self.hi[2] + NEAR && in_hull(&self.hull, [p[0], p[1]], 1.0) && self.enclosed(p)
+    }
+
+    /// Within the outline, between the lowest bottom and a little over the highest top, walled in, under a
+    /// roof or over a floor of the selection.
+    pub fn inside(&self, p: V3) -> bool {
+        self.walled(p) && self.covered(p)
+    }
+
+    /// Walled in but with neither floor nor roof of the selection: a yard. It stays where it is.
+    pub fn doubtful(&self, p: V3) -> bool {
+        self.walled(p) && !self.covered(p)
     }
 
     /// Standing on the top of one of the blocks: over its plan, at most a little above its top.
@@ -122,8 +140,9 @@ impl Shape {
         self.boxes.iter().any(|(a, c)| p[0] >= a[0] - 1.0 && p[0] <= c[0] + 1.0 && p[1] >= a[1] - 1.0 && p[1] <= c[1] + 1.0 && p[2] >= c[2] - 1.0 && p[2] <= c[2] + NEAR)
     }
 
+    /// Fixed to a block: within reach of it and not under it (the lamp of a cellar under the floor stays).
     pub fn near(&self, p: V3) -> bool {
-        self.boxes.iter().any(|(a, c)| box_dist(*a, *c, p) <= NEAR)
+        self.boxes.iter().any(|(a, c)| p[2] >= a[2] - 1.0 && box_dist(*a, *c, p) <= NEAR)
     }
 
     /// A point thing goes along: inside, on top, or fixed to a block and not standing on something else.
@@ -175,6 +194,21 @@ pub fn move_overlay(e: &mut Ent, m: &Rigid) {
                 n = n.map(|x| -x);
             }
             e.set(k, fmt3(n, 6));
+        }
+    }
+    if mirror {
+        // with U turned round the corners' U changes sign to stay where the mirror puts them; their order
+        // turns round with it, so the picture's U range swaps ends: a mirror image of the picture
+        let uv: Vec<Option<V3>> = (0..4).map(|i| e.get(&format!("uv{i}")).and_then(parse3)).collect();
+        if uv.iter().all(Option::is_some) {
+            for (i, q) in uv.iter().rev().enumerate() {
+                let q = q.unwrap();
+                e.set(&format!("uv{i}"), fmt3([-q[0], q[1], q[2]], 3));
+            }
+        }
+        if let (Some(a), Some(b)) = (e.get("StartU").map(str::to_string), e.get("EndU").map(str::to_string)) {
+            e.set("StartU", b);
+            e.set("EndU", a);
         }
     }
 }
@@ -241,6 +275,7 @@ mod tests {
             ([0.0, 176.0, 0.0], [256.0, 192.0, 128.0]),
             ([0.0, 0.0, 0.0], [16.0, 192.0, 128.0]),
             ([240.0, 0.0, 0.0], [256.0, 192.0, 128.0]),
+            ([0.0, 0.0, -16.0], [256.0, 192.0, 0.0]),
         ])
         .unwrap()
     }
@@ -268,10 +303,57 @@ mod tests {
             ([80.0, 80.0, 0.0], [96.0, 256.0, 128.0]),
             ([0.0, 240.0, 0.0], [96.0, 256.0, 128.0]),
             ([0.0, 0.0, 0.0], [16.0, 256.0, 128.0]),
+            ([0.0, 0.0, -16.0], [256.0, 96.0, 0.0]),
+            ([0.0, 96.0, -16.0], [96.0, 256.0, 0.0]),
         ])
         .unwrap();
         assert!(!l.takes_point([180.0, 180.0, 0.0], Some(0.0)), "the yard in the crook");
         assert!(l.takes_point([48.0, 48.0, 0.0], Some(0.0)), "the corner room");
+    }
+
+    #[test]
+    fn a_yard_walled_round_stays_and_a_cellar_lamp_too() {
+        // a U: three wings with floors round a yard open to the south
+        let mut u = vec![
+            ([0.0, 0.0, 0.0], [16.0, 256.0, 128.0]),
+            ([0.0, 240.0, 0.0], [256.0, 256.0, 128.0]),
+            ([240.0, 0.0, 0.0], [256.0, 256.0, 128.0]),
+            ([0.0, 0.0, -16.0], [80.0, 256.0, 0.0]),
+            ([176.0, 0.0, -16.0], [256.0, 256.0, 0.0]),
+            ([0.0, 176.0, -16.0], [256.0, 256.0, 0.0]),
+        ];
+        let s = Shape::new(u.clone()).unwrap();
+        assert!(!s.takes_point([128.0, 96.0, 0.0], Some(0.0)), "a barrel in the yard of a U");
+        assert!(s.doubtful([128.0, 96.0, 0.0]), "shown as staying");
+        assert!(s.takes_point([40.0, 128.0, 0.0], Some(0.0)), "a table in a wing");
+        // closed into a courtyard
+        u.push(([0.0, 0.0, 0.0], [256.0, 16.0, 128.0]));
+        let s = Shape::new(u).unwrap();
+        assert!(!s.takes_point([128.0, 96.0, 0.0], Some(0.0)), "a barrel in a courtyard");
+        // a floor slab over a cellar: its ceiling lamp hangs 6 under the slab
+        let f = Shape::new(vec![([0.0, 0.0, 0.0], [256.0, 256.0, 16.0])]).unwrap();
+        assert!(!f.takes_point([128.0, 128.0, -6.0], None), "the cellar lamp");
+        assert!(f.takes_point([128.0, 128.0, 16.0], None), "a chair on the floor");
+    }
+
+    #[test]
+    fn a_mirrored_overlay_keeps_its_corners_on_the_face() {
+        let mut e = Ent { kv: vec![("classname".into(), "info_overlay".into()), ("origin".into(), "0 0 64".into()), ("BasisOrigin".into(), "0 0 64".into()), ("BasisNormal".into(), "1 0 0".into()), ("BasisU".into(), "0 1 0".into()), ("BasisV".into(), "0 0 1".into()), ("StartU".into(), "0".into()), ("EndU".into(), "1".into()), ("uv0".into(), "128 -32 0".into()), ("uv1".into(), "128 32 0".into()), ("uv2".into(), "192 32 0".into()), ("uv3".into(), "192 -32 0".into())], subs: String::new() };
+        let corner = |e: &Ent, i: usize| {
+            let (o, u, v, q) = (parse3(e.get("BasisOrigin").unwrap()).unwrap(), parse3(e.get("BasisU").unwrap()).unwrap(), parse3(e.get("BasisV").unwrap()).unwrap(), parse3(e.get(&format!("uv{i}")).unwrap()).unwrap());
+            [0, 1, 2].map(|k| o[k] + u[k] * q[0] + v[k] * q[1])
+        };
+        let before: Vec<V3> = (0..4).map(|i| corner(&e, i)).collect();
+        // across the plane y = 0
+        let m = Rigid { r: [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]], t: [0.0; 3], lock: true };
+        move_overlay(&mut e, &m);
+        let mut after: Vec<V3> = (0..4).map(|i| corner(&e, i)).collect();
+        let mut want: Vec<V3> = before.iter().map(|p| [p[0], -p[1], p[2]]).collect();
+        let key = |p: &V3| (p[0] as i64, p[1] as i64, p[2] as i64);
+        after.sort_by_key(key);
+        want.sort_by_key(key);
+        assert_eq!(after, want, "the corners are the mirror of the old ones");
+        assert_eq!((e.get("StartU"), e.get("EndU")), (Some("1"), Some("0")));
     }
 
     #[test]

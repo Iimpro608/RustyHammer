@@ -517,3 +517,16 @@ Eight findings on aee9f8e (`qa_cmp/logs/HOUSE_LIFT3_carbon.md`), each checked ag
 7. real — while a link's target was picked, a click on the grip dragged it; the grip was drawn in tools that do not drag it. Both gated.
 8. real — a new lift after a renamed one could reuse the name its buttons still had; the number is taken free for the lift and both buttons.
 Check `lift.py` gained cases 3b–3f and two after reopen; passes at 1.0.
+
+## A house with its things: second reader's findings (2026-12-01)
+
+Eight findings on 025656f (`qa_cmp/logs/HOUSE_CARRY1_carbon.md`), each checked against the code:
+1. real — Delete removed every overlay with empty `sides` on the map (an empty list «all lies on deleted faces») and hidden decals and step-offs, unasked, even with «Только блоки». Now `delete_plan` is the one list both the question and the delete use: decals with no faces never go, hidden things stay, and the question shows whenever anything beyond the selected blocks goes — with a second line for what goes even with «Только блоки» (decals lying only on these blocks, a built wall's door leaf).
+2. real — the list was worked out again after each step of a move, so a house moved in two steps picked up what it passed over. The list is now fixed while the selection lasts: later edits only look at things made after it was found (ids from a mark), so a lamp put inside goes along and a lamp the house was moved onto does not. A fresh pick judges anew.
+3. real — a copied brush entity kept `parentname`/`filtername` aimed at the original; now aimed at the copy.
+4. real — things sharing one name got one new name each; now they share one new name in the copy.
+5. real — a mirror flipped an overlay's U without its corners: the decal slid 48 units along the wall in the check. Corners' U negated and reversed, StartU/EndU swapped.
+6. real — the yard of a U-shaped house or a courtyard counted as inside. Inside now also needs a selected floor under or roof over the thing; walled in but open is shown as staying (red boxes in the hover outline, `doubtful_ids` in info).
+7. real — a cellar lamp hanging under a selected floor went along; a thing under a block is not «on» it.
+8. real — each edit anywhere with a house selected ran the whole search and put every brush of the map in a map. World brushes are culled by the box first, and later edits only judge new things. `info.carried_ms` gives the time of the last search.
+Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U and courtyard, delete with empty-sides / counted / hidden decals, shared names and parentname on copy, mirrored wall decal); passes at 1.0. Not covered by input: a thing added while the house stays selected — placing selects the new thing, so the house is picked anew.

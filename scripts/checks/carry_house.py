@@ -7,7 +7,12 @@ outside against the east wall and one further off.
 - ⟳ 90°: positions and angles turned about the same pivot, the door's hinge too;
 - Ctrl+D: the copy's door has a name of its own and the copy's button opens the copy's door;
 - Delete asks how much goes; «Отмена» keeps all, «Удалить всё» takes the copy's things, Ctrl+Z gives them back;
-- save → reopen keeps the links; a draft build has both doors by name and both buttons' outputs.
+- save → reopen keeps the links; a draft build has both doors by name and both buttons' outputs;
+- what goes along is fixed while the house stays selected: two steps over a lamp hanging outside leave it,
+  a lamp put inside after selecting goes; the yard of a U and of a courtyard stays and the outline shows it
+  as staying; a cellar lamp under a selected floor stays; Delete never takes a decal it did not count, nor
+  a decal lying nowhere, nor a hidden one; a copy keeps one shared name for things that shared one and aims
+  a copied block's parent at the copy; a mirrored house keeps its wall decal on the wall.
 Usage: carry_house.py [scale]
 Own sandbox scratchpad/sbcarry, exe from WF_EXE (default housetarget release); deleted when everything passed."""
 import glob, json, math, os, re, shutil, sys, time
@@ -180,6 +185,70 @@ def pick_house(off=(0, 0)):
     q = px((-128 + off[0], -40 + off[1], F + 70))
     ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
     return info()
+
+
+def drag_x(d):
+    """The move arrow dragged by `d` along X."""
+    ed.click('tool:Двигать', frames=6) if ed.rect('tool:Двигать') else ed.key('g')
+    ed.settle(6)
+    h = ed.call(cmd='ui').get('handles') or {}
+    tip = (h.get('tips') or [None])[0]
+    if not (tip and h.get('pivot')):
+        return False
+    piv = h['pivot']
+    a, b = px(piv), px((piv[0] + d, piv[1], piv[2]))
+    start = [tip[0] * 0.85 + h['centre'][0] * 0.15, tip[1] * 0.85 + h['centre'][1] * 0.15]
+    end = [start[0] + b[0] - a[0], start[1] + b[1] - a[1]]
+    ed.inp({'move': start}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2], 'frames': 8}},
+           {'drag': {'to': end, 'frames': 8}}, {'wait': 3}, {'release': 'left'}, frames=10)
+    return True
+
+
+def undo_to(n):
+    for _ in range(12):
+        if undo_len() <= n:
+            break
+        ctrl('z')
+
+
+def side_ids(b):
+    return [int(x) for x in re.findall(r'side\s*\{\s*"id"\s*"(\d+)"', ed.call(cmd='brush', op='text', brush=b)['text'])]
+
+
+def face_of(b, axis, sign):
+    """The side of brush `b` facing along ±axis, and the plane coordinate."""
+    lo, hi = box(b)
+    at = hi[axis] if sign > 0 else lo[axis]
+    text = ed.call(cmd='brush', op='text', brush=b)['text']
+    for sid, plane in re.findall(r'side\s*\{\s*"id"\s*"(\d+)"\s*"plane"\s*"([^"]+)"', text):
+        p = [[float(x) for x in q.split()] for q in re.findall(r'\(([^)]+)\)', plane)]
+        if all(abs(q[axis] - at) < 0.01 for q in p):
+            return int(sid), at
+    return None, None
+
+
+def decal(pos, normal, u, sides, uv=((16, -24), (16, 24), (64, 24), (64, -24))):
+    """An overlay at `pos` facing `normal` with its U along `u`, on the faces `sides`."""
+    i = ed.call(cmd='place', **{'class': 'light'}, pos=list(pos), ground=False)['id']
+    ed.key('Escape', frames=4)
+    v = [normal[1] * u[2] - normal[2] * u[1], normal[2] * u[0] - normal[0] * u[2], normal[0] * u[1] - normal[1] * u[0]]
+    kv = {'BasisOrigin': ' '.join(f'{x:g}' for x in pos), 'BasisNormal': ' '.join(f'{x:g}' for x in normal), 'BasisU': ' '.join(f'{x:g}' for x in u),
+          'BasisV': ' '.join(f'{x:g}' for x in v), 'material': 'decals/decalgraffiti001a', 'StartU': '0', 'EndU': '1', 'StartV': '0', 'EndV': '1',
+          'RenderOrder': '0', 'sides': ' '.join(str(s) for s in sides)}
+    for k, (a, b) in enumerate(uv):
+        kv[f'uv{k}'] = f'{a:g} {b:g} 0'
+    ed.call(cmd='set', ids=[i], **{'class': 'info_overlay'}, kv=kv)
+    return i
+
+
+def decal_corners(i):
+    k = head(i)['k']
+    o, u, v = vec(k['BasisOrigin']), vec(k['BasisU']), vec(k['BasisV'])
+    out = []
+    for n in range(4):
+        q = vec(k[f'uv{n}'])
+        out.append(tuple(round(o[c] + u[c] * q[0] + v[c] * q[1], 1) for c in range(3)))
+    return sorted(out)
 
 
 def bsp_ents(text):
@@ -405,6 +474,171 @@ try:
         check({dname, n2} <= names, f'BSP: both doors with their own names: {names}')
         check(f'{dname},Open' in text and f'{n2},Open' in text, 'BSP: both buttons open their doors')
     print(ed.shot('7_built'))
+
+    # 8. what goes along is fixed while the house stays selected
+    ed.key('Escape')
+    ed.call(cmd='tool', name='select')
+    n_base = undo_len()
+    hang = ed.call(cmd='place', **{'class': 'light'}, pos=[east_x + 40, 0, f + 60], ground=False)['id']
+    ed.key('Escape', frames=4)
+    i = pick_house()
+    check(hang not in i['carried_ids'], f'a lamp hanging outside the east wall is not taken: {i["carried_ids"]}')
+    l0, h0 = origin(lamp), origin(hang)
+    n0 = undo_len()
+    ok1 = drag_x(96)
+    ed.settle(4)
+    mid_sel = info()
+    print('after one step: selected', len(mid_sel['ids']), 'carried', mid_sel['carried_ids'], 'hang at', origin(hang))
+    ok2 = drag_x(96)
+    ed.settle(4)
+    dx = origin(lamp)[0] - l0[0]
+    check(ok1 and ok2 and undo_len() == n0 + 2 and dx >= 150, f'two steps of the arrow moved the house {dx}')
+    check(close(origin(hang), h0), f'two steps over the hanging lamp leave it where it was: {h0} -> {origin(hang)}')
+    print(ed.shot('8_two_steps'))
+    # a lamp put inside while the house is selected
+    inside = [origin(lamp)[0] + 40, 40, f + 70]
+    before_place = info()['ids']
+    put = ed.call(cmd='place', **{'class': 'light'}, pos=inside, ground=False)['id']
+    kept = info()['ids'] == before_place
+    if not kept:
+        # placing selects the new lamp and drops the blocks: take the house again
+        ed.key('Escape', frames=4)
+        pick_house((dx, 0))
+    car = info()['carried_ids']
+    check(put in car, f'a lamp put inside after selecting goes along (house kept selected: {kept}): {put} in {car}')
+    if kept:
+        check(hang not in car, f'the hanging lamp now inside the walls is still not taken: {car}')
+    else:
+        print('not covered: placing selects the new lamp, so the house is taken anew and judged where it stands')
+    undo_to(n_base)
+    check(not exists(hang) and not exists(put) and close(origin(lamp), l0), 'Ctrl+Z puts it all back')
+
+    # 8b. a cellar lamp under a selected floor slab stays
+    slabs = [p for p in ed.call(cmd='house', op='info')['parts'] if p['kind'] == 'floor']
+    if slabs:
+        slab = slabs[0]
+        lo, hi = box(slab['solids'][0])
+        cellar = ed.call(cmd='place', **{'class': 'light'}, pos=[0, 0, lo[2] - 6], ground=False)['id']
+        ed.key('Escape', frames=4)
+        ed.call(cmd='brush', op='select', ids=slab['solids'])
+        ed.settle(6)
+        car = info()['carried_ids']
+        check(cellar not in car and table in car, f'with the floor slab selected the cellar lamp {lo[2] - 6} stays, the table on it goes: {car}')
+        ed.key('Escape')
+        undo_to(n_base)
+    else:
+        print('not covered: the house has no floor slab here')
+
+    # 8c. the yard of a U and of a courtyard stays and shows as staying
+    gx = 640
+    gz = ground_z(gx + 128, 0)
+    gz = max(gz, ground_z(gx, -128), ground_z(gx + 256, 128), ground_z(gx, 128), ground_z(gx + 256, -128))
+    wings = [([gx, -128, gz], [gx + 16, 128, gz + 128]), ([gx, 112, gz], [gx + 256, 128, gz + 128]), ([gx + 240, -128, gz], [gx + 256, 128, gz + 128]),
+             ([gx, -128, gz], [gx + 80, 128, gz + 16]), ([gx + 176, -128, gz], [gx + 256, 128, gz + 16]), ([gx, 48, gz], [gx + 256, 128, gz + 16])]
+    ub = [new_box(a, b) for a, b in wings]
+    barrel = placed(model=DRUM, pos=[gx + 128, -40, ground_z(gx + 128, -40)], ground=False)
+    chair = ed.call(cmd='place', **{'class': 'light'}, pos=[gx + 40, 0, gz + 16], ground=False)['id']
+    ed.key('Escape', frames=4)
+    ed.call(cmd='brush', op='select', ids=ub)
+    ed.settle(6)
+    i = info()
+    check(barrel not in i['carried_ids'] and barrel in i['doubtful_ids'] and chair in i['carried_ids'],
+          f'U: the yard barrel stays and is shown as staying, the lamp in a wing goes: {i["carried_ids"]} / {i["doubtful_ids"]}')
+    cam([gx + 128, -560, gz + 420], [38, 90])
+    r = ed.rect('bar:carry')
+    if r:
+        ed.inp({'move': [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]}, {'wait': 6}, frames=6)
+    print(ed.shot('8c_yard'))
+    ed.key('Escape')
+    ub.append(new_box([gx, -128, gz], [gx + 256, -112, gz + 128]))
+    ed.call(cmd='brush', op='select', ids=ub)
+    ed.settle(6)
+    i = info()
+    check(barrel not in i['carried_ids'] and chair in i['carried_ids'], f'courtyard: the yard barrel stays: {i["carried_ids"]}')
+    ed.key('Escape')
+    undo_to(n_base)
+
+    # 8d. Delete takes only what it counted
+    lone_g = ground_z(-600, 400)
+    loose = decal([-600, 600, lone_g + 40], [1, 0, 0], [0, 1, 0], [])
+    lone = new_box([-600, 400, lone_g], [-536, 464, lone_g + 64])
+    ed.call(cmd='brush', op='select', ids=[lone])
+    ed.settle(4)
+    n0 = undo_len()
+    ed.key('Delete', frames=10)
+    check(ed.rect('ask:all') is None and undo_len() == n0 + 1 and exists(loose), f'a block alone goes without asking and a decal lying nowhere stays: {exists(loose)}')
+    wb = new_box([-600, 400, lone_g], [-536, 464, lone_g + 64])
+    east_side, ex = face_of(wb, 0, 1)
+    on = decal([ex, 432, lone_g + 32], [1, 0, 0], [0, 1, 0], [east_side])
+    hid = decal([ex, 440, lone_g + 32], [1, 0, 0], [0, 1, 0], [east_side])
+    ok_h, _ = ed.try_call(cmd='hide', ids=[hid])
+    ed.call(cmd='brush', op='select', ids=[wb])
+    ed.settle(4)
+    n0 = undo_len()
+    ed.key('Delete', frames=10)
+    ask = info()['ask_delete']
+    check(ed.rect('ask:blocks') is not None and ask and ask[2] == 1, f'a block with a decal on it asks and counts the decal: {ask}')
+    print(ed.shot('8d_ask_decal'))
+    ed.click('ask:blocks', frames=10)
+    check(not exists(on) and exists(loose) and (exists(hid) or not ok_h) and undo_len() == n0 + 1,
+          f'«Только блоки» takes the counted decal only; the hidden one ({ok_h}) and the loose one stay: on {exists(on)} hidden {exists(hid)} loose {exists(loose)}')
+    undo_to(n_base)
+
+    # 8e. a copy keeps shared names shared and aims a copied block's parent at the copy
+    lights = [ed.call(cmd='place', **{'class': 'light'}, pos=p, ground=False)['id'] for p in ([-60, 60, f + 90], [60, 60, f + 90])]
+    ed.key('Escape', frames=4)
+    ed.call(cmd='set', ids=lights, kv={'targetname': 'room_light'})
+    ed.call(cmd='mech', op='link', **{'from': button}, event='OnPressed', to=lights[0], input='Toggle')
+    ed.call(cmd='io', op='set', ent=button, kv={'parentname': dname})
+    print('button links', links(button), 'parent', head(button)['k'].get('parentname'))
+    before_l = set(ents('light'))
+    pick_house()
+    mo0 = owners_of_sel()
+    ctrl('d')
+    ed.settle(10)
+    new_l = [x for x in ents('light') if x not in before_l]
+    mo = owners_of_sel()
+    nb = sorted(mo.get('func_button', set()) - mo0.get('func_button', set()) - {button})
+    nd = sorted(mo.get('func_door_rotating', set()) - mo0.get('func_door_rotating', set()) - {door})
+    copied = [head(x)['k'].get('targetname') for x in new_l]
+    shared = [n for n in copied if n and n != 'room_light']
+    print('copied lights', new_l, copied, 'new button', nb, 'new door', nd)
+    check(len(shared) >= 2 and len(set(shared)) == 1, f'the two lamps sharing a name share one new name in the copy: {copied}')
+    if nb and nd and shared:
+        tg = sorted(x['target'] for x in links(nb[0]))
+        check(shared[0] in tg and 'room_light' not in tg, f'the copied button toggles the copied lamps: {tg}')
+        check(head(nb[0])['k'].get('parentname') == head(nd[0])['k'].get('targetname'),
+              f'the copied button hangs on the copied door: {head(nb[0])["k"].get("parentname")} vs {head(nd[0])["k"].get("targetname")}')
+    else:
+        check(False, f'the copy has a button and a door: {nb} {nd}')
+    undo_to(n_base)
+
+    # 8f. a mirrored house keeps its wall decal on the wall
+    west = next(w for w in walls if w['a'][0] == w['b'][0] == -128)
+    wsolid = west['solids'][0]
+    inner, ix = face_of(wsolid, 0, 1)
+    # away from the spot the double click takes the wall at
+    wd = decal([ix, 60, f + 60], [1, 0, 0], [0, 1, 0], [inner], uv=((8, -24), (8, 24), (40, 24), (40, -24)))
+    c0 = decal_corners(wd)
+    pick_house()
+    i = info()
+    check(wd in i['carried_ids'], f'the decal on the inner west wall goes along: {i["carried_ids"]}')
+    lo, hi = i['bounds']
+    c = round((lo[1] + hi[1]) / 2 * 2) / 2
+    n0 = undo_len()
+    ed.wait_rect('bar:arrange')
+    ed.click('bar:arrange', frames=6)
+    ed.wait_rect('arrange:sel.mirror_y')
+    ed.click('arrange:sel.mirror_y', frames=10)
+    c1 = decal_corners(wd)
+    want = sorted(tuple(round(v, 1) for v in (p[0], 2 * c - p[1], p[2])) for p in c0)
+    sides = [int(s) for s in head(wd)['k'].get('sides', '').split()]
+    wall_sides = {s for b in info()['ids'] for s in side_ids(b)}
+    check(undo_len() == n0 + 1 and all(close(a, b) for a, b in zip(c1, want)), f'mirrored: the decal corners are the mirror of the old ones: {c0} -> {c1}, want {want}')
+    check(sides and set(sides) <= wall_sides, f'mirrored: the decal still lies on a face of the house: {sides}')
+    cam([-40, -620, f + 380], [32, 90])
+    print(ed.shot('8f_mirrored'))
+    undo_to(n_base)
 finally:
     ed.stop()
 if not nmlib.FAILS:

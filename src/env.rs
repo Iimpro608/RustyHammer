@@ -41,6 +41,8 @@ pub struct EnvState {
     pub game: bool,
     /// «Весь мир» of the «Мир» panel: the whole map in view, without the fog that would hide it.
     pub no_fog: bool,
+    /// «Туман» of the light bar switched off: the person's view, not the map.
+    pub fog_off: bool,
     pub day_clear: Color,
     sky_image: Option<Handle<Image>>,
     sky_error: Option<String>,
@@ -57,6 +59,7 @@ impl Default for EnvState {
             sky: false,
             game: false,
             no_fog: false,
+            fog_off: false,
             day_clear: Color::srgb(0.47, 0.52, 0.57),
             sky_image: None,
             sky_error: None,
@@ -90,6 +93,7 @@ struct View {
     /// Средне and below: moon shadows end at 3500 in two cascades, a quarter of the frame cheaper in the forest.
     moon_short: bool,
     no_fog: bool,
+    fog_off: bool,
 }
 
 pub fn main_layers() -> RenderLayers {
@@ -158,14 +162,20 @@ pub fn set_choice(world: &mut World, night: Option<bool>, sky: Option<bool>) -> 
     Ok(world.resource::<EnvState>().info.clone())
 }
 
-/// The flat view's moon, fog and sky on; the game-light views show them anyway.
+/// The map's weather in view: the fast game light from the flat view; the game-light views show it anyway.
 pub fn show_weather(world: &mut World) {
-    let mut st = world.resource_mut::<EnvState>();
-    if !st.game && !(st.night && st.sky) {
-        st.night = true;
-        st.sky = true;
-        drop(st);
-        sync(world);
+    if !world.resource::<EnvState>().game {
+        game_view(world);
+    }
+}
+
+/// «Как в игре» from the flat view: the fast game light, with the map's moon, lamps, fog and sky. The flat
+/// view's «Ночь» shows the moon alone and on a night lit by lamps is far darker than the game.
+pub fn game_view(world: &mut World) {
+    if let Some(mut l) = world.get_resource_mut::<crate::lit::Lit>() {
+        if l.mode == crate::lit::Mode::Flat && l.want.is_none_or(|m| m == crate::lit::Mode::Flat) {
+            l.want = Some(crate::lit::Mode::Fast);
+        }
     }
 }
 
@@ -188,6 +198,7 @@ fn want(world: &mut World) -> View {
         moon_shadow: game && world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow()),
         moon_short: world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.moon_shadow() && l.quality <= 1),
         no_fog: st.no_fog,
+        fog_off: st.fog_off,
     }
 }
 
@@ -199,15 +210,25 @@ pub fn sync(world: &mut World) {
         return;
     }
     let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
+    // the far clip rides in the game light's buffer
+    if world.resource::<EnvState>().applied.is_some_and(|a| a.no_fog != v.no_fog || a.fog_off != v.fog_off) {
+        if let Some(mut l) = world.get_resource_mut::<crate::lit::Lit>() {
+            l.refresh();
+        }
+    }
     if map_changed {
-        // a freshly opened map shows its own weather at once, unless this person edits in even light
+        // a freshly opened map shows its own weather at once, unless this person edits in even light: its
+        // lamps too, so in the game view and not the flat night preview, which has none
         let daylight = world.get_resource::<crate::settings::Settings>().is_some_and(|s| s.daylight);
         let weather = v.map.is_some() && !daylight && world.get_resource::<Editor>().is_some_and(has_weather);
         let mut st = world.resource_mut::<EnvState>();
         st.sky_image = None;
         st.sky_error = None;
-        st.night = weather;
-        st.sky = weather;
+        st.night = false;
+        st.sky = false;
+        if weather {
+            game_view(world);
+        }
         v = want(world);
     }
     world.resource_mut::<EnvState>().game = v.game;
@@ -248,7 +269,7 @@ pub fn sync(world: &mut World) {
             info["ambient"] = json!(p.ambient);
             info["moon_shadow"] = json!(v.moon_shadow);
             clear = Color::srgb(0.05, 0.06, 0.08);
-            if let Some((c, start, end, dens)) = p.fog.filter(|_| !v.no_fog) {
+            if let Some((c, start, end, dens)) = p.fog.filter(|_| !v.no_fog && !v.fog_off) {
                 fog = Some(DistanceFog { color: Color::srgba(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, dens), falloff: FogFalloff::Linear { start, end }, ..default() });
                 clear = Color::srgb(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0);
                 info["fog"] = json!({"color": c, "start": start, "end": end, "max_density": dens, "from": "env_fog_controller"});

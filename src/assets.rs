@@ -88,19 +88,23 @@ impl Lib {
             loose_mats: HashSet::new(),
         };
         let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false };
-        let h = lib.make_mat(&missing, mats);
+        let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
     }
 
-    fn make_mat(&self, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+    fn make_mat(&self, name: &str, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
         let (tex1, textured) = match &m.tex1 {
             TexRef::Path(p) => (self.tex.get(p).cloned().unwrap_or_else(|| self.checker.clone()), true),
             TexRef::Checker => (self.checker.clone(), true),
             TexRef::White => (self.white.clone(), false),
         };
         let tex2 = m.tex2.as_ref().and_then(|p| self.tex.get(p).cloned());
-        let (p, mode) = params(m, textured, tex2.is_some());
+        let (mut p, mode) = params(m, textured, tex2.is_some());
+        // models are lit per vertex in the game, with no lightmap: wf.wgsl reads this mark (xf1a.w)
+        if name == scene::MISSING_MODEL_MAT || name.starts_with("models/") {
+            p.xf1a.w = 1.0;
+        }
         mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), lit: crate::lit::BUFFER, lightmap: crate::lit::ATLAS, mode })
     }
 
@@ -149,7 +153,7 @@ impl Lib {
             self.tex.insert(p, h);
         }
         for (name, m) in &batch.materials {
-            let h = self.make_mat(m, mats);
+            let h = self.make_mat(name, m, mats);
             self.mats.insert(name.clone(), h);
         }
         for (path, entry) in batch.models {

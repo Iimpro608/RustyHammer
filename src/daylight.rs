@@ -18,19 +18,12 @@ pub fn even_now(env: &EnvState, lit: &Lit) -> bool {
     lit.mode == Mode::Flat && lit.want.is_none_or(|m| m == Mode::Flat) && !env.night
 }
 
-/// The view switch on the top bar: even light and the map's own light, the same as the corner switch. A map
-/// without weather of its own has nothing to show as its night: its game look is the lamps and the sky.
+/// The view switch on the top bar: even light and the map's own light (the fast game view), the same as the
+/// corner switch.
 pub fn toggle(world: &mut World) {
     let even = even_now(world.resource::<EnvState>(), world.resource::<Lit>());
-    let weather = world.get_resource::<Editor>().is_some_and(|e| crate::env::has_weather(e));
     if even {
-        if weather {
-            let mut env = world.resource_mut::<EnvState>();
-            env.night = true;
-            env.sky = true;
-        } else {
-            world.resource_mut::<Lit>().want = Some(Mode::Fast);
-        }
+        world.resource_mut::<Lit>().want = Some(Mode::Fast);
     } else {
         let mut lit = world.resource_mut::<Lit>();
         lit.want = (lit.mode != Mode::Flat).then_some(Mode::Flat);
@@ -110,7 +103,7 @@ fn switch(
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
                 let items = [
                     (Icon::GroupLight, "Править при свете", "Карта освещена ровно, всё видно. Только в вашем редакторе: на саму карту и игру не влияет"),
-                    (Icon::Night, "Как в игре", "Ночь, туман и небо самой карты — так её увидит игрок"),
+                    (Icon::Night, "Как в игре", "Свет самой карты — луна, фонари, туман и небо: так её увидит игрок"),
                 ];
                 let r = ui.scope(|ui| theme::segmented(ui, set, &items, if even { 0 } else { 1 }));
                 theme::mark(ui.ctx(), "daylight:switch", r.response.rect);
@@ -131,9 +124,9 @@ fn switch(
             if want_even {
                 lit.want = (lit.mode != Mode::Flat).then_some(Mode::Flat);
                 env.night = false;
-            } else {
-                env.night = true;
-                env.sky = true;
+            } else if lit.mode == Mode::Flat {
+                // the game's light with its lamps; the flat «Ночь» has only the moon
+                lit.want = Some(Mode::Fast);
             }
         }
         settings.daylight = want_even;

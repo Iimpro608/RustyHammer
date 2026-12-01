@@ -250,6 +250,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     }
     let sky = 0.5 + 0.5 * n.y;
     let flag = lights.ambient_color.a;
+    // depth along the view: Source fogs and cuts the far view by it, not by the distance to the eye
+    let depth = -dot(vec4<f32>(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
+    if (flag < -0.5 && flag > -1.5) {
+        // env_fog_controller farz: the game draws nothing of the map past it (lit.rs header 29, 0 = off)
+        let farz = rd(29u);
+        if (farz > 0.0 && depth > farz) {
+            discard;
+        }
+    }
     var light = vec3<f32>(0.38 + 0.14 * sky + 0.62 * max(dot(n, normalize(SUN)), 0.0));
     var out = vec4<f32>(c.rgb * light, c.a);
     if (flag < -0.5 && flag > -1.5) {
@@ -289,6 +298,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         if (mode > 0.5 && mode < 1.5 && baked && p.flags.w < 0.5 && tag == 0u) {
             rgb = c.rgb * ldr_lightmap(light * expo);
         }
+        // the fast light on blocks and ground is what their lightmap will hold after a build: the same byte
+        // and toe, or a dark night comes out two to three times darker than the game shows it
+        if (!baked && p.xf1a.w < 0.5) {
+            rgb = c.rgb * ldr_lightmap(light * expo);
+        }
         if (lights.ambient_color.g > 0.5) {
             // light level overlay: the light that falls on the surface, albedo left out
             rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
@@ -319,7 +333,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     // flags.w: 2 unlit and $nofog, -1 lit and $nofog
     let nofog = p.flags.w > 1.5 || p.flags.w < -0.5;
     if (fog.mode == 1u && !nofog) {
-        out = bevy_pbr::fog::linear_fog(fog, out, distance(in.world_position.xyz, view.world_position), vec3<f32>(0.0));
+        // Source's range fog: linear in depth from start to end, capped at the max density (alpha), not scaled by it
+        let f = clamp(min(fog.base_color.a, (depth - fog.be.x) / max(fog.be.y - fog.be.x, 1.0)), 0.0, 1.0);
+        // additive sprites and clouds fade out in the fog instead of turning its colour
+        let to = select(fog.base_color.rgb, vec3<f32>(0.0), p.flags.x < -1.5);
+        out = vec4<f32>(mix(out.rgb, to, f), out.a);
     }
 #endif
     if (p.flags.x < -1.5) {

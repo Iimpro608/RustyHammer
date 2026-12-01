@@ -235,7 +235,7 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
         return res;
     }
     // an edit of the weather is seen at once, even where the flat view had it switched off
-    if matches!(r.op.as_str(), "set" | "moon" | "add" | "preset" | "sky_fog" | "sky") {
+    if matches!(r.op.as_str(), "set" | "moon" | "add" | "preset" | "fog_preset" | "sky_fog" | "sky") {
         crate::env::show_weather(world);
     }
     match r.op.as_str() {
@@ -296,6 +296,14 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
             }
             crate::env::sync(world);
             info(world)
+        }
+        "fog_preset" => {
+            // only the fog of a weather preset: «Добавить туман» of the light bar
+            let code = r.preset.as_deref().ok_or("preset")?;
+            let p = PRESETS.iter().find(|p| p.code == code).ok_or_else(|| format!("{code}: нет такой погоды"))?;
+            let state = fog_state(world.resource::<Editor>(), p)?;
+            let states = alloc_new(world, vec![state]);
+            apply(world, "Мир: туман", states, None)
         }
         "overview" => overview(world, r.on),
         "sky_fog" => {
@@ -365,6 +373,33 @@ pub fn weather_now(ed: &Editor) -> Option<&'static str> {
         .map(|p| p.code)
 }
 
+fn fog_keys(p: &Preset, e: &mut Ent) {
+    let c = format!("{} {} {}", p.fog[0], p.fog[1], p.fog[2]);
+    e.set("fogenable", "1");
+    e.set("fogcolor", c.clone());
+    e.set("fogcolor2", c);
+    e.set("fogstart", fmt_num(p.fog_start));
+    e.set("fogend", fmt_num(p.fog_end));
+    e.set("fogmaxdensity", fmt_num(p.fog_density));
+    // the world is cut off a little past the solid fog, so nothing pops in front of it
+    e.set("farz", fmt_num(((p.fog_end * 1.23) / 100.0).round() * 100.0));
+}
+
+/// The map's fog with a preset's values, made if the map has none (id 0 for «new»).
+fn fog_state(ed: &Editor, p: &Preset) -> Result<(u64, Option<Ent>), String> {
+    Ok(match find(ed, "env_fog_controller") {
+        Some((id, mut e)) => {
+            fog_keys(p, &mut e);
+            (id, Some(e))
+        }
+        None => {
+            let mut e = fresh(ed, "fog")?;
+            fog_keys(p, &mut e);
+            (0, Some(e))
+        }
+    })
+}
+
 fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, String> {
     let classes = ["light_environment", "env_fog_controller", "env_sun", "shadow_control"];
     if code == FROM_FILE {
@@ -397,28 +432,15 @@ fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, Str
         e.set("overlaycolor", p.glow);
     });
     take("shadow_control", &|e| e.set("color", p.shadow));
-    let fog = |e: &mut Ent| {
-        let c = format!("{} {} {}", p.fog[0], p.fog[1], p.fog[2]);
-        e.set("fogenable", "1");
-        e.set("fogcolor", c.clone());
-        e.set("fogcolor2", c);
-        e.set("fogstart", fmt_num(p.fog_start));
-        e.set("fogend", fmt_num(p.fog_end));
-        e.set("fogmaxdensity", fmt_num(p.fog_density));
-        // the world is cut off a little past the solid fog, so nothing pops in front of it
-        e.set("farz", fmt_num(((p.fog_end * 1.23) / 100.0).round() * 100.0));
-    };
-    match find(ed, "env_fog_controller") {
-        Some((id, mut e)) => {
-            fog(&mut e);
-            out.push((id, Some(e)));
-        }
-        None => {
-            let mut e = fresh(ed, "fog")?;
-            fog(&mut e);
-            out.push((0, Some(e)));
-        }
+    // a map without its own moon or sun gets one: the weather is mostly its light
+    if find(ed, "light_environment").is_none() {
+        let mut e = fresh(ed, "moon")?;
+        e.set("pitch", fmt_num(-p.height));
+        e.set("_light", p.moon);
+        e.set("_ambient", p.ambient);
+        out.push((0, Some(e)));
     }
+    out.push(fog_state(ed, p)?);
     // a map without the disc gets one, so the sun or the moon of the weather stands in the sky
     if find(ed, "env_sun").is_none() && find(ed, "light_environment").is_some() {
         let mut e = fresh(ed, "disc")?;

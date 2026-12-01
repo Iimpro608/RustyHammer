@@ -3,7 +3,6 @@ and a fence; «Статистика карты» → «Мои правки» lis
 and sides (already inside the brush and side counts), and clicking that line selects those brushes.
 usage: h_stats.py [scale]"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'

@@ -294,9 +294,16 @@ try:
         time.sleep(0.5)
     settle(30)
     e.call(cmd='ui', help=False)
-    # the map opens as the game shows it: its own night with the lamps, not the flat moonlight
+    # the map opens in the flat view's night preview, cheap to draw; the game light is offered once in the corner
     wait_light()
     out['opened'] = light().get('mode')
+    out['opened_night'] = (e.call(cmd='status').get('env') or {}).get('night')
+    out['offer'] = rect('daylight:offer_yes') is not None
+    if out['offer']:
+        click('daylight:offer_yes')
+        wait_light()
+        out['offer_to'] = light().get('mode')
+        out['offer_after'] = rect('daylight:offer_yes') is not None
     if BUILT:
         e.call(cmd='compile', op='start', mode='draft')
         t0 = time.time()
@@ -369,7 +376,9 @@ try:
     print('lum: ' + ' | '.join(f'{n}: lit {lum(s["wall_lit"])} dark {lum(s["wall_dark"])} drum {lum(s["drum_lit"])}/{lum(s["drum_dark"])}' for n, s in out['states'].items()))
     if not PROBE:
         S = out['states']
-        check(out.get('opened') == 'Как в игре (быстро)', f'the night map opens in the game light: {out.get("opened")}')
+        check(out.get('opened') == 'Ровный свет' and out.get('opened_night'), f'the night map opens in the flat view\'s night: {out.get("opened")} night {out.get("opened_night")}')
+        check(out.get('offer') and out.get('offer_to') == 'Как в игре (быстро)' and not out.get('offer_after'),
+              f'the corner offers the game light once, «Показать» turns it on: {out.get("offer")} -> {out.get("offer_to")}, offer after {out.get("offer_after")}')
         g = S.get('corner_game', {})
         check(g.get('light', {}).get('mode') == 'Как в игре (быстро)', f'«Как в игре» in the corner is the fast game light: {g.get("light", {}).get("mode")}')
         for n in ('corner_game', 'fast_q0', 'fast_q1', 'fast_q3', 'baked'):

@@ -391,8 +391,9 @@ fn tonemap(world: &mut World) {
     let rate = if l.brighter { dt * 4.0 } else { dt };
     let (cur, aim) = (l.exposure.max(1e-3).log2(), l.exposure_aim.max(1e-3).log2());
     let step = (aim - cur).clamp(-rate, rate);
+    // every frame's step counts: at a few hundred frames a second one is well under a thousandth
     let next = 2f32.powf(cur + step);
-    if (next - l.exposure).abs() > 0.005 {
+    if next != l.exposure {
         l.exposure = next;
     }
 }
@@ -1789,6 +1790,11 @@ impl Lit {
     /// How many times brighter than the game the view is drawn now (1 in the game's own exposure).
     pub fn lift(&self) -> f32 {
         if self.brighter { self.exposure.max(1.0) } else { 1.0 }
+    }
+
+    /// The game light's exposure is still fading toward its aim: it moves only while frames are drawn.
+    pub fn adapting(&self) -> bool {
+        self.mode != Mode::Flat && (self.exposure_aim - self.exposure).abs() > 0.005
     }
 
     pub fn busy(&self) -> bool {

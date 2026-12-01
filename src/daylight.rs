@@ -80,9 +80,14 @@ fn switch(
     let view = egui::Rect::from_min_max((view.min.to_vec2() / zoom).to_pos2(), (view.max.to_vec2() / zoom).to_pos2());
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     let even = even_now(&env, &lit);
-    let hint = !settings.daylight_hint_seen && !even && dark(&ed);
+    let game = lit.mode != Mode::Flat || lit.want.is_some_and(|m| m != Mode::Flat);
+    // the flat view's night preview, the way a map with weather opens: the game light is offered once
+    let offer = !settings.game_view_hint_seen && !even && !game;
+    let hint = !settings.daylight_hint_seen && game && dark(&ed);
     let mut pick = None;
     let mut read = false;
+    let mut show_game = false;
+    let mut offer_read = false;
     // the bottom corner: the top of the view holds the notices about the map
     let id = egui::Id::new("daylight");
     let mut bottom = view.bottom() - 10.0;
@@ -118,24 +123,42 @@ fn switch(
                     theme::mark(ui.ctx(), "daylight:hint_ok", b.rect);
                     read = b.clicked();
                 }
+                if offer {
+                    ui.add_space(4.0);
+                    ui.set_max_width(r.response.rect.width().max(260.0));
+                    ui.label("У карты своя погода — показать как в игре? С фонарями и тенями, но на большой карте медленнее.");
+                    ui.horizontal(|ui| {
+                        let yes = ui.button("Показать");
+                        theme::mark(ui.ctx(), "daylight:offer_yes", yes.rect);
+                        let no = ui.button("Не надо");
+                        theme::mark(ui.ctx(), "daylight:offer_no", no.rect);
+                        show_game = yes.clicked();
+                        offer_read = show_game || no.clicked();
+                    });
+                }
             });
         });
     if let Some(k) = pick {
         let want_even = k == 0;
-        if want_even != even {
-            if want_even {
-                lit.want = (lit.mode != Mode::Flat).then_some(Mode::Flat);
-                env.night = false;
-            } else if lit.mode == Mode::Flat {
-                // the game's light with its lamps; the flat «Ночь» has only the moon
-                lit.want = Some(Mode::Fast);
-            }
+        if want_even && !even {
+            lit.want = (lit.mode != Mode::Flat).then_some(Mode::Flat);
+            env.night = false;
+        } else if !want_even && !game {
+            // the game's light with its lamps; the flat night preview has only the moon
+            show_game = true;
         }
         settings.daylight = want_even;
         read = true;
     }
+    if show_game {
+        lit.want = Some(Mode::Fast);
+        offer_read = true;
+    }
     if read && !settings.daylight_hint_seen {
         settings.daylight_hint_seen = true;
+    }
+    if offer_read && !settings.game_view_hint_seen {
+        settings.game_view_hint_seen = true;
     }
     Ok(())
 }

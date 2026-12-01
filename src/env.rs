@@ -211,25 +211,23 @@ pub fn sync(world: &mut World) {
     }
     let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
     if map_changed {
-        // a freshly opened map shows its own weather at once, unless this person edits in even light: its
-        // lamps too, so in the game view and not the flat night preview, which has none
+        // a freshly opened map shows its own weather at once, unless this person edits in even light: in the
+        // flat view's night preview, which costs next to nothing; the game light with its lamps is one click away
+        // (the corner switch offers it once), on a big map it can halve the frame rate
         let daylight = world.get_resource::<crate::settings::Settings>().is_some_and(|s| s.daylight);
         let weather = v.map.is_some() && !daylight && world.get_resource::<Editor>().is_some_and(has_weather);
         let mut st = world.resource_mut::<EnvState>();
         st.sky_image = None;
         st.sky_error = None;
-        st.night = false;
-        st.sky = false;
+        st.night = weather;
+        st.sky = weather;
         // the view's own switches belong to the map they were set on
         st.fog_off = false;
         if let Some(mut l) = world.get_resource_mut::<crate::lit::Lit>() {
             l.set_brighter(false);
             // a pending choice (the light bar, WF_LIGHT_MODE) stands; a view left over from the last map does not
-            if l.want.is_none() {
-                let to = if weather { crate::lit::Mode::Fast } else { crate::lit::Mode::Flat };
-                if v.map.is_some() && l.mode != to {
-                    l.want = Some(to);
-                }
+            if l.want.is_none() && v.map.is_some() && l.mode != crate::lit::Mode::Flat {
+                l.want = Some(crate::lit::Mode::Flat);
             }
         }
         v = want(world);

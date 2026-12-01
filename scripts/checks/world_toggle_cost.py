@@ -2,7 +2,7 @@
 
 usage: world_toggle_cost.py [--limit <ms>]
 
-The map opens in «Как в игре (быстро)»; each switch is clicked several times. Read off the editor's log: how long
+The map is switched to «Как в игре (быстро)» on the bar; each switch is clicked several times. Read off the editor's log: how long
 each rebuild of the light buffer took; off the frame counter: the slowest frame around the clicks. --limit asserts
 the slowest frame around a click under that many ms and that no click rebuilds the buffer."""
 import json, os, re, sys, time
@@ -56,6 +56,15 @@ try:
     if not rect('light:mode'):
         click('group:light')
     s = e.call(cmd='status').get('light') or {}
+    if s.get('mode') != 'Как в игре (быстро)':
+        # the map opens in the flat view: the middle of the three modes on the bar
+        q = rect('light:mode')
+        e.call(cmd='input', steps=[{'move': [q[0] + (q[2] - q[0]) * 0.5, (q[1] + q[3]) / 2]}, {'wait': 2}, {'click': 'left'}])
+        settle(4)
+        t0 = time.time()
+        while time.time() - t0 < 300 and (busy() or (e.call(cmd='status').get('light') or {}).get('mode') != 'Как в игре (быстро)'):
+            time.sleep(0.5)
+        s = e.call(cmd='status').get('light') or {}
     places = {p['name']: p for p in json.load(open('C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build/shots.json', encoding='utf-8'))}
     p = places['hamlet_street']
     e.call(cmd='camera', pos=p['position'], ang=p['angles'][:2])

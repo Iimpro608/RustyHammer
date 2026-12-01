@@ -3203,11 +3203,7 @@ fn ui_system(
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
-            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| {
-                // marks of the card are not clipped: what lies inside this rect is what a hand can reach
-                theme::mark(ui.ctx(), "build:view", ui.clip_rect());
-                build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
-            });
+            prop::scroll(ui, "build", "build:view", |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
             if std::mem::take(&mut build_ui.want_ladder) {
                 actions.tool_req = Some(ToolReq::Ladder);
             }
@@ -3215,7 +3211,7 @@ fn ui_system(
         }
         if u.tool == Tool::Faces {
             if let Some(lib) = lib.as_deref() {
-                egui::ScrollArea::vertical().id_salt("faces").auto_shrink([false, false]).show(ui, |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
+                prop::scroll(ui, "faces", "faces:view", |ui| crate::faces::card(ui, &u.icons, &mut actions, &face_view, &mut face_ui, &lib.vfs));
             }
             return;
         }
@@ -3876,8 +3872,9 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
     prop::section(ui, "Форма");
     prop::row(ui, "Вид", "", |ui| {
         let cells: Vec<prop::Cell> = crate::reshape::SHAPES.iter().map(|(code, label)| prop::Cell::new(*label, format!("block:shape:{code}"))).collect();
+        // every shape in sight, never folded into a list: a lesson points at «Клин» by name
         let cur = crate::reshape::SHAPES.iter().position(|(code, _)| *code == u.block_shape);
-        if let Some(k) = prop::choice(ui, "block_shape", &cells, cur) {
+        if let Some(k) = prop::grid(ui, "block_shape", &cells, &|i| cur == Some(i)) {
             u.block_shape = crate::reshape::SHAPES[k].0;
         }
     });

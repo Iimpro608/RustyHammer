@@ -49,6 +49,35 @@ class Bsp:
     def leaves_n(self):
         return self.count(10, 32)
 
+    def static_fades(self):
+        """[(model, fade min, fade max)] of every static prop in the game lump 'sprp'."""
+        gl = self.lump(35)
+        n = struct.unpack_from('<i', gl, 0)[0]
+        for k in range(n):
+            gid, _, _, ofs, ln = struct.unpack_from('<iHHii', gl, 4 + k * 16)
+            if gid != 0x73707270:
+                continue
+            sp = self.b[ofs:ofs + ln]
+            names_n = struct.unpack_from('<i', sp, 0)[0]
+            names = [sp[4 + i * 128:4 + i * 128 + 128].split(b'\0')[0].decode('latin1').lower() for i in range(names_n)]
+            o = 4 + names_n * 128
+            leaves = struct.unpack_from('<i', sp, o)[0]
+            o += 4 + leaves * 2
+            cnt = struct.unpack_from('<i', sp, o)[0]
+            o += 4
+            size = (len(sp) - o) // cnt if cnt else 0
+            out = []
+            for i in range(cnt):
+                e = o + i * size
+                ptype = struct.unpack_from('<H', sp, e + 24)[0]
+                fmin, fmax = struct.unpack_from('<2f', sp, e + 36)
+                out.append((names[ptype] if ptype < len(names) else '?', fmin, fmax))
+            return out
+        return []
+
+    def areas_n(self):
+        return self.count(20, 8)
+
     def portals_vis(self):
         """(clusters, sum over clusters of clusters it can see) from the visibility lump."""
         v = self.lump(4)

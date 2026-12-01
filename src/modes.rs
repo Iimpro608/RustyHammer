@@ -398,6 +398,8 @@ pub fn follow(world: &mut World, ents: &[u64], brushes: &[u64]) {
     }
     let m = home_of(&kinds);
     crate::ui::modebar::switch(world, m, true, false);
+    // what was selected before and does not fit goes now, before the new selection is set
+    crate::ui::modebar::trim_now(world);
     crate::ui::modebar::say(world, format!("Режим: {}", m.def().label), None);
 }
 

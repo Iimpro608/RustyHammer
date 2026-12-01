@@ -1884,6 +1884,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     reach -= 1;
                     ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
                 }
+                // a work mode takes only its own kind out of the touching blocks: a door beside a wall stays out
+                ids.retain(|b| crate::modes::brush_ok(world, *b));
                 select(world, ids, r.add, Some(id), Some(reach));
             } else {
                 select(world, vec![id], r.add, Some(id), None);

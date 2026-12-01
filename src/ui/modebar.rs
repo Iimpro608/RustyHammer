@@ -228,6 +228,19 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
     crate::wlog!("режим: {} ({})", m.def().label, tip.unwrap_or_default());
 }
 
+/// The selection keeps only what the current mode picks, at once rather than through the action queue
+/// (a group stays whole while one of its things fits).
+pub fn trim_now(world: &mut World) {
+    let sel: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+    let fits: Vec<u64> = sel.iter().copied().filter(|id| modes::ent_ok(world, *id)).collect();
+    let keep: std::collections::HashSet<u64> = world.get_resource::<crate::tools::Groups>().map_or_else(|| fits.clone(), |g| g.expand(&fits)).into_iter().collect();
+    world.resource_mut::<Selection>().ids.retain(|id| keep.contains(id));
+    let bad_brush = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.ids.iter().any(|id| !modes::brush_ok(world, *id)));
+    if bad_brush {
+        let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+}
+
 /// A short note by the cursor about what the mode did or did not pick; `go` makes the mode's name a
 /// button that switches to it.
 pub struct Note {
@@ -235,9 +248,14 @@ pub struct Note {
     pub go: Option<Mode>,
     at: Option<egui::Pos2>,
     since: std::time::Instant,
+    /// Since when the pointer rests on the button.
+    rest: Option<std::time::Instant>,
 }
 
 const NOTE_FOR: f32 = 6.0;
+/// The button takes a press only after the pointer has rested on it this long: a click meant for the view
+/// that lands on a note that just appeared there goes through to the view.
+const REST_S: f32 = 0.25;
 
 pub fn say(world: &mut World, text: String, go: Option<Mode>) {
     if let Some(mut u) = world.get_resource_mut::<UiState>() {
@@ -247,7 +265,7 @@ pub fn say(world: &mut World, text: String, go: Option<Mode>) {
 
 /// [`say`] from the interface, which holds `UiState` itself.
 pub fn say_ui(u: &mut UiState, text: String, go: Option<Mode>) {
-    u.mode_note = Some(Note { text, go, at: None, since: std::time::Instant::now() });
+    u.mode_note = Some(Note { text, go, at: None, since: std::time::Instant::now(), rest: None });
 }
 
 /// The note, where the pointer was when it was said, kept inside the view; it stays while the pointer is on it.
@@ -256,9 +274,13 @@ pub fn note(ctx: &egui::Context, u: &mut UiState, view: egui::Rect) {
     let pointer = ctx.pointer_latest_pos();
     let at = *n.at.get_or_insert_with(|| pointer.filter(|p| view.contains(*p)).unwrap_or(view.center()) + egui::vec2(16.0, -16.0));
     let over = egui::Id::new("mode_note");
-    if ctx.memory(|m| m.area_rect(over.with("go"))).is_some_and(|r| pointer.is_some_and(|p| r.expand(6.0).contains(p))) {
+    if ctx.memory(|m| m.area_rect(over.with("go"))).is_some_and(|r| pointer.is_some_and(|p| r.contains(p))) {
         n.since = std::time::Instant::now();
+        n.rest.get_or_insert(n.since);
+    } else {
+        n.rest = None;
     }
+    let armed = n.rest.is_some_and(|t| t.elapsed().as_secs_f32() >= REST_S);
     let age = n.since.elapsed().as_secs_f32();
     if age > NOTE_FOR {
         u.mode_note = None;
@@ -272,7 +294,7 @@ pub fn note(ctx: &egui::Context, u: &mut UiState, view: egui::Rect) {
     // above the pointer, clear of the hover label that egui puts below it
     let at = egui::pos2(at.x.min(view.right() - max_w - 8.0).max(view.left() + 8.0), at.y.min(view.bottom() - 40.0).max(view.top() + 120.0));
     // the text lets clicks through to the view under it: the note sits where the next click may well go;
-    // only its button takes the pointer
+    // only its button takes the pointer, and only once the pointer rests on it
     let r = egui::Area::new(over).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_max_width(max_w);
@@ -281,7 +303,7 @@ pub fn note(ctx: &egui::Context, u: &mut UiState, view: egui::Rect) {
     });
     let mut rect = r.response.rect;
     if let Some(m) = go {
-        let b = egui::Area::new(over.with("go")).order(egui::Order::Foreground).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(rect.left_top() - egui::vec2(0.0, 3.0)).show(ctx, |ui| {
+        let b = egui::Area::new(over.with("go")).order(egui::Order::Foreground).interactable(armed).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(rect.left_top() - egui::vec2(0.0, 3.0)).show(ctx, |ui| {
             ui.add(egui::Button::new(format!("Перейти в «{}» ({})", m.def().label, m.key_text())).wrap_mode(egui::TextWrapMode::Extend))
         });
         theme::mark(ctx, "modenote:go", b.inner.rect);

@@ -2496,7 +2496,8 @@ fn ui_system(
             // fold or unfold it
             let reserve = other_w.map_or(0.0, |w| (w - menus_w).max(0.0));
             // the work mode switch loses its name before anything would overlap once all else is folded
-            let least = if simple { 0.0 } else { more_w } + fold_w + 14.0;
+            // (the saved dot and the gaps around the switch come on top of what is folded)
+            let least = if simple { 0.0 } else { more_w } + fold_w + 14.0 + 40.0;
             let room = ui.available_width() - reserve - seg_w - 10.0 - 14.0 - help_w - 8.0;
             let compact = room - modebar::switcher_width(ui, view.mode, false) < least;
             let mode_w = seg_w + modebar::switcher_width(ui, view.mode, compact);

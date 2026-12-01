@@ -88,7 +88,8 @@ if e.check(tz is not None, f'the selected model shows its arrows ({tips})'):
 # a menu item: «Копия рядом» in the model's own menu
 e.call(cmd='undo')
 e.settle(6)
-e.call(cmd='select', ids=[M])
+# with nothing selected there are no arrows over the model to catch the right click
+e.call(cmd='select', ids=[], clear=True)
 e.settle(4)
 n0 = len(e.call(cmd='list', expr=f'class=prop_static & model~{barrel.rsplit("/", 1)[-1]}', limit=5000)['entities'])
 o = e.ent(M)['origin']

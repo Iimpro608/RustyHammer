@@ -796,6 +796,10 @@ pub struct Used {
     pub name: String,
     /// Things on the map that use it.
     pub things: usize,
+    /// What the map names that is read from it (models/…mdl, materials/…vmt, sound/…): while the map still names
+    /// any of these, the pack stays in the note, even when a newer copy of it lost those files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -820,12 +824,16 @@ pub fn write_sidecar(map: &Path, used: &[Used]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let s = Sidecar { about: "Наборы Rusty Hammer, из которых карта берёт модели и материалы. Без них карта откроется, но этих вещей не будет видно.".into(), packs: used.to_vec() };
-    let t = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())? + "\n";
+    let t = sidecar_text(used)?;
     if std::fs::read_to_string(&p).ok().as_deref() == Some(t.as_str()) {
         return Ok(());
     }
-    std::fs::write(&p, t).map_err(|e| format!("{}: {e}", p.display()))
+    crate::doc::write_atomic(&p, &t, None).map(|_| ())
+}
+
+pub fn sidecar_text(used: &[Used]) -> Result<String, String> {
+    let s = Sidecar { about: "Наборы Rusty Hammer, из которых карта берёт модели и материалы. Без них карта откроется, но этих вещей не будет видно.".into(), packs: used.to_vec() };
+    Ok(serde_json::to_string_pretty(&s).map_err(|e| e.to_string())? + "\n")
 }
 
 pub fn read_sidecar(map: &Path) -> Vec<Used> {

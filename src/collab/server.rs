@@ -91,8 +91,10 @@ impl Handle {
 }
 
 enum Ev {
-    New(u32, TcpStream, IpAddr, Arc<AtomicBool>),
+    New(u32, TcpStream, IpAddr, Arc<AtomicBool>, String),
     Msg(u32, ToServer),
+    /// A hello whose room-code proof its reader already checked.
+    Hello(u32, ToServer, bool),
     Gone(u32, String),
     Stop,
 }
@@ -103,7 +105,6 @@ struct Conn {
     stream: TcpStream,
     ip: IpAddr,
     authed: Arc<AtomicBool>,
-    nonce: String,
     since: Instant,
     seen: Instant,
     peer: Option<Peer>,
@@ -164,6 +165,12 @@ struct Core {
     known: HashSet<u64>,
     /// Per session, how far the stream of changes to its last connection went.
     reached: HashMap<String, u64>,
+    /// Every id written inside a brush (its own and its sides') → that brush.
+    inner: HashMap<u64, u64>,
+    /// Brush entity → its brushes, for holding a built part as one; made again when the brushes change.
+    owners: std::cell::RefCell<(u64, HashMap<u64, Vec<u64>>)>,
+    /// Map name (lower case) → the change that last gave it to something, and whose session that was.
+    name_at: HashMap<String, (u64, String)>,
     wrong: HashMap<IpAddr, (u32, Instant)>,
     next_peer: u32,
     last_change: Option<Instant>,
@@ -171,6 +178,20 @@ struct Core {
     disk: Option<crate::doc::Stamp>,
     status: Arc<Mutex<Status>>,
     lock: Option<std::fs::File>,
+}
+
+/// The aside that carries the groups file.
+pub const GROUPS: &str = "groups";
+
+/// The map name (`targetname`, lower case) a state gives its thing, if any.
+fn map_name(st: &NetState) -> Option<String> {
+    let kv = match st {
+        NetState::Ent(Some(e)) => &e.kv,
+        NetState::Head(Some(h)) => &h.kv,
+        NetState::Solid(Some(_), crate::doc::SolidOwner::New { kv, .. }) => kv,
+        _ => return None,
+    };
+    kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("targetname")).map(|(_, v)| v.to_ascii_lowercase()).filter(|v| !v.is_empty())
 }
 
 fn log_line(dir: &Path, s: &str) {
@@ -238,9 +259,10 @@ pub fn start(opts: Options) -> Result<Handle, String> {
     {
         let tx = tx.clone();
         let live = live.clone();
+        let code = opts.code.clone();
         std::thread::Builder::new()
             .name("together-accept".into())
-            .spawn(move || accept_loop(listener, tx, live))
+            .spawn(move || accept_loop(listener, tx, live, code))
             .map_err(|e| e.to_string())?;
     }
     let status = core.status.clone();
@@ -251,7 +273,7 @@ pub fn start(opts: Options) -> Result<Handle, String> {
     Ok(Handle { port, status, stop: tx, thread: Some(thread) })
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<Ev>, live: Arc<AtomicUsize>) {
+fn accept_loop(listener: TcpListener, tx: Sender<Ev>, live: Arc<AtomicUsize>, code: String) {
     let mut next = 1u32;
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -270,25 +292,37 @@ fn accept_loop(listener: TcpListener, tx: Sender<Ev>, live: Arc<AtomicUsize>) {
             live.fetch_sub(1, Ordering::SeqCst);
             continue;
         };
+        let nonce = proto::random_hex(16);
         {
             let tx = tx.clone();
             let authed = authed.clone();
-            let _ = std::thread::Builder::new().name("together-read".into()).spawn(move || read_loop(id, read_half, tx, authed));
+            let (nonce, code) = (nonce.clone(), code.clone());
+            let _ = std::thread::Builder::new().name("together-read".into()).spawn(move || read_loop(id, read_half, tx, authed, nonce, code));
         }
-        if tx.send(Ev::New(id, stream, addr.ip(), authed)).is_err() {
+        if tx.send(Ev::New(id, stream, addr.ip(), authed, nonce)).is_err() {
             return;
         }
     }
 }
 
-fn read_loop(id: u32, stream: TcpStream, tx: Sender<Ev>, authed: Arc<AtomicBool>) {
+/// Reads one connection. The room-code proof costs on purpose; it is checked here, so a stream of wrong
+/// codes slows only its own connection, not the changes of everyone else.
+fn read_loop(id: u32, stream: TcpStream, tx: Sender<Ev>, authed: Arc<AtomicBool>, nonce: String, code: String) {
     let _ = stream.set_read_timeout(Some(QUIET));
     let mut r = std::io::BufReader::with_capacity(64 << 10, stream);
     loop {
         let max = if authed.load(Ordering::SeqCst) { proto::MAX_FRAME_UP } else { proto::MAX_FRAME_HELLO };
         match proto::read_frame::<ToServer>(&mut r, max) {
             Ok(Frame::Msg(m)) => {
-                if tx.send(Ev::Msg(id, m)).is_err() {
+                let ev = match &m {
+                    ToServer::Hello { proof, .. } if !authed.load(Ordering::SeqCst) => {
+                        let want = proto::proof(&nonce, &code);
+                        let same = want.len() == proof.len() && want.bytes().zip(proof.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+                        Ev::Hello(id, m, same)
+                    }
+                    _ => Ev::Msg(id, m),
+                };
+                if tx.send(ev).is_err() {
                     return;
                 }
             }
@@ -346,6 +380,9 @@ impl Core {
         let text = String::from_utf8(bytes).map_err(|_| "В карте есть текст не в кодировке UTF-8: её нельзя открыть для общей правки без потерь".to_string())?;
         let sha = super::sha::hex(text.as_bytes());
         let mut doc = Doc::from_text(map.clone(), text).map_err(|e| format!("Карта повреждена: {e}"))?;
+        if let Ok(g) = std::fs::read_to_string(crate::tools::groups_file(&map)) {
+            doc.set_aside(GROUPS, Some(g));
+        }
         let mut notes = Vec::new();
         let journal_path = dir.join("journal.log");
         let mut state = read_state(&dir).unwrap_or_default();
@@ -407,6 +444,13 @@ impl Core {
         known.extend(doc.points().map(|(id, _)| id));
         known.extend(doc.solids().map(|(id, _)| id));
         known.extend(doc.heads().into_iter().map(|(id, _)| id));
+        let mut inner = HashMap::new();
+        for (sid, _) in doc.solids() {
+            for i in doc.solid(sid).map(crate::doc::text_ids).unwrap_or_default() {
+                inner.insert(i, sid);
+            }
+        }
+        known.extend(inner.keys().copied());
         state.id_floor = state.id_floor.max(doc.id_floor());
         doc.track_net(false);
         let status = Arc::new(Mutex::new(Status { map: map.display().to_string(), code: opts.code.clone(), seq, saved_seq: base_seq, note: notes.clone(), ..Default::default() }));
@@ -427,6 +471,9 @@ impl Core {
             held: HashMap::new(),
             known,
             reached: HashMap::new(),
+            inner,
+            owners: Default::default(),
+            name_at: HashMap::new(),
             wrong: HashMap::new(),
             next_peer: 1,
             last_change: (applied > 0).then(Instant::now),
@@ -456,8 +503,9 @@ impl Core {
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Ev::Stop) => break,
-                Ok(Ev::New(id, stream, ip, authed)) => self.on_new(id, stream, ip, authed),
-                Ok(Ev::Msg(id, m)) => self.on_msg(id, m),
+                Ok(Ev::New(id, stream, ip, authed, nonce)) => self.on_new(id, stream, ip, authed, nonce),
+                Ok(Ev::Msg(id, m)) => self.on_msg(id, m, false),
+                Ok(Ev::Hello(id, m, ok)) => self.on_msg(id, m, ok),
                 Ok(Ev::Gone(id, why)) => self.drop_conn(id, &why, &live),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -547,16 +595,15 @@ impl Core {
         st.saved_seq = self.state.saved.as_ref().map_or(0, |s| s.seq);
     }
 
-    fn on_new(&mut self, id: u32, stream: TcpStream, ip: IpAddr, authed: Arc<AtomicBool>) {
+    fn on_new(&mut self, id: u32, stream: TcpStream, ip: IpAddr, authed: Arc<AtomicBool>, nonce: String) {
         let (tx, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
         if let Ok(w) = stream.try_clone() {
             let q = queued.clone();
             let _ = std::thread::Builder::new().name("together-write".into()).spawn(move || write_loop(w, rx, q));
         }
-        let nonce = proto::random_hex(16);
         let now = Instant::now();
-        self.conns.insert(id, Conn { tx, queued, stream, ip, authed, nonce: nonce.clone(), since: now, seen: now, peer: None, session: None, looks: (now, 0) });
+        self.conns.insert(id, Conn { tx, queued, stream, ip, authed, since: now, seen: now, peer: None, session: None, looks: (now, 0) });
         let name = self.map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         self.send(id, &ToClient::Challenge { proto: proto::PROTO, build: proto::build(), nonce, map: name });
     }
@@ -605,12 +652,13 @@ impl Core {
         }
     }
 
-    fn on_msg(&mut self, id: u32, m: ToServer) {
+    /// `code_ok`: for a hello, whether its reader found the room code right.
+    fn on_msg(&mut self, id: u32, m: ToServer, code_ok: bool) {
         let Some(c) = self.conns.get_mut(&id) else { return };
         c.seen = Instant::now();
         let peer = c.peer.clone();
         match (m, peer) {
-            (ToServer::Hello { proto: p, build, name, proof, session, resume }, None) => self.on_hello(id, p, build, name, proof, session, resume),
+            (ToServer::Hello { proto: p, build, name, session, resume, .. }, None) => self.on_hello(id, p, build, name, code_ok, session, resume),
             (ToServer::Ping, _) => {}
             (ToServer::Bye, _) => {
                 if let Some(c) = self.conns.get(&id) {
@@ -619,7 +667,7 @@ impl Core {
             }
             (_, None) => self.refuse(id, "hello", "Сначала нужно представиться"),
             (ToServer::Hello { .. }, Some(_)) => {}
-            (ToServer::Op { op, items }, Some(p)) => self.on_op(id, p, op, items),
+            (ToServer::Op { op, items, base }, Some(p)) => self.on_op(id, p, op, items, base),
             (ToServer::Hold { ids }, Some(p)) => self.on_hold(id, p, ids),
             (ToServer::Look { pos, ang }, Some(p)) => {
                 let c = self.conns.get_mut(&id).unwrap();
@@ -650,7 +698,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_hello(&mut self, id: u32, p: u32, build: String, name: String, proof: String, session: String, resume: Option<proto::Resume>) {
+    fn on_hello(&mut self, id: u32, p: u32, build: String, name: String, code_ok: bool, session: String, resume: Option<proto::Resume>) {
         let ip = self.conns[&id].ip;
         if p != proto::PROTO {
             let text = format!(
@@ -666,9 +714,7 @@ impl Core {
                 return self.refuse(id, "wait", "Слишком много попыток с неверным кодом. Подождите минуту и проверьте код у хозяина.");
             }
         }
-        let want = proto::proof(&self.conns[&id].nonce, &self.opts.code);
-        let same = want.len() == proof.len() && want.bytes().zip(proof.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-        if !same {
+        if !code_ok {
             let e = self.wrong.entry(ip).or_insert((0, now));
             if now - e.1 >= Duration::from_secs(60) {
                 *e = (0, now);
@@ -747,7 +793,8 @@ impl Core {
         if snapshot {
             let text = self.doc.render();
             let name = self.map.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            self.send(id, &ToClient::Map { seq: self.seq, name, bytes: text.len() as u64 });
+            let asides = self.doc.aside(GROUPS).map(|g| (GROUPS.to_string(), g.to_string())).into_iter().collect();
+            self.send(id, &ToClient::Map { seq: self.seq, name, bytes: text.len() as u64, asides });
             if let Some(c) = self.conns.get(&id) {
                 c.push(Arc::new(proto::encode(proto::KIND_MAP, text.as_bytes())));
             }
@@ -780,8 +827,37 @@ impl Core {
         Ok([a, b])
     }
 
+    /// A brush of an entity brings the entity and all its brushes; the entity brings its brushes.
+    fn whole(&self, ids: Vec<u64>) -> BTreeSet<u64> {
+        let mut o = self.owners.borrow_mut();
+        if o.0 != self.doc.solids_rev() {
+            let mut m: HashMap<u64, Vec<u64>> = HashMap::new();
+            for (sid, owner) in self.doc.solids() {
+                if let Some(e) = owner.entity() {
+                    if self.doc.solid(sid).is_some() {
+                        m.entry(e).or_default().push(sid);
+                    }
+                }
+            }
+            *o = (self.doc.solids_rev(), m);
+        }
+        let mut out = BTreeSet::new();
+        for i in ids {
+            let e = self.doc.solid_owner(i).and_then(|w| w.entity()).unwrap_or(i);
+            out.insert(i);
+            if let Some(list) = o.1.get(&e) {
+                out.insert(e);
+                out.extend(list.iter().copied());
+            }
+            if out.len() >= proto::MAX_HOLD {
+                break;
+            }
+        }
+        out
+    }
+
     fn on_hold(&mut self, id: u32, p: Peer, ids: Vec<u64>) {
-        let want: BTreeSet<u64> = ids.into_iter().take(proto::MAX_HOLD).collect();
+        let want: BTreeSet<u64> = self.whole(ids.into_iter().take(proto::MAX_HOLD).collect());
         let mut denied = Vec::new();
         let mut got = BTreeSet::new();
         for i in want {
@@ -812,7 +888,7 @@ impl Core {
         }
     }
 
-    fn on_op(&mut self, id: u32, p: Peer, op: u64, items: Vec<Item>) {
+    fn on_op(&mut self, id: u32, p: Peer, op: u64, items: Vec<Item>, base: u64) {
         let session = self.conns[&id].session.clone().unwrap_or_default();
         let max_op = self.state.sessions.get(&session).map_or(0, |s| s.max_op);
         let facts = |doc: &Doc, items: &[Item]| items.iter().map(|i| Fact { key: i.key.clone(), state: doc.net_state(&i.key) }).collect::<Vec<_>>();
@@ -826,7 +902,7 @@ impl Core {
             return self.send(id, &ToClient::Reject { op, why: "old".into(), text: "Это изменение уже было обработано".into(), facts: f });
         }
         let leases = self.state.sessions.get(&session).map(|s| s.leases.clone()).unwrap_or_default();
-        let verdict = self.judge(p.id, &leases, &items);
+        let verdict = self.judge(p.id, &session, base, &leases, &items);
         if let Err((why, text)) = verdict {
             let f = facts(&self.doc, &items);
             if let Some(rec) = self.state.sessions.get_mut(&session) {
@@ -834,6 +910,10 @@ impl Core {
             }
             return self.send(id, &ToClient::Reject { op, why, text, facts: f });
         }
+        let replaced: Vec<(u64, Vec<u64>)> = items.iter().filter_map(|i| match i.key {
+            NetKey::Solid(s) => Some((s, self.doc.solid(s).map(crate::doc::text_ids).unwrap_or_default())),
+            _ => None,
+        }).collect();
         if let Err(e) = apply(&mut self.doc, &items) {
             let f = facts(&self.doc, &items);
             return self.send(id, &ToClient::Reject { op, why: "bad".into(), text: format!("Изменение не применилось: {e}"), facts: f });
@@ -857,6 +937,22 @@ impl Core {
         self.journal_dirty = true;
         if let Some(rec) = self.state.sessions.get_mut(&session) {
             rec.max_op = op;
+        }
+        for (s, old) in replaced {
+            for i in old {
+                if self.inner.get(&i) == Some(&s) {
+                    self.inner.remove(&i);
+                }
+            }
+            for i in self.doc.solid(s).map(crate::doc::text_ids).unwrap_or_default() {
+                self.inner.insert(i, s);
+                self.known.insert(i);
+            }
+        }
+        for it in &entry.items {
+            if let Some(n) = map_name(&it.after).filter(|n| map_name(&it.before).as_ref() != Some(n)) {
+                self.name_at.insert(n, (seq, session.clone()));
+            }
         }
         for it in &entry.items {
             if let Some(i) = it.key.held_id() {
@@ -888,7 +984,7 @@ impl Core {
 
     /// Whether a change may go in: nobody else holds what it touches, the sender saw the current state of
     /// every thing, and new things take ids of the sender's ranges (or ids that existed before).
-    fn judge(&self, peer: u32, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
+    fn judge(&self, peer: u32, session: &str, base: u64, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
         if items.is_empty() || items.len() > proto::MAX_ITEMS {
             return Err(("bad".into(), "Пустое или слишком большое изменение".into()));
         }
@@ -915,11 +1011,65 @@ impl Core {
             }
             valid_state(&it.key, &it.after).map_err(|e| ("bad".to_string(), e))?;
         }
+        self.judge_inner_ids(leases, items)?;
+        // two people naming new things at the same moment both pick the first free name
+        for it in items {
+            let Some(n) = map_name(&it.after).filter(|n| map_name(&it.before).as_ref() != Some(n)) else { continue };
+            let Some((s, by)) = self.name_at.get(&n) else { continue };
+            if *s > base && by != session && self.name_used(&n, items) {
+                let who = self.conns.values().find(|c| c.session.as_deref() == Some(by.as_str())).and_then(|c| c.peer.as_ref().map(|p| p.name.clone())).unwrap_or_else(|| "другой человек".into());
+                return Err(("name".into(), format!("Имя «{n}» только что занял(а) {who} — повторите, имя будет другим")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a thing outside this change carries the map name `n` now.
+    fn name_used(&self, n: &str, items: &[Item]) -> bool {
+        let mine: HashSet<u64> = items.iter().filter_map(|i| i.key.held_id()).collect();
+        let has = |kv: &[(String, String)]| kv.iter().any(|(k, v)| k.eq_ignore_ascii_case("targetname") && v.eq_ignore_ascii_case(n));
+        self.doc.points().any(|(id, e)| !mine.contains(&id) && has(&e.kv)) || self.doc.heads().iter().any(|(id, h)| !mine.contains(id) && has(&h.kv))
+    }
+
+    /// Ids written inside brushes (the brush's own and its sides') stay unique: a new one comes from the
+    /// sender's range, or is one that existed before and is free now (a brush put back by an undo).
+    fn judge_inner_ids(&self, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
+        let mut freed: HashSet<u64> = HashSet::new();
+        for it in items {
+            if let NetKey::Solid(s) = it.key {
+                freed.extend(self.doc.solid(s).map(crate::doc::text_ids).unwrap_or_default());
+            }
+        }
+        let mut used: HashSet<u64> = HashSet::new();
+        for it in items {
+            let (NetKey::Solid(s), NetState::Solid(Some(t), _)) = (&it.key, &it.after) else { continue };
+            let had: HashSet<u64> = self.doc.solid(*s).map(crate::doc::text_ids).unwrap_or_default().into_iter().collect();
+            for i in crate::doc::text_ids(t) {
+                if !used.insert(i) {
+                    return Err(("ids".into(), format!("Номер {i} в изменении дважды")));
+                }
+                if had.contains(&i) {
+                    continue;
+                }
+                if i == 0 || i >= proto::ID_LIMIT {
+                    return Err(("ids".into(), "Слишком большой номер стороны".into()));
+                }
+                if self.inner.get(&i).is_some_and(|o| o != s) && !freed.contains(&i) {
+                    return Err(("ids".into(), format!("Номер {i} уже есть у другого блока")));
+                }
+                if !self.known.contains(&i) && !leases.iter().any(|[a, b]| i >= *a && i < *b) {
+                    return Err(("ids".into(), "Сторона блока с чужим номером".into()));
+                }
+            }
+        }
         Ok(())
     }
 
     fn save_now(&mut self, why: &str) {
+        let t0 = Instant::now();
         let r = self.save();
+        // everyone's changes wait while this runs: the time goes into the log
+        let took = t0.elapsed().as_millis();
         let saved_seq = self.state.saved.as_ref().map_or(0, |s| s.seq);
         let file = self.map.display().to_string();
         let msg = match &r {
@@ -928,11 +1078,11 @@ impl Core {
                     Some(p) => format!("Карту изменили снаружи, поэтому общая версия сохранена рядом: {}", p.display()),
                     None => String::new(),
                 };
-                log_line(&self.dir, &format!("сохранено ({why}): изменение {saved_seq}{}", if text.is_empty() { String::new() } else { format!("; {text}") }));
+                log_line(&self.dir, &format!("сохранено ({why}) за {took} мс: изменение {saved_seq}{}", if text.is_empty() { String::new() } else { format!("; {text}") }));
                 ToClient::Saved { seq: saved_seq, file, digest: digest.clone(), ok: true, text }
             }
             Err(e) => {
-                log_line(&self.dir, &format!("НЕ сохранено ({why}): {e}"));
+                log_line(&self.dir, &format!("НЕ сохранено ({why}, {took} мс): {e}"));
                 ToClient::Saved { seq: saved_seq, file, digest: String::new(), ok: false, text: e.clone() }
             }
         };
@@ -980,6 +1130,11 @@ impl Core {
         }
         write_durable(&self.map, text.as_bytes())?;
         self.disk = crate::doc::stamp(&self.map);
+        if let Some(g) = self.doc.aside(GROUPS) {
+            if let Err(e) = write_durable(&crate::tools::groups_file(&self.map), g.as_bytes()) {
+                log_line(&self.dir, &format!("группы не записаны: {e}"));
+            }
+        }
         self.state.saved = Some(rec);
         self.state.saving = None;
         self.write_state()?;
@@ -1051,6 +1206,12 @@ fn valid_state(key: &NetKey, st: &NetState) -> Result<(), String> {
             }
             Ok(())
         }
+        (NetKey::Aside(k), NetState::Aside(t)) => {
+            if k != GROUPS || t.as_ref().is_some_and(|t| t.len() > 4 << 20 || serde_json::from_str::<serde_json::Value>(t).is_err()) {
+                return Err("список групп составлен с ошибкой".into());
+            }
+            Ok(())
+        }
         (NetKey::World(k), NetState::World(v)) => {
             if k.is_empty() || !plain(k) || v.as_deref().is_some_and(|v| !plain(v)) {
                 return Err("настройка мира составлена с ошибкой".into());
@@ -1079,7 +1240,7 @@ pub fn apply(doc: &mut Doc, items: &[Item]) -> Result<Vec<u64>, String> {
         NetKey::Solid(_) => 0,
         NetKey::Ent(_) => 1,
         NetKey::Head(_) => 2,
-        NetKey::World(_) => 3,
+        NetKey::World(_) | NetKey::Aside(_) => 3,
     });
     let mut done: Vec<&Item> = Vec::new();
     let mut touched = Vec::new();
@@ -1155,8 +1316,16 @@ pub fn run_headless(args: &[String]) -> i32 {
             Ok(_) => {}
         }
     }
+    let status = h.status.clone();
     h.stop();
-    0
+    // the last save is the one that counts: a script waiting on this process learns whether the map is written
+    match status.lock().unwrap().save_error.clone() {
+        Some(e) => {
+            eprintln!("карта при остановке не сохранена: {e}");
+            1
+        }
+        None => 0,
+    }
 }
 
 #[cfg(test)]
@@ -1184,15 +1353,15 @@ mod tests {
         let mut moved = doc.get(5).unwrap().clone();
         moved.set("origin", "9 9 9");
         let ok = vec![Item { key: NetKey::Ent(5), before: cur.clone(), after: NetState::Ent(Some(moved.clone())) }];
-        assert!(core.judge(1, &[], &ok).is_ok());
+        assert!(core.judge(1, "s", 0, &[], &ok).is_ok());
         let stale = vec![Item { key: NetKey::Ent(5), before: NetState::Ent(Some(lamp("0 0 0"))), after: NetState::Ent(Some(moved)) }];
-        assert_eq!(core.judge(1, &[], &stale).unwrap_err().0, "stale");
+        assert_eq!(core.judge(1, "s", 0, &[], &stale).unwrap_err().0, "stale");
         let new_far = vec![Item { key: NetKey::Ent(900), before: NetState::Ent(None), after: NetState::Ent(Some(lamp("0 0 0"))) }];
-        assert_eq!(core.judge(1, &[[10, 20]], &new_far).unwrap_err().0, "ids");
+        assert_eq!(core.judge(1, "s", 0, &[[10, 20]], &new_far).unwrap_err().0, "ids");
         let new_mine = vec![Item { key: NetKey::Ent(12), before: NetState::Ent(None), after: NetState::Ent(Some(lamp("0 0 0"))) }];
-        assert!(core.judge(1, &[[10, 20]], &new_mine).is_ok());
+        assert!(core.judge(1, "s", 0, &[[10, 20]], &new_mine).is_ok());
         let bad_solid = vec![Item { key: NetKey::Solid(13), before: NetState::Solid(None, crate::doc::SolidOwner::World), after: NetState::Solid(Some("solid\n{\n\"id\" \"13\"\n".into()), crate::doc::SolidOwner::World) }];
-        assert_eq!(core.judge(1, &[[10, 20]], &bad_solid).unwrap_err().0, "bad");
+        assert_eq!(core.judge(1, "s", 0, &[[10, 20]], &bad_solid).unwrap_err().0, "bad");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

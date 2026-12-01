@@ -95,7 +95,13 @@ pub enum ToServer {
         resume: Option<Resume>,
     },
     /// Changes of this editor; `op` counts up per session.
-    Op { op: u64, items: Vec<Item> },
+    /// `base`: the last change from the server this editor had when it made this one.
+    Op {
+        op: u64,
+        items: Vec<Item>,
+        #[serde(default)]
+        base: u64,
+    },
     /// Everything this editor has selected now.
     Hold { ids: Vec<u64> },
     /// Where this person looks from: Source position, pitch and yaw.
@@ -128,7 +134,14 @@ pub enum ToClient {
         caught_up: Option<CatchUp>,
     },
     /// The map as the server has it at `seq`; its text follows as the next frame.
-    Map { seq: u64, name: String, bytes: u64 },
+    /// `asides`: texts kept beside the map (the groups file), by name.
+    Map {
+        seq: u64,
+        name: String,
+        bytes: u64,
+        #[serde(default)]
+        asides: std::collections::BTreeMap<String, String>,
+    },
     /// A change accepted from someone else.
     Applied { seq: u64, by: u32, items: Vec<Item> },
     /// Your change went in as `seq`.
@@ -223,7 +236,7 @@ pub fn proof(nonce: &str, code: &str) -> String {
         h.update(code.as_bytes());
         d = h.finish();
     }
-    super::sha::hex(&d)
+    d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 const PROOF_ROUNDS: u32 = 100_000;
@@ -295,6 +308,8 @@ mod tests {
     fn codes_read_aloud() {
         assert_eq!(norm_code("ab-c 0o1l"), "ABC0011");
         assert_eq!(proof("n", "abc-def"), proof("n", "ABCDEF"));
+        // the same rounds of plain sha256 as any other client would compute them
+        assert_eq!(proof("n", "ABCDEF"), "cbd430ed90dc8516ac08a4baca262a3c26b0bae19dc4363750eafbee3741554b");
         assert_ne!(proof("n", "ABCDEF"), proof("m", "ABCDEF"));
         let c = new_code();
         assert_eq!(c.len(), 8);

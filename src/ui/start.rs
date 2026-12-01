@@ -956,8 +956,10 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
     let m = ui.menu_button("Файл", |ui| {
         ui.set_min_width(280.0);
         let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
-            let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(cmds::keys_text(c, settings)));
+            let key = super::keycap::menu(c);
+            let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(&key));
             theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
+            super::keycap::note_menu(ui.ctx(), format!("file:{}", cmds::def(c).id), &key);
             r.clicked()
         };
         let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));

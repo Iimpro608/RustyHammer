@@ -298,12 +298,12 @@ pub fn by_id(id: &str) -> Option<&'static Def> {
 }
 
 pub fn keys_of(c: Cmd, set: &Settings) -> &'static [Key] {
+    keys_in(c, set.hotkeys == "hammer")
+}
+
+pub(crate) fn keys_in(c: Cmd, hammer: bool) -> &'static [Key] {
     let d = def(c);
-    if set.hotkeys == "hammer" {
-        d.hammer.unwrap_or(d.keys)
-    } else {
-        d.keys
-    }
+    if hammer { d.hammer.unwrap_or(d.keys) } else { d.keys }
 }
 
 pub fn key_name(key: &Key) -> String {
@@ -318,7 +318,12 @@ pub fn key_name(key: &Key) -> String {
         s.push_str("Shift+");
     }
     let name = match key.code {
-        K::Delete => "Delete".to_string(),
+        K::Delete => "Del".to_string(),
+        K::Space => "Пробел".to_string(),
+        K::Backspace => "Backspace".to_string(),
+        K::Insert => "Ins".to_string(),
+        K::PageUp => "PgUp".to_string(),
+        K::PageDown => "PgDn".to_string(),
         K::End => "End".to_string(),
         K::Enter => "Enter".to_string(),
         K::Comma => ",".to_string(),
@@ -359,10 +364,93 @@ pub fn enabled(c: Cmd, ready: bool, sel: usize, sel_props: usize) -> bool {
 
 /// Commands bound to this key press in the active preset.
 pub fn bound(set: &Settings, code: KeyCode, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
-    DEFS.iter().find_map(|d| {
-        let keys = if set.hotkeys == "hammer" { d.hammer.unwrap_or(d.keys) } else { d.keys };
-        keys.iter().any(|k| k.code == code && k.ctrl == ctrl && k.shift == shift && k.alt == alt).then_some(d.cmd)
-    })
+    bound_in(set.hotkeys == "hammer", &Key { code, ctrl, shift, alt })
+}
+
+fn bound_in(hammer: bool, key: &Key) -> Option<Cmd> {
+    DEFS.iter().find_map(|d| d.hammer.filter(|_| hammer).unwrap_or(d.keys).contains(key).then_some(d.cmd))
+}
+
+pub const DIGITS: [KeyCode; 9] = [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
+
+/// What the key presses reach in the editor's current state, besides the table itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyCtx {
+    pub hammer: bool,
+    pub mode: crate::modes::Mode,
+    /// How many tools the strip of a work mode shows: its number keys take them.
+    pub mode_tools: usize,
+    /// Keys without Ctrl and Alt that the tool in hand keeps for itself (R turns the model in hand…).
+    pub kept: Vec<KeyCode>,
+    /// Keys taken with any modifiers (R while a handle drag carries something).
+    pub held: Vec<KeyCode>,
+    /// A text field has the keyboard: no key runs anything.
+    pub typing: bool,
+    /// A drag or the right button is down (the keys fly the camera): only the work modes switch.
+    pub busy: bool,
+    /// The large catalogue covers the view: only the keys that do not touch the map behind it work.
+    pub covered: bool,
+}
+
+/// What still works over the large catalogue.
+const OVER_CATALOGUE: [Cmd; 6] = [Cmd::Palette, Cmd::Search, Cmd::Help, Cmd::Keys, Cmd::Save, Cmd::Settings];
+
+/// What one key press does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Press {
+    Cmd(Cmd),
+    /// Alt and a number: that work mode.
+    Mode(crate::modes::Mode),
+    /// A number in a work mode: the tool at this place of its strip.
+    ModeTool(usize),
+}
+
+/// The one answer to «what does this key do now», used by the key handler and by the key caps on buttons.
+/// Esc, Tab, the keys of the large catalogue and the fly keys under the right button are handled before it.
+pub fn resolve(kc: &KeyCtx, key: &Key) -> Option<Press> {
+    if kc.typing {
+        return None;
+    }
+    let digit = DIGITS.iter().position(|d| *d == key.code);
+    if key.alt && !key.ctrl && !key.shift {
+        if let Some(m) = digit.and_then(crate::modes::by_key) {
+            return Some(Press::Mode(m));
+        }
+    }
+    if kc.busy || kc.held.contains(&key.code) {
+        return None;
+    }
+    if kc.covered {
+        return bound_in(kc.hammer, key).filter(|c| OVER_CATALOGUE.contains(c)).map(Press::Cmd);
+    }
+    let plain = !key.ctrl && !key.alt;
+    if plain && kc.kept.contains(&key.code) {
+        return None;
+    }
+    // in a work mode the numbers belong to its strip, a number past its end does nothing
+    if kc.mode != crate::modes::Mode::All && plain && !key.shift {
+        if let Some(i) = digit {
+            return (i < kc.mode_tools).then_some(Press::ModeTool(i));
+        }
+    }
+    // a key of a tool of another mode does nothing here
+    bound_in(kc.hammer, key).filter(|c| crate::modes::allows_cmd(kc.mode, *c)).map(Press::Cmd)
+}
+
+/// The first key of the command that does run it now, if any.
+pub fn live_key(kc: &KeyCtx, c: Cmd) -> Option<Key> {
+    keys_in(c, kc.hammer).iter().copied().find(|k| resolve(kc, k) == Some(Press::Cmd(c)))
+}
+
+/// The number key that takes the tool at place `i` of a work mode's strip now.
+pub fn mode_tool_key(kc: &KeyCtx, i: usize) -> Option<Key> {
+    let k = k(*DIGITS.get(i)?);
+    (resolve(kc, &k) == Some(Press::ModeTool(i))).then_some(k)
+}
+
+/// Alt and the mode's number.
+pub fn mode_key(kc: &KeyCtx, m: crate::modes::Mode) -> Option<Key> {
+    DIGITS.iter().map(|d| alt(*d)).find(|k| resolve(kc, k) == Some(Press::Mode(m)))
 }
 
 /// Hammer preset clashes: the same key on two commands. Empty when the table is sound.

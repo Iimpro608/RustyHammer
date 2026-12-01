@@ -6,13 +6,13 @@
   "picture": "kind_block",
   "map": { "size": "small", "ground": "dirt", "time": "day" },
   "setup": [
-    { "cmd": "brush", "op": "box", "lo": [-32, -8, 0], "hi": [32, 0, 96], "ground": true },
-    { "cmd": "brush", "op": "box", "lo": [-104, -8, 40], "hi": [-88, 0, 56], "ground": true },
+    { "cmd": "brush", "op": "box", "lo": [160, -8, 0], "hi": [224, 0, 96], "ground": true },
+    { "cmd": "brush", "op": "box", "lo": [88, -8, 40], "hi": [104, 0, 56], "ground": true },
     { "cmd": "select", "clear": true }
   ],
   "steps": [
     {
-      "say": "Щёлкните высокий блок посередине — это будет дверь.",
+      "say": "Щёлкните высокий блок справа — это будет дверь.",
       "point": ["view"],
       "done": { "mark": "mech:make:slide" }
     },
@@ -23,7 +23,7 @@
       "show": [{ "cmd": "mech", "op": "make", "kind": "slide" }]
     },
     {
-      "say": "Щёлкните маленький блок слева и нажмите справа «Кнопка».",
+      "say": "Щёлкните маленький блок рядом с ним и нажмите справа «Кнопка».",
       "point": ["mech:make:button", "view"],
       "done": { "label": "Кнопка", "n": 1 }
     },

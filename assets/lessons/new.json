@@ -6,7 +6,7 @@
   "picture": "build_stairs",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [
-    { "cmd": "brush", "op": "box", "lo": [-128, 0, 0], "hi": [128, 256, 160], "ground": true },
+    { "cmd": "brush", "op": "box", "lo": [160, 0, 0], "hi": [416, 256, 160], "ground": true },
     { "cmd": "select", "clear": true }
   ],
   "tools": ["tool.ladder", "tool.decal"],

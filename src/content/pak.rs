@@ -52,13 +52,18 @@ fn read_zip(z: &[u8]) -> Result<Vec<Old>, String> {
         if u32_at(z, at) != Some(0x0201_4b50) {
             return Err("оглавление упаковки повреждено".into());
         }
-        let csize = u32_at(z, at + 20).unwrap() as usize;
-        let (nl, el, cl) = (u16_at(z, at + 28).unwrap() as usize, u16_at(z, at + 30).unwrap() as usize, u16_at(z, at + 32).unwrap() as usize);
-        let lofs = u32_at(z, at + 42).unwrap() as usize;
-        let name = String::from_utf8_lossy(z.get(at + 46..at + 46 + nl).ok_or("оглавление обрывается")?).into_owned();
-        let central = z[at..at + 46 + nl + el + cl].to_vec();
+        let cut = "оглавление обрывается";
+        let csize = u32_at(z, at + 20).ok_or(cut)? as usize;
+        let (nl, el, cl) = (u16_at(z, at + 28).ok_or(cut)? as usize, u16_at(z, at + 30).ok_or(cut)? as usize, u16_at(z, at + 32).ok_or(cut)? as usize);
+        let lofs = u32_at(z, at + 42).ok_or(cut)? as usize;
+        let name = String::from_utf8_lossy(z.get(at + 46..at + 46 + nl).ok_or(cut)?).into_owned();
+        let central = z.get(at..at + 46 + nl + el + cl).ok_or(cut)?.to_vec();
         let (lnl, lel) = (u16_at(z, lofs + 26).ok_or("запись обрывается")? as usize, u16_at(z, lofs + 28).ok_or("запись обрывается")? as usize);
-        let end = lofs + 30 + lnl + lel + csize;
+        let mut end = lofs + 30 + lnl + lel + csize;
+        // sizes after the data (flag bit 3): the descriptor goes with the record, with or without its signature
+        if u16_at(z, lofs + 6).is_some_and(|f| f & 8 != 0) {
+            end += if u32_at(z, end) == Some(0x0807_4b50) { 16 } else { 12 };
+        }
         let local = z.get(lofs..end).ok_or("запись упаковки обрывается")?.to_vec();
         out.push(Old { name, local, central });
         at += 46 + nl + el + cl;
@@ -128,6 +133,37 @@ pub fn list(bsp: &Path) -> Result<Vec<String>, String> {
     Ok(read_zip(&b[ofs..ofs + len])?.into_iter().map(|o| o.name).collect())
 }
 
+/// Packed files whose name passes `want`, with their bytes. vbsp and this editor store entries as they are, the
+/// game's repack uses LZMA; an entry in any other method comes back as None, not as empty bytes.
+pub fn read(bsp: &Path, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Option<Vec<u8>>)>, String> {
+    let b = std::fs::read(bsp).map_err(|e| format!("{}: {e}", bsp.display()))?;
+    let (ofs, len) = lump(&b, PAK_LUMP)?;
+    Ok(read_zip(&b[ofs..ofs + len])?
+        .into_iter()
+        .filter(|o| want(&o.name))
+        .map(|o| {
+            let skip = 30 + u16_at(&o.local, 26).unwrap_or(0) as usize + u16_at(&o.local, 28).unwrap_or(0) as usize;
+            let csize = u32_at(&o.central, 20).unwrap_or(0) as usize;
+            let size = u32_at(&o.central, 24).unwrap_or(0) as usize;
+            let body = o.local.get(skip..skip + csize).unwrap_or_default();
+            let data = match u16_at(&o.central, 10) {
+                Some(0) => Some(body.to_vec()),
+                // zip LZMA: version (2), props size (2), props (5), stream
+                Some(14) if body.len() > 9 => {
+                    let mut hdr = Vec::with_capacity(13 + body.len());
+                    hdr.extend_from_slice(&body[4..9]);
+                    hdr.extend_from_slice(&(size as u64).to_le_bytes());
+                    hdr.extend_from_slice(&body[9..]);
+                    let mut v = Vec::with_capacity(size);
+                    lzma_rs::lzma_decompress(&mut std::io::Cursor::new(hdr), &mut v).ok().map(|_| v)
+                }
+                _ => None,
+            };
+            (o.name, data)
+        })
+        .collect())
+}
+
 fn lump(b: &[u8], i: usize) -> Result<(usize, usize), String> {
     if b.get(0..4) != Some(b"VBSP") {
         return Err("это не собранная карта (BSP)".into());
@@ -171,6 +207,86 @@ mod tests {
     #[test]
     fn crc_known() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// A one-entry zip as another tool writes it: `method`, and sizes after the data when `descriptor`.
+    fn foreign_zip(name: &str, method: u16, body: &[u8], size: u32, crc: u32, descriptor: bool) -> Vec<u8> {
+        let n = name.as_bytes();
+        let flags: u16 = if descriptor { 8 } else { 0 };
+        let mut z = Vec::new();
+        z.extend(0x0403_4b50u32.to_le_bytes());
+        z.extend(20u16.to_le_bytes());
+        z.extend(flags.to_le_bytes());
+        z.extend(method.to_le_bytes());
+        z.extend([0u8; 4]);
+        let (c, cs, us) = if descriptor { (0, 0, 0) } else { (crc, body.len() as u32, size) };
+        z.extend(c.to_le_bytes());
+        z.extend(cs.to_le_bytes());
+        z.extend(us.to_le_bytes());
+        z.extend((n.len() as u16).to_le_bytes());
+        z.extend(0u16.to_le_bytes());
+        z.extend(n);
+        z.extend(body);
+        if descriptor {
+            z.extend(0x0807_4b50u32.to_le_bytes());
+            z.extend(crc.to_le_bytes());
+            z.extend((body.len() as u32).to_le_bytes());
+            z.extend(size.to_le_bytes());
+        }
+        let cd = z.len() as u32;
+        z.extend(0x0201_4b50u32.to_le_bytes());
+        z.extend(20u16.to_le_bytes());
+        z.extend(20u16.to_le_bytes());
+        z.extend(flags.to_le_bytes());
+        z.extend(method.to_le_bytes());
+        z.extend([0u8; 4]);
+        z.extend(crc.to_le_bytes());
+        z.extend((body.len() as u32).to_le_bytes());
+        z.extend(size.to_le_bytes());
+        z.extend((n.len() as u16).to_le_bytes());
+        z.extend([0u8; 12]);
+        z.extend(0u32.to_le_bytes());
+        z.extend(n);
+        let cl = z.len() as u32 - cd;
+        z.extend(0x0605_4b50u32.to_le_bytes());
+        z.extend([0u8; 4]);
+        z.extend(1u16.to_le_bytes());
+        z.extend(1u16.to_le_bytes());
+        z.extend(cl.to_le_bytes());
+        z.extend(cd.to_le_bytes());
+        z.extend(0u16.to_le_bytes());
+        z
+    }
+
+    fn bsp_with(dir: &Path, zip: &[u8]) -> std::path::PathBuf {
+        let f = dir.join("f.bsp");
+        let mut b = vec![0u8; 1036];
+        b[0..4].copy_from_slice(b"VBSP");
+        b[8 + 40 * 16..12 + 40 * 16].copy_from_slice(&1036u32.to_le_bytes());
+        b[12 + 40 * 16..16 + 40 * 16].copy_from_slice(&(zip.len() as u32).to_le_bytes());
+        b.extend(zip);
+        std::fs::write(&f, &b).unwrap();
+        f
+    }
+
+    #[test]
+    fn reads_lzma_and_keeps_descriptors() {
+        let dir = std::env::temp_dir().join(format!("rh_pak_lz_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = b"a picture the game took, not zeros".repeat(8);
+        let mut lz = Vec::new();
+        lzma_rs::lzma_compress(&mut std::io::Cursor::new(&plain), &mut lz).unwrap();
+        // .lzma is props (5), size (8), stream; zip LZMA is version (2), props size (2), props (5), stream
+        let mut body = vec![9, 20, 5, 0];
+        body.extend(&lz[..5]);
+        body.extend(&lz[13..]);
+        let f = bsp_with(&dir, &foreign_zip("materials/maps/m/c0_0_0.vtf", 14, &body, plain.len() as u32, crc32(&plain), true));
+        let got = read(&f, |_| true).unwrap();
+        assert_eq!(got[0].1.as_deref(), Some(&plain[..]));
+        add(&f, &[("materials/x.vmt".into(), b"x".to_vec())]).unwrap();
+        let got = read(&f, |n| n.ends_with(".vtf")).unwrap();
+        assert_eq!(got[0].1.as_deref(), Some(&plain[..]), "the old entry survives a rewrite with its descriptor");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

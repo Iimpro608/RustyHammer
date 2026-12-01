@@ -296,7 +296,7 @@ fn build_shapes(doc: &crate::doc::Doc, cache: &mut std::collections::HashMap<std
                 let anchor = bevy(o.to_array());
                 cross(anchor, 4.0, &mut lines);
                 let m = e.get("material").unwrap_or("?");
-                out.push(Shape { id, kind: Kind::Overlay, lines, anchor, label: format!("Наложение: {}", short(m)), missing: false });
+                out.push(Shape { id, kind: Kind::Overlay, lines, anchor, label: format!("Наклейка: {}", short(m)), missing: false });
             }
             "infodecal" => {
                 let Some(o) = e.vec3("origin") else { continue };

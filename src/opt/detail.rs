@@ -52,8 +52,32 @@ impl Cand {
 }
 
 /// World blocks the search offers: small, every side opaque or nodraw, no terrain, nowhere near an areaportal.
+/// A block of the map as the searches need it, copied off the document so they can run on a worker.
+pub struct SolidIn {
+    pub id: u64,
+    pub text: String,
+    /// The owning entity's class, lower case; None for the world.
+    pub class: Option<String>,
+}
+
+pub fn solids_of(doc: &Doc) -> Vec<SolidIn> {
+    doc.solids()
+        .filter_map(|(id, o)| {
+            let class = match o {
+                SolidOwner::World => None,
+                o => Some(doc.owner_kv(o).and_then(|kv| kv.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.to_ascii_lowercase())).unwrap_or_default()),
+            };
+            Some(SolidIn { id, text: doc.solid(id)?.to_string(), class })
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub fn candidates(doc: &Doc, look: &dyn Fn(&str) -> Look) -> Vec<Cand> {
-    let class = |o: &SolidOwner| doc.owner_kv(o).and_then(|kv| kv.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.to_ascii_lowercase()));
+    candidates_in(&solids_of(doc), look)
+}
+
+pub fn candidates_in(solids: &[SolidIn], look: &dyn Fn(&str) -> Look) -> Vec<Cand> {
     let bounds = |text: &str| -> Option<(V3, V3)> {
         let s = brushedit::parse(text)?;
         let (faces, _) = brush::solid_faces(&s);
@@ -70,17 +94,17 @@ pub fn candidates(doc: &Doc, look: &dyn Fn(&str) -> Look) -> Vec<Cand> {
         }
         Some((lo, hi))
     };
-    let portals: Vec<(V3, V3)> = doc
-        .solids()
-        .filter(|(_, o)| class(o).is_some_and(|c| c.starts_with("func_areaportal") || c == "func_viscluster"))
-        .filter_map(|(id, _)| bounds(doc.solid(id)?))
+    let portals: Vec<(V3, V3)> = solids
+        .iter()
+        .filter(|s| s.class.as_deref().is_some_and(|c| c.starts_with("func_areaportal") || c == "func_viscluster"))
+        .filter_map(|s| bounds(&s.text))
         .collect();
     let mut out = Vec::new();
-    for (id, o) in doc.solids() {
-        if !matches!(o, SolidOwner::World) {
+    for s in solids {
+        if s.class.is_some() {
             continue;
         }
-        let Some(text) = doc.solid(id) else { continue };
+        let (id, text) = (s.id, s.text.as_str());
         if brushedit::has_disp(text) {
             continue;
         }
@@ -280,6 +304,10 @@ pub struct Detail {
     pub checked: Option<Result<Checked, String>>,
     pub checked_rev: Option<(u64, u64)>,
     pub note: Option<String>,
+    /// A search running on a worker, since when.
+    pub searching: Option<Instant>,
+    /// How long the last search took.
+    pub ms: u64,
 }
 
 fn cell() -> &'static Mutex<Detail> {
@@ -296,39 +324,78 @@ pub fn with<R>(f: impl FnOnce(&mut Detail) -> R) -> R {
     f(&mut cell().lock().unwrap())
 }
 
+/// Another map: a search or a check still running for the last one finishes into nothing.
+pub fn forget() {
+    *scan_job().lock().unwrap() = None;
+    *job().lock().unwrap() = None;
+    with(|d| *d = Detail::default());
+}
+
+/// Collects the map's blocks here and looks for candidates on a worker; `drive` picks the result up.
 fn scan(world: &mut World) -> Result<(), String> {
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("игра ещё не прочитана")?;
-    let mut looks: HashMap<String, Look> = HashMap::new();
-    let mut look = |m: &str| *looks.entry(m.to_string()).or_insert_with(|| super::hidden::look_of(&vfs, m));
-    // the closure needs Fn: collect the materials first
-    let mut mats = HashSet::new();
-    for (id, o) in ed.doc.solids() {
-        if matches!(o, SolidOwner::World) {
-            for kv in ed.doc.solid(id).map(brushedit::side_kvs).unwrap_or_default() {
-                if let Some((_, m)) = kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")) {
-                    mats.insert(m.to_ascii_lowercase());
+    let rev = (ed.doc.epoch, ed.revision);
+    let solids = solids_of(&ed.doc);
+    let slot: ScanSlot = Arc::new(Mutex::new(None));
+    *scan_job().lock().unwrap() = Some(slot.clone());
+    with(|d| {
+        d.searching = Some(Instant::now());
+        d.note = None;
+    });
+    std::thread::Builder::new()
+        .name("wfedit-detailscan".into())
+        .spawn(move || {
+            let t = Instant::now();
+            let mut looks: HashMap<String, Look> = HashMap::new();
+            for s in solids.iter().filter(|s| s.class.is_none()) {
+                for kv in brushedit::side_kvs(&s.text) {
+                    if let Some((_, m)) = kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")) {
+                        let m = m.to_ascii_lowercase();
+                        if !looks.contains_key(&m) {
+                            let l = super::hidden::look_of(&vfs, &m);
+                            looks.insert(m, l);
+                        }
+                    }
                 }
             }
-        }
-    }
-    for m in &mats {
-        look(m);
-    }
-    let cands = candidates(&ed.doc, &|m| looks.get(m).copied().unwrap_or(Look::Other));
-    let rev = (ed.doc.epoch, ed.revision);
+            let cands = candidates_in(&solids, &|m| looks.get(m).copied().unwrap_or(Look::Other));
+            *slot.lock().unwrap() = Some((rev, cands, t.elapsed().as_millis() as u64));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+type ScanSlot = Arc<Mutex<Option<((u64, u64), Vec<Cand>, u64)>>>;
+
+fn scan_job() -> &'static Mutex<Option<ScanSlot>> {
+    static J: OnceLock<Mutex<Option<ScanSlot>>> = OnceLock::new();
+    J.get_or_init(|| Mutex::new(None))
+}
+
+/// A finished search goes in, unless the map moved on while it ran.
+fn take_scan(world: &World) {
+    let done = scan_job().lock().unwrap().as_ref().and_then(|s| s.lock().unwrap().take());
+    let Some((rev, cands, ms)) = done else { return };
+    *scan_job().lock().unwrap() = None;
+    let now = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
+    crate::wlog!("сделать деталью: {} кандидатов, {} мс", cands.len(), ms);
     with(|d| {
+        d.searching = None;
+        if now != Some(rev) {
+            d.note = Some("карта изменилась, пока шёл поиск — найдите заново".into());
+            return;
+        }
         d.rev = rev;
         d.cands = cands;
         d.scanned = true;
+        d.ms = ms;
         d.cur = 0;
         d.checked = None;
         d.checked_rev = None;
         d.note = None;
     });
-    Ok(())
 }
-
 fn start_check(world: &mut World) -> Result<(), String> {
     let (how, dir) = fix::checker(world)?;
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
@@ -365,13 +432,7 @@ fn start_check(world: &mut World) -> Result<(), String> {
 }
 
 pub fn drive(world: &mut World) {
-    if let Some(e) = world.get_resource::<Editor>().map(|e| e.doc.epoch) {
-        with(|d| {
-            if d.scanned && d.rev.0 != e && d.checking.is_none() {
-                *d = Detail::default();
-            }
-        });
-    }
+    take_scan(world);
     let done = {
         let j = job().lock().unwrap();
         j.as_ref().and_then(|s| s.lock().unwrap().take())
@@ -390,8 +451,9 @@ pub fn drive(world: &mut World) {
             );
         }
         with(|d| {
-            d.checking = None;
-            d.checked = Some(r);
+            if d.checking.take().is_some() {
+                d.checked = Some(r);
+            }
         });
     }
 }
@@ -443,7 +505,7 @@ fn nums(m: &HashMap<&'static str, f64>) -> Value {
 pub fn json_of(d: &Detail, rev: (u64, u64)) -> Value {
     json!({
         "scanned": d.scanned, "rev": d.rev.1, "cur": d.cur, "count": d.cands.len(), "on": d.cands.iter().filter(|c| c.on).count(),
-        "checking": d.checking.is_some(), "note": d.note,
+        "checking": d.checking.is_some(), "note": d.note, "busy": d.searching.is_some(), "ms": d.ms,
         "ready": ready(d, rev).err(),
         "checked": d.checked.as_ref().map(|r| match r {
             Ok(c) => json!({"before": nums(&c.before), "after": nums(&c.after), "sealing": c.sealing, "moved": c.moved, "rounds": c.rounds, "sec": c.sec}),
@@ -488,11 +550,15 @@ pub fn add(app: &mut App) {
     app.add_systems(Update, (drive, draw));
 }
 
-fn draw(mut g: Gizmos<DetailLines>, view: Option<Res<crate::editor::ViewState>>) {
+fn draw(mut g: Gizmos<DetailLines>, view: Option<Res<crate::editor::ViewState>>, ed: Option<Res<Editor>>) {
     if view.is_none_or(|v| v.mode != crate::modes::Mode::Opt) {
         return;
     }
+    let now = ed.map(|e| (e.doc.epoch, e.revision));
     let d = cell().lock().unwrap();
+    if now != Some(d.rev) {
+        return;
+    }
     let sealing: HashSet<u64> = match &d.checked {
         Some(Ok(c)) => c.sealing.iter().copied().collect(),
         _ => HashSet::new(),
@@ -539,10 +605,17 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     }
     ui.label(egui::RichText::new("Мелкие блоки в стенах карты").strong());
     ui.label(theme::faint("Ящики, ступени, балки и столбы, сделанные частью стен карты, режут её на лишние кусочки — игре дольше считать, что откуда видно. Сделанные «деталью» (func_detail), они выглядят и мешают ходить так же, а карта считается проще. Блоки, которые закрывают карту от пустоты, остаются как есть — это проверяет сборка."));
-    let b = ui.add_enabled(ready_ui && d.checking.is_none(), egui::Button::new("Найти мелкие блоки").min_size(egui::vec2(ui.available_width(), 28.0)));
+    let b = ui.add_enabled(ready_ui && d.checking.is_none() && d.searching.is_none(), egui::Button::new("Найти мелкие блоки").min_size(egui::vec2(ui.available_width(), 28.0)));
     theme::mark(ui.ctx(), "opt:detail:scan", b.rect);
     if b.clicked() {
         send(actions, "detail_scan", None, None);
+    }
+    if let Some(t) = d.searching {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(theme::dim(&format!("Ищу… {} с", t.elapsed().as_secs())));
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(n) = &d.note {
         ui.label(theme::dim(n));

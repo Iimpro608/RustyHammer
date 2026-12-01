@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::actions::{Action, Actions};
 use crate::brushedit;
-use crate::doc::Doc;
 use crate::editor::Editor;
 use crate::ui::theme;
 
@@ -38,9 +37,12 @@ pub struct Summary {
     seen: Option<((u64, u64), Instant)>,
     /// The section the person asked to see; it scrolls itself into view and clears this.
     pub focus: Option<&'static str>,
+    /// The last count: time on the main thread (doors, models) and on the worker (faces, blocks).
+    pub main_ms: u64,
+    pub worker_ms: u64,
 }
 
-type Slot = Arc<Mutex<Option<((u64, u64), Counts)>>>;
+type Slot = Arc<Mutex<Option<((u64, u64), Counts, u64)>>>;
 
 fn cell() -> &'static Mutex<Summary> {
     static C: OnceLock<Mutex<Summary>> = OnceLock::new();
@@ -56,6 +58,12 @@ pub fn with<R>(f: impl FnOnce(&mut Summary) -> R) -> R {
     f(&mut cell().lock().unwrap())
 }
 
+/// Another map: its list is not the old map's list.
+pub fn forget() {
+    *job().lock().unwrap() = None;
+    with(|s| *s = Summary { focus: s.focus.take(), ..Default::default() });
+}
+
 /// Whether `key` was asked for from the list; asks once.
 pub fn take_focus(key: &str) -> bool {
     with(|s| {
@@ -68,29 +76,31 @@ pub fn take_focus(key: &str) -> bool {
     })
 }
 
-/// The faces and blocks are counted on a worker from the map's text; doors and models need the world.
+/// The faces and blocks are counted on a worker from blocks copied off the map; doors and models need the world.
 fn start(world: &mut World, rev: (u64, u64)) {
-    let Some(ed) = world.get_resource::<Editor>() else { return };
+    let t = Instant::now();
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return };
-    let text = ed.doc.render();
-    let path = ed.doc.path.clone();
+    let Some(ed) = world.get_resource::<Editor>() else { return };
+    let solids = super::detail::solids_of(&ed.doc);
+    let (sides, decals) = super::hidden::marks_of(&ed.doc);
     // doors the search can close; one it refuses would keep the row forever
     let portals = super::portal::find(world).0.iter().filter(|f| f.portal.is_ok()).count();
     let facts = super::props::facts(world);
     let doc = &world.resource::<Editor>().doc;
     let still = super::props::changes(doc, &facts, super::props::Kind::Static).len();
     let fade = super::fade::small_count(doc, &facts);
+    let main_ms = t.elapsed().as_millis() as u64;
     let slot: Slot = Arc::new(Mutex::new(None));
     *job().lock().unwrap() = Some(slot.clone());
-    with(|s| s.busy = true);
+    with(|s| {
+        s.busy = true;
+        s.main_ms = main_ms;
+    });
     let spawned = std::thread::Builder::new().name("wfedit-optsummary".into()).spawn(move || {
-        let Ok(doc) = Doc::from_text(path, text) else {
-            *slot.lock().unwrap() = Some((rev, Counts { portals, fade, still, ..Default::default() }));
-            return;
-        };
+        let t = Instant::now();
         let mut looks: HashMap<String, Look> = HashMap::new();
-        for (id, _) in doc.solids() {
-            for kv in doc.solid(id).map(brushedit::side_kvs).unwrap_or_default() {
+        for s in &solids {
+            for kv in brushedit::side_kvs(&s.text) {
                 if let Some((_, m)) = kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("material")) {
                     let m = m.to_ascii_lowercase();
                     if !looks.contains_key(&m) {
@@ -101,24 +111,23 @@ fn start(world: &mut World, rev: (u64, u64)) {
             }
         }
         let look = |m: &str| looks.get(m).copied().unwrap_or(Look::Other);
-        let (sides, decals) = super::hidden::marks_of(&doc);
-        let hidden = super::hidden::scan(&super::hidden::brushes_of(&doc), &look, &sides, &decals).found.len();
-        let detail = super::detail::candidates(&doc, &look).len();
-        *slot.lock().unwrap() = Some((rev, Counts { hidden, detail, portals, fade, still }));
+        let hidden = super::hidden::scan(&super::hidden::brushes_from(&solids), &look, &sides, &decals).found.len();
+        let detail = super::detail::candidates_in(&solids, &look).len();
+        *slot.lock().unwrap() = Some((rev, Counts { hidden, detail, portals, fade, still }, t.elapsed().as_millis() as u64));
     });
     if spawned.is_err() {
         *job().lock().unwrap() = None;
         with(|s| s.busy = false);
     }
 }
-
 fn drive(world: &mut World) {
     let now = world.get_resource::<Editor>().map(|e| (e.doc.epoch, e.revision));
     let done = job().lock().unwrap().as_ref().and_then(|s| s.lock().unwrap().take());
-    if let Some((rev, counts)) = done {
+    if let Some((rev, counts, ms)) = done {
         *job().lock().unwrap() = None;
         with(|s| {
             s.busy = false;
+            s.worker_ms = ms;
             // a count of a map that has changed since is dropped, the next round counts it again
             if Some(rev) == now {
                 s.rev = Some(rev);
@@ -127,13 +136,6 @@ fn drive(world: &mut World) {
         });
     }
     let Some(rev) = now else { return };
-    // another map: its list is not the old map's list
-    with(|s| {
-        if s.rev.is_some_and(|r| r.0 != rev.0) || s.seen.is_some_and(|(r, _)| r.0 != rev.0) {
-            s.counts = None;
-            s.rev = None;
-        }
-    });
     if world.get_resource::<crate::editor::ViewState>().is_none_or(|v| v.mode != crate::modes::Mode::Opt) {
         return;
     }
@@ -162,7 +164,7 @@ pub fn add(app: &mut App) {
 
 pub fn json_of(s: &Summary) -> Value {
     json!({
-        "rev": s.rev.map(|r| r.1), "busy": s.busy,
+        "rev": s.rev.map(|r| r.1), "busy": s.busy, "main_ms": s.main_ms, "worker_ms": s.worker_ms,
         "counts": s.counts.map(|c| json!({"hidden": c.hidden, "detail": c.detail, "portals": c.portals, "fade": c.fade, "still": c.still})),
         "rows": s.counts.map(|c| rows(&c).iter().map(|r| r.0).collect::<Vec<_>>()).unwrap_or_default(),
     })

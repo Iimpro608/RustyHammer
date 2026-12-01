@@ -223,12 +223,16 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
         return Err("Сначала соберите карту: отражения снимаются в собранной карте.".into());
     }
     let gmod = setup.game.parent().map(Path::to_path_buf).ok_or("Не найдена папка игры.")?;
-    let exe = gmod.join("bin").join("win64").join("gmod.exe");
+    // the 64-bit branch keeps it in bin/win64, the default one next to the game folder
+    let exe = [gmod.join("bin").join("win64").join("gmod.exe"), gmod.join("gmod.exe"), gmod.join("hl2.exe")].into_iter().find(|p| p.is_file()).unwrap_or_else(|| gmod.join("bin").join("win64").join("gmod.exe"));
     let installed = crate::plainbuild::install_dir(&setup).join(format!("{}.bsp", setup.name));
     let passes: Vec<bool> = if has_hdr(&out) { vec![true, false] } else { vec![false] };
     let dry = std::env::var_os("WF_LAUNCH_DRY").is_some();
     // a dry run never writes into the real game: only into the checks' own maps folder
     let sandboxed = std::env::var_os("WF_INSTALL_DIR").is_some();
+    if built(&out).map(|b| b.points).unwrap_or(0) == 0 {
+        return Err("В собранной карте нет точек отражений. Поставьте точку и соберите карту снова.".into());
+    }
     if crate::buildjob::busy() || crate::buildjob::running(world) {
         return Err("Идёт сборка. Отражения снимаются в готовой карте — дождитесь конца сборки.".into());
     }
@@ -248,7 +252,7 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
         crate::wlog!("отражения: не запускалось (проверка): {}", lines.join(" ; "));
         return Ok(Arc::new(Mutex::new(Run::Dry(lines.join("\n")))));
     }
-    let run = Arc::new(Mutex::new(Run::Running { since: Instant::now(), pass: if passes[0] { "HDR" } else { "LDR" } }));
+    let run = Arc::new(Mutex::new(Run::Running { since: Instant::now(), pass: if passes[0] { "яркий свет" } else { "обычный свет" } }));
     let slot = run.clone();
     let name = setup.name.clone();
     std::thread::Builder::new()
@@ -256,9 +260,13 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
         .spawn(move || {
             let r = (|| -> Result<usize, String> {
                 for hdr in passes {
-                    *slot.lock().unwrap() = Run::Running { since: Instant::now(), pass: if hdr { "HDR" } else { "LDR" } };
+                    *slot.lock().unwrap() = Run::Running { since: Instant::now(), pass: if hdr { "яркий свет" } else { "обычный свет" } };
                     let args = game_args(&name, hdr);
                     crate::wlog!("отражения: запускаю {} {}", exe.display(), args.join(" "));
+                    // the first pass did not finish its pictures: a second game start would not help
+                    if !hdr && built(&installed).is_ok_and(|b| b.hdr && b.taken_hdr < b.points) {
+                        return Err("Игра закрылась раньше, чем сняла отражения. Нажмите «Собрать отражения» ещё раз и не закрывайте окно игры.".into());
+                    }
                     let mut child = Command::new(&exe).args(&args).current_dir(&gmod).stdin(Stdio::null()).spawn().map_err(|e| format!("Игра не запустилась: {e}"))?;
                     let t0 = Instant::now();
                     loop {
@@ -267,7 +275,10 @@ fn start(world: &World) -> Result<Arc<Mutex<Run>>, String> {
                                 crate::wlog!("отражения: игра закрылась, код {code}");
                                 break;
                             }
-                            Ok(None) if t0.elapsed() > WAIT => return Err("Игра не закрылась за 10 минут. Закройте её сами и нажмите «Собрать отражения» ещё раз.".into()),
+                            Ok(None) if t0.elapsed() > WAIT => {
+                                let _ = child.kill();
+                                return Err("Игра не закрылась за 10 минут, редактор закрыл её сам. Нажмите «Собрать отражения» ещё раз.".into());
+                            }
                             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(500)),
                             Err(e) => return Err(e.to_string()),
                         }

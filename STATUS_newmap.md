@@ -311,3 +311,17 @@ Task list: leak trail, readiness check, cubemaps, full packing, decals — one c
    old one; the pak reader decodes the game's LZMA entries (a compressed placeholder is no longer counted as a
    picture; an entry it cannot read is not a picture), and a rewrite keeps other tools' zip data descriptors
    (unit test with a hand-made LZMA entry); the check compares the build's own pak entries byte for byte.
+
+Final reader over 725c7bb..a3cbce1 (`qa_cmp/logs/NM_FINAL1_carbon.md`, 13 findings). Fixed: a displacement grows the
+leak box only up and down; a leak from inside the 3D sky room is judged against the sky room; rows of brush things
+(doors, buttons, areaportals) select their blocks and frame them, lonely-portal rows frame too; saving keeps the
+hole test's answer (the save gives the document a new epoch); closing a map closes «Проверить карту», «Упаковать»,
+hides the leak trail and stops a running hole test; reflections: no start without points in the built map, the
+32-bit `gmod.exe` / `hl2.exe` are found too, a game left open 10 min is closed, the second pass is skipped when the
+first did not finish, plain words instead of HDR/LDR; the zip reader errors instead of panicking on a cut table;
+sprites, rope materials and HDR sky textures are followed; plural for «файл». Kept: the areaportal leak names the
+brush vbsp calls lonely (that line is the reason vbsp gives); mounted VPKs count as the game (a project that
+mounts another game's VPK expects players to have that game). Not done from the list: a per-test stop flag (one
+global flag, tests do not overlap), refusing builds while reflections run (the map rebuilt during the run is
+detected and not overwritten instead), kv-parser for VMT shiny/patch detection, `content::refs` over brush things'
+sounds and the sky, wider check coverage. From now on checks run at UI scale 1.0 only (owner's rule, 2026-12-01).

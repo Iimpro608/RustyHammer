@@ -1723,9 +1723,14 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 /// The selection moved: new brush texts and carried entity states.
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
+    let ids: Vec<u64> = s.ids.iter().copied().collect();
+    states_of(world, &ids, &s.carried, m)
+}
+
+/// Brushes `ids` and things `carried` (the hidden ones stay) as the motion `m` leaves them.
+fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let ed = world.resource::<Editor>();
     use rayon::prelude::*;
-    let ids: Vec<u64> = s.ids.iter().copied().collect();
     let solids: Vec<(u64, Option<String>, SolidOwner)> = ids
         .par_iter()
         .filter_map(|id| {
@@ -1736,9 +1741,16 @@ fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwn
     let q = src_m3_to_bevy_quat(&m.r);
     let mut ents = Vec::new();
     let hidden = &world.resource::<crate::editor::ViewState>().hidden;
-    for id in s.carried.iter().filter(|id| !hidden.contains(id)) {
+    let mirror = crate::arrange::mirror_axis(&m.r);
+    for id in carried.iter().filter(|id| !hidden.contains(id)) {
         let Some(e) = ed.doc.get(*id) else { continue };
         let mut e = e.clone();
+        // no turn makes a mirror image: the place and the facing are mirrored by hand
+        if let Some(k) = mirror {
+            crate::arrange::mirror_ent(&mut e, m, k);
+            ents.push((*id, Some(e)));
+            continue;
+        }
         let mut tf = editor::ent_transform(&e);
         let p = to_source(tf.translation);
         let np = m.point([p[0] as f64, p[1] as f64, p[2] as f64]);
@@ -1760,16 +1772,53 @@ fn pivot_of(world: &World, grid: bool) -> [f64; 3] {
 }
 
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
-    if world.resource::<BrushSel>().ids.is_empty() {
+    let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+    commit_moves(world, label, vec![(ids, *m)], true)
+}
+
+/// Each group of brushes moved by its own motion, all in one step. Things carried along all go with the one
+/// group when carry_all, else with the group whose box holds them; groups that stay are not given, so a
+/// thing held by none of these stays too.
+pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>, Rigid)>, carry_all: bool) -> ActionResult {
+    if moves.iter().all(|g| g.0.is_empty()) {
         return Err("no brushes selected".into());
     }
-    let (solids, ents) = {
-        let _s = info_span!("brushes_moved_states").entered();
-        moved_states(world, m)
+    let carried = world.resource::<BrushSel>().carried.clone();
+    let carrier: Vec<Option<usize>> = if carry_all && moves.len() == 1 {
+        vec![Some(0); carried.len()]
+    } else {
+        let b = world.resource::<Brushes>();
+        let ed = world.resource::<Editor>();
+        let boxes: Vec<Option<([f64; 3], [f64; 3])>> = moves.iter().map(|g| b.bounds(&g.0.iter().copied().collect())).collect();
+        carried
+            .iter()
+            .map(|id| {
+                // over the group's footprint; of several, the nearest in height (a lamp on a block, in it)
+                let o = ed.doc.get(*id)?.vec3("origin")?.map(|c| c as f64);
+                let off = |lo: [f64; 3], hi: [f64; 3]| (lo[2] - o[2]).max(o[2] - hi[2]).max(0.0);
+                boxes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(g, bx)| bx.filter(|(lo, hi)| (0..2).all(|k| lo[k] - 1.0 <= o[k] && o[k] <= hi[k] + 1.0)).map(|(lo, hi)| (g, off(lo, hi))))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(g, _)| g)
+            })
+            .collect()
     };
-    let mechs = crate::mech::owners_moving(world, &solids.iter().map(|s| s.0).collect());
-    // built parts take their recipe along, or become plain brushes
-    let (solids, ents, remap) = crate::build::follow::follow(world, Some(m), solids, ents);
+    let (mut solids, mut ents, mut remap, mut mechs) = (Vec::new(), Vec::new(), HashMap::new(), Vec::new());
+    for (g, (ids, m)) in moves.iter().enumerate() {
+        let mine: Vec<u64> = carried.iter().zip(&carrier).filter(|(_, c)| **c == Some(g)).map(|(id, _)| *id).collect();
+        let (s, e) = {
+            let _s = info_span!("brushes_moved_states").entered();
+            states_of(world, ids, &mine, m)
+        };
+        mechs.push((crate::mech::owners_moving(world, &s.iter().map(|s| s.0).collect()), *m));
+        // built parts take their recipe along, or become plain brushes
+        let (s, e, r) = crate::build::follow::follow(world, Some(m), s, e);
+        solids.extend(s);
+        ents.extend(e);
+        remap.extend(r);
+    }
     let n = solids.iter().filter(|s| s.1.is_some()).count();
     let count = |it: &mut dyn Iterator<Item = (usize, usize)>| it.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let ints_before = {
@@ -1782,7 +1831,12 @@ fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
         let _s = info_span!("brushes_apply_mixed").entered();
         editor::apply_mixed(world, label, ents.clone(), solids)?;
     }
-    let (heads, tilted) = crate::mech::moved_heads(world, mechs, m);
+    let (mut heads, mut tilted) = (Vec::new(), false);
+    for (list, m) in mechs {
+        let (h, t) = crate::mech::moved_heads(world, list, &m);
+        heads.extend(h);
+        tilted |= t;
+    }
     editor::join_heads(world, heads)?;
     if !remap.is_empty() {
         let mut s = world.resource_mut::<BrushSel>();

@@ -365,6 +365,11 @@ pub enum Action {
         #[serde(default)]
         seed: Option<u64>,
     },
+    /// Mirror, line up or space out the selected blocks, or else the selected things: op is mirror_x|y,
+    /// align_x|y|z_min|mid|max or spread_x|y.
+    Arrange {
+        op: String,
+    },
     /// Stand each entity on the slope under it: up follows the ground normal, yaw stays.
     Align {
         #[serde(default)]
@@ -2235,6 +2240,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)
         })(),
+        Action::Arrange { op } => crate::arrange::run(world, &op),
         Action::Align { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::align_to_ground(world, &ids)

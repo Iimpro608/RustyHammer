@@ -43,6 +43,17 @@ pub enum Cmd {
     Focus,
     Ground,
     Align,
+    MirrorX,
+    MirrorY,
+    AlignXMin,
+    AlignXMid,
+    AlignXMax,
+    AlignYMin,
+    AlignYMid,
+    AlignYMax,
+    AlignZMin,
+    SpreadX,
+    SpreadY,
     Hide,
     ShowAll,
     Isolate,
@@ -194,6 +205,17 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Focus, id: "sel.focus", label: "Показать выбранное", words: "подлететь камера фокус focus", icon: Icon::Focus, need: Need::Sel, keys: &[k(K::KeyF)], hammer: Some(&[ctrl(K::KeyE)]) },
     Def { cmd: Cmd::Ground, id: "sel.ground", label: "Поставить на землю", words: "опустить уронить ground", icon: Icon::Ground, need: Need::Sel, keys: &[k(K::End)], hammer: None },
     Def { cmd: Cmd::Align, id: "sel.align", label: "По склону", words: "наклон рельеф align", icon: Icon::Align, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::MirrorX, id: "sel.mirror_x", label: "Зеркально вдоль X (красной стрелки)", words: "отразить зеркало зеркально симметрия перевернуть mirror flip", icon: Icon::Mirror, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::MirrorY, id: "sel.mirror_y", label: "Зеркально вдоль Y (зелёной стрелки)", words: "отразить зеркало зеркально симметрия перевернуть mirror flip", icon: Icon::Mirror, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignXMin, id: "sel.align_x_min", label: "Выровнять вдоль X: к хвосту красной стрелки", words: "выровнять край ровно линия align left", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignXMid, id: "sel.align_x_mid", label: "Выровнять вдоль X: по середине", words: "выровнять середина центр ровно линия align center", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignXMax, id: "sel.align_x_max", label: "Выровнять вдоль X: к острию красной стрелки", words: "выровнять край ровно линия align right", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignYMin, id: "sel.align_y_min", label: "Выровнять вдоль Y: к хвосту зелёной стрелки", words: "выровнять край ровно линия align", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignYMid, id: "sel.align_y_mid", label: "Выровнять вдоль Y: по середине", words: "выровнять середина центр ровно линия align center", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignYMax, id: "sel.align_y_max", label: "Выровнять вдоль Y: к острию зелёной стрелки", words: "выровнять край ровно линия align", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::AlignZMin, id: "sel.align_z_min", label: "Выровнять по низу: на одну высоту", words: "выровнять низ высота пол ровно align bottom", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::SpreadX, id: "sel.spread_x", label: "Расставить поровну вдоль X", words: "поровну равномерно промежутки распределить расставить distribute spread", icon: Icon::Spread, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::SpreadY, id: "sel.spread_y", label: "Расставить поровну вдоль Y", words: "поровну равномерно промежутки распределить расставить distribute spread", icon: Icon::Spread, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::Hide, id: "sel.hide", label: "Скрыть выбранное", words: "спрятать hide", icon: Icon::Hide, need: Need::Sel, keys: &[k(K::KeyH)], hammer: None },
     Def { cmd: Cmd::ShowAll, id: "view.show_all", label: "Показать всё скрытое", words: "вернуть unhide", icon: Icon::Show, need: Need::Map, keys: &[alt(K::KeyH)], hammer: Some(&[k(K::KeyU)]) },
     Def { cmd: Cmd::Isolate, id: "sel.isolate", label: "Только выбранное (спрятать остальное)", words: "изолировать одно isolate", icon: Icon::Isolate, need: Need::Map, keys: &[shift(K::KeyH)], hammer: Some(&[ctrl(K::KeyH)]) },
@@ -368,6 +390,9 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Focus => Action::Focus { ids: None },
         Cmd::Ground => Action::Ground { ids: None },
         Cmd::Align => Action::Align { ids: None },
+        Cmd::MirrorX | Cmd::MirrorY | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY => {
+            Action::Arrange { op: def(c).id.trim_start_matches("sel.").to_string() }
+        }
         Cmd::Hide => Action::Hide { ids: None },
         Cmd::ShowAll => Action::Show { ids: None },
         Cmd::Duplicate => Action::Duplicate { ids: None, offset: None },
@@ -443,7 +468,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.

@@ -169,6 +169,22 @@ fn flat_feet(half: Vec2) -> [Vec2; 8] {
 /// Where a flat thing with the footprint `lo`..`hi` rests when the surface under its middle is at `base`: the
 /// highest surface under the footprint, ignoring any more than a step above `base` (a wall or a thing beside it).
 pub fn flat_rest(world: &World, lo: Vec3, hi: Vec3, base: f32, skip: &HashSet<u64>) -> f32 {
+    // the placement ghost asks every frame, mostly for the same spot of an unchanged map
+    thread_local!(static LAST: std::cell::Cell<Option<([u32; 7], u64, f32)>> = const { std::cell::Cell::new(None) });
+    let key = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, base].map(f32::to_bits);
+    let n = world.resource::<Editor>().revision;
+    let cached = skip.is_empty().then(|| LAST.get()).flatten().filter(|(k, c, _)| *k == key && *c == n);
+    if let Some((_, _, y)) = cached {
+        return y;
+    }
+    let y = flat_rest_now(world, lo, hi, base, skip);
+    if skip.is_empty() {
+        LAST.set(Some((key, n, y)));
+    }
+    y
+}
+
+fn flat_rest_now(world: &World, lo: Vec3, hi: Vec3, base: f32, skip: &HashSet<u64>) -> f32 {
     let c = Vec2::new((lo.x + hi.x) * 0.5, (lo.z + hi.z) * 0.5);
     let half = Vec2::new(hi.x - lo.x, hi.z - lo.z) * 0.5;
     let mut y = base;

@@ -8,7 +8,7 @@ use super::theme;
 use crate::cmds::{self, Cmd};
 use crate::settings::Settings;
 
-pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>) {
+pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actions: &mut crate::actions::Actions, rev: u64) {
     ui.label(egui::RichText::new("Оптимизация").strong().size(15.0));
     ui.label(theme::dim("Что делает карту тяжёлой для игры и сколько она взяла от пределов движка."));
     ui.add_space(8.0);
@@ -29,5 +29,9 @@ pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>) 
     ui.horizontal(|ui| {
         ui.label(theme::dim("Лимиты сейчас:"));
         crate::limits::status_chip(ui);
+    });
+    ui.separator();
+    egui::ScrollArea::vertical().id_salt("opt_tools").auto_shrink([false, true]).show(ui, |ui| {
+        crate::opt::hidden::panel(ui, ready, rev, actions);
     });
 }

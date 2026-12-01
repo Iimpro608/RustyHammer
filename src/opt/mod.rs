@@ -4,6 +4,7 @@
 pub mod cost;
 pub mod disp;
 pub mod fix;
+pub mod hidden;
 pub mod lod;
 pub mod props;
 pub mod heavy;
@@ -207,6 +208,7 @@ pub fn open_window() {
 
 pub fn add(app: &mut App) {
     app.init_resource::<OptState>().add_systems(Update, drive).add_systems(EguiPrimaryContextPass, window_system);
+    hidden::add(app);
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -1519,6 +1521,11 @@ pub struct OptReq {
     /// Switch to «Модели» (true) or «Блоки и швы».
     #[serde(default)]
     pub models: Option<bool>,
+    /// hidden_show / hidden_toggle: which found face.
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub on: Option<bool>,
 }
 
 fn lod_json(st: &OptState) -> Value {
@@ -1539,6 +1546,9 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 }
 
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
+    if req.op.starts_with("hidden") {
+        return hidden::op(world, &req.op, req.index, req.on);
+    }
     {
         let mut st = world.resource_mut::<OptState>();
         if let Some(o) = req.open {

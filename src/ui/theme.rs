@@ -73,6 +73,10 @@ pub fn setup(ctx: &egui::Context) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(78, 82, 90));
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
+    // egui drops a click whose button stayed down longer than 0.8 s by its frame clock: one slow frame
+    // between press and release lost the press of a button or chip. A click is decided by distance only;
+    // a drag is still a drag once the pointer moves past max_click_dist (in points, so it scales with the UI).
+    ctx.options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = vec2(6.0, 6.0);
         s.spacing.button_padding = vec2(8.0, 4.0);
@@ -287,6 +291,36 @@ pub fn segmented(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)], curre
             out = Some(k);
         }
         x += w;
+    }
+    out
+}
+
+/// Width `segmented` takes for these pieces.
+pub fn segmented_width(ui: &Ui, items: &[(Icon, &str, &str)]) -> f32 {
+    let font = FontId::proportional(13.0);
+    items.iter().map(|(_, t, _)| ui.painter().layout_no_wrap(t.to_string(), font.clone(), TEXT).size().x + 40.0).sum()
+}
+
+/// `segmented` with icons only, for a narrow place: the names go into the tooltips.
+pub fn segmented_icons(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)], current: usize) -> Option<usize> {
+    let mut out = None;
+    let (h, w) = (28.0, 36.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w * items.len() as f32, h), Sense::hover());
+    ui.painter().rect(rect, RADIUS, SURFACE, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    for (k, (icon, text, tip)) in items.iter().enumerate() {
+        let r = Rect::from_min_size(egui::pos2(rect.left() + w * k as f32, rect.top()), vec2(w, h));
+        let resp = ui.interact(r, ui.id().with(("seg", k, *text)), Sense::click()).on_hover_text(format!("{text}: {tip}"));
+        mark(ui.ctx(), format!("seg:{text}"), r);
+        let on = k == current;
+        if on {
+            ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, ACCENT_BG);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, SURFACE_HI);
+        }
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), *icon, if on { ACCENT } else { Color32::from_gray(190) }, set);
+        if resp.clicked() {
+            out = Some(k);
+        }
     }
     out
 }

@@ -1391,6 +1391,11 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         focus = None;
         fix = None;
     }
+    // a door or a button made of blocks is selected by its blocks
+    if let Some(id) = focus.filter(|id| !cx.ed.doc.is_point(*id)) {
+        cx.actions.push(Action::Mech(crate::mech::MechReq::Select { id, focus: true }));
+        focus = None;
+    }
     if let Some(id) = focus {
         cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
         cx.actions.push(Action::Focus { ids: Some(vec![id]) });

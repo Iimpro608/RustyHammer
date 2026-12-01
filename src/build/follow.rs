@@ -208,7 +208,7 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
             for (id, t, e) in &leaves {
                 if tags.contains(t) {
                     match moved_leaves.get(t) {
-                        Some(n) => put(&mut ents, *id, Some(n.clone())),
+                        Some(n) => put(&mut ents, *id, Some(leaf::carry(e, n.clone()))),
                         None => put(&mut ents, *id, Some(without_leaf_key(e))),
                     }
                 }
@@ -249,7 +249,7 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
                 let Some(t) = x.get(leaf::KEY).map(str::to_string) else { continue };
                 if tags.contains(&t) {
                     *e = Some(match moved_leaves.get(&t) {
-                        Some(n) => n.clone(),
+                        Some(n) => leaf::carry(x, n.clone()),
                         None => without_leaf_key(x),
                     });
                 }

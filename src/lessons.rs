@@ -23,6 +23,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/castle.json"),
     include_str!("../assets/lessons/nature.json"),
     include_str!("../assets/lessons/blocks.json"),
+    include_str!("../assets/lessons/door.json"),
 ];
 
 #[derive(Deserialize, Clone, Debug)]
@@ -804,6 +805,13 @@ fn chrono_free_stamp() -> String {
     format!("{:02}{:02}{:02}", (s / 3600) % 24, (s / 60) % 60, s % 60)
 }
 
+const POINTED: &str = "wf_lesson_point";
+
+/// Whether the step of the running lesson points at this widget (as of the last frame).
+pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m == name))
+}
+
 /// The picker window and the step card with its highlight.
 pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<UiState>>, settings: Res<crate::settings::Settings>, mut actions: ResMut<Actions>, presets: Res<crate::foliage::Presets>) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
@@ -817,10 +825,12 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved})));
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
     }
+    ctx.data_mut(|d| d.remove_temp::<Vec<String>>(egui::Id::new(POINTED)));
     let Some(u) = u else { return Ok(()) };
     let Some((li, si)) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return Ok(()) };
     let Some(lesson) = l.list.get(li).cloned() else { return Ok(()) };
     let Some(step) = lesson.steps.get(si) else { return Ok(()) };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(POINTED), step.point.clone()));
     // the full layout keeps the kinds inside the folded filter block
     if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));

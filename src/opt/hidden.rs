@@ -377,6 +377,21 @@ pub fn brushes_of(doc: &Doc) -> Vec<BrushIn> {
         .collect()
 }
 
+/// The same as brushes_of, from blocks already copied off the document.
+pub fn brushes_from(solids: &[super::detail::SolidIn]) -> Vec<BrushIn> {
+    solids
+        .iter()
+        .filter_map(|s| {
+            let kind = match s.class.as_deref() {
+                None => Kind::World,
+                Some("func_detail") => Kind::Detail,
+                Some(_) => return None,
+            };
+            Some(BrushIn { id: s.id, kind, text: s.text.clone() })
+        })
+        .collect()
+}
+
 pub(super) fn marks_of(doc: &Doc) -> (HashSet<u64>, Vec<V3>) {
     let mut sides = HashSet::new();
     let mut decals = Vec::new();
@@ -453,6 +468,46 @@ fn write_kept(map: &Path, faces: &[Kept]) -> Result<(), String> {
     std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// Faces repainted since the map was last saved wait here, in the editor's own folder, until the save: the file
+/// beside the map only ever lists faces that are nodraw in the map as saved. It survives a crash, so a restored copy
+/// of unsaved work can still be given back.
+fn pending_path(map: &Path) -> PathBuf {
+    let stem = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
+    crate::app::data::dir().join("nodraw").join(format!("{}.json", crate::catalog::copy_key(&stem, map)))
+}
+
+fn read_pending(map: &Path) -> Vec<Kept> {
+    std::fs::read_to_string(pending_path(map)).ok().and_then(|t| serde_json::from_str::<KeptFile>(&t).ok()).map(|f| f.faces).unwrap_or_default()
+}
+
+fn write_pending(map: &Path, faces: &[Kept]) -> Result<(), String> {
+    let p = pending_path(map);
+    if faces.is_empty() {
+        let _ = std::fs::remove_file(&p);
+        return Ok(());
+    }
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&KeptFile { format: 1, faces: faces.to_vec() }).map_err(|e| e.to_string())?;
+    std::fs::write(&p, text).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// The file's records and the ones waiting for a save; a newer record of a face replaces the older one.
+fn merged(file: Vec<Kept>, pending: &[Kept]) -> Vec<Kept> {
+    let mut out = file;
+    for k in pending {
+        out.retain(|o| !(o.brush == k.brush && same_plane(&o.plane, &k.plane)));
+        out.push(k.clone());
+    }
+    out
+}
+
+/// What the file beside the map should hold: only the records of faces that are nodraw in doc.
+pub fn to_keep(doc: &Doc, all: &[Kept]) -> Vec<Kept> {
+    restorable(doc, all).into_iter().map(|(i, _, _)| all[i].clone()).collect()
+}
+
 fn same_plane(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
@@ -486,6 +541,11 @@ pub fn restorable(doc: &Doc, kept: &[Kept]) -> Vec<(usize, u64, usize)> {
     out
 }
 
+/// Every face that can be given back: from the file beside the map and from this session.
+fn all_kept(doc: &Doc) -> Vec<Kept> {
+    merged(read_kept(&doc.path), &with(|h| h.pending.clone()))
+}
+
 // ------------------------------------------------------------------------------------------ state
 
 pub struct Hidden {
@@ -501,11 +561,15 @@ pub struct Hidden {
     pub back_rev: Option<(u64, u64)>,
     pub note: Option<String>,
     pub scanned: bool,
+    /// Repainted since the last save, for the open map.
+    pending: Vec<Kept>,
+    /// The map as last seen: (opening, saved revision, file), to notice a save and «Сохранить как».
+    saved: Option<(u64, u64, PathBuf)>,
 }
 
 impl Default for Hidden {
     fn default() -> Self {
-        Hidden { rev: (0, 0), found: Vec::new(), skipped: Skipped::default(), cur: 0, ms: 0, busy: false, back: 0, back_rev: None, note: None, scanned: false }
+        Hidden { rev: (0, 0), found: Vec::new(), skipped: Skipped::default(), cur: 0, ms: 0, busy: false, back: 0, back_rev: None, note: None, scanned: false, pending: Vec::new(), saved: None }
     }
 }
 
@@ -523,6 +587,18 @@ fn job() -> &'static Mutex<Option<Slot>> {
 
 pub fn with<R>(f: impl FnOnce(&mut Hidden) -> R) -> R {
     f(&mut cell().lock().unwrap())
+}
+
+/// Another map was opened: what was found on the last one means nothing here. What waits for a save is read
+/// again for the new map by drive.
+pub fn forget() {
+    *job().lock().unwrap() = None;
+    with(|h| {
+        h.busy = false;
+        h.found.clear();
+        h.scanned = false;
+        h.note = None;
+    });
 }
 
 fn start(world: &mut World) -> Result<(), String> {
@@ -579,16 +655,40 @@ pub fn drive(world: &mut World) {
     }
     let Some(ed) = world.get_resource::<Editor>() else { return };
     let rev = (ed.doc.epoch, ed.revision);
-    // another map was opened: what was found on the last one means nothing here
-    with(|h| {
-        if h.scanned && h.rev.0 != rev.0 {
-            h.found.clear();
-            h.scanned = false;
-            h.note = None;
+    let now = (ed.doc.opened, ed.saved_revision, ed.doc.path.clone());
+    let before = with(|h| h.saved.clone());
+    match before {
+        Some((opened, saved, path)) if opened == now.0 => {
+            if (saved != now.1 || path != now.2) && ed.saved_revision == ed.revision {
+                // saved (perhaps under a new name): the file beside it lists what can be given back in it
+                let all = merged(read_kept(&path), &with(|h| h.pending.clone()));
+                let keep = to_keep(&ed.doc, &all);
+                match write_kept(&now.2, &keep) {
+                    Ok(()) => {
+                        // a face put back by an undo before the save waits on, for a redo
+                        let left: Vec<Kept> = all.into_iter().filter(|k| !keep.iter().any(|o| o.brush == k.brush && same_plane(&o.plane, &k.plane))).collect();
+                        if path != now.2 {
+                            let _ = write_pending(&path, &[]);
+                        }
+                        let _ = write_pending(&now.2, &left);
+                        with(|h| h.pending = left);
+                    }
+                    Err(e) => crate::wlog!("невидимые грани: не записал {}: {e}", kept_path(&now.2).display()),
+                }
+                with(|h| h.back_rev = None);
+            }
         }
-    });
+        _ => {
+            let pending = read_pending(&now.2);
+            with(|h| {
+                h.pending = pending;
+                h.back_rev = None;
+            });
+        }
+    }
+    with(|h| h.saved = Some(now));
     if with(|h| h.back_rev) != Some(rev) {
-        let n = restorable(&ed.doc, &read_kept(&ed.doc.path)).len();
+        let n = restorable(&ed.doc, &all_kept(&ed.doc)).len();
         with(|h| {
             h.back = n;
             h.back_rev = Some(rev);
@@ -610,7 +710,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
         by.entry(f.brush).or_default().push(f);
     }
     let mut solids = Vec::new();
-    let mut kept = read_kept(&ed.doc.path);
+    let mut kept = with(|h| h.pending.clone());
     for (id, faces) in &by {
         let (Some(text), Some(owner)) = (ed.doc.solid(*id), ed.doc.solid_owner(*id)) else { continue };
         let mut t = text.to_string();
@@ -623,14 +723,15 @@ fn apply(world: &mut World) -> Result<usize, String> {
         solids.push((*id, Some(t), owner.clone()));
     }
     let path = ed.doc.path.clone();
-    // the old materials go to disk first: a map repainted without them could not be given back
-    let was = read_kept(&path);
-    write_kept(&path, &kept)?;
+    // the old materials go to disk first: a map repainted without them could not be given back, even after a crash
+    let was = with(|h| h.pending.clone());
+    write_pending(&path, &kept)?;
     crate::brushes::ensure_material(world, NODRAW);
     if let Err(e) = editor::apply_mixed(world, LABEL, Vec::new(), solids) {
-        let _ = write_kept(&path, &was);
+        let _ = write_pending(&path, &was);
         return Err(e);
     }
+    with(|h| h.pending = kept);
     let n = picked.len();
     with(|h| {
         h.found.clear();
@@ -643,7 +744,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
 
 fn restore(world: &mut World) -> Result<usize, String> {
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
-    let kept = read_kept(&ed.doc.path);
+    let kept = all_kept(&ed.doc);
     let back = restorable(&ed.doc, &kept);
     if back.is_empty() {
         return Err("на карте нет граней, перекрашенных здесь".into());
@@ -737,11 +838,16 @@ pub fn add(app: &mut App) {
     app.add_systems(Update, (drive, draw));
 }
 
-fn draw(mut g: Gizmos<HiddenLines>, view: Option<Res<crate::editor::ViewState>>) {
+fn draw(mut g: Gizmos<HiddenLines>, view: Option<Res<crate::editor::ViewState>>, ed: Option<Res<Editor>>) {
     if view.is_none_or(|v| v.mode != crate::modes::Mode::Opt) {
         return;
     }
+    let now = ed.map(|e| (e.doc.epoch, e.revision));
     let h = cell().lock().unwrap();
+    // marks of a search the map has moved on from would point at faces that are no longer so
+    if now != Some(h.rev) {
+        return;
+    }
     for (i, f) in h.found.iter().enumerate() {
         let c = if i == h.cur { Color::srgb(0.2, 0.95, 1.0) } else if f.on { Color::srgb(1.0, 0.55, 0.1) } else { Color::srgb(0.55, 0.55, 0.55) };
         let pts: Vec<Vec3> = f.poly.iter().map(|p| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).collect();

@@ -1,4 +1,20 @@
-# Integration state, 2026-11-30 night
+# Integration state, 2026-12-01 05:25 (machine shut down by the owner's timer)
+
+- Published: build 18 `20261201-043122-ac492cf` (integration = ac492cf), prev build 17 `20261130-222805-be981c0`.
+- `batch` = 37a5dc2 = batch 19, builds clean, NOT published. Contents on top of 18: ux 56d3d62 (top bar, big catalogue,
+  long press stays a click), assets b7ce8f5 (Alt lift, guide), world 3069d59 (game-light views), light bd32d14
+  (mechanisms), terrain 888d428 (per-point sculpt cap, 96 per press), one-line Esc fix for the guide.
+- Blockers found on the merged build, see docs/NIGHT_1201.md «Итог перед выключением»: sculpting at 18 fps against 62 on
+  build 18 (t2.py at 1.0; cause not found — bisect by leaving one branch out); mech.py at 1.5 «the opening got a
+  prop_door_rotating» fails (56/63, 63/63 at 1.0); world_light_tools.py at 1.5 «the moved block is drawn lit» (39/40);
+  newmap_builddialog.py at 1.5 flaky since build 17 («no rect newmap:create»).
+- Not merged: ux 87c05bc..2c245cd (work modes), no review yet.
+- Rig: batch19.ps1 (gate), batch19b.ps1 (reruns; patches the private assetslib.py / assets_guide.py paths),
+  batch19c.ps1 (t2, castle lesson, t2h). Logs res/b19_gate.log, b19b_gate.log, b19c_gate.log. Graph not refreshed.
+- Next: bisect the sculpt slowdown, the two 1.5 failures, full set on batch 19 at 1.0 and 1.5, review of the unread
+  commits, publish; then merge the modes.
+
+# Earlier: 2026-11-30 night
 
 ## STOPPED 2026-11-30 ~14:50 (token limit) — exact state
 - integration = 9e67dde (batch 12 exe e47f885 + scripts-only GPU slots). Published current: 20261130-133614-e47f885 (batch 12),

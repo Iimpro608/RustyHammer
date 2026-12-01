@@ -3091,10 +3091,11 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         }
         // the same commands the keys run on selected blocks, each with its key
         let b = |ui: &mut egui::Ui, icon: Icon, tip: &str, c: crate::cmds::Cmd, mark: &str| {
+            // a square button as before, the cap in its corner when short enough
             let key = crate::ui::keycap::cmd(c);
-            let r = theme::icon_key_button(ui, set, icon, tip, false, 28.0, key.as_deref());
+            let (r, capped) = theme::icon_button_key(ui, set, icon, tip, false, true, 28.0, key.as_deref());
             theme::mark(ui.ctx(), mark.to_string(), r.rect);
-            if let Some(k) = key.as_deref() {
+            if let Some(k) = key.as_deref().filter(|_| capped) {
                 crate::ui::keycap::note(ui.ctx(), mark.to_string(), k);
             }
             r.clicked()

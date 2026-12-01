@@ -794,11 +794,11 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let icons = &u.icons;
                 let b = |ui: &mut egui::Ui, c: Cmd, active: bool, out: &mut Vec<Cmd>| {
-                    let key = keycap::cmd(c);
-                    let r = theme::icon_key_button(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, 24.0, key.as_deref());
+                    let cap = keycap::cap(c);
+                    let r = theme::icon_key_button(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, 24.0, cap.as_ref());
                     let mark = format!("bar:{}", cmds::def(c).id);
                     theme::mark(ui.ctx(), mark.clone(), r.rect);
-                    if let Some(k) = key.as_deref() {
+                    if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
                         keycap::note(ui.ctx(), mark, k);
                     }
                     if r.clicked() {
@@ -886,10 +886,10 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if r.clicked() {
                     out.push(Cmd::ToolCutout);
                 }
-                let key = keycap::cmd(Cmd::ToolFaces);
-                let r = theme::chip_key(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false, key.as_deref()).on_hover_text("Материал и текстура выбранных блоков");
+                let cap = keycap::cap(Cmd::ToolFaces);
+                let r = theme::chip_key(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false, cap.as_ref()).on_hover_text("Материал и текстура выбранных блоков");
                 theme::mark(ui.ctx(), "bar:faces", r.rect);
-                if let Some(k) = key.as_deref() {
+                if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
                     keycap::note(ui.ctx(), "bar:faces", k);
                 }
                 if r.clicked() {
@@ -965,10 +965,10 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
                     ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format!("· {} из {n}", c + 1), font, TEXT_FAINT);
                 }
                 let step_button = |ui: &mut egui::Ui, icon: Icon, c: Cmd, mark: &str| {
-                    let key = keycap::cmd(c);
-                    let r = theme::icon_key_button(ui, icons, icon, &cmds::tip(c, s), false, 22.0, key.as_deref());
+                    let cap = keycap::cap(c);
+                    let r = theme::icon_key_button(ui, icons, icon, &cmds::tip(c, s), false, 22.0, cap.as_ref());
                     theme::mark(ui.ctx(), mark.to_string(), r.rect);
-                    if let Some(k) = key.as_deref() {
+                    if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
                         keycap::note(ui.ctx(), mark.to_string(), k);
                     }
                     r

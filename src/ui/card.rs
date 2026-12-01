@@ -198,10 +198,10 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, c: Option<Cmd>| {
-            let key = c.and_then(super::keycap::cmd);
-            let r = theme::chip_key(ui, set, Some(icon), text, None, false, key.as_deref()).on_hover_text(tip);
+            let cap = c.and_then(super::keycap::cap);
+            let r = theme::chip_key(ui, set, Some(icon), text, None, false, cap.as_ref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
-            if let Some(k) = key.as_deref() {
+            if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
                 super::keycap::note(ui.ctx(), format!("card:{text}"), k);
             }
             r.clicked()
@@ -256,10 +256,11 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, on: bool, active: bool| {
             // a scope here would start its own row and stop the wrapping
-            let key = chip_cmd(text).and_then(super::keycap::cmd);
-            let r = theme::chip_key(ui, set, Some(icon), text, None, active, key.as_deref()).on_hover_text(tip);
+            // a chip that does nothing when clicked keeps the room of its cap but shows no key
+            let cap = chip_cmd(text).and_then(super::keycap::cap).map(|c| if on { c } else { super::keycap::Cap { text: None, ..c } });
+            let r = theme::chip_key(ui, set, Some(icon), text, None, active, cap.as_ref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
-            if let Some(k) = key.as_deref() {
+            if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
                 super::keycap::note(ui.ctx(), format!("card:{text}"), k);
             }
             on && r.clicked()

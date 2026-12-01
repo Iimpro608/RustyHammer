@@ -166,6 +166,8 @@ pub struct UiState {
     pub hit: Option<(Vec3, Vec3)>,
     over_ui: bool,
     typing: bool,
+    /// The right button is down: the letters fly the camera.
+    flying: bool,
     /// A menu or a drop-down of the interface is open: letter keys stay off the map.
     popup_open: bool,
     /// A refusal or an error shown over the view for a few seconds, and the status text it came from.
@@ -300,6 +302,7 @@ impl UiState {
             hit: None,
             over_ui: false,
             typing: false,
+            flying: false,
             popup_open: false,
             toast: None,
             toast_src: None,
@@ -731,6 +734,7 @@ fn hotkeys(
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    ui.flying = buttons.pressed(MouseButton::Right);
     let kc = key_ctx(&ui, &view, &set);
     // Alt and a number: the work modes, from anywhere and in the middle of a drag too (the switch drops it)
     if !ui.typing && alt && !ctrl && !shift {
@@ -741,7 +745,7 @@ fn hotkeys(
             }
         }
     }
-    if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
+    if kc.typing || kc.busy {
         return;
     }
     let jp = |k| keys.just_pressed(k);
@@ -846,7 +850,7 @@ fn hotkeys(
         }
     }
     // a carried thing takes R to turn (handles), with any modifier
-    if ui.hd.drag.is_some() && jp(KeyCode::KeyR) {
+    if kc.held.iter().any(|k| jp(*k)) {
         return;
     }
     if !ctrl && !alt {
@@ -879,8 +883,8 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if matches!(u.tool, Tool::Place(_)) {
         v.extend([KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyR]);
     }
-    // what is carried turns with R; so does the build tool's roof ridge and the terrain stamp
-    if u.hd.drag.is_some() || u.tool == Tool::Build || (u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Stamp) {
+    // the build tool turns its roof ridge with R, the terrain stamp turns with it too
+    if u.tool == Tool::Build || (u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Stamp) {
         v.push(KeyCode::KeyR);
     }
     // the build strip takes 1-9 while it is open
@@ -917,7 +921,17 @@ pub(crate) fn key_ctx(u: &UiState, view: &ViewState, set: &Settings) -> cmds::Ke
     let mode = view.mode;
     let mode_tools = if mode == crate::modes::Mode::All { 0 } else { crate::modes::tools(mode, u.simple && !u.mode_more).len() };
     let covered = u.browser.big && u.extra.ctx.is_none();
-    cmds::KeyCtx { hammer: set.hotkeys == "hammer", mode, mode_tools, kept: kept_keys(u), covered }
+    let held = if u.hd.drag.is_some() { vec![KeyCode::KeyR] } else { Vec::new() };
+    cmds::KeyCtx {
+        hammer: set.hotkeys == "hammer",
+        mode,
+        mode_tools,
+        kept: kept_keys(u),
+        held,
+        typing: u.typing,
+        busy: u.flying || u.drag.is_some(),
+        covered,
+    }
 }
 
 /// Layer switches: the «Слои» menu and its pinned window.
@@ -2612,10 +2626,11 @@ fn ui_system(
                 let mut c = None;
                 // a window icon with its key cap, when the key is short enough for the corner
                 let win = |ui: &mut egui::Ui, mark: &str, icon: Icon, tip: &str, on: bool, ok: bool, c: Cmd| {
-                    let (r, capped) = theme::icon_button_key(ui, set, icon, tip, on, ok, 28.0, keycap::cmd(c).as_deref().filter(|_| ok));
+                    let key = if ok { keycap::cmd(c) } else { None };
+                    let (r, capped) = theme::icon_button_key(ui, set, icon, tip, on, ok, 28.0, key.as_deref());
                     theme::mark(ui.ctx(), mark.to_string(), r.rect);
-                    if capped {
-                        keycap::note(ui.ctx(), mark.to_string(), &keycap::cmd(c).unwrap_or_default());
+                    if let Some(k) = key.as_deref().filter(|_| capped) {
+                        keycap::note(ui.ctx(), mark.to_string(), k);
                     }
                     r
                 };
@@ -2876,7 +2891,11 @@ fn ui_system(
                         let Some(d) = cmds::by_id(id) else { continue };
                         let label = more::short(d.cmd).unwrap_or(d.label);
                         let active = more::tool_of(d.cmd).is_some_and(|tl| same(&tl));
-                        if theme::tool_tile_key(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, true, h, keycap::cmd(d.cmd).as_deref()) {
+                        // dimmed, without its key, while it has nothing to work on
+                        let n = if sel.ids.is_empty() && cmds::brush_verb(d.cmd) { brush_count } else { sel.ids.len() };
+                        let props = ed.as_ref().map_or(0, |e| sel.ids.iter().filter(|id| e.doc.get(**id).and_then(crate::scene::prop_model).is_some()).count());
+                        let ok = cmds::enabled(d.cmd, ready, n, props);
+                        if theme::tool_tile_key(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, ok, h, keycap::cmd(d.cmd).as_deref()) {
                             run.push(d.cmd);
                         }
                     }
@@ -3571,6 +3590,7 @@ fn ui_system(
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
         actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));
+        actions.ui_report["typing"] = serde_json::json!(u.typing);
         actions.ui_report["menu_keys"] = serde_json::Value::Object(pairs(&u.extra.menu_keys));
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);

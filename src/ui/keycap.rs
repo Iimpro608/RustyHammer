@@ -2,6 +2,7 @@
 //! text comes from [`cmds::resolve`], the same answer the key handler acts on, so a cap disappears where its
 //! key would do something else (another mode, a tool that keeps the key) and follows the chosen key set.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bevy_egui::egui::{self, FontId, Galley, Painter, Pos2, Rect, Stroke, vec2};
@@ -15,18 +16,41 @@ const PX: f32 = 9.5;
 const PAD_X: f32 = 3.0;
 const PAD_Y: f32 = 1.0;
 
+/// The answers for one state of the keys, worked out when that state changes rather than per button.
+#[derive(Default)]
 struct Now {
     kc: KeyCtx,
     show: bool,
+    /// The key that runs the command now.
+    live: HashMap<Cmd, String>,
+    /// The longest of the command's keys: a cap that may come and go keeps this much room.
+    slot: HashMap<Cmd, String>,
+    mode_tool: Vec<Option<String>>,
+    modes: Vec<(Mode, String)>,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
 
-/// Called once per interface pass, before anything is drawn.
+/// Called once per interface pass with the state the key handler sees.
 pub fn set_frame(kc: KeyCtx, show: bool) {
-    if let Ok(mut n) = NOW.lock() {
-        *n = Some(Now { kc, show });
+    let Ok(mut n) = NOW.lock() else { return };
+    if let Some(now) = n.as_mut().filter(|now| now.kc == kc) {
+        now.show = show;
+        return;
     }
+    let mut now = Now { show, ..Default::default() };
+    for d in cmds::DEFS {
+        if let Some(k) = cmds::live_key(&kc, d.cmd) {
+            now.live.insert(d.cmd, cmds::key_name(&k));
+        }
+        if let Some(w) = cmds::keys_in(d.cmd, kc.hammer).iter().map(cmds::key_name).max_by_key(|t| t.chars().count()) {
+            now.slot.insert(d.cmd, w);
+        }
+    }
+    now.mode_tool = (0..cmds::DIGITS.len()).map(|i| cmds::mode_tool_key(&kc, i).map(|k| cmds::key_name(&k))).collect();
+    now.modes = crate::modes::MODES.iter().filter_map(|m| cmds::mode_key(&kc, m.mode).map(|k| (m.mode, cmds::key_name(&k)))).collect();
+    now.kc = kc;
+    *n = Some(now);
 }
 
 fn with<R>(f: impl FnOnce(&Now) -> Option<R>) -> Option<R> {
@@ -36,22 +60,34 @@ fn with<R>(f: impl FnOnce(&Now) -> Option<R>) -> Option<R> {
 /// The cap of a command's button: its first key that runs it now. None without a key, with a key that is
 /// dead here, or with caps switched off in the settings.
 pub fn cmd(c: Cmd) -> Option<String> {
-    with(|n| if n.show { cmds::live_key(&n.kc, c).map(|k| cmds::key_name(&k)) } else { None })
+    with(|n| if n.show { n.live.get(&c).cloned() } else { None })
+}
+
+/// A cap beside a button's words. It keeps its room while the key is dead, so a bar does not change size
+/// with the state: `slot` is the room, `text` the key when it works now.
+pub struct Cap {
+    pub text: Option<String>,
+    pub slot: String,
+}
+
+/// The room and the key of a command's button; None when the command has no key or caps are off.
+pub fn cap(c: Cmd) -> Option<Cap> {
+    with(|n| if n.show { n.slot.get(&c).map(|s| Cap { text: n.live.get(&c).cloned(), slot: s.clone() }) } else { None })
 }
 
 /// The key a menu row shows on its right, as menus always do: the setting does not hide it.
 pub fn menu(c: Cmd) -> String {
-    with(|n| cmds::live_key(&n.kc, c).map(|k| cmds::key_name(&k))).unwrap_or_default()
+    with(|n| n.live.get(&c).cloned()).unwrap_or_default()
 }
 
 /// The number key of the tool at place `i` of a work mode's strip.
 pub fn mode_tool(i: usize) -> Option<String> {
-    with(|n| if n.show { cmds::mode_tool_key(&n.kc, i).map(|k| cmds::key_name(&k)) } else { None })
+    with(|n| if n.show { n.mode_tool.get(i).cloned().flatten() } else { None })
 }
 
 /// Alt and the mode's number, for the list of modes.
 pub fn mode(m: Mode) -> String {
-    with(|n| cmds::mode_key(&n.kc, m).map(|k| cmds::key_name(&k))).unwrap_or_default()
+    with(|n| n.modes.iter().find(|(x, _)| *x == m).map(|(_, t)| t.clone())).unwrap_or_default()
 }
 
 /// Remembers the cap drawn on the widget marked `mark`, for the control port's `ui` report.
@@ -81,12 +117,13 @@ pub fn take(ctx: &egui::Context) -> (Vec<(String, String)>, Vec<(String, String)
 }
 
 fn galley(p: &Painter, text: &str) -> std::sync::Arc<Galley> {
-    p.layout_no_wrap(text.to_string(), FontId::proportional(PX), theme::TEXT_DIM)
+    // the ink comes when painting: a lit cap is drawn in the accent
+    p.layout_no_wrap(text.to_string(), FontId::proportional(PX), egui::Color32::PLACEHOLDER)
 }
 
 /// The two lines of a stacked cap are a touch smaller, so «Ctrl» fits beside a strip icon.
 fn galley_small(p: &Painter, text: &str) -> std::sync::Arc<Galley> {
-    p.layout_no_wrap(text.to_string(), FontId::proportional(PX - 0.5), theme::TEXT_DIM)
+    p.layout_no_wrap(text.to_string(), FontId::proportional(PX - 0.5), egui::Color32::PLACEHOLDER)
 }
 
 /// Size of a one-line cap.
@@ -189,5 +226,17 @@ mod tests {
         assert_eq!(cmds::live_key(&covered, Cmd::Delete), None);
         assert_eq!(cmds::live_key(&covered, Cmd::Save).map(|k| cmds::key_name(&k)).as_deref(), Some("Ctrl+S"));
         assert!(cmds::mode_key(&covered, Mode::Blocks).is_some());
+        // a handle drag keeps R with any modifier, so no R chord has a cap then
+        let held = KeyCtx { held: vec![KeyCode::KeyR], ..Default::default() };
+        for (ctrl, shift, alt) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+            assert_eq!(cmds::resolve(&held, &cmds::Key { code: KeyCode::KeyR, ctrl, shift, alt }), None);
+        }
+        // typing: nothing; flying or dragging: only the work modes
+        let typing = KeyCtx { typing: true, ..Default::default() };
+        assert!(cmds::mode_key(&typing, Mode::Blocks).is_none());
+        assert_eq!(cmds::live_key(&typing, Cmd::Save), None);
+        let busy = KeyCtx { busy: true, ..Default::default() };
+        assert!(cmds::mode_key(&busy, Mode::Blocks).is_some());
+        assert_eq!(cmds::live_key(&busy, Cmd::ToolSelect), None);
     }
 }

@@ -197,9 +197,9 @@ pub fn icon_button_key(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active
 
 /// A wide icon button: the icon, then its key cap beside it. For bars that can grow (the buttons over the
 /// selection), where a corner cap would cover the icon.
-pub fn icon_key_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, size: f32, key: Option<&str>) -> Response {
-    let cap = key.map(|k| super::keycap::size(ui.painter(), k));
-    let w = size + cap.map_or(0.0, |c| c.x + 3.0);
+pub fn icon_key_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, size: f32, cap: Option<&super::keycap::Cap>) -> Response {
+    let room = cap.map(|c| super::keycap::size(ui.painter(), &c.slot));
+    let w = size + room.map_or(0.0, |r| r.x + 3.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, size), Sense::click());
     let hovered = resp.hovered();
     let bg = if active { ACCENT_BG } else if hovered { SURFACE_HI } else { Color32::TRANSPARENT };
@@ -207,8 +207,9 @@ pub fn icon_key_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active
     ui.painter().rect_filled(rect, RADIUS, bg);
     let isz = (size * 0.62).round();
     icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(rect.left() + size / 2.0, rect.center().y), vec2(isz, isz)), icon, fg, set);
-    if let (Some(k), Some(c)) = (key, cap) {
-        super::keycap::paint_at(ui.painter(), egui::pos2(rect.left() + size - 1.0, rect.center().y - c.y / 2.0), k, active);
+    if let Some(k) = cap.and_then(|c| c.text.as_deref()) {
+        let s = super::keycap::size(ui.painter(), k);
+        super::keycap::paint_at(ui.painter(), egui::pos2(rect.left() + size - 1.0, rect.center().y - s.y / 2.0), k, active);
     }
     resp.on_hover_text(tip)
 }
@@ -281,7 +282,7 @@ pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: O
 }
 
 /// [`chip`] with the key that does the same, dim, after its words.
-pub fn chip_key(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool, key: Option<&str>) -> Response {
+pub fn chip_key(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool, cap: Option<&super::keycap::Cap>) -> Response {
     let font = FontId::proportional(12.5);
     let label = match count {
         Some(n) => format!("{text}  {n}"),
@@ -289,7 +290,7 @@ pub fn chip_key(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, coun
     };
     let galley = ui.painter().layout_no_wrap(label, font, if on { TEXT } else { Color32::from_gray(195) });
     let has_icon = icon.is_some_and(|i| icons::has_art(i, set));
-    let key_w = key.map_or(0.0, |k| super::keycap::size(ui.painter(), k).x + 6.0);
+    let key_w = cap.map_or(0.0, |c| super::keycap::size(ui.painter(), &c.slot).x + 6.0);
     let w = galley.size().x + 18.0 + if has_icon { 18.0 } else { 0.0 } + key_w;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let bg = if on {
@@ -308,7 +309,7 @@ pub fn chip_key(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, coun
     }
     let text_w = galley.size().x;
     ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, TEXT);
-    if let Some(k) = key {
+    if let Some(k) = cap.and_then(|c| c.text.as_deref()) {
         let s = super::keycap::size(ui.painter(), k);
         super::keycap::paint_at(ui.painter(), egui::pos2(x + text_w + 6.0, rect.center().y - s.y / 2.0), k, on);
     }

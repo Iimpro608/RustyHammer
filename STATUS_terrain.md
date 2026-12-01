@@ -599,3 +599,36 @@ Each was reproduced first; each check fails on the code before the fix.
 - Through ownport.py, 1.0 and 1.5: t2h 34/34, t2 23/23 (held press +46.9), t7s 27/27, tsn new 67/67; unit tests
   in `sculpt::` 3/3.
 - Not covered: Noise brush under the cap with real input (unit-level only); mirror copies under the cap.
+
+### Per-point cap: robustness (2026-12-01)
+
+- The press record checks each patch entry against the patch as it is now (face, side, vertex count) and starts
+  that entry again on mismatch; a changed patch count drops the whole record; a vertex past the record gets no
+  room. The press-start height is used only when its snapshot still fits the patch. No indexing can panic here.
+- Patches that seam closing moves but the brush did not touch get their pre-dab heights as baseline, so a seam
+  shared by two patches moves at most 48 from where the press found it on both sides.
+- Rule for Shift during a press: smoothing does not count against the limit. When shaping resumes, the limit is
+  measured from the press-start height as before; a point already outside it is never taken further out, it can
+  only move back in.
+- The «предел» hint shows only when the limit changed the target of the middle of the brush (Noise included).
+- A press ends as a release would (one undo step) when the tool changes, on Esc, when the window loses focus,
+  when the button is up without the brush seeing it, or is dropped when the map is replaced (`guard_stroke`).
+- Unit tests: record mismatch, seam baseline, shaping after smoothing (sculpt:: 6/6). t2h now also checks every
+  stroke for seam vertices moved, the deepest change ≤ 48 and no gap at seams.
+
+### Cap 96 per press; the castle lesson's hill (2026-12-01)
+
+- With 48 per press the castle and nature lessons (step «Рельеф», `rise: 72`) could not be done: holding and
+  circling in one press can never reach 72 when every point stops at 48, and one quick pass at the default
+  strength (72) was cut to 48 too. The limit is now 96 per press: above one default pass, so strokes and the
+  lesson's hold-and-circle make a full hill; a long hold in one place still stops (at 96, a broad bump over the
+  radius, not a spike). Numbers above at 48 are from before this change.
+- `t2h.py`: the lesson's stroke (raise, strength 35, hold 1.5 s, circle ±150 with 1.5 s at each corner) must make
+  72..96; strokes use strength 100 so a pass is past the cap; t2 expects a long hold to stop at ≤ 96.
+- Merged `batch` (3069d59). t2h 1.0 and 1.5: hold+fly +95.5, second press +95.5 (+190.9), rub +95.5, drift
+  +95.98, lesson stroke +96.0; strokes at the quarters: across 95.6/95.2/92.3, toward 94.5, slope 96.0/94.9/94.2,
+  away 70.5/86.8/87.2 (a stroke away from a low camera covers far ground in few dabs; check now asks > 0.7 of
+  the cap and 0.7 of the across volume). Seams: 30–80 seam vertices moved per stroke, gap 0.000.
+- t2 on the merged tree: hold +93.8 ok; FAIL «dabs 18–19» and «frame rate while sculpting» mean 12–13 fps at 1.0
+  and 1.5. The batch exe 0a2043a (without these fixes) shows the same 11–15 fps and dabs 20 on t2, so the
+  slowdown came in with the merge, not from the cap; not investigated yet.

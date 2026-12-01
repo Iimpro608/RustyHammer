@@ -143,6 +143,19 @@ pub fn work_rect() -> Rect {
     WORK.lock().ok().and_then(|w| *w).unwrap_or(Rect::EVERYTHING)
 }
 
+static VIEW: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+
+/// The 3D view between the tool column and the side panel, as the last frame laid it out.
+pub fn view_rect() -> Rect {
+    VIEW.lock().ok().and_then(|w| *w).unwrap_or_else(work_rect)
+}
+
+pub fn set_view_rect(r: Rect) {
+    if let Ok(mut w) = VIEW.lock() {
+        *w = Some(r);
+    }
+}
+
 pub fn set_work_rect(r: Rect) {
     if let Ok(mut w) = WORK.lock() {
         *w = Some(r);

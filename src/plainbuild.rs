@@ -1053,6 +1053,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
     }
     // vbsp.log of the output folder is the last run of any map built there; this one stays with the map
     let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
+    let lost = crate::opt::lost_of(&published);
+    st.lock().unwrap().lost = lost;
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
     let mut nav_said = Value::Null;

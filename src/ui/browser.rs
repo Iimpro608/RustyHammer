@@ -169,7 +169,9 @@ pub fn kind_tint(icon: Icon) -> Color32 {
         Icon::EntSoundscape => Color32::from_rgb(120, 210, 220),
         Icon::EntSprite => Color32::from_rgb(255, 232, 190),
         Icon::EntSpawn => Color32::from_rgb(140, 220, 140),
-        Icon::EntParticles | Icon::EntFog => Color32::from_rgb(190, 196, 210),
+        Icon::EntParticles | Icon::EntFog | Icon::EntSmoke | Icon::EntSteam => Color32::from_rgb(190, 196, 210),
+        Icon::EntSpark => Color32::from_rgb(255, 226, 120),
+        Icon::EntCubemap => Color32::from_rgb(170, 214, 240),
         _ => Color32::from_gray(205),
     }
 }

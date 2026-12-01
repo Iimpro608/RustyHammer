@@ -41,8 +41,15 @@ def log():
 
 
 def new_map(e):
-    until(lambda: e.rect('start:new'), 60)
+    before = e.wait_rect('start:new', 60)
     e.click('start:new', frames=6)
+    if not until(lambda: e.rect('newmap:create'), 20):
+        u = e.ui()
+        print('no «Новая карта» dialog:', e.shot('no_dialog'), flush=True)
+        print('  start:new', before, '->', e.rect('start:new'), 'pointer', u.get('pointer'), 'over_ui', u.get('over_ui'),
+              'popup', u.get('popup_open'), 'windows', u.get('windows'), flush=True)
+        print('  app', e.app(), flush=True)
+        raise RuntimeError('no rect newmap:create')
     e.click('newmap:create', frames=6)
     e.wait_loaded()
     e.settle(10)

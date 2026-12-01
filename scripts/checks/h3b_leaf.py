@@ -64,7 +64,7 @@ try:
     w = south()
     o = w['ops'][0] if w['ops'] else {}
     lv = leaves()
-    check(len(lv) == 1 and 'it_doora' in (lv[0]['model'] or ''), f'door leaf prop: {lv}')
+    check(len(lv) == 1 and 'door01_left' in (lv[0]['model'] or ''), f'working door leaf: {lv}')
     check(o.get('w', 0) >= 32 and o.get('h', 0) >= 72 and not o.get('arch'), f'opening cut to the leaf: {o}')
     if lv:
         x, y, z = (float(v) for v in lv[0]['origin'].split())
@@ -83,25 +83,25 @@ try:
 
     # 3. the door dragged along the wall: its leaf goes along, in one undo step
     ed.click('build:op:door')
-    door_tag = next(l for l in leaves() if 'doora' in l['model'])['tag']
+    door_tag = next(l for l in leaves() if 'door01' in l['model'])['tag']
     at0 = south()['ops'][0]['at']
     d = px((-256 + at0, -262, 40))[0]
     ed.inp({'move': d}, {'wait': 4}, {'press': 'left'}, {'drag': {'to': px((-256 + at0 + 48, -262, 40))[0], 'frames': 14}}, {'wait': 3}, {'release': 'left'}, frames=8)
     at1 = south()['ops'][0]['at']
     lv = leaves()
-    dl = [l for l in lv if 'doora' in l['model']]
+    dl = [l for l in lv if 'door01' in l['model']]
     check(at1 != at0 and len(dl) == 1 and dl[0]['tag'] != door_tag and float(dl[0]['tag'].split(';')[2]) == at1,
           f'leaf moved with the door: {at0} -> {at1}, {[l["tag"] for l in dl]}')
     check(len(lv) == 2, f'window leaf untouched: {len(lv)}')
     ctrl('z')
-    check(south()['ops'][0]['at'] == at0 and [l['tag'] for l in leaves() if 'doora' in l['model']] == [door_tag], 'one undo puts door and leaf back')
+    check(south()['ops'][0]['at'] == at0 and [l['tag'] for l in leaves() if 'door01' in l['model']] == [door_tag], 'one undo puts door and leaf back')
 
     # 4. Delete fills the window in and takes its leaf
     wat = next(o['at'] for o in south()['ops'] if o['kind'] == 'window')
     ed.inp({'move': px((-256 + wat, -262, 70))[0]}, {'wait': 4}, frames=4)
     ed.key('Delete')
     lv = leaves()
-    check(len(lv) == 1 and 'doora' in lv[0]['model'], f'filled window took its leaf: {[l["model"] for l in lv]}')
+    check(len(lv) == 1 and 'door01' in lv[0]['model'], f'filled window took its leaf: {[l["model"] for l in lv]}')
 
     # 5. a door without a leaf
     ed.click('build:op_leaf')

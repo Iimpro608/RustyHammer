@@ -269,6 +269,10 @@ pub fn thing_of_class(c: &str, model: bool) -> Thing {
     if c == "prop_door_rotating" || game_class(c) {
         return Thing::Game;
     }
+    // a ladder and a picture are put on a wall with «Строить» and move with the house: picked with the blocks
+    if c == crate::ladder::CLASS || c == crate::ladder::DISMOUNT || c == crate::decal::CLASS {
+        return Thing::Block;
+    }
     if model {
         return Thing::Model;
     }
@@ -432,6 +436,9 @@ mod tests {
         }
         assert_eq!(thing_of_class("prop_static", true), Thing::Model);
         assert_eq!(thing_of_class("prop_door_rotating", true), Thing::Game);
+        assert_eq!(thing_of_class("func_useableladder", false), Thing::Block);
+        assert_eq!(thing_of_class("info_ladder_dismount", false), Thing::Block);
+        assert_eq!(thing_of_class("info_overlay", false), Thing::Block);
         // whatever a thing is, some mode other than «Всё» picks it
         for t in [Thing::Model, Thing::Block, Thing::Ground, Thing::Light, Thing::Game] {
             assert!(t.home() != Mode::All && t.home().picks(t), "{t:?}");

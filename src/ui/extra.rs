@@ -51,6 +51,8 @@ pub struct RightPress {
     pub raw: f32,
     pub px: f32,
     pub t: Instant,
+    /// Frames seen since the press.
+    pub frames: u32,
 }
 
 #[derive(Default)]
@@ -96,7 +98,7 @@ pub struct ExtraUi {
     pub hide_seen: u64,
     pub hide_plate: Option<(u64, std::time::Instant)>,
     /// Widgets marked last frame, for the control port.
-    pub rects: Vec<(String, egui::Rect)>,
+    pub rects: Vec<theme::Mark>,
     /// Key caps drawn last frame by the mark of their button, and the keys of menu rows.
     pub key_caps: Vec<(String, String)>,
     pub menu_keys: Vec<(String, String)>,
@@ -118,6 +120,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolMove => u.tool = Tool::Move,
         Cmd::ToolRotate => u.tool = Tool::Rotate,
         Cmd::ToolLight => u.tool = Tool::Light,
+        Cmd::ToolThing => u.tool = Tool::Thing,
         Cmd::ToolErase => u.tool = Tool::Erase,
         Cmd::ToolMeasure => u.tool = Tool::Measure,
         Cmd::ToolFigure => u.tool = Tool::Figure,
@@ -140,6 +143,8 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolLadder => u.tool = Tool::Ladder,
+        Cmd::ToolDecal => u.tool = Tool::Decal,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {
                 u.tool = Tool::Scatter;
@@ -283,6 +288,7 @@ pub fn run_cmds(world: &mut World) {
     if let Some(p) = world.resource_mut::<UiState>().extra.ctx_req.take() {
         open_ctx(world, p);
     }
+    super::things::refresh(world);
     let rev = world.resource::<Editor>().revision;
     // bookmarks and variants, a few frames after something may have changed them
     let r = world.resource::<UiState>().extra.refresh_in;
@@ -833,6 +839,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                     }
                     _ => {}
                 }
+                arrange_menu(ui, cx.sel.ids.len(), &mut out);
                 b(ui, Cmd::Delete, false, &mut out);
             });
         });
@@ -844,6 +851,36 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
         cx.actions.push(a);
     }
     u.extra.cmds.extend(out);
+}
+
+/// «Расставить» on the bars over a selection: mirror, line up, space out. Each is a command of the search too.
+fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
+    let m = ui.menu_button("Расставить", |ui| {
+        ui.set_min_width(330.0);
+        ui.label(theme::faint("X — красная стрелка у выбранного в окне, Y — зелёная. Всё одним шагом: Ctrl+Z вернёт."));
+        let row = |ui: &mut egui::Ui, title: &str, need: usize, items: &[(Cmd, &str)], out: &mut Vec<Cmd>| {
+            ui.horizontal(|ui| {
+                ui.add_sized([118.0, 20.0], egui::Label::new(theme::dim(title)));
+                for (c, short) in items {
+                    let ok = n >= need;
+                    let tip = if ok { cmds::def(*c).label.to_string() } else { format!("{} — выберите хотя бы {need}", cmds::def(*c).label) };
+                    let r = ui.add_enabled(ok, egui::Button::new(*short)).on_hover_text(&tip).on_disabled_hover_text(&tip);
+                    theme::mark(ui.ctx(), format!("arrange:{}", cmds::def(*c).id), r.rect);
+                    if r.clicked() {
+                        out.push(*c);
+                        ui.close();
+                    }
+                }
+            });
+        };
+        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y")], out);
+        row(ui, "Выровнять по X", 2, &[(Cmd::AlignXMin, "к хвосту"), (Cmd::AlignXMid, "середины"), (Cmd::AlignXMax, "к острию")], out);
+        row(ui, "Выровнять по Y", 2, &[(Cmd::AlignYMin, "к хвосту"), (Cmd::AlignYMid, "середины"), (Cmd::AlignYMax, "к острию")], out);
+        row(ui, "По высоте", 2, &[(Cmd::AlignZMin, "низ к низу")], out);
+        row(ui, "Поровну", 3, &[(Cmd::SpreadX, "вдоль X"), (Cmd::SpreadY, "вдоль Y")], out);
+    });
+    theme::mark(ui.ctx(), "bar:arrange", m.response.rect);
+    m.response.on_hover_text("Отразить зеркально, выровнять по линии, расставить с равными промежутками");
 }
 
 /// Over selected blocks: the things done to a wall, by name.
@@ -883,8 +920,13 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let r = theme::chip(ui, &u.icons, Some(Icon::BuildOpening), "Проём…", None, false).on_hover_text("Дыра насквозь через стену: окно, дверь, арка, круг");
                 theme::mark(ui.ctx(), "bar:cut", r.rect);
-                if r.clicked() {
+                if super::cutout::taken(&r) {
                     out.push(Cmd::ToolCutout);
+                }
+                let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Наклейка…", None, false).on_hover_text("Картинка на стену или пол: знак, надпись, пятно");
+                theme::mark(ui.ctx(), "bar:decal", r.rect);
+                if super::cutout::taken(&r) {
+                    out.push(Cmd::ToolDecal);
                 }
                 let cap = keycap::cap(Cmd::ToolFaces);
                 let r = theme::chip_key(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false, cap.as_ref()).on_hover_text("Материал и текстура выбранных блоков");
@@ -895,10 +937,66 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if r.clicked() {
                     out.push(Cmd::ToolFaces);
                 }
+                arrange_menu(ui, v.count, &mut out);
+                let n = v.carried_things();
+                if n > 0 || !v.take_along {
+                    let label = if v.take_along { format!("с вещами внутри: {n}") } else { "без вещей внутри".to_string() };
+                    let r = theme::chip(ui, &u.icons, Some(Icon::TakeAlong), &label, None, v.take_along).on_hover_text(crate::brushes::CARRY_TIP);
+                    theme::mark(ui.ctx(), "bar:carry", r.rect);
+                    if r.hovered() {
+                        crate::brushes::show_carry();
+                    }
+                    if r.clicked() {
+                        cx.actions.push(crate::actions::Action::Brush(crate::brushes::BrushReq { op: "take_along".into(), on: Some(!v.take_along), ..Default::default() }));
+                    }
+                }
             });
         });
     });
     u.extra.cmds.extend(out);
+}
+
+/// Delete pressed on blocks with things inside: how much goes, and the choice.
+pub fn brush_ask(ctx: &egui::Context, cx: &mut Cx, view_rect: Rect) {
+    let Some((blocks, things, with_blocks)) = cx.brush.and_then(|v| v.ask_delete) else { return };
+    let req = |on: Option<bool>, op: &str| crate::actions::Action::Brush(crate::brushes::BrushReq { op: op.into(), on, ..Default::default() });
+    egui::Window::new("Удалить вместе с тем, что внутри?")
+        .id(egui::Id::new("brush_ask"))
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .fixed_pos(view_rect.center())
+        .show(ctx, |ui| {
+            ui.label(format!(
+                "Уйдут {} и всё, что внутри и на них: {}. Ctrl+Z вернёт всё одним шагом.",
+                crate::names::count(blocks, "блок", "блока", "блоков"),
+                crate::names::count(things, "вещь", "вещи", "вещей")
+            ));
+            if with_blocks > 0 {
+                ui.label(format!(
+                    "Без этих блоков не останутся наклейки и двери на них: {} — уйдут и с «Только блоки».",
+                    crate::names::count(with_blocks, "вещь", "вещи", "вещей")
+                ));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.button("Удалить всё");
+                theme::mark(ui.ctx(), "ask:all", b.rect);
+                if b.clicked() {
+                    cx.actions.push(req(Some(true), "delete"));
+                }
+                let b = ui.button("Только блоки").on_hover_text("Вещи внутри останутся стоять, где стоят");
+                theme::mark(ui.ctx(), "ask:blocks", b.rect);
+                if b.clicked() {
+                    cx.actions.push(req(Some(false), "delete"));
+                }
+                let b = ui.button("Отмена");
+                theme::mark(ui.ctx(), "ask:cancel", b.rect);
+                if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cx.actions.push(req(None, "ask_cancel"));
+                }
+            });
+        });
 }
 
 // ------------------------------------------------------------------------------------------ where on the map
@@ -1053,6 +1151,7 @@ fn fix_sentence(p: &work::Problem) -> String {
         (Trouble::Twin, _) => "Удалит эту копию; вторая, такая же, останется на месте.".into(),
         (Trouble::Outside, _) => "Удалит вещь.".into(),
         (Trouble::NotStatic, _) => "Сменит класс на prop_dynamic; модель и место не меняются.".into(),
+        (Trouble::NoSpawn, _) => "Возьмёт «Игровые» с точкой появления: щёлкните по земле, где игрок должен появиться.".into(),
         _ => match p.kind.fix() {
             Some(f) => format!("Кнопка: {f}."),
             None => "Одной кнопкой не исправить.".into(),
@@ -1328,13 +1427,14 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                 for p in list.iter().take(200) {
                     let row = ui.horizontal(|ui| {
                         ui.add_space(22.0);
-                        let name = super::overlay::title(cx.ed, cx.cat, p.id);
+                        let name = if p.id == 0 { "Вся карта".to_string() } else { super::overlay::title(cx.ed, cx.cat, p.id) };
                         let name = name.strip_prefix("Вещь: ").unwrap_or(&name).to_string();
                         // the buttons on the right keep their room; the name is cut before them, not under them
                         let sp = ui.spacing().item_spacing.x;
                         let fix_w = p.kind.fix_short().map_or(0.0, |f| ui.painter().layout_no_wrap(f.to_string(), egui::TextStyle::Small.resolve(ui.style()), TEXT).size().x + 2.0 * ui.spacing().button_padding.x + sp);
                         let w = (ui.available_width() - fix_w - 2.0 * (18.0 + sp) - 4.0).max(40.0);
                         let resp = ui.add_sized([w, 18.0], egui::Label::new(format!("{name} — {}", p.detail)).truncate().halign(egui::Align::LEFT).sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
+                        theme::mark(ui.ctx(), format!("problem:row:{}", p.id), resp.rect);
                         if resp.clicked() {
                             focus = Some(p.id);
                         }
@@ -1415,6 +1515,18 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     }
     if rescan {
         cx.actions.push(Action::Problems { fix: None, kind: None });
+    }
+    // a map without a spawn has nothing to show: the click takes the tool that places one
+    if focus == Some(0) || fix.as_ref().is_some_and(|f| f.1 == Some(Trouble::NoSpawn)) {
+        super::things::take(u, "spawn", None);
+        u.tab = super::Tab::Props;
+        focus = None;
+        fix = None;
+    }
+    // a door or a button made of blocks is selected by its blocks
+    if let Some(id) = focus.filter(|id| !cx.ed.doc.is_point(*id)) {
+        cx.actions.push(Action::Mech(crate::mech::MechReq::Select { id, focus: true }));
+        focus = None;
     }
     if let Some(id) = focus {
         cx.actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
@@ -1983,7 +2095,7 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::mo
         }),
         Tool::Place(m) if m.is_empty() => Some("Выберите модель в каталоге справа, потом щёлкайте по земле".into()),
         Tool::Place(_) => Some(format!(
-            "щелчок — поставить · колесо, Z/X — поворот · {} · Esc — хватит",
+            "щелчок — поставить · колесо, Z/X — поворот · Alt + мышь вверх-вниз — высота · {} · Esc — хватит",
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
         )),
         _ => None,

@@ -564,3 +564,71 @@ Each was reproduced first; each check fails on the code before the fix.
   the hand moving away; moving away still resets (along the view after about r/4 / sin(pitch)).
 - `t2h.py` adds the slow rub; t2 and t2h now ask for ≤ 48.05. t2h 1.0: still +45.80, rub +45.44; 1.5: +45.8,
   +45.44. t2 +44.97 / +44.99. t2, t7s, tsn new ALL OK at 1.0 and 1.5.
+
+### Hold cap: travel measured on the ground plane at the press (2026-12-01)
+
+- Point-to-ray distance understated travel along the ground for a stroke straight away from or toward the camera,
+  so such strokes stayed inside one allowance. The cursor's travel and its distance from the anchor are now
+  read where each cursor ray crosses the level plane through the anchor (its height at the press); a ray near
+  parallel to that plane falls back to the ground hit. Raised or sunk ground under the brush does not move
+  those points, so a rub in place still counts as one place.
+- `t2h.py`: second session, low camera (pitch 15), «Опустить» strength 70, 400-unit strokes across, away and
+  toward. Cross-section drop at a quarter, half, three quarters: across [104, 120, 118], away [73, 101, 106],
+  toward [133, 113, 48]; ground taken away 14.3 / 16.7 / 20.1 M cubic units. Checks: across > 80 everywhere,
+  away and toward take ≥ 0.8 of across, every quarter > 0.35 of across. The far end of a toward stroke is
+  shallower because the brush slides along the view as the ground sinks under it (same without the cap).
+- Still press with W/S +45.9, slow rub +45.4 (≤ 48). t2h 24/24, t2 23/23, t7s 27/27, tsn new 67/67 at 1.0 and 1.5.
+
+### Hold cap: a limit per ground point, not per cursor travel (2026-12-01)
+
+- Travel-based «same place» could still be fooled (plane vs real ground on cliffs, a jump at the plane/ground
+  switch, a flying camera, slow drift in steps just over r/4). Replaced: during one press the stroke keeps, per
+  touched patch, each vertex's limit = 48 × the highest brush weight it has had in this press, and never moves it
+  further than that from where the press found it (`within`, `Stroke::allow`; dropped at release, only patches
+  the stroke reached). With the falloff in the limit, a held press makes a smooth bump with its top at 48 (no
+  mesa with a step at the rim); a stroke makes a band 48 deep along its middle, falling off smoothly to its edges.
+  Raise, Lower and Noise; Smooth/Flatten/Paint unchanged. Travel (for the stroke rate) is the ground point's,
+  zero while the cursor is still. The anchor, plane and hold code is gone.
+- When the limit holds the middle of the brush, the cursor says «Здесь предел одного нажатия. Отпустите кнопку и
+  нажмите снова, чтобы поднять выше» (опустить ниже / продолжить). A second press gets a fresh limit.
+- Unit test `one_press_moves_a_point_at_most_the_cap` (held, drift in 0.26 r steps, long stroke).
+- `t2h.py` 1.0: still + flying view +47.7, second press +47.7 (+95.5 in all), rub +47.7, drift in 0.3 r steps
+  +47.99 over a 1120-unit strip; strokes at the quarters: across 47.9–48.0, away 47.3, toward 47.2–47.3, up a
+  45° slope 46.7–47.4. The toward stroke's far end is now as deep as the rest.
+- 1.5: same numbers (drift +48.00). The hint by the cursor was seen during the held press at 1.0 and 1.5.
+- Through ownport.py, 1.0 and 1.5: t2h 34/34, t2 23/23 (held press +46.9), t7s 27/27, tsn new 67/67; unit tests
+  in `sculpt::` 3/3.
+- Not covered: Noise brush under the cap with real input (unit-level only); mirror copies under the cap.
+
+### Per-point cap: robustness (2026-12-01)
+
+- The press record checks each patch entry against the patch as it is now (face, side, vertex count) and starts
+  that entry again on mismatch; a changed patch count drops the whole record; a vertex past the record gets no
+  room. The press-start height is used only when its snapshot still fits the patch. No indexing can panic here.
+- Patches that seam closing moves but the brush did not touch get their pre-dab heights as baseline, so a seam
+  shared by two patches moves at most 48 from where the press found it on both sides.
+- Rule for Shift during a press: smoothing does not count against the limit. When shaping resumes, the limit is
+  measured from the press-start height as before; a point already outside it is never taken further out, it can
+  only move back in.
+- The «предел» hint shows only when the limit changed the target of the middle of the brush (Noise included).
+- A press ends as a release would (one undo step) when the tool changes, on Esc, when the window loses focus,
+  when the button is up without the brush seeing it, or is dropped when the map is replaced (`guard_stroke`).
+- Unit tests: record mismatch, seam baseline, shaping after smoothing (sculpt:: 6/6). t2h now also checks every
+  stroke for seam vertices moved, the deepest change ≤ 48 and no gap at seams.
+
+### Cap 96 per press; the castle lesson's hill (2026-12-01)
+
+- With 48 per press the castle and nature lessons (step «Рельеф», `rise: 72`) could not be done: holding and
+  circling in one press can never reach 72 when every point stops at 48, and one quick pass at the default
+  strength (72) was cut to 48 too. The limit is now 96 per press: above one default pass, so strokes and the
+  lesson's hold-and-circle make a full hill; a long hold in one place still stops (at 96, a broad bump over the
+  radius, not a spike). Numbers above at 48 are from before this change.
+- `t2h.py`: the lesson's stroke (raise, strength 35, hold 1.5 s, circle ±150 with 1.5 s at each corner) must make
+  72..96; strokes use strength 100 so a pass is past the cap; t2 expects a long hold to stop at ≤ 96.
+- Merged `batch` (3069d59). t2h 1.0 and 1.5: hold+fly +95.5, second press +95.5 (+190.9), rub +95.5, drift
+  +95.98, lesson stroke +96.0; strokes at the quarters: across 95.6/95.2/92.3, toward 94.5, slope 96.0/94.9/94.2,
+  away 70.5/86.8/87.2 (a stroke away from a low camera covers far ground in few dabs; check now asks > 0.7 of
+  the cap and 0.7 of the across volume). Seams: 30–80 seam vertices moved per stroke, gap 0.000.
+- t2 on the merged tree: hold +93.8 ok; FAIL «dabs 18–19» and «frame rate while sculpting» mean 12–13 fps at 1.0
+  and 1.5. The batch exe 0a2043a (without these fixes) shows the same 11–15 fps and dabs 20 on t2, so the
+  slowdown came in with the merge, not from the cap; not investigated yet.

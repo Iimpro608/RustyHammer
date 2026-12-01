@@ -353,10 +353,97 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - Unit test `holes_in_turned_walls_stand_on_whole_unit_planes`: 45°, 30° (26:15), 17° (245:75) and both axes, four shapes each. It asserts whole-unit planes, valid pieces, volume, sampled union, and read-back.
   - Check `cut_shapes.py` adds twelve blocks turned 45°, 30° and 17° with brush `rotate`, one per shape, then drags on each through real input. It asserts: one undo step; the card lists the shape at the dragged size; every added plane on whole-unit points; valid convex pieces; sampled union; outside finish unchanged; Ctrl+Z exact (17° oval); ▶ moves the 30° circle 16 along its wall; save → reopen lists all; vbsp++ quiet.
   - Results: cut_shapes.py 172 passed, 0 failed at 1.0 and at 1.5 (frames looked at: 17° drag, 45° arch, 30° circle moved, 17° reopened at 1.5); vbsp++ 0 problems; 205 unit tests pass. The refusal for a shape that would dent is not reached by these sizes and was not driven through the editor.
+- **Square through thick walls** (2026-12-01, evening):
+  - The through direction `d` is now the exact whole-number direction of the wall's normal when it has one with components up to 1024. The search runs over every denominator to 1024 and keeps the smallest exact pair. Otherwise it takes the nearest such direction.
+  - `Frame::shift()` is how far the hole at the back face lies from the hole at the front: thickness × tan of the angle between `d` and the normal. `plan_add` and `plan_edit` refuse at half a unit or more: «Стена стоит под таким углом, что проём в ней вышел бы косым — поверните стену на ровный угол (например, кратный 5°) или сделайте её тоньше».
+  - With the old 64 limit, a 256-thick wall with normal (128, 1) went through along (64, 1), 2 units off at the back. Now it goes along (128, 1), with no shift.
+  - Twelve random turned walls 16, 64 and 256 thick, written with thousandths as a free turn writes them, come out at 5e-7 to 2.4e-4.
+  - A wall exactly 256 thick plus rounding is no longer refused (`MAX_THICK + EPS`).
+  - Unit test `a_hole_runs_square_through_turned_walls_of_any_thickness`. It measures the shift at the back face from the planes the cut wrote, against the prediction, and checks the old (64, 1) case comes out at 2 units.
+  - `cut_shapes.py`: one 256-thick block turned 23° with a circle; every turned block's added planes are checked for the shift between the front face and the back face; Ctrl+Z on the thick one.
+  - Results: cut_shapes.py 193 passed, 0 failed at 1.0 and at 1.5 (largest shift 0.0001 across 256, 0.0000 on the 16-thick blocks; frame of the 23° thick block looked at); vbsp++ 0 problems; 208 unit tests pass.
+- **Blocks turned with «Повернуть» keep fractional sides.** `brushedit::transform` (src/brushedit.rs, free turns: `free_turn`, `corner_points`, `tf_points` with 4 decimals) writes each side through three of its face corners, turned and rounded to 4 decimals. gen/owner_edits.py (`transform_solid_text`, `corner_points`) replays the same moves and must give the same text, because later edits find brushes by hash.
+  - Snapping those corners to whole units is not a small or safe change there.
+    - Each side is defined by only three of its corners; rounded on their own they tilt the sides by up to about 1/256. Opposite faces stop being parallel, a thin block can lose a face, and a wall stops being one slab for «Проём».
+    - It changes the text the Python replay must produce, so recorded owner edits after a turn would no longer match.
+  - The safe fix: snap the turn, not the corners.
+    - Turn to the nearest whole-number direction (a, b) and write each upright side through whole-unit points along it, as the cut does. Opposite sides then stay exactly parallel and every plane is whole-unit; only the corners stay fractional.
+    - Change both brushedit.rs and owner_edits.py together (anchored patch with a copy before), and offer it as the default turn with Ctrl for the exact angle.
+- **A shape chip lost on a busy machine** (2026-12-01, night). In the merge gate the 30° block got a circle instead of a rectangle.
+  - Cause: egui counts a click only when the button comes up within 0.8 s of the press, by its own frame clock. One slow frame between press and release (a loaded machine) turns the click into nothing, and the old shape stays. A user's click is lost the same way. The layout is not the cause: the chips stay at the same place on every frame after «Проём…» (measured frame by frame under a cargo build).
+  - Reproduced: a press held 1000 ms on a chip left the old shape; 0 and 300 ms took it.
+  - Fix: the shape and «Сторон» chips, «Проём…» on the card and on the bar over the selection act on the press itself (`ui::cutout::taken`). Other buttons in the editor still use egui's click; the same could hit them (a ux matter: egui `max_click_duration`, or acting on press).
+  - `cut_shapes.py`: «Проём…» pressed once, no retry; it waits until the editor reports the tool on and asserts it. Every shape is picked by `pick_shape`, which waits for the editor to report that shape and asserts it before the drag. The 30° rectangle is picked with a press held 1000 ms.
+  - Results: cut_shapes.py 219 passed, 0 failed, 3 times at 1.0 and 3 times at 1.5, each while a cargo release build ran at below-normal priority on 4 jobs (frame of the 30° circle moved at 1.5 looked at).
 - **Not yet:**
   - a block without a parallel back face, or thicker than 256 units, is refused («Этот блок толще 256 ед. или это не простой блок»);
   - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;
   - a round hole on a «Строить» wall turns it into plain blocks, so its card no longer edits it as a wall.
+
+## Missing pieces (2026-12-01)
+
+**Ladder** (`src/ladder.rs`, `src/ui/ladder.rs`):
+- `func_useableladder` (base.fgd) with `point0`/`point1` = the player's feet at the bottom and top, a hand (17 units) off the wall, and an `info_ladder_dismount` (`target` = the ladder's name) in front at the bottom and behind the top face. Chosen over the brush `func_ladder`: two points are what a beginner drags, and the editor can trace the player's box at them the way the engine does.
+- Found at: the block card «Приставить лестницу…», «Строить» → «Ещё: Приставная лестница», the command search («Приставная лестница»). Drag up a wall from the bottom (grid; Ctrl free; the wall's top pulls the end); a click on a ladder model (a prop whose model has «ladder») fits the climb in front of it.
+- Shown: the climb line with arrows, the player's box at both ends, pink rings where he steps off; the ghost is green / orange (warning) / red (refused). Warnings: nothing to step onto at the top, cramped at the top, the path goes through a block (with its height). The ladder's card: height, the same warnings, «Убрать лестницу»; «Что происходит» has «Когда залезли / слезли», others can «Включить / Выключить» it.
+- One undo step each. Moving the ladder moves its points and step-offs; deleting it deletes them; a copy (Ctrl+D, paste, a row) gets its own name, shifted points and its own step-offs (`ladder::follow`, called by `editor::apply_full` / `apply_mixed_stroke`).
+- Check `scripts/checks/ladder.py [1.0|1.5]`: passes at both. Wall drag, undo/redo, the thin wall warning, the blocked warning while dragging, right press drops, card marks, move follows, Ctrl+D copy, model fit, remove + Ctrl+Z, save (only gains), reopen, draft BSP has the ladders with their points and the step-offs aimed at them.
+- Not proven without the game: that the player actually gets on with W/E, climbs and is put down at the step-offs.
+
+**Invisible wall** (`MechReq::Clip`, `ui/mech.rs` `clip_block`, `layers::Layer::Helpers`):
+- A selected block's card, section «Невидимая стена»: «Сделать невидимой: только игроков» (`tools/toolsplayerclip`) or «…: игроков и NPC» (`tools/toolsclip`) on every side; on such a block the chips switch who it stops and «Сделать видимой» gives back the «Блок» material. One sentence: not seen in the game, cannot be walked through, bullets and thrown things pass. `tools/toolsclip` was chosen for «игроков и NPC» over npcclip+playerclip: one texture, and the BSP has both PLAYERCLIP and MONSTERCLIP contents for it.
+- «Блок» tool: «Невидимая стена здесь» with the same two chips draws one directly (the material picker is hidden then).
+- Drawn see-through like zones (clip faces are no longer skipped in `scene.rs`), picked by a click. New layer «Невидимое в игре: стены и зоны» (`helpers`) holds clips and zones: the card's checkbox «Показывать в редакторе невидимые стены и зоны» and the «Слои» menu hide them; hidden, they are not picked or hovered. Ground probes (`Brushes::ground_z`) now pass through zones and invisible walls: nothing stands on them in the game.
+- Check `scripts/checks/clip.py [1.0|1.5]`: passes at both. Card → players, undo/redo, players and NPC, click pick, hide (not picked) / show, «Блок» draw, «Сделать видимой», save (only gains), reopen, draft BSP brush contents: one PLAYERCLIP-only brush and one PLAYERCLIP|MONSTERCLIP.
+- Not proven without the game: that players and NPCs really stop at it and bullets pass.
+
+**Breakable** (`func_breakable`, mech key `break`, `ui/mech.rs` `breakable`):
+- The block card's «Механизм» row has «Ломается». What it is made of is guessed from the textures (glass/window → стекло, metal → металл, wood/plank/crate → дерево, concrete/brick/plaster → бетон, stone/rock → камень), with a first strength to match.
+- Card «Ломается»: «Из чего» (стекло, дерево, металл, бетон, камень, плитка потолка = `material` 0, 1, 2, 4, 8, 5), «Прочность» in words (с одного удара 1, от нескольких ударов 40, крепкий 150, очень крепкий 600 = `health`) plus the exact number, one sentence of what happens in the game, «Сделать похожим на стекло» for glass that does not look like glass (`glass/glasswindow007a` on every side, one undo step), «Показать, как разобьётся» (the block flies apart in eight pieces in the view, coloured by material). «Что происходит» has «Когда разбили» (OnBreak) and «Когда ударили» (OnTakeDamage); others can «Разбить» it.
+- `func_breakable_surf` is not offered: it needs exactly one glass face on a four-sided flat block with every other side nodraw, otherwise the compile rejects it or the glass misbehaves; `func_breakable` with «стекло» shatters with glass sound and shards on any block shape.
+- Check `scripts/checks/breakable.py [1.0|1.5]`: passes at both. Card → «Ломается» (stone guessed), undo/redo, «стекло», the glass look, «с одного удара», «Когда разбили» → lamp → «Включить», the break preview frame, save (only gains), reopen, draft BSP has the func_breakable with its brush model, material 0, health 1 and OnBreak → the lamp.
+- Not proven without the game: the sound and pieces, and how many hits each strength takes with GMod weapons.
+
+**Lift and drawbridge** (mech keys `lift`, `bridge`; `ui/mech.rs` `lift`, `bridge`, `end_grip`):
+- The block card's «Механизм» row has «Лифт» and «Подъёмный мост»; the mechanism is told apart by `rh_mech`.
+- «Лифт» is a `func_door` going up (`movedir -90 0 0`, `wait -1`, Toggle only, no use or touch). `func_movelinear` was not taken: it has only Open/Close/SetPosition, so one button cannot send it either way. `func_tracktrain` was not taken either: it needs `path_track`s and has no toggle.
+- How high it goes is found by `lift_plan`: the nearest block top beside the platform that is open to the sky; else 128 units. The way is written as `lip` = span − travel.
+- Two `func_button` posts are made in the same undo step: one beside the platform at the bottom, one on the found floor at the top. Each has `OnPressed` → the lift `Toggle`, and its own name («Лифт N: кнопка внизу/наверху»).
+- The lift card: «Поднимается на» (units), speed, «Показать движение».
+- «Подъёмный мост» is a `func_door_rotating` hinged on the top edge at one end of the long side, about X or Y. The reverse flag is set so the free end rises (`bridge_hinge`). Use Opens is on: the player presses E.
+- The bridge card: «Петли у этого края / у того края» (hinge and flags rewritten), angle, speed, «Показать движение».
+- The selected sliding or turning mechanism shows where it ends up: a blue frame of its blocks, with a grip. Dragging the grip moves that end, along the slide line or on the turn's plane (grid 8 units / 5°, Ctrl free).
+  - The release writes `lip` (func_door), `movedistance` (func_movelinear) or `distance` + the reverse flag (func_door_rotating), as one undo step. Esc drops the drag.
+  - The grip works only with the selecting tools and not while a motion plays.
+- Check `scripts/checks/lift.py [1.0|1.5]`: passes at both.
+  - Lift: platform beside a ledge → a lift up to the ledge, both buttons picked by click, one undo takes all three, redo, the grip dragged to 184, one undo.
+  - Bridge: the hinge on its end with the free end rising, «у того края» plus undo, the grip dragged to 45°.
+  - Save (only gains) and reopen; the draft BSP has the lift's lip, both buttons' OnPressed → the lift Toggle, and the bridge's distance, hinge and flags.
+- Not proven without the game: that the lift stops flush with the ledge and both buttons send it, and that the bridge rises the side shown.
+
+**Mirror, line up, space out** (`src/arrange.rs`, `Action::Arrange { op }`, `brushes::commit_moves`):
+- Found at: «Расставить» on the bar over selected blocks and over selected things; and in the command search («Зеркально вдоль X…», «Выровнять вдоль Y: к хвосту зелёной стрелки», «Расставить поровну вдоль X», …).
+- What it offers:
+  - Mirror along X or Y, about the middle of the selection.
+  - Line up along X or Y: to the tail of the arrow, the middles, or the tip.
+  - «низ к низу».
+  - Equal gaps along X or Y: the first and last stay.
+  - Each is one undo step. The menu greys out what needs two (line up) or three (space out).
+- What counts as one piece:
+  - A thing.
+  - A mechanism with all its blocks.
+  - Every other block alone.
+- Blocks stay on whole units.
+- A mirror keeps the planes facing out: two plane points swap under a matrix with a negative determinant (`Rigid::mirrors`). Texture axes move with the face, so the texture is mirrored with it.
+- A mirror keeps mechanisms working: a hinged door's hinge is mirrored and its reverse flag flips, so it opens the mirrored way. A sliding door's direction is mirrored. Outputs and names stay.
+- Things carried along and things mirrored alone get their place and facing (yaw) mirrored. A ladder's climb points and its step-off points are mirrored too. Models are not turned inside out: an unsymmetric model stands turned, not mirrored.
+- A built part (wall, room) under a mirror becomes plain blocks, as with any change its recipe cannot follow. The card says so, and Ctrl+Z brings it back.
+- Check `scripts/checks/arrange.py [1.0|1.5]`:
+  - Blocks: three blocks picked by click and Shift+click; «к хвосту» along Y, where the lamp on a moved block goes with it and the one on the block that stays does not, then one undo; «Поровну вдоль X».
+  - Mirror: a hinged door and a block, mirrored from the command search. Both stand mirrored and closed (8 corners each), the hinge is mirrored and the free edge's turn is mirrored. Undo and redo.
+  - Things: three lights picked by clicks; «низ к низу»; «Зеркально по Y» mirrors places and yaw.
+  - Save and reopen; the draft BSP has the mirrored door with its hinge and flags.
+- Unit tests: planes face out after a mirror on every axis, with textures kept on the surface; ops by name; line-up and spacing numbers; mirrored doors (Z, X and Y hinges, sliding) move as the mirror image; mirrored facings and ladder points.
 
 ## Where it stands (2026-11-30, later)
 
@@ -397,3 +484,49 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Walls drawn by hand as a chain have no group, so they have no arrows; a floor filled inside them gets a group of its own.
 - The milbeams003 thumbnail is dark because the texture is: the map ships its own `content-build/iobi_map/materials/wood/milbeams003` (plain LightmappedGeneric, opaque DXT1, mean colour 67,63,52) instead of the HL2 one. Not a thumbnail bug.
 - New icon ids (vector placeholders): `tool_build`, `build_wall`, `build_room`, `build_floor`, `build_ceiling`, `build_opening`, `build_roof`, `build_stairs`, `build_fence`, `build_found`, `build_level_up`, `build_level_down`.
+
+## Turning blocks by a step (2026-12-01)
+
+- The ring of «Вращать» turns blocks by a step of their own (`Settings.block_turn`, default 15°); things keep the global angle step. The step strip shows the chips 5° 15° 45° 90° for blocks (`step:turn:<n>`, brush op `turn_step`) instead of −/+. Ctrl turns freely, as everywhere.
+- The readout by the cursor says «поворот +N°», and «не прямой угол: углы не на сетке» when the turn is not a multiple of 90°. The ground label by the cursor no longer shows during a drag (it covered the readout).
+- Pivot (`brushes::turn_pivot`): the middle of the selection's bottom on the block step; the rings are drawn there, so the preview is the result. A selection still standing exactly where the last turn left it turns about the same pivot again, so four quarter turns give the block back byte for byte (both the ring and ⟲/⟳ 90°).
+- A free turn whose rounded planes would cost a block a face is refused («Так не повернуть: у блока пропала бы грань…»); quarter turns are exact and not checked. A selected block off the right angle gets a faint line on its card (`brush:off_turn`, `info.off_turn`).
+- Not offered: turning about a picked point (the pivot is always the selection's middle); snapping a free turn to whole-number directions (needs owner_edits.py to change with it, see «Blocks turned with «Повернуть» keep fractional sides»).
+- Check `scripts/checks/turn_blocks.py [scale]` (25 checks) passes at 1.0: strip chips, 15° default, ring drag ends on a multiple of 15° and is one undo step, Ctrl free, 4 × 90° by ring byte-identical with whole-unit corners each time, 15° readout warning, texture coordinates at all 24 face corners unchanged (texture lock), card line, save → reopen, vbsp++ quiet and the BSP has the four 15° planes. Brush op `text` returns a brush's text for checks.
+
+## A house goes with everything in it (2026-12-01)
+
+- Blocks moved (arrows, ring, ⟲/⟳ 90°, «Расставить» mirror), copied (Ctrl+D) or deleted take along what is in and on them (`src/carry.rs`, `brushes::carried`): models, lights, game things, overlays lying on their faces, ladders with their step-off points, and other blocks and mechanisms — a brush entity whole or not at all.
+- The rule: a thing inside the plan's outline (hull of the selected boxes, walls around it) or standing on top goes; a thing within 8 units of a wall goes only when nothing unselected (ground, another block) is under it — a lamp on the wall goes, a barrel on the ground by the wall stays. A block or mechanism goes when its middle is inside and all of it lies within the outline grown by 16 units; one half out stays where it is (said in the tip). Terrain under the house stays (out of scope).
+- Selection bar: chip «с вещами внутри: N» (`bar:carry`) switches it off and on; the card has the same switch (`brush:take_along`). Hovering either, or dragging, draws faint boxes on what goes along.
+- Turn: positions and facings turn about the same pivot; a ladder's climb points too. Mirror: overlays are mirrored with their basis.
+- Copy: named copies get names of their own; links among the copies aim at the copies (outputs and parent/target-like keys), links to things left behind stay. Overlays on copied faces lie on the copied faces.
+- Delete from the editor (Delete, card bin) asks first when something goes along: «Удалить всё» / «Только блоки» / «Отмена», with the counts; the control port deletes at once. Each is one undo step.
+- Fixed on the way: after moving a built part the selection used to shrink to the blocks the part did not rewrite (selection remapped before the apply); the carried list is worked out again when the map changes, so an undo does not leave a stale list. The off-angle card line now looks at the sides' directions, not at corner coordinates (built walls were flagged).
+- Check `scripts/checks/carry_house.py [scale]` passes at 1.0: house with a door opening and leaf, hinged door, button → door, lamp, table, barrel by the east wall and one further off; double click picks the house; chip off/on; move arrow drag, ⟳ 90°, Ctrl+D, Delete each one undo step; relative positions and angles kept; barrels stay; the copy's button opens the copy's door; save → reopen; draft build has both doors and both outputs.
+
+## Lift / drawbridge: second reader's findings (2026-12-01)
+
+Eight findings on aee9f8e (`qa_cmp/logs/HOUSE_LIFT3_carbon.md`), each checked against the code:
+1. real — a func_movelinear grip dragged against its way wrote a negative `movedistance`; now movedir turns round and the length stays positive (a sliding door the same, by its lip). A lift grip dragged down kept going below its bottom; a lift now goes up at least 8.
+2. partly — the card already picks lift/bridge by `rh_mech`; the words did not: a bridge was named «Дверь N» and listed as «Дверь №…». `mech::word_of` matches the kind first.
+3. real — a lift under a roof took the roof's top as its top stop. A stop with a block over the platform below it or within a head's height (72) above it is not taken; with no stop, the lift stops 72 under whatever is over it.
+4. real — the grip dragged past the horizon took a point behind the eye; now nothing there.
+5. real — a door turning about its own middle had no grip arm; the grip goes to the farthest corner, and the angle is read on the grip's plane, not the hinge's.
+6. real — a press and release on the grip in place moved the way to the grid; the way changes once the pointer moves. Ctrl now frees the slide to 1 unit.
+7. real — while a link's target was picked, a click on the grip dragged it; the grip was drawn in tools that do not drag it. Both gated.
+8. real — a new lift after a renamed one could reuse the name its buttons still had; the number is taken free for the lift and both buttons.
+Check `lift.py` gained cases 3b–3f and two after reopen; passes at 1.0.
+
+## A house with its things: second reader's findings (2026-12-01)
+
+Eight findings on 025656f (`qa_cmp/logs/HOUSE_CARRY1_carbon.md`), each checked against the code:
+1. real — Delete removed every overlay with empty `sides` on the map (an empty list «all lies on deleted faces») and hidden decals and step-offs, unasked, even with «Только блоки». Now `delete_plan` is the one list both the question and the delete use: decals with no faces never go, hidden things stay, and the question shows whenever anything beyond the selected blocks goes — with a second line for what goes even with «Только блоки» (decals lying only on these blocks, a built wall's door leaf).
+2. real — the list was worked out again after each step of a move, so a house moved in two steps picked up what it passed over. The list is now fixed while the selection lasts: later edits only look at things made after it was found (ids from a mark), so a lamp put inside goes along and a lamp the house was moved onto does not. A fresh pick judges anew.
+3. real — a copied brush entity kept `parentname`/`filtername` aimed at the original; now aimed at the copy.
+4. real — things sharing one name got one new name each; now they share one new name in the copy.
+5. real — a mirror flipped an overlay's U without its corners: the decal slid 48 units along the wall in the check. Corners' U negated and reversed, StartU/EndU swapped.
+6. real — the yard of a U-shaped house or a courtyard counted as inside. Inside now also needs a selected floor under or roof over the thing; walled in but open is shown as staying (red boxes in the hover outline, `doubtful_ids` in info).
+7. real — a cellar lamp hanging under a selected floor went along; a thing under a block is not «on» it.
+8. real — each edit anywhere with a house selected ran the whole search and put every brush of the map in a map. World brushes are culled by the box first, and later edits only judge new things. `info.carried_ms` gives the time of the last search.
+Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U and courtyard, delete with empty-sides / counted / hidden decals, shared names and parentname on copy, mirrored wall decal); passes at 1.0. Not covered by input: a thing added while the house stays selected — placing selects the new thing, so the house is picked anew.

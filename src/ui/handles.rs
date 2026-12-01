@@ -920,8 +920,11 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     apply(world, &d, yaw);
     let readout = if let Some(i) = ring_of(d.part) {
         let deg = yaw.to_degrees();
+        let already = world.get_resource::<crate::brushes::BrushView>().is_some_and(|v| v.off_turn > 0);
+        let off = matches!(d.target, Target::Brushes) && (already || (yaw.to_degrees() / 90.0 - (yaw.to_degrees() / 90.0).round()).abs() > 1e-4);
         let deg = if angle_snap > 0.0 && angle_snap.fract() == 0.0 { format!("{:+.0}", deg + 0.0) } else { format!("{:+.1}", deg + 0.0).replace('.', ",") };
-        format!("{} {deg}°", ["крен", "наклон", "поворот"][i])
+        // a block turned off the right angle has its corners off the grid: said while it can still be changed
+        format!("{} {deg}°{}", ["крен", "наклон", "поворот"][i], if off { " · не прямой угол: углы не на сетке" } else { "" })
     } else {
         // rounded before printing, so a hair below zero does not show as "-0"
         let s = to_source(d.t).map(|v| v.round() + 0.0);
@@ -938,11 +941,14 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
 /// line. Ctrl means «without snapping» here as everywhere else in the editor.
 fn steps(world: &World, d: &Drag, ctrl: bool) -> (f32, bool, f32, String) {
     let v = world.resource::<ViewState>();
-    let grid = if matches!(d.target, Target::Brushes) { v.block_grid() } else { v.grid.max(1.0) };
+    let blocks = matches!(d.target, Target::Brushes);
+    let grid = if blocks { v.block_grid() } else { v.grid.max(1.0) };
     let snap = v.snap && !ctrl;
-    let angle = if snap { v.angle_snap } else { 0.0 };
+    // blocks keep a step of their own: a 5° step suits a crate, not a wall
+    let step = if blocks { world.get_resource::<crate::settings::Settings>().map_or(15.0, |s| s.block_turn) } else { v.angle_snap };
+    let angle = if snap { step } else { 0.0 };
     let turn = ring_of(d.part).is_some();
-    let what = if turn { format!("{}°", names::num(v.angle_snap as f64, 0)) } else { names::num(grid as f64, 0) };
+    let what = if turn { format!("{}°", names::num(step as f64, 0)) } else { names::num(grid as f64, 0) };
     let hint = match (v.snap, ctrl) {
         (true, false) => format!("шаг {what} · Ctrl — без привязки"),
         (true, true) => format!("Ctrl — без привязки; отпустите — снова шаг {what}"),
@@ -1073,8 +1079,9 @@ fn end(world: &mut World, commit: bool) {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
+            let mut notice = None;
             if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
-                surface_snap(world, &mut out);
+                notice = surface_snap(world, &mut out);
             }
             if d.copy {
                 // the originals go back; copies stand where the drag ended
@@ -1085,7 +1092,7 @@ fn end(world: &mut World, commit: bool) {
                 }
                 world.resource_mut::<Actions>().push(Action::CopyTo { items: out });
             } else {
-                world.resource_mut::<Actions>().push(Action::Transform { items: out });
+                world.resource_mut::<Actions>().push(Action::Transform { items: out, notice });
             }
         }
     }

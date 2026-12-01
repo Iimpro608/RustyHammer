@@ -360,6 +360,14 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         if let Some(k) = picked {
             b.set_kind(Kind::ALL[k]);
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::dim("Ещё:"));
+            let r = theme::chip(ui, set, Some(Icon::BuildStairs), "Приставная лестница", None, false).on_hover_text("Лестница, по которой лезут вверх по стене: на крышу, на стену замка, на площадку");
+            theme::mark(ui.ctx(), "build:ladder", r.rect);
+            if super::cutout::taken(&r) {
+                b.want_ladder = true;
+            }
+        });
         if let Some((line, short)) = card_seams(b) {
             let r = ui.label(if short { egui::RichText::new(line).color(theme::WARN) } else { theme::faint(line) }).on_hover_text(
                 "Проёмы, лестницы, ограды — почти даром.\nОценка по последней сборке карты и постройкам с тех пор. Т-образные стыки граней латаются индексами (лумп 39, предел 65 536); при переполнении vbsp бросает их латать, и в игре видны щели, поэтому сверх запаса «Строить» не строит.",

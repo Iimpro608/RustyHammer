@@ -1,4 +1,59 @@
-# Integration state, 2026-11-30 night
+# Пачка 20, промежуточная сборка — 2026-12-01 ночь
+
+`batch` = HEAD этого файла. Поверх сборки 19 (8801204) влиты по одной, каждая со своим прогоном:
+- `ux` 54fbc0b — режимы работы (ba2064e). Проверка ux_modes исправлена: рамка в 2D задевала модель и уносила её,
+  опора мерилась под старым местом — отсюда «плавающий» мазок; 215/0 много раз.
+- `opt` b021667 — наполнение «Оптимизации» (30ca12b). Справочник знает opt.heavy / opt.limits / opt.stats.
+- `house` 259d2f0 — лестница, невидимая стена, бьющийся блок, лифт и мост, отразить/выровнять, дом с вещами (6653034).
+  Правки при сведении: `ladder::copies` собирал имена всей карты на каждую правку (лепка 26 кадров/с → 74);
+  кисть рельефа видит землю сквозь зоны и невидимые стены; лестница выбирается в «Блоках»; у «Приставной» есть
+  плитка и карточка справочника.
+- `newmap` 697da7a — след утечки, проверка карты, отражения, упаковка, «Наклейка» (75a0dc5, 98c2834).
+  Правки: ряд группы не заходит на правую панель (остаток за «…», из `assets`); наклейка выбирается в «Блоках»,
+  у неё карточка справочника; наклейки перекладываются после мазка, а не на каждом шаге (лепка 37 → 80, сборка 19 — 79);
+  newmap_decal: стена удаляется вместе со своей картинкой, «потерянная» картинка проверяется через скрытую.
+
+Прогон на этой голове (масштаб 1.0): ворота 32 из 32 — `scratchpad/sbmerge/res/b20_newmap_gate2.log`;
+свои проверки веток — newmap_leak 24, newmap_ready 34, newmap_cubemaps 14, newmap_sendpack 41, newmap_decal 30,
+ladder 44, ux_modes 215; house: clip 24, breakable 25, lift 46, arrange 29, turn_blocks 25, carry_house 55;
+opt: hidden 32, detail 22, portal 31, fade 22, nav 14, summary 12, mapswitch 19, nodraw_file 21, perf_wf 13.
+Лепка t2: 80–82 кадра/с против 79 у сборки 19 в одно время; с 160 выбранными блоками 77.
+Ревью разрешений конфликтов и правок сведения (по 75a0dc5): замечаний нет; 98c2834 в него не входил.
+
+Не вошло, идёт следующей сборкой: `world` cd3619b, `assets` ec1801f, клавиши на кнопках `ux` c4687ea.
+Не проверялось: масштаб 1.5.
+
+# Integration state, 2026-12-01 05:25 (machine shut down by the owner's timer)
+
+- Published: build 18 `20261201-043122-ac492cf` (integration = ac492cf), prev build 17 `20261130-222805-be981c0`.
+- `batch` = 37a5dc2 = batch 19, builds clean, NOT published. Contents on top of 18: ux 56d3d62 (top bar, big catalogue,
+  long press stays a click), assets b7ce8f5 (Alt lift, guide), world 3069d59 (game-light views), light bd32d14
+  (mechanisms), terrain 888d428 (per-point sculpt cap, 96 per press), one-line Esc fix for the guide.
+- Blockers found on the merged build, see docs/NIGHT_1201.md «Итог перед выключением»: sculpting at 18 fps against 62 on
+  build 18 (t2.py at 1.0; cause not found — bisect by leaving one branch out); mech.py at 1.5 «the opening got a
+  prop_door_rotating» fails (56/63, 63/63 at 1.0); world_light_tools.py at 1.5 «the moved block is drawn lit» (39/40);
+  newmap_builddialog.py at 1.5 flaky since build 17 («no rect newmap:create»).
+- Not merged: ux 87c05bc..2c245cd (work modes), no review yet.
+- Rig: batch19.ps1 (gate), batch19b.ps1 (reruns; patches the private assetslib.py / assets_guide.py paths),
+  batch19c.ps1 (t2, castle lesson, t2h). Logs res/b19_gate.log, b19b_gate.log, b19c_gate.log. Graph not refreshed.
+- Next: bisect the sculpt slowdown, the two 1.5 failures, full set on batch 19 at 1.0 and 1.5, review of the unread
+  commits, publish; then merge the modes.
+
+# Earlier: 2026-11-30 night
+
+## 2026-12-01 вечер — пачка 19 опубликована
+
+Сверх утреннего состояния влито из `light`: c49a38e (скорость лепки: свои счётчики изменений в `Doc`,
+сетка на земле ждёт конца мазка), 56f4253 и 68e33ea (метки интерфейса в масштабе своего прохода, меню по
+правой кнопке не теряется на медленных кадрах, предупреждение у размера интерфейса, правки проверок).
+
+Прогон перед публикацией — только масштаб 1.0 (1.5 пока не проверяется): 32 запуска, все прошли.
+Лепка `t2.py`: в среднем 72 кадра/с, минимум 54; с сеткой на земле 97 и 55.
+
+Не влито, ждёт пачки 20: `ux` (режимы, 54fbc0b), `opt` (наполнение «Оптимизации», b021667),
+`house` (лестница, невидимая стена, бьющийся блок, лифт, мост, отразить/выровнять, c30e9c8),
+`newmap` (след утечки, проверка карты, отражения, упаковка, a848f28 + наклейки в работе),
+`assets` (наборы и свои текстуры, в работе). Сводить по одной ветке с прогоном после каждой.
 
 ## STOPPED 2026-11-30 ~14:50 (token limit) — exact state
 - integration = 9e67dde (batch 12 exe e47f885 + scripts-only GPU slots). Published current: 20261130-133614-e47f885 (batch 12),

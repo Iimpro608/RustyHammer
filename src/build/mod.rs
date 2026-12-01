@@ -161,6 +161,8 @@ pub struct Grab {
 #[derive(Resource)]
 pub struct BuildUi {
     pub kind: Kind,
+    /// «Приставная лестница» was pressed on the card: the window switches to that tool.
+    pub want_ladder: bool,
     pub height: f64,
     pub thick: f64,
     pub sink: f64,
@@ -330,6 +332,7 @@ impl Default for BuildUi {
     fn default() -> Self {
         Self {
             kind: Kind::Wall,
+            want_ladder: false,
             height: 144.0,
             thick: 12.0,
             sink: 16.0,
@@ -979,7 +982,7 @@ fn leaf_changes(world: &mut World, p: &Plan) -> Vec<(u64, Option<crate::doc::Ent
     for (id, t, e) in have {
         match want.remove(&t) {
             Some(n) if n.get("origin") == e.get("origin") && n.get("angles") == e.get("angles") && n.get("model") == e.get("model") => {}
-            Some(n) => out.push((id, Some(n))),
+            Some(n) => out.push((id, Some(leaf::carry(&e, n)))),
             None => out.push((id, None)),
         }
     }

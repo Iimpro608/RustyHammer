@@ -718,6 +718,8 @@ pub enum Action {
         #[serde(default)]
         close: bool,
     },
+    /// The leak trail of the last build: op state, show (draw it, fly to the hole), hide.
+    Leak(crate::leak::LeakReq),
     Quit,
 }
 
@@ -1592,6 +1594,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Io(r) => crate::outputs::action(world, r),
         Action::Mech(r) => crate::mech::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
+        Action::Leak(r) => crate::leak::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);

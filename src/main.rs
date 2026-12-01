@@ -58,6 +58,7 @@ mod bounds;
 mod heightmap;
 mod visgroups;
 mod foreign;
+mod leak;
 mod render;
 mod names;
 mod opt;
@@ -526,6 +527,7 @@ fn main() {
     sculpt::add(&mut app);
     water::add(&mut app);
     bounds::add(&mut app);
+    leak::add(&mut app);
     heightmap::add(&mut app);
     visgroups::add(&mut app);
     foreign::add(&mut app);

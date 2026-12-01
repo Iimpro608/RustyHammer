@@ -421,6 +421,30 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - Save (only gains) and reopen; the draft BSP has the lift's lip, both buttons' OnPressed → the lift Toggle, and the bridge's distance, hinge and flags.
 - Not proven without the game: that the lift stops flush with the ledge and both buttons send it, and that the bridge rises the side shown.
 
+**Mirror, line up, space out** (`src/arrange.rs`, `Action::Arrange { op }`, `brushes::commit_moves`):
+- Found at: «Расставить» on the bar over selected blocks and over selected things; and in the command search («Зеркально вдоль X…», «Выровнять вдоль Y: к хвосту зелёной стрелки», «Расставить поровну вдоль X», …).
+- What it offers:
+  - Mirror along X or Y, about the middle of the selection.
+  - Line up along X or Y: to the tail of the arrow, the middles, or the tip.
+  - «низ к низу».
+  - Equal gaps along X or Y: the first and last stay.
+  - Each is one undo step. The menu greys out what needs two (line up) or three (space out).
+- What counts as one piece:
+  - A thing.
+  - A mechanism with all its blocks.
+  - Every other block alone.
+- Blocks stay on whole units.
+- A mirror keeps the planes facing out: two plane points swap under a matrix with a negative determinant (`Rigid::mirrors`). Texture axes move with the face, so the texture is mirrored with it.
+- A mirror keeps mechanisms working: a hinged door's hinge is mirrored and its reverse flag flips, so it opens the mirrored way. A sliding door's direction is mirrored. Outputs and names stay.
+- Things carried along and things mirrored alone get their place and facing (yaw) mirrored. A ladder's climb points and its step-off points are mirrored too. Models are not turned inside out: an unsymmetric model stands turned, not mirrored.
+- A built part (wall, room) under a mirror becomes plain blocks, as with any change its recipe cannot follow. The card says so, and Ctrl+Z brings it back.
+- Check `scripts/checks/arrange.py [1.0|1.5]`:
+  - Blocks: three blocks picked by click and Shift+click; «к хвосту» along Y, where the lamp on a moved block goes with it and the one on the block that stays does not, then one undo; «Поровну вдоль X».
+  - Mirror: a hinged door and a block, mirrored from the command search. Both stand mirrored and closed (8 corners each), the hinge is mirrored and the free edge's turn is mirrored. Undo and redo.
+  - Things: three lights picked by clicks; «низ к низу»; «Зеркально по Y» mirrors places and yaw.
+  - Save and reopen; the draft BSP has the mirrored door with its hinge and flags.
+- Unit tests: planes face out after a mirror on every axis, with textures kept on the surface; ops by name; line-up and spacing numbers; mirrored doors (Z, X and Y hinges, sliding) move as the mirror image; mirrored facings and ladder points.
+
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.

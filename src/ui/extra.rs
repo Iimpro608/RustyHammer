@@ -824,6 +824,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                     }
                     _ => {}
                 }
+                arrange_menu(ui, cx.sel.ids.len(), &mut out);
                 b(ui, Cmd::Delete, false, &mut out);
             });
         });
@@ -835,6 +836,36 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
         cx.actions.push(a);
     }
     u.extra.cmds.extend(out);
+}
+
+/// «Расставить» on the bars over a selection: mirror, line up, space out. Each is a command of the search too.
+fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
+    let m = ui.menu_button("Расставить", |ui| {
+        ui.set_min_width(330.0);
+        ui.label(theme::faint("X — красная стрелка у выбранного в окне, Y — зелёная. Всё одним шагом: Ctrl+Z вернёт."));
+        let row = |ui: &mut egui::Ui, title: &str, need: usize, items: &[(Cmd, &str)], out: &mut Vec<Cmd>| {
+            ui.horizontal(|ui| {
+                ui.add_sized([118.0, 20.0], egui::Label::new(theme::dim(title)));
+                for (c, short) in items {
+                    let ok = n >= need;
+                    let tip = if ok { cmds::def(*c).label.to_string() } else { format!("{} — выберите хотя бы {need}", cmds::def(*c).label) };
+                    let r = ui.add_enabled(ok, egui::Button::new(*short)).on_hover_text(&tip).on_disabled_hover_text(&tip);
+                    theme::mark(ui.ctx(), format!("arrange:{}", cmds::def(*c).id), r.rect);
+                    if r.clicked() {
+                        out.push(*c);
+                        ui.close();
+                    }
+                }
+            });
+        };
+        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y")], out);
+        row(ui, "Выровнять по X", 2, &[(Cmd::AlignXMin, "к хвосту"), (Cmd::AlignXMid, "середины"), (Cmd::AlignXMax, "к острию")], out);
+        row(ui, "Выровнять по Y", 2, &[(Cmd::AlignYMin, "к хвосту"), (Cmd::AlignYMid, "середины"), (Cmd::AlignYMax, "к острию")], out);
+        row(ui, "По высоте", 2, &[(Cmd::AlignZMin, "низ к низу")], out);
+        row(ui, "Поровну", 3, &[(Cmd::SpreadX, "вдоль X"), (Cmd::SpreadY, "вдоль Y")], out);
+    });
+    theme::mark(ui.ctx(), "bar:arrange", m.response.rect);
+    m.response.on_hover_text("Отразить зеркально, выровнять по линии, расставить с равными промежутками");
 }
 
 /// Over selected blocks: the things done to a wall, by name.
@@ -882,6 +913,7 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if r.clicked() {
                     out.push(Cmd::ToolFaces);
                 }
+                arrange_menu(ui, v.count, &mut out);
             });
         });
     });

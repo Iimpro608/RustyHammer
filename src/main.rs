@@ -3,6 +3,7 @@
 
 mod actions;
 mod app;
+mod arrange;
 mod assets;
 mod bg;
 mod brush;

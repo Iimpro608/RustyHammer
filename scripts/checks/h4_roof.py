@@ -3,7 +3,6 @@ a single-pitch and a flat roof put on them by clicking; R turns the ridge; a roo
 is refused; a room wall moved by its arrow carries the roof; undo; save, reopen, vbsp++-ready file.
 usage: h4_roof.py [scale]; leaves maps/h4_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 

@@ -41,6 +41,8 @@ pub enum Proof {
     Engine,
     Sdk,
     Tools,
+    /// Found by compiling maps either side of it with the vbsp++ we ship.
+    Compiler,
     Derived,
 }
 
@@ -50,6 +52,7 @@ impl Proof {
             Proof::Engine => "engine",
             Proof::Sdk => "sdk",
             Proof::Tools => "tools",
+            Proof::Compiler => "compiler",
             Proof::Derived => "derived",
         }
     }
@@ -58,6 +61,7 @@ impl Proof {
             Proof::Engine => "проверено по engine.dll Garry's Mod",
             Proof::Sdk => "по Source SDK 2013, в движке GMod не проверено",
             Proof::Tools => "только по таблице vbsp++/vrad++, в движке не проверено",
+            Proof::Compiler => "проверено сборкой: дальше vbsp++ не собирает",
             Proof::Derived => "выведено из другого предела",
         }
     }
@@ -146,12 +150,13 @@ pub const DEFS: &[Def] = &[
         what: "Сколько раз блоки числятся в листьях (для столкновений). Длинные блоки через много листьев едят больше всего.",
         advice: "Не тяни длинные блоки через всю карту; мелочь — в func_detail.",
         est: Est::Never, attr: Attr::BrushCells },
-    Def { id: "brushes", title: "Блоки", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
-        what: "Все блоки мира, деталей и подвижных частей (земля сюда не идёт).",
+    // 131 072 sides / 6: a box has six, a slanted block more with its bevels, so the sides run out first
+    Def { id: "brushes", title: "Блоки", limit: Some(21_845), unit: Unit::Count, proof: Proof::Derived,
+        what: "Все блоки мира, деталей и подвижных частей (земля сюда не идёт). Сам движок GMod принял бы 65 536, но vbsp++ раньше упирается в стороны блоков: у простого блока их шесть, у косого больше, так что блоков выходит не больше 21 845.",
         advice: "Склей мелкую кладку в модель; убери блоки, которых не видно и о которые никто не споткнётся.",
         est: Est::Delta(DocKey::Brushes), attr: Attr::BrushCells },
-    Def { id: "brushsides", title: "Стороны блоков", limit: Some(655_350), unit: Unit::Count, proof: Proof::Engine,
-        what: "Стороны блоков плюс скосы, которые vbsp добавляет для столкновений.",
+    Def { id: "brushsides", title: "Стороны блоков", limit: Some(131_072), unit: Unit::Count, proof: Proof::Compiler,
+        what: "Стороны блоков плюс скосы, которые vbsp добавляет для столкновений. Карта с 130 855 сторонами собирается, с 131 455 vbsp++ останавливается на MAX_MAP_BRUSHSIDES (движок GMod принял бы 655 350).",
         advice: "Меньше многогранных блоков; сложные формы — моделью.",
         est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "edges", title: "Рёбра", limit: Some(256_000), unit: Unit::Count, proof: Proof::Sdk,

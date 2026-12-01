@@ -4,7 +4,6 @@ with the neighbours and the slabs; a room beside it reuses the shared wall; the 
 tools fill a closed loop of walls, an L-shaped one in convex pieces; «Этаж выше» puts a room on top.
 usage: h2_room.py [scale]   (WF_SCALE, 1.0 or 1.5); leaves maps/h2_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 

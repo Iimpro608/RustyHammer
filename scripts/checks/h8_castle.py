@@ -4,7 +4,6 @@ that wall; a free-standing arch; a wedge; a fence round a yard by clicks with a 
 the whole tower (sides, radius, battlements off); undo steps; save and reopen.
 usage: h8_castle.py [scale]; leaves maps/h8_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 

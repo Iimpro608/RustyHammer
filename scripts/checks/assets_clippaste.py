@@ -223,6 +223,14 @@ try:
         ed.ctrl('v', frames=10)
         time.sleep(1)
         check(len(ed.call(cmd='list', **{'class': 'light'})['entities']) == n0 + 1 and not cards(ed), 'after Ctrl+C in the editor, Ctrl+V pastes the copied thing, not the older picture')
+        # a picture copied after that is newer than the editor's copy: Ctrl+V takes it
+        time.sleep(0.1)
+        set_picture()
+        ed.key('Escape', frames=4)
+        ed.ctrl('v', frames=10)
+        c = wait(lambda: cards(ed), 'the card from the newer picture', 20)
+        check(len(c) == 1 and len(ed.call(cmd='list', **{'class': 'light'})['entities']) == n0 + 1, 'a picture copied after the editor\'s copy wins over it')
+        ed.assets(op='cancel')
     finally:
         set_text(saved_text)
     ed.key('Escape', frames=4)
@@ -255,7 +263,7 @@ try:
         set_text('просто текст')
         ed.click('mat:paste_picture', frames=8)
         time.sleep(1)
-        last = ed.call(cmd='status').get('last_ui') or ''
+        last = wait(lambda: ed.call(cmd='ui').get('toast'), 'the word in the status line', 10) or ''
         check(not cards(ed) and 'нет картинки' in last, f'plain text in the clipboard: the editor says there is no picture: {last}')
     finally:
         set_text(saved_text)

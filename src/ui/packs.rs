@@ -124,7 +124,8 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let mut on = p.m.on;
-            let r = ui.checkbox(&mut on, "");
+            // while a pack is being added, handed out or taken from a teammate's file the library is not touched
+            let r = ui.add_enabled(!busy, egui::Checkbox::new(&mut on, ""));
             theme::mark(ui.ctx(), format!("packs:on:{id}"), r.rect);
             if r.on_hover_text(if p.m.on { "Включён: его вещи в каталоге, сборка их видит. Снять — выключить, файлы останутся" } else { "Выключен: вещей нет в каталоге, на картах они пропадут. Поставить — включить" }).changed() {
                 push(actions, json!({"cmd": "assets", "op": "pack_on", "pack": id, "on": on}));
@@ -164,7 +165,7 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
             if p.m.models > 0 && p.m.on && btn(ui, "Показать в каталоге", &format!("packs:show:{id}")).clicked() {
                 *SHOW_IN_CATALOG.lock().unwrap() = Some(format!("Набор «{}»", p.m.name));
             }
-            if btn(ui, "Переименовать", &format!("packs:rename:{id}")).clicked() {
+            if ui.add_enabled_ui(!busy, |ui| btn(ui, "Переименовать", &format!("packs:rename:{id}")).clicked()).inner {
                 ui.ctx().data_mut(|d| d.insert_temp(renaming, p.m.name.clone()));
             }
             let b = ui.add_enabled(!busy, egui::Button::new("Выгрузить набор…"));
@@ -183,14 +184,14 @@ fn row(ui: &mut egui::Ui, actions: &mut Actions, p: &library::Pack, used: usize,
                     "Убрать набор с диска?".to_string()
                 };
                 ui.label(egui::RichText::new(warn).color(theme::WARN));
-                if btn(ui, "Да, убрать", &format!("packs:remove_yes:{id}")).clicked() {
+                if ui.add_enabled_ui(!busy, |ui| btn(ui, "Да, убрать", &format!("packs:remove_yes:{id}")).clicked()).inner {
                     push(actions, json!({"cmd": "assets", "op": "pack_remove", "pack": id, "force": true}));
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
                 if btn(ui, "Отмена", &format!("packs:remove_no:{id}")).clicked() {
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
-            } else if btn(ui, "Убрать", &format!("packs:remove:{id}")).clicked() {
+            } else if ui.add_enabled_ui(!busy, |ui| btn(ui, "Убрать", &format!("packs:remove:{id}")).clicked()).inner {
                 ui.ctx().data_mut(|d| d.insert_temp(ask, true));
             }
         });

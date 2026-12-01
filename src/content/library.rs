@@ -155,7 +155,7 @@ pub fn reload() {
         }
     }
     // «Мои текстуры» first, then by name
-    packs.sort_by(|a, b| (a.id != MINE).cmp(&(b.id != MINE)).then_with(|| a.m.name.to_lowercase().cmp(&b.m.name.to_lowercase())));
+    packs.sort_by(|a, b| (a.id != MINE).cmp(&(b.id != MINE)).then_with(|| a.m.name.to_lowercase().cmp(&b.m.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
     let mut c = CACHE.write().unwrap();
     c.root = Some(root);
     c.packs = packs;
@@ -281,6 +281,13 @@ fn count_into(m: &mut Manifest, files: &[(String, PathBuf)]) {
 }
 
 /// A pack's content files: game path, file.
+/// Held by a worker for the whole of a job on the library (adding, handing out, taking a teammate's file), so two
+/// jobs started close together run one after the other.
+pub fn job() -> std::sync::MutexGuard<'static, ()> {
+    static JOB: Mutex<()> = Mutex::new(());
+    JOB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn files_of(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     fn walk(d: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
@@ -290,7 +297,8 @@ pub fn files_of(dir: &Path) -> Vec<(String, PathBuf)> {
             let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             match e.file_type() {
                 Ok(t) if t.is_dir() => walk(&e.path(), &rel, out),
-                Ok(_) if !prefix.is_empty() => out.push((rel, e.path())),
+                // links are not followed: a dropped folder must not pull files from elsewhere into a pack
+                Ok(t) if t.is_file() && !prefix.is_empty() => out.push((rel, e.path())),
                 _ => {}
             }
         }
@@ -425,8 +433,13 @@ fn from_folder(src: &Path, stage: &Path) -> Result<Got, String> {
 fn from_gma(src: &Path, stage: &Path) -> Result<Got, String> {
     let (title, files) = crate::vfs::gma_header(src).map_err(|e| format!("пакет не читается: {e}"))?;
     let mut f = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     for (name, at, len) in files {
         let Some(rel) = content_rel(&name) else { continue };
+        // the header's lengths are checked against the file before any memory is taken for them
+        if at.checked_add(len).is_none_or(|end| end > size) || len > ZIP_ENTRY_MAX {
+            return Err("пакет обрывается".into());
+        }
         let mut buf = vec![0; len as usize];
         f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
         f.read_exact(&mut buf).map_err(|_| "пакет обрывается".to_string())?;
@@ -660,7 +673,8 @@ pub fn merge_in(stage: &Path, carried: Manifest, label: &str) -> Result<Merged, 
         let n = a.pack.m.models + a.pack.m.materials + a.pack.m.sounds;
         return Ok(Merged { name: a.pack.m.name, new: true, added: n, ..Default::default() });
     };
-    let theirs_newer = carried.changed >= p.m.changed;
+    // a tie is no proof the incoming copy is newer (two packs from before the mark have 0): ours stay
+    let theirs_newer = carried.changed > p.m.changed;
     let mut out = Merged { name: p.m.name.clone(), switched_on: !p.m.on, ..Default::default() };
     for (rel, src) in &files {
         let dst = p.dir.join(rel);
@@ -750,6 +764,10 @@ impl Zip {
         if cd_off + cd_len > len {
             return Err("архив обрывается".into());
         }
+        // 65 534 entries with long names fit in a few MB; more is a damaged or crafted file
+        if cd_len > 64 << 20 {
+            return Err("оглавление архива слишком большое — такие не читаю".into());
+        }
         let mut cd = vec![0; cd_len as usize];
         f.seek(SeekFrom::Start(cd_off)).map_err(|e| e.to_string())?;
         f.read_exact(&mut cd).map_err(|_| "архив обрывается".to_string())?;
@@ -835,10 +853,13 @@ impl ZipOut {
         enc.write_all(data).map_err(|e| e.to_string())?;
         let comp = enc.finish().map_err(|e| e.to_string())?;
         let (method, body): (u16, &[u8]) = if comp.len() < data.len() { (8, &comp) } else { (0, data) };
-        if self.off + body.len() as u64 > u32::MAX as u64 - 1 || data.len() as u64 > u32::MAX as u64 - 1 {
+        let nb = name.as_bytes();
+        if data.len() as u64 > ZIP_ENTRY_MAX {
+            return Err(format!("{name}: файл больше {} МБ — в набор такие не берутся", ZIP_ENTRY_MAX >> 20));
+        }
+        if nb.len() > u16::MAX as usize || self.off + 30 + nb.len() as u64 + body.len() as u64 > u32::MAX as u64 - 1 || self.central.len() as u64 + 46 + nb.len() as u64 > u32::MAX as u64 - 1 {
             return Err("набор больше 4 ГБ — одним файлом его не выгрузить".into());
         }
-        let nb = name.as_bytes();
         // 1980-01-01: the date fields are required, their value is not
         let (time, date) = (0u16, 0x21u16);
         let mut h = Vec::with_capacity(30 + nb.len());
@@ -1111,6 +1132,11 @@ mod tests {
         assert!(dir.join("materials/b/b.vmt").is_file() && dir.join("materials/b/c.vmt").is_file());
         let p = get("kirpichi").unwrap();
         assert!(p.m.on && p.m.changed == 200 && p.m.materials == 3);
+        // the same mark on both sides: what differs stays ours
+        let s = stage_with(&lib, &[("materials/b/a.vmt", "A3")]);
+        let r = merge_in(&s, m(200), "Карта").unwrap();
+        assert_eq!((r.updated, r.kept), (0, 1));
+        assert_eq!(read(&dir.join("materials/b/a.vmt")), "A2");
         assert_eq!(packs().len(), 1, "no second copy of the pack");
         assert!(merge_in(&stage_with(&lib, &[("materials/b/x.vmt", "X")]), Manifest { uid: "../x".into(), ..m(1) }, "Карта").is_err());
 

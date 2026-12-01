@@ -948,6 +948,10 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         });
         ui.horizontal(|ui| {
             let packs = crate::content::library::packs();
+            // a pack switched off or removed since it was chosen: back to all of them, as the label already says
+            if !matches!(f.pack.as_str(), "" | "game" | "project") && !packs.iter().any(|p| p.id == f.pack && p.m.on) {
+                f.pack.clear();
+            }
             let label = |code: &str| match code {
                 "" => "Все наборы".to_string(),
                 "game" => "Игра".to_string(),

@@ -127,6 +127,9 @@ pub struct Usage {
     pub workshop: workshop::Report,
     /// Library packs the map takes things from: folder name, name, things.
     pub packs: Vec<(String, String, Vec<u64>)>,
+    /// Per pack folder: what the map names that is read from it, and every file of it the map needs.
+    pub pack_refs: BTreeMap<String, BTreeSet<String>>,
+    pub pack_files: BTreeMap<String, BTreeSet<String>>,
     /// Switched-off packs that hold files the map misses: folder name, name, things.
     pub off: Vec<(String, String, Vec<u64>)>,
     pub key: Option<(u64, u64, u64)>,
@@ -488,37 +491,28 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
     }
     // which library packs the map takes its things from, and things whose file sits in a switched-off pack
     let mut by_pack: BTreeMap<String, (String, BTreeSet<u64>)> = BTreeMap::new();
-    let mut note = |rel: &str, ids: &[u64]| {
-        if let Some((id, name)) = vfs.library_pack(rel) {
-            by_pack.entry(id).or_insert_with(|| (name, BTreeSet::new())).1.extend(ids.iter().copied());
-        }
-    };
-    for (m, ids) in &r.models {
-        note(m, ids);
-    }
-    for (m, ids) in &r.materials {
-        note(&format!("materials/{m}.vmt"), ids);
-    }
-    for (s, ids) in &r.sounds {
-        note(&format!("sound/{s}"), ids);
-    }
     // a model's material or an included material may come from another pack: that pack is needed by the same things
-    let mut deps = |files: BTreeSet<String>, ids: &[u64]| {
-        for f in files {
+    let mut deps = |key: &str, files: BTreeSet<String>, ids: &[u64], u: &mut Usage| {
+        for f in std::iter::once(key.to_string()).chain(files) {
             if let Some((id, name)) = vfs.library_pack(&f) {
-                by_pack.entry(id).or_insert_with(|| (name, BTreeSet::new())).1.extend(ids.iter().copied());
+                by_pack.entry(id.clone()).or_insert_with(|| (name, BTreeSet::new())).1.extend(ids.iter().copied());
+                u.pack_refs.entry(id.clone()).or_default().insert(key.to_string());
+                u.pack_files.entry(id).or_default().insert(f);
             }
         }
     };
     for (m, ids) in &r.models {
         let mut files = BTreeSet::new();
         model_files(vfs, m, &mut files);
-        deps(files, ids);
+        deps(m, files, ids, &mut u);
     }
     for (m, ids) in r.materials.iter().filter(|(m, _)| !skip(m)) {
         let mut files = BTreeSet::new();
         material_files(vfs, m, &mut files, 0);
-        deps(files, ids);
+        deps(&format!("materials/{m}.vmt"), files, ids, &mut u);
+    }
+    for (s, ids) in &r.sounds {
+        deps(&format!("sound/{s}"), BTreeSet::new(), ids, &mut u);
     }
     u.packs = by_pack.into_iter().map(|(id, (name, ids))| (id, name, ids.into_iter().collect())).collect();
     let mut off: BTreeMap<String, (String, Vec<u64>)> = BTreeMap::new();
@@ -837,23 +831,52 @@ fn start_export(id: &str, to: PathBuf) {
 /// After the map is written: the note beside it says which packs it takes things from.
 pub fn after_save(world: &mut World, map: &Path) {
     refresh_usage(world, true);
-    let packs = library::packs();
-    let mut used: Vec<library::Used> = shared()
-        .usage
-        .packs
-        .iter()
-        .filter_map(|(id, name, ids)| packs.iter().find(|p| &p.id == id).map(|p| library::Used { uid: p.m.uid.clone(), name: name.clone(), things: ids.len() }))
-        .collect();
-    // a pack this computer lacks or has switched off cannot be seen in use here: the note keeps it for the others
-    for old in library::read_sidecar(map) {
-        let here = packs.iter().any(|p| p.m.uid == old.uid && p.m.on);
-        if !here && !used.iter().any(|u| u.uid == old.uid) {
-            used.push(old);
-        }
-    }
+    let named = world.get_resource::<Editor>().map(|e| map_names(&refs(&e.doc))).unwrap_or_default();
+    let used = used_packs(&library::packs(), &shared().usage, &named, library::read_sidecar(map));
     if let Err(e) = library::write_sidecar(map, &used) {
         crate::wlog!("наборы: {e}");
     }
+}
+
+/// Everything the map names by game path: models/…mdl, materials/…vmt, sound/….
+fn map_names(r: &Refs) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = r.models.keys().cloned().collect();
+    out.extend(r.materials.keys().map(|m| format!("materials/{m}.vmt")));
+    out.extend(r.sounds.keys().map(|s| format!("sound/{s}")));
+    out
+}
+
+/// The packs for the note beside the map. A pack the map was saved with stays while the map still names any path
+/// the old note gave to it: this computer may lack it, have it switched off, or have a newer copy that lost those
+/// files — the map still needs it either way. A note from before paths were kept keeps a pack that is not here.
+fn used_packs(packs: &[library::Pack], u: &Usage, named: &BTreeSet<String>, old: Vec<library::Used>) -> Vec<library::Used> {
+    let mut used: Vec<library::Used> = u
+        .packs
+        .iter()
+        .filter_map(|(id, name, ids)| {
+            let p = packs.iter().find(|p| &p.id == id)?;
+            let paths = u.pack_refs.get(id).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+            Some(library::Used { uid: p.m.uid.clone(), name: name.clone(), things: ids.len(), paths })
+        })
+        .collect();
+    for o in old {
+        let still: Vec<String> = o.paths.iter().filter(|p| named.contains(*p)).cloned().collect();
+        if let Some(n) = used.iter_mut().find(|n| n.uid == o.uid) {
+            for p in still {
+                if !n.paths.contains(&p) {
+                    n.paths.push(p);
+                }
+            }
+            n.paths.sort();
+            continue;
+        }
+        let here_on = packs.iter().any(|p| p.m.uid == o.uid && p.m.on);
+        let keep = if o.paths.is_empty() { !here_on } else { !still.is_empty() };
+        if keep {
+            used.push(library::Used { paths: still, ..o });
+        }
+    }
+    used
 }
 
 /// What happens to a texture once made: onto the chosen faces, into the hand of «Наклейка», or a word where it is.
@@ -1438,4 +1461,44 @@ pub fn packs_json() -> Value {
         "off": s.usage.off.iter().map(|(id, name, ids)| json!({"id": id, "name": name, "things": ids.len()})).collect::<Vec<_>>(),
         "open": s.packs_open,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(id: &str, uid: &str, on: bool) -> library::Pack {
+        library::Pack { id: id.into(), dir: PathBuf::from(id), m: library::Manifest { name: id.into(), uid: uid.into(), on, ..Default::default() } }
+    }
+
+    fn old(uid: &str, paths: &[&str]) -> library::Used {
+        library::Used { uid: uid.into(), name: uid.into(), things: 2, paths: paths.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn the_note_keeps_packs_the_map_still_names() {
+        let packs = vec![pack("a", "ua", true), pack("b", "ub", true), pack("c", "uc", false)];
+        let mut u = Usage::default();
+        u.packs = vec![("a".into(), "a".into(), vec![1, 2])];
+        u.pack_refs.insert("a".into(), ["models/a/x.mdl".to_string()].into());
+        let named: BTreeSet<String> = ["models/a/x.mdl", "models/b/gone.mdl", "materials/a/old.vmt"].iter().map(|s| s.to_string()).collect();
+        let notes = vec![
+            // a newer copy of «b» lost the model the map still names: «b» stays
+            old("ub", &["models/b/gone.mdl"]),
+            // «a» is in use; a path the old note gave it and the map still names is kept with it
+            old("ua", &["materials/a/old.vmt", "models/a/removed.mdl"]),
+            // the things that used «c» were deleted from the map: «c» goes, though it is off here
+            old("uc", &["models/c/deleted.mdl"]),
+            // an old note without paths keeps a pack this computer lacks, as before
+            old("ud", &[]),
+            // and drops one that is here and on but no longer used
+            old("ub2", &[]),
+        ];
+        let mut packs2 = packs.clone();
+        packs2.push(pack("b2", "ub2", true));
+        let used = used_packs(&packs2, &u, &named, notes);
+        let got: Vec<(&str, Vec<&str>)> = used.iter().map(|x| (x.uid.as_str(), x.paths.iter().map(String::as_str).collect())).collect();
+        assert_eq!(got, vec![("ua", vec!["materials/a/old.vmt", "models/a/x.mdl"]), ("ub", vec!["models/b/gone.mdl"]), ("ud", vec![])]);
+        assert_eq!(used[0].things, 2);
+    }
 }

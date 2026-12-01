@@ -373,10 +373,19 @@ if not ONLY_LOOK:
     same_as_click('bar:sel.ground', 'End', lifted, ['t_z'])
     same_as_click('card:На землю', 'End', lifted, ['t_z'])
     # the menu by the right button shows the same keys
-    selected()
-    pm = e.call(cmd='house', op='screen', pts=[list(e.ent(M)['origin'])])['px'][0]
-    e.rclick([pm[0], pm[1] - 8])
-    mk = e.ui().get('menu_keys') or {}
+    # aimed a little up the model from its foot; a miss (the foot hidden by a bar or by the ground) is tried higher
+    mk = {}
+    for up in (8, 24, 40):
+        selected()
+        pm = e.call(cmd='house', op='screen', pts=[list(e.ent(M)['origin'])])['px'][0]
+        e.inp({'move': [pm[0], pm[1] - up]}, {'wait': 3}, frames=2)
+        if e.ui().get('over_ui'):
+            continue
+        e.rclick([pm[0], pm[1] - up])
+        mk = e.ui().get('menu_keys') or {}
+        if 'ctx:Удалить' in mk:
+            break
+        e.key('Escape', frames=4)
     e.check(mk.get('ctx:Удалить') == 'Del' and mk.get('ctx:Копия рядом') == 'Ctrl+D', f'the menu over the selection shows the same keys ({mk})')
     frame('menu')
     e.key('Escape', frames=4)

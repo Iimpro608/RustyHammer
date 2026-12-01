@@ -34,6 +34,7 @@ pub enum Kind {
     Light,
     Sound,
     Ladder,
+    Breakable,
     Other,
 }
 
@@ -46,6 +47,7 @@ pub fn kind_of(class: &str) -> Kind {
         "light" | "light_spot" => Kind::Light,
         "ambient_generic" => Kind::Sound,
         "func_useableladder" => Kind::Ladder,
+        "func_breakable" => Kind::Breakable,
         _ => Kind::Other,
     }
 }
@@ -60,6 +62,7 @@ impl Kind {
             Kind::Light => "Свет",
             Kind::Sound => "Звук",
             Kind::Ladder => "Лестница",
+            Kind::Breakable => "Разбиваемый блок",
             Kind::Other => "Вещь",
         }
     }
@@ -79,6 +82,7 @@ pub fn moments(class: &str) -> &'static [Moment] {
         "func_door" | "func_door_rotating" | "prop_door_rotating" => &[("Когда открылась", "OnFullyOpen"), ("Когда закрылась", "OnFullyClosed")],
         "func_movelinear" => &[("Когда доехала", "OnFullyOpen"), ("Когда вернулась", "OnFullyClosed")],
         "func_useableladder" => &[("Когда залезли", "OnPlayerGotOnLadder"), ("Когда слезли", "OnPlayerGotOffLadder")],
+        "func_breakable" => &[("Когда разбили", "OnBreak"), ("Когда ударили", "OnTakeDamage")],
         _ => &[],
     }
 }
@@ -91,6 +95,7 @@ pub fn acts(class: &str) -> Vec<Act> {
         Kind::Mover => vec![("Поехать", "Open"), ("Вернуться", "Close")],
         Kind::Button => vec![("Нажать", "Press"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
         Kind::Zone | Kind::Ladder => vec![("Включить", "Enable"), ("Выключить", "Disable")],
+        Kind::Breakable => vec![("Разбить", "Break")],
         Kind::Other => vec![],
     };
     v.push(("Убрать", "Kill"));
@@ -259,11 +264,74 @@ pub static MECHS: &[Mech] = &[
     Mech { key: "swing", class: "func_door_rotating", label: "Дверь на петлях", what: "Поворачивается на петлях: дверь, ворота, люк, подъёмный мост." },
     Mech { key: "button", class: "func_button", label: "Кнопка", what: "Игрок нажимает E, глядя на неё; в «Что происходит» — что она делает." },
     Mech { key: "mover", class: "func_movelinear", label: "Подвижная часть", what: "Едет из одного места в другое по сигналу: лифт, платформа, мост." },
+    Mech { key: "break", class: "func_breakable", label: "Ломается", what: "Разлетается на куски от ударов, выстрелов и взрывов: окно, доски, ящик, стена." },
 ];
 
 pub fn mech(key: &str) -> Option<&'static Mech> {
     MECHS.iter().find(|m| m.key == key)
 }
+
+/// What a breakable block is made of: the `material` choice of func_breakable, its word, what it breaks into.
+pub struct BreakMat {
+    pub code: i32,
+    pub word: &'static str,
+    pub pieces: &'static str,
+}
+
+pub static BREAK_MATS: &[BreakMat] = &[
+    BreakMat { code: 0, word: "стекло", pieces: "осколки стекла" },
+    BreakMat { code: 1, word: "дерево", pieces: "щепки и доски" },
+    BreakMat { code: 2, word: "металл", pieces: "куски металла" },
+    BreakMat { code: 4, word: "бетон", pieces: "куски бетона" },
+    BreakMat { code: 8, word: "камень", pieces: "камни" },
+    BreakMat { code: 5, word: "плитка потолка", pieces: "куски плитки" },
+];
+
+/// Not every choice of the FGD is offered (flesh, a computer, unbreakable glass…): those read as none of these.
+pub fn break_mat(code: i32) -> Option<&'static BreakMat> {
+    BREAK_MATS.iter().find(|m| m.code == code)
+}
+
+/// The material a breakable most likely is, by the textures on its blocks.
+pub fn guess_break(textures: &[String]) -> i32 {
+    let has = |w: &[&str]| textures.iter().any(|t| w.iter().any(|w| t.contains(w)));
+    if has(&["glass", "window"]) {
+        0
+    } else if has(&["metal", "steel", "iron"]) {
+        2
+    } else if has(&["wood", "plank", "crate"]) {
+        1
+    } else if has(&["concrete", "brick", "plaster", "cinder"]) {
+        4
+    } else if has(&["stone", "rock"]) {
+        8
+    } else if has(&["ceiling"]) {
+        5
+    } else {
+        1
+    }
+}
+
+/// How hard a breakable is, in words, and its `health`: the damage it takes before it breaks.
+pub static STRENGTHS: &[(&str, &str, f64)] = &[
+    ("с одного удара", "Ломается от первого удара или выстрела", 1.0),
+    ("от нескольких ударов", "Пара ударов монтировкой или несколько выстрелов", 40.0),
+    ("крепкий", "Нужно много выстрелов", 150.0),
+    ("очень крепкий", "Проще взорвать", 600.0),
+];
+
+/// A first strength for a material: glass gives way at once, stone holds.
+pub fn strength_of(code: i32) -> f64 {
+    match code {
+        0 | 5 => STRENGTHS[0].2,
+        1 => STRENGTHS[1].2,
+        2 | 4 | 8 => STRENGTHS[2].2,
+        _ => STRENGTHS[1].2,
+    }
+}
+
+/// A glass look offered to a block that breaks as glass.
+pub const GLASS_LOOK: &str = "glass/glasswindow007a";
 
 /// Door flags (Door base): 32 Toggle — stays until used again; 256 Use Opens.
 pub const SF_DOOR_TOGGLE: u32 = 32;
@@ -360,6 +428,14 @@ pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> 
             set("wait", "1".into());
             set("sounds", "14".into());
             set("spawnflags", (SF_BUTTON_STILL | SF_BUTTON_USE).to_string());
+        }
+        "break" => {
+            set("material", "1".into());
+            set("health", fmt_num(strength_of(1) as f32));
+            set("propdata", "0".into());
+            set("explosion", "0".into());
+            set("PerformanceMode", "0".into());
+            set("spawnflags", "0".into());
         }
         _ => {
             set("movedir", "-90 0 0".into());
@@ -677,6 +753,9 @@ pub enum MechReq {
         #[serde(default)]
         material: Option<String>,
     },
+    /// Every side of the selected blocks gets `material`: glass on a block that breaks as glass.
+    Look { material: String },
+    /// The materials of every side of these blocks, for checks.
     SideMats { ids: Vec<u64> },
     /// Takes away the row at `index` of `from`.
     Unlink { from: u64, index: usize },
@@ -858,6 +937,7 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         MechReq::Make { kind, ids } => make(world, &kind, ids),
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
         MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
+        MechReq::Look { material } => crate::faces::material_whole(world, "Вид блока", &material),
         MechReq::SideMats { ids } => {
             let ed = world.resource::<Editor>();
             let mut out = serde_json::Map::new();
@@ -1051,7 +1131,24 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
     {
         let mut ed = world.resource_mut::<Editor>();
         eid = ed.doc.alloc_id();
-        let owner = SolidOwner::New { id: eid, kv: new_keys(m.key, lo, hi), conn: String::new() };
+        let mut kv = new_keys(m.key, lo, hi);
+        if m.key == "break" {
+            let textures: Vec<String> = ids
+                .iter()
+                .filter_map(|id| ed.doc.solid(*id))
+                .flat_map(|t| crate::brushedit::side_kvs(t).into_iter().filter_map(|kv| kv.into_iter().find(|(k, _)| k == "material").map(|(_, v)| v.to_ascii_lowercase())))
+                .filter(|m| !m.starts_with("tools/"))
+                .collect();
+            let code = guess_break(&textures);
+            for (k, v) in kv.iter_mut() {
+                match k.as_str() {
+                    "material" => *v = code.to_string(),
+                    "health" => *v = fmt_num(strength_of(code) as f32),
+                    _ => {}
+                }
+            }
+        }
+        let owner = SolidOwner::New { id: eid, kv, conn: String::new() };
         for id in &ids {
             let (Some(text), Some(old)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
             let nid = ed.doc.alloc_id();
@@ -1099,6 +1196,9 @@ pub struct Preview(pub Option<(u64, std::time::Instant, f32)>);
 
 fn preview_secs(world: &World, id: u64) -> Option<f32> {
     let h = world.resource::<Editor>().doc.head(id)?;
+    if h.class().eq_ignore_ascii_case("func_breakable") {
+        return Some(0.9);
+    }
     let speed = num(&h, "speed", 100.0).max(1.0);
     let len = if h.class().eq_ignore_ascii_case("prop_door_rotating") {
         num(&h, "distance", 90.0).abs()
@@ -1164,6 +1264,25 @@ pub struct Lines {
     /// The ghost is a prop door's model box: it stands at the door's origin, turned by its yaw.
     prop: bool,
     ghost_yaw: f64,
+    /// The ghosts break apart instead of moving, coloured by what they are made of.
+    burst: Option<Color>,
+}
+
+/// The eight pieces a box breaks into, flown `s` (0..1) of the way out from `c` and fallen, no lower than `floor`.
+fn pieces(lo: [f64; 3], hi: [f64; 3], c: [f64; 3], s: f64, floor: f64) -> Vec<([f64; 3], [f64; 3])> {
+    let mid = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
+    (0..8)
+        .map(|i| {
+            let (a, b) = ([0, 1, 2].map(|k| if i >> k & 1 == 1 { mid[k] } else { lo[k] }), [0, 1, 2].map(|k| if i >> k & 1 == 1 { hi[k] } else { mid[k] }));
+            let pc = [0, 1, 2].map(|k| (a[k] + b[k]) / 2.0);
+            let away = [0, 1, 2].map(|k| (pc[k] - c[k]) * 0.8 * s);
+            let fall = -96.0 * s * s;
+            // shrunk a little, so the pieces read as pieces from the start
+            let shrink = [0, 1, 2].map(|k| (b[k] - a[k]) * 0.08);
+            let off = [away[0], away[1], (away[2] + fall).max(floor - a[2] - shrink[2])];
+            ([0, 1, 2].map(|k| a[k] + shrink[k] + off[k]), [0, 1, 2].map(|k| b[k] - shrink[k] + off[k]))
+        })
+        .collect()
 }
 
 fn bevy(p: [f64; 3]) -> Vec3 {
@@ -1241,6 +1360,16 @@ fn prepare(world: &mut World) {
                     l.prop = true;
                     l.ghost_motion = Some(Motion::Turn(o, 0, deg));
                 }
+            } else if h.class().eq_ignore_ascii_case("func_breakable") {
+                let (ids, _) = brushes_of(world, pid);
+                let b = world.resource::<crate::brushes::Brushes>();
+                l.ghosts = ids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+                l.burst = Some(match num(&h, "material", 1.0) as i32 {
+                    0 => Color::srgba(0.6, 0.9, 1.0, 0.95),
+                    1 => Color::srgba(0.85, 0.6, 0.3, 0.95),
+                    2 => Color::srgba(0.75, 0.78, 0.82, 0.95),
+                    _ => Color::srgba(0.8, 0.78, 0.72, 0.95),
+                });
             } else {
                 let (ids, bx) = brushes_of(world, pid);
                 if let Some((lo, hi)) = bx {
@@ -1289,6 +1418,22 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
         }
     }
     let Some((_, s)) = preview_phase(&pv) else { return };
+    if let Some(c) = l.burst {
+        let all = l.ghosts.iter().fold(None, |acc: Option<([f64; 3], [f64; 3])>, (lo, hi)| {
+            Some(match acc {
+                None => (*lo, *hi),
+                Some((a, b)) => ([0, 1, 2].map(|k| a[k].min(lo[k])), [0, 1, 2].map(|k| b[k].max(hi[k]))),
+            })
+        });
+        let Some((alo, ahi)) = all else { return };
+        let centre = [0, 1, 2].map(|k| (alo[k] + ahi[k]) / 2.0);
+        for (lo, hi) in &l.ghosts {
+            for (a, b) in pieces(*lo, *hi, centre, s as f64, alo[2]) {
+                edges(&mut g, a, b, |p| p, c);
+            }
+        }
+        return;
+    }
     let Some(m) = l.ghost_motion else { return };
     let ghost = Color::srgba(0.45, 0.85, 1.0, 0.9);
     let yaw = l.ghost_yaw;
@@ -1338,6 +1483,20 @@ mod tests {
         assert_eq!(acts("info_target"), vec![("Убрать", "Kill")]);
         assert_eq!(act_label("func_door", "Unlock"), "Отпереть");
         assert_eq!(moment_label("func_door", "OnUser1"), "OnUser1");
+    }
+
+    #[test]
+    fn a_breakable_is_what_its_texture_says() {
+        let g = |m: &str| guess_break(&[m.to_string()]);
+        assert_eq!(g("glass/glasswindow007a"), 0);
+        assert_eq!(g("wood/woodwall009a"), 1);
+        assert_eq!(g("metal/metalwall001a"), 2);
+        assert_eq!(g("concrete/concretewall001a"), 4);
+        assert_eq!(g("stone/stonewall006a"), 8);
+        let h = Head { kv: new_keys("break", [0.0; 3], [64.0; 3]), conn: String::new() };
+        assert_eq!(h.class(), "func_breakable");
+        assert_eq!(moments("func_breakable")[0], ("Когда разбили", "OnBreak"));
+        assert!(acts("func_breakable").contains(&("Разбить", "Break")));
     }
 
     #[test]

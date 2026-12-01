@@ -11,8 +11,8 @@
   "tools": ["tool.faces"],
   "steps": [
     {
-      "say": "Откройте «Строить» и возьмите «Грани».",
-      "point": ["tool:Грани", "group:build"],
+      "say": "Откройте «Строить» и возьмите «Грани» — в узком окне она под «…».",
+      "point": ["tool:Грани", "group:more:build", "group:build"],
       "done": { "row": "tool.faces" }
     },
     {

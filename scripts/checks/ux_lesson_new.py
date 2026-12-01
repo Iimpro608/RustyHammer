@@ -19,7 +19,8 @@ L = Lesson('new')
 e = L.e
 L.start()
 Z = L.ground(0, 0)
-L.aim([0, -520, Z + 120], [8, 90])
+# the platform stands beside the new map's spawn point at 0, 0
+L.aim([288, -520, Z + 120], [8, 90])
 
 L.click('top:workmode', frames=8)
 L.click('workmode:blocks', frames=10)
@@ -29,7 +30,7 @@ if not L.rects().get('tool:Приставная'):
     L.click('group:more:build', frames=6)
 L.click('tool:Приставная')
 L.done(1, '«Приставная» in hand')
-L.drag(L.px([0, -2, Z + 8]), L.px([0, -2, Z + 150]), frames=24)
+L.drag(L.px([288, -2, Z + 8]), L.px([288, -2, Z + 150]), frames=24)
 L.done(2, 'a ladder up the platform')
 cs = classes(e)
 e.check(any('ladder' in c for c in cs), f'a ladder is on the map ({[c for c in cs if "ladder" in c]})')
@@ -44,7 +45,7 @@ tiles = [k for k in L.rects() if k.startswith('decal:mat:')]
 e.check(bool(tiles), f'the list has pictures ({len(tiles)})')
 if tiles:
     L.click(tiles[0], frames=8)
-L.tap(L.px([80, -2, Z + 90]))
+L.tap(L.px([368, -2, Z + 90]))
 L.done(4, 'a decal on the platform side')
 cs = classes(e)
 e.check(any(c in ('infodecal', 'info_overlay') for c in cs), f'a decal is on the map ({[c for c in cs if "decal" in c or "overlay" in c]})')

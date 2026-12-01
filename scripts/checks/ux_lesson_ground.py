@@ -43,6 +43,9 @@ L.stroke([[0, 100, Z], [200, 400, Z], [400, 250, Z]])
 L.done(3, 'the slope smoothed')
 
 e.inp({'key': 'Escape'}, frames=4)
+if not L.rects().get('tool:Красить'):
+    # Esc put the tool down and closed «Земля»
+    L.click('group:ground', frames=6)
 L.click('tool:Красить', frames=6)
 for sw in ('paint:swatch:0', 'paint:swatch:1'):
     L.click(sw, frames=4)
@@ -55,6 +58,9 @@ L.done(4, 'the slope painted')
 e.shot('ground_paint')
 
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
+if not L.rects().get('tool:Вода'):
+    # Esc put the tool down and closed «Земля»
+    L.click('group:ground', frames=6)
 L.click('tool:Вода', frames=6)
 L.drag(L.px([-650, -300, Z]), L.px([-150, 100, Z]))
 L.done(5, 'a pond over the pit')

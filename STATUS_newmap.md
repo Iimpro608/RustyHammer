@@ -221,3 +221,27 @@ Task list: leak trail, readiness check, cubemaps, full packing, decals — one c
      267 units from it, pink trail and yellow marker in the middle of the shot, card «К дыре» brings the view back,
      «Скрыть» clears both; Ctrl+Z, Ctrl+S, the next draft has no leak, no trail, no pink; close → reopen, no trail.
      Passes at 1.0 and 1.5, shots `nml10_leak_shown/card`, `nml15_leak_shown` looked at. Unit tests `leak::`.
+   After the review: the 3D sky room is left out of the box the hole is measured against; the card names a portal
+   gap differently and has «Окно сборки» back to the result. A thing standing in the void (vbsp also calls it a
+   leak) gets its own words: «Вещь … стоит снаружи карты», the view stands 160 units from it on the map's side, the
+   card offers «Выбрать её» (the selection's own «Удалить» then does the rest).
+
+2. **«Проверить карту»** (`src/ready.rs`, `src/ui/ready.rs`; «Файл → Проверить карту…», the top of «Собрать карту»).
+   One row per fact, red stops the build or breaks the game, yellow spoils it; a click goes to the place:
+   a hole / a thing in the void / an areaportal gap (from `plainbuild::hole_test`: vbsp alone on a copy of the map,
+   0.1–0.4 s on a small map, answer kept for that map state, «Карта менялась после проверки дыр» after an edit), no
+   spawn, spawn stuck, links to missing names, areaportals waiting for a door nobody has, things outside the map,
+   past ±16384, missing models / materials (faces selected and framed, ground squares too) / sounds, no light at
+   all, limits close or over (rescanned when the limits chip changes), unsaved. The build dialog shows the first 4
+   and «Ещё N — «Проверить карту»». Control command `ready` (state, scan, open, holes, close).
+   - No light measured: vrad++ with no light entity writes every lightmap sample at (204,204,204, exp −11), about a
+     tenth of full light — the map is evenly dim, not black and not fullbright. The row says so.
+   - `newmap_ready.py [scale]`: clean new map → nothing and «sealed»; a block whose material is nowhere (put in the
+     saved file while closed, as a foreign map has it), spawn sunk, a prop's model swapped for one that is nowhere,
+     an output to «nobody_here», the sun deleted, the east sky wall lifted → the hole row leads to the hole (267);
+     a crate at x 17000 → the leak row names it, view 172 from it, «Выбрать её» selects it; every one of the 10 rows
+     present and no other; each row clicked by input (scrolling the list with the wheel) goes to its place; build
+     dialog shows 4 + «Ещё»; undo all → only the file's material and «не сохранена», sealed; redo all, save, close,
+     reopen → the same rows; a real material on the faces → its row goes. Passes at 1.0 and 1.5, shots looked at.
+   - Only unit-tested: areaportal rows (`portal_without_its_door`; the portal leak and lonely-portal parsing come
+     from vbsp's text, not run on a real portal map).

@@ -1030,6 +1030,12 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             }
         }
         if s.mode == Some(MapMode::Plain) {
+            let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
+            theme::mark(ui.ctx(), "file:ready", r.rect);
+            if r.clicked() {
+                actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                ui.close();
+            }
             let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
             theme::mark(ui.ctx(), "file:buildset", r.rect);
             if r.clicked() {

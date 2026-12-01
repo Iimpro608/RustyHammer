@@ -10,6 +10,7 @@ pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod leak;
+pub(crate) mod ready;
 mod card;
 mod extra;
 pub(crate) mod foliage;
@@ -372,7 +373,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 

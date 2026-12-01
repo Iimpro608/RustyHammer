@@ -493,6 +493,8 @@ fn plan(world: &mut World) -> Result<Value, String> {
     let plain = crate::app::is_plain(world);
     world.resource_mut::<BuildUi>().plain = plain;
     if plain {
+        // the readiness list at the top of the dialog, without the hole test: the build itself finds holes
+        crate::ready::scan(world);
         let v = crate::plainbuild::plan(world);
         let mut b = world.resource_mut::<BuildUi>();
         // a map of its own goes into the game only when ticked for this build
@@ -679,6 +681,9 @@ fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResM
     Ok(())
 }
 
+/// Readiness rows shown at the top of the build dialog; the rest are in «Проверить карту».
+const READY_ROWS: usize = 4;
+
 fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>, selected: usize) {
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
@@ -691,6 +696,27 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut over: Vec<String> = Vec::new();
     egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
+        if b.plain {
+            let rows = crate::ready::rows();
+            if !rows.is_empty() {
+                ui.label(egui::RichText::new("Перед сборкой").size(13.5).color(theme::TEXT));
+                for r in rows.iter().take(READY_ROWS) {
+                    if crate::ui::ready::row(ui, r, &format!("build:ready:{}", r.key)) {
+                        crate::ui::ready::run(actions, r);
+                        close_for_settings = true;
+                    }
+                    ui.add_space(3.0);
+                }
+                let more = rows.len().saturating_sub(READY_ROWS);
+                let r = ui.button(if more > 0 { format!("Ещё {more} — «Проверить карту»") } else { "Проверить карту…".to_string() }).on_hover_text("Весь список, и проверка на дыры наружу");
+                theme::mark(ui.ctx(), "build:ready_open", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                    close_for_settings = true;
+                }
+                theme::rule(ui);
+            }
+        }
         for (id, label, about) in MODES {
             let est = match &plan {
                 // before the map's first build the time is only a guess by its size, and often far off

@@ -83,7 +83,9 @@ pub struct BrowserUi {
     /// Model whose tags and name are being edited.
     pub tag_edit: Option<String>,
     pub name_buf: String,
-    cat_key: Option<(String, String, bool, Vec<String>, u64)>,
+    cat_key: Option<(String, String, bool, Vec<String>, u64, String)>,
+    /// Only models of this pack (its title, «Набор «Двери»»); empty — from everywhere.
+    pub pack: String,
     pub(crate) cat_rows: Vec<String>,
     /// Tile labels beside `cat_rows`: like labels are numbered, «Стол из дерева 2».
     pub(crate) cat_labels: Vec<String>,
@@ -123,6 +125,7 @@ impl Default for BrowserUi {
             tag_edit: None,
             name_buf: String::new(),
             cat_key: None,
+            pack: String::new(),
             cat_rows: Vec::new(),
             cat_labels: Vec::new(),
             counts: HashMap::new(),
@@ -305,6 +308,7 @@ fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet,
     ui.label(theme::dim(path));
     if let Some(i) = cat.item(path) {
         ui.label(theme::dim(format!("{} · {}", i.cat_label, if i.static_prop { "prop_static" } else { "prop_dynamic, нет $staticprop" })));
+        ui.label(theme::dim(format!("откуда: {}", i.pack_title)));
     }
     let tags = cat.tags_of(path);
     if !tags.is_empty() {
@@ -493,6 +497,55 @@ pub fn panel(
         });
     }
 
+    if u.browser.source == Source::Catalog {
+        if let Some(p) = super::packs::SHOW_IN_CATALOG.lock().unwrap().take() {
+            u.browser.pack = p;
+            u.browser.search.clear();
+            u.browser.quick.clear();
+        }
+        ui.horizontal(|ui| {
+            let cur = if u.browser.pack.is_empty() { "Из всех наборов".to_string() } else { u.browser.pack.clone() };
+            let c = egui::ComboBox::from_id_salt("cat_pack").selected_text(cur).width(ui.available_width() - 90.0).show_ui(ui, |ui| {
+                let r = ui.selectable_label(u.browser.pack.is_empty(), "Из всех наборов");
+                theme::mark(ui.ctx(), "cat:pack:all", r.rect);
+                if r.clicked() {
+                    u.browser.pack.clear();
+                }
+                // what every player has first, then the library's packs, the project's, the addons
+                let mut by: Vec<(u8, String, usize)> = Vec::new();
+                for i in &cat.items {
+                    if i.banned || crate::catalog::is_lod(&i.path) {
+                        continue;
+                    }
+                    let rank = match i.pack.as_str() {
+                        p if p == crate::stock::PACK => 0,
+                        p if p.starts_with(crate::catalog::LIB_PACK) => 1,
+                        crate::catalog::OWN_PACK => 2,
+                        crate::catalog::ADDON_PACK => 4,
+                        _ => 3,
+                    };
+                    match by.iter_mut().find(|(_, t, _)| *t == i.pack_title) {
+                        Some(x) => x.2 += 1,
+                        None => by.push((rank, i.pack_title.clone(), 1)),
+                    }
+                }
+                by.sort_by(|a, b| (a.0, a.1.to_lowercase()).cmp(&(b.0, b.1.to_lowercase())));
+                for (_, t, n) in by {
+                    let r = ui.selectable_label(u.browser.pack == t, format!("{t} · {n}"));
+                    theme::mark(ui.ctx(), format!("cat:pack:{t}"), r.rect);
+                    if r.clicked() {
+                        u.browser.pack = t;
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "cat:pack", c.response.rect);
+            let b = ui.button("Наборы…").on_hover_text("Добавить набор моделей (аддон, .gma, .zip), включить, выключить, отдать товарищу");
+            theme::mark(ui.ctx(), "cat:packs", b.rect);
+            if b.clicked() {
+                crate::content::shared().packs_open = true;
+            }
+        });
+    }
     if u.browser.replace_for {
         egui::Frame::new().fill(ACCENT_BG).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -724,9 +777,9 @@ fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
 
 fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut Catalog, tex: &HashMap<String, TextureId>, sel: &Selection) {
     let filt: Vec<String> = u.browser.filter.on.iter().cloned().collect();
-    let key = (u.browser.search.trim().to_lowercase(), u.browser.quick.clone(), u.browser.show_hidden, filt, cat.rev);
+    let key = (u.browser.search.trim().to_lowercase(), u.browser.quick.clone(), u.browser.show_hidden, filt, cat.rev, u.browser.pack.clone());
     if u.browser.cat_key.as_ref() != Some(&key) {
-        let base: Vec<String> = cat.search(&key.0, &key.1, "", key.2).into_iter().map(|i| i.path.clone()).collect();
+        let base: Vec<String> = cat.search(&key.0, &key.1, "", key.2).into_iter().filter(|i| key.5.is_empty() || i.pack_title == key.5).map(|i| i.path.clone()).collect();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut rows = Vec::new();
         for p in &base {

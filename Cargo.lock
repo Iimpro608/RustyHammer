@@ -5103,6 +5103,8 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_egui",
+ "crc32fast",
+ "flate2",
  "image",
  "lzma-rs",
  "rayon",

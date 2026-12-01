@@ -266,7 +266,7 @@ impl Groups {
 /// The open group's row of tools, to the right of the strip next to its tile.
 #[allow(clippy::too_many_arguments)]
 /// The open group's row beside the strip; returns where it was drawn.
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
     g.light_float = g.open.is_none() && g.light_pin;
@@ -303,7 +303,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let tile_w = |label: &str| if h < 38.0 { w } else { w.max(ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x) + 14.0) };
     // egui squeezes tiles to the room left on screen and their captions then run together: what does not
     // fit goes behind «…» instead (a large interface on a small window)
-    let room = theme::work_rect().right() - strip.right() - 16.0;
+    let room = theme::work_rect().right().min(right) - strip.right() - 16.0;
     let (mut front, mut back) = (front, back);
     let held_id = holding(tool, mode).map(|h| h.id);
     loop {

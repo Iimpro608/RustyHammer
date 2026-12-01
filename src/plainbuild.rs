@@ -180,6 +180,8 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     if own.is_dir() {
         search.push(own);
     }
+    // then the library's enabled packs, in the order the editor reads them
+    search.extend(crate::content::library::mounted().into_iter().map(|(_, _, dir)| dir));
     // the compilers see what the editor shows: the launch mount.cfg stands in for the project's, or adds its folders
     let content = crate::app::project::content(l);
     let cli_mount = crate::app::project::cli().0.clone();

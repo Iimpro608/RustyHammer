@@ -33,6 +33,8 @@ const HEADER: usize = 32;
 const LIGHT_REC: usize = 20;
 const GRID_CELL: f32 = 512.0;
 const SKY_CELL: f32 = 64.0;
+/// A world part is cut along the build's faces once its mesh has held still this long.
+const FRESH: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Mode {
@@ -173,6 +175,10 @@ pub struct Lit {
     made: HashSet<AssetId<Mesh>>,
     /// The uncut mesh of each world part, put back when another build's light arrives.
     orig: HashMap<Entity, Handle<Mesh>>,
+    /// Each world part's mesh and since when it has had it, for [`FRESH`].
+    fresh: HashMap<Entity, (AssetId<Mesh>, Instant)>,
+    /// Parts with nothing left after the cut (only degenerate triangles), hidden in the build's light only.
+    hidden: HashSet<Entity>,
     /// When the build on disk was last compared with the one shown.
     bsp_checked: Option<Instant>,
     /// A build file that failed to read, with its time stamp; tried again once it changes.
@@ -191,12 +197,26 @@ pub struct Lit {
     last_edit: Option<Instant>,
     prop_tags: HashMap<u64, u32>,
     pub records: Vec<f32>,
+    /// The map was edited after the build shown: blocks and ground show the light of their old shape.
+    pub edited_since_build: bool,
+    doc_saved: Option<SystemTime>,
+    props_for: Option<PropsFor>,
+    props_job: Option<(Mutex<mpsc::Receiver<PropsDone>>, PropsFor)>,
+    /// `$illumposition` of each model read so far; a model file is read once.
+    illum: HashMap<String, Option<Vec3>>,
+    /// The content the cache was read from: other packs may hold another file under the same name.
+    illum_vfs: usize,
     pub loaded_at: Option<Instant>,
     /// HDR exposure the engine's auto exposure would settle on, and its allowed range.
     pub exposure: f32,
     exposure_range: (f32, f32),
     exposure_aim: f32,
     exposure_probe: Option<(Vec3, Instant)>,
+    /// The light on a player at the camera, being traced off the frame: it ray-casts every lamp in reach.
+    /// The probe in flight and the view it was started for: kept across view changes, so there is never more
+    /// than one; a result for an earlier view is dropped.
+    exposure_job: Option<(Mutex<mpsc::Receiver<Option<f32>>>, u64)>,
+    exposure_view: u64,
     /// Lamps allowed a shadow when the quality's count made frames too slow; see [`shadow_cap`].
     pub shadow_cap: Option<usize>,
     cap_for: Option<(usize, Option<Instant>)>,
@@ -227,6 +247,8 @@ impl Default for Lit {
             stats: BakeStats::default(),
             made: HashSet::new(),
             orig: HashMap::new(),
+            fresh: HashMap::new(),
+            hidden: HashSet::new(),
             bsp_checked: None,
             failed: None,
             mat_names: HashMap::new(),
@@ -241,11 +263,19 @@ impl Default for Lit {
             last_edit: None,
             prop_tags: HashMap::new(),
             records: Vec::new(),
+            edited_since_build: false,
+            doc_saved: None,
+            props_for: None,
+            props_job: None,
+            illum: HashMap::new(),
+            illum_vfs: 0,
             loaded_at: None,
             exposure: 1.0,
             exposure_range: TONEMAP_DEFAULT,
             exposure_aim: 1.0,
             exposure_probe: None,
+            exposure_job: None,
+            exposure_view: 0,
             shadow_cap: None,
             cap_for: None,
             cap_held: (0, None),
@@ -296,16 +326,37 @@ fn tonemap_range(doc: &crate::doc::Doc) -> (f32, f32) {
 fn tonemap(world: &mut World) {
     let Some(cam) = world.query_filtered::<&GlobalTransform, With<MainCam>>().iter(world).next().map(|t| t.translation()) else { return };
     let dt = world.resource::<Time>().delta_secs().min(0.25);
-    let again = world.resource::<Lit>().exposure_probe.is_none_or(|(p, t)| p.distance(cam) > 32.0 || t.elapsed() > Duration::from_secs(1));
+    let got = world.resource::<Lit>().exposure_job.as_ref().map(|j| (j.0.lock().unwrap().try_recv(), j.1));
+    let got = match got {
+        Some((Ok(level), view)) => {
+            world.resource_mut::<Lit>().exposure_job = None;
+            (view == world.resource::<Lit>().exposure_view).then_some(level)
+        }
+        Some((Err(mpsc::TryRecvError::Disconnected), _)) => {
+            world.resource_mut::<Lit>().exposure_job = None;
+            None
+        }
+        _ => None,
+    };
+    if let Some(level) = got {
+        let mut l = world.resource_mut::<Lit>();
+        // Source aims the frame's 60th-percentile pixel at about 0.6; with surfaces near 0.3 albedo that is 2 / light
+        let (lo, hi) = l.exposure_range;
+        l.exposure_aim = (2.0 / level.unwrap_or(0.0).max(1e-4)).clamp(lo, hi);
+    }
+    // while flying the camera moves every frame: a probe at most four times a second, never in the frame
+    let again = world.resource::<Lit>().exposure_job.is_none()
+        && world.resource::<Lit>().exposure_probe.is_none_or(|(p, t)| (p.distance(cam) > 32.0 && t.elapsed() > Duration::from_millis(250)) || t.elapsed() > Duration::from_secs(1));
     if again {
         let s = crate::litcheck::Sampler::new(world.resource::<Lit>(), world.resource::<crate::editor::Editor>());
         let mut l = world.resource_mut::<Lit>();
         l.exposure_probe = Some((cam, Instant::now()));
         if let Some(s) = s {
-            // Source aims the frame's 60th-percentile pixel at about 0.6; with surfaces near 0.3 albedo that is 2 / light
-            let level = s.player(cam - Vec3::Y * 36.0).unwrap_or(0.0);
-            let (lo, hi) = l.exposure_range;
-            l.exposure_aim = (2.0 / level.max(1e-4)).clamp(lo, hi);
+            let (tx, rx) = mpsc::channel();
+            crate::bg::spawn(move || {
+                let _ = tx.send(s.player(cam - Vec3::Y * 36.0));
+            });
+            l.exposure_job = Some((Mutex::new(rx), l.exposure_view));
         }
     }
     let mut l = world.resource_mut::<Lit>();
@@ -368,9 +419,13 @@ fn bar(
     // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
     // player's eyes or listening is on, so there is always a way back
     let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
-    let Some((at, row)) = uis.as_mut().and_then(|u| {
+    let Some((at, row, float)) = uis.as_mut().and_then(|u| {
         u.tg.light_pin = pin;
-        u.tg.light_at.map(|a| (a, u.tg.light_row))
+        match u.tg.light_at {
+            Some(a) => Some((Some(a), u.tg.light_row, false)),
+            None if u.tg.light_float => Some((None, None, true)),
+            None => None,
+        }
     }) else {
         return Ok(());
     };
@@ -382,12 +437,15 @@ fn bar(
     // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
     // instead of pushed back over it
     let bar_id = egui::Id::new("light_bar");
+    let prev = ctx.memory(|m| m.area_rect(bar_id));
+    // kept alone: the top right corner of the view, out of the middle where blocks are picked and dragged
+    let at = at.unwrap_or_else(|| egui::pos2(room.max.x - 4.0 - prev.map_or(560.0, |r| r.width()), room.min.y + 4.0));
     // first the mode names get short (the tooltips keep the long ones), and only a bar that still does not
     // fit goes under the row, where it covers part of the view
     let full_id = egui::Id::new("light_bar_full");
     let full = ctx.data(|d| d.get_temp::<f32>(full_id));
-    let short = full.is_some_and(|w| at.x + w > room.max.x);
-    let at = match (ctx.memory(|m| m.area_rect(bar_id)), row) {
+    let short = full.is_some_and(|w| if float { w > room.width() - 8.0 } else { at.x + w > room.max.x });
+    let at = match (prev, row) {
         (Some(prev), Some(row)) if short && at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
         _ => at,
     };
@@ -433,6 +491,9 @@ fn bar(
                         if r.changed() {
                             lit.overlay = ov;
                         }
+                    }
+                    // the build's light has its shadows baked in: the setting would change nothing there
+                    if lit.mode == Mode::Fast && !settings.simple {
                         let q = lit.quality.min(QUALITY.len() - 1);
                         let r = egui::ComboBox::from_id_salt("light_quality").selected_text(format!("Тени: {}", QUALITY[q].0)).show_ui(ui, |ui| {
                             for (k, (name, n, moon)) in QUALITY.iter().enumerate() {
@@ -466,7 +527,15 @@ fn bar(
                 if !st.is_empty() {
                     // one line at most: on a narrow view the bar already covers part of the map
                     ui.set_max_width(line.response.rect.width());
-                    ui.add(egui::Label::new(theme::faint(st.as_str())).truncate()).on_hover_text(&st);
+                    ui.add(egui::Label::new(theme::faint(st.as_str())).truncate().selectable(false)).on_hover_text(&st);
+                }
+                // no build yet, or the map changed since: the way to the light this view shows
+                if lit.mode == Mode::Baked && (lit.error.is_some() || lit.edited_since_build) && lit.job.is_none() {
+                    let r = ui.button("Собрать карту…").on_hover_text("Черновая сборка займёт меньше минуты; после неё здесь будет свет как в игре");
+                    theme::mark(ui.ctx(), "light:build", r.rect);
+                    if r.clicked() {
+                        crate::buildjob::open_dialog();
+                    }
                 }
                 if lit.overlay && lit.mode != Mode::Flat {
                     legend(ui, lit.mode == Mode::Fast);
@@ -563,6 +632,12 @@ fn bsp_stamp(p: &std::path::Path) -> Option<SystemTime> {
 
 /// Puts the uncut meshes back, so the next build's light is laid on the editor's own geometry.
 fn restore_meshes(world: &mut World) {
+    let hidden: Vec<Entity> = world.resource_mut::<Lit>().hidden.drain().collect();
+    for e in hidden {
+        if let Ok(mut em) = world.get_entity_mut(e) {
+            em.insert(Visibility::Inherited);
+        }
+    }
     let orig: Vec<(Entity, Handle<Mesh>)> = world.resource_mut::<Lit>().orig.drain().collect();
     for (e, h) in orig {
         if let Ok(mut em) = world.get_entity_mut(e) {
@@ -583,6 +658,8 @@ fn check_bsp(world: &mut World, now: bool) {
         return;
     }
     world.resource_mut::<Lit>().bsp_checked = Some(Instant::now());
+    let saved = std::fs::metadata(&world.resource::<crate::editor::Editor>().doc.path).and_then(|m| m.modified()).ok();
+    world.resource_mut::<Lit>().doc_saved = saved;
     let found = find_bsp(world);
     let (shown, built) = {
         let l = world.resource::<Lit>();
@@ -634,6 +711,9 @@ fn drive(world: &mut World) {
         l.loaded_at = loaded_at;
         l.made.clear();
         l.orig.clear();
+        l.fresh.clear();
+        l.hidden.clear();
+        l.illum.clear();
         l.mat_names.clear();
         l.sky = None;
         l.sky_job = None;
@@ -644,8 +724,12 @@ fn drive(world: &mut World) {
         l.buffer_dirty = true;
         l.buffer_rev = None;
         l.prop_tags.clear();
+        l.records.clear();
+        l.props_for = None;
+        l.props_job = None;
         l.stats = BakeStats::default();
         l.exposure_probe = None;
+        l.exposure_view += 1;
         l.exposure = l.exposure_range.1;
         l.exposure_aim = l.exposure;
         drop(l);
@@ -664,6 +748,13 @@ fn drive(world: &mut World) {
     }
     if mode == Mode::Baked {
         check_bsp(world, false);
+        let built = world.resource::<Lit>().bake.as_ref().and_then(|b| b.built);
+        let saved = world.resource::<Lit>().doc_saved;
+        let ed = world.resource::<crate::editor::Editor>();
+        let newer = ed.needs_save() || matches!((saved, built), (Some(s), Some(b)) if s > b);
+        if world.resource::<Lit>().edited_since_build != newer {
+            world.resource_mut::<Lit>().edited_since_build = newer;
+        }
     }
     let rev = world.resource::<crate::editor::Editor>().revision;
     {
@@ -687,12 +778,17 @@ fn drive(world: &mut World) {
     if have != Some(want) && pending != Some(want) && (have.is_none() || settled) {
         start_sky(world);
     }
+    poll_props(world);
+    if mode == Mode::Baked {
+        start_props(world);
+    }
     if world.resource::<Lit>().buffer_dirty {
         rebuild_buffer(world);
         world.resource_mut::<Lit>().buffer_rev = Some(rev);
     }
     if mode == Mode::Baked && world.resource::<Lit>().bake.is_some() {
-        cut_meshes(world, Duration::from_millis(40));
+        // a slice of each frame: the view keeps moving while the build's light is laid out
+        cut_meshes(world, Duration::from_millis(8));
     }
     shadow_lights(world);
     tonemap(world);
@@ -712,11 +808,23 @@ pub fn set_mode(world: &mut World, m: Mode) {
     if m == Mode::Baked {
         check_bsp(world, true);
     }
+    if old == Mode::Baked {
+        // the parts hidden after an empty cut show again; back in Baked they are cut and hidden again
+        let hidden: Vec<Entity> = world.resource_mut::<Lit>().hidden.drain().collect();
+        for e in hidden {
+            let Ok(mut em) = world.get_entity_mut(e) else { continue };
+            em.insert(Visibility::Inherited);
+            if let Some(id) = em.get::<Mesh3d>().map(|m| m.0.id()) {
+                world.resource_mut::<Lit>().made.remove(&id);
+            }
+        }
+    }
     {
         let mut l = world.resource_mut::<Lit>();
         l.buffer_dirty = true;
         // start where the engine would have settled instead of fading in
         l.exposure_probe = None;
+        l.exposure_view += 1;
         l.exposure = l.exposure_range.1;
         l.exposure_aim = l.exposure;
     }
@@ -955,7 +1063,7 @@ fn rebuild_buffer(world: &mut World) {
     buf.extend_from_slice(&list);
     // props: engine static prop light from the compiled map, at the prop's current place
     let props_off = buf.len();
-    let records = prop_records(world);
+    let records = world.resource::<Lit>().records.clone();
     buf.extend_from_slice(&records);
     let sky = world.resource::<Lit>().sky.clone();
     let sky_off = buf.len();
@@ -996,7 +1104,6 @@ fn rebuild_buffer(world: &mut World) {
         l.lights = lights;
         l.sun = sun;
         l.buffer_dirty = false;
-        l.records = records;
     }
     crate::wlog!("свет: буфер {} КБ за {:.0} мс", buf.len() * 4 / 1024, t.elapsed().as_secs_f32() * 1000.0);
 }
@@ -1012,14 +1119,42 @@ fn illum_position(b: &[u8]) -> Option<Vec3> {
     p.iter().all(|v| v.is_finite()).then(|| Vec3::from_array(crate::scene::to_bevy32(p)))
 }
 
-fn prop_records(world: &mut World) -> Vec<f32> {
-    let Some(bake) = world.resource::<Lit>().bake.clone() else { return Vec::new() };
+/// What the props' light records were computed for: the build shown and the document revision.
+type PropsFor = (usize, u64, Option<Instant>);
+
+/// The props' light records: each is the build's light at one prop, traced against the world, and a big map has
+/// thousands of props. They are traced off the frame; until they arrive the old ones stay (a prop new since then
+/// takes the fast light).
+fn start_props(world: &mut World) {
+    let Some(bake) = world.resource::<Lit>().bake.clone() else {
+        let mut l = world.resource_mut::<Lit>();
+        if !l.records.is_empty() || l.props_for.is_some() {
+            l.records.clear();
+            l.prop_tags.clear();
+            l.props_for = None;
+            l.props_job = None;
+            l.buffer_dirty = true;
+        }
+        return;
+    };
+    let key = (Arc::as_ptr(&bake) as usize, world.resource::<crate::editor::Editor>().revision, world.resource::<Lit>().loaded_at);
+    {
+        let l = world.resource::<Lit>();
+        if l.props_for == Some(key) || l.props_job.as_ref().is_some_and(|j| j.1 == key) || l.last_edit.is_some() {
+            return;
+        }
+    }
     let bvh = world.resource::<crate::editor::Editor>().world_bvh.clone();
+    let vfs_id = world.get_resource::<crate::assets::Lib>().map_or(0, |l| Arc::as_ptr(&l.vfs) as usize);
+    let mut illum = std::mem::take(&mut world.resource_mut::<Lit>().illum);
+    if world.resource::<Lit>().illum_vfs != vfs_id {
+        illum.clear();
+        world.resource_mut::<Lit>().illum_vfs = vfs_id;
+    }
     let roots: Vec<(u64, Entity, Vec3)> = {
         let ents = world.resource::<Ents>();
         let ed = world.resource::<crate::editor::Editor>();
         let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
-        let mut illum: HashMap<String, Option<Vec3>> = HashMap::new();
         let mut q = world.try_query::<(Entity, &EntRoot, &Kind)>().unwrap();
         q.iter(world)
             .filter(|(_, _, k)| matches!(k, Kind::Model { .. }))
@@ -1036,21 +1171,7 @@ fn prop_records(world: &mut World) -> Vec<f32> {
             })
             .collect()
     };
-    use rayon::prelude::*;
-    let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect());
-    let mut out = Vec::with_capacity(recs.len() * PROP_REC);
-    let mut tags = HashMap::new();
-    for (k, ((id, root, _), r)) in roots.iter().zip(recs.iter()).enumerate() {
-        out.extend_from_slice(r);
-        let tag = k as u32 + 1;
-        tags.insert(*id, tag);
-        let kids: Vec<Entity> = world.get::<Children>(*root).map(|c| c.iter().collect()).unwrap_or_default();
-        for c in kids {
-            if world.get::<Mesh3d>(c).is_some() {
-                world.entity_mut(c).insert(MeshTag(tag));
-            }
-        }
-    }
+    world.resource_mut::<Lit>().illum = illum;
     // changed since the build: props not where the build has them, lights the build does not have
     let (props_changed, lights_changed) = {
         let ed = world.resource::<crate::editor::Editor>();
@@ -1071,11 +1192,57 @@ fn prop_records(world: &mut World) -> Vec<f32> {
         }
         (pc, lc)
     };
+    let (tx, rx) = mpsc::channel();
+    crate::bg::spawn(move || {
+        use rayon::prelude::*;
+        let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect());
+        let _ = tx.send(PropsDone { roots: roots.into_iter().map(|(id, e, _)| (id, e)).collect(), recs, props_changed, lights_changed });
+    });
+    world.resource_mut::<Lit>().props_job = Some((Mutex::new(rx), key));
+}
+
+struct PropsDone {
+    roots: Vec<(u64, Entity)>,
+    recs: Vec<[f32; PROP_REC]>,
+    props_changed: usize,
+    lights_changed: usize,
+}
+
+/// Records traced for `key` describe the map now only if the build, the document revision and the map are the same.
+fn props_still_fit(now: (Option<usize>, u64, Option<Instant>), key: PropsFor) -> bool {
+    now == (Some(key.0), key.1, key.2)
+}
+
+fn poll_props(world: &mut World) {
+    let got = world.resource::<Lit>().props_job.as_ref().and_then(|j| j.0.lock().unwrap().try_recv().ok().map(|d| (d, j.1)));
+    let Some((d, key)) = got else { return };
+    world.resource_mut::<Lit>().props_job = None;
+    // traced for another build, map or state of the map (a prop moved or deleted since): dropped, the next
+    // pass starts over
+    let now = (world.resource::<Lit>().bake.as_ref().map(|b| Arc::as_ptr(b) as usize), world.resource::<crate::editor::Editor>().revision, world.resource::<Lit>().loaded_at);
+    if !props_still_fit(now, key) {
+        return;
+    }
+    let mut out = Vec::with_capacity(d.recs.len() * PROP_REC);
+    let mut tags = HashMap::new();
+    for (k, ((id, root), r)) in d.roots.iter().zip(d.recs.iter()).enumerate() {
+        out.extend_from_slice(r);
+        let tag = k as u32 + 1;
+        tags.insert(*id, tag);
+        let kids: Vec<Entity> = world.get::<Children>(*root).map(|c| c.iter().collect()).unwrap_or_default();
+        for c in kids {
+            if world.get::<Mesh3d>(c).is_some() {
+                world.entity_mut(c).insert(MeshTag(tag));
+            }
+        }
+    }
     let mut l = world.resource_mut::<Lit>();
     l.prop_tags = tags;
-    l.stats.props_changed = props_changed;
-    l.stats.lights_changed = lights_changed;
-    out
+    l.records = out;
+    l.stats.props_changed = d.props_changed;
+    l.stats.lights_changed = d.lights_changed;
+    l.props_for = Some(key);
+    l.buffer_dirty = true;
 }
 
 // ------------------------------------------------------------------------------------------ meshes
@@ -1098,6 +1265,14 @@ fn read_mesh(m: &Mesh) -> Option<MeshIn> {
     Some(MeshIn { pos, nrm, uv, col, idx })
 }
 
+fn show_again(world: &mut World, e: Entity) {
+    if world.resource_mut::<Lit>().hidden.remove(&e) {
+        if let Ok(mut em) = world.get_entity_mut(e) {
+            em.insert(Visibility::Inherited);
+        }
+    }
+}
+
 fn cut_meshes(world: &mut World, budget: Duration) {
     let t = Instant::now();
     let bake = world.resource::<Lit>().bake.clone().unwrap();
@@ -1105,11 +1280,50 @@ fn cut_meshes(world: &mut World, budget: Duration) {
         let names: HashMap<AssetId<WfMaterial>, String> = world.resource::<Lib>().mats.iter().map(|(k, h)| (h.id(), k.clone())).collect();
         world.resource_mut::<Lit>().mat_names = names;
     }
-    let todo: Vec<(Entity, Handle<Mesh>, AssetId<WfMaterial>, Option<String>)> = {
+    let now = Instant::now();
+    let (todo, waiting): (Vec<(Entity, Handle<Mesh>, AssetId<WfMaterial>, Option<String>)>, usize) = {
+        let mut seen = std::mem::take(&mut world.resource_mut::<Lit>().fresh);
         let made = &world.resource::<Lit>().made;
         let mut q = world.try_query_filtered::<(Entity, &Mesh3d, &MeshMaterial3d<WfMaterial>, Option<&WorldChunk>), With<WorldPart>>().unwrap();
-        q.iter(world).filter(|(_, m, _, _)| !made.contains(&m.0.id())).map(|(e, m, mat, ch)| (e, m.0.clone(), mat.0.id(), ch.map(|c| c.0.0.clone()))).collect()
+        let all: Vec<_> = q.iter(world).filter(|(_, m, _, _)| !made.contains(&m.0.id())).map(|(e, m, mat, ch)| (e, m.0.clone(), mat.0.id(), ch.map(|c| c.0.0.clone()))).collect();
+        // a brush being dragged or sculpted ground gets a new mesh every frame: it is cut once it holds still,
+        // and meanwhile shows the fast light, hatched as not in the build
+        let mut ready = Vec::new();
+        let mut waiting = 0;
+        let mut reshow = Vec::new();
+        let mut keep = HashMap::new();
+        for x in all {
+            if world.resource::<Lit>().hidden.contains(&x.0) {
+                reshow.push(x.0);
+            }
+            let since = match seen.get(&x.0) {
+                Some((id, t)) if *id == x.1.id() => *t,
+                _ => now,
+            };
+            keep.insert(x.0, (x.1.id(), since));
+            if world.resource::<Lit>().stats.meshes_cut == 0 || now.duration_since(since) >= FRESH {
+                ready.push(x);
+            } else {
+                waiting += 1;
+            }
+        }
+        seen.clear();
+        seen.extend(keep);
+        world.resource_mut::<Lit>().fresh = seen;
+        // a part hidden after an empty cut got a new mesh: shown until its own cut says otherwise
+        for e in reshow {
+            show_again(world, e);
+        }
+        (ready, waiting)
     };
+    // parts gone with an edit: their uncut meshes are not kept for them
+    {
+        let gone: Vec<Entity> = world.resource::<Lit>().orig.keys().copied().filter(|e| world.get_entity(*e).is_err()).collect();
+        let mut l = world.resource_mut::<Lit>();
+        for e in gone {
+            l.orig.remove(&e);
+        }
+    }
     let mut done = 0;
     for (e, h, mat, chunk_mat) in &todo {
         if t.elapsed() > budget {
@@ -1125,6 +1339,14 @@ fn cut_meshes(world: &mut World, budget: Duration) {
         let tris_in = mesh_in.idx.len() / 3;
         let out = bake.cut(&mesh_in, &name);
         let tris_out = out.pos.len() / 3;
+        if out.pos.is_empty() {
+            // only degenerate triangles: Bevy's mesh allocator logs «Use-after-free» for an empty mesh
+            world.resource_mut::<Lit>().made.insert(h.id());
+            world.entity_mut(*e).insert(Visibility::Hidden);
+            world.resource_mut::<Lit>().hidden.insert(*e);
+            done += 1;
+            continue;
+        }
         let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::default());
         let n = out.pos.len() as u32;
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, out.pos);
@@ -1149,8 +1371,13 @@ fn cut_meshes(world: &mut World, budget: Duration) {
         world.entity_mut(*e).insert(Mesh3d(nh));
         done += 1;
     }
+    if done > 0 && done == todo.len() && waiting == 0 {
+        // meshes replaced by edits since: their ids only grow the set
+        let live: HashSet<AssetId<Mesh>> = world.resource::<Assets<Mesh>>().ids().collect();
+        world.resource_mut::<Lit>().made.retain(|id| live.contains(id));
+    }
     let mut l = world.resource_mut::<Lit>();
-    l.stats.meshes_left = todo.len() - done.min(todo.len());
+    l.stats.meshes_left = todo.len() - done.min(todo.len()) + waiting;
     if done > 0 {
         l.stats.cut_ms += t.elapsed().as_secs_f32() * 1000.0;
         if l.stats.meshes_left == 0 {
@@ -1389,6 +1616,7 @@ impl Lit {
         self.want.is_some()
             || self.job.is_some()
             || self.sky_job.is_some()
+            || (self.mode == Mode::Baked && self.props_job.is_some())
             || (self.mode != Mode::Flat && self.buffer_dirty)
             || (self.mode == Mode::Baked && self.error.is_none() && (self.bake.is_none() || self.stats.meshes_left > 0 || self.stats.meshes_cut == 0))
     }
@@ -1399,12 +1627,17 @@ pub fn status(l: &Lit) -> String {
     match l.mode {
         Mode::Flat => String::new(),
         Mode::Fast => {
-            let mut s = format!("{} света, без отражённого света: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников"));
+            let (n, moon) = (QUALITY[l.quality.min(QUALITY.len() - 1)].1.min(l.lights.len()), QUALITY[l.quality.min(QUALITY.len() - 1)].2);
             // a cut still on trial may be undone within a second: say nothing until it is kept
-            if let Some(c) = l.shadow_cap.filter(|c| l.cap_probe.is_none() && *c < QUALITY[l.quality.min(QUALITY.len() - 1)].1) {
-                s += &format!(" · тени у ламп: {c} из {}, больше эта карта не тянет", QUALITY[l.quality.min(QUALITY.len() - 1)].1);
-            }
-            s
+            let cut = l.shadow_cap.filter(|c| l.cap_probe.is_none() && *c < n);
+            let shadows = match (moon, n, cut) {
+                (false, _, _) => "теней нет".to_string(),
+                (true, 0, _) => "тени только от луны".to_string(),
+                (true, n, None) => format!("тени от луны и {n} {}", lamps(n)),
+                (true, n, Some(0)) => format!("тени только от луны: с тенями {n} {} кадр был слишком долгим", lamps(n)),
+                (true, n, Some(c)) => format!("тени от луны и {c} {} из {n}: с большим числом кадр слишком долгий", lamps(c)),
+            };
+            format!("{shadows} · {} света, без отражённого: в домах темнее, чем после сборки", crate::names::count(l.lights.len(), "источник", "источника", "источников"))
         }
         Mode::Baked => {
             if let Some(e) = &l.error {
@@ -1415,7 +1648,14 @@ pub fn status(l: &Lit) -> String {
             let changed = l.stats.props_changed + l.stats.lights_changed;
             let file = b.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
             // the line is cut to the bar's width: what the person needs goes first, the accuracy note last
-            let mut s = format!("свет сборки {file} {age}, с тех пор изменено {changed} {}", things(changed));
+            let mut s = format!("свет сборки {file} {age}");
+            if changed > 0 {
+                s += &format!(", после неё изменено {changed} {}: на них свет показан приблизительно", things(changed));
+            }
+            if l.edited_since_build {
+                // blocks and ground keep the light they had in the build until it is made again
+                s += " · карта изменена после сборки: у изменённого свет старый, его покажет новая сборка";
+            }
             if l.stats.meshes_left > 0 {
                 s += &format!(" · раскладываю: осталось {}", l.stats.meshes_left);
             }
@@ -1437,6 +1677,10 @@ fn ago(d: Duration) -> String {
     }
 }
 
+fn lamps(n: usize) -> &'static str {
+    crate::names::plural(n, "ближней лампы", "ближних ламп", "ближних ламп")
+}
+
 fn things(n: usize) -> &'static str {
     let (a, b) = (n % 10, n % 100);
     if a == 1 && b != 11 {
@@ -1451,6 +1695,51 @@ fn things(n: usize) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fast_view_says_which_shadows_are_on() {
+        let mut l = Lit { mode: Mode::Fast, quality: 2, ..Default::default() };
+        assert!(status(&l).starts_with("тени только от луны · 0 источников"), "{}", status(&l));
+        let lamp = crate::litbake::DocLight { id: 0, origin: Vec3::ZERO, spot: false, intensity: Vec3::ONE, attn: [0.0, 0.0, 1.0], radius: 0.0, dir: Vec3::Z, stopdot: 0.0, stopdot2: 0.0, exponent: 0.0, fade: (0.0, 0.0) };
+        l.lights = vec![lamp; 6];
+        assert!(status(&l).starts_with("тени от луны и 4 ближних ламп ·"), "{}", status(&l));
+        l.shadow_cap = Some(1);
+        assert!(status(&l).starts_with("тени от луны и 1 ближней лампы из 4: с большим числом кадр слишком долгий"), "{}", status(&l));
+        l.shadow_cap = Some(0);
+        assert!(status(&l).starts_with("тени только от луны:"), "{}", status(&l));
+        l.quality = 0;
+        assert!(status(&l).starts_with("теней нет"), "{}", status(&l));
+        l.mode = Mode::Baked;
+        l.bake = None;
+        assert_eq!(status(&l), "читаю свет сборки…");
+    }
+
+    #[test]
+    fn prop_records_for_an_older_map_state_are_dropped() {
+        let t = Some(Instant::now());
+        let key: PropsFor = (7, 12, t);
+        assert!(props_still_fit((Some(7), 12, t), key));
+        // a prop moved or deleted after the trace started
+        assert!(!props_still_fit((Some(7), 13, t), key));
+        assert!(!props_still_fit((Some(8), 12, t), key));
+        assert!(!props_still_fit((None, 12, t), key));
+        assert!(!props_still_fit((Some(7), 12, Some(Instant::now() + Duration::from_secs(1))), key));
+    }
+
+    #[test]
+    fn a_hidden_part_with_a_new_mesh_shows_again() {
+        let mut world = World::new();
+        world.insert_resource(Lit::default());
+        let e = world.spawn(Visibility::Hidden).id();
+        world.resource_mut::<Lit>().hidden.insert(e);
+        show_again(&mut world, e);
+        assert_eq!(world.get::<Visibility>(e), Some(&Visibility::Inherited));
+        assert!(world.resource::<Lit>().hidden.is_empty());
+        // a part that was never hidden keeps what the layers gave it
+        let f = world.spawn(Visibility::Hidden).id();
+        show_again(&mut world, f);
+        assert_eq!(world.get::<Visibility>(f), Some(&Visibility::Hidden));
+    }
 
     #[test]
     fn illum_position_is_read_after_the_eye_position() {

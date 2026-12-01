@@ -1007,6 +1007,10 @@ struct ShotJob {
 #[derive(Component)]
 pub struct ShotCam;
 
+/// A shot in the editor's even light, whatever light the view has.
+#[derive(Component)]
+pub struct EvenShot;
+
 pub fn camera_json(tf: &Transform, ctl: &CamCtl) -> Value {
     let p = tf.translation;
     let d = tf.forward().as_vec3();
@@ -1506,8 +1510,6 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let mut img = Image::new_target_texture(size.0, size.1, TextureFormat::Bgra8UnormSrgb, None);
             img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let image = world.resource_mut::<Assets<Image>>().add(img);
-            // the game-light views shade by their own lights: even light only replaces the flat view's night
-            let even = even && world.get_resource::<crate::lit::Lit>().is_none_or(|l| l.mode == crate::lit::Mode::Flat);
             let (fog, sky) = if even { (None, None) } else { crate::env::copy_view_env(world, cam) };
             let clear = if even { ClearColorConfig::Custom(world.resource::<crate::env::EnvState>().day_clear) } else { ClearColorConfig::default() };
             let cam = world
@@ -1524,7 +1526,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 ))
                 .id();
             if even {
-                world.entity_mut(cam).insert(AmbientLight::default());
+                // alpha −3: wf.wgsl draws the editor's even light and leaves out a moon this view may still see (the
+                // game view's shadowed moon stands on layer 0 too); lit.rs keeps its game flag off this camera
+                world.entity_mut(cam).insert((AmbientLight { color: Color::linear_rgba(0.0, 0.0, 0.0, -3.0), brightness: 1.0, ..default() }, EvenShot));
             }
             if let Some(f) = fog {
                 world.entity_mut(cam).insert(f);

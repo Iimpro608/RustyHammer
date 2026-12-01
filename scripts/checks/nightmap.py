@@ -32,7 +32,10 @@ def fog_factor(d):
     return max(0.0, min(FOG['max'], f, 1.0))
 
 
-def write(path):
+def write(path, kind='night'):
+    """kind: 'night' — the map above; 'bare' — the same blocks with no lamp, no light_environment and no fog;
+    'clip' — the night light, a plain fog controller first and the master one after it with its fog off but
+    its far clip set (the game takes the master's: no fog, the view cut at farz)."""
     sid = [1000]
 
     def box(a, b, mat, mats=None):
@@ -78,6 +81,13 @@ def write(path):
         ('prop_static', {'origin': '660 -76 0', 'angles': '0 0 0', 'model': 'models/props_c17/oildrum001.mdl', 'solid': '6'}),
         ('info_player_start', {'origin': '0 -700 16', 'angles': '0 90 0'}),
     ]
+    if kind == 'bare':
+        ents = [x for x in ents if x[0] not in ('light_environment', 'env_fog_controller', 'light')]
+    elif kind == 'clip':
+        fog = next(x for x in ents if x[0] == 'env_fog_controller')
+        plain = ('env_fog_controller', {**fog[1], 'origin': '128 -400 400', 'fogcolor': '200 40 40', 'fogcolor2': '200 40 40', 'spawnflags': '0', 'farz': '-1'})
+        master = ('env_fog_controller', {**fog[1], 'fogenable': '0'})
+        ents = [plain if x is fog else x for x in ents] + [master]
     out = 'versioninfo\n{\n\t"editorversion" "400"\n\t"mapversion" "1"\n\t"formatversion" "100"\n}\n'
     out += 'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_borealis01"\n' + ''.join(solids) + '}\n'
     for n, (cls, kv) in enumerate(ents):

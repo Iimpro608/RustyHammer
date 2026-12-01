@@ -149,7 +149,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "Щелчок внутри стен — потолок под их верхом; тяните — прямоугольник", false, "ceiling"),
     tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
-    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу", true, "roof"),
+    tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),

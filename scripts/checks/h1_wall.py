@@ -3,7 +3,6 @@ drag a wall, chain corners, close a loop, cancel with the right button and Esc, 
 undo heals the corner, a wall across a slope, save and reopen keeps what the walls are.
 usage: h1_wall.py [scale]   (WF_SCALE, 1.0 or 1.5)"""
 import json, os, shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 

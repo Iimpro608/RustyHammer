@@ -7,7 +7,6 @@ goes down on a low plinth, standing on the ground. Ctrl+Z takes the house back, 
 reopen keep the house and the levelled ground.
 usage: h12_steep.py [scale] [exe]; leaves maps/h12_<scale>.vmf for h_vbsp.py"""
 import os, shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hlib import *
 from onground import stands

@@ -3,7 +3,6 @@ one moves that end, the corner joint with the neighbour is redrawn, undo puts it
 fields are not there.
 usage: h7_exact.py [scale]"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 

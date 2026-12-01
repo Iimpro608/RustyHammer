@@ -233,6 +233,24 @@ pub static ENTRIES: &[Entry] = &[
         &["Откроется вкладка «Мир» справа.", "Выберите погоду плиткой — или настройте луну, туман и небо по отдельности."],
         &["Ctrl+Z — отменить изменение"],
     ),
+    e(
+        "opt.heavy",
+        "Что сильнее всего нагружает карту в игре и как это облегчить.",
+        &["Соберите карту хотя бы черновиком — окно читает последнюю сборку.", "Откроется список тяжёлых мест, построек и моделей.", "«Показать» приведёт к месту, кнопка рядом предложит, как облегчить."],
+        &["Esc — закрыть окно"],
+    ),
+    e(
+        "opt.limits",
+        "Сколько карта уже взяла от пределов игры: грани, свет, вещи и другое.",
+        &["Откроется окно со строкой на каждый предел.", "Красное — карта у самого предела, её надо облегчить, иначе она не соберётся."],
+        &["Esc — закрыть окно"],
+    ),
+    e(
+        "opt.stats",
+        "Сколько чего стоит на карте: модели, блоки, свет.",
+        &["Откроется окно со счётом: по видам, моделям, местам.", "Щелчок по строке покажет все такие вещи на карте."],
+        &["Esc — закрыть окно"],
+    ),
 ];
 
 /// One line of the list: a tool of the strip, or its first tile.
@@ -259,7 +277,8 @@ pub fn entry(id: &str) -> Option<&'static Entry> {
 /// Everything the list shows, in the strip's order.
 pub fn items() -> Vec<Item> {
     let mut v = vec![Item { id: SELECT, group: None, cmd: Cmd::ToolSelect, icon: Icon::Select, label: "Двигать (Выбор)", mode: None }];
-    for g in Group::ALL {
+    // «Оптимизация» is not on the strip of «Всё», but its tools are still looked up here
+    for g in Group::ALL.into_iter().chain([Group::Opt]) {
         v.extend(toolgroups::of(g).map(Item::of));
     }
     v

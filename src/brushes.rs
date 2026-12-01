@@ -1877,6 +1877,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 _ => None,
             };
             if let Some(ids) = r.ids {
+                crate::modes::follow(world, &[], &ids);
                 select(world, ids, r.add, None, None);
                 return info(world);
             }
@@ -1886,6 +1887,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 Some(i) if i.geo.disp => return Err(format!("{id}: not an editable brush (displacements are read-only)")),
                 Some(_) => {}
             }
+            crate::modes::follow(world, &[], &[id]);
             if r.structure {
                 let mut reach = r.reach.unwrap_or(REACH_DEFAULT).min(REACH.len() - 1);
                 let mut ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
@@ -1893,6 +1895,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     reach -= 1;
                     ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
                 }
+                // a work mode takes only its own kind out of the touching blocks: a door beside a wall stays out
+                ids.retain(|b| crate::modes::brush_ok(world, *b));
                 select(world, ids, r.add, Some(id), Some(reach));
             } else {
                 select(world, vec![id], r.add, Some(id), None);
@@ -1995,6 +1999,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ids: Vec<u64> = world.resource::<Brushes>().info.iter().filter(|(_, i)| set.contains(i.key.hash.as_str())).map(|(id, _)| *id).collect();
             let found = ids.len();
             let seed = ids.first().copied();
+            crate::modes::follow(world, &[], &ids);
             select(world, ids, false, seed, None);
             world.resource_mut::<BrushSel>().name = Some(name);
             let mut v = info(world)?;
@@ -2826,6 +2831,10 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     let ground = world.resource::<Editor>().world_bvh.ray(o, d, 1e7).map(|h| h.t as f64);
     let Some((id, t)) = hit else { return false };
     if ground.is_some_and(|g| g + 1.0 < t) {
+        return false;
+    }
+    // a work mode without blocks does not pick them
+    if !crate::modes::brush_ok(world, id) {
         return false;
     }
     let split = world.resource::<BrushSel>().split_next;

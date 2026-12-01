@@ -589,6 +589,37 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
     Ok(ids)
 }
 
+/// Keyvalues of brush entities changed as part of the last undo step (their brushes moved in it).
+pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>) -> Result<(), String> {
+    if heads.is_empty() {
+        return Ok(());
+    }
+    let mut brushes = Vec::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        for (id, _, after) in &heads {
+            brushes.extend(ed.doc.set_head(*id, after)?);
+        }
+        ed.revision += 1;
+    }
+    if !brushes.is_empty() {
+        crate::brushes::changed(world, &brushes);
+    }
+    let mut h = world.resource_mut::<History>();
+    match h.undo.last_mut() {
+        Some(g) => {
+            for (id, before, after) in heads {
+                match g.heads.iter_mut().find(|c| c.0 == id) {
+                    Some(c) => c.2 = after,
+                    None => g.heads.push((id, before, after)),
+                }
+            }
+        }
+        None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads }),
+    }
+    Ok(())
+}
+
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
     apply_mixed_stroke(world, label, ents, solids, None)

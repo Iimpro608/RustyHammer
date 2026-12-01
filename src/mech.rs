@@ -292,6 +292,60 @@ pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> 
     kv
 }
 
+/// `movedir` of a unit vector: pitch down positive, yaw from +X, whole degrees when it is that close.
+fn angles_of(d: [f64; 3]) -> [f64; 3] {
+    let p = -d[2].clamp(-1.0, 1.0).asin().to_degrees();
+    let y = if d[0].abs() < 1e-9 && d[1].abs() < 1e-9 { 0.0 } else { d[1].atan2(d[0]).to_degrees().rem_euclid(360.0) };
+    let r = |v: f64| if (v - v.round()).abs() < 1e-3 { v.round() + 0.0 } else { v };
+    [r(p), r(y), 0.0]
+}
+
+fn det(r: &crate::brushedit::M3) -> f64 {
+    r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+}
+
+/// The keys that tie a mechanism's motion to the world follow its blocks when all of them move together: the
+/// hinge point, the way it slides, the axis it turns about (a turned or mirrored hinge may turn the other way).
+pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) {
+    let class = h.class().to_ascii_lowercase();
+    if !class.starts_with("func_") && !class.starts_with("trigger_") {
+        return;
+    }
+    if let Some(o) = vec_of(h, "origin") {
+        h.set("origin", fmt3(m.point(o)));
+    }
+    if matches!(class.as_str(), "func_door" | "func_button" | "func_movelinear") {
+        if let Some(a) = vec_of(h, "movedir") {
+            h.set("movedir", fmt3(angles_of(m.dir(dir_of(a)))));
+        }
+    }
+    if class == "func_door_rotating" {
+        let f = flags(h);
+        let axis = if f & SF_ROT_X != 0 { [1.0, 0.0, 0.0] } else if f & SF_ROT_Y != 0 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let a = m.dir(axis);
+        let k = (0..3).max_by(|&i, &j| a[i].abs().total_cmp(&a[j].abs())).unwrap_or(2);
+        let mut f = f & !(SF_ROT_X | SF_ROT_Y);
+        f |= [SF_ROT_X, SF_ROT_Y, 0][k];
+        // turning about −X is turning the other way about +X; a mirror swaps the hand
+        if (a[k] < 0.0) != (det(&m.r) < 0.0) {
+            f ^= SF_ROT_REVERSE;
+        }
+        h.set("spawnflags", f.to_string());
+    }
+}
+
+/// When only some blocks of a hinged door changed, its hinge stays on the same place of the new box: the end,
+/// bottom or top it was on.
+pub fn refit_hinge(h: &mut Head, old: ([f64; 3], [f64; 3]), new: ([f64; 3], [f64; 3])) {
+    if !h.class().eq_ignore_ascii_case("func_door_rotating") {
+        return;
+    }
+    let Some(o) = vec_of(h, "origin") else { return };
+    let d = |p: [f64; 3]| (0..3).map(|k| (p[k] - o[k]).powi(2)).sum::<f64>();
+    let Some(i) = (0..4).min_by(|&a, &b| d(hinges(old.0, old.1)[a].0).total_cmp(&d(hinges(old.0, old.1)[b].0))) else { return };
+    h.set("origin", fmt3(hinges(new.0, new.1)[i].0));
+}
+
 /// What a mechanism does when it works, for drawing: slide by a vector, or turn about a hinge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
@@ -558,6 +612,53 @@ pub fn brushes_of(world: &World, id: u64) -> (Vec<u64>, Option<([f64; 3], [f64; 
         });
     }
     (ids, bx)
+}
+
+/// A brush entity some of whose brushes are about to change: its keys, whether all of them change, its box.
+pub struct Moving {
+    id: u64,
+    head: Head,
+    whole: bool,
+    before: Option<([f64; 3], [f64; 3])>,
+}
+
+impl Moving {
+    /// Treated as reshaped, not carried: its hinge is refitted to the new box.
+    pub fn partly(self) -> Moving {
+        Moving { whole: false, ..self }
+    }
+}
+
+/// The brush entities behind a set of brushes, taken before they change.
+pub fn owners_moving(world: &World, solids: &HashSet<u64>) -> Vec<Moving> {
+    let ed = world.resource::<Editor>();
+    let owners: HashSet<u64> = solids.iter().filter_map(|s| ed.doc.solid_owner(*s).and_then(|o| o.entity())).collect();
+    owners
+        .into_iter()
+        .filter_map(|id| {
+            let head = ed.doc.head(id)?;
+            let (all, before) = brushes_of(world, id);
+            Some(Moving { id, head, whole: all.iter().all(|s| solids.contains(s)), before })
+        })
+        .collect()
+}
+
+/// New keys of those entities once their brushes changed by `m`: carried along when all moved, the hinge
+/// refitted to the new box when some did.
+pub fn moved_heads(world: &World, list: Vec<Moving>, m: &crate::brushedit::Rigid) -> Vec<(u64, Head, Head)> {
+    let mut out = Vec::new();
+    for mv in list {
+        let mut h = mv.head.clone();
+        if mv.whole {
+            carry_keys(&mut h, m);
+        } else if let (Some(old), (_, Some(new))) = (mv.before, brushes_of(world, mv.id)) {
+            refit_hinge(&mut h, old, new);
+        }
+        if h != mv.head {
+            out.push((mv.id, mv.head, h));
+        }
+    }
+    out
 }
 
 /// The entity the selection is: one point entity, or brushes all of one brush entity.
@@ -1086,6 +1187,35 @@ mod tests {
         assert_eq!(three.get("parentname"), Some("lampa_u_vhoda"));
         assert!(three.conn.contains("\"OnUser1\" \"lampa_u_vhoda,TurnOn,,0,-1\"") && three.conn.contains("\"OnUser2\" \"gone,Kill,,0,-1\""), "{}", three.conn);
         assert!(renamed(&doc, 2, " ").is_err());
+    }
+
+    #[test]
+    fn keys_follow_a_moved_mechanism() {
+        use crate::brushedit::Rigid;
+        let (lo, hi) = ([0.0, 0.0, 0.0], [48.0, 4.0, 96.0]);
+        let m = Rigid::translate([256.0, 0.0, 0.0]).then(&Rigid::rot_z(90.0, [0.0, 0.0, 0.0]));
+        let mut h = Head { kv: new_keys("swing", lo, hi), conn: String::new() };
+        carry_keys(&mut h, &m);
+        assert_eq!((h.get("origin"), flags(&h)), (Some("-2 256 48"), SF_DOOR_USE | SF_DOOR_TOGGLE));
+        // a hatch hinged along X lies along Y after a quarter turn, and turns the other way after a half
+        let mut hatch = Head { kv: new_keys("swing", lo, hi), conn: String::new() };
+        hatch.set("spawnflags", (SF_ROT_X | SF_DOOR_USE).to_string());
+        let mut q = hatch.clone();
+        carry_keys(&mut q, &Rigid::rot_z(90.0, [0.0; 3]));
+        assert_eq!(flags(&q), SF_ROT_Y | SF_DOOR_USE);
+        carry_keys(&mut hatch, &Rigid::rot_z(180.0, [0.0; 3]));
+        assert_eq!(flags(&hatch), SF_ROT_X | SF_DOOR_USE | SF_ROT_REVERSE);
+        let mut b = Head { kv: new_keys("button", lo, hi), conn: String::new() };
+        carry_keys(&mut b, &m);
+        assert_eq!(b.get("movedir"), Some("0 90 0"));
+        let mut up = Head { kv: new_keys("slide", lo, hi), conn: String::new() };
+        carry_keys(&mut up, &m);
+        assert_eq!(up.get("movedir"), Some("-90 0 0"));
+        // the hinge stays on its end when the door is made longer
+        let mut s = Head { kv: new_keys("swing", lo, hi), conn: String::new() };
+        s.set("origin", "48 2 48");
+        refit_hinge(&mut s, (lo, hi), (lo, [96.0, 4.0, 96.0]));
+        assert_eq!(s.get("origin"), Some("96 2 48"));
     }
 
     #[test]

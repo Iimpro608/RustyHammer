@@ -113,6 +113,8 @@ pub struct Collab {
     pub cache: Option<PathBuf>,
     /// Messages that came while the map was opening.
     waiting: Vec<ToClient>,
+    /// The map from the server being written to the cache file, off the frame.
+    writing: Option<Mutex<Receiver<Result<(), String>>>>,
     /// The map is coming as the next frame: its change number.
     map_seq: Option<u64>,
     /// Changes of this editor the server had not confirmed when a fresh map replaced the document: they
@@ -162,6 +164,7 @@ impl Default for Collab {
             connecting: None,
             cache: None,
             waiting: Vec::new(),
+            writing: None,
             map_seq: None,
             replay: Vec::new(),
             lease: None,
@@ -924,10 +927,29 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
         lost(world, &format!("папка {}: {e}", dir.display()));
         return;
     }
-    let path = dir.join("shared.vmf");
-    if let Err(e) = super::server::write_durable(&path, &bytes) {
-        world.resource_mut::<Collab>().note(format!("карта не записана: {e}"));
-        return;
+    // a new name for every copy: the one open now is never mistaken for the one coming
+    let path = dir.join(format!("shared-{}.vmf", proto::random_hex(4)));
+    let (tx, rx) = mpsc::channel();
+    {
+        let path = path.clone();
+        let size = bytes.len();
+        std::thread::Builder::new()
+            .name("together-map".into())
+            .spawn(move || {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for f in rd.flatten() {
+                        let p = f.path();
+                        if p != path && p.extension().is_some_and(|x| x == "vmf") {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+                let _ = tx.send(super::server::write_durable(&path, &bytes));
+                drop(bytes);
+                crate::wlog!("общая правка: карта получена ({size} байт)");
+                crate::idle::wake();
+            })
+            .ok();
     }
     // changes of this editor the server has not confirmed go back onto the fresh map after it opens
     let mut replay: Vec<Item> = Vec::new();
@@ -952,9 +974,8 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
         c.phase = Phase::Loading;
         c.doc_epoch = None;
         c.waiting.clear();
+        c.writing = Some(Mutex::new(rx));
     }
-    crate::wlog!("общая правка: карта получена ({} байт), открываю", bytes.len());
-    world.resource_mut::<crate::actions::Actions>().push(crate::actions::Action::App(crate::app::AppReq::Open { path, force: true }));
 }
 
 /// Once the map from the server is open: ranges and change keeping on, what came meanwhile applied.
@@ -963,6 +984,36 @@ fn after_load(world: &mut World) {
         return;
     }
     let Some(cache) = world.resource::<Collab>().cache.clone() else { return };
+    let written = {
+        let c = world.resource::<Collab>();
+        match &c.writing {
+            Some(rx) => Some(rx.lock().unwrap().try_recv()),
+            None => None,
+        }
+    };
+    match written {
+        None => {}
+        Some(Err(mpsc::TryRecvError::Empty)) => return,
+        Some(Ok(Ok(()))) => {
+            world.resource_mut::<Collab>().writing = None;
+            world.resource_mut::<crate::actions::Actions>().push(crate::actions::Action::App(crate::app::AppReq::Open { path: cache, force: true }));
+            return;
+        }
+        Some(r) => {
+            let e = match r {
+                Ok(Err(e)) => e,
+                _ => "запись прервалась".into(),
+            };
+            let mut c = world.resource_mut::<Collab>();
+            c.writing = None;
+            let t = format!("карта с сервера не записалась на диск: {e}");
+            c.note(t.clone());
+            c.refusal = Some(t);
+            c.phase = Phase::Refused;
+            c.link = None;
+            return;
+        }
+    }
     let loaded = world.resource::<crate::Loaded>();
     if !loaded.done {
         return;

@@ -209,13 +209,24 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl Read, max: u32) -> 
 
 /// The proof of the room code for a nonce.
 pub fn proof(nonce: &str, code: &str) -> String {
+    let code = norm_code(code);
     let mut h = super::sha::Sha256::new();
     h.update(b"rusty-hammer room\0");
     h.update(nonce.as_bytes());
     h.update(b"\0");
-    h.update(norm_code(code).as_bytes());
-    h.hex()
+    h.update(code.as_bytes());
+    let mut d = h.finish();
+    // the handshake goes in the clear: every guess at an overheard code costs this many rounds
+    for _ in 0..PROOF_ROUNDS {
+        let mut h = super::sha::Sha256::new();
+        h.update(&d);
+        h.update(code.as_bytes());
+        d = h.finish();
+    }
+    super::sha::hex(&d)
 }
+
+const PROOF_ROUNDS: u32 = 100_000;
 
 /// Codes are read out loud and typed by hand: case, spaces and dashes do not count, and letters that look
 /// like digits are the digits.
@@ -243,7 +254,7 @@ pub fn random_u64() -> u64 {
 pub fn new_code() -> String {
     const ABC: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
     let mut r = random_u64() ^ random_u64().rotate_left(17);
-    (0..6)
+    (0..8)
         .map(|_| {
             let c = ABC[(r % ABC.len() as u64) as usize] as char;
             r /= ABC.len() as u64;
@@ -286,7 +297,7 @@ mod tests {
         assert_eq!(proof("n", "abc-def"), proof("n", "ABCDEF"));
         assert_ne!(proof("n", "ABCDEF"), proof("m", "ABCDEF"));
         let c = new_code();
-        assert_eq!(c.len(), 6);
+        assert_eq!(c.len(), 8);
         assert_eq!(norm_code(&c), c);
     }
 }

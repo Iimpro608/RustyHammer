@@ -8,14 +8,15 @@ use super::theme::{self, ACCENT, TEXT_DIM};
 use crate::actions::{Action, Actions};
 use crate::editor::Editor;
 
-pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Session>, ed: Option<Res<Editor>>, mut actions: ResMut<Actions>) -> Result {
+pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Session>, ed: Option<Res<Editor>>, mut actions: ResMut<Actions>, mut b: ResMut<crate::buildjob::BuildUi>) -> Result {
     let Some(t) = crate::leak::get().filter(|t| t.shown) else { return Ok(()) };
     if s.start || u.extra.tour.is_some() || ed.is_none_or(|e| e.doc.path != t.map) {
         return Ok(());
     }
     let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };
     let ctx = contexts.ctx_mut()?.clone();
-    let (mut go, mut hide) = (false, false);
+    let (mut go, mut hide, mut back) = (false, false, false);
+    let job = b.job.is_some() && !b.show_job;
     egui::Area::new(egui::Id::new("leak_note"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_TOP)
@@ -25,11 +26,12 @@ pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Se
                 ui.set_max_width(400.0);
                 let title = if t.portal { "Щель в обход заслонки" } else { "Дыра наружу" };
                 ui.label(egui::RichText::new(title).size(14.5).color(ACCENT));
-                ui.label(
-                    egui::RichText::new("Розовая линия идёт от вещи (зелёный шар) к дыре (жёлтый шар). Закройте дыру блоком и соберите карту снова — линия пропадёт.")
-                        .size(12.5)
-                        .color(TEXT_DIM),
-                );
+                let say = if t.portal {
+                    "Розовая линия идёт от вещи (зелёный шар) в обход заслонки видимости к щели (жёлтый шар). Закройте щель блоком или растяните заслонку на весь проём, затем соберите карту снова — линия пропадёт."
+                } else {
+                    "Розовая линия идёт от вещи (зелёный шар) к дыре (жёлтый шар). Закройте дыру блоком и соберите карту снова — линия пропадёт."
+                };
+                ui.label(egui::RichText::new(say).size(12.5).color(TEXT_DIM));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let r = ui.button("К дыре");
@@ -38,10 +40,18 @@ pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Se
                     let r = ui.button("Скрыть");
                     theme::mark(ui.ctx(), "leak:hide", r.rect);
                     hide = r.clicked();
+                    if job {
+                        let r = ui.button("Окно сборки");
+                        theme::mark(ui.ctx(), "leak:job", r.rect);
+                        back = r.clicked();
+                    }
                 });
             });
             theme::mark(ui.ctx(), "leak:note", r.response.rect);
         });
+    if back {
+        b.show_job = true;
+    }
     if go {
         actions.push(Action::Leak(crate::leak::LeakReq { op: Some("show".into()) }));
     }

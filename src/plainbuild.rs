@@ -866,6 +866,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     }
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
     let text = world.resource::<Editor>().doc.render();
+    let sky_room = crate::sky3d::room_box(world);
     let cut = area.map(|(b, spawn)| json!({"box": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
     let prepared = unpack_addon_models(world, &work.join(".rh_addon_models"));
@@ -914,7 +915,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         .spawn(move || {
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
-                Ok(true) => build(&st, &setup, &source, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
+                Ok(true) => build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
                     1
@@ -969,7 +970,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
         if st.lock().unwrap().cancelled {
@@ -1002,7 +1003,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, work: &Path, b
                     if bad {
                         let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
                         let vmf = std::fs::read_to_string(base.with_extension("vmf")).ok();
-                        if let Some(t) = crate::leak::after_build(source, lin.as_deref(), vmf.as_deref(), e["portal"].as_bool().unwrap_or(false)) {
+                        if let Some(t) = crate::leak::after_build(source, lin.as_deref(), vmf.as_deref(), sky_room, e["portal"].as_bool().unwrap_or(false)) {
                             e["hole"] = json!(t.pts[t.hole]);
                             e["trail"] = json!(t.pts.len());
                         }

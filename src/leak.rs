@@ -24,7 +24,7 @@ pub struct Trail {
     pub portal: bool,
     pub shown: bool,
     /// The box of every brush the trail was measured against.
-    pub bounds: Option<([f64; 3], [f64; 3])>,
+    pub bounds: Option<Bounds>,
 }
 
 static TRAIL: Mutex<Option<Trail>> = Mutex::new(None);
@@ -56,27 +56,51 @@ pub fn read_lin(text: &str) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// The box of every brush plane point in a VMF text.
-pub fn brush_box(vmf: &str) -> Option<([f64; 3], [f64; 3])> {
+pub type Bounds = ([f64; 3], [f64; 3]);
+
+/// The box of every brush in a VMF text, by their plane points, leaving out brushes inside `skip` (the 3D sky
+/// room, which lies far from the playable part and would swallow the hole).
+pub fn brush_box(vmf: &str, skip: Option<Bounds>) -> Option<Bounds> {
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for line in vmf.lines().filter(|l| l.trim_start().starts_with("\"plane\"")) {
-        for p in line.split('(').skip(1) {
+    let (mut slo, mut shi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    let inside = |a: [f64; 3], b: [f64; 3]| skip.is_some_and(|(l, h)| (0..3).all(|k| a[k] >= l[k] - 1.0 && b[k] <= h[k] + 1.0));
+    let mut flush = |slo: &mut [f64; 3], shi: &mut [f64; 3]| {
+        if slo[0] <= shi[0] && !inside(*slo, *shi) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(slo[k]);
+                hi[k] = hi[k].max(shi[k]);
+            }
+        }
+        *slo = [f64::MAX; 3];
+        *shi = [f64::MIN; 3];
+    };
+    for line in vmf.lines() {
+        let t = line.trim_start();
+        if t == "solid" || t == "entity" {
+            flush(&mut slo, &mut shi);
+            continue;
+        }
+        if !t.starts_with("\"plane\"") {
+            continue;
+        }
+        for p in t.split('(').skip(1) {
             let v: Vec<f64> = p.split(')').next().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
             if v.len() == 3 {
                 for k in 0..3 {
-                    lo[k] = lo[k].min(v[k]);
-                    hi[k] = hi[k].max(v[k]);
+                    slo[k] = slo[k].min(v[k]);
+                    shi[k] = shi[k].max(v[k]);
                 }
             }
         }
     }
+    flush(&mut slo, &mut shi);
     (lo[0] <= hi[0]).then_some((lo, hi))
 }
 
 /// The trail from the thing to the outside and the index of the hole: the first point, walking out from the
 /// thing, that is no longer inside the box of all brushes. The portal in the hole lies on the outer face of the
 /// wall, which is the box's side for an outer wall.
-pub fn trail(lin: &str, bounds: Option<([f64; 3], [f64; 3])>) -> Option<(Vec<[f64; 3]>, usize)> {
+pub fn trail(lin: &str, bounds: Option<Bounds>) -> Option<(Vec<[f64; 3]>, usize)> {
     let mut pts = read_lin(lin);
     if pts.len() < 2 {
         return None;
@@ -138,8 +162,8 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// After a build: the trail of a leak, or nothing. A new build always drops the old trail.
-pub fn after_build(map: &Path, lin: Option<&str>, vmf: Option<&str>, portal: bool) -> Option<Trail> {
-    let bounds = vmf.and_then(brush_box);
+pub fn after_build(map: &Path, lin: Option<&str>, vmf: Option<&str>, sky_room: Option<Bounds>, portal: bool) -> Option<Trail> {
+    let bounds = vmf.and_then(|v| brush_box(v, sky_room));
     let t = lin.and_then(|l| trail(l, bounds)).map(|(pts, hole)| Trail { pts, hole, map: map.to_path_buf(), portal, shown: false, bounds });
     set(t.clone());
     t
@@ -253,6 +277,14 @@ mod tests {
         let t = Trail { pts: vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [5000.0, 0.0, 0.0]], hole: 1, map: PathBuf::new(), portal: false, shown: true, bounds: None };
         let (at, _) = view(&t);
         assert_eq!(at, [0.0, 0.0, 24.0]);
+    }
+
+    #[test]
+    fn the_sky_room_is_left_out_of_the_box() {
+        let solid = |a: f64, b: f64| format!("\tsolid\n\t{{\n\t\tside\n\t\t{{\n\t\t\t\"plane\" \"({a} {a} {a}) ({b} {b} {b}) ({a} {b} {a})\"\n\t\t}}\n\t}}\n");
+        let vmf = format!("world\n{{\n{}{}}}\n", solid(-512.0, 512.0), solid(9000.0, 9500.0));
+        assert_eq!(brush_box(&vmf, None), Some(([-512.0; 3], [9500.0; 3])));
+        assert_eq!(brush_box(&vmf, Some(([8900.0; 3], [9600.0; 3]))), Some(([-512.0; 3], [512.0; 3])));
     }
 
     #[test]

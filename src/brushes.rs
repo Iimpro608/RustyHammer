@@ -2486,6 +2486,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (mut solids, mut ents) = moved_states(world, &m);
             let mut new_ids = Vec::new();
             let mut new_owner: HashMap<u64, SolidOwner> = HashMap::new();
+            let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
+            let mut linked = false;
             {
                 let mut ed = world.resource_mut::<Editor>();
                 for (_, t, o) in solids.iter_mut() {
@@ -2501,9 +2503,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                                 let id = ed.doc.alloc_id();
                                 let copy = match ed.doc.copy_owner(&own, id) {
                                     SolidOwner::New { id, kv, conn } => {
-                                        // the copy is a thing of its own: its keys stand where it does
+                                        // the copy is a thing of its own: its keys stand where it does, under a name
+                                        // of its own; what it does stays (a second button for the same door)
                                         let mut h = crate::doc::Head { kv, conn };
                                         crate::mech::carry_keys(&mut h, &m);
+                                        names.fresh_copy(&mut h);
+                                        linked |= !h.conn.is_empty();
                                         SolidOwner::New { id, kv: h.kv, conn: h.conn }
                                     }
                                     other => other,
@@ -2532,6 +2537,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mut v = info(world)?;
             v["copies"] = json!(new_ids.len());
             v["carried_copies"] = json!(ents.len());
+            if linked {
+                v["notice"] = json!("Копия делает то же, что и оригинал; у неё своё имя, и то, что было направлено на оригинал, её не касается");
+            }
             Ok(v)
         }
         "delete" => {

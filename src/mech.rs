@@ -131,21 +131,70 @@ pub fn translit(s: &str) -> String {
     if s.is_empty() { "thing".into() } else { s }
 }
 
-fn taken_names(doc: &Doc, except: Option<u64>) -> HashSet<String> {
-    doc.heads().into_iter().filter(|(id, _)| Some(*id) != except).filter_map(|(_, h)| h.get("targetname").map(|n| n.to_ascii_lowercase())).filter(|n| !n.is_empty()).collect()
+/// Names in use in a map: targetnames, the plain names shown, and the wildcard targets («dver*») a new name
+/// must stay out of: a row aimed at `dver*` would reach any door named so later.
+pub struct Names {
+    taken: HashSet<String>,
+    shown: HashSet<String>,
+    wild: Vec<String>,
 }
 
-fn unique(base: &str, taken: &HashSet<String>) -> String {
-    if !taken.contains(base) {
-        return base.to_string();
+impl Names {
+    pub fn of(doc: &Doc) -> Names {
+        Names::except(doc, None)
     }
-    (2..).map(|n| format!("{base}_{n}")).find(|c| !taken.contains(c)).unwrap()
-}
 
-/// «Дверь 3»: the next free plain name of a kind.
-fn next_plain(doc: &Doc, word: &str) -> String {
-    let used: HashSet<String> = doc.heads().into_iter().map(|(_, h)| shown_name(&h)).collect();
-    (1..).map(|n| format!("{word} {n}")).find(|c| !used.contains(c)).unwrap()
+    fn except(doc: &Doc, except: Option<u64>) -> Names {
+        let heads = doc.heads();
+        let taken = heads.iter().filter(|(id, _)| Some(*id) != except).filter_map(|(_, h)| h.get("targetname").map(|n| n.to_ascii_lowercase())).filter(|n| !n.is_empty()).collect();
+        let shown = heads.iter().filter(|(id, _)| Some(*id) != except).map(|(_, h)| shown_name(h)).collect();
+        let mut wild: Vec<String> = Vec::new();
+        for (_, h) in &heads {
+            for r in outputs::rows(&h.conn) {
+                if let Some(w) = r.target.strip_suffix('*') {
+                    wild.push(w.to_ascii_lowercase());
+                }
+            }
+            for k in NAME_REFS {
+                if let Some(w) = h.get(k).and_then(|v| v.strip_suffix('*')) {
+                    wild.push(w.to_ascii_lowercase());
+                }
+            }
+        }
+        Names { taken, shown, wild }
+    }
+
+    fn wild(&self, n: &str) -> bool {
+        let n = n.to_ascii_lowercase();
+        self.wild.iter().any(|w| n.starts_with(w.as_str()))
+    }
+
+    /// `base`, or `base_2`, `base_3`… — the first one free; taken from then on. A base under a wildcard gets a
+    /// prefix first: no number at the end takes it out from under `dver*`.
+    pub fn unique(&mut self, base: &str) -> String {
+        let base = std::iter::once(base.to_string()).chain((1..).map(|k| if k == 1 { format!("rh_{base}") } else { format!("rh{k}_{base}") })).find(|b| !self.wild(b)).unwrap();
+        let n = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}_{n}"))).find(|c| !self.taken.contains(&c.to_ascii_lowercase())).unwrap();
+        self.taken.insert(n.to_ascii_lowercase());
+        n
+    }
+
+    /// «Дверь 3»: the next free plain name of a kind.
+    fn next_plain(&self, word: &str) -> String {
+        (1..).map(|n| format!("{word} {n}")).find(|c| !self.shown.contains(c)).unwrap()
+    }
+
+    /// A copy of a named thing gets names of its own: «Кнопка у входа 2» and its map name.
+    pub fn fresh_copy(&mut self, h: &mut Head) {
+        if h.get("targetname").is_none_or(|n| n.is_empty()) {
+            return;
+        }
+        let base = shown_name(h);
+        let plain = (2..).map(|n| format!("{base} {n}")).find(|c| !self.shown.contains(c)).unwrap();
+        self.shown.insert(plain.clone());
+        let t = self.unique(&translit(&plain));
+        h.set(NAME_KEY, plain);
+        h.set("targetname", t);
+    }
 }
 
 /// Gives a thing a name when it has none; returns its targetname.
@@ -153,8 +202,9 @@ fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
     if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
         return n.to_string();
     }
-    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| next_plain(doc, kind_of(h.class()).word()));
-    let t = unique(&translit(&plain), &taken_names(doc, Some(id)));
+    let mut names = Names::except(doc, Some(id));
+    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| names.next_plain(kind_of(h.class()).word()));
+    let t = names.unique(&translit(&plain));
     h.set(NAME_KEY, plain);
     h.set("targetname", t.clone());
     t
@@ -489,7 +539,8 @@ impl Index {
 const NAME_REFS: [&str; 4] = ["parentname", "target", "slavename", "chainstodoor"];
 
 /// Heads after `id` is called `plain`: its own name and every row and key that named it.
-pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<Vec<(u64, Head)>, String> {
+/// The new heads, and a word for the person when links were left as they were.
+pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<(Vec<(u64, Head)>, Option<String>), String> {
     let plain = plain.trim();
     if plain.is_empty() {
         return Err("Имя не может быть пустым".into());
@@ -499,13 +550,16 @@ pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<Vec<(u64, Head)>, Stri
     }
     let mut h = doc.head(id).ok_or_else(|| format!("нет вещи {id}"))?;
     let old = h.get("targetname").unwrap_or("").to_string();
-    let new = unique(&translit(plain), &taken_names(doc, Some(id)));
+    let new = Names::except(doc, Some(id)).unique(&translit(plain));
     h.set(NAME_KEY, plain);
     h.set("targetname", new.clone());
     let nl = doc.line_break();
     let mut out: BTreeMap<u64, Head> = BTreeMap::new();
     out.insert(id, h);
-    if !old.is_empty() && !old.eq_ignore_ascii_case(&new) {
+    // links aimed at a name several things carry are meant for all of them: they stay with the others
+    let shared = !old.is_empty() && doc.heads().iter().any(|(o, x)| *o != id && x.get("targetname").is_some_and(|n| n.eq_ignore_ascii_case(&old)));
+    let note = shared.then(|| format!("Другие вещи тоже зовутся «{old}»: действия, направленные на это имя, остались у них"));
+    if !shared && !old.is_empty() && !old.eq_ignore_ascii_case(&new) {
         for (other, oh) in doc.heads() {
             let mut x = out.remove(&other).unwrap_or(oh);
             let mut rows = outputs::rows(&x.conn);
@@ -530,7 +584,7 @@ pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<Vec<(u64, Head)>, Stri
             }
         }
     }
-    Ok(out.into_iter().collect())
+    Ok((out.into_iter().collect(), note))
 }
 
 // ------------------------------------------------------------------------------------------ the command
@@ -708,10 +762,10 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
                 (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.head(to).ok_or(format!("нет вещи {to}"))?, ed.doc.line_break(), ed.doc.output_sep())
             };
             if !moments(fh.class()).iter().any(|m| m.1 == event) {
-                return Err(format!("{}: нет момента {event}", fh.class()));
+                return Err(format!("{} так не умеет: «{event}»", kind_of(fh.class()).word()));
             }
             if !acts(th.class()).iter().any(|a| a.1 == input) {
-                return Err(format!("{}: нет действия {input}", th.class()));
+                return Err(format!("{} так не умеет: «{input}»", kind_of(th.class()).word()));
             }
             let name = {
                 let ed = world.resource::<Editor>();
@@ -748,12 +802,15 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             Ok(links_json(&ix, from))
         }
         MechReq::Rename { id, name } => {
-            let heads = renamed(&world.resource::<Editor>().doc, id, &name)?;
+            let (heads, note) = renamed(&world.resource::<Editor>().doc, id, &name)?;
             let n = heads.len();
             outputs::apply_heads(world, "Имя", heads, None)?;
             let ix = index(&world.resource::<Editor>().doc, 0);
             let mut v = links_json(&ix, id);
             v["changed"] = json!(n);
+            if let Some(note) = note {
+                v["notice"] = json!(note);
+            }
             Ok(v)
         }
         MechReq::Hinge { id, at } => {
@@ -1131,8 +1188,9 @@ mod tests {
         assert_eq!(translit("Дверь у входа"), "dver_u_vhoda");
         assert_eq!(translit("Кнопка 2"), "knopka_2");
         assert_eq!(translit("  !!"), "thing");
-        let taken: HashSet<String> = ["dver_1".to_string(), "dver_1_2".to_string()].into_iter().collect();
-        assert_eq!(unique("dver_1", &taken), "dver_1_3");
+        let mut n = Names { taken: ["dver_1".to_string(), "dver_1_2".to_string()].into_iter().collect(), shown: HashSet::new(), wild: Vec::new() };
+        assert_eq!(n.unique("dver_1"), "dver_1_3");
+        assert_eq!(n.unique("dver_1"), "dver_1_4");
     }
 
     #[test]
@@ -1179,7 +1237,8 @@ mod tests {
     #[test]
     fn rename_follows_every_link() {
         let doc = Doc::from_text("m.vmf".into(), MAP.into()).unwrap();
-        let heads = renamed(&doc, 2, "Лампа у входа").unwrap();
+        let (heads, note) = renamed(&doc, 2, "Лампа у входа").unwrap();
+        assert!(note.is_none());
         let get = |id| heads.iter().find(|h| h.0 == id).map(|h| h.1.clone()).unwrap();
         assert_eq!(get(2).get("targetname"), Some("lampa_u_vhoda"));
         assert_eq!(get(2).get(NAME_KEY), Some("Лампа у входа"));
@@ -1216,6 +1275,65 @@ mod tests {
         s.set("origin", "48 2 48");
         refit_hinge(&mut s, (lo, hi), (lo, [96.0, 4.0, 96.0]));
         assert_eq!(s.get("origin"), Some("96 2 48"));
+    }
+
+    const SHARED: &str = "world
+{
+	\"id\" \"1\"
+	\"classname\" \"worldspawn\"
+}
+entity
+{
+	\"id\" \"2\"
+	\"classname\" \"func_door\"
+	\"targetname\" \"dver\"
+}
+entity
+{
+	\"id\" \"3\"
+	\"classname\" \"func_door\"
+	\"targetname\" \"dver\"
+}
+entity
+{
+	\"id\" \"4\"
+	\"classname\" \"logic_relay\"
+	\"origin\" \"0 0 0\"
+	connections
+	{
+		\"OnTrigger\" \"dver,Open,,0,-1\"
+		\"OnTrigger\" \"vorota*,Open,,0,-1\"
+		\"OnTrigger\" \"!activator,Kill,,0,-1\"
+	}
+}
+";
+
+    #[test]
+    fn a_shared_name_keeps_its_links() {
+        let doc = Doc::from_text("m.vmf".into(), SHARED.into()).unwrap();
+        let (heads, note) = renamed(&doc, 2, "Дверь в сарай").unwrap();
+        assert_eq!(heads.len(), 1, "only the renamed door: {heads:?}");
+        assert_eq!(heads[0].1.get("targetname"), Some("dver_v_sarai"));
+        assert!(note.is_some_and(|n| n.contains("dver")));
+        let relay = doc.head(4).unwrap();
+        assert!(relay.conn.contains("\"dver,Open") && relay.conn.contains("vorota*") && relay.conn.contains("!activator"));
+    }
+
+    #[test]
+    fn new_names_stay_out_of_wildcards() {
+        let doc = Doc::from_text("m.vmf".into(), SHARED.into()).unwrap();
+        let mut n = Names::of(&doc);
+        assert_eq!(n.unique("vorota"), "rh_vorota");
+        assert_eq!(n.unique("vorota_1"), "rh_vorota_1");
+        assert_eq!(n.unique("dver"), "dver_2");
+        // a copied button: names of its own, its rows kept
+        let mut b = Head { kv: vec![("classname".into(), "func_button".into()), ("targetname".into(), "knopka".into()), (NAME_KEY.into(), "Кнопка".into())], conn: "x".into() };
+        n.fresh_copy(&mut b);
+        assert_eq!((b.get(NAME_KEY), b.get("targetname"), b.conn.as_str()), (Some("Кнопка 2"), Some("knopka_2"), "x"));
+        // a rename may not slip under «vorota*» either
+        let (heads, _) = renamed(&doc, 3, "Ворота").unwrap();
+        let t = heads.iter().find(|h| h.0 == 3).unwrap().1.get("targetname").unwrap().to_string();
+        assert!(!t.starts_with("vorota"), "{t}");
     }
 
     #[test]

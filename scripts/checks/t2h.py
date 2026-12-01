@@ -1,7 +1,9 @@
-"""The «Поднять» hold cap with the camera moving, through real input on Вдовье поле: the left button held with the
-cursor still while the view flies back and forth a little (right button held, W and S tapped), then held still
-again; then a slow rub back and forth in place. The ground near the brush must not rise past the cap (48 units)
-however the view or the cursor moved; from the saved map.
+"""The per-press cap of «Поднять» and «Опустить», through real input on Вдовье поле. One press moves any point of
+the ground by at most 48 units, so: the left button held with the cursor still while the view flies back and forth
+(right button held, W and S tapped), a slow rub in place, and a slow drift in steps just over a quarter of the
+radius all stay at or under 48 everywhere, and the cursor says why the brush stopped; a second press on the same
+spot goes deeper. Strokes across, away from and toward a low camera, and one up a steep slope, dig evenly along
+their length. Heights from the saved map.
 usage: t2h.py   env TER_SCALE for the UI scale, TER_EXE for another build"""
 import math, os, shutil, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
@@ -75,8 +77,12 @@ try:
     steps += [{'release': 'right'}, {'sleep': 4000}, {'release': 'left'}]
     t0 = time.time()
     e.call(cmd='input', steps=steps)
+    said = set()
     while e.call(cmd='status')['input_pending']:
-        time.sleep(0.05)
+        w_ = (e.ui().get('terrain_tool') or {}).get('wheel_said')
+        if w_:
+            said.add(w_)
+        time.sleep(0.2)
     held = time.time() - t0
     cam1 = e.call(cmd='camera')
     e.settle(10)
@@ -87,6 +93,21 @@ try:
     print(f'held {held:.1f} s; camera {cam0.get("pos")} -> {cam1.get("pos")}; brush at {at0}; highest rise {rise:.1f} at {where[:2]}')
     check(10 < rise <= CAP, f'a still cursor with the view flying a little stays under the cap: +{rise:.2f} (cap 48)')
     check(math.hypot(where[0] - at0[0], where[1] - at0[1]) < r, 'the rise is under the brush')
+    check(any('нажмите снова' in x for x in said), f'while the cap holds the brush, the cursor says to press again: {sorted(said)}')
+
+    # a second press on the same spot goes deeper
+    e.call(cmd='camera', pos=[C[0] - dist * math.cos(a), C[1], z0 + dist * math.sin(a)], ang=[pitch, 0])
+    e.settle(6)
+    e.call(cmd='input', steps=[{'move': [cx + 1, cy]}, {'move': [cx, cy]}, {'wait': 2}, {'press': 'left'}, {'sleep': 6000}, {'release': 'left'}])
+    while e.call(cmd='status')['input_pending']:
+        time.sleep(0.05)
+    e.settle(10)
+    save(e)
+    g1b = verts(VMF)
+    again = max(b[2] - a_[2] for a_, b in zip(g1, g1b))
+    total = max(b[2] - a_[2] for a_, b in zip(g0, g1b))
+    print(f'second press: +{again:.1f}, both presses +{total:.1f}')
+    check(10 < again <= CAP and total > CAP + 10, f'a second press on the same spot raises it further: +{again:.1f}, +{total:.1f} in all')
 
     # a slow rub: the cursor goes back and forth 30 units each side of the spot for 12 s
     z2 = T.Terrain(VMF).height(*C2)
@@ -117,6 +138,153 @@ try:
     rise2 = max(b[2] - a_[2] for a_, b in zip(g1, g2))
     print(f'rubbed {rubbed:.1f} s, ±{amp:.0f} px (30 units): highest rise {rise2:.2f}')
     check(10 < rise2 <= CAP, f'a slow rub in place stops at the cap: +{rise2:.2f} (cap 48)')
+
+    # a slow drift: ten steps of 0.3 radius, resting 0.8 s at each, all in one press
+    C3 = (-1216.0, 6000.0)
+    z3 = T.Terrain(VMF).height(*C3)
+    e.call(cmd='camera', pos=[C3[0] - dist * math.cos(a), C3[1], z3 + dist * math.sin(a)], ang=[pitch, 0])
+    e.settle(10)
+    e.inp({'move': [cx + 2, cy]}, {'move': [cx, cy]}, frames=6)
+    q0 = e.ui()['terrain_tool']['at']
+    e.inp({'move': [cx + 40, cy]}, {'move': [cx + 41, cy]}, frames=6)
+    q1 = e.ui()['terrain_tool']['at']
+    step_px = 0.3 * r / (math.hypot(q1[0] - q0[0], q1[1] - q0[1]) / 41)
+    steps = [{'move': [cx - 5 * step_px, cy]}, {'wait': 2}, {'press': 'left'}]
+    for i in range(11):
+        x_ = cx + (i - 5) * step_px
+        if i:
+            for k in range(1, 5):
+                steps += [{'move': [x_ - step_px + step_px * k / 4, cy]}, {'sleep': 30}]
+        steps += [{'sleep': 800}]
+    steps += [{'release': 'left'}]
+    g3 = verts(VMF)
+    e.call(cmd='input', steps=steps)
+    while e.call(cmd='status')['input_pending']:
+        time.sleep(0.05)
+    e.settle(10)
+    save(e)
+    g4 = verts(VMF)
+    d = [(b[2] - a_[2], a_) for a_, b in zip(g3, g4)]
+    rise3 = max(x for x, _ in d)
+    span = [q for x, q in d if x > 24]
+    reach = max((math.hypot(q[0] - u[0], q[1] - u[1]) for q in span for u in span[:1] + span[-1:]), default=0)
+    print(f'drift in {step_px:.0f} px steps (0.3 radius): highest rise {rise3:.2f}, ground raised over 24 spans {reach:.0f} units')
+    check(10 < rise3 <= CAP, f'a slow drift in quarter-radius steps keeps every point at or under the cap: +{rise3:.2f}')
+    check(reach > 2 * r, f'the drift raised a long strip, not one spot ({reach:.0f} units, radius {r})')
+finally:
+    e.stop()
+
+# strokes from a low camera: away from it, toward it and across, and one up a steep slope. «Опустить» at strength 70
+# (one pass would take about 144 off): every point the stroke passes over stops at the cap, so the stroke is as deep
+# at its far end as at its start; lowered ground does not rise in front of a low camera and catch the cursor
+for f in ('rp_widowsfield_a1.vmf', '.snapshot.vmf', '.snapshot.json'):
+    shutil.copy2(f'{PRI}/{f}', f'{W}/edit/{f}')
+M = (-1250.0, 5420.0)
+# the slope rises about 400 over the 400 of the stroke (45 degrees), seen from the side
+SLOPE_M = (-852.0, 10028.0)
+STROKES = {'across': [(-1250.0, 5220.0), (-1250.0, 5620.0)], 'away': [(-1450.0, 5420.0), (-1050.0, 5420.0)], 'toward': [(-1050.0, 5420.0), (-1450.0, 5420.0)],
+           'slope': [(-852.0, 9828.0), (-852.0, 10228.0)]}
+e = Ed(tag + 's', fresh_exe=False)
+try:
+    e.wait_loaded()
+    e.settle(30)
+    if e.ui().get('tour'):
+        e.key('Escape')
+    ww, wh = e.window()
+    cx, cy = ww / 2, wh / 2
+    zm = T.Terrain(VMF).height(*M)
+    pitch = 15
+    e.call(cmd='camera', pos=[M[0] - 1000, M[1], zm + 1000 * math.tan(math.radians(pitch))], ang=[pitch, 0])
+    e.settle(10)
+    e.inp({'move': [cx, cy]}, {'key_down': 'Control'}, {'key': 'k'}, {'key_up': 'Control'}, frames=4)
+    e.inp({'text': 'Рельеф: лепить'}, frames=4)
+    e.inp({'key': 'Enter'}, frames=8)
+    e.click('terrain:brush:lower')
+    e.inp({'move': [cx, cy]}, {'key_down': 'Shift'}, {'wheel': 7}, {'key_up': 'Shift'}, frames=6)
+    check(e.ui()['terrain_tool']['strength'] == 70, f'strength 70 by Shift+wheel ({e.ui()["terrain_tool"]["strength"]})')
+
+    def at(sx, sy):
+        e.inp({'move': [sx + 1, sy]}, {'move': [sx, sy]}, frames=6)
+        return e.ui()['terrain_tool']['at']
+
+    def find(p, s0):
+        """The screen point whose ground hit is at `p`: Newton steps with the slope measured by hovers."""
+        s_ = list(s0)
+        for _ in range(8):
+            g = at(*s_)
+            if g is None:
+                s_ = [s_[0], s_[1] + 20]
+                continue
+            dx, dy = p[0] - g[0], p[1] - g[1]
+            if math.hypot(dx, dy) < 6:
+                return s_, g
+            gx, gy = at(s_[0] + 6, s_[1]), at(s_[0], s_[1] + 6)
+            j = [[(gx[0] - g[0]) / 6, (gy[0] - g[0]) / 6], [(gx[1] - g[1]) / 6, (gy[1] - g[1]) / 6]]
+            det = j[0][0] * j[1][1] - j[0][1] * j[1][0]
+            s_ = [s_[0] + (j[1][1] * dx - j[0][1] * dy) / det, s_[1] + (-j[1][0] * dx + j[0][0] * dy) / det]
+        return s_, at(*s_)
+    def aim(m, pitch_, back):
+        zm_ = T.Terrain(VMF).height(*m)
+        e.call(cmd='camera', pos=[m[0] - back * math.cos(math.radians(pitch_)), m[1], zm_ + back * math.sin(math.radians(pitch_))], ang=[pitch_, 0])
+        e.settle(10)
+    paths = {}
+    for name, (a_, b_) in STROKES.items():
+        if name == 'slope':
+            aim(SLOPE_M, 35, 1100)
+        sp, last = [], (cx, cy)
+        for f in (0.0, 0.25, 0.5, 0.75, 1.0):
+            p = (a_[0] + (b_[0] - a_[0]) * f, a_[1] + (b_[1] - a_[1]) * f)
+            last, got = find(p, last)
+            check(got is not None and math.hypot(got[0] - p[0], got[1] - p[1]) < 25, f'{name}: the cursor finds {p} ({got})')
+            sp.append(last)
+        paths[name] = sp
+    rises, vols = {}, {}
+    aim(M, pitch, 1000 / math.cos(math.radians(pitch)))
+    for name, (a_, b_) in STROKES.items():
+        if name == 'slope':
+            aim(SLOPE_M, 35, 1100)
+        v0 = verts(VMF)
+        t0 = T.Terrain(VMF)
+        sp = paths[name]
+        steps = [{'move': sp[0]}, {'wait': 2}, {'press': 'left'}, {'sleep': 30}]
+        for q0, q1 in zip(sp, sp[1:]):
+            for k in range(1, 11):
+                steps += [{'move': [q0[0] + (q1[0] - q0[0]) * k / 10, q0[1] + (q1[1] - q0[1]) * k / 10]}, {'sleep': 40}]
+        steps += [{'release': 'left'}]
+        e.call(cmd='input', steps=steps)
+        while e.call(cmd='status')['input_pending']:
+            time.sleep(0.05)
+        e.settle(8)
+        save(e)
+        v1 = verts(VMF)
+        L = math.hypot(b_[0] - a_[0], b_[1] - a_[1])
+        ux, uy = (b_[0] - a_[0]) / L, (b_[1] - a_[1]) / L
+        # the deepest point of each cross-section of the stroke: from a low camera the cursor's ground point slides
+        # away as the ground under it sinks, so the dug line is not exactly the drawn one
+        rises[name] = []
+        for f in (0.25, 0.5, 0.75):
+            p = (a_[0] + (b_[0] - a_[0]) * f, a_[1] + (b_[1] - a_[1]) * f)
+            sec = [q[2] - w[2] for q, w in zip(v0, v1) if abs((q[0] - p[0]) * ux + (q[1] - p[1]) * uy) < 40 and abs(-(q[0] - p[0]) * uy + (q[1] - p[1]) * ux) < 320]
+            rises[name].append(max(sec) if sec else 0.0)
+        t1 = T.Terrain(VMF)
+        # ground taken away over the stroke's band, on a 16-unit grid; the band runs past both ends because the
+        # brush is where the cursor's ray meets the sunk ground, which slides it along the view
+        vol = 0.0
+        for i in range(-25, int(L / 16) + 26):
+            for k in range(-20, 21):
+                x, y = a_[0] + ux * i * 16 - uy * k * 16, a_[1] + uy * i * 16 + ux * k * 16
+                h0, h1 = t0.height(x, y), t1.height(x, y)
+                if h0 is not None and h1 is not None:
+                    vol += (h0 - h1) * 256
+        vols[name] = vol
+        print(f'   {name}: lowered at a quarter, half, three quarters of the stroke {[round(x, 1) for x in rises[name]]}')
+        e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=8)
+        save(e)
+    print(f'   ground taken away: {", ".join(f"{k} {v / 1e6:.2f}" for k, v in vols.items())} (million cubic units)')
+    for name, got in rises.items():
+        check(all(0.85 * 48 < g <= CAP for g in got), f'{name}: every quarter of the stroke lowered to the cap, no deeper ({[round(x, 1) for x in got]})')
+    for name in ('away', 'toward'):
+        check(vols[name] > 0.8 * vols['across'], f'{name} from a low camera: as much ground taken as across ({vols[name] / 1e6:.2f} vs {vols["across"] / 1e6:.2f})')
 finally:
     e.stop()
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')

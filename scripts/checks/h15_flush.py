@@ -12,7 +12,6 @@ faces meeting at under 60°. Reopened, every wall has the same brushes. Frames a
 wall. The saved map goes through vbsp++ (h_vbsp.py) with nothing reported.
 usage: h15_flush.py [scale]"""
 import math, os, shutil, subprocess, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hlib import *
 import flushlib as F

@@ -63,7 +63,9 @@ impl Measure {
     }
     fn limit(self) -> f64 {
         match self {
-            Measure::Seams | Measure::Faces | Measure::Brushes | Measure::Planes => 65_536.0,
+            Measure::Seams | Measure::Faces | Measure::Planes => 65_536.0,
+            // the compiler's 131 072 sides at six a block
+            Measure::Brushes => 21_845.0,
         }
     }
     fn what(self) -> &'static str {

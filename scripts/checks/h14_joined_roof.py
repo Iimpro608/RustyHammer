@@ -9,7 +9,6 @@ another poking through), the surface has no step, and the eave line runs on unbr
 Save and reopen keeps it all.
 usage: h14_joined_roof.py [scale]; leaves maps/h14_<scale>.vmf for h_vbsp.py"""
 import math, re, shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *  # noqa: E402,F403
 from onground import stands  # noqa: E402
 

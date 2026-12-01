@@ -4,7 +4,6 @@ same top; one undo takes the room and gives the old block back; a free-standing 
 with the plinth off the walls go into the ground and the card names the cost.
 usage: h_plinth.py [scale]"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'

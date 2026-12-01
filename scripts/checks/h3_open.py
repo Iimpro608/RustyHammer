@@ -4,7 +4,6 @@ opening refused at a corner, Delete filling an opening in (the wall heals to one
 reopen and a vbsp++-ready file.
 usage: h3_open.py [scale]; leaves maps/h3_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

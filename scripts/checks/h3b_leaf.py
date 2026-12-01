@@ -4,7 +4,6 @@ the wall carries its leaf; Delete fills the opening in and takes the leaf; a pla
 undo brings a leaf back; save and reopen keep the leaves.
 usage: h3b_leaf.py [scale]; leaves maps/h3b_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

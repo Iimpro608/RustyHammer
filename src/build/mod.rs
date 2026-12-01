@@ -870,6 +870,8 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     let leaves = leaf_changes(world, &p);
     editor::apply_mixed(world, label, leaves, solids)?;
     refresh(world);
+    // the slope note was for a place still to be built on; once something stands there it would level under it
+    world.resource_mut::<BuildUi>().steep = None;
     Ok(ents)
 }
 

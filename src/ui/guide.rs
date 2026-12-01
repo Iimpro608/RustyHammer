@@ -452,7 +452,8 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
     if let Some(r) = &r {
         theme::mark(ctx, "guide:window", r.response.rect);
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.text_edit_focused() {
+    // with the search field in focus the key table never sees Esc; it has not been spent on a menu or the command search
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !u.esc_done && u.extra.palette.is_none() && u.extra.ctx.is_none() {
         open = false;
     }
     if let Some(it) = take {

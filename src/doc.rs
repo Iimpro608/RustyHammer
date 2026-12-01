@@ -189,6 +189,11 @@ fn solid_spans(block: &str) -> Vec<Range<usize>> {
 }
 
 /// The number of an `"id"` line, however key and value are spaced.
+/// Every `"id"` in a block's text: a brush's own and its sides'.
+pub fn text_ids(text: &str) -> Vec<u64> {
+    text.lines().filter_map(line_id).collect()
+}
+
 fn line_id(line: &str) -> Option<u64> {
     match crate::brushedit::kv_parts(line) {
         Some((_, "id", v, _)) => v.trim().parse().ok(),
@@ -217,28 +222,6 @@ fn connections_block(subs: &str) -> String {
     out
 }
 
-/// Child text without its `solid` blocks.
-fn solidless(subs: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0i32;
-    let mut skipping = false;
-    for line in subs.split_inclusive('\n') {
-        let t = line.trim();
-        if !skipping && depth == 0 && t == "solid" {
-            skipping = true;
-            continue;
-        }
-        depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
-        if skipping {
-            if depth == 0 && t.ends_with('}') {
-                skipping = false;
-            }
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
-}
 
 /// The `id` of a solid block: its first id line (the sides' ids come after it).
 pub fn solid_id(text: &str) -> Option<u64> {
@@ -294,6 +277,8 @@ pub struct Doc {
     /// In shared editing: the state each touched thing had before its first change since the last take,
     /// so the changes go out as (before, after) whatever path made them.
     net: Option<BTreeMap<NetKey, NetState>>,
+    /// Texts kept beside the map rather than in it (the groups file), by name; shared like the map.
+    asides: BTreeMap<String, String>,
 }
 
 /// One thing of the document as shared editing names it.
@@ -307,6 +292,8 @@ pub enum NetKey {
     World(String),
     /// Keyvalues and outputs of a brush entity made in the editor.
     Head(u64),
+    /// A text kept beside the map (see `Doc::aside`).
+    Aside(String),
 }
 
 impl NetKey {
@@ -314,7 +301,7 @@ impl NetKey {
     pub fn held_id(&self) -> Option<u64> {
         match self {
             NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) => Some(*id),
-            NetKey::World(_) => None,
+            NetKey::World(_) | NetKey::Aside(_) => None,
         }
     }
 }
@@ -327,6 +314,7 @@ pub enum NetState {
     Solid(Option<String>, SolidOwner),
     World(Option<String>),
     Head(Option<Head>),
+    Aside(Option<String>),
 }
 
 impl NetState {
@@ -344,6 +332,7 @@ impl NetState {
             NetState::Solid(t, _) => t.is_some(),
             NetState::World(v) => v.is_some(),
             NetState::Head(h) => h.is_some(),
+            NetState::Aside(t) => t.is_some(),
         }
     }
 
@@ -351,7 +340,7 @@ impl NetState {
     pub fn fits(&self, key: &NetKey) -> bool {
         matches!(
             (key, self),
-            (NetKey::Ent(_), NetState::Ent(_)) | (NetKey::Solid(_), NetState::Solid(..)) | (NetKey::World(_), NetState::World(_)) | (NetKey::Head(_), NetState::Head(_))
+            (NetKey::Ent(_), NetState::Ent(_)) | (NetKey::Solid(_), NetState::Solid(..)) | (NetKey::World(_), NetState::World(_)) | (NetKey::Head(_), NetState::Head(_)) | (NetKey::Aside(_), NetState::Aside(_))
         )
     }
 }
@@ -626,6 +615,7 @@ impl Doc {
             links_rev: next_heads(),
             lease: None,
             lease_next: None,
+            asides: BTreeMap::new(),
             net: None,
         })
     }
@@ -822,6 +812,7 @@ impl Doc {
             NetKey::Solid(id) => NetState::Solid(self.solid(*id).map(str::to_string), self.solid_owner(*id).cloned().unwrap_or(SolidOwner::World)),
             NetKey::World(k) => NetState::World(self.world_key(k)),
             NetKey::Head(id) => NetState::Head(if self.get(*id).is_some() { None } else { self.head(*id) }),
+            NetKey::Aside(k) => NetState::Aside(self.asides.get(k).cloned()),
         }
     }
 
@@ -872,6 +863,10 @@ impl Doc {
             (NetKey::World(k), NetState::World(v)) => self.set_world_key(k, v.clone()).map(|_| Vec::new()),
             (NetKey::Head(id), NetState::Head(Some(h))) => self.set_head(*id, h),
             (NetKey::Head(_), NetState::Head(None)) => Ok(Vec::new()),
+            (NetKey::Aside(k), NetState::Aside(t)) => {
+                self.set_aside(k, t.clone());
+                Ok(Vec::new())
+            }
             _ => Err(format!("{key:?}: a state of another kind")),
         }
     }
@@ -886,9 +881,15 @@ impl Doc {
             h.update(s.replace("\r\n", "\n").as_bytes());
             h.update(b"\0");
         };
+        // a brush entity made here and the same one read back from the file are kept differently: both are
+        // counted by their keyvalues and outputs, their brushes with the brushes
+        let mut brush_ents: BTreeSet<u64> = BTreeSet::new();
         for (id, s) in &self.slots {
             let Some(e) = &s.cur else { continue };
-            if !s.point && self.emptied(*id) {
+            if !s.point {
+                if !self.emptied(*id) {
+                    brush_ents.insert(*id);
+                }
                 continue;
             }
             field(&mut h, &format!("E{id}"));
@@ -896,8 +897,7 @@ impl Doc {
                 field(&mut h, k);
                 field(&mut h, v);
             }
-            // a brush entity's own brushes are counted with the brushes
-            field(&mut h, &if s.point { e.subs.clone() } else { solidless(&e.subs) });
+            field(&mut h, &e.subs);
         }
         let mut news: BTreeSet<u64> = BTreeSet::new();
         for (id, s) in &self.solids {
@@ -908,14 +908,17 @@ impl Doc {
                 news.insert(*e);
             }
         }
-        for id in news {
+        brush_ents.extend(news);
+        for id in brush_ents {
             let Some(hd) = self.head(id) else { continue };
-            field(&mut h, &format!("H{id}"));
+            field(&mut h, &format!("B{id}"));
             for (k, v) in hd.kv.iter().filter(|(k, _)| k != "id") {
                 field(&mut h, k);
                 field(&mut h, v);
             }
-            field(&mut h, &hd.conn);
+            let conn: Vec<&str> = hd.conn.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            field(&mut h, &conn.join("
+"));
         }
         let mut keys: BTreeMap<String, String> = BTreeMap::new();
         if let Some(r) = self.world_head.clone() {
@@ -933,6 +936,23 @@ impl Doc {
             field(&mut h, &v);
         }
         h.hex()
+    }
+
+    /// A text kept beside the map, such as the groups file.
+    pub fn aside(&self, name: &str) -> Option<&str> {
+        self.asides.get(name).map(String::as_str)
+    }
+
+    /// Sets a text kept beside the map. It is not part of the map's file and does not make it unsaved.
+    pub fn set_aside(&mut self, name: &str, text: Option<String>) {
+        if self.asides.get(name) == text.as_ref() {
+            return;
+        }
+        self.net_note(NetKey::Aside(name.to_string()));
+        match text {
+            Some(t) => self.asides.insert(name.to_string(), t),
+            None => self.asides.remove(name),
+        };
     }
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
@@ -1527,6 +1547,7 @@ impl Doc {
         fresh.opened = self.opened;
         fresh.lease = self.lease;
         fresh.lease_next = self.lease_next;
+        fresh.asides = std::mem::take(&mut self.asides);
         fresh.net = self.net.take();
         *self = fresh;
         Ok(())
@@ -1846,6 +1867,8 @@ mod tests {
         let back = Doc::from_text("x.vmf".into(), out).unwrap();
         assert_eq!(back.head(nid).unwrap(), h);
         assert_eq!(back.solid_owner(a), Some(&SolidOwner::Entity(nid)));
+        // made here or read back from the file, it is the same map
+        assert_eq!(back.digest(), d.digest());
         assert!(d.heads().iter().any(|(id, x)| *id == nid && x.get("targetname") == Some("gate")));
         assert!(d.set_head(999, &h).is_err());
         let mut bad = h.clone();

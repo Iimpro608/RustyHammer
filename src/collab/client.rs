@@ -87,6 +87,7 @@ pub struct PeerView {
 struct Sent {
     op: u64,
     items: Vec<Item>,
+    base: u64,
 }
 
 #[derive(Resource)]
@@ -113,6 +114,8 @@ pub struct Collab {
     pub cache: Option<PathBuf>,
     /// Messages that came while the map was opening.
     waiting: Vec<ToClient>,
+    /// Texts beside the map that came with it (the groups file).
+    map_asides: BTreeMap<String, String>,
     /// The map from the server being written to the cache file, off the frame.
     writing: Option<Mutex<Receiver<Result<(), String>>>>,
     /// The map is coming as the next frame: its change number.
@@ -122,6 +125,8 @@ pub struct Collab {
     replay: Vec<Item>,
     lease: Option<[u64; 2]>,
     lease_asked: bool,
+    /// The last change from the server this editor had when it began the changes not sent yet.
+    base: Option<u64>,
     /// The document this connection set up (its epoch): ranges and change keeping are on it.
     doc_epoch: Option<u64>,
     pub notes: VecDeque<(Instant, String)>,
@@ -165,10 +170,12 @@ impl Default for Collab {
             cache: None,
             waiting: Vec::new(),
             writing: None,
+            map_asides: BTreeMap::new(),
             map_seq: None,
             replay: Vec::new(),
             lease: None,
             lease_asked: false,
+            base: None,
             doc_epoch: None,
             notes: VecDeque::new(),
             refused: Vec::new(),
@@ -494,6 +501,13 @@ fn pump(world: &mut World) {
         return;
     }
     poll_connect(world);
+    // changes made this frame were made over what had come so far, not over what comes in below
+    if world.get_resource::<Editor>().is_some_and(|e| e.doc.net_touched_any() > 0) {
+        let mut c = world.resource_mut::<Collab>();
+        if c.base.is_none() {
+            c.base = Some(c.seq);
+        }
+    }
     let mut budget = 4000;
     while budget > 0 {
         budget -= 1;
@@ -686,7 +700,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                         c.seq = c.seq.max(seq);
                         // what the server never got goes again, in the same order
                         for s in &c.sent {
-                            c.send(&ToServer::Op { op: s.op, items: s.items.clone() });
+                            c.send(&ToServer::Op { op: s.op, items: s.items.clone(), base: s.base });
                         }
                         c.phase = Phase::Live;
                         c.lease.take()
@@ -701,7 +715,11 @@ fn on_msg(world: &mut World, m: ToClient) {
                 }
             }
         }
-        ToClient::Map { seq, .. } => world.resource_mut::<Collab>().map_seq = Some(seq),
+        ToClient::Map { seq, asides, .. } => {
+            let mut c = world.resource_mut::<Collab>();
+            c.map_seq = Some(seq);
+            c.map_asides = asides;
+        }
         ToClient::Applied { seq, by, items } => {
             apply_remote(world, &items, by);
             world.resource_mut::<Collab>().seq = seq;
@@ -865,7 +883,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
             NetKey::Solid(_) => 0,
             NetKey::Ent(_) => 1,
             NetKey::Head(_) => 2,
-            NetKey::World(_) => 3,
+            NetKey::World(_) | NetKey::Aside(_) => 3,
         });
         for i in order {
             let it = &items[i];
@@ -903,7 +921,22 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
         editor::sync(world, *id);
     }
     if !brushes.is_empty() {
+        ensure_materials(world, items);
         crate::brushes::changed(world, &brushes);
+    }
+    if items.iter().any(|i| matches!(&i.key, NetKey::Aside(k) if k == super::server::GROUPS)) {
+        let (path, text) = {
+            let ed = world.resource::<Editor>();
+            (crate::tools::groups_file(&ed.doc.path), ed.doc.aside(super::server::GROUPS).map(str::to_string))
+        };
+        let r = match text {
+            Some(t) => crate::settings::write_atomic(&path, &t),
+            None => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = r {
+            world.resource_mut::<Collab>().note(format!("группы не записаны: {e}"));
+        }
+        crate::tools::load_groups(world);
     }
     let gone: Vec<u64> = {
         let ed = world.resource::<Editor>();
@@ -914,6 +947,37 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
         for id in gone {
             sel.ids.remove(&id);
         }
+    }
+    let gone_brushes: Vec<u64> = {
+        let ed = world.resource::<Editor>();
+        brushes.iter().copied().filter(|id| ed.doc.solid(*id).is_none()).collect()
+    };
+    if !gone_brushes.is_empty() {
+        if let Some(mut b) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+            for id in gone_brushes {
+                b.ids.remove(&id);
+            }
+        }
+    }
+}
+
+/// Materials on brushes that came from elsewhere are loaded before the brushes are drawn: a tool here
+/// loads its own when it is picked, these were picked in another editor.
+fn ensure_materials(world: &mut World, items: &[Item]) {
+    let mut mats: BTreeSet<String> = BTreeSet::new();
+    for it in items {
+        if let crate::doc::NetState::Solid(Some(t), _) = &it.after {
+            for line in t.lines() {
+                if let Some((_, k, v, _)) = crate::brushedit::kv_parts(line) {
+                    if k.eq_ignore_ascii_case("material") {
+                        mats.insert(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for m in mats {
+        crate::brushes::ensure_material(world, &m);
     }
 }
 
@@ -933,18 +997,23 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
     {
         let path = path.clone();
         let size = bytes.len();
+        let groups = world.resource::<Collab>().map_asides.get(super::server::GROUPS).cloned();
         std::thread::Builder::new()
             .name("together-map".into())
             .spawn(move || {
                 if let Ok(rd) = std::fs::read_dir(&dir) {
                     for f in rd.flatten() {
                         let p = f.path();
-                        if p != path && p.extension().is_some_and(|x| x == "vmf") {
+                        if p != path && (p.extension().is_some_and(|x| x == "vmf") || p.to_string_lossy().ends_with(".wfgroups.json")) {
                             let _ = std::fs::remove_file(p);
                         }
                     }
                 }
-                let _ = tx.send(super::server::write_durable(&path, &bytes));
+                let g = match &groups {
+                    Some(g) => super::server::write_durable(&crate::tools::groups_file(&path), g.as_bytes()),
+                    None => Ok(()),
+                };
+                let _ = tx.send(g.and_then(|_| super::server::write_durable(&path, &bytes)));
                 drop(bytes);
                 crate::wlog!("общая правка: карта получена ({size} байт)");
                 crate::idle::wake();
@@ -1032,8 +1101,11 @@ fn after_load(world: &mut World) {
     }
     let epoch = ed.doc.epoch;
     let lease = world.resource_mut::<Collab>().lease.take();
+    let groups = world.resource_mut::<Collab>().map_asides.remove(super::server::GROUPS);
     {
         let mut ed = world.resource_mut::<Editor>();
+        // what the server has beside the map, as it has it: the next change of groups goes over that
+        let _ = ed.doc.apply_net(&NetKey::Aside(super::server::GROUPS.into()), &crate::doc::NetState::Aside(groups));
         ed.doc.track_net(true);
         if let Some(l) = lease {
             ed.doc.give_lease(l[0], l[1]);
@@ -1077,6 +1149,7 @@ fn after_load(world: &mut World) {
             editor::sync(world, id);
         }
         if !brushes.is_empty() {
+            ensure_materials(world, &replay);
             crate::brushes::changed(world, &brushes);
         }
         let mut c = world.resource_mut::<Collab>();
@@ -1107,6 +1180,7 @@ fn flush(world: &mut World, now: bool) {
         c.send(&ToServer::Lease);
     }
     if changes.is_empty() {
+        c.base = None;
         return;
     }
     let items: Vec<Item> = changes.into_iter().map(|(key, before, after)| Item { key, before, after }).collect();
@@ -1115,8 +1189,9 @@ fn flush(world: &mut World, now: bool) {
     for it in &items {
         *c.sent_keys.entry(it.key.clone()).or_default() += 1;
     }
-    c.send(&ToServer::Op { op, items: items.clone() });
-    c.sent.push_back(Sent { op, items });
+    let base = c.base.take().unwrap_or(c.seq);
+    c.send(&ToServer::Op { op, items: items.clone(), base });
+    c.sent.push_back(Sent { op, items, base });
 }
 
 /// Selected things are held: others see them as taken and cannot change them.
@@ -1124,6 +1199,10 @@ fn watch_holds(world: &mut World) {
     let mut now: BTreeSet<u64> = world.resource::<Selection>().ids.clone();
     if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
         now.extend(b.ids.iter().copied());
+        // a house taken with what is in it moves those too
+        if b.take_along {
+            now.extend(b.carried.iter().copied());
+        }
     }
     let mut c = world.resource_mut::<Collab>();
     if now != c.my_holds {

@@ -352,3 +352,6 @@ sounds and the sky, wider check coverage. From now on checks run at UI scale 1.0
      a block moved sideways leaves the picture where it was (bound to whatever is still under it); pictures of maps
      made elsewhere with non-rectangular corners are drawn by their bounding rectangle.
    Also in this round: a build is refused while the game takes reflections (`plainbuild::start`).
+   After the review (NM_DECAL1): the drawn pictures follow which things are hidden (not only how many); a press
+   released off the viewport still lays the picture or ends the turn. Kept: a picture over two coplanar blocks is
+   bound to both (a picture across two wall blocks must hold on both; a covered face is dropped by vbsp itself).

@@ -338,6 +338,11 @@ fn shelf(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: 
             crate::content::shared().sticker_next = true;
             push_json(actions, serde_json::json!({"cmd": "assets", "op": "pick_picture"}));
         }
+        let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере, снимок экрана или файл картинки из папки станет наклейкой. То же — Ctrl+V");
+        theme::mark(ui.ctx(), "decal:paste_picture", b.rect);
+        if b.clicked() {
+            push_json(actions, serde_json::json!({"cmd": "assets", "op": "paste_picture", "sticker": true}));
+        }
     });
     if !u.decal.shelf {
         return;

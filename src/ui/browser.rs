@@ -362,6 +362,7 @@ pub fn panel(
         let hint = if u.browser.source == Source::Catalog { "Поиск: бочка, дерево, barrel… (Ctrl+F)" } else { "Модель, класс, имя или z<0 & class=prop_static" };
         let w = ui.available_width() - if u.simple { 34.0 } else { 66.0 };
         let r = ui.add(egui::TextEdit::singleline(&mut u.browser.search).hint_text(hint).desired_width(w).min_size(vec2(0.0, if u.simple { 28.0 } else { 0.0 })));
+        theme::mark(ui.ctx(), "cat:search", r.rect);
         if std::mem::take(&mut u.browser.focus_search) {
             r.request_focus();
         }

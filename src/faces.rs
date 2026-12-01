@@ -973,6 +973,13 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                     actions.push(a);
                 }
             }
+            let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — Ctrl+V");
+            theme::mark(ui.ctx(), "mat:paste_picture", b.rect);
+            if b.clicked() {
+                if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "paste_picture"})) {
+                    actions.push(a);
+                }
+            }
         });
         let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
         let pack = f.pack.clone();

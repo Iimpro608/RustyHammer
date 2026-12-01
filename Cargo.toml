@@ -33,6 +33,10 @@ lzma-rs = "0.3"
 rfd = { version = "0.15", default-features = false }
 winit = { version = "0.30", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp"] }
+arboard = "3.7"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"
 
 [profile.dev]
 opt-level = 1

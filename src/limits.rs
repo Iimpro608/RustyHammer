@@ -264,7 +264,10 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 /// any other map in its project's output under its own name.
 pub fn target_of(world: &World) -> (PathBuf, String) {
     if crate::app::is_plain(world) {
-        if let (Some((l, _)), Some(ed)) = (crate::plainbuild::current(world), world.get_resource::<Editor>()) {
+        // only the output folder is wanted: the build's full setup looks for tools and game folders on disk, and
+        // this runs every frame
+        let l = world.get_resource::<crate::app::project::ProjectState>().and_then(|s| s.get());
+        if let (Some(l), Some(ed)) = (l, world.get_resource::<Editor>()) {
             let map = &ed.doc.path;
             let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
             return (crate::plainbuild::out_dir(&l, map), name);

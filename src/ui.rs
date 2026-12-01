@@ -2491,13 +2491,13 @@ fn ui_system(
             let row_w = 7.0 * (B + gap) + 6.0;
             let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
             let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
-            let fold_w = B + gap + 12.0;
+            // the folded view switches are a text menu «Вид ▾», wider than one icon
+            let fold_w = ui.painter().layout_no_wrap("Вид ▾".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap + 12.0;
             // the right side is laid out for the wider of the two menu rows, so switching the layout does not
             // fold or unfold it
             let reserve = other_w.map_or(0.0, |w| (w - menus_w).max(0.0));
             // the work mode switch loses its name before anything would overlap once all else is folded
-            // (the saved dot and the gaps around the switch come on top of what is folded)
-            let least = if simple { 0.0 } else { more_w } + fold_w + 14.0 + 40.0;
+            let least = if simple { 0.0 } else { more_w } + fold_w + 14.0;
             let room = ui.available_width() - reserve - seg_w - 10.0 - 14.0 - help_w - 8.0;
             let compact = room - modebar::switcher_width(ui, view.mode, false) < least;
             let mode_w = seg_w + modebar::switcher_width(ui, view.mode, compact);

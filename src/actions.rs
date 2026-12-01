@@ -183,7 +183,12 @@ pub enum Action {
         kv: Option<Map<String, Value>>,
     },
     /// Exact placement of several entities as one step (what a gizmo drag produces).
-    Transform { items: Vec<TfItem> },
+    Transform {
+        items: Vec<TfItem>,
+        /// Said in the status line once it is done (a drag's thing fell off an edge).
+        #[serde(default)]
+        notice: Option<String>,
+    },
     /// Put each entity on whatever is under it.
     Ground {
         #[serde(default)]
@@ -475,11 +480,16 @@ pub enum Action {
     },
     /// Make sure thumbnails exist for these models; replies with their files once rendered.
     Thumbs { models: Vec<String> },
-    /// Switch the UI tool: select, move, rotate, place (with `model`).
+    /// Switch the UI tool: select, move, rotate, place (with `model`), thing (with `kind`: spawn, sound, fire,
+    /// smoke, steam, spark, glow, cubemap; `sound` for the sound one).
     Tool {
         name: String,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        sound: Option<String>,
     },
     /// Editor settings; `set` changes the given fields and saves them.
     Settings {
@@ -699,6 +709,10 @@ pub enum Action {
     Heightmap(crate::heightmap::HeightmapReq),
     /// Hammer visgroups in «Слои»: op list, hide / show / only (ids), all.
     Visgroups(crate::visgroups::VisReq),
+    /// Keyvalues and outputs of any entity, brush entities included (see outputs).
+    Io(crate::outputs::IoReq),
+    /// «Механизмы»: make (kind, ids), zone (lo, hi, once), link, unlink, rename, hinge, links, broken, owner, preview, select.
+    Mech(crate::mech::MechReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
     Foreign {
         #[serde(default)]
@@ -811,7 +825,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign",
+        "visgroups", "foreign", "io", "mech",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -856,6 +870,8 @@ pub enum ToolReq {
     Rotate,
     Place(String),
     PlaceLight,
+    /// «Игровые» with a kind and, for the sound, a file.
+    Thing(Option<String>, Option<String>),
     Scatter,
     Erase,
     Measure,
@@ -1573,6 +1589,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Bounds(r) => crate::bounds::op(world, r),
         Action::Heightmap(r) => crate::heightmap::op(world, r),
         Action::Visgroups(r) => crate::visgroups::action(world, r),
+        Action::Io(r) => crate::outputs::action(world, r),
+        Action::Mech(r) => crate::mech::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
@@ -1898,7 +1916,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(r)
         })(),
-        Action::Transform { items } => (|| {
+        Action::Transform { items, notice } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
             target_ids(world, &Some(ids))?;
             let states = items
@@ -1933,7 +1951,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 (true, true) => "Перемещение и поворот",
                 _ => "Перемещение",
             };
-            edited(world, label, states)
+            let mut r = edited(world, label, states)?;
+            if let Some(n) = notice {
+                r["notice"] = json!(n);
+            }
+            Ok(r)
         })(),
         Action::Ground { ids } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -2023,7 +2045,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     if cls == "light" {
                         editor::new_light(to_source(at_bevy), color.unwrap_or([255, 200, 140]), brightness.unwrap_or(200.0))
                     } else {
-                        Ent { kv: vec![("classname".into(), cls), ("origin".into(), fmt_vec3(to_source(at_bevy)))], subs: String::new() }
+                        let mut kv = vec![("classname".into(), cls)];
+                        if let Some(a) = angles {
+                            kv.push(("angles".into(), fmt_vec3(a)));
+                        }
+                        kv.push(("origin".into(), fmt_vec3(to_source(at_bevy))));
+                        Ent { kv, subs: String::new() }
                     }
                 }
             };
@@ -2318,6 +2345,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     if !r.states.is_empty() || !r.solids.is_empty() {
                         editor::apply_mixed(world, label, r.states, r.solids)?;
                     }
+                    if !r.heads.is_empty() {
+                        editor::apply_full(world, label, Vec::new(), r.heads, None)?;
+                    }
                     for (k, v) in r.world {
                         editor::apply_world_key(world, label, &k, v)?;
                     }
@@ -2438,13 +2468,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             return Some(Job::Thumbs { pending: p, models, until: Instant::now() + Duration::from_secs(300) });
         }
-        Action::Tool { name, model } => {
+        Action::Tool { name, model, kind, sound } => {
             let t = match name.as_str() {
                 "select" => Some(ToolReq::Select),
                 "move" => Some(ToolReq::Move),
                 "rotate" => Some(ToolReq::Rotate),
                 "place" => model.map(|m| ToolReq::Place(crate::vfs::normalize(&m))),
                 "light" => Some(ToolReq::PlaceLight),
+                "thing" => Some(ToolReq::Thing(kind, sound)),
                 "scatter" => Some(ToolReq::Scatter),
                 "erase" => Some(ToolReq::Erase),
                 "measure" => Some(ToolReq::Measure),

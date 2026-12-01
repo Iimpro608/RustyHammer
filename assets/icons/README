@@ -85,6 +85,10 @@ ent_rope                    26  Верёвка
 ent_env_fog_controller      26  Туман
 ent_sky_camera              26  Камера 3D-неба
 ent_particles               26  Частицы, дым, пар
+ent_env_smokestack          26  Дым
+ent_env_steam               26  Пар
+ent_env_spark               26  Искры
+ent_env_cubemap             26  Точка отражений
 ent_generic                 26  Прочая сущность
 kind_tree                   14  Деревья
 kind_stump                  14  Пни, брёвна, коряги
@@ -150,6 +154,9 @@ view_2d_side                18  2D-вид сбоку
 ui_grid_smaller             14  Сетка мельче
 ui_grid_bigger              14  Сетка крупнее
 ui_snap                     14  Привязка к сетке
+view_grid                   18  Сетка на земле: размер карты в метрах
+view_markers                18  Значки сущностей над видом
+view_catalog_big            18  Каталог крупно, на месте 3D-вида
 ui_kit                      14  Мой набор моделей
 warn_floating               16  Висит над землёй
 warn_sunk                   16  Утонула в земле

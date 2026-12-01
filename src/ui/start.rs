@@ -624,6 +624,18 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if about.clicked() {
         s.about = true;
     }
+    let guide_g = p.layout_no_wrap("Справочник по инструментам".into(), egui::FontId::proportional(13.0), TEXT_DIM);
+    let gr = egui::Rect::from_min_size(egui::pos2(ar.right() + 18.0, ar.top()), guide_g.size() + egui::vec2(0.0, 6.0));
+    let guide = ui.interact(gr, egui::Id::new("start_guide"), egui::Sense::click()).on_hover_text(format!("Что делает каждый инструмент и как им пользоваться ({})", cmds::keys_text(Cmd::Help, settings)));
+    theme::mark(ctx, "start:guide", gr);
+    let gc = if guide.hovered() { ACCENT } else { TEXT_DIM };
+    p.text(egui::pos2(gr.left(), gr.center().y), egui::Align2::LEFT_CENTER, "Справочник по инструментам", egui::FontId::proportional(13.0), gc);
+    if guide.hovered() {
+        p.line_segment([egui::pos2(gr.left(), gr.bottom()), egui::pos2(gr.right(), gr.bottom())], egui::Stroke::new(1.0, gc));
+    }
+    if guide.clicked() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_guide"), true));
+    }
 
     // right: an error if the last open failed, then the recent maps
     let mut top = right.top();
@@ -1071,7 +1083,7 @@ pub fn saved_note(dirty: bool, ready: bool, s: &Session) -> String {
     } else {
         match s.saved_at {
             Some(t) => format!("сохранено {}", time::ago(t)),
-            None => "сохранено".into(),
+            None => "без изменений".into(),
         }
     }
 }

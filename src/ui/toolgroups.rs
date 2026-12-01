@@ -59,9 +59,9 @@ impl Group {
         }
     }
 
-    fn about(self) -> &'static str {
+    pub fn about(self) -> &'static str {
         match self {
-            Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, линейка",
+            Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, игровые вещи, линейка",
             Group::Build => "Стены, комнаты, грани и материалы",
             Group::Ground => "Рельеф и вода",
             Group::Light => "Источники света и как карта выглядит в игре",
@@ -120,11 +120,12 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.move", Group::Things, Cmd::ToolMove, Icon::Move, "Стрелки", "Только стрелки, без рамки", false, true),
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольца вокруг вещи: повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
+    t("tool.thing", Group::Things, Cmd::ToolThing, Icon::EntSpawn, "Игровые", "Точка появления, звук, огонь, дым, пар, искры, свечение — щелчком по месту", true, false),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
-    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; колесо — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
-    t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
+    t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока ростом 1,4 м", false, false),
     tm("build.room", Group::Build, Cmd::ToolBuild, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
     tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
@@ -162,6 +163,13 @@ pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
 }
 
+/// Whether «Простой» gives the tool a tile of its own: the first [`SIMPLE_ROW`] simple tools of its group,
+/// as [`row`] lays them out. A tool not on the strip at all counts as shown.
+pub fn in_simple(id: &str) -> bool {
+    let Some(d) = def(id) else { return true };
+    of(d.group).filter(|t| t.simple).take(SIMPLE_ROW).any(|t| t.id == id)
+}
+
 fn same(a: &Tool, b: &Tool) -> bool {
     matches!((a, b), (Tool::Place(_), Tool::Place(_))) || a == b
 }
@@ -189,6 +197,9 @@ pub struct Groups {
     pub light_at: Option<egui::Pos2>,
     /// The open «Свет» row itself: a bar too wide to sit after it goes under it.
     pub light_row: Option<egui::Rect>,
+    /// The light bar stays without its row (no row open): it goes to the top corner of the view, where it
+    /// does not cover what is being picked and moved.
+    pub light_float: bool,
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
@@ -223,7 +234,8 @@ impl Groups {
 
     /// A press on a group's tile or key: opens it and takes its last tool, or closes it when open.
     pub fn press(&mut self, g: Group, run: &mut Vec<Cmd>) {
-        if self.shown() == Some(g) {
+        // the light bar kept on screen alone is not an open row: a press opens «Свет»
+        if self.open == Some(g) {
             self.open = None;
             self.more = false;
             if self.held == Some(g) {
@@ -256,6 +268,10 @@ impl Groups {
 pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
+    g.light_float = g.open.is_none() && g.light_pin;
+    if g.light_float {
+        return None;
+    }
     let open = g.shown()?;
     let tile = g.tiles.get(&open).copied()?;
     let all: Vec<&ToolDef> = of(open).collect();

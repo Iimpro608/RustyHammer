@@ -223,23 +223,31 @@ pub struct Frame {
     pub back: f64,
 }
 
-/// The whole-unit level direction closest to `n`, components up to 64.
+/// Largest component of a hole's through direction: a wall whose normal is a whole-number direction up to
+/// this gets it exactly; any other gets the nearest, off by well under a millionth of a turn.
+const DIR_MAX: i64 = 1024;
+
+/// The whole-number level direction nearest `n`: the smallest exact one when there is one.
 fn whole_dir(n: V3) -> V3 {
-    let mut best = ([0.0; 3], -2.0, f64::MAX);
-    for a in -64i32..=64 {
-        for b in -64i32..=64 {
-            if a == 0 && b == 0 {
-                continue;
-            }
-            let l = ((a * a + b * b) as f64).sqrt();
-            let c = (a as f64 * n[0] + b as f64 * n[1]) / l;
-            if c > best.1 + 1e-12 || (c > best.1 - 1e-12 && l < best.2) {
-                best = ([a as f64, b as f64, 0.0], c, l);
+    let (big, small, swap) = if n[0].abs() >= n[1].abs() { (n[0], n[1], false) } else { (n[1], n[0], true) };
+    let r = small / big;
+    let mut best = (1i64, r.round() as i64, f64::MAX);
+    for q in 1..=DIR_MAX {
+        let p = (r * q as f64).round() as i64;
+        let err = (p as f64 / q as f64 - r).abs();
+        if err < best.2 - 1e-15 {
+            best = (q, p, err);
+            if err < 1e-12 {
+                break;
             }
         }
     }
-    best.0
+    let k = big.signum();
+    let (a, b) = ((best.0 as f64) * k, (best.1 as f64) * k);
+    if swap { [b, a, 0.0] } else { [a, b, 0.0] }
 }
+
+const SKEW: &str = "Стена стоит под таким углом, что проём в ней вышел бы косым — поверните стену на ровный угол (например, кратный 5°) или сделайте её тоньше";
 
 impl Frame {
     pub fn new(n: V3, front: f64, back: f64) -> Frame {
@@ -277,6 +285,12 @@ impl Frame {
     /// How far a hole runs through the wall: a little more than the thickness when `d` is not quite `n`.
     pub fn through(&self) -> f64 {
         self.thick() / dot(self.n, self.dh())
+    }
+
+    /// How far along the wall the hole at the back face is off the hole at the front.
+    pub fn shift(&self) -> f64 {
+        let dh = self.dh();
+        self.thick() * cross(dh, self.n)[2].abs() / dot(dh, self.n)
     }
 
     /// Whole-unit points (x, y) round where `u` meets the middle of the wall, with their u.
@@ -337,7 +351,7 @@ pub fn frame_of(text: &str, n: V3) -> Option<Frame> {
     let f = Frame::new(front.normal, dot(front.normal, front.verts[0]), 0.0);
     let back = dot(f.n, back.verts[0]);
     let front = dot(f.n, front.verts[0]);
-    (front - back >= 1.0 && front - back <= MAX_THICK).then_some(Frame { front, back, ..f })
+    (front - back >= 1.0 && front - back <= MAX_THICK + EPS).then_some(Frame { front, back, ..f })
 }
 
 /// Whether the brush lies in the frame's slab with a face on each of its planes.
@@ -845,6 +859,9 @@ fn temp_ids() -> impl FnMut() -> u64 {
 pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape: Shape, sides: u32) -> Result<Plan, String> {
     let text = ed.doc.solid(id).ok_or("Этого блока больше нет")?;
     let f = frame_of(text, n).ok_or("Проём режется через отвесную грань блока — наведите на стену сбоку")?;
+    if f.shift() >= 0.5 {
+        return Err(SKEW.into());
+    }
     let ids = group(b, ed, id, &f).ok_or("Стена из слишком многих кусков")?;
     let (a, c) = (f.uv(lo), f.uv(hi));
     let r = |x: f64| x.round();
@@ -881,6 +898,9 @@ pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape:
 /// with every hole, and each piece's faces take the look of the old faces on the same plane at the same spot.
 pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Result<Plan, String> {
     let w = wall_of(b, ed, id).ok_or("У этой стены нет проёмов, которые можно править")?;
+    if w.frame.shift() >= 0.5 {
+        return Err(SKEW.into());
+    }
     let mut holes = w.holes.clone();
     if k >= holes.len() {
         return Err(format!("нет проёма {}", k + 1));
@@ -1377,6 +1397,110 @@ mod tests {
                 assert!((0..2).all(|x| (a.0[x] - b.0[x]).abs() < 1e-3 && (a.1[x] - b.1[x]).abs() < 1e-3), "{dir:?} {shape:?}: {a:?} vs {b:?}");
                 println!("{dir:?} {shape:?}: {} pieces, width {:.3}", pieces.len(), b.1[0] - b.0[0]);
             }
+        }
+    }
+
+    /// A wall along `along`, `len` long and `thick` thick, its upright sides through points rounded to
+    /// thousandths as a free turn writes them (whole units when the direction and sizes are whole).
+    fn slab(along: V2, len: f64, thick: f64, n: &mut u64) -> (String, V3) {
+        let base = boxed([0.0, 0.0, 0.0], [64.0, 64.0, 192.0], "BRICK/BRICKWALL001A", n);
+        let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+        let l = (along[0] * along[0] + along[1] * along[1]).sqrt();
+        let d = [along[0] / l, along[1] / l];
+        let out = [d[1], -d[0]];
+        let o = [r3(-out[0] * thick), r3(-out[1] * thick)];
+        let end = [r3(d[0] * len), r3(d[1] * len)];
+        let plane = |a: V2, b: V2, o2: V2| {
+            let (pa, mut pb, mut pc) = ([a[0], a[1], 0.0], [b[0], b[1], 0.0], [a[0], a[1], 64.0]);
+            if dot(cross(sub(pc, pa), sub(pb, pa)), [o2[0], o2[1], 0.0]) < 0.0 {
+                std::mem::swap(&mut pb, &mut pc);
+            }
+            [pa, pb, pc].iter().map(|p| format!("({} {} {})", crate::reshape::num(p[0]), crate::reshape::num(p[1]), crate::reshape::num(p[2]))).collect::<Vec<_>>().join(" ")
+        };
+        let planes = [
+            plane([0.0, 0.0], end, out),
+            plane(o, [o[0] + end[0], o[1] + end[1]], [-out[0], -out[1]]),
+            plane([0.0, 0.0], o, [-d[0], -d[1]]),
+            plane(end, [end[0] + o[0], end[1] + o[1]], d),
+        ];
+        let mut sides = brushedit::side_kvs(&base);
+        for (k, pl) in planes.iter().enumerate() {
+            for kv in sides[k + 2].iter_mut() {
+                if kv.0 == "plane" {
+                    kv.1 = pl.clone();
+                }
+            }
+        }
+        (crate::reshape::with_sides(&base, &sides), [out[0], out[1], 0.0])
+    }
+
+    /// Of the upright planes the cut added, the largest distance along the wall between where one meets
+    /// the front face and where it meets the back face.
+    fn back_shift(pieces: &[String], wall: &str, f: &Frame) -> f64 {
+        let tt = [-f.n[1], f.n[0], 0.0];
+        let own: Vec<brush::Plane> = faces(wall).unwrap().1.into_iter().flatten().collect();
+        let mut worst: f64 = 0.0;
+        for p in pieces {
+            let (_, planes) = faces(p).unwrap();
+            for pl in planes.iter().flatten() {
+                let (nn, dd) = (pl.n, pl.d);
+                if nn[2].abs() > 1e-9 || dot(nn, tt).abs() < 0.5 || own.iter().any(|o| dot(o.n, nn) > 1.0 - 1e-12 && (o.d - dd).abs() < 1e-6) {
+                    continue;
+                }
+                let at = |w: f64| (dd - w * dot(nn, f.n)) / dot(nn, tt);
+                worst = worst.max((at(f.front) - at(f.back)).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn a_hole_runs_square_through_turned_walls_of_any_thickness() {
+        let mut n = 100;
+        // a wall whose normal is the whole-number direction (128, 1), 256 thick: exactly square
+        let mut walls: Vec<(String, V2, f64, f64)> = vec![([-1.0, 128.0], 2.0 * 16385.0f64.sqrt(), 256.0)].into_iter().map(|(a, l, t)| (String::new(), a, l, t)).collect();
+        // and turned walls at awkward angles, written as a free turn writes them
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for thick in [16.0, 64.0, 256.0] {
+            for _ in 0..4 {
+                let a = rnd() * std::f64::consts::TAU;
+                walls.push((String::new(), [a.cos(), a.sin()], 320.0, thick));
+            }
+        }
+        for (k, (_, along, len, thick)) in walls.into_iter().enumerate() {
+            let (text, nf) = slab(along, len, thick, &mut n);
+            let f = frame_of(&text, nf).unwrap_or_else(|| panic!("{k}: no frame"));
+            let pred = f.shift();
+            if k == 0 {
+                assert_eq!(f.d, [128.0, 1.0, 0.0], "the exact direction of the normal");
+                assert!(pred < 1e-9, "square through: {pred}");
+                // the nearest direction with components up to 64 is (64, 1): two units off at the back
+                let old = Frame { d: [64.0, 1.0, 0.0], ..f };
+                assert!((old.shift() - 2.0).abs() < 0.05 && old.shift() >= 0.5, "{}", old.shift());
+            }
+            assert!(pred < 0.5, "{k} {along:?} {thick}: predicted shift {pred}");
+            let sec = section(&text, &f);
+            let (wlo, whi) = bbox2(&sec);
+            let c = ((wlo[0] + whi[0]) / 2.0).round();
+            for shape in [Shape::Rect, Shape::Circle] {
+                let hole = f.fit(&outline(shape, [c - 48.0, 32.0], [c + 48.0, 128.0], 0).unwrap()).unwrap_or_else(|| panic!("{k} {shape:?}: does not fit"));
+                let edge = Edge::of(&[text.clone()], &f, &sec);
+                let pieces = cut_piece(&text, &f, &hole, &edge, &mut temp_ids()).unwrap().unwrap();
+                let got = back_shift(&pieces, &text, &f);
+                assert!((got - pred).abs() < 1e-6 && got < 0.5, "{k} {along:?} {thick} {shape:?}: shift at the back {got}, predicted {pred}");
+                let vol: f64 = pieces.iter().map(|p| crate::reshape::volume(p).unwrap()).sum();
+                let full = crate::reshape::volume(&text).unwrap();
+                assert!((vol - (full - area2(&hole) * f.through())).abs() < 0.05, "{k} {shape:?}: volume");
+                for p in &pieces {
+                    let (fs, planes) = faces(p).unwrap();
+                    assert_eq!(fs.len(), planes.iter().flatten().count(), "{k} {shape:?}: every side has a face");
+                }
+            }
+            println!("{k}: along {along:?} thick {thick}: d {:?}, shift {pred:.2e}", f.d);
         }
     }
 }

@@ -18,6 +18,29 @@ pub fn even_now(env: &EnvState, lit: &Lit) -> bool {
     lit.mode == Mode::Flat && lit.want.is_none_or(|m| m == Mode::Flat) && !env.night
 }
 
+/// The view switch on the top bar: even light and the map's own light, the same as the corner switch. A map
+/// without weather of its own has nothing to show as its night: its game look is the lamps and the sky.
+pub fn toggle(world: &mut World) {
+    let even = even_now(world.resource::<EnvState>(), world.resource::<Lit>());
+    let weather = world.get_resource::<Editor>().is_some_and(|e| crate::env::has_weather(e));
+    if even {
+        if weather {
+            let mut env = world.resource_mut::<EnvState>();
+            env.night = true;
+            env.sky = true;
+        } else {
+            world.resource_mut::<Lit>().want = Some(Mode::Fast);
+        }
+    } else {
+        let mut lit = world.resource_mut::<Lit>();
+        lit.want = (lit.mode != Mode::Flat).then_some(Mode::Flat);
+        world.resource_mut::<EnvState>().night = false;
+    }
+    let mut s = world.resource_mut::<Settings>();
+    s.daylight = !even;
+    s.daylight_hint_seen = true;
+}
+
 /// The map's own light leaves the scene dark: the sun or moon of light_environment is weak (night, dusk,
 /// a storm), or without it the fog is dark. The weather tiles score 397 for day and 211 for fog, 149 and
 /// below for night, dusk and storm.

@@ -174,8 +174,8 @@ pub const DEFS: &[Def] = &[
         what: "Сущности в карте, без prop_static (они в своём лумпе). На сервере всего 8192 сетевых сущности (MAX_EDICTS) — вместе с теми, что создаёт игра, так что запас нужен большой.",
         advice: "Убери лишние env_sprite, env_fire, звуки и свет без имени; одинаковые триггеры объедини.",
         est: Est::Delta(DocKey::Entities), attr: Attr::Classes },
-    Def { id: "entdata", title: "Текст сущностей", limit: Some(393_216), unit: Unit::Bytes, proof: Proof::Tools,
-        what: "Все ключи сущностей текстом (лумп 0). В Source SDK было 256 КБ, vbsp++ пишет до 384 КБ.",
+    Def { id: "entdata", title: "Текст сущностей", limit: None, unit: Unit::Bytes, proof: Proof::Tools,
+        what: "Все ключи сущностей текстом (лумп 0). Жёсткого предела нет: 384 КБ — число из старых Source, в bspfile.h Source SDK 2013 его уже нет, vbsp++ пишет больше (931 КБ на rooftops), а Garry's Mod играет карты из мастерской с 2 МБ (rp_southside). Больше 2 МБ не проверено — жёлтым.",
         advice: "Меньше сущностей и длинных значений (выходы, описания).",
         est: Est::Delta(DocKey::EntData), attr: Attr::Classes },
     Def { id: "static_props", title: "Статичные модели (prop_static)", limit: Some(16_384), unit: Unit::Count, proof: Proof::Engine,
@@ -665,12 +665,27 @@ pub enum Level {
     Over,
 }
 
+/// Where a limit without a known end stops being proven: past it the row is a caution, never red.
+pub fn proven_up_to(d: &Def) -> Option<u64> {
+    match d.id {
+        // the biggest entity lump seen loading in Garry's Mod: rp_southside from the workshop, 2033 KB
+        "entdata" => Some(2 << 20),
+        _ => None,
+    }
+}
+
 impl Level {
     fn of(v: f64, lim: Option<u64>) -> Level {
         match lim {
             Some(l) if v > l as f64 => Level::Over,
             Some(l) if v >= l as f64 * CLOSE => Level::Close,
             _ => Level::Ok,
+        }
+    }
+    fn of_def(v: f64, d: &Def) -> Level {
+        match (d.limit, proven_up_to(d)) {
+            (None, Some(p)) if v > p as f64 => Level::Close,
+            _ => Level::of(v, d.limit),
         }
     }
     fn code(self) -> &'static str {
@@ -735,7 +750,7 @@ pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&Doc
                 },
                 _ => None,
             };
-            let level = Level::of(l.unwrap_or(0.0), d.limit).max(Level::of(est.unwrap_or(0.0), d.limit));
+            let level = Level::of_def(l.unwrap_or(0.0), d).max(Level::of_def(est.unwrap_or(0.0), d));
             Row { def: d, last: l, est, level }
         })
         .collect()
@@ -1093,7 +1108,11 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
         ui.add(egui::ProgressBar::new(f.min(1.0)).fill(r.level.color()).desired_height(8.0));
     }
     ui.horizontal_wrapped(|ui| {
-        let lim = d.limit.map(|l| fmt_val(l as f64, d.unit)).unwrap_or_else(|| "без предела".into());
+        let lim = match (d.limit, proven_up_to(d)) {
+            (Some(l), _) => fmt_val(l as f64, d.unit),
+            (None, Some(p)) => format!("неизвестен, проверено до {}", fmt_val(p as f64, d.unit)),
+            (None, None) => "без предела".into(),
+        };
         match r.last {
             Some(v) => {
                 let pct = d.limit.map(|l| format!(" ({:.0}%)", v / l as f64 * 100.0)).unwrap_or_default();
@@ -1172,7 +1191,7 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
     let one = |r: &Row| {
         let (groups, caption) = groups_for(r.def, st.scan.as_ref(), st.last.as_deref());
         json!({
-            "id": r.def.id, "title": r.def.title, "limit": r.def.limit, "source": r.def.proof.code(),
+            "id": r.def.id, "title": r.def.title, "limit": r.def.limit, "proven_up_to": proven_up_to(r.def), "source": r.def.proof.code(),
             "last_build": r.last, "estimate": r.est, "estimate_kind": match r.def.est { Est::Delta(_) => "delta", Est::Scaled => "scaled", Est::Never => "none", Est::Now(_) => "now" },
             "percent": r.pct().map(|p| (p * 1000.0).round() / 10.0), "level": r.level.code(),
             "what": r.def.what, "advice": r.def.advice,

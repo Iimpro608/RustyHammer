@@ -12,9 +12,11 @@ mod foreign;
 mod card;
 mod extra;
 pub(crate) mod foliage;
-mod cutout;
+pub(crate) mod cutout;
 mod grips;
+mod guide;
 mod handles;
+mod lift;
 mod more;
 mod newmap;
 mod nogame;
@@ -28,6 +30,8 @@ mod files_win;
 mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
+mod things;
+pub(crate) mod mech;
 mod toolgroups;
 mod windows;
 
@@ -70,6 +74,8 @@ pub enum Tool {
     Rotate,
     Place(String),
     Light,
+    /// «Игровые»: a game thing of the kind chosen in its panel.
+    Thing,
     Scatter,
     Erase,
     Foliage,
@@ -92,10 +98,11 @@ impl Tool {
     fn hint(&self) -> (&'static str, &'static str) {
         match self {
             Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
-            Tool::Move => ("Переместить", "тяните стрелки; Shift — копия"),
+            Tool::Move => ("Переместить", "тяните стрелки; Alt при нажатии — копия"),
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
-            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Esc — хватит"),
-            Tool::Light => ("Свет", "щелчок ставит источник, Esc — хватит"),
+            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Alt + мышь вверх-вниз — высота, Esc — хватит"),
+            Tool::Light => ("Свет", "щелчок ставит источник, Alt + мышь вверх-вниз — выше или ниже, Esc — хватит"),
+            Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
             Tool::Foliage => ("Растения", "ведите по земле; Shift — стереть, Alt+щелчок — взять модель, колесо — размер"),
@@ -104,7 +111,7 @@ impl Tool {
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
-            Tool::Block => ("Блок", "тяните по земле — основание по сетке; форма и высота — в панели справа; Esc — хватит"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — над землёй; форма и высота — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
@@ -177,6 +184,8 @@ pub struct UiState {
     help: bool,
     confirm_exit: bool,
     pub lamp: crate::lamp::Lamp,
+    pub thing: things::ThingUi,
+    pub mech: mech::MechUi,
     num: NumEdit,
     drag: Option<bool>,
     hd: handles::Handles,
@@ -229,6 +238,8 @@ pub struct UiState {
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
     pub grips: grips::Grips,
+    /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
+    pub(crate) lift: lift::Lift,
     browser: browser::BrowserUi,
     card: card::CardUi,
     overlay: overlay::Overlay,
@@ -243,6 +254,8 @@ pub struct UiState {
     sel_radius: f32,
     rand_scale: [f32; 2],
     pub(crate) extra: extra::ExtraUi,
+    /// Esc was taken by the keys this frame.
+    esc_done: bool,
 }
 
 impl UiState {
@@ -284,6 +297,8 @@ impl UiState {
             help: false,
             confirm_exit: false,
             lamp: Default::default(),
+            thing: Default::default(),
+            mech: Default::default(),
             num: NumEdit::default(),
             drag: None,
             hd: handles::Handles::default(),
@@ -322,6 +337,7 @@ impl UiState {
             clip_line: None,
             cut: Default::default(),
             grips: Default::default(),
+            lift: Default::default(),
             browser: browser::BrowserUi::default(),
             card: card::CardUi::default(),
             overlay: overlay::Overlay::default(),
@@ -333,6 +349,7 @@ impl UiState {
             sel_radius: 512.0,
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
+            esc_done: false,
         }
     }
 }
@@ -354,7 +371,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -392,6 +409,10 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 Tool::Place(m)
             }
             ToolReq::PlaceLight => Tool::Light,
+            ToolReq::Thing(kind, sound) => {
+                things::take(&mut ui, kind.as_deref().unwrap_or(""), sound);
+                Tool::Thing
+            }
             ToolReq::Scatter => {
                 ui.tab = Tab::Browser;
                 ui.browser.source = browser::Source::Catalog;
@@ -610,7 +631,7 @@ pub(crate) fn cam_control(
     };
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if matches!(ui.tool, Tool::Place(_)) && !looking {
+        if (matches!(ui.tool, Tool::Place(_)) || (ui.tool == Tool::Thing && ui.thing.kind == "spawn")) && !looking {
             let step = view.place_turn_step();
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
         } else if ui.tool == Tool::Foliage && !looking {
@@ -694,6 +715,7 @@ fn hotkeys(
     mut world_ui: ResMut<crate::world::WorldUi>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
+    ui.esc_done = false;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
         return;
     }
@@ -703,12 +725,18 @@ fn hotkeys(
     let jp = |k| keys.just_pressed(k);
     let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty());
     if jp(KeyCode::Escape) {
+        ui.esc_done = true;
+        // the topmost thing goes first: a menu or the command search over the large catalogue closes alone
         if ui.extra.ctx.is_some() {
             ui.extra.ctx = None;
         } else if ui.popup_open {
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
             ui.extra.palette = None;
+        } else if ui.help {
+            ui.help = false;
+        } else if ui.browser.big {
+            ui.browser.big = false;
         } else if ui.more_open {
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
@@ -754,12 +782,21 @@ fn hotkeys(
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
-        } else if ui.help {
-            ui.help = false;
         } else if has_sel {
             actions.push(Action::Select { ids: None, add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: true });
         } else if ui.tg.open.is_some() {
             ui.tg.open = None;
+        }
+        return;
+    }
+    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it (a tile's
+    // tooltip counts as an open popup, so it is not let stop the few keys that work over it)
+    if ui.browser.big && ui.extra.ctx.is_none() {
+        // the keys that do not touch the map behind it still work
+        for code in keys.get_just_pressed() {
+            if let Some(c @ (Cmd::Palette | Cmd::Search | Cmd::Help | Cmd::Keys | Cmd::Save | Cmd::Settings)) = cmds::bound(&set, *code, ctrl, shift, alt) {
+                ui.extra.cmds.push(c);
+            }
         }
         return;
     }
@@ -786,7 +823,7 @@ fn hotkeys(
             actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None, even: false });
         }
     }
-    if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
+    if (matches!(ui.tool, Tool::Place(_)) || ui.tool == Tool::Thing) && !ctrl && !alt {
         let step = view.place_turn_step();
         if jp(KeyCode::KeyZ) {
             ui.place_yaw = (ui.place_yaw - step).rem_euclid(360.0);
@@ -897,9 +934,10 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
 /// An open popup or context menu also keeps the press off the world: that click only closes it.
 fn fresh_over_ui(world: &mut World) {
     let pos = world.resource::<crate::input::Pointer>().pos;
+    // the large catalogue covers the whole view: nothing under it reaches the world
     let (zoom, view, menu) = {
         let u = world.resource::<UiState>();
-        (u.zoom.max(0.1), u.view_rect, u.extra.ctx.is_some())
+        (u.zoom.max(0.1), u.view_rect, u.extra.ctx.is_some() || u.browser.big)
     };
     let mut q = world.query_filtered::<&mut bevy_egui::EguiContext, With<bevy_egui::PrimaryEguiContext>>();
     let Some(mut c) = q.iter_mut(world).next() else { return };
@@ -1273,7 +1311,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         let hit = match (ray, over_ui) {
             (Some((_, r)), false) => {
                 let with_ents = !tool.is_brush();
-                editor::cast(world, r.origin, *r.direction, &HashSet::new(), with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
+                // what is put down stands on models and blocks, not on the pick boxes of markers (a spawn's
+                // hull is 72 high and would hold a barrel in the air)
+                let skip: HashSet<u64> = if lift::Which::of(&tool).is_some() {
+                    world.resource::<Ents>().pick.iter().filter(|(_, p)| p.model.is_none()).map(|(id, _)| *id).collect()
+                } else {
+                    HashSet::new()
+                };
+                editor::cast(world, r.origin, *r.direction, &skip, with_ents).map(|h| (r.origin + *r.direction * h.t, h.normal))
             }
             _ => None,
         };
@@ -1297,12 +1342,29 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
+    let esc = keys.just_pressed(KeyCode::Escape);
+    if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
+        return;
+    }
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
         return;
     }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let map = world.resource::<crate::Loaded>().at;
+    world.resource_mut::<UiState>().lift.follow_map(map);
+    // a placing tool with Alt down keeps the ground point the ghost was over
+    let lifting = lift::Which::of(&tool);
+    let hit = match lifting {
+        Some(w) => lift::frame(world, w, hit, over_ui),
+        None => {
+            lift::idle(&mut world.resource_mut::<UiState>());
+            hit
+        }
+    };
+    let lift_by = lifting.map_or(0.0, |w| world.resource::<UiState>().lift.by(w));
+    let lift_shown = lift_by != 0.0 || world.resource::<UiState>().lift.holding();
 
     match &tool {
         Tool::Place(_) | Tool::Light => {
@@ -1330,6 +1392,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         o += h.by;
                     }
                     crate::kit::set_last(kit);
+                    if lift_shown {
+                        let ground = Vec3::new(o.x, p.y, o.z);
+                        world.resource_mut::<UiState>().lift.line = Some((ground, ground + Vec3::Y * lift_by));
+                    }
+                    o.y += lift_by;
                     ghost_origin = Some(o);
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -1339,7 +1406,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
                 let at = if n.y.abs() < 0.7 { hp } else { p };
                 let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
-                ghost_origin = Some(world.resource::<UiState>().lamp.fit(at, n, up));
+                let o = world.resource::<UiState>().lamp.fit(at, n, up);
+                if lift_shown {
+                    world.resource_mut::<UiState>().lift.line = Some((o, o + Vec3::Y * lift_by));
+                }
+                ghost_origin = Some(o + Vec3::Y * lift_by);
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1394,6 +1465,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.resource_mut::<Actions>().push(a);
                 }
             }
+        }
+        Tool::Thing => {
+            let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            let yaw = world.resource::<UiState>().place_yaw;
+            things::viewport(world, if over_ui { None } else { hit }, clicked, yaw);
         }
         Tool::Scatter | Tool::Erase => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -1491,10 +1567,28 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let t = (a.y - r.origin.y) / d;
                 (d.abs() > 1e-3 && t > 0.0 && t < 60000.0).then(|| r.origin + *r.direction * t)
             });
-            let shaped = match (start, far.or(hit.map(|h| h.0))) {
+            let mut shaped = match (start, far.or(hit.map(|h| h.0))) {
                 (Some(a), Some(b)) => block_box(world, a, b, grid, height),
                 _ => None,
             };
+            // Alt down: the base stays as it was, only its height over the ground changes
+            if let Some(h) = world.resource_mut::<UiState>().lift.hold.as_mut() {
+                match h.block {
+                    Some((lo, hi, stuck)) if start.is_some() => shaped = Some(((lo, hi), stuck)),
+                    _ => h.block = shaped.map(|((lo, hi), s)| (lo, hi, s)),
+                }
+            }
+            if lift_shown {
+                let ground = match (shaped, hit) {
+                    (Some(((lo, hi), _)), _) => Some(Vec3::from_array(crate::scene::to_bevy([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]]))),
+                    (None, Some((p, _))) if start.is_none() => Some(p),
+                    _ => None,
+                };
+                world.resource_mut::<UiState>().lift.line = ground.map(|g| (g, g + Vec3::Y * lift_by));
+            }
+            // whole units, as every block plane is
+            let lift_z = lift_by.round() as f64;
+            let shaped = shaped.map(|((lo, hi), s)| (([lo[0], lo[1], lo[2] + lift_z], [hi[0], hi[1], hi[2] + lift_z]), s));
             {
                 let end = far.or(hit.map(|h| h.0));
                 let mut u = world.resource_mut::<UiState>();
@@ -1519,6 +1613,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
                     return;
                 };
+                if world.resource::<UiState>().mech.zone {
+                    world.resource_mut::<Actions>().push(Action::Mech(crate::mech::MechReq::Zone { lo, hi, once: false }));
+                    return;
+                }
                 world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), material: Some(material), ..Default::default() }));
             }
         }
@@ -1818,8 +1916,9 @@ fn raised_support(world: &World, at: Vec3, s0: f32, lift: f32, h: f32, skip: &Ha
 
 /// Moved things land on the surface under their new place, and a thing that was raised keeps its height
 /// above that surface; turning and sizing are left as they are.
-fn surface_snap(world: &mut World, items: &mut [TfItem]) {
+fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
     let skip: HashSet<u64> = items.iter().map(|i| i.id).collect();
+    let mut fell = 0.0f32;
     for it in items.iter_mut() {
         let Some(o) = it.origin else { continue };
         let Some(p) = world.resource::<Ents>().pick.get(&it.id).cloned() else { continue };
@@ -1840,10 +1939,20 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) {
         if let Some(ground) = found {
             let s = it.scale.unwrap_or_else(|| world.resource::<editor::Editor>().doc.get(it.id).map(editor::ent_scale).unwrap_or(1.0));
             let y = ground + lift - p.local_min.y * s;
+            fell = fell.max(b.y - y);
             it.origin = Some(to_source(Vec3::new(b.x, y, b.z)));
         }
     }
+    // carried past an edge (a roof, a ledge) the thing lands on what is under it, as everywhere in the editor; the
+    // drag showed it up at the old height, so a fall that big is said, not left to be found later
+    (fell > BIG_FALL).then(|| {
+        let m = format!("{:.1}", fell / crate::tools::UNITS_PER_M).replace('.', ",");
+        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — Ctrl+Z")
+    })
 }
+
+/// A drop onto the surface below past this many units is told: more than a step or a kerb.
+const BIG_FALL: f32 = 96.0;
 
 /// Entity icons behind walls are drawn faint; a slice of them is tested against the brushes each frame.
 fn icon_occlusion(world: &mut World) {
@@ -1916,7 +2025,7 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>) {
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>, view: Option<Res<ViewState>>) {
     // heights of the selected brushes, for the cut sheet
     let brush_box = match (bsel, bview) {
         (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
@@ -1989,10 +2098,53 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    // spawns always show the player's box: whether one fits is the first thing to see
+    let spawn_c = Color::srgb(0.35, 0.9, 0.45);
+    for id in ents.markers.iter().take(4000) {
+        if view.as_ref().is_some_and(|v| v.hidden.contains(id) || v.culled.contains(id)) {
+            continue;
+        }
+        let Some(p) = ents.pick.get(id) else { continue };
+        if p.local_max.y != crate::things::HULL_HEIGHT {
+            continue;
+        }
+        let o = p.world_from_local.w_axis.truncate();
+        things::draw_spawn(&mut gizmos, o, p.world_from_local.transform_vector3(Vec3::X), if sel.ids.contains(id) { Color::srgb(1.0, 0.82, 0.2) } else { spawn_c });
+    }
+    if let Some(ed) = &ed {
+        for id in sel.ids.iter().take(50) {
+            let (Some(e), Some(p)) = (ed.doc.get(*id), ents.pick.get(id)) else { continue };
+            if p.model.is_none() {
+                things::draw_shape(&mut gizmos, e, p.world_from_local.w_axis.truncate(), p.world_from_local.transform_vector3(Vec3::X).normalize_or(Vec3::X));
+            }
+        }
+    }
     for f in &figs.0 {
         tools::draw_figure(&mut gizmos, *f);
     }
     let Some(ui) = ui else { return };
+    if ui.tool == Tool::Thing {
+        if let Some((o, a, n)) = ui.thing.ghost {
+            let k = ui.thing.kind();
+            let c = Color::srgb(1.0, 0.82, 0.2);
+            match k.key {
+                "spawn" => things::draw_spawn(&mut gizmos, o, scene::view_dir(0.0, a[1]), c),
+                "sound" => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
+                    gizmos.sphere(Isometry3d::from_translation(o), 1250.0, Color::srgba(0.51, 0.72, 1.0, 0.5));
+                }
+                _ => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 6.0, c);
+                    if matches!(k.mount, crate::things::Mount::Surface(_)) {
+                        gizmos.arrow(o, o + n * 32.0, c);
+                    }
+                    let e = crate::things::new_thing(k, to_source(o), a, None);
+                    things::draw_shape(&mut gizmos, &e, o, scene::view_dir(-a[0], a[1]));
+                }
+            }
+        }
+    }
+    lift::gizmos(&ui.lift, &mut gizmos);
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
             let lc = ui.lamp.color();
@@ -2149,6 +2301,7 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
+    (lit, tview, ggrid): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -2194,6 +2347,7 @@ fn ui_system(
     let dirty = ed.as_ref().map(|e| e.needs_save()).unwrap_or(false);
     let unrecorded = ed.as_ref().is_some_and(|e| e.unrecorded.is_some());
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
+    let terrain_on = tview.as_ref().is_some_and(|t| t.on);
 
     // the tour opens by itself once, when the map is up
     if ready && !u.extra.tour_checked {
@@ -2206,13 +2360,13 @@ fn ui_system(
 
     let brush_hidden = brush_view.as_ref().map(|b| b.hidden).unwrap_or(0);
     let brush_count = brush_view.map(|b| b.count).unwrap_or(0);
-    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) {
+    if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) {
         u.tab = Tab::Props;
     }
     u.extra.brush_seen = brush_count;
     let sel_vec: Vec<u64> = sel.ids.iter().copied().collect();
     // leaving the placing tools shows the card of what was just put down
-    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage);
+    let placing = matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage);
     if u.was_placing && !placing && !sel_vec.is_empty() && !u.browser.replace_for {
         u.tab = Tab::Props;
     }
@@ -2221,7 +2375,7 @@ fn ui_system(
         let browsing_map = u.tab == Tab::Browser && u.browser.source == browser::Source::Map;
         // zones picked in the «Мир» tab are edited right there
         let zones = u.tab == Tab::World && world_ui.zones_on;
-        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
+        if !sel_vec.is_empty() && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) && !browsing_map && !zones && !u.browser.replace_for {
             u.tab = Tab::Props;
         }
         // a selection made elsewhere closes the pick list
@@ -2251,29 +2405,16 @@ fn ui_system(
             let name = ed.as_ref().map(|e| e.doc.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).unwrap_or_default();
             let logo = ui.add(egui::Image::new((start::emblem(ui.ctx(), true, 22.0), egui::vec2(22.0, 22.0)))).on_hover_text(crate::app::NAME);
             theme::mark(ui.ctx(), "top:emblem", logo.rect);
-            let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
-            let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
-            // a narrow bar (large interface) keeps the note in the name's tooltip; the dot still shows unsaved work
-            let narrow = ui.ctx().content_rect().width() < 1100.0;
-            let nl = ui.label(egui::RichText::new(name).strong());
-            if narrow {
-                nl.on_hover_text(&note);
-            } else {
-                let (nr, _) = ui.allocate_exact_size(egui::vec2(150.0, 20.0), egui::Sense::hover());
-                ui.painter().text(nr.left_center(), egui::Align2::LEFT_CENTER, note, egui::FontId::proportional(12.0), theme::TEXT_FAINT);
-            }
-            ui.add_space(4.0);
-            let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
-            let sw = ui.scope(|ui| theme::segmented(ui, &u.icons, &modes, if simple { 0 } else { 1 }));
-            theme::mark(ui.ctx(), "mode", sw.response.rect);
-            if let Some(k) = sw.inner {
-                settings.simple = k == 0;
-            }
-            ui.add_space(10.0);
+            ui.add_space(2.0);
             // switches inside these menus are flipped several at a time: only a click outside or Esc closes them
             let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
+            // a menu bar takes all the width it is given: it gets what its menus took when last shown in this
+            // layout («Простой» has other menus than «Полный», so each keeps its own)
+            let menus_id = egui::Id::new(("top_menus_w", simple));
+            let other_w = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(("top_menus_w", !simple))));
+            let menus_w = ui.ctx().data(|d| d.get_temp::<f32>(menus_id)).unwrap_or(260.0);
+            let menus_x = ui.cursor().min.x;
+            let menus = ui.allocate_ui_with_layout(egui::vec2(menus_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
             start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
                 for (key, _, _) in &places.0 {
@@ -2359,15 +2500,27 @@ fn ui_system(
                         u.toast = Some(("Небо карты включается — несколько секунд вид может идти рывками".into(), std::time::Instant::now()));
                     }
                 }
+                theme::section(ui, "На виде");
+                // the same states as the switches on the top bar; marks carry the state for the checks
+                let menu_flag = |ui: &mut egui::Ui, on: bool, text: &str, code: &str, cmd: Cmd, cmds_out: &mut Vec<Cmd>| {
+                    let mut v = on;
+                    let r = ui.checkbox(&mut v, text);
+                    theme::mark(ui.ctx(), format!("view:{code}:{}", if on { "on" } else { "off" }), r.rect);
+                    if r.changed() {
+                        cmds_out.push(cmd);
+                    }
+                };
+                let even = crate::daylight::even_now(&env, &lit);
+                menu_flag(ui, settings.ground_grid, "Сетка на земле", "grid", Cmd::GroundGrid, &mut u.extra.cmds);
+                menu_flag(ui, view.snap, "Привязка к сетке", "snap", Cmd::Snap, &mut u.extra.cmds);
+                menu_flag(ui, even, "Править при свете", "even", Cmd::Daylight, &mut u.extra.cmds);
+                menu_flag(ui, terrain_on, "Участки рельефа", "terrain", Cmd::TerrainView, &mut u.extra.cmds);
+                menu_flag(ui, settings.markers, "Значки сущностей", "markers", Cmd::Markers, &mut u.extra.cmds);
+                menu_flag(ui, u.extra.ortho.get(ortho::Axis::Top).on, "2D-вид сверху", "top", Cmd::ViewTop, &mut u.extra.cmds);
                 theme::section(ui, "Значки");
-                ui.checkbox(&mut settings.markers, "Значки сущностей");
                 ui.checkbox(&mut settings.legend, "Легенда значков");
                 ui.add(egui::Slider::new(&mut settings.marker_size, 0.5..=2.5).text("размер").custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
                 theme::section(ui, "Привязка");
-                let mut snap = view.snap;
-                if ui.checkbox(&mut snap, "К сетке").changed() {
-                    actions.push(Action::View { foliage: None, foliage_distance: None, snap: Some(snap), grid: None, angle_snap: None });
-                }
                 ui.horizontal(|ui| {
                     ui.label(kb("шаг"));
                     for g in [1.0, 4.0, 8.0, 16.0, 32.0, 64.0] {
@@ -2405,9 +2558,58 @@ fn ui_system(
             });
             theme::mark(ui.ctx(), "menu:2D", m.response.rect);
             }
-            });
+            ui.cursor().min.x
+            }));
+            let took = (menus.inner.inner - menus_x).ceil();
+            if (took - menus_w).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(menus_id, took));
+                ui.ctx().request_repaint();
+            }
+            theme::mark(ui.ctx(), "top:menus", menus.response.rect);
+            ui.add_space(10.0);
+            let modes = [(Icon::Select, "Простой", "Самое нужное: двигать, повернуть, поставить, удалить"), (Icon::More, "Полный", "Все инструменты и панели")];
+            // what fits decides what is shown: the row of window icons folds into «Ещё», then the view
+            // switches into one menu; the saved note keeps to its dot's tooltip when there is no room for it
+            let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
+            let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), theme::TEXT_FAINT).size().x;
+            let mode_w = theme::segmented_width(ui, &modes);
+            let step_text = crate::names::num(view.grid as f64, if view.grid < 1.0 { 2 } else { 0 });
+            let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
+            const B: f32 = 28.0;
+            let gap = 2.0;
+            let help_w = 2.0 * (B + gap);
+            let row_w = 7.0 * (B + gap) + 6.0;
+            let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
+            let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
+            let fold_w = B + gap + 12.0;
+            // the right side is laid out for the wider of the two menu rows, so switching the layout does not
+            // fold or unfold it
+            let reserve = other_w.map_or(0.0, |w| (w - menus_w).max(0.0));
+            let base = ui.available_width() - reserve - mode_w - 10.0 - 14.0 - help_w - 8.0;
+            let icons_row = !simple && base >= toggles_w + row_w;
+            let windows_w = if simple { 0.0 } else if icons_row { row_w } else { more_w };
+            let fold = base < toggles_w + windows_w;
+            let used = windows_w + if fold { fold_w } else { toggles_w };
+            let show_note = base - used >= note_w + 10.0;
+            let sw = ui.scope(|ui| theme::segmented(ui, &u.icons, &modes, if simple { 0 } else { 1 }));
+            theme::mark(ui.ctx(), "mode", sw.response.rect);
+            if let Some(k) = sw.inner {
+                settings.simple = k == 0;
+            }
+            ui.add_space(8.0);
+            // unsaved work: the dot lights up; the file name is in the window title and here in the tooltip
+            let saved_tip = format!("{name}\n{note}");
+            let (dr, dresp) = ui.allocate_exact_size(egui::vec2(12.0, 20.0), egui::Sense::hover());
+            ui.painter().circle_filled(dr.center(), 4.0, if dirty { theme::ACCENT } else { theme::TEXT_FAINT });
+            let mut saved_r = dr;
+            dresp.on_hover_text(&saved_tip);
+            if show_note {
+                let nl = ui.add(egui::Label::new(egui::RichText::new(&note).size(12.0).color(theme::TEXT_FAINT)).selectable(false)).on_hover_text(&saved_tip);
+                saved_r = saved_r.union(nl.rect);
+            }
+            theme::mark(ui.ctx(), "top:saved", saved_r);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = gap;
                 let set = &u.icons;
                 let s = &*settings;
                 let mut c = None;
@@ -2422,13 +2624,8 @@ fn ui_system(
                     c = Some(Cmd::Settings);
                 }
                 if simple {
-                    if let Some(c) = c {
-                        u.extra.cmds.push(c);
-                    }
-                    return;
-                }
-                // not enough room for the row of icons: the same commands with their names under «Ещё»
-                if ui.available_width() < 7.0 * 30.0 + 12.0 {
+                } else if !icons_row {
+                    // not enough room for the row of icons: the same commands with their names under «Ещё»
                     let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind)).count();
                     let m = ui.menu_button("Ещё", |ui| {
                         ui.set_min_width(220.0);
@@ -2446,44 +2643,104 @@ fn ui_system(
                         }
                     });
                     theme::mark(ui.ctx(), "top:more", m.response.rect);
-                    if let Some(c) = c {
-                        u.extra.cmds.push(c);
+                } else {
+                    if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
+                        c = Some(Cmd::Legend);
                     }
-                    return;
+                    let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
+                    let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
+                    theme::mark(ui.ctx(), "tool:night", r.rect);
+                    if r.clicked() {
+                        c = Some(Cmd::Night);
+                    }
+                    if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
+                        mm.show = !mm.show;
+                    }
+                    ui.add_space(6.0);
+                    if theme::icon_button(ui, set, Icon::Stats, &cmds::tip(Cmd::Stats, s), u.extra.stats_open, ready).clicked() {
+                        c = Some(Cmd::Stats);
+                    }
+                    if theme::icon_button(ui, set, Icon::History, &cmds::tip(Cmd::History, s), u.extra.history_open, ready).clicked() {
+                        c = Some(Cmd::History);
+                    }
+                    let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
+                    let r = theme::icon_button(ui, set, Icon::Problems, &format!("{} — найдено {np}", cmds::tip(Cmd::Problems, s)), u.extra.problems_open, ready);
+                    if np > 0 {
+                        let at = r.rect.right_top() + egui::vec2(-4.0, 5.0);
+                        let txt = if np > 99 { "99+".to_string() } else { np.to_string() };
+                        let w = 8.0 + 5.5 * txt.len() as f32;
+                        ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(w, 12.0)), 6, theme::WARN);
+                        ui.painter().text(at, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(9.0), egui::Color32::BLACK);
+                    }
+                    if r.clicked() {
+                        c = Some(Cmd::Problems);
+                    }
+                    if theme::icon_button(ui, set, Icon::Palette, &cmds::tip(Cmd::Palette, s), u.extra.palette.is_some(), true).clicked() {
+                        c = Some(Cmd::Palette);
+                    }
                 }
-                if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
-                    c = Some(Cmd::Legend);
-                }
-                let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
-                let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
-                theme::mark(ui.ctx(), "tool:night", r.rect);
-                if r.clicked() {
-                    c = Some(Cmd::Night);
-                }
-                if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
-                    mm.show = !mm.show;
-                }
-                ui.add_space(6.0);
-                if theme::icon_button(ui, set, Icon::Stats, &cmds::tip(Cmd::Stats, s), u.extra.stats_open, ready).clicked() {
-                    c = Some(Cmd::Stats);
-                }
-                if theme::icon_button(ui, set, Icon::History, &cmds::tip(Cmd::History, s), u.extra.history_open, ready).clicked() {
-                    c = Some(Cmd::History);
-                }
-                let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
-                let r = theme::icon_button(ui, set, Icon::Problems, &format!("{} — найдено {np}", cmds::tip(Cmd::Problems, s)), u.extra.problems_open, ready);
-                if np > 0 {
-                    let at = r.rect.right_top() + egui::vec2(-4.0, 5.0);
-                    let txt = if np > 99 { "99+".to_string() } else { np.to_string() };
-                    let w = 8.0 + 5.5 * txt.len() as f32;
-                    ui.painter().rect_filled(egui::Rect::from_center_size(at, egui::vec2(w, 12.0)), 6, theme::WARN);
-                    ui.painter().text(at, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(9.0), egui::Color32::BLACK);
-                }
-                if r.clicked() {
-                    c = Some(Cmd::Problems);
-                }
-                if theme::icon_button(ui, set, Icon::Palette, &cmds::tip(Cmd::Palette, s), u.extra.palette.is_some(), true).clicked() {
-                    c = Some(Cmd::Palette);
+                // the view switches, in sight: what is drawn over the map and how it is lit
+                ui.add_space(12.0);
+                let even = crate::daylight::even_now(&env, &lit);
+                let top2d = u.extra.ortho.get(ortho::Axis::Top).on;
+                let snap_tip = format!(
+                    "Привязка к сетке: {} — шаг {} ед. ({}). [ и ] — мельче и крупнее; Ctrl при перетаскивании — без привязки",
+                    if view.snap { "включена" } else { "выключена" },
+                    step_text,
+                    crate::names::num(view.grid as f64 / tools::UNITS_PER_M as f64, 2) + " м"
+                );
+                let flags: [(&str, Icon, bool, String, Cmd); 6] = [
+                    ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),
+                    ("markers", Icon::ViewMarkers, s.markers, "Значки сущностей над видом: свет, звук, точки появления".into(), Cmd::Markers),
+                    ("terrain", Icon::ViewTerrain, terrain_on, "Участки рельефа: границы кусков земли".into(), Cmd::TerrainView),
+                    ("even", Icon::GroupLight, even, if even { "Править при свете: карта освещена ровно, всё видно. Щелчок — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Щелчок — править при ровном свете, всё видно".into() }, Cmd::Daylight),
+                    ("snap", Icon::Snap, view.snap, snap_tip, Cmd::Snap),
+                    ("grid", Icon::ViewGrid, s.ground_grid, "Сетка на земле: линии через равные метры и край карты с её размером".into(), Cmd::GroundGrid),
+                ];
+                u.extra.viewbar = serde_json::json!({
+                    "folded": fold,
+                    "icons_row": icons_row,
+                    "note": show_note,
+                    "grid": s.ground_grid, "snap": view.snap, "step": view.grid, "angle": view.angle_snap, "even": even, "terrain": terrain_on, "markers": s.markers, "top": top2d,
+                });
+                if fold {
+                    let m = ui.menu_button(egui::RichText::new("Вид ▾"), |ui| {
+                        ui.set_min_width(220.0);
+                        for (code, _, on, tip, cmd) in &flags {
+                            let mut v = *on;
+                            let r = ui.checkbox(&mut v, cmds::def(*cmd).label).on_hover_text(tip);
+                            theme::mark(ui.ctx(), format!("vt:{code}"), r.rect);
+                            if r.changed() {
+                                c = Some(*cmd);
+                            }
+                        }
+                    });
+                    theme::mark(ui.ctx(), "vt:menu", m.response.rect);
+                } else {
+                    for (code, icon, on, tip, cmd) in &flags {
+                        let ok = ready || *cmd == Cmd::Markers;
+                        if *code == "snap" {
+                            // the step beside the switch: a click picks another
+                            let m = ui.menu_button(egui::RichText::new(&step_text).size(12.0), |ui| {
+                                ui.label(theme::dim("Шаг привязки, ед."));
+                                ui.horizontal(|ui| {
+                                    for g in [1.0, 4.0, 8.0, 16.0, 32.0, 64.0] {
+                                        if ui.selectable_label(view.grid == g, format!("{g}")).clicked() {
+                                            actions.push(Action::View { foliage: None, foliage_distance: None, snap: None, grid: Some(g), angle_snap: None });
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            });
+                            let m = m.response.on_hover_text("Шаг привязки к сетке");
+                            theme::mark(ui.ctx(), "vt:step", m.rect);
+                        }
+                        let r = theme::icon_button(ui, set, *icon, tip, *on, ok);
+                        theme::mark(ui.ctx(), format!("vt:{code}"), r.rect);
+                        if r.clicked() {
+                            c = Some(*cmd);
+                        }
+                    }
                 }
                 if let Some(c) = c {
                     u.extra.cmds.push(c);
@@ -2699,6 +2956,14 @@ fn ui_system(
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
         tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
+        if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
+            let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+            let playing = sounds.playing.as_ref().map(|p| p.0.clone());
+            let h = (ui.available_height() * 0.62).max(220.0);
+            let out = egui::ScrollArea::vertical().id_salt("thing_panel").max_height(h).show(ui, |ui| frame.show(ui, |ui| things::tool_panel(ui, u, &mut actions, &lib.vfs, playing.as_deref())));
+            theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
+        }
+        things::cursor_hint(ui.ctx(), u);
         if let (Tool::Block, Some(lib)) = (&u.tool, lib.as_deref()) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
         }
@@ -2764,8 +3029,22 @@ fn ui_system(
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
 
+    // the large catalogue covers the view while the catalogue is the panel in front
+    if u.browser.big && !(ready && u.tab == Tab::Browser && u.browser.source == browser::Source::Catalog && !matches!(u.tool, Tool::Build | Tool::Faces)) {
+        u.browser.big = false;
+    }
+    if u.browser.big {
+        // Esc typed in its search field; one taken by the keys above or by the command search over it is not its
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !u.esc_done && u.extra.palette.is_none() && u.extra.ctx.is_none() {
+            u.browser.big = false;
+        } else {
+            browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect);
+        }
+    }
+    let big = u.browser.big;
+
     // markers, sprites and the ruler's label over the 3D view
-    if let (Ok((cam, gt)), Some(ed)) = (cam_q.single(), ed.as_ref()) {
+    if let (Ok((cam, gt)), Some(ed), false) = (cam_q.single(), ed.as_ref(), big) {
         overlay::draw_markers(&ctx, u, view_rect, cam, gt, ed, &ents, &view, &sel, &settings, lib.as_deref());
         hidden_ui::ghosts(&ctx, u, view_rect, cam, gt, &ents, &view, hide_steps);
         foreign::outlines(&ctx, u, view_rect, cam, gt, &view);
@@ -2804,6 +3083,8 @@ fn ui_system(
                 theme::mark(&ctx, "block:size", rr);
             }
         }
+        u.lift.follow_map(loaded.at);
+        lift::overlay(&ctx, u, view_rect, settings.hints);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
             if view_rect.contains(cp) {
@@ -3109,11 +3390,6 @@ fn ui_system(
     if settings.legend && !u.help && windows::legend(&ctx, &u.icons, ed.as_deref(), &ents, view_rect) {
         settings.legend = false;
     }
-    if u.help {
-        if windows::help(&ctx, u, ed.as_deref(), &ents, &settings) {
-            u.help = false;
-        }
-    }
     if let (Some(ed), true) = (ed.as_deref(), ready) {
         let cam_info = cam_q.single().ok().map(|(_, gt)| ortho::CamInfo { pos: to_source(gt.translation()), dir: gt.forward().as_vec3() });
         let mut cx = extra::Cx {
@@ -3266,12 +3542,22 @@ fn ui_system(
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
+        actions.ui_report["lift"] = u.lift.json(&u.tool);
+        actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
+        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
+        actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
+        // the numbers the «Свойства» card shows for the thing it is open on
+        actions.ui_report["card_num"] = serde_json::json!({"id": u.num.id, "origin": u.num.origin, "angles": u.num.angles});
+        actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});
+        actions.ui_report["viewbar"] = std::mem::take(&mut u.extra.viewbar);
+        actions.ui_report["build_kind"] = serde_json::json!(build_ui.kind.code());
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());
-    u.over_ui = ctx.egui_is_using_pointer()
+    u.over_ui = u.browser.big
+        || ctx.egui_is_using_pointer()
         || pos
             .map(|p| {
                 !view_rect.contains(p)
@@ -3407,9 +3693,12 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Cutout => {
             frame.show(ui, |ui| cutout::options(ui, u, actions));
         }
+        Tool::Thing => {}
         Tool::Block => {
             frame.show(ui, |ui| {
-                theme::section(ui, "Новый блок");
+                theme::section(ui, if u.mech.zone { "Новая зона" } else { "Новый блок" });
+                let r = ui.checkbox(&mut u.mech.zone, "Зона: невидимая, срабатывает, когда в неё входят");
+                theme::mark(ui.ctx(), "block:zone", r.rect);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     for (code, label) in crate::reshape::SHAPES {

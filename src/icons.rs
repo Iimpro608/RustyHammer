@@ -106,6 +106,10 @@ icon_table! {
     EntFog "ent_env_fog_controller" 26 "Туман";
     EntSkyCamera "ent_sky_camera" 26 "Камера 3D-неба";
     EntParticles "ent_particles" 26 "Частицы, дым, пар";
+    EntSmoke "ent_env_smokestack" 26 "Дым";
+    EntSteam "ent_env_steam" 26 "Пар";
+    EntSpark "ent_env_spark" 26 "Искры";
+    EntCubemap "ent_env_cubemap" 26 "Точка отражений";
     EntGeneric "ent_generic" 26 "Прочая сущность";
     // catalogue tags: kind
     KindTree "kind_tree" 14 "Деревья";
@@ -176,6 +180,9 @@ icon_table! {
     GridSmaller "ui_grid_smaller" 14 "Сетка мельче";
     GridBigger "ui_grid_bigger" 14 "Сетка крупнее";
     Snap "ui_snap" 14 "Привязка к сетке";
+    ViewGrid "view_grid" 18 "Сетка на земле: размер карты в метрах";
+    ViewMarkers "view_markers" 18 "Значки сущностей над видом";
+    CatalogBig "view_catalog_big" 18 "Каталог крупно, на месте 3D-вида";
     Kit "ui_kit" 14 "Мой набор моделей";
     // problem markers over the 3D view and in the list
     WarnFloating "warn_floating" 16 "Висит над землёй";
@@ -482,6 +489,33 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             for (x, y, r) in [(-0.4, 0.4, 0.3), (0.3, 0.2, 0.25), (-0.1, -0.3, 0.22), (0.45, -0.5, 0.15), (-0.55, -0.6, 0.1)] {
                 p.circle_stroke(pt(x, y), u * r, s);
             }
+        }
+        Icon::EntSmoke => {
+            for (x, y, r) in [(0.0, 0.55, 0.28), (0.15, 0.0, 0.24), (-0.1, -0.45, 0.2), (0.2, -0.8, 0.12)] {
+                p.circle_stroke(pt(x, y), u * r, s);
+            }
+            p.line_segment([pt(-0.5, 0.9), pt(0.5, 0.9)], s);
+        }
+        Icon::EntSteam => {
+            p.line_segment([pt(-0.8, 0.8), pt(-0.8, -0.1)], s);
+            for y in [-0.6f32, 0.0, 0.6] {
+                let pts: Vec<egui::Pos2> = (0..=10).map(|k| {
+                    let x = -0.6 + 1.5 * k as f32 / 10.0;
+                    pt(x, y * 0.6 - 0.1 + 0.1 * (x * 7.0).sin())
+                }).collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
+        Icon::EntSpark => {
+            p.add(egui::Shape::line(vec![pt(-0.1, -0.9), pt(-0.35, 0.0), pt(0.1, 0.0), pt(-0.15, 0.9)], s));
+            for (a, b) in [((0.35, -0.5), (0.8, -0.75)), ((0.4, 0.0), (0.9, 0.0)), ((0.35, 0.5), (0.8, 0.75))] {
+                p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], s);
+            }
+        }
+        Icon::EntCubemap => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.add(egui::Shape::line(arc(0.0, 0.0, 0.8, 0.15, PI - 0.15).into_iter().map(|q| egui::pos2(q.x, ctr.y + (q.y - ctr.y) * 0.35)).collect(), s));
+            p.circle_filled(pt(-0.3, -0.35), u * 0.14, c);
         }
         Icon::EntGeneric => {
             p.add(egui::Shape::closed_line(vec![pt(0.0, -0.8), pt(0.8, 0.0), pt(0.0, 0.8), pt(-0.8, 0.0)], s));
@@ -814,6 +848,34 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             rect((-0.85, -0.85), (0.85, 0.85));
             if icon == Icon::Snap {
                 p.circle_filled(pt(0.0, 0.0), u * 0.22, c);
+            }
+        }
+        Icon::ViewGrid => {
+            // a ground plane in perspective with lines across it
+            let q = |x: f32, y: f32| pt(x * (0.55 + 0.45 * (y + 0.8) / 1.6), y);
+            p.add(egui::Shape::closed_line(vec![q(-1.0, -0.8), q(1.0, -0.8), q(1.0, 0.8), q(-1.0, 0.8)], s));
+            for k in [-0.5f32, 0.0, 0.5] {
+                p.line_segment([q(k, -0.8), q(k, 0.8)], egui::Stroke::new(1.0, c));
+            }
+            for y in [-0.3f32, 0.25] {
+                p.line_segment([q(-1.0, y), q(1.0, y)], egui::Stroke::new(1.0, c));
+            }
+        }
+        Icon::ViewMarkers => {
+            // a light marker pinned over the ground
+            p.circle_stroke(pt(0.0, -0.3), u * 0.5, s);
+            p.circle_filled(pt(0.0, -0.3), u * 0.16, c);
+            p.line_segment([pt(0.0, 0.2), pt(0.0, 0.85)], s);
+            p.line_segment([pt(-0.5, 0.85), pt(0.5, 0.85)], s);
+        }
+        Icon::CatalogBig => {
+            // corners of a whole screen around four small tiles
+            for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                p.line_segment([pt(x, y), pt(x * 0.45, y)], s);
+                p.line_segment([pt(x, y), pt(x, y * 0.45)], s);
+            }
+            for (x, y) in [(-0.5, -0.5), (0.08, -0.5), (-0.5, 0.08), (0.08, 0.08)] {
+                rect((x, y), (x + 0.42, y + 0.42));
             }
         }
         Icon::Kit => {

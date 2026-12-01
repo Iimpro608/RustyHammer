@@ -1213,12 +1213,12 @@ fn part_json(f: &Found) -> Value {
 fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
-            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
+            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch, "leaf": o.leaf, "flip": o.flip})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
+        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill, "stop": r.stop,
             "brushes": f.solids.len(), "group": f.built.group}),
     }
 }
@@ -1501,6 +1501,19 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     Err(err)
                 }
             }
+        }
+        "rebuild_preview" => {
+            // the brushes the next build edit would write for every part, from the recipes as they stand, as
+            // three plane points per side; nothing is changed
+            let parts = world.resource::<BuiltCache>().parts.clone();
+            let ents: Vec<u64> = parts.iter().map(|f| f.ent).collect();
+            let p = plan(&parts, &ents, parts.iter().map(|f| f.built.clone()).collect())?;
+            let out: Vec<Value> = parts
+                .iter()
+                .zip(&p.add)
+                .map(|(f, (_, brushes))| json!({"ent": f.ent, "brushes": brushes.iter().map(|b| b.iter().map(|s| s.pts).collect::<Vec<_>>()).collect::<Vec<_>>()}))
+                .collect();
+            Ok(json!({"parts": out}))
         }
         "screen" => {
             // window positions (logical pixels) of Source points, for the checks to aim the mouse
@@ -1841,7 +1854,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 "opening" => {
                     let id = r.kind.clone().unwrap_or_else(|| "door".into());
                     let p = OPENINGS.iter().find(|p| p.0 == id).copied().unwrap_or(OPENINGS[0]);
-                    let mut o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5), leaf: false };
+                    let mut o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5), leaf: false, flip: false };
                     // a leaf brings its own size: the opening is cut to the model
                     if r.leaf.unwrap_or(u.op_leaf) {
                         if let Some(m) = leaf::model_for(&o.kind) {
@@ -2467,7 +2480,7 @@ fn put_arch(w: &mut Wall, pier: f64) -> Result<(), String> {
     if h < 24.0 {
         return Err("арке нужна высота хотя бы 40 единиц".into());
     }
-    w.openings = vec![geom::Opening { kind: "arch".into(), at: l / 2.0, w: span, z0: 0.0, h, arch: true, leaf: false }];
+    w.openings = vec![geom::Opening { kind: "arch".into(), at: l / 2.0, w: span, z0: 0.0, h, arch: true, leaf: false, flip: false }];
     Ok(())
 }
 

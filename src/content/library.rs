@@ -16,6 +16,7 @@ pub const MANIFEST: &str = "pack.json";
 /// Folder of «Мои текстуры»: pictures made into materials land here.
 pub const MINE: &str = "my_textures";
 pub const MINE_NAME: &str = "Мои текстуры";
+const TEAMMATE_MINE: &str = "Текстуры товарища";
 const TOPS: [&str; 3] = ["materials", "models", "sound"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -53,6 +54,10 @@ pub struct Manifest {
     pub bytes: u64,
     #[serde(default = "yes")]
     pub on: bool,
+    /// Unix seconds of the last change of its files where it was made; travels with the pack, so of two copies of
+    /// one pack the newer files win when a shared map brings them.
+    #[serde(default)]
+    pub changed: u64,
     /// Material (under materials/, no extension) → its title and how it lies on a face.
     #[serde(default)]
     pub textures: BTreeMap<String, TexNote>,
@@ -226,11 +231,12 @@ pub fn remove(id: &str) -> Result<(), String> {
 pub fn set_texture(id: &str, material: &str, note: TexNote) -> Result<(), String> {
     edit(id, |m| {
         m.textures.insert(normalize(material), note);
+        m.changed = now();
     })?;
     Ok(())
 }
 
-fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
@@ -250,7 +256,7 @@ pub fn ensure_mine() -> Result<(Pack, String), String> {
         None => {
             let dir = root().join(MINE);
             std::fs::create_dir_all(dir.join("materials")).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let m = Manifest { name: MINE_NAME.into(), uid: new_uid(), source: "картинки, сделанные текстурами".into(), added: now(), on: true, ..Default::default() };
+            let m = Manifest { name: MINE_NAME.into(), uid: new_uid(), source: "картинки, сделанные текстурами".into(), added: now(), changed: now(), on: true, ..Default::default() };
             save_manifest(&dir, &m)?;
             reload();
             get(MINE).ok_or("набор «Мои текстуры» не создался")?
@@ -303,17 +309,25 @@ pub fn files_of(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// A game path inside the pack from a path in a package: from its materials, models or sound folder on.
 /// None for files outside them and for paths that try to climb out.
-fn content_rel(path: &str) -> Option<String> {
+pub(crate) fn content_rel(path: &str) -> Option<String> {
     let n = normalize(path);
-    let parts: Vec<&str> = n.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.iter().any(|p| *p == ".." || p.contains(':')) {
+    let parts: Vec<&str> = n.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if parts.iter().any(|p| *p == ".." || !name_ok(p)) {
         return None;
     }
     let k = parts.iter().position(|p| TOPS.contains(p))?;
     (k + 1 < parts.len()).then(|| parts[k..].join("/"))
 }
 
-fn write_file(dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+/// One part of a path that Windows can create as it is: no drive colon or other forbidden sign, no device name
+/// (con, nul, com1… with any extension), no trailing dot or space that Windows would silently drop.
+pub(crate) fn name_ok(p: &str) -> bool {
+    const DEVICES: [&str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+    let stem = p.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+    !p.is_empty() && p.len() <= 200 && !p.ends_with(['.', ' ']) && !p.chars().any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') || (c as u32) < 32) && !DEVICES.contains(&stem.as_str())
+}
+
+pub(crate) fn write_file(dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let dst = dir.join(rel);
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -504,10 +518,12 @@ pub fn add(src: &Path) -> Result<Added, String> {
         let _ = std::fs::remove_dir_all(&stage);
         return Err("в нём нет моделей, материалов и звуков (папок models, materials, sound)".into());
     }
-    let existing = packs();
     let mut m = got.carried.clone().unwrap_or_default();
-    if m.uid.is_empty() {
+    if !uid_ok(&m.uid) {
         m.uid = new_uid();
+    }
+    if m.changed == 0 && got.carried.is_none() {
+        m.changed = now();
     }
     if m.name.trim().is_empty() {
         m.name = got.name.clone();
@@ -515,10 +531,30 @@ pub fn add(src: &Path) -> Result<Added, String> {
     m.source = got.source.clone();
     m.added = now();
     count_into(&mut m, &files);
-    let same = existing.iter().find(|p| p.m.uid == m.uid).cloned();
-    // someone else's «Мои текстуры» is a pack like any other, named after its file
+    install(&root, &stage, m, &stem(src), TEAMMATE_MINE)
+}
+
+/// A uid as the editor makes them; anything else from a foreign pack.json is not trusted as an identity.
+fn uid_ok(u: &str) -> bool {
+    (4..=64).contains(&u.len()) && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn clean_name(n: &str) -> String {
+    let n: String = n.chars().filter(|c| !c.is_control()).take(120).collect();
+    n.trim().to_string()
+}
+
+/// Moves a staged pack into the library: a folder of its own, or in place of the pack with the same uid.
+/// `unnamed` names a pack that came without a name, `mine_as` someone else's «Мои текстуры»: a pack like any
+/// other here, which must not read as one's own.
+fn install(root: &Path, stage: &Path, mut m: Manifest, unnamed: &str, mine_as: &str) -> Result<Added, String> {
+    m.name = clean_name(&m.name);
+    let same = packs().into_iter().find(|p| p.m.uid == m.uid);
+    if same.is_none() && m.name.is_empty() {
+        m.name = unnamed.to_string();
+    }
     if same.is_none() && m.name == MINE_NAME {
-        m.name = format!("{MINE_NAME} — {}", stem(src));
+        m.name = mine_as.to_string();
     }
     let (id, replaced) = match &same {
         Some(p) => {
@@ -569,35 +605,124 @@ pub fn add(src: &Path) -> Result<Added, String> {
     Ok(Added { pack, replaced })
 }
 
+/// What a shared map's copy of a pack did to the library.
+#[derive(Clone, Debug, Default)]
+pub struct Merged {
+    pub name: String,
+    /// The pack was not here before.
+    pub new: bool,
+    pub added: usize,
+    pub updated: usize,
+    /// Files that differ and are newer here: the copy here is kept.
+    pub kept: usize,
+    /// It was here switched off and is on now: the map needs it.
+    pub switched_on: bool,
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    ma.len() == mb.len() && std::fs::read(a).ok() == std::fs::read(b).ok()
+}
+
+/// Copies through a side file and a rename, so a failure never leaves half a file under the real name.
+fn put_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(d) = dst.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let mut part = dst.as_os_str().to_owned();
+    part.push(".rh_part");
+    let part = PathBuf::from(part);
+    std::fs::copy(src, &part).map_err(|e| format!("{}: {e}", dst.display()))?;
+    std::fs::rename(&part, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{}: {e}", dst.display())
+    })
+}
+
+/// Takes a pack brought with a shared map. Files are only ever added: a pack that is already here (the same uid)
+/// keeps everything it has, gains what it lacks, and a file both have but that differs is taken from whichever
+/// copy changed last. `label` names the map, for a teammate's «Мои текстуры».
+pub fn merge_in(stage: &Path, carried: Manifest, label: &str) -> Result<Merged, String> {
+    let root = root();
+    let files = files_of(stage);
+    if files.is_empty() {
+        return Err("в архиве набор без файлов".into());
+    }
+    if !uid_ok(&carried.uid) {
+        return Err("у набора в архиве испорчено описание (pack.json)".into());
+    }
+    let Some(p) = packs().into_iter().find(|p| p.m.uid == carried.uid) else {
+        let mut m = carried;
+        m.source = format!("карта «{label}»");
+        m.added = now();
+        count_into(&mut m, &files);
+        let a = install(&root, stage, m, &format!("Набор с карты «{label}»"), &format!("Текстуры с карты «{label}»"))?;
+        let n = a.pack.m.models + a.pack.m.materials + a.pack.m.sounds;
+        return Ok(Merged { name: a.pack.m.name, new: true, added: n, ..Default::default() });
+    };
+    let theirs_newer = carried.changed >= p.m.changed;
+    let mut out = Merged { name: p.m.name.clone(), switched_on: !p.m.on, ..Default::default() };
+    for (rel, src) in &files {
+        let dst = p.dir.join(rel);
+        if !dst.is_file() {
+            put_file(src, &dst)?;
+            out.added += 1;
+        } else if !same_bytes(src, &dst) {
+            if theirs_newer {
+                put_file(src, &dst)?;
+                out.updated += 1;
+            } else {
+                out.kept += 1;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(stage);
+    let all = files_of(&p.dir);
+    edit(&p.id, |m| {
+        for (k, v) in carried.textures {
+            if theirs_newer {
+                m.textures.insert(k, v);
+            } else {
+                m.textures.entry(k).or_insert(v);
+            }
+        }
+        m.changed = m.changed.max(carried.changed);
+        m.on = true;
+        count_into(m, &all);
+    })?;
+    Ok(out)
+}
+
 /// One file with the whole pack and its pack.json, for «Добавить набор…» on another computer.
 pub fn export(id: &str, dest: &Path) -> Result<u64, String> {
     let p = get(id).ok_or("такого набора нет")?;
-    let mut files = files_of(&p.dir);
     let mut m = p.m.clone();
     m.on = true;
     let manifest = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
-    files.retain(|(r, _)| r != MANIFEST);
-    write_zip(dest, &manifest, &files)
+    let mut entries = vec![(MANIFEST.to_string(), ZipSrc::Bytes(manifest))];
+    entries.extend(files_of(&p.dir).into_iter().filter(|(r, _)| r != MANIFEST).map(|(r, f)| (r, ZipSrc::File(f))));
+    write_zip(dest, &entries)
 }
 
 // ------------------------------------------------------------------------------------------ zip
 
 const ZIP_ENTRY_MAX: u64 = 512 << 20;
+const ZIP_TOTAL_MAX: u64 = 16 << 30;
 
 #[derive(Clone, Debug)]
-struct ZipEntry {
-    name: String,
+pub(crate) struct ZipEntry {
+    pub name: String,
     method: u16,
     csize: u64,
-    size: u64,
+    pub size: u64,
     local: u64,
     crc: u32,
 }
 
-struct Zip {
+pub(crate) struct Zip {
     f: std::fs::File,
     len: u64,
-    entries: Vec<ZipEntry>,
+    pub entries: Vec<ZipEntry>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -609,7 +734,7 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 }
 
 impl Zip {
-    fn open(p: &Path) -> Result<Zip, String> {
+    pub fn open(p: &Path) -> Result<Zip, String> {
         let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let len = f.metadata().map_err(|e| e.to_string())?.len();
         let tail = len.min(65_557);
@@ -658,10 +783,14 @@ impl Zip {
             entries.push(ZipEntry { name: name.replace('\\', "/"), method, csize, size, local, crc });
             k += 46 + nl + xl + cl;
         }
+        // a few small entries that inflate to more than any pack holds are a hostile archive, not a big pack
+        if entries.iter().map(|e| e.size).sum::<u64>() > ZIP_TOTAL_MAX {
+            return Err(format!("в архиве больше {} ГБ после распаковки — такие не читаю", ZIP_TOTAL_MAX >> 30));
+        }
         Ok(Zip { f, len, entries })
     }
 
-    fn read(&mut self, e: &ZipEntry) -> Result<Vec<u8>, String> {
+    pub fn read(&mut self, e: &ZipEntry) -> Result<Vec<u8>, String> {
         let mut h = [0u8; 30];
         self.f.seek(SeekFrom::Start(e.local)).map_err(|x| x.to_string())?;
         self.f.read_exact(&mut h).map_err(|_| "архив обрывается".to_string())?;
@@ -748,18 +877,25 @@ impl ZipOut {
     }
 }
 
-fn write_zip(dest: &Path, manifest: &[u8], files: &[(String, PathBuf)]) -> Result<u64, String> {
+/// What goes into a zip entry: bytes made now or a file read when its turn comes.
+pub(crate) enum ZipSrc {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+pub(crate) fn write_zip(dest: &Path, entries: &[(String, ZipSrc)]) -> Result<u64, String> {
+    if entries.len() > 0xfffe {
+        return Err("больше 65 534 файлов — одним архивом не выгрузить".into());
+    }
     let tmp = dest.with_extension("zip.part");
     let file = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut z = ZipOut { out: BufWriter::new(file), central: Vec::new(), off: 0, n: 0 };
     let res = (|| -> Result<(), String> {
-        z.put(MANIFEST, manifest)?;
-        for (rel, p) in files {
-            let data = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            z.put(rel, &data)?;
-        }
-        if z.n > 0xfffe {
-            return Err("в наборе больше 65 534 файлов — одним файлом его не выгрузить".into());
+        for (name, src) in entries {
+            match src {
+                ZipSrc::Bytes(b) => z.put(name, b)?,
+                ZipSrc::File(p) => z.put(name, &std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?)?,
+            }
         }
         let mut end = Vec::with_capacity(22);
         end.extend(0x0605_4b50u32.to_le_bytes());
@@ -899,7 +1035,7 @@ mod tests {
         let noise: Vec<u8> = (0..5000u32).map(|k| (k.wrapping_mul(2654435761) >> 13) as u8).collect();
         std::fs::write(&b, &noise).unwrap();
         let z = d.join("out.zip");
-        write_zip(&z, b"{\"name\": \"x\"}", &[("materials/x/a.vmt".into(), a.clone()), ("sound/x/b.wav".into(), b.clone())]).unwrap();
+        write_zip(&z, &[(MANIFEST.into(), ZipSrc::Bytes(b"{\"name\": \"x\"}".to_vec())), ("materials/x/a.vmt".into(), ZipSrc::File(a.clone())), ("sound/x/b.wav".into(), ZipSrc::File(b.clone()))]).unwrap();
         let mut r = Zip::open(&z).unwrap();
         let names: Vec<String> = r.entries.iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, vec![MANIFEST, "materials/x/a.vmt", "sound/x/b.wav"]);
@@ -926,6 +1062,96 @@ mod tests {
         s[cd_off + 20..cd_off + 24].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
         std::fs::write(&short, &s).unwrap();
         assert!(Zip::open(&short).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hostile_names_are_refused() {
+        assert_eq!(content_rel("/materials/x/a.vmt").as_deref(), Some("materials/x/a.vmt"));
+        assert_eq!(content_rel("C:/materials/x/a.vmt"), None);
+        assert_eq!(content_rel("materials/con.vmt"), None);
+        assert_eq!(content_rel("materials/x/Aux.vtf"), None);
+        assert_eq!(content_rel("materials/x./a.vmt"), None);
+        assert_eq!(content_rel("materials/./x/a.vmt").as_deref(), Some("materials/x/a.vmt"));
+        assert!(name_ok("Дом у реки") && name_ok("console") && !name_ok("a|b") && !name_ok("lpt1.txt"));
+    }
+
+    fn stage_with(root: &Path, files: &[(&str, &str)]) -> PathBuf {
+        let s = root.join(format!(".adding_{}", new_uid()));
+        for (rel, text) in files {
+            write_file(&s, rel, text.as_bytes()).unwrap();
+        }
+        s
+    }
+
+    /// The library root is process-wide, so every case that needs it lives in this one test.
+    #[test]
+    fn shared_packs_merge_and_maps_round_trip() {
+        let d = tmp("share");
+        let lib = d.join("lib");
+        choose_root(Some(lib.clone()));
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let m = |changed| Manifest { name: "Кирпичи".into(), uid: "brick0001".into(), changed, ..Default::default() };
+
+        let s = stage_with(&lib, &[("materials/b/a.vmt", "A1"), ("materials/b/b.vmt", "B1")]);
+        let r = merge_in(&s, m(100), "Карта").unwrap();
+        assert!(r.new && r.added == 2);
+        let dir = get("kirpichi").unwrap().dir;
+        // an older copy: what is missing comes in, what differs stays as it is here
+        let s = stage_with(&lib, &[("materials/b/a.vmt", "A0"), ("materials/b/c.vmt", "C0")]);
+        let r = merge_in(&s, m(50), "Карта").unwrap();
+        assert_eq!((r.new, r.added, r.updated, r.kept), (false, 1, 0, 1));
+        assert_eq!(read(&dir.join("materials/b/a.vmt")), "A1");
+        // a newer copy that lost files: they stay, the changed one is taken
+        let s = stage_with(&lib, &[("materials/b/a.vmt", "A2")]);
+        set_on(&get("kirpichi").unwrap().id, false).unwrap();
+        let r = merge_in(&s, m(200), "Карта").unwrap();
+        assert_eq!((r.added, r.updated, r.kept, r.switched_on), (0, 1, 0, true));
+        assert_eq!(read(&dir.join("materials/b/a.vmt")), "A2");
+        assert!(dir.join("materials/b/b.vmt").is_file() && dir.join("materials/b/c.vmt").is_file());
+        let p = get("kirpichi").unwrap();
+        assert!(p.m.on && p.m.changed == 200 && p.m.materials == 3);
+        assert_eq!(packs().len(), 1, "no second copy of the pack");
+        assert!(merge_in(&stage_with(&lib, &[("materials/b/x.vmt", "X")]), Manifest { uid: "../x".into(), ..m(1) }, "Карта").is_err());
+
+        // a teammate's «Мои текстуры» next to one's own: other name, other material folder
+        let (mine, my_folder) = ensure_mine().unwrap();
+        let theirs = Manifest { name: MINE_NAME.into(), uid: "f00dfeed00000001".into(), changed: 5, ..Default::default() };
+        let s = stage_with(&lib, &[("materials/mytex_f00dfe/kirpich.vmt", "T")]);
+        let r = merge_in(&s, theirs, "Дача").unwrap();
+        assert_eq!(r.name, "Текстуры с карты «Дача»");
+        assert_ne!(my_folder, "mytex_f00dfe");
+        assert_eq!(get(MINE).unwrap().m.uid, mine.m.uid);
+
+        // a whole map: written, received into the maps folder, received again, then a changed copy beside it
+        let plan = crate::content::share::Plan {
+            map_name: "dom.vmf".into(),
+            vmf: "world\r\n{\r\n}\r\n".into(),
+            beside: vec![("dom.packs.json".into(), b"{}".to_vec()), ("../../evil.txt".into(), b"x".to_vec())],
+            packs: vec![crate::content::share::PackOut { manifest: m(300), files: vec![("materials/b/a.vmt".into(), dir.join("materials/b/a.vmt"))], partial: false }],
+        };
+        let z = d.join("dom.zip");
+        crate::content::share::write(&plan, &z).unwrap();
+        assert!(crate::content::share::is_share(&z) && is_pack_file(&z));
+        let got = crate::content::share::receive(&z).unwrap();
+        assert_eq!(got.map, d.join("maps").join("dom").join("dom.vmf"));
+        assert!(!got.same_as_before && got.map.with_file_name("dom.packs.json").is_file());
+        assert!(!d.join("evil.txt").exists() && !d.join("maps").join("evil.txt").exists());
+        assert_eq!(got.packs.len(), 1);
+        assert!(crate::content::share::receive(&z).unwrap().same_as_before);
+        std::fs::write(&got.map, "changed here").unwrap();
+        let again = crate::content::share::receive(&z).unwrap();
+        assert!(again.beside_older && again.map.ends_with("dom_2/dom.vmf"));
+        assert_eq!(read(&got.map), "changed here");
+
+        // an archive from a newer editor is refused before anything is taken
+        let about = br#"{"format": 99, "editor": "2.0", "map": "x.vmf"}"#.to_vec();
+        let z2 = d.join("new.zip");
+        write_zip(&z2, &[(crate::content::share::ABOUT.into(), ZipSrc::Bytes(about)), ("map/x.vmf".into(), ZipSrc::Bytes(b"world{}".to_vec()))]).unwrap();
+        let e = crate::content::share::receive(&z2).unwrap_err();
+        assert!(e.contains("более новой версией"), "{e}");
+        assert!(!d.join("maps").join("x").exists());
+        choose_root(None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

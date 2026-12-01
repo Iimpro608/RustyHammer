@@ -6,6 +6,7 @@ pub mod import;
 pub mod library;
 pub mod pak;
 pub mod sendpack;
+pub mod share;
 pub mod vtf;
 pub mod windows;
 pub mod workshop;
@@ -175,6 +176,8 @@ pub struct Shared {
     pub packs_open: bool,
     /// Pictures picked from «Наклейка» open their cards as stickers.
     pub sticker_next: bool,
+    /// «Мои текстуры» whole, for the share whose save dialog is open.
+    share_whole: bool,
 }
 
 static SHARED: std::sync::LazyLock<Mutex<Shared>> = std::sync::LazyLock::new(Default::default);
@@ -186,10 +189,13 @@ enum Done {
     Material { card: Card, pack: String, result: Result<Vec<String>, String> },
     Added { from: PathBuf, result: Result<library::Added, String> },
     Exported { name: String, to: PathBuf, result: Result<u64, String> },
+    Shared { name: String, to: PathBuf, result: Result<u64, String>, notes: Vec<String> },
+    Received { from: PathBuf, result: Result<share::Received, String> },
 }
 
 static PICKED_PACKS: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 static PICKED_EXPORT: Mutex<Option<(String, Option<PathBuf>)>> = Mutex::new(None);
+static PICKED_SHARE: Mutex<Option<(bool, Option<PathBuf>)>> = Mutex::new(None);
 
 pub fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -779,6 +785,44 @@ fn finished(world: &mut World) {
                 });
                 shared().lib_last = Some(text);
             }
+            Done::Shared { name, to, result, notes } => {
+                shared().lib_busy = None;
+                let text = match result {
+                    Ok(b) => {
+                        crate::wlog!("карта {name} с наборами выгружена в {} ({b} байт)", to.display());
+                        let extra = if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) };
+                        let file = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let folder = to.parent().and_then(|d| d.file_name()).map(|n| format!(", папка «{}»", n.to_string_lossy())).unwrap_or_default();
+                        Ok(format!("Карта «{name}» с наборами — в файле {file} ({}{folder}). Отдайте его товарищу: он перетащит файл в окно редактора, и карта откроется.{extra}", mb(b)))
+                    }
+                    Err(e) => Err(format!("Карта «{name}» не выгружена: {e}")),
+                };
+                world.resource_mut::<Actions>().last_ui = Some(match &text {
+                    Ok(t) | Err(t) => t.clone(),
+                });
+                shared().lib_last = Some(text);
+            }
+            Done::Received { from, result } => {
+                shared().lib_busy = None;
+                let text = match result {
+                    Ok(r) => {
+                        crate::wlog!("получена карта {} из {}", r.map.display(), from.display());
+                        remount(world);
+                        world.resource_mut::<Actions>().push(crate::actions::Action::App(crate::app::AppReq::Open { path: r.map.clone(), force: false }));
+                        Ok(share::received_line(&r))
+                    }
+                    Err(e) => {
+                        crate::wlog!("карта из {} не получена: {e}", from.display());
+                        Err(format!("{} не открыт: {e}", from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
+                    }
+                };
+                world.resource_mut::<Actions>().last_ui = Some(match &text {
+                    Ok(t) | Err(t) => t.clone(),
+                });
+                let mut s = shared();
+                s.packs_open = true;
+                s.lib_last = Some(text);
+            }
         }
     }
 }
@@ -788,7 +832,7 @@ pub fn needs_line(needs: &[library::Need]) -> String {
     let names = |off: bool| needs.iter().filter(|n| n.off.is_some() == off).map(|n| format!("«{}»", n.name)).collect::<Vec<_>>().join(", ");
     let (lack, off) = (names(false), names(true));
     match (lack.is_empty(), off.is_empty()) {
-        (false, true) => format!("Карта берёт вещи из наборов, которых у вас нет: {lack}. Попросите файл набора у автора карты и добавьте его в «Наборы»."),
+        (false, true) => format!("Карта берёт вещи из наборов, которых у вас нет: {lack}. Попросите автора отдать вам карту с наборами («Файл → Отдать карту товарищу…») и перетащите полученный файл в окно."),
         (true, false) => format!("Карта берёт вещи из выключенных наборов: {off} — включите их в «Наборы»."),
         _ => format!("Карта берёт вещи из наборов, которых у вас нет: {lack}; выключены: {off}. Откройте «Наборы»."),
     }
@@ -826,6 +870,95 @@ fn start_export(id: &str, to: PathBuf) {
         let result = library::export(&id, &to);
         send_done(Done::Exported { name: p.m.name, to, result });
     });
+}
+
+fn start_receive(p: PathBuf) {
+    shared().lib_busy = Some(format!("Открываю карту из «{}»…", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    shared().lib_last = None;
+    crate::bg::spawn(move || {
+        let result = share::receive(&p);
+        send_done(Done::Received { from: p, result });
+    });
+}
+
+/// What «Отдать карту товарищу» puts into the file: the map as it is now (saved or not), its groups and note of
+/// packs, every pack it takes things from — of «Мои текстуры» only what the map uses unless `whole_mine` — and the
+/// project's own files it uses, as one more pack. Notes say what could not go in.
+fn share_plan(world: &mut World, whole_mine: bool) -> Result<(share::Plan, Vec<String>), String> {
+    refresh_usage(world, true);
+    let (ed_path, vmf, named) = {
+        let ed = world.get_resource::<Editor>().ok_or("Сначала откройте карту")?;
+        (ed.doc.path.clone(), ed.doc.render(), map_names(&refs(&ed.doc)))
+    };
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("Сначала откройте карту")?;
+    let stem = ed_path.file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "map".into());
+    let u = shared().usage.clone();
+    let all = library::packs();
+    let mut notes = Vec::new();
+    let mut out = Vec::new();
+    let mut ids: Vec<&String> = u.packs.iter().map(|(id, _, _)| id).collect();
+    ids.extend(u.off.iter().map(|(id, _, _)| id).filter(|id| !u.packs.iter().any(|(p, _, _)| p == *id)));
+    for id in ids {
+        let Some(p) = all.iter().find(|p| &p.id == id) else { continue };
+        let mut m = p.m.clone();
+        m.on = true;
+        let partial = p.id == library::MINE && !whole_mine;
+        let files: Vec<(String, PathBuf)> = if partial {
+            let used = u.pack_files.get(id).cloned().unwrap_or_default();
+            m.textures.retain(|k, _| used.contains(&format!("materials/{k}.vmt")));
+            used.into_iter().map(|r| (r.clone(), p.dir.join(&r))).filter(|(_, f)| f.is_file()).collect()
+        } else {
+            library::files_of(&p.dir)
+        };
+        if !files.is_empty() {
+            out.push(share::PackOut { manifest: m, files, partial });
+        }
+    }
+    // the project's own files the map uses travel as a pack of their own: the teammate has no such project
+    let proj: Vec<(String, PathBuf)> = u.pack.iter().filter(|(rel, _)| vfs.is_project(rel)).cloned().collect();
+    if !proj.is_empty() {
+        let (title, content) = world
+            .get_resource::<ProjectState>()
+            .and_then(|p| p.cur.clone())
+            .map(|l| (if l.proj.name.trim().is_empty() { stem.clone() } else { l.proj.name.clone() }, l.content_dir()))
+            .unwrap_or_else(|| (stem.clone(), ed_path.with_file_name("content")));
+        let changed = proj.iter().filter_map(|(_, f)| std::fs::metadata(f).and_then(|m| m.modified()).ok()).map(crate::app::time::unix).max().unwrap_or(0);
+        let m = library::Manifest { name: format!("Ресурсы проекта «{title}»"), uid: share::project_uid(&content), on: true, changed, ..Default::default() };
+        out.push(share::PackOut { manifest: m, files: proj, partial: false });
+    }
+    // the note beside the map, as the teammate should read it: the packs that go with it
+    let mut used = used_packs(&all, &u, &named, library::read_sidecar(&ed_path));
+    for p in &out {
+        if !used.iter().any(|x| x.uid == p.manifest.uid) {
+            let things = u.used.values().flatten().collect::<BTreeSet<_>>().len();
+            used.push(library::Used { uid: p.manifest.uid.clone(), name: p.manifest.name.clone(), things, paths: Vec::new() });
+        }
+    }
+    let lacking: Vec<String> = used.iter().filter(|x| !out.iter().any(|p| p.manifest.uid == x.uid)).map(|x| format!("«{}»", x.name)).collect();
+    if !lacking.is_empty() {
+        notes.push(format!("Наборов {} на этом компьютере нет — в файл они не вошли.", lacking.join(", ")));
+    }
+    let mut beside = Vec::new();
+    if !used.is_empty() {
+        beside.push((format!("{stem}.packs.json"), library::sidecar_text(&used)?.into_bytes()));
+    }
+    let groups = crate::tools::groups_file(&ed_path);
+    if let Ok(b) = std::fs::read(&groups) {
+        beside.push((format!(".{stem}.wfgroups.json"), b));
+    }
+    Ok((share::Plan { map_name: format!("{stem}.vmf"), vmf, beside, packs: out }, notes))
+}
+
+fn start_share(world: &mut World, whole_mine: bool, to: PathBuf) -> Result<(), String> {
+    let (plan, notes) = share_plan(world, whole_mine)?;
+    let name = plan.map_name.trim_end_matches(".vmf").to_string();
+    shared().lib_busy = Some(format!("Собираю карту «{name}» с наборами в один файл…"));
+    shared().lib_last = None;
+    crate::bg::spawn(move || {
+        let result = share::write(&plan, &to);
+        send_done(Done::Shared { name, to, result, notes });
+    });
+    Ok(())
 }
 
 /// After the map is written: the note beside it says which packs it takes things from.
@@ -949,6 +1082,11 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
     };
     if let Some(d) = drops {
         // a whole pack (an addon folder, .gma, .vpk, .zip) goes into the library; single files as before
+        // a shared map brings its packs and opens; the first one dropped is taken, it replaces the open map anyway
+        let (maps, d): (Vec<PathBuf>, Vec<PathBuf>) = d.into_iter().partition(|p| share::is_share(p));
+        if let Some(m) = maps.into_iter().next() {
+            start_receive(m);
+        }
         let (packs, rest): (Vec<PathBuf>, Vec<PathBuf>) = d.into_iter().partition(|p| library::is_pack_file(p) || library::is_pack_folder(p));
         if !packs.is_empty() {
             start_add(packs);
@@ -964,6 +1102,14 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
         shared().dialog_open = false;
         if !p.is_empty() {
             start_add(p);
+        }
+    }
+    if let Some((whole, to)) = PICKED_SHARE.lock().unwrap().take() {
+        shared().dialog_open = false;
+        if let Some(to) = to {
+            if let Err(e) = start_share(world, whole, to) {
+                world.resource_mut::<Actions>().last_ui = Some(e);
+            }
         }
     }
     if let Some((id, to)) = PICKED_EXPORT.lock().unwrap().take() {
@@ -1120,6 +1266,22 @@ pub enum AssetsReq {
         #[serde(default, rename = "pack")]
         id: Option<String>,
     },
+    /// One zip with the open map and every pack it uses, for a teammate; without `path` the save dialog asks.
+    /// `whole_mine` takes all of «Мои текстуры», not only what the map uses.
+    ShareMap {
+        #[serde(default)]
+        path: Option<PathBuf>,
+        #[serde(default)]
+        whole_mine: bool,
+    },
+    },
+    /// What the save dialog of `share_map` answers.
+    ShareResult {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    /// A shared map's zip taken as a drop would take it.
+    Receive { path: PathBuf },
     /// Another library folder; none — back to the usual one.
     PackRoot {
         #[serde(default)]
@@ -1375,6 +1537,43 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
                     });
                 }
             }
+            Ok(packs_json())
+        }
+        AssetsReq::ShareMap { path, whole_mine } => {
+            if shared().lib_busy.is_some() {
+                return Err("Ещё идёт работа с наборами — подождите".into());
+            }
+            match path {
+                Some(to) => start_share(world, whole_mine, to)?,
+                None => {
+                    if shared().dialog_open {
+                        return Ok(json!({"dialog": "open"}));
+                    }
+                    let stem = world.get_resource::<Editor>().and_then(|e| e.doc.path.file_stem().map(|s| s.to_string_lossy().to_string())).ok_or("Сначала откройте карту")?;
+                    shared().dialog_open = true;
+                    shared().share_whole = whole_mine;
+                    // a hidden test window shows no dialog: `share_result` answers for it
+                    if window_hidden(world) {
+                        return Ok(json!({"dialog": "waiting"}));
+                    }
+                    crate::bg::spawn(move || {
+                        let r = rfd::FileDialog::new().set_title("Отдать карту товарищу: куда положить файл").set_file_name(format!("{stem}.zip")).add_filter("Архив zip", &["zip"]).save_file();
+                        *PICKED_SHARE.lock().unwrap() = Some((whole_mine, r));
+                    });
+                }
+            }
+            Ok(packs_json())
+        }
+        AssetsReq::ShareResult { path } => {
+            let whole = shared().share_whole;
+            *PICKED_SHARE.lock().unwrap() = Some((whole, path));
+            Ok(json!({"queued": true}))
+        }
+        AssetsReq::Receive { path } => {
+            if shared().lib_busy.is_some() {
+                return Err("Ещё идёт работа с наборами — подождите".into());
+            }
+            start_receive(path);
             Ok(packs_json())
         }
         AssetsReq::PackReveal { id } => {

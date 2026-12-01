@@ -72,6 +72,18 @@ pub fn rows(conn: &str) -> Vec<Output> {
     conn.lines().filter_map(row_of).collect()
 }
 
+/// The block without its `index`-th row, by place: two rows alike in value may differ as written. The last
+/// row takes the block with it.
+pub fn without_row(old: &str, index: usize) -> String {
+    let lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let at: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| row_of(l).is_some()).map(|(i, _)| i).collect();
+    match at.get(index) {
+        None => old.to_string(),
+        Some(_) if at.len() == 1 => String::new(),
+        Some(&i) => lines.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, l)| *l).collect(),
+    }
+}
+
 /// The connections block with its rows now `now`: rows that stayed keep their lines byte for byte, a changed or
 /// new row is written like the row it stands next to (indent, line end, separator). A new block is written as
 /// Hammer does, with the map's line end and separator `sep`.
@@ -302,16 +314,10 @@ pub fn action(world: &mut World, r: IoReq) -> ActionResult {
         }
         IoReq::Remove { id, index } => {
             let mut h = head(world, id)?;
-            let (nl, sep) = {
-                let d = &world.resource::<Editor>().doc;
-                (d.line_break(), d.output_sep())
-            };
-            let mut all = rows(&h.conn);
-            if index >= all.len() {
+            if index >= rows(&h.conn).len() {
                 return Err(format!("нет связи {index}"));
             }
-            all.remove(index);
-            h.conn = splice(&h.conn, &all, nl, sep);
+            h.conn = without_row(&h.conn, index);
             apply_heads(world, "Связь убрана", vec![(id, h)], None)?;
             Ok(head_json(id, &head(world, id)?, &world.resource::<Editor>().doc))
         }
@@ -356,6 +362,17 @@ mod tests {
         // a new block takes the map's own separator
         assert!(splice("", &[Output::new("OnTrigger", "d", "Open")], "\n", '\u{1b}').contains("\"d\u{1b}Open\u{1b}\u{1b}0\u{1b}-1\""));
         assert_eq!(splice(&conn, &[], "\n", ','), "");
+    }
+
+    #[test]
+    fn removing_a_row_takes_that_row() {
+        let old = "\tconnections\n\t{\n\t\t\"OnPressed\" \"dver,Open,,0,-1\"\n  \"OnPressed\" \"dver,Open,,0,-1\"\n\t}\n";
+        assert_eq!(rows(old).len(), 2);
+        let a = without_row(old, 1);
+        assert!(a.contains("\t\t\"OnPressed\"") && !a.contains("  \"OnPressed\""), "{a}");
+        let b = without_row(old, 0);
+        assert!(!b.contains("\t\t\"OnPressed\"") && b.contains("  \"OnPressed\""), "{b}");
+        assert_eq!(without_row(&b, 0), "");
     }
 
     #[test]

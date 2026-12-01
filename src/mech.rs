@@ -21,6 +21,8 @@ use crate::outputs::{self, Output};
 pub const NAME_KEY: &str = "rh_name";
 
 pub const TRIGGER_MATERIAL: &str = "tools/toolstrigger";
+/// The true hinge axis of a hinged door turned between the grid's axes.
+pub const TILT_KEY: &str = "rh_hinge_axis";
 
 /// What a thing is to a beginner.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,11 +171,27 @@ impl Names {
         self.wild.iter().any(|w| n.starts_with(w.as_str()))
     }
 
-    /// `base`, or `base_2`, `base_3`… — the first one free; taken from then on. A base under a wildcard gets a
-    /// prefix first: no number at the end takes it out from under `dver*`.
+    /// `base`, or `base_2`, `base_3`… — the first one neither taken nor under a wildcard; taken from then on.
+    /// Under a wildcard a prefix is tried too (`rh_dver`). A bare `*` covers every name: then a name nobody
+    /// else has is the best there is.
     pub fn unique(&mut self, base: &str) -> String {
-        let base = std::iter::once(base.to_string()).chain((1..).map(|k| if k == 1 { format!("rh_{base}") } else { format!("rh{k}_{base}") })).find(|b| !self.wild(b)).unwrap();
-        let n = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base}_{n}"))).find(|c| !self.taken.contains(&c.to_ascii_lowercase())).unwrap();
+        let numbered = |b: &str, n: usize| if n < 2 { b.to_string() } else { format!("{b}_{n}") };
+        let mut found = None;
+        'search: for k in 0..4 {
+            let b = match k {
+                0 => base.to_string(),
+                1 => format!("rh_{base}"),
+                k => format!("rh{k}_{base}"),
+            };
+            for n in 1..500 {
+                let c = numbered(&b, n);
+                if !self.taken.contains(&c.to_ascii_lowercase()) && !self.wild(&c) {
+                    found = Some(c);
+                    break 'search;
+                }
+            }
+        }
+        let n = found.unwrap_or_else(|| (1..).map(|n| numbered(base, n)).find(|c| !self.taken.contains(&c.to_ascii_lowercase())).unwrap());
         self.taken.insert(n.to_ascii_lowercase());
         n
     }
@@ -356,10 +374,13 @@ fn det(r: &crate::brushedit::M3) -> f64 {
 
 /// The keys that tie a mechanism's motion to the world follow its blocks when all of them move together: the
 /// hinge point, the way it slides, the axis it turns about (a turned or mirrored hinge may turn the other way).
-pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) {
+/// Returns whether a hinge came out between the grid's axes: func_door_rotating turns only about X, Y or up,
+/// so the flags take the nearest one (and the preview shows that), the true axis is kept in [`TILT_KEY`] for
+/// «Проблемы» and for a turn that puts it straight again.
+pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) -> bool {
     let class = h.class().to_ascii_lowercase();
     if !class.starts_with("func_") && !class.starts_with("trigger_") {
-        return;
+        return false;
     }
     if let Some(o) = vec_of(h, "origin") {
         h.set("origin", fmt3(m.point(o)));
@@ -371,7 +392,7 @@ pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) {
     }
     if class == "func_door_rotating" {
         let f = flags(h);
-        let axis = if f & SF_ROT_X != 0 { [1.0, 0.0, 0.0] } else if f & SF_ROT_Y != 0 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let axis = vec_of(h, TILT_KEY).unwrap_or(if f & SF_ROT_X != 0 { [1.0, 0.0, 0.0] } else if f & SF_ROT_Y != 0 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] });
         let a = m.dir(axis);
         let k = (0..3).max_by(|&i, &j| a[i].abs().total_cmp(&a[j].abs())).unwrap_or(2);
         let mut f = f & !(SF_ROT_X | SF_ROT_Y);
@@ -381,7 +402,13 @@ pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) {
             f ^= SF_ROT_REVERSE;
         }
         h.set("spawnflags", f.to_string());
+        if a[k].abs() < 1.0 - 1e-3 {
+            h.set(TILT_KEY, fmt3(a));
+            return true;
+        }
+        h.remove(TILT_KEY);
     }
+    false
 }
 
 /// When only some blocks of a hinged door changed, its hinge stays on the same place of the new box: the end,
@@ -699,12 +726,14 @@ pub fn owners_moving(world: &World, solids: &HashSet<u64>) -> Vec<Moving> {
 
 /// New keys of those entities once their brushes changed by `m`: carried along when all moved, the hinge
 /// refitted to the new box when some did.
-pub fn moved_heads(world: &World, list: Vec<Moving>, m: &crate::brushedit::Rigid) -> Vec<(u64, Head, Head)> {
+/// Also whether a hinge came out between the grid's axes.
+pub fn moved_heads(world: &World, list: Vec<Moving>, m: &crate::brushedit::Rigid) -> (Vec<(u64, Head, Head)>, bool) {
     let mut out = Vec::new();
+    let mut tilted = false;
     for mv in list {
         let mut h = mv.head.clone();
         if mv.whole {
-            carry_keys(&mut h, m);
+            tilted |= carry_keys(&mut h, m);
         } else if let (Some(old), (_, Some(new))) = (mv.before, brushes_of(world, mv.id)) {
             refit_hinge(&mut h, old, new);
         }
@@ -712,7 +741,43 @@ pub fn moved_heads(world: &World, list: Vec<Moving>, m: &crate::brushedit::Rigid
             out.push((mv.id, mv.head, h));
         }
     }
+    (out, tilted)
+}
+
+/// Said when a turn left a hinge between the grid's axes.
+pub const TILT_NOTICE: &str = "Дверь на петлях может висеть только прямо или лежать вдоль сетки: после такого поворота она в игре повернётся иначе, чем стоит. Подробности — в «Проблемах»";
+
+/// Old name → copy's name for things copied together, so the copies' rows can aim at each other. A name also
+/// held by something left behind stays: a row aimed at it reaches that one too.
+pub fn copied_names(doc: &Doc, copies: &[(u64, &Head)]) -> HashMap<String, String> {
+    let src: HashSet<u64> = copies.iter().map(|c| c.0).collect();
+    let mut held: HashMap<String, bool> = HashMap::new();
+    for (id, h) in doc.heads() {
+        if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
+            *held.entry(n.to_ascii_lowercase()).or_insert(true) &= src.contains(&id);
+        }
+    }
+    let mut out = HashMap::new();
+    for (id, copy) in copies {
+        let (Some(old), Some(new)) = (doc.head(*id).and_then(|h| h.get("targetname").map(str::to_string)), copy.get("targetname")) else { continue };
+        if !old.is_empty() && held.get(&old.to_ascii_lowercase()) == Some(&true) && !old.eq_ignore_ascii_case(new) {
+            out.insert(old.to_ascii_lowercase(), new.to_string());
+        }
+    }
     out
+}
+
+/// Rows of copies aimed at things copied with them now aim at those copies; `names` maps old to new names.
+pub fn retarget(conn: &str, names: &HashMap<String, String>, nl: &str, sep: char) -> String {
+    let mut rows = outputs::rows(conn);
+    let mut hit = false;
+    for r in rows.iter_mut() {
+        if let Some(n) = names.get(&r.target.to_ascii_lowercase()) {
+            r.target = n.clone();
+            hit = true;
+        }
+    }
+    if hit { outputs::splice(conn, &rows, nl, sep) } else { conn.to_string() }
 }
 
 /// The entity the selection is: one point entity, or brushes all of one brush entity.
@@ -787,16 +852,11 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             Ok(links_json(&ix, from))
         }
         MechReq::Unlink { from, index: k } => {
-            let (mut h, nl, sep) = {
-                let ed = world.resource::<Editor>();
-                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.line_break(), ed.doc.output_sep())
-            };
-            let mut rows = outputs::rows(&h.conn);
-            if k >= rows.len() {
+            let mut h = world.resource::<Editor>().doc.head(from).ok_or(format!("нет вещи {from}"))?;
+            if k >= outputs::rows(&h.conn).len() {
                 return Err(format!("нет связи {k}"));
             }
-            rows.remove(k);
-            h.conn = outputs::splice(&h.conn, &rows, nl, sep);
+            h.conn = outputs::without_row(&h.conn, k);
             outputs::apply_heads(world, "Связь убрана", vec![(from, h)], None)?;
             let ix = index(&world.resource::<Editor>().doc, 0);
             Ok(links_json(&ix, from))
@@ -1334,6 +1394,79 @@ entity
         let (heads, _) = renamed(&doc, 3, "Ворота").unwrap();
         let t = heads.iter().find(|h| h.0 == 3).unwrap().1.get("targetname").unwrap().to_string();
         assert!(!t.starts_with("vorota"), "{t}");
+    }
+
+    #[test]
+    fn names_never_hang_under_wildcards() {
+        let mut n = Names { taken: ["door".to_string()].into_iter().collect(), shown: HashSet::new(), wild: vec!["door_2".into()] };
+        assert_eq!(n.unique("door"), "door_3");
+        assert_eq!(n.unique("door"), "door_4");
+        let mut all = Names { taken: ["door".to_string()].into_iter().collect(), shown: HashSet::new(), wild: vec![String::new()] };
+        assert_eq!(all.unique("door"), "door_2");
+        assert_eq!(all.unique("door"), "door_3");
+    }
+
+    #[test]
+    fn copies_aim_at_each_other() {
+        const PAIR: &str = "world
+{
+	\"id\" \"1\"
+	\"classname\" \"worldspawn\"
+}
+entity
+{
+	\"id\" \"2\"
+	\"classname\" \"func_door\"
+	\"targetname\" \"dver\"
+}
+entity
+{
+	\"id\" \"3\"
+	\"classname\" \"func_button\"
+	\"targetname\" \"knopka\"
+	connections
+	{
+		\"OnPressed\" \"dver,Open,,0,-1\"
+		\"OnPressed\" \"lampa,TurnOn,,0,-1\"
+	}
+}
+entity
+{
+	\"id\" \"4\"
+	\"classname\" \"light\"
+	\"targetname\" \"lampa\"
+}
+";
+        let doc = Doc::from_text("m.vmf".into(), PAIR.into()).unwrap();
+        let mut n = Names::of(&doc);
+        let (mut door, mut button) = (doc.head(2).unwrap(), doc.head(3).unwrap());
+        n.fresh_copy(&mut door);
+        n.fresh_copy(&mut button);
+        let map = copied_names(&doc, &[(2, &door), (3, &button)]);
+        let conn = retarget(&button.conn, &map, "\n", ',');
+        let rows = outputs::rows(&conn);
+        assert_eq!(rows[0].target, door.get("targetname").unwrap());
+        assert_ne!(rows[0].target, "dver");
+        assert_eq!(rows[1].target, "lampa", "a thing left behind stays the target");
+        // the button copied alone still opens the original door
+        assert!(copied_names(&doc, &[(3, &button)]).get("dver").is_none());
+    }
+
+    #[test]
+    fn a_turn_between_the_axes_is_told() {
+        use crate::brushedit::Rigid;
+        let mut h = Head { kv: vec![("classname".into(), "func_door_rotating".into()), ("spawnflags".into(), "0".into()), ("origin".into(), "0 0 0".into())], conn: String::new() };
+        // turning about up keeps an upright hinge upright
+        assert!(!carry_keys(&mut h, &Rigid::rot_z(30.0, [0.0; 3])));
+        assert!(h.get(TILT_KEY).is_none());
+        // a hinge along X turned 45° about up lies between X and Y
+        let mut x = Head { kv: vec![("classname".into(), "func_door_rotating".into()), ("spawnflags".into(), SF_ROT_X.to_string())], conn: String::new() };
+        assert!(carry_keys(&mut x, &Rigid::rot_z(45.0, [0.0; 3])));
+        assert!(x.get(TILT_KEY).is_some());
+        // another 45° puts it along Y again, and the mark goes
+        assert!(!carry_keys(&mut x, &Rigid::rot_z(45.0, [0.0; 3])));
+        assert!(x.get(TILT_KEY).is_none());
+        assert_eq!(flags(&x) & (SF_ROT_X | SF_ROT_Y), SF_ROT_Y);
     }
 
     #[test]

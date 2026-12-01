@@ -7,6 +7,7 @@ use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, WARN};
 use super::{NumEdit, Tab, Tool, UiState, light_reach};
 use crate::actions::{Action, Actions, TfItem};
+use crate::cmds::Cmd;
 use crate::assets::Lib;
 use crate::catalog::Catalog;
 use crate::doc::Ent;
@@ -196,30 +197,49 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
     let mut replace = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str| {
-            let r = theme::chip(ui, set, Some(icon), text, None, false).on_hover_text(tip);
+        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, c: Option<Cmd>| {
+            let key = c.and_then(super::keycap::cmd);
+            let r = theme::chip_key(ui, set, Some(icon), text, None, false, key.as_deref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            if let Some(k) = key.as_deref() {
+                super::keycap::note(ui.ctx(), format!("card:{text}"), k);
+            }
             r.clicked()
         };
-        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)") {
+        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", Some(Cmd::Focus)) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)") {
+        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", Some(Cmd::Ground)) {
             actions.push(Action::Ground { ids: None });
         }
-        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)") {
+        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)", Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
-        if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место") {
+        if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место", None) {
             replace = true;
         }
-        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)") {
+        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)", Some(Cmd::Delete)) {
             actions.push(Action::Delete { ids: None });
         }
     });
     if replace {
         u.extra.cmds.push(crate::cmds::Cmd::Replace);
     }
+}
+
+/// The command a chip of the card does, for its key cap.
+fn chip_cmd(text: &str) -> Option<Cmd> {
+    Some(match text {
+        "Показать" => Cmd::Focus,
+        "На землю" => Cmd::Ground,
+        "По склону" => Cmd::Align,
+        "Копия" => Cmd::Duplicate,
+        "Скрыть" => Cmd::Hide,
+        "Разгруппировать" => Cmd::Ungroup,
+        "Сгруппировать" => Cmd::Group,
+        "Удалить" => Cmd::Delete,
+        _ => return None,
+    })
 }
 
 fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx) {
@@ -236,8 +256,12 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, on: bool, active: bool| {
             // a scope here would start its own row and stop the wrapping
-            let r = theme::chip(ui, set, Some(icon), text, None, active).on_hover_text(tip);
+            let key = chip_cmd(text).and_then(super::keycap::cmd);
+            let r = theme::chip_key(ui, set, Some(icon), text, None, active, key.as_deref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            if let Some(k) = key.as_deref() {
+                super::keycap::note(ui.ctx(), format!("card:{text}"), k);
+            }
             on && r.clicked()
         };
         if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", true, false) {

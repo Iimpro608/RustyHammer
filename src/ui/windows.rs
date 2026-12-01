@@ -157,6 +157,10 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             row(ui, "Подсказки внизу", |ui| {
                 ui.checkbox(&mut s.hints, "").on_hover_text("Строка состояния подсказывает, что можно сделать сейчас");
             });
+            row(ui, "Показывать клавиши на кнопках", |ui| {
+                let r = ui.checkbox(&mut s.key_caps, "").on_hover_text("Маленькая надпись на кнопке — клавиша, которая делает то же самое. Видна, только когда клавиша работает сейчас");
+                theme::mark(ui.ctx(), "settings:key_caps", r.rect);
+            });
             row(ui, "Стрелки перемещения", |ui| {
                 ui.add(egui::Slider::new(&mut s.handle_size, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)))
                     .on_hover_text("Размер стрелок, квадратов и кольца у выбранного — и того, насколько близко к ним можно попасть мышью");

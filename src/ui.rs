@@ -23,6 +23,7 @@ pub(crate) mod overlay;
 pub(crate) mod resources;
 pub(crate) mod kitbar;
 mod hidden_ui;
+pub(crate) mod keycap;
 pub(crate) mod explain;
 mod files_win;
 mod start;
@@ -730,11 +731,14 @@ fn hotkeys(
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let kc = key_ctx(&ui, &view, &set);
     // Alt and a number: the work modes, from anywhere and in the middle of a drag too (the switch drops it)
     if !ui.typing && alt && !ctrl && !shift {
-        if let Some(m) = crate::modes::digit(&keys).and_then(crate::modes::by_key) {
-            ui.mode_req = Some(m);
-            return;
+        for code in keys.get_just_pressed() {
+            if let Some(cmds::Press::Mode(m)) = cmds::resolve(&kc, &cmds::Key { code: *code, ctrl, shift, alt }) {
+                ui.mode_req = Some(m);
+                return;
+            }
         }
     }
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
@@ -812,7 +816,7 @@ fn hotkeys(
     if ui.browser.big && ui.extra.ctx.is_none() {
         // the keys that do not touch the map behind it still work
         for code in keys.get_just_pressed() {
-            if let Some(c @ (Cmd::Palette | Cmd::Search | Cmd::Help | Cmd::Keys | Cmd::Save | Cmd::Settings)) = cmds::bound(&set, *code, ctrl, shift, alt) {
+            if let Some(cmds::Press::Cmd(c)) = cmds::resolve(&kc, &cmds::Key { code: *code, ctrl, shift, alt }) {
                 ui.extra.cmds.push(c);
             }
         }
@@ -841,68 +845,79 @@ fn hotkeys(
             actions.push(Action::Shot { path: cli.shots_dir.join(format!("wfedit_{stamp}.png")), pos: None, ang: None, width: None, height: None, even: false });
         }
     }
-    if matches!(ui.tool, Tool::Place(_)) && !ctrl && !alt {
-        let step = view.place_turn_step();
-        if jp(KeyCode::KeyZ) {
-            ui.place_yaw = (ui.place_yaw - step).rem_euclid(360.0);
-            return;
-        }
-        if jp(KeyCode::KeyX) {
-            ui.place_yaw = (ui.place_yaw + step).rem_euclid(360.0);
-            return;
-        }
-        if jp(KeyCode::KeyR) {
-            ui.place_yaw = (ui.place_yaw + if shift { 45.0 } else { 90.0 }).rem_euclid(360.0);
-            return;
-        }
-    }
-    // a carried thing takes R to turn (handles)
+    // a carried thing takes R to turn (handles), with any modifier
     if ui.hd.drag.is_some() && jp(KeyCode::KeyR) {
         return;
     }
-    // the build strip takes 1–9 while it is open
-    if kitbar::takes_digits() && !ctrl && !alt && [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9].into_iter().any(jp) {
-        return;
-    }
-    // the build tool turns what it is about to put down (a roof's ridge) with R
-    if ui.tool == Tool::Build && !ctrl && !alt && jp(KeyCode::KeyR) {
-        return;
-    }
-    // the path being drawn takes Enter (lay it) and Backspace (take the last point back)
-    if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() && !ctrl && !alt {
-        if jp(KeyCode::Enter) || jp(KeyCode::NumpadEnter) {
-            ui.terrain.path_apply = true;
-            return;
-        }
-        if jp(KeyCode::Backspace) {
-            ui.terrain.path_pop = true;
-            return;
-        }
-    }
-    // R turns the stamp in hand instead of opening the ruler
-    if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Stamp && !ctrl && !alt && jp(KeyCode::KeyR) {
-        ui.terrain.stamp_yaw = (ui.terrain.stamp_yaw + if shift { -45.0 } else { 45.0 }).rem_euclid(360.0);
-        return;
-    }
-    // in a mode the numbers take its tools, in the order of its strip; the same number is another tool in
-    // another mode
-    let mode = view.mode;
-    if mode != crate::modes::Mode::All && !ctrl && !alt && !shift {
-        if let Some(i) = crate::modes::digit(&keys) {
-            let simple = ui.simple && !ui.mode_more;
-            if let Some(d) = crate::modes::tools(mode, simple).get(i) {
-                ui.extra.cmds.push(d.cmd);
-                ui.tg.mode_req = d.mode;
-            }
+    if !ctrl && !alt {
+        if let Some(code) = kc.kept.iter().copied().find(|k| jp(*k)) {
+            keep_key(&mut ui, code, shift, &view);
             return;
         }
     }
     for code in keys.get_just_pressed() {
-        // a key of a tool of another mode does nothing here
-        if let Some(c) = cmds::bound(&set, *code, ctrl, shift, alt).filter(|c| crate::modes::allows_cmd(mode, *c)) {
-            ui.extra.cmds.push(c);
+        match cmds::resolve(&kc, &cmds::Key { code: *code, ctrl, shift, alt }) {
+            Some(cmds::Press::Cmd(c)) => ui.extra.cmds.push(c),
+            // in a work mode the numbers take its tools, in the order of its strip; the same number is another
+            // tool in another mode
+            Some(cmds::Press::ModeTool(i)) => {
+                if let Some(d) = crate::modes::tools(view.mode, ui.simple && !ui.mode_more).get(i) {
+                    ui.extra.cmds.push(d.cmd);
+                    ui.tg.mode_req = d.mode;
+                }
+                return;
+            }
+            _ => {}
         }
     }
+}
+
+/// Keys without Ctrl and Alt that the tool in hand keeps for itself; [`keep_key`] does what they do. The key
+/// caps on buttons leave them out, so a cap never promises a key the tool would take.
+fn kept_keys(u: &UiState) -> Vec<KeyCode> {
+    let mut v = Vec::new();
+    if matches!(u.tool, Tool::Place(_)) {
+        v.extend([KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyR]);
+    }
+    // what is carried turns with R; so does the build tool's roof ridge and the terrain stamp
+    if u.hd.drag.is_some() || u.tool == Tool::Build || (u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Stamp) {
+        v.push(KeyCode::KeyR);
+    }
+    // the build strip takes 1-9 while it is open
+    if kitbar::takes_digits() {
+        v.extend(cmds::DIGITS);
+    }
+    // the path being drawn takes Enter (lay it) and Backspace (take the last point back)
+    if u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Trail && !u.terrain.path_pts.is_empty() {
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
+    }
+    v
+}
+
+/// A key the tool in hand keeps. The build tool and the build strip read theirs themselves.
+fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
+    let place = matches!(u.tool, Tool::Place(_));
+    let trail = u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Trail;
+    match code {
+        KeyCode::KeyZ if place => u.place_yaw = (u.place_yaw - view.place_turn_step()).rem_euclid(360.0),
+        KeyCode::KeyX if place => u.place_yaw = (u.place_yaw + view.place_turn_step()).rem_euclid(360.0),
+        KeyCode::KeyR if place => u.place_yaw = (u.place_yaw + if shift { 45.0 } else { 90.0 }).rem_euclid(360.0),
+        // R turns the stamp in hand instead of opening the ruler
+        KeyCode::KeyR if u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Stamp => {
+            u.terrain.stamp_yaw = (u.terrain.stamp_yaw + if shift { -45.0 } else { 45.0 }).rem_euclid(360.0);
+        }
+        KeyCode::Enter | KeyCode::NumpadEnter if trail => u.terrain.path_apply = true,
+        KeyCode::Backspace if trail => u.terrain.path_pop = true,
+        _ => {}
+    }
+}
+
+/// The state the key handler reads, for [`cmds::resolve`].
+pub(crate) fn key_ctx(u: &UiState, view: &ViewState, set: &Settings) -> cmds::KeyCtx {
+    let mode = view.mode;
+    let mode_tools = if mode == crate::modes::Mode::All { 0 } else { crate::modes::tools(mode, u.simple && !u.mode_more).len() };
+    let covered = u.browser.big && u.extra.ctx.is_none();
+    cmds::KeyCtx { hammer: set.hotkeys == "hammer", mode, mode_tools, kept: kept_keys(u), covered }
 }
 
 /// Layer switches: the «Слои» menu and its pinned window.
@@ -2298,6 +2313,8 @@ fn ui_system(
     let mm_tex = mm.image.as_ref().map(|h| contexts.add_image(EguiTextureHandle::Weak(h.id())));
     let ctx = contexts.ctx_mut()?.clone();
     ui_st.extra.rects = theme::take_marks(&ctx);
+    (ui_st.extra.key_caps, ui_st.extra.menu_keys) = keycap::take(&ctx);
+    keycap::set_frame(key_ctx(&ui_st, &view, &settings), settings.key_caps);
     if !ui_st.fonts_set {
         theme::setup(&ctx);
         ui_st.icons = icons::load(&ctx);
@@ -2415,7 +2432,7 @@ fn ui_system(
                     actions.push(Action::Bookmark { save: None, go: None, delete: Some(n) });
                     u.extra.refresh_in = 3;
                 }
-                if ui.button(format!("Запомнить вид ({})", cmds::keys_text(Cmd::Bookmark, &settings))).clicked() {
+                if ui.add(egui::Button::new("Запомнить вид").shortcut_text(keycap::menu(Cmd::Bookmark))).clicked() {
                     u.extra.cmds.push(Cmd::Bookmark);
                     u.extra.refresh_in = 3;
                     ui.close();
@@ -2454,7 +2471,9 @@ fn ui_system(
                 theme::section(ui, "Свет и небо");
                 // the game-light views show the light, sky and fog the map itself sets
                 let mut night = env.night || env.game;
-                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, "Ночь (N)")).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
+                let night_key = keycap::menu(Cmd::Night);
+                let night_text = if night_key.is_empty() { "Ночь".to_string() } else { format!("Ночь ({night_key})") };
+                let r = ui.add_enabled(!env.game, egui::Checkbox::new(&mut night, night_text)).on_hover_text("Луна и туман карты").on_disabled_hover_text(crate::env::GAME_LOCK);
                 theme::mark(ui.ctx(), "view:night", r.rect);
                 if r.changed() {
                     actions.push(Action::Env { night: Some(night), sky: None });
@@ -2507,7 +2526,7 @@ fn ui_system(
                     }
                 });
                 ui.separator();
-                if ui.add_enabled(!view.hidden.is_empty(), egui::Button::new(format!("Показать всё скрытое ({})", view.hidden.len()))).clicked() {
+                if ui.add_enabled(!view.hidden.is_empty(), egui::Button::new(format!("Показать всё скрытое ({})", view.hidden.len())).shortcut_text(keycap::menu(Cmd::ShowAll))).clicked() {
                     actions.push(Action::Show { ids: None });
                     ui.close();
                 }
@@ -2591,13 +2610,20 @@ fn ui_system(
                 let set = &u.icons;
                 let s = &*settings;
                 let mut c = None;
-                let r = theme::icon_button(ui, set, Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true);
-                theme::mark(ui.ctx(), "top:help", r.rect);
+                // a window icon with its key cap, when the key is short enough for the corner
+                let win = |ui: &mut egui::Ui, mark: &str, icon: Icon, tip: &str, on: bool, ok: bool, c: Cmd| {
+                    let (r, capped) = theme::icon_button_key(ui, set, icon, tip, on, ok, 28.0, keycap::cmd(c).as_deref().filter(|_| ok));
+                    theme::mark(ui.ctx(), mark.to_string(), r.rect);
+                    if capped {
+                        keycap::note(ui.ctx(), mark.to_string(), &keycap::cmd(c).unwrap_or_default());
+                    }
+                    r
+                };
+                let r = win(ui, "top:help", Icon::Help, &format!("{} · {}", cmds::tip(Cmd::Help, s), cmds::tip(Cmd::Keys, s)), u.help, true, Cmd::Help);
                 if r.clicked() {
                     c = Some(Cmd::Help);
                 }
-                let g = theme::icon_button(ui, set, Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true);
-                theme::mark(ui.ctx(), "top:settings", g.rect);
+                let g = win(ui, "top:settings", Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true, Cmd::Settings);
                 if g.clicked() {
                     c = Some(Cmd::Settings);
                 }
@@ -2610,7 +2636,11 @@ fn ui_system(
                         for cmd in [Cmd::Problems, Cmd::History, Cmd::Stats, Cmd::Minimap, Cmd::Night, Cmd::Legend, Cmd::Palette] {
                             let d = cmds::def(cmd);
                             let label = if cmd == Cmd::Problems && np > 0 { format!("{} — {np}", d.label) } else { d.label.to_string() };
-                            if ui.button(label).on_hover_text(cmds::tip(cmd, s)).clicked() {
+                            let key = keycap::menu(cmd);
+                            let r = ui.add(egui::Button::new(label).shortcut_text(theme::faint(&key))).on_hover_text(cmds::tip(cmd, s));
+                            theme::mark(ui.ctx(), format!("topmore:{}", d.id), r.rect);
+                            keycap::note_menu(ui.ctx(), format!("topmore:{}", d.id), &key);
+                            if r.clicked() {
                                 if cmd == Cmd::Minimap {
                                     mm.show = !mm.show;
                                 } else {
@@ -2622,27 +2652,26 @@ fn ui_system(
                     });
                     theme::mark(ui.ctx(), "top:more", m.response.rect);
                 } else {
-                    if theme::icon_button(ui, set, Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true).clicked() {
+                    if win(ui, "win:legend", Icon::Legend, &cmds::tip(Cmd::Legend, s), s.legend, true, Cmd::Legend).clicked() {
                         c = Some(Cmd::Legend);
                     }
                     let tip = if env.game { crate::env::GAME_LOCK.to_string() } else { cmds::tip(Cmd::Night, s) };
-                    let r = theme::icon_button(ui, set, Icon::Night, &tip, env.night || env.game, ready && !env.game);
-                    theme::mark(ui.ctx(), "tool:night", r.rect);
+                    let r = win(ui, "tool:night", Icon::Night, &tip, env.night || env.game, ready && !env.game, Cmd::Night);
                     if r.clicked() {
                         c = Some(Cmd::Night);
                     }
-                    if theme::icon_button(ui, set, Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true).clicked() {
+                    if win(ui, "win:minimap", Icon::Minimap, &cmds::tip(Cmd::Minimap, s), mm.show, true, Cmd::Minimap).clicked() {
                         mm.show = !mm.show;
                     }
                     ui.add_space(6.0);
-                    if theme::icon_button(ui, set, Icon::Stats, &cmds::tip(Cmd::Stats, s), u.extra.stats_open, ready).clicked() {
+                    if win(ui, "win:stats", Icon::Stats, &cmds::tip(Cmd::Stats, s), u.extra.stats_open, ready, Cmd::Stats).clicked() {
                         c = Some(Cmd::Stats);
                     }
-                    if theme::icon_button(ui, set, Icon::History, &cmds::tip(Cmd::History, s), u.extra.history_open, ready).clicked() {
+                    if win(ui, "win:history", Icon::History, &cmds::tip(Cmd::History, s), u.extra.history_open, ready, Cmd::History).clicked() {
                         c = Some(Cmd::History);
                     }
                     let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
-                    let r = theme::icon_button(ui, set, Icon::Problems, &format!("{} — найдено {np}", cmds::tip(Cmd::Problems, s)), u.extra.problems_open, ready);
+                    let r = win(ui, "win:problems", Icon::Problems, &format!("{} — найдено {np}", cmds::tip(Cmd::Problems, s)), u.extra.problems_open, ready, Cmd::Problems);
                     if np > 0 {
                         let at = r.rect.right_top() + egui::vec2(-4.0, 5.0);
                         let txt = if np > 99 { "99+".to_string() } else { np.to_string() };
@@ -2653,7 +2682,7 @@ fn ui_system(
                     if r.clicked() {
                         c = Some(Cmd::Problems);
                     }
-                    if theme::icon_button(ui, set, Icon::Palette, &cmds::tip(Cmd::Palette, s), u.extra.palette.is_some(), true).clicked() {
+                    if win(ui, "win:palette", Icon::Palette, &cmds::tip(Cmd::Palette, s), u.extra.palette.is_some(), true, Cmd::Palette).clicked() {
                         c = Some(Cmd::Palette);
                     }
                 }
@@ -2713,8 +2742,7 @@ fn ui_system(
                             let m = m.response.on_hover_text("Шаг привязки к сетке");
                             theme::mark(ui.ctx(), "vt:step", m.rect);
                         }
-                        let r = theme::icon_button(ui, set, *icon, tip, *on, ok);
-                        theme::mark(ui.ctx(), format!("vt:{code}"), r.rect);
+                        let r = win(ui, &format!("vt:{code}"), *icon, tip, *on, ok, *cmd);
                         if r.clicked() {
                             c = Some(*cmd);
                         }
@@ -2825,7 +2853,7 @@ fn ui_system(
                 };
                 let before = ui.cursor().min;
                 u.extra.marks.insert("tile:select", egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
-                if theme::tool_tile_sized(ui, set, if simple { Icon::Move } else { Icon::Select }, label, &tip, t == Tool::Select, true, h) {
+                if theme::tool_tile_key(ui, set, if simple { Icon::Move } else { Icon::Select }, label, &tip, t == Tool::Select, true, h, keycap::cmd(Cmd::ToolSelect).as_deref()) {
                     pick = Some(Tool::Select);
                 }
                 theme::rule(ui);
@@ -2841,14 +2869,14 @@ fn ui_system(
                 }
                 if simple {
                     theme::rule(ui);
-                    if theme::tool_tile_sized(ui, set, Icon::Delete, "Удалить", &cmds::tip(Cmd::Delete, st), false, has_sel || brush_count > 0, h) {
+                    if theme::tool_tile_key(ui, set, Icon::Delete, "Удалить", &cmds::tip(Cmd::Delete, st), false, has_sel || brush_count > 0, h, keycap::cmd(Cmd::Delete).as_deref()) {
                         run.push(Cmd::Delete);
                     }
                     for id in &st.pinned {
                         let Some(d) = cmds::by_id(id) else { continue };
                         let label = more::short(d.cmd).unwrap_or(d.label);
                         let active = more::tool_of(d.cmd).is_some_and(|tl| same(&tl));
-                        if theme::tool_tile_sized(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, true, h) {
+                        if theme::tool_tile_key(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, true, h, keycap::cmd(d.cmd).as_deref()) {
                             run.push(d.cmd);
                         }
                     }
@@ -2857,21 +2885,21 @@ fn ui_system(
             ui.add_space(4.0);
             theme::rule(ui);
             let undo_tip = hist.undo.last().map(|g| format!("Отменить: {} ({})", g.label, cmds::keys_text(Cmd::Undo, st))).unwrap_or_else(|| "Нечего отменять".into());
-            if theme::tool_tile_sized(ui, set, Icon::Undo, "Отменить", &undo_tip, false, !hist.undo.is_empty(), h) {
+            if theme::tool_tile_key(ui, set, Icon::Undo, "Отменить", &undo_tip, false, !hist.undo.is_empty(), h, keycap::cmd(Cmd::Undo).as_deref()) {
                 actions.push(Action::Undo);
             }
             let redo_tip = hist.redo.last().map(|g| format!("Вернуть: {} ({})", g.label, cmds::keys_text(Cmd::Redo, st))).unwrap_or_else(|| "Нечего возвращать".into());
-            if theme::tool_tile_sized(ui, set, Icon::Redo, "Вернуть", &redo_tip, false, !hist.redo.is_empty(), h) {
+            if theme::tool_tile_key(ui, set, Icon::Redo, "Вернуть", &redo_tip, false, !hist.redo.is_empty(), h, keycap::cmd(Cmd::Redo).as_deref()) {
                 actions.push(Action::Redo);
             }
             theme::rule(ui);
             // lit while there is something to save; a snapshot or a scan running does not grey it out
             let save_tip = if dirty { format!("{}: есть несохранённые правки", cmds::tip(Cmd::Save, st)) } else { format!("{}: всё сохранено", cmds::tip(Cmd::Save, st)) };
-            if theme::tool_tile_sized(ui, set, Icon::Save, "Сохранить", &save_tip, dirty, ready && !actions.saving(), h) {
+            if theme::tool_tile_key(ui, set, Icon::Save, "Сохранить", &save_tip, dirty, ready && !actions.saving(), h, keycap::cmd(Cmd::Save).as_deref()) {
                 actions.push(Action::Save { path: None });
             }
             let building = actions.build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) || crate::buildjob::busy();
-            if theme::tool_tile_sized(ui, set, Icon::Build, "Собрать", &format!("{}: черновик, область или полная сборка", cmds::tip(Cmd::Build, st)), building, ready, h) {
+            if theme::tool_tile_key(ui, set, Icon::Build, "Собрать", &format!("{}: черновик, область или полная сборка", cmds::tip(Cmd::Build, st)), building, ready, h, keycap::cmd(Cmd::Build).as_deref()) {
                 crate::buildjob::open_dialog();
             }
             let mut more_click = false;
@@ -3540,6 +3568,10 @@ fn ui_system(
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
+        // key caps drawn last frame by the mark of their button, and the keys menu rows show
+        let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
+        actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));
+        actions.ui_report["menu_keys"] = serde_json::Value::Object(pairs(&u.extra.menu_keys));
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);

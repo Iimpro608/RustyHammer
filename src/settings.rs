@@ -50,6 +50,8 @@ pub struct Settings {
     pub float_bar: bool,
     /// Hints in the status line that follow what is going on.
     pub hints: bool,
+    /// Buttons show the key that does the same, in a small cap.
+    pub key_caps: bool,
     /// The guided tour was seen (finished or skipped).
     pub tour_done: bool,
     /// Where each lesson of «Обучение» stopped.
@@ -111,6 +113,7 @@ impl Default for Settings {
             hotkeys: "default".into(),
             float_bar: true,
             hints: true,
+            key_caps: true,
             tour_done: false,
             lessons: Default::default(),
             place_vary: false,

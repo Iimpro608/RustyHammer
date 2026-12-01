@@ -42,6 +42,11 @@ def night(ed):
 def frame(ed, name):
     ed.call(cmd='camera', **CAM)
     ed.settle(20)
+    # the game light lays its roof cover and buffer in the background: compare finished pictures
+    t0 = time.time()
+    while (ed.call(cmd='status').get('light') or {}).get('busy') and time.time() - t0 < 60:
+        time.sleep(0.3)
+    ed.settle(20)
     a = np.asarray(Image.open(ed.shot(name)).convert('RGB')).astype(float)
     h, w, _ = a.shape
     # the 3D view under the bars, left of the right panel

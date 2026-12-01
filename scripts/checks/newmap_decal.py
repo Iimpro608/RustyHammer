@@ -9,7 +9,8 @@
 - the wall deleted: its picture goes with it, Ctrl+Z brings both back; deleted while the picture is hidden, the
   picture stays: «Проблемы» lists it (lost_decal), the card says so; a new wall a little behind and
   «Прикрепить заново» on the card lay it on the new face;
-- a drag on the ground (terrain) lays a picture bound to the terrain face;
+- a drag on the ground (terrain) lays a picture bound to the terrain face; a sculpt stroke under it lays it on the new
+  ground in the stroke's step, a cut in the wall after that still binds the wall picture, Ctrl+Z undoes both in turn;
 - save → close → reopen keeps both; the draft build has both overlays in the BSP with their materials and faces.
 Usage: newmap_decal.py [scale]. Exits nonzero on any failure."""
 import os, re, struct, sys, time
@@ -267,7 +268,7 @@ try:
     e.settle(6)
     check(info(e, did).get('lost') and e.rect('decal:reattach') is not None, 'the card says it lost its wall and offers «Прикрепить заново»')
     print(e.shot('lost'))
-    e.call(cmd='brush', op='box', lo=[0, 4, 0], hi=[256, 20, 192], material='BRICK/BRICKWALL001A')
+    wall2 = e.call(cmd='brush', op='box', lo=[0, 4, 0], hi=[256, 20, 192], material='BRICK/BRICKWALL001A').get('created')
     e.call(cmd='brush', op='clear')
     e.call(cmd='select', ids=[did])
     e.settle(6)
@@ -290,6 +291,40 @@ try:
     check(len(g) == 1 and len(g0) == 1 and g[0]['normal'][2] > 0.99 and not g[0]['lost'], f'a drag on the ground lays one there: {g}')
     gid = g[0]['id'] if g else None
     print(e.shot('ground'))
+
+    # a sculpt stroke under the ground picture: it is laid on the new ground once the stroke ends, in the
+    # stroke's step; a cut of the wall after it still binds the wall picture; Ctrl+Z takes both back in turn
+    g_before = info(e, gid)
+    go = g_before['origin']
+    e.call(cmd='tool', name='terrain')
+    e.settle(4)
+    r = e.rect('terrain:brush:raise')
+    if r:
+        e.click('terrain:brush:raise', frames=6)
+    n0 = undo_n(e)
+    sp = px(e, (go[0], go[1], go[2]))[0]
+    e.inp({'move': sp}, {'wait': 3}, {'press': 'left'}, *[{'move': [sp[0] + 4 * (k % 4), sp[1] - 2 * (k % 3)]} for k in range(40)], {'release': 'left'}, frames=10)
+    e.settle(10)
+    g1 = info(e, gid)
+    top = e.call(cmd='raycast', **{'from': [g1['origin'][0], g1['origin'][1], 6000]}, dir=[0, 0, -1], ground=True)
+    gz = top['point'][2] if top.get('hit') else None
+    check(undo_n(e) == n0 + 1 and gz is not None and gz - go[2] > 0.5 and abs(g1['origin'][2] - gz) < 1.0 and g1.get('sides') and not g1.get('lost'),
+          f'after the stroke the ground picture lies on the raised ground, one step: {go} -> {g1.get("origin")} ground {gz} sides {g1.get("sides")} undo {n0}->{undo_n(e)}')
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    wall_before = info(e, did)
+    pieces = e.call(cmd='brush', op='cut_add', brush=wall2,
+                    normal=[0, -1, 0], lo=[wall_before['origin'][0] - 6, 4, wall_before['origin'][2] - 6], hi=[wall_before['origin'][0] + 6, 4, wall_before['origin'][2] + 6], shape='rect').get('pieces') or []
+    e.call(cmd='brush', op='clear')
+    e.settle(6)
+    w1 = info(e, did)
+    check(len(pieces) >= 2 and len(w1.get('sides', [])) >= 2 and not w1.get('lost'), f'a cut in the wall after the stroke: the wall picture is bound to the pieces: {pieces} {w1.get("sides")}')
+    keys(e, 'Control', 'z')
+    w2 = info(e, did)
+    check(w2.get('sides') == wall_before.get('sides') and not w2.get('lost'), f'Ctrl+Z: the wall picture back on its whole face: {w2.get("sides")} vs {wall_before.get("sides")}')
+    keys(e, 'Control', 'z')
+    g2 = info(e, gid)
+    check(abs(g2['origin'][2] - go[2]) < 0.01 and g2.get('sides') == g_before.get('sides') and not g2.get('lost'), f'Ctrl+Z again: the ground and its picture as before the stroke: {g2.get("origin")} {g2.get("sides")}')
 
     save(e)
     vmf = open(path, encoding='utf-8', errors='replace').read()

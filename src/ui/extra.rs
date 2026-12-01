@@ -268,7 +268,10 @@ pub fn run_cmds(world: &mut World) {
             continue;
         }
         if matches!(c, cmds::Cmd::Night | cmds::Cmd::Sky) && world.resource::<crate::env::EnvState>().game {
-            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {}", cmds::def(c).label, crate::env::GAME_LOCK));
+            // the key does nothing here: say so where the person looks, not only in the log
+            let msg = format!("{}: {}", cmds::def(c).label, crate::env::GAME_LOCK);
+            world.resource_mut::<Actions>().last_ui = Some(msg.clone());
+            world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
             continue;
         }
         if ui_command(world, c) {

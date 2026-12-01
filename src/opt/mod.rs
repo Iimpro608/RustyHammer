@@ -1606,7 +1606,7 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         return summary::op(world, &req.op);
     }
     if req.op.starts_with("nav") {
-        return nav::op(world, &req.op, req.path);
+        return nav::op(world, &req.op, req.path, req.index);
     }
     if req.op.starts_with("fade") {
         return fade::op(world, &req.op, req.index);

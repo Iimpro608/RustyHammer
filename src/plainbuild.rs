@@ -797,11 +797,12 @@ fn close_work(work: &Path, out: &Path, name: &str) {
 }
 
 /// `to` replaced by `from` only once the new file is whole: a copy beside it, then a rename over it.
-fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let part = to.with_extension("bsp.rh_part");
+    let ext = to.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let part = to.with_extension(format!("{ext}.rh_part"));
     let r = std::fs::copy(from, &part).and_then(|n| if n == std::fs::metadata(from)?.len() { Ok(()) } else { Err(std::io::Error::other("копия неполная")) });
     match r.and_then(|_| std::fs::rename(&part, to)) {
         Ok(()) => Ok(()),

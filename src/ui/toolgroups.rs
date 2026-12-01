@@ -158,9 +158,11 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Клин", "Тяните от низа к верху — наклонный клин: пандус, откос", false, "ramp"),
     tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", false, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
+    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolFaces, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; тяните — размер", true, false),
     t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по сетке, чтобы создать выбранную форму", false, false),
     t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного блока; Alt — вверх и вниз", false, false),
     t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного блока — он распадётся на два", false, false),
+    t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::BuildStairs, "Приставная", "Тяните по стене снизу вверх — лестница, по которой игрок залезает", false, false),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф». Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
@@ -287,7 +289,7 @@ impl Groups {
 /// The open group's row of tools, to the right of the strip next to its tile.
 #[allow(clippy::too_many_arguments)]
 /// The open group's row beside the strip; returns where it was drawn.
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
     g.light_float = g.open.is_none() && g.light_pin;
@@ -324,7 +326,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let tile_w = |label: &str| if h < 38.0 { w } else { w.max(ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x) + 14.0) };
     // egui squeezes tiles to the room left on screen and their captions then run together: what does not
     // fit goes behind «…» instead (a large interface on a small window)
-    let room = theme::work_rect().right() - strip.right() - 16.0;
+    let room = theme::work_rect().right().min(right) - strip.right() - 16.0;
     let (mut front, mut back) = (front, back);
     let held_id = holding(tool, mode).map(|h| h.id);
     loop {

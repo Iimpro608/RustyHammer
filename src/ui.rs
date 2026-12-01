@@ -9,11 +9,16 @@ mod bounds;
 pub(crate) mod starter;
 mod heightmap;
 mod foreign;
+mod leak;
+pub(crate) mod ready;
+mod cubemaps;
+mod sendpack;
 mod card;
 mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
 pub(crate) mod ladder;
+mod decal;
 mod grips;
 mod guide;
 mod handles;
@@ -92,6 +97,7 @@ pub enum Tool {
     Clip,
     Cutout,
     Ladder,
+    Decal,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -120,6 +126,7 @@ impl Tool {
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
             Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
+            Tool::Decal => ("Наклейка", "щелчок по стене, полу или земле кладёт картинку, потяните — размер; кружок — повернуть; Esc — хватит"),
         }
     }
 
@@ -246,6 +253,8 @@ pub struct UiState {
     pub cut: cutout::CutUi,
     /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
     pub ladder: ladder::LadderUi,
+    /// «Наклейка»: the picture chosen, the one being laid or turned.
+    pub decal: decal::DecalUi,
     pub grips: grips::Grips,
     /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
     pub(crate) lift: lift::Lift,
@@ -367,6 +376,7 @@ impl UiState {
             clip_line: None,
             cut: Default::default(),
             ladder: Default::default(),
+            decal: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
             browser: browser::BrowserUi::default(),
@@ -408,7 +418,9 @@ pub fn add(app: &mut App) {
         .add_systems(Update, cutout::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, ladder::draw.after(actions::run_actions))
-        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
+        .add_systems(EguiPrimaryContextPass, decal::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, decal::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), cubemaps::system.after(ui_system), sendpack::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
 
@@ -471,6 +483,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Clip => Tool::Clip,
             ToolReq::Cutout => Tool::Cutout,
             ToolReq::Ladder => Tool::Ladder,
+            ToolReq::Decal => Tool::Decal,
         };
     }
 }
@@ -625,7 +638,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Ladder) {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Ladder | Tool::Decal) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
     } else if let Some(r) = ui.extra.rpress.as_mut() {
         r.frames += 1;
@@ -1695,6 +1708,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Ladder => {
             world.resource_mut::<UiState>().ghost_origin = None;
             ladder::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Decal => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            decal::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -3062,7 +3079,9 @@ fn ui_system(
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         let row = if view.mode == crate::modes::Mode::All {
-            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run)
+            // the row stays over the 3D view: over the right panel it covered the card under it
+            let right = u.view_rect.map(|r| r.max.x / u.zoom.max(0.1)).unwrap_or(theme::work_rect().right());
+            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, &mut run)
         } else {
             // no group rows in a mode; «Свет и мир» keeps the light bar beside the strip
             let world_mode = view.mode == crate::modes::Mode::World;
@@ -3126,6 +3145,9 @@ fn ui_system(
         things::cursor_hint(ui.ctx(), u);
         if let (Tool::Block, Some(lib), false) = (&u.tool, lib.as_deref(), u.mech.zone || u.mech.clip) {
             block_material(ui, u, &mut face_ui, &lib.vfs);
+        }
+        if let (Tool::Decal, Some(lib)) = (&u.tool, lib.as_deref()) {
+            decal::card(ui, u, &mut face_ui, &lib.vfs, &mut actions);
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;

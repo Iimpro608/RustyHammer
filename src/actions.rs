@@ -723,6 +723,17 @@ pub enum Action {
         #[serde(default)]
         close: bool,
     },
+    /// The leak trail of the last build: op state, show (draw it, fly to the hole), hide.
+    Leak(crate::leak::LeakReq),
+    /// «Проверить карту»: op state, scan, open (with the hole test), close, holes.
+    Ready(crate::ready::ReadyReq),
+    /// «Собрать отражения»: op state, ask, cancel, run (the game takes them), close.
+    Cubemaps(crate::cubemaps::CubeReq),
+    /// «Упаковать карту для отправки»: op state, open, refresh, pack, close.
+    SendPack(crate::content::sendpack::SendReq),
+    /// «Наклейка» (info_overlay): op place (from, dir, material, size, angle), shape (overlay, size, angle, material,
+    /// stroke), reattach (overlay), info, materials (query).
+    Decal(crate::decal::DecalReq),
     Quit,
 }
 
@@ -830,7 +841,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -894,6 +905,7 @@ pub enum ToolReq {
     Cutout,
     /// «Приставная лестница»: a climb dragged up a wall.
     Ladder,
+    Decal,
 }
 
 #[derive(Resource)]
@@ -1036,12 +1048,17 @@ fn source_angles(tf: &Transform, ctl: &CamCtl) -> (f32, f32) {
 /// Points the view at the entities from a little above, keeping the heading.
 pub(crate) fn focus_ids(world: &mut World, ids: &[u64]) -> ActionResult {
     let ents = world.resource::<Ents>();
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
     for id in ids {
         if let Some(pi) = ents.pick.get(id) {
             lo = lo.min(pi.lo);
             hi = hi.max(pi.hi);
+        } else if let Some(i) = brushes.and_then(|b| b.info.get(id)) {
+            let (a, b) = (Vec3::from_array(to_bevy32(i.geo.lo.map(|v| v as f32))), Vec3::from_array(to_bevy32(i.geo.hi.map(|v| v as f32))));
+            lo = lo.min(a.min(b));
+            hi = hi.max(a.max(b));
         }
     }
     if lo.x > hi.x {
@@ -1603,6 +1620,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Io(r) => crate::outputs::action(world, r),
         Action::Mech(r) => crate::mech::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
+        Action::Leak(r) => crate::leak::op(world, r),
+        Action::Ready(r) => crate::ready::op(world, r),
+        Action::Cubemaps(r) => crate::cubemaps::op(world, r),
+        Action::SendPack(r) => crate::content::sendpack::op(world, r),
+        Action::Decal(r) => crate::decal::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -2143,8 +2165,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 None => Err(world.resource_mut::<History>().failed.take().unwrap_or_else(|| if redo { "nothing to redo" } else { "nothing to undo" }.into())),
             }
         }
+        // brush ids are framed as well as things
         Action::Focus { ids } => (|| {
-            let ids = target_ids(world, &ids)?;
+            let ids = match ids {
+                Some(v) if !v.is_empty() && v.iter().all(|id| world.resource::<Editor>().doc.solid(*id).is_some() || world.resource::<Editor>().doc.get(*id).is_some()) => v,
+                other => target_ids(world, &other)?,
+            };
             focus_ids(world, &ids)
         })(),
         Action::Teleport { name } => {
@@ -2513,6 +2539,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
                 "ladder" => Some(ToolReq::Ladder),
+                "decal" => Some(ToolReq::Decal),
                 _ => None,
             };
             match t {

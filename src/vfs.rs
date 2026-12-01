@@ -35,6 +35,12 @@ impl Source {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Origin {
+    Base,
+    Own { from: String, bytes: u64 },
+}
+
 pub struct Vfs {
     map: HashMap<String, Src>,
     vpks: Vec<source_vpk::Vpk>,
@@ -59,7 +65,7 @@ struct Overlay {
 }
 
 /// Top-level content folders that are indexed.
-const INDEXED: [&str; 4] = ["materials", "models", "sound", "scripts"];
+const INDEXED: [&str; 5] = ["materials", "models", "sound", "scripts", "particles"];
 
 fn indexed(n: &str) -> bool {
     INDEXED.iter().any(|d| n.len() > d.len() && n.starts_with(d) && n.as_bytes()[d.len()] == b'/')
@@ -333,6 +339,16 @@ impl Vfs {
         self.set_project(root);
     }
 
+    /// Every path under a folder (`particles/`), from the project and from everything mounted.
+    pub fn files_under(&self, prefix: &str) -> Vec<String> {
+        let p = normalize(prefix);
+        let mut v: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(&p)).cloned().collect();
+        v.extend(self.map.keys().filter(|k| k.starts_with(&p)).cloned());
+        v.sort();
+        v.dedup();
+        v
+    }
+
     pub fn project_root(&self) -> Option<PathBuf> {
         self.project.read().unwrap().root.clone()
     }
@@ -442,6 +458,28 @@ impl Vfs {
             }
             Src::Vpk(_) => None,
         }
+    }
+
+    /// Where a player gets the file from: `Base` for the game's own VPKs (every player has them), else the place
+    /// it is read from here — the project, an addon or a folder — with its size. None when it is nowhere.
+    pub fn source_of(&self, rel: &str) -> Option<Origin> {
+        let key = normalize(rel);
+        if let Some(p) = self.project.read().unwrap().files.get(&key) {
+            return Some(Origin::Own { from: "проект".into(), bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) });
+        }
+        // an addon here may shadow a game file; the player still has the game's own
+        if self.vpks.iter().any(|v| v.contains(&key)) {
+            return Some(Origin::Base);
+        }
+        Some(match self.map.get(&key)? {
+            Src::Vpk(_) => Origin::Base,
+            Src::Gma(i, _, len) => Origin::Own { from: self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), bytes: *len },
+            Src::Loose(p) => {
+                let root = self.roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.as_os_str().len());
+                let from = root.and_then(|r| r.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                Origin::Own { from, bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
+            }
+        })
     }
 
     pub fn origin(&self, rel: &str) -> Option<String> {

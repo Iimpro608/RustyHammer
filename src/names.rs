@@ -75,6 +75,7 @@ pub fn class_ru(class: &str) -> String {
         "info_node" => "Узел пути NPC",
         "info_lighting" => "Точка освещения",
         "infodecal" => "Наклейка",
+        "info_overlay" => "Наклейка",
         "sky_camera" => "Камера 3D-неба",
         "shadow_control" => "Тени",
         "water_lod_control" => "Дальность воды",

@@ -599,3 +599,19 @@ Each was reproduced first; each check fails on the code before the fix.
 - Through ownport.py, 1.0 and 1.5: t2h 34/34, t2 23/23 (held press +46.9), t7s 27/27, tsn new 67/67; unit tests
   in `sculpt::` 3/3.
 - Not covered: Noise brush under the cap with real input (unit-level only); mirror copies under the cap.
+
+### Per-point cap: robustness (2026-12-01)
+
+- The press record checks each patch entry against the patch as it is now (face, side, vertex count) and starts
+  that entry again on mismatch; a changed patch count drops the whole record; a vertex past the record gets no
+  room. The press-start height is used only when its snapshot still fits the patch. No indexing can panic here.
+- Patches that seam closing moves but the brush did not touch get their pre-dab heights as baseline, so a seam
+  shared by two patches moves at most 48 from where the press found it on both sides.
+- Rule for Shift during a press: smoothing does not count against the limit. When shaping resumes, the limit is
+  measured from the press-start height as before; a point already outside it is never taken further out, it can
+  only move back in.
+- The «предел» hint shows only when the limit changed the target of the middle of the brush (Noise included).
+- A press ends as a release would (one undo step) when the tool changes, on Esc, when the window loses focus,
+  when the button is up without the brush seeing it, or is dropped when the map is replaced (`guard_stroke`).
+- Unit tests: record mismatch, seam baseline, shaping after smoothing (sculpt:: 6/6). t2h now also checks every
+  stroke for seam vertices moved, the deepest change ≤ 48 and no gap at seams.

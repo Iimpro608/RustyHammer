@@ -257,6 +257,18 @@ try:
         e.settle(8)
         save(e)
         v1 = verts(VMF)
+        # over every patch the stroke reached, seams included: nothing past the cap, and the copies of a seam vertex
+        # in neighbouring patches still at one height
+        moved = [(w[2] - q[2], q) for q, w in zip(v0, v1) if abs(w[2] - q[2]) > 0.01]
+        seams, split = {}, 0.0
+        for q, w in zip(v0, v1):
+            seams.setdefault((round(q[0], 1), round(q[1], 1)), []).append((q[2], w[2]))
+        for c_ in seams.values():
+            if len(c_) > 1 and max(x for x, _ in c_) - min(x for x, _ in c_) < 0.01:
+                split = max(split, max(y for _, y in c_) - min(y for _, y in c_))
+        shared = sum(1 for _, q in moved if len(seams[(round(q[0], 1), round(q[1], 1))]) > 1)
+        deepest = max((abs(d_) for d_, _ in moved), default=0.0)
+        check(deepest <= CAP and split < 0.05 and shared > 0, f'{name}: {shared} seam vertices moved, deepest change {deepest:.2f} (cap 48), widest gap at a seam {split:.3f}')
         L = math.hypot(b_[0] - a_[0], b_[1] - a_[1])
         ux, uy = (b_[0] - a_[0]) / L, (b_[1] - a_[1]) / L
         # the deepest point of each cross-section of the stroke: from a low camera the cursor's ground point slides

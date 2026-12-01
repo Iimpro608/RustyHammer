@@ -243,6 +243,8 @@ pub struct UiState {
     sel_radius: f32,
     rand_scale: [f32; 2],
     pub(crate) extra: extra::ExtraUi,
+    /// Esc was taken by the keys this frame.
+    esc_done: bool,
 }
 
 impl UiState {
@@ -333,6 +335,7 @@ impl UiState {
             sel_radius: 512.0,
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
+            esc_done: false,
         }
     }
 }
@@ -694,6 +697,7 @@ fn hotkeys(
     mut world_ui: ResMut<crate::world::WorldUi>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
+    ui.esc_done = false;
     if ui.typing || buttons.pressed(MouseButton::Right) || ui.drag.is_some() {
         return;
     }
@@ -703,6 +707,7 @@ fn hotkeys(
     let jp = |k| keys.just_pressed(k);
     let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty());
     if jp(KeyCode::Escape) {
+        ui.esc_done = true;
         // the topmost thing goes first: a menu or the command search over the large catalogue closes alone
         if ui.extra.ctx.is_some() {
             ui.extra.ctx = None;
@@ -766,17 +771,18 @@ fn hotkeys(
         }
         return;
     }
-    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it
-    if ui.extra.ctx.is_some() || ui.popup_open {
-        return;
-    }
-    if ui.browser.big {
+    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it (a tile's
+    // tooltip counts as an open popup, so it is not let stop the few keys that work over it)
+    if ui.browser.big && ui.extra.ctx.is_none() {
         // the keys that do not touch the map behind it still work
         for code in keys.get_just_pressed() {
             if let Some(c @ (Cmd::Palette | Cmd::Search | Cmd::Help | Cmd::Keys | Cmd::Save | Cmd::Settings)) = cmds::bound(&set, *code, ctrl, shift, alt) {
                 ui.extra.cmds.push(c);
             }
         }
+        return;
+    }
+    if ui.extra.ctx.is_some() || ui.popup_open {
         return;
     }
     if jp(KeyCode::Tab) && !ctrl {
@@ -2888,7 +2894,8 @@ fn ui_system(
         u.browser.big = false;
     }
     if u.browser.big {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Esc typed in its search field; one taken by the keys above or by the command search over it is not its
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !u.esc_done && u.extra.palette.is_none() && u.extra.ctx.is_none() {
             u.browser.big = false;
         } else {
             browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect);

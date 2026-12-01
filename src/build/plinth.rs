@@ -6,11 +6,13 @@
 //! A plinth next to an existing one takes its top, and where the two make one rectangle they become one
 //! block.
 
+use std::collections::{HashMap, HashSet};
+
 use bevy::prelude::*;
 
 use super::parts::{Built, Part, Slab};
 use super::{geom, ground, room, Found};
-use super::geom::{add2, left, mul2, sub2, unit2, V2};
+use super::geom::{add2, left, mul2, sub2, unit2, V2, Wall};
 
 /// How far the block stands out past the walls' faces.
 pub const LEDGE: f64 = 4.0;
@@ -149,26 +151,202 @@ pub fn under_room(world: &World, parts: &[Found], a: V2, b: V2, t: f64, h: f64, 
     Ok(Plinth { remove, add, top })
 }
 
-/// The plinth under a free-standing wall from `a` to `b`: a strip a ledge wider than the wall, past its
-/// ends where they stand free, up to them where they stand on a plinth already.
-#[allow(clippy::too_many_arguments)]
-pub fn under_wall(world: &World, parts: &[Found], a: V2, b: V2, t: f64, h: f64, sink: f64, top_mat: &str, side_mat: &str) -> Result<Plinth, String> {
+/// The strip under a wall from `a` to `b`, `t` thick, and the tops of the plinths its ends stand on. An end
+/// standing on another plinth stops at it; a free end gets the ledge past it.
+fn strip(others: &[(u64, Slab, Option<String>)], a: V2, b: V2, t: f64) -> (Vec<V2>, Option<f64>, Option<f64>) {
     let d = unit2(sub2(b, a));
     let n = left(d);
     let w2 = t / 2.0 + LEDGE;
-    let existing = plinths(parts);
-    let on = |p: V2| existing.iter().find(|(_, s, _)| room::inside(&s.poly, p)).map(|(_, s, _)| s.z1);
+    let on = |p: V2| others.iter().find(|(_, s, _)| room::inside(&s.poly, p)).map(|(_, s, _)| s.z1);
     let (ta, tb) = (on(a), on(b));
     let ea = if ta.is_some() { 0.0 } else { w2 };
     let eb = if tb.is_some() { 0.0 } else { w2 };
     let (p0, p1) = (sub2(a, mul2(d, ea)), add2(b, mul2(d, eb)));
-    let poly = vec![sub2(p0, mul2(n, w2)), sub2(p1, mul2(n, w2)), add2(p1, mul2(n, w2)), add2(p0, mul2(n, w2))];
+    (vec![sub2(p0, mul2(n, w2)), sub2(p1, mul2(n, w2)), add2(p1, mul2(n, w2)), add2(p0, mul2(n, w2))], ta, tb)
+}
+
+/// The plinth under a free-standing wall from `a` to `b`: a strip a ledge wider than the wall, past its
+/// ends where they stand free, up to them where they stand on a plinth already.
+#[allow(clippy::too_many_arguments)]
+pub fn under_wall(world: &World, parts: &[Found], a: V2, b: V2, t: f64, h: f64, sink: f64, top_mat: &str, side_mat: &str) -> Result<Plinth, String> {
+    let (poly, ta, tb) = strip(&plinths(parts), a, b, t);
     let (lo, hi) = ground_span(world, &poly).ok_or("под стеной нет земли")?;
     let top = match ta.or(tb) {
         Some(z) if z >= hi + 1.0 => z,
         _ => (hi + h).round(),
     };
     Ok(Plinth { remove: vec![], add: vec![block(poly, (lo - sink).floor(), top, top_mat, side_mat, None)], top })
+}
+
+// ------------------------------------------------------------------------------------------ links
+//
+// A plinth belongs to the walls standing on it: their base on its top, the middle of each over it. A block
+// whose group holds nothing else is a foundation of its own («Фундамент», or a plinth let go of its walls):
+// walls stand on it, but it does not follow them.
+
+fn slab_of(f: &Found) -> Option<&Slab> {
+    match &f.built.part {
+        Part::Slab(s) if s.kind == "found" => Some(s),
+        _ => None,
+    }
+}
+
+/// Plinths that can go with walls, with their slabs: not foundations of their own (alone in their group).
+fn linkable(parts: &[Found]) -> Vec<(u64, &Slab)> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for g in parts.iter().filter_map(|f| f.built.group.as_deref()) {
+        *count.entry(g).or_default() += 1;
+    }
+    parts.iter().filter_map(|f| slab_of(f).filter(|_| f.built.group.as_deref().is_none_or(|g| count[g] > 1)).map(|s| (f.ent, s))).collect()
+}
+
+fn link_of(cands: &[(u64, &Slab)], w: &Wall) -> Option<u64> {
+    cands.iter().filter(|(_, s)| stands_on(w, s)).min_by(|x, y| room::poly_area(&x.1.poly).total_cmp(&room::poly_area(&y.1.poly))).map(|x| x.0)
+}
+
+/// Every wall standing on a plinth that goes with it: (wall, plinth).
+pub fn links(parts: &[Found]) -> Vec<(u64, u64)> {
+    let cands = linkable(parts);
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    parts
+        .iter()
+        .filter_map(|f| match &f.built.part {
+            Part::Wall(w) => link_of(&cands, w).map(|p| (f.ent, p)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Inside a convex counter-clockwise outline, or within `tol` of it.
+fn within(poly: &[V2], p: V2, tol: f64) -> bool {
+    let n = poly.len();
+    (0..n).all(|i| {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        let l = geom::len2(sub2(b, a)).max(1e-9);
+        geom::cross2(sub2(b, a), sub2(p, a)) / l >= -tol
+    })
+}
+
+fn stands_on(w: &Wall, s: &Slab) -> bool {
+    (w.base - s.z1).abs() <= 0.5 && within(&s.poly, mul2(add2(w.a, w.b), 0.5), 0.01)
+}
+
+/// The plinth wall `ent` stands on and that goes with it.
+pub fn of_wall(parts: &[Found], ent: u64) -> Option<u64> {
+    let f = parts.iter().find(|f| f.ent == ent)?;
+    let Part::Wall(w) = &f.built.part else { return None };
+    link_of(&linkable(parts), w)
+}
+
+/// The plinths under the walls of group `g`.
+pub fn of_group(parts: &[Found], g: &str) -> Vec<u64> {
+    let mine: HashSet<u64> = parts.iter().filter(|f| f.built.group.as_deref() == Some(g)).map(|f| f.ent).collect();
+    let mut v: Vec<u64> = links(parts).into_iter().filter(|(w, _)| mine.contains(w)).map(|x| x.1).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The walls on each plinth.
+fn riders_all(parts: &[Found]) -> HashMap<u64, Vec<u64>> {
+    let mut m: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (w, p) in links(parts) {
+        m.entry(p).or_default().push(w);
+    }
+    m
+}
+
+/// The walls standing on plinth `ent`.
+pub fn riders(parts: &[Found], ent: u64) -> Vec<u64> {
+    riders_all(parts).remove(&ent).unwrap_or_default()
+}
+
+/// Plinths that go with a set of parts: every one whose walls are all in it. (plinth, one of its walls)
+pub fn taken_along(parts: &[Found], has: &dyn Fn(u64) -> bool) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = riders_all(parts).into_iter().filter(|(_, r)| r.iter().all(|e| has(*e))).map(|(p, r)| (p, r[0])).collect();
+    v.sort();
+    v
+}
+
+/// What a delete of `gone` takes: the plinths left with no wall go too, a plinth still carrying a wall that
+/// stays is kept.
+pub fn deleted(parts: &[Found], gone: &[u64]) -> Vec<u64> {
+    let on = riders_all(parts);
+    let mut out: Vec<u64> = gone.iter().copied().filter(|e| on.get(e).is_none_or(|r| r.iter().all(|w| gone.contains(w)))).collect();
+    for (p, _) in taken_along(parts, &|e| gone.contains(&e)) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn wall_box(w: &Wall) -> Rect {
+    let e = w.t / 2.0 + LEDGE;
+    Rect { x0: w.a[0].min(w.b[0]) - e, y0: w.a[1].min(w.b[1]) - e, x1: w.a[0].max(w.b[0]) + e, y1: w.a[1].max(w.b[1]) + e }
+}
+
+fn walls_box(ws: &[Wall]) -> Option<Rect> {
+    ws.iter().map(wall_box).reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) })
+}
+
+/// Plinths under the walls an edit writes again, refitted to them: `remove[i]` becomes `add[i]`. A free
+/// wall's strip is laid again along the wall; a rectangular plinth moves each side that stood a ledge past
+/// its walls, so a side shared with another room or cut short beside another plinth stays. `low` gives the
+/// bottom for an outline on the ground there, when it is known. Returns (old plinth, new one).
+pub fn refit(parts: &[Found], remove: &[u64], add: &[Built], low: &dyn Fn(&[V2]) -> Option<f64>) -> Vec<(u64, Built)> {
+    let now = |e: u64| -> Option<Wall> {
+        let i = remove.iter().position(|x| *x == e)?;
+        match add.get(i).map(|b| &b.part) {
+            Some(Part::Wall(w)) => Some(w.clone()),
+            _ => None,
+        }
+    };
+    let on = riders_all(parts);
+    let mut out = Vec::new();
+    for f in parts {
+        let Some(s) = slab_of(f) else { continue };
+        let Some(r) = on.get(&f.ent) else { continue };
+        if remove.contains(&f.ent) || !r.iter().any(|e| remove.contains(e)) {
+            continue;
+        }
+        let old: Vec<Wall> = r.iter().filter_map(|e| parts.iter().find(|x| x.ent == *e)).filter_map(|x| if let Part::Wall(w) = &x.built.part { Some(w.clone()) } else { None }).collect();
+        let new: Vec<Wall> = r.iter().zip(&old).map(|(e, w)| now(*e).unwrap_or_else(|| w.clone())).collect();
+        if old.iter().zip(&new).all(|(o, n)| o.a == n.a && o.b == n.b && o.t == n.t) {
+            continue;
+        }
+        let poly = if f.built.group.is_none() && new.len() == 1 {
+            let others: Vec<(u64, Slab, Option<String>)> = plinths(parts).into_iter().filter(|x| x.0 != f.ent).collect();
+            strip(&others, new[0].a, new[0].b, new[0].t).0
+        } else {
+            let (Some(p), Some(bo), Some(bn)) = (Rect::of(&s.poly), walls_box(&old), walls_box(&new)) else { continue };
+            let mut q = p;
+            let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+            if near(p.x0, bo.x0) {
+                q.x0 = bn.x0;
+            }
+            if near(p.y0, bo.y0) {
+                q.y0 = bn.y0;
+            }
+            if near(p.x1, bo.x1) {
+                q.x1 = bn.x1;
+            }
+            if near(p.y1, bo.y1) {
+                q.y1 = bn.y1;
+            }
+            if q == p || q.x1 - q.x0 < 16.0 || q.y1 - q.y0 < 16.0 {
+                continue;
+            }
+            q.poly()
+        };
+        let mut n = s.clone();
+        n.z0 = low(&poly).map_or(s.z0, |z| z.min(s.z1 - 4.0));
+        n.poly = poly;
+        out.push((f.ent, Built { part: Part::Slab(n), group: f.built.group.clone() }));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -186,5 +364,144 @@ mod tests {
         assert!(a.meets(&Rect { x0: 100.0, y0: 10.0, x1: 150.0, y1: 40.0 }));
         assert!(!a.meets(&Rect { x0: 100.0, y0: 50.0, x1: 150.0, y1: 90.0 }));
         assert_eq!(Rect::of(&a.poly()), Some(a));
+    }
+
+    fn wall(ent: u64, a: V2, b: V2, base: f64, t: f64, group: Option<&str>) -> Found {
+        let mats = geom::Mats { out: "O".into(), inn: "I".into(), edge: "E".into() };
+        let w = Wall { a, b, bottom: base, base, top: base + 128.0, t, mats, openings: vec![], crenel: 0.0 };
+        Found { ent, solids: vec![], built: Built { part: Part::Wall(w), group: group.map(str::to_string) } }
+    }
+
+    fn found(ent: u64, poly: Vec<V2>, z1: f64, group: Option<&str>) -> Found {
+        Found { ent, solids: vec![], built: block(poly, -40.0, z1, "T", "S", group.map(str::to_string)) }
+    }
+
+    fn bbox(b: &Built) -> (Rect, f64, f64) {
+        let Part::Slab(s) = &b.part else { panic!("not a slab") };
+        let r = Rect {
+            x0: s.poly.iter().map(|p| p[0]).fold(f64::MAX, f64::min),
+            y0: s.poly.iter().map(|p| p[1]).fold(f64::MAX, f64::min),
+            x1: s.poly.iter().map(|p| p[0]).fold(f64::MIN, f64::max),
+            y1: s.poly.iter().map(|p| p[1]).fold(f64::MIN, f64::max),
+        };
+        (r, s.z0, s.z1)
+    }
+
+    fn room_parts(base: f64) -> Vec<Found> {
+        let (a, b) = ([0.0, 0.0], [256.0, 192.0]);
+        let r = room::rect(a, b);
+        let mut v: Vec<Found> = (0..4).map(|i| wall(i as u64 + 1, r[i], r[(i + 1) % 4], base, 8.0, Some("r1"))).collect();
+        v.push(found(10, room::rect([-8.0, -8.0], [264.0, 200.0]), base, Some("r1")));
+        v
+    }
+
+    #[test]
+    fn a_plinth_goes_with_the_walls_standing_on_it() {
+        let (a, b) = ([0.0, 0.0], [256.0, 0.0]);
+        let s = strip(&[], a, b, 8.0).0;
+        let parts = vec![wall(1, a, b, 16.0, 8.0, None), found(2, s.clone(), 16.0, None)];
+        assert_eq!(of_wall(&parts, 1), Some(2));
+        assert_eq!(riders(&parts, 2), vec![1]);
+        // a wall over it but not on its top does not
+        let high = vec![wall(1, a, b, 48.0, 8.0, None), found(2, s.clone(), 16.0, None)];
+        assert_eq!(of_wall(&high, 1), None);
+        // a block alone in its group is a foundation of its own: let go, or a «Фундамент»
+        let loose = vec![wall(1, a, b, 16.0, 8.0, None), found(2, s, 16.0, Some("r7"))];
+        assert_eq!(of_wall(&loose, 1), None);
+        assert!(links(&loose).is_empty());
+
+        let room = room_parts(16.0);
+        assert_eq!(of_group(&room, "r1"), vec![10]);
+        assert_eq!(riders(&room, 10), vec![1, 2, 3, 4]);
+        assert_eq!(taken_along(&room, &|e| e <= 4), vec![(10, 1)]);
+        assert!(taken_along(&room, &|e| e <= 3).is_empty());
+        // a whole room deleted takes its plinth, one wall of it does not
+        assert!(deleted(&room, &[1, 2, 3, 4]).contains(&10));
+        assert_eq!(deleted(&room, &[2]), vec![2]);
+        assert_eq!(deleted(&parts, &[1]), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_joined_plinth_carries_both_rooms() {
+        // the second room's block joined the first one's and kept its group
+        let mut parts = room_parts(16.0);
+        parts.push(wall(5, [256.0, 0.0], [512.0, 0.0], 16.0, 8.0, Some("r2")));
+        parts.push(wall(6, [512.0, 0.0], [512.0, 192.0], 16.0, 8.0, Some("r2")));
+        parts.push(wall(7, [512.0, 192.0], [256.0, 192.0], 16.0, 8.0, Some("r2")));
+        if let Part::Slab(s) = &mut parts[4].built.part {
+            s.poly = room::rect([-8.0, -8.0], [520.0, 200.0]);
+        }
+        assert_eq!(of_group(&parts, "r2"), vec![10]);
+        // the first room deleted leaves it under the second
+        assert!(!deleted(&parts, &[1, 2, 3, 4, 10]).contains(&10));
+        assert!(taken_along(&parts, &|e| e <= 4).is_empty());
+        // the second room's far wall moved out: only that side of the block follows
+        let mut w6 = parts[6].built.clone();
+        if let Part::Wall(w) = &mut w6.part {
+            w.a[0] += 64.0;
+            w.b[0] += 64.0;
+        }
+        let r = refit(&parts, &[6], &[w6], &|_: &[V2]| None);
+        assert_eq!(r.len(), 1);
+        assert_eq!(bbox(&r[0].1).0, Rect { x0: -8.0, y0: -8.0, x1: 584.0, y1: 200.0 });
+    }
+
+    #[test]
+    fn a_free_walls_strip_is_laid_again_along_it() {
+        let (a, b) = ([0.0, 0.0], [256.0, 0.0]);
+        let parts = vec![wall(1, a, b, 16.0, 8.0, None), found(2, strip(&[], a, b, 8.0).0, 16.0, None)];
+        let edit = |f: &dyn Fn(&mut Wall)| {
+            let mut n = parts[0].built.clone();
+            if let Part::Wall(w) = &mut n.part {
+                f(w);
+            }
+            let r = refit(&parts, &[1], &[n], &|_: &[V2]| None);
+            assert_eq!(r.len(), 1);
+            assert_eq!(r[0].0, 2);
+            assert_eq!(r[0].1.group, None);
+            bbox(&r[0].1)
+        };
+        // moved by its middle handle
+        let (m, z0, z1) = edit(&|w| {
+            w.a[1] += 64.0;
+            w.b[1] += 64.0;
+        });
+        assert_eq!((m, z0, z1), (Rect { x0: -8.0, y0: 56.0, x1: 264.0, y1: 72.0 }, -40.0, 16.0));
+        // made longer at its end
+        assert_eq!(edit(&|w| w.b[0] = 320.0).0, Rect { x0: -8.0, y0: -8.0, x1: 328.0, y1: 8.0 });
+        // made thicker
+        assert_eq!(edit(&|w| w.t = 16.0).0, Rect { x0: -12.0, y0: -12.0, x1: 268.0, y1: 12.0 });
+        // a change that leaves its line alone leaves the strip
+        let mut n = parts[0].built.clone();
+        if let Part::Wall(w) = &mut n.part {
+            w.top += 32.0;
+            w.crenel = 16.0;
+        }
+        assert!(refit(&parts, &[1], &[n], &|_: &[V2]| None).is_empty());
+        // the bottom goes down to new ground when it is known
+        let mut n = parts[0].built.clone();
+        if let Part::Wall(w) = &mut n.part {
+            w.b[0] = 300.0;
+        }
+        let r = refit(&parts, &[1], &[n], &|_: &[V2]| Some(-90.0));
+        assert_eq!(bbox(&r[0].1).1, -90.0);
+    }
+
+    #[test]
+    fn a_room_wall_moved_by_its_arrow_takes_the_plinth_side() {
+        let parts = room_parts(16.0);
+        // wall 2 is the east one, (256,0) to (256,192); its left normal points west, into the room
+        let (remove, add) = room::move_wall(&parts, 2, 64.0).unwrap();
+        assert!(!remove.contains(&10), "the plinth is not moved as a floor");
+        let r = refit(&parts, &remove, &add, &|_: &[V2]| None);
+        assert_eq!(r.len(), 1);
+        assert_eq!(bbox(&r[0].1).0, Rect { x0: -8.0, y0: -8.0, x1: 200.0, y1: 200.0 });
+        assert_eq!(r[0].1.group.as_deref(), Some("r1"));
+        // and out, past where it was
+        let (remove, add) = room::move_wall(&parts, 2, -32.0).unwrap();
+        assert_eq!(bbox(&refit(&parts, &remove, &add, &|_: &[V2]| None)[0].1).0.x1, 296.0);
+        let (remove, add) = room::move_wall(&parts, 1, -32.0).unwrap();
+        // wall 1 runs (0,0) to (256,0): its left normal is +y, so -32 moves it south and the block with it
+        assert_eq!(bbox(&refit(&parts, &remove, &add, &|_: &[V2]| None)[0].1).0.y0, -40.0);
     }
 }

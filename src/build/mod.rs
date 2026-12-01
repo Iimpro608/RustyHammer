@@ -1448,12 +1448,46 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     (Some(g), true) => c.parts.iter().filter(|x| x.built.group.as_ref() == Some(g)).map(|x| x.ent).collect(),
                     _ => vec![e],
                 };
-                let label = if gone.len() > 1 { "Убрать комнату" } else { "Убрать постройку" };
+                let room_gone = gone.len() > 1;
+                let gone = plinth::deleted(&c.parts, &gone);
+                let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
                 (plan(&c.parts, &gone, vec![])?, label)
             };
             let n = p.neighbours;
             commit(world, label, p)?;
             Ok(json!({"removed": e, "neighbours": n}))
+        }
+        "unplinth" => {
+            // the plinth under a wall or a room becomes a foundation of its own: a group with nothing else in it
+            let e = r.ent.ok_or("ent")?;
+            let room = r.room.unwrap_or(false);
+            let p = {
+                let parts = &world.resource::<BuiltCache>().parts;
+                let f = parts.iter().find(|f| f.ent == e).ok_or_else(|| format!("{e}: not a built part"))?;
+                let ents = match (&f.built.group, room) {
+                    (Some(g), true) => plinth::of_group(parts, g),
+                    _ => plinth::of_wall(parts, e).into_iter().collect(),
+                };
+                if ents.is_empty() {
+                    return Err("у этой постройки нет цоколя".into());
+                }
+                let mut n = room::next_group(parts)[1..].parse::<u64>().unwrap_or(1);
+                let add: Vec<Built> = ents
+                    .iter()
+                    .filter_map(|x| parts.iter().find(|f| f.ent == *x))
+                    .map(|f| {
+                        let g = format!("r{n}");
+                        n += 1;
+                        Built { part: f.built.part.clone(), group: Some(g) }
+                    })
+                    .collect();
+                plan(parts, &ents, add)?
+            };
+            let ents = commit(world, "Отвязать цоколь", p)?;
+            if world.resource::<BuildUi>().sel.as_ref().is_some_and(|s| s.ent == e) {
+                let _ = edit::select(world, e, room);
+            }
+            Ok(json!({"ents": ents}))
         }
         "adopt" => {
             let sid = r.ent.ok_or("ent")?;
@@ -1819,7 +1853,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
         "move_wall" => {
             let e = r.ent.ok_or("ent")?;
             let by = r.by.ok_or("by")?;
-            let (remove, mut add) = room::move_wall(parts, e, by)?;
+            let (mut remove, mut add) = room::move_wall(parts, e, by)?;
             let sink = r.sink.unwrap_or(u.sink);
             for x in &mut add {
                 if let Part::Wall(w) = &mut x.part {
@@ -1827,6 +1861,11 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                         w.bottom = bottom_for(world, w.a, w.b, w.t, w.base, w.top, sink);
                     }
                 }
+            }
+            let low = |poly: &[V2]| plinth::ground_span(world, poly).map(|(lo, _)| (lo - sink).floor());
+            for (pe, b) in plinth::refit(parts, &remove, &add, &low) {
+                remove.push(pe);
+                add.push(b);
             }
             plan(parts, &remove, add)
         }

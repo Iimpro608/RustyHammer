@@ -431,6 +431,15 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                     }
                 }
             });
+            if s.has_found && s.view != Kind::Found {
+                let r = ui.button("Отвязать цоколь").on_hover_text("Цоколь станет отдельным фундаментом: стены на нём стоят, но двигать их можно без него");
+                theme::mark(ui.ctx(), "build:unplinth", r.rect);
+                if r.clicked() {
+                    if let Some(x) = b.sel.as_mut() {
+                        x.unlink = true;
+                    }
+                }
+            }
             if s.room && s.tower {
                 ui.add_space(4.0);
                 chips(ui, "Вид", "tower", &mut b.tower_shape, &crate::build::tower::TOWERS.iter().map(|t| t.1).collect::<Vec<_>>());

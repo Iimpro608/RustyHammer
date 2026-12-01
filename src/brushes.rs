@@ -1915,8 +1915,16 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 /// The selection moved: new brush texts and carried entity states.
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
-    let ids: Vec<u64> = s.ids.iter().chain(s.carried_solids.iter().filter(|id| !s.ids.contains(id))).copied().collect();
+    let mut ids: Vec<u64> = s.ids.iter().chain(s.carried_solids.iter().filter(|id| !s.ids.contains(id))).copied().collect();
+    ids.extend(plinths_of_sel(world).into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>());
     states_of(world, &ids, &s.carried, m)
+}
+
+/// Brushes of the plinths the selected built walls and rooms take along, not selected themselves.
+fn plinths_of_sel(world: &World) -> Vec<u64> {
+    let s = world.resource::<BrushSel>();
+    let set: HashSet<u64> = s.ids.iter().copied().collect();
+    crate::build::follow::plinths_along(world, &set).into_iter().flat_map(|x| x.1).filter(|id| !set.contains(id)).collect()
 }
 
 type DeletePlan = (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>);
@@ -1925,10 +1933,11 @@ type DeletePlan = (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>
 /// in either case what cannot stay without them: decals lying only on these blocks' faces, a built wall's
 /// door leaf. Hidden things are left.
 fn delete_plan(world: &mut World, things: bool) -> DeletePlan {
-    let (ids, mut carried, inner) = {
+    let (mut ids, mut carried, inner) = {
         let s = world.resource::<BrushSel>();
         if things { (s.ids.clone(), s.carried.clone(), s.carried_solids.clone()) } else { (s.ids.clone(), Vec::new(), Vec::new()) }
     };
+    ids.extend(plinths_of_sel(world));
     let solids: Vec<(u64, Option<String>, SolidOwner)> = {
         let ed = world.resource::<Editor>();
         ids.iter().chain(inner.iter().filter(|id| !ids.contains(id))).filter_map(|id| ed.doc.solid_owner(*id).map(|o| (*id, None, o.clone()))).collect()
@@ -2055,6 +2064,20 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
     }
     let carried = world.resource::<BrushSel>().carried.clone();
     let mut moves = moves;
+    // a built wall or room taken whole takes the plinth it stands on
+    {
+        let mut taken: HashSet<u64> = moves.iter().flat_map(|g| g.0.iter().copied()).collect();
+        for g in moves.iter_mut() {
+            let set: HashSet<u64> = g.0.iter().copied().collect();
+            for (_, ids) in crate::build::follow::plinths_along(world, &set) {
+                for id in ids {
+                    if taken.insert(id) {
+                        g.0.push(id);
+                    }
+                }
+            }
+        }
+    }
     {
         let s = world.resource::<BrushSel>();
         let b = world.resource::<Brushes>();
@@ -3088,9 +3111,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if r.on.is_none() && r.ask == Some(true) {
                 let all = delete_plan(world, true);
                 let only = delete_plan(world, false);
+                // the plinth under a wall is the wall's own, not something more to ask about
+                let own: HashSet<u64> = ids.iter().copied().chain(plinths_of_sel(world)).collect();
                 let ed = world.resource::<Editor>();
                 // only what is removed counts: a built wall written again round a deleted part stays
-                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none()).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !ids.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
+                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none()).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !own.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
                 let (a, o) = (extra(&all), extra(&only));
                 if a > 0 || o > 0 {
                     world.resource_mut::<BrushSel>().ask_delete = Some((ids.len(), a, o));

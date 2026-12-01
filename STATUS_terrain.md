@@ -615,3 +615,20 @@ Each was reproduced first; each check fails on the code before the fix.
   when the button is up without the brush seeing it, or is dropped when the map is replaced (`guard_stroke`).
 - Unit tests: record mismatch, seam baseline, shaping after smoothing (sculpt:: 6/6). t2h now also checks every
   stroke for seam vertices moved, the deepest change ≤ 48 and no gap at seams.
+
+### Cap 96 per press; the castle lesson's hill (2026-12-01)
+
+- With 48 per press the castle and nature lessons (step «Рельеф», `rise: 72`) could not be done: holding and
+  circling in one press can never reach 72 when every point stops at 48, and one quick pass at the default
+  strength (72) was cut to 48 too. The limit is now 96 per press: above one default pass, so strokes and the
+  lesson's hold-and-circle make a full hill; a long hold in one place still stops (at 96, a broad bump over the
+  radius, not a spike). Numbers above at 48 are from before this change.
+- `t2h.py`: the lesson's stroke (raise, strength 35, hold 1.5 s, circle ±150 with 1.5 s at each corner) must make
+  72..96; strokes use strength 100 so a pass is past the cap; t2 expects a long hold to stop at ≤ 96.
+- Merged `batch` (3069d59). t2h 1.0 and 1.5: hold+fly +95.5, second press +95.5 (+190.9), rub +95.5, drift
+  +95.98, lesson stroke +96.0; strokes at the quarters: across 95.6/95.2/92.3, toward 94.5, slope 96.0/94.9/94.2,
+  away 70.5/86.8/87.2 (a stroke away from a low camera covers far ground in few dabs; check now asks > 0.7 of
+  the cap and 0.7 of the across volume). Seams: 30–80 seam vertices moved per stroke, gap 0.000.
+- t2 on the merged tree: hold +93.8 ok; FAIL «dabs 18–19» and «frame rate while sculpting» mean 12–13 fps at 1.0
+  and 1.5. The batch exe 0a2043a (without these fixes) shows the same 11–15 fps and dabs 20 on t2, so the
+  slowdown came in with the merge, not from the cap; not investigated yet.

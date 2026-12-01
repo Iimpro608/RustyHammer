@@ -5,7 +5,9 @@ and nothing runs —, then its real place. «Собрать навигацию»
 output stays in the sandbox), the panel shows progress and then the count of areas and where the .nav went: next
 to the .bsp. The .nav is read back: its magic number and area count match what the panel said.
 
-usage: python opt_nav.py [scale]"""
+With 'odd' the map lies in a folder whose name has spaces and Russian letters.
+
+usage: python opt_nav.py [scale] [odd]"""
 import json, os, shutil, struct, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -31,8 +33,10 @@ for i, (lo, hi) in enumerate([((-16, -16, -16), (1040, 1040, 0)), ((-16, -16, 25
                               ((0, -16, 0), (1024, 0, 256)), ((0, 1024, 0), (1024, 1040, 256)), ((400, 400, 0), (600, 600, 64))]):
     world.append(A.box(*lo, *hi, 'BRICK/BRICKWALL001A', 1001 + i))
 name = 'navroom'
-mdir = f'{A.MAPS}/{name}'
+ODD = 'odd' in sys.argv[2:]
+mdir = f'{A.MAPS}/Мои карты с пробелами/{name}' if ODD else f'{A.MAPS}/{name}'
 os.makedirs(mdir)
+print('  map folder:', mdir)
 vmf = f'{mdir}/{name}.vmf'
 text0 = ('versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
          'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n' + ''.join(world) + '}\n'
@@ -40,8 +44,15 @@ text0 = ('versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"ma
          'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 240 220 600"\n\t"origin" "512 512 200"\n}\n')
 open(vmf, 'w', encoding='utf-8', newline='\r\n').write(text0)
 json.dump({'format': 1, 'name': name, 'game_content': True, 'mounts': [], 'output': 'out'}, open(f'{mdir}/{name}.rhproj', 'w'), indent=1)
-bsp, log = bspray.compile_map(vmf, vis=True, rad=False)
-check(bsp is not None, 'the sandbox map is built (vbsp, vvis)')
+# the compilers are given a plain path; the built map is then put beside the map file
+plain = A.W + '/compile_nav'
+shutil.rmtree(plain, ignore_errors=True)
+os.makedirs(plain)
+shutil.copyfile(vmf, f'{plain}/{name}.vmf')
+built, log = bspray.compile_map(f'{plain}/{name}.vmf', vis=True, rad=False)
+check(built is not None, 'the sandbox map is built (vbsp, vvis)')
+bsp = vmf[:-4] + '.bsp'
+shutil.copyfile(built, bsp)
 nav_path = bsp[:-4] + '.nav'
 
 

@@ -386,9 +386,9 @@ impl Vfs {
     }
 
     /// Model files of the library's packs, with the pack's folder name and name.
-    /// Game paths of every file in the enabled library packs.
-    pub fn library_files(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.library.read().unwrap().iter().flat_map(|p| p.files.keys().cloned()).collect();
+    /// Game paths of the enabled library packs' files that end with `ext` (".vmt").
+    pub fn library_files(&self, ext: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.library.read().unwrap().iter().flat_map(|p| p.files.keys().filter(|k| k.ends_with(ext)).cloned().collect::<Vec<_>>()).collect();
         v.sort();
         v.dedup();
         v

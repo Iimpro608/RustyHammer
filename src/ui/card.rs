@@ -149,7 +149,7 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
 /// The light tool's settings over the side panel: kind, brightness, warmth, reach.
 pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::lamp::{info, warmth_color, KINDS};
-    theme::section(ui, "Новый источник света");
+    super::prop::title(ui, "Новый источник света");
     // two by two, so the longest name fits on one line at any panel width
     let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
     egui::Grid::new("lamp_kinds").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
@@ -175,26 +175,32 @@ pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
             }
         }
     });
-    ui.label(theme::faint(info(u.lamp.kind).hint));
-    let mut pct = (u.lamp.power * 100.0).round();
-    let r = ui.add(egui::Slider::new(&mut pct, 10.0..=300.0).step_by(5.0).suffix(" %").text("Яркость"));
-    theme::mark(ui.ctx(), "lamp:power", r.rect);
-    u.lamp.power = pct / 100.0;
-    ui.horizontal(|ui| {
-        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false).text("Теплота"));
-        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
-        let c = u.lamp.color();
-        let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
-        ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
-        ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+    super::prop::note(ui, info(u.lamp.kind).hint);
+    super::prop::section(ui, "Свет");
+    super::prop::row(ui, "Яркость", "", |ui| {
+        let mut pct = (u.lamp.power * 100.0).round();
+        super::prop::slider(ui, "lamp:power", &mut pct, 10.0..=300.0, 5.0, " %");
+        u.lamp.power = pct / 100.0;
     });
-    let r = ui.add(egui::Slider::new(&mut u.lamp.reach_m, 2.0..=30.0).step_by(0.5).suffix(" м").text("Дальность"));
-    theme::mark(ui.ctx(), "lamp:reach", r.rect);
-    ui.label(theme::faint(if u.lamp.kind == crate::lamp::Kind::Window {
+    super::prop::row(ui, "Теплота", "От холодного лунного до тёплого, как огонь", |ui| {
+        ui.spacing_mut().slider_width = ui.available_width();
+        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false));
+        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
+        ui.horizontal(|ui| {
+            let c = u.lamp.color();
+            let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
+            ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+        });
+    });
+    super::prop::row(ui, "Дальность", "Докуда достаёт свет", |ui| {
+        super::prop::slider(ui, "lamp:reach", &mut u.lamp.reach_m, 2.0..=30.0, 0.5, " м");
+    });
+    super::prop::note(ui, if u.lamp.kind == crate::lamp::Kind::Window {
         "Щелчок по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
     } else {
         "Щелчок по земле или полу ставит источник. Шар у курсора — докуда достанет свет"
-    }));
+    });
 }
 
 /// Action buttons for any selection; rare ones sit under «Ещё».

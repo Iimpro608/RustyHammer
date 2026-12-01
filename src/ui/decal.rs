@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::{Tool, UiState, theme};
+use super::{Tool, UiState, prop, theme};
 use crate::actions::{Action, Actions};
 use crate::decal::{self, DecalReq, Quad};
 use crate::editor::{Editor, Selection, ViewState};
@@ -391,63 +391,60 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
             u.decal.material = u.decal.all.first().cloned().unwrap_or_default();
         }
     }
-    let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+    let frame = prop::frame();
     frame.show(ui, |ui| {
-        theme::section(ui, "Наклейка");
-        ui.label(theme::dim("Выберите картинку и щёлкните по стене, полу или земле. Потяните, не отпуская, — размер. Кружок над выбранной наклейкой поворачивает её."));
+        ui.set_width(ui.available_width());
+        prop::title(ui, "Наклейка");
+        prop::note(ui, "Выберите картинку и щёлкните по стене, полу или земле. Потяните, не отпуская, — размер. Кружок над выбранной наклейкой поворачивает её.");
         if let Some(s) = u.decal.sel.clone() {
-            ui.add_space(4.0);
-            ui.label(format!("Выбрана: {}", short(&s.q.material)));
+            prop::section(ui, &format!("Выбрана: {}", short(&s.q.material)));
             if s.lost {
-                ui.colored_label(theme::WARN, "Стены или пола под ней больше нет — в игре её не будет.");
-                let r = ui.button("Прикрепить заново");
-                theme::mark(ui.ctx(), "decal:reattach", r.rect);
-                if r.clicked() {
-                    actions.push(Action::Decal(DecalReq { op: "reattach".into(), overlay: Some(s.id), ..Default::default() }));
-                }
+                prop::warn(ui, "Стены или пола под ней больше нет — в игре её не будет.");
+                prop::buttons(ui, |ui| {
+                    let r = ui.button("Прикрепить заново");
+                    theme::mark(ui.ctx(), "decal:reattach", r.rect);
+                    if r.clicked() {
+                        actions.push(Action::Decal(DecalReq { op: "reattach".into(), overlay: Some(s.id), ..Default::default() }));
+                    }
+                });
             }
             let [w, h] = s.q.half();
             let k = crate::tools::UNITS_PER_M as f64;
             let (mut wm, mut hm, mut a) = (2.0 * w / k, 2.0 * h / k, s.q.angle().round());
             let mut size: Option<[f64; 2]> = None;
             let mut turn: Option<f64> = None;
-            egui::Grid::new("decal_sel").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                ui.label("Ширина");
-                let r = ui.add(egui::DragValue::new(&mut wm).range(0.08..=39.0).speed(0.01).suffix(" м").max_decimals(2));
-                theme::mark(ui.ctx(), "decal:width", r.rect);
+            prop::row(ui, "Ширина", "", |ui| {
+                let r = prop::field(ui, "decal:width", &mut wm, 0.08..=39.0, 0.01, prop::Unit::Plain(" м", 2), false);
                 if r.drag_started() {
                     u.decal.stroke += 1;
                 }
                 if r.changed() {
                     size = Some([wm * k / 2.0, h * (wm * k / 2.0) / w.max(0.01)]);
                 }
-                ui.end_row();
-                ui.label("Высота");
-                let r = ui.add(egui::DragValue::new(&mut hm).range(0.08..=39.0).speed(0.01).suffix(" м").max_decimals(2));
-                theme::mark(ui.ctx(), "decal:height", r.rect);
+            });
+            prop::row(ui, "Высота", "", |ui| {
+                let r = prop::field(ui, "decal:height", &mut hm, 0.08..=39.0, 0.01, prop::Unit::Plain(" м", 2), false);
                 if r.drag_started() {
                     u.decal.stroke += 1;
                 }
                 if r.changed() {
                     size = Some([w, hm * k / 2.0]);
                 }
-                ui.end_row();
-                ui.label("Поворот");
-                let r = ui.add(egui::Slider::new(&mut a, -180.0..=180.0).step_by(1.0).suffix("°"));
-                theme::mark(ui.ctx(), "decal:angle", r.rect);
+            });
+            prop::row(ui, "Поворот", "", |ui| {
+                let r = prop::slider(ui, "decal:angle", &mut a, -180.0..=180.0, 1.0, "°");
                 if r.drag_started() {
                     u.decal.stroke += 1;
                 }
                 if r.changed() {
                     turn = Some(a);
                 }
-                ui.end_row();
             });
             if size.is_some() || turn.is_some() {
                 actions.push(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(s.id), size, angle: turn, stroke: Some(u.decal.stroke), ..Default::default() }));
             }
         }
-        ui.add_space(6.0);
+        prop::section(ui, "Картинка");
         shelf(ui, u, f, vfs, actions);
         ui.add_space(6.0);
         let r = ui.add(egui::TextEdit::singleline(&mut u.decal.query).hint_text("Поиск картинки").desired_width(f32::INFINITY));

@@ -504,3 +504,16 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Delete from the editor (Delete, card bin) asks first when something goes along: «Удалить всё» / «Только блоки» / «Отмена», with the counts; the control port deletes at once. Each is one undo step.
 - Fixed on the way: after moving a built part the selection used to shrink to the blocks the part did not rewrite (selection remapped before the apply); the carried list is worked out again when the map changes, so an undo does not leave a stale list. The off-angle card line now looks at the sides' directions, not at corner coordinates (built walls were flagged).
 - Check `scripts/checks/carry_house.py [scale]` passes at 1.0: house with a door opening and leaf, hinged door, button → door, lamp, table, barrel by the east wall and one further off; double click picks the house; chip off/on; move arrow drag, ⟳ 90°, Ctrl+D, Delete each one undo step; relative positions and angles kept; barrels stay; the copy's button opens the copy's door; save → reopen; draft build has both doors and both outputs.
+
+## Lift / drawbridge: second reader's findings (2026-12-01)
+
+Eight findings on aee9f8e (`qa_cmp/logs/HOUSE_LIFT3_carbon.md`), each checked against the code:
+1. real — a func_movelinear grip dragged against its way wrote a negative `movedistance`; now movedir turns round and the length stays positive (a sliding door the same, by its lip). A lift grip dragged down kept going below its bottom; a lift now goes up at least 8.
+2. partly — the card already picks lift/bridge by `rh_mech`; the words did not: a bridge was named «Дверь N» and listed as «Дверь №…». `mech::word_of` matches the kind first.
+3. real — a lift under a roof took the roof's top as its top stop. A stop with a block over the platform below it or within a head's height (72) above it is not taken; with no stop, the lift stops 72 under whatever is over it.
+4. real — the grip dragged past the horizon took a point behind the eye; now nothing there.
+5. real — a door turning about its own middle had no grip arm; the grip goes to the farthest corner, and the angle is read on the grip's plane, not the hinge's.
+6. real — a press and release on the grip in place moved the way to the grid; the way changes once the pointer moves. Ctrl now frees the slide to 1 unit.
+7. real — while a link's target was picked, a click on the grip dragged it; the grip was drawn in tools that do not drag it. Both gated.
+8. real — a new lift after a renamed one could reuse the name its buttons still had; the number is taken free for the lift and both buttons.
+Check `lift.py` gained cases 3b–3f and two after reopen; passes at 1.0.

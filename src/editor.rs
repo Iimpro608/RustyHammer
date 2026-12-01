@@ -50,6 +50,10 @@ impl Editor {
 
     /// Something is not yet durable: unwritten changes, or written but not recorded.
     pub fn needs_save(&self) -> bool {
+        // a shared map is saved by its server; this copy is only what this editor sees of it
+        if crate::collab::client::shared() {
+            return false;
+        }
         self.doc.is_dirty() || self.unrecorded.is_some() || !self.forget.is_empty()
     }
 }
@@ -801,6 +805,8 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let ed = world.resource::<Editor>();
         (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки блоков уже удалены из файла правок при сохранении".to_string())
     });
+    // in shared editing a step goes back only over the things as it left them
+    let blocked = blocked.or_else(|| crate::collab::client::undo_refusal(world, &g, redo));
     if let Some(why) = blocked {
         let mut h = world.resource_mut::<History>();
         h.failed = Some(why);

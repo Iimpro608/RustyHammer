@@ -723,6 +723,8 @@ pub enum Action {
         #[serde(default)]
         close: bool,
     },
+    /// Shared editing: join (addr, code, name), leave, status, save, digest, save_copy (path), drop.
+    Collab(crate::collab::client::CollabReq),
     Quit,
 }
 
@@ -830,7 +832,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech",
+        "visgroups", "foreign", "io", "mech", "collab",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -840,6 +842,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
+                | Action::Collab(_)
         )
     }
 }
@@ -1624,6 +1627,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Err(e)
             }
         },
+        // a shared map is written by its server
+        Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
+        Action::Collab(r) => crate::collab::client::request(world, r),
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {

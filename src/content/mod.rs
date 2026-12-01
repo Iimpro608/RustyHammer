@@ -3,9 +3,11 @@
 //! and a build packs the ones the map uses into the BSP.
 
 pub mod import;
+pub mod library;
 pub mod pak;
 pub mod sendpack;
 pub mod vtf;
+pub mod windows;
 pub mod workshop;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,7 +24,7 @@ use crate::actions::Actions;
 use crate::app::project::ProjectState;
 use crate::editor::Editor;
 use crate::vfs::{Vfs, normalize};
-use import::{MaterialJob, Second, Use};
+use import::{Clear, MaterialJob, Second, Use};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +72,12 @@ fn titles(root: &Path) -> BTreeMap<String, String> {
 /// The owner's name of a material in the project folder («Снег»), for places that would show its file name.
 pub fn material_title(m: &str) -> Option<String> {
     let m = normalize(m).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
-    shared().entries.iter().find(|e| e.kind == Kind::Material && e.name.eq_ignore_ascii_case(&m)).and_then(|e| e.title.clone())
+    shared()
+        .entries
+        .iter()
+        .find(|e| e.kind == Kind::Material && e.name.eq_ignore_ascii_case(&m))
+        .and_then(|e| e.title.clone())
+        .or_else(|| library::note_of(&m).map(|n| n.title).filter(|t| !t.is_empty()))
 }
 
 pub(crate) fn set_title(root: &Path, rel: &str, title: &str) {
@@ -90,6 +97,14 @@ pub struct Card {
     pub usage: Use,
     pub second: Option<Second>,
     pub surface: String,
+    /// On a face: stretched once over it, not repeated.
+    pub fit: bool,
+    pub clear: Clear,
+    pub glow: bool,
+    /// Picture size, read when the card opens: the card says what size the game gets.
+    pub size: Option<(u32, u32)>,
+    /// The picture has transparent parts.
+    pub alpha: bool,
     pub error: Option<String>,
 }
 
@@ -110,6 +125,10 @@ pub struct Usage {
     pub pack: Vec<(String, PathBuf)>,
     pub pack_bytes: u64,
     pub workshop: workshop::Report,
+    /// Library packs the map takes things from: folder name, name, things.
+    pub packs: Vec<(String, String, Vec<u64>)>,
+    /// Switched-off packs that hold files the map misses: folder name, name, things.
+    pub off: Vec<(String, String, Vec<u64>)>,
     pub key: Option<(u64, u64, u64)>,
 }
 
@@ -141,6 +160,18 @@ pub struct Shared {
     /// Folder opened through «Показать в папке» in a hidden window (tests), instead of Explorer.
     pub revealed: Option<PathBuf>,
     pub dialog_open: bool,
+    /// A pack being added or written out, in words, while it runs.
+    pub lib_busy: Option<String>,
+    /// How the last pack job went, for the «Наборы» window.
+    pub lib_last: Option<Result<String, String>>,
+    /// Packs the open map remembers and this computer lacks or has switched off.
+    pub needs: Vec<library::Need>,
+    /// The map the needs were read for.
+    needs_for: Option<(PathBuf, u64)>,
+    /// The «Наборы» window is open.
+    pub packs_open: bool,
+    /// Pictures picked from «Наклейка» open their cards as stickers.
+    pub sticker_next: bool,
 }
 
 static SHARED: std::sync::LazyLock<Mutex<Shared>> = std::sync::LazyLock::new(Default::default);
@@ -149,8 +180,13 @@ static DONE_TX: std::sync::LazyLock<Mutex<Option<mpsc::Sender<Done>>>> = std::sy
 static PICKED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 
 enum Done {
-    Material { card: Card, result: Result<Vec<String>, String> },
+    Material { card: Card, pack: String, result: Result<Vec<String>, String> },
+    Added { from: PathBuf, result: Result<library::Added, String> },
+    Exported { name: String, to: PathBuf, result: Result<u64, String> },
 }
+
+static PICKED_PACKS: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
+static PICKED_EXPORT: Mutex<Option<(String, Option<PathBuf>)>> = Mutex::new(None);
 
 pub fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -253,10 +289,37 @@ fn own_items(entries: &[Entry], root: &Path) -> Vec<crate::catalog::Item> {
         .collect()
 }
 
+/// Catalogue rows for the models of the library's enabled packs, each under its pack's name.
+fn library_items(vfs: &Vfs) -> Vec<crate::catalog::Item> {
+    vfs.library_models()
+        .into_iter()
+        .map(|(path, id, title)| {
+            let h = vfs.read(&path).and_then(|b| import::mdl_head(&b).ok());
+            crate::catalog::Item {
+                cat: crate::catalog::guess_cat(&path).into(),
+                cat_label: String::new(),
+                banned: false,
+                pack: format!("{}{id}", crate::catalog::LIB_PACK),
+                pack_title: format!("Набор «{title}»"),
+                static_prop: h.as_ref().is_none_or(|h| h.static_prop),
+                on_map: false,
+                lo: h.as_ref().map_or([0.0; 3], |h| h.lo),
+                hi: h.as_ref().map_or([0.0; 3], |h| h.hi),
+                path,
+            }
+        })
+        .collect()
+}
+
 /// Reads the folder again and tells everything that lists content.
 fn rescan(world: &mut World) {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return };
     vfs.rescan_project();
+    vfs.set_library(library::mounted());
+    let lib_items = library_items(&vfs);
+    if let Some(mut cat) = world.get_resource_mut::<crate::catalog::Catalog>() {
+        cat.set_library(lib_items);
+    }
     let files = vfs.project_files();
     let mut entries = group(&files);
     let root = vfs.project_root();
@@ -327,20 +390,26 @@ pub fn refs(doc: &crate::doc::Doc) -> Refs {
     r
 }
 
-/// A material's own files that live in the project: the .vmt, its textures, a material it includes.
+/// The file is the editor's to pack: from the project folder or a library pack, which players do not have.
+fn own(vfs: &Vfs, rel: &str) -> bool {
+    vfs.is_project(rel) || vfs.is_library(rel)
+}
+
+/// A material's own files that live in the project or a library pack: the .vmt, its textures, a material it
+/// includes.
 fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
     let rel = format!("materials/{m}.vmt");
     if depth > 4 || !vfs.exists(&rel) {
         return;
     }
-    if vfs.is_project(&rel) {
+    if own(vfs, &rel) {
         out.insert(rel.clone());
     }
     let text = vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let (tex, include) = import::vmt_refs(&text);
     for t in tex {
         let r = format!("materials/{t}.vtf");
-        if vfs.is_project(&r) {
+        if own(vfs, &r) {
             out.insert(r);
         }
     }
@@ -350,14 +419,14 @@ fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
 }
 
 fn model_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>) {
-    if !vfs.is_project(m) {
+    if !own(vfs, m) {
         return;
     }
     out.insert(m.to_string());
     let base = m.trim_end_matches(".mdl");
     for p in import::MODEL_PARTS {
         let r = format!("{base}.{p}");
-        if vfs.is_project(&r) {
+        if own(vfs, &r) {
             out.insert(r);
         }
     }
@@ -395,7 +464,7 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
     for (s, ids) in &r.sounds {
         let rel = format!("sound/{s}");
         if vfs.exists(&rel) {
-            if vfs.is_project(&rel) {
+            if own(vfs, &rel) {
                 pack.insert(rel);
             }
         } else {
@@ -417,11 +486,40 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
             u.used.insert(e.rel.clone(), Vec::new());
         }
     }
-    let files = vfs.project_files();
+    // which library packs the map takes its things from, and things whose file sits in a switched-off pack
+    let mut by_pack: BTreeMap<String, (String, BTreeSet<u64>)> = BTreeMap::new();
+    let mut note = |rel: &str, ids: &[u64]| {
+        if let Some((id, name)) = vfs.library_pack(rel) {
+            by_pack.entry(id).or_insert_with(|| (name, BTreeSet::new())).1.extend(ids.iter().copied());
+        }
+    };
+    for (m, ids) in &r.models {
+        note(m, ids);
+    }
+    for (m, ids) in &r.materials {
+        note(&format!("materials/{m}.vmt"), ids);
+    }
+    for (s, ids) in &r.sounds {
+        note(&format!("sound/{s}"), ids);
+    }
+    u.packs = by_pack.into_iter().map(|(id, (name, ids))| (id, name, ids.into_iter().collect())).collect();
+    let mut off: BTreeMap<String, (String, Vec<u64>)> = BTreeMap::new();
+    for m in &u.missing {
+        let rel = match m.kind {
+            Kind::Model => m.name.clone(),
+            Kind::Material => format!("materials/{}.vmt", m.name),
+            Kind::Sound => format!("sound/{}", m.name),
+            Kind::Texture => continue,
+        };
+        if let Some(p) = library::off_pack_with(&rel) {
+            off.entry(p.id).or_insert_with(|| (p.m.name, Vec::new())).1.extend(m.ids.iter().copied());
+        }
+    }
+    u.off = off.into_iter().map(|(id, (name, ids))| (id, name, ids)).collect();
     for rel in pack {
-        if let Some((_, p)) = files.iter().find(|(k, _)| *k == rel) {
-            u.pack_bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            u.pack.push((rel, p.clone()));
+        if let Some(p) = vfs.own_file(&rel) {
+            u.pack_bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            u.pack.push((rel, p));
         }
     }
     u
@@ -476,9 +574,15 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
     let (root, own) = {
         let s = shared();
-        (s.root.clone().ok_or("У карты нет проекта — ресурсы некуда положить")?, s.own.clone())
+        (s.root.clone(), s.own.clone())
     };
     let plan = import::plan(&paths, &vfs, &own);
+    // pictures go to «Мои текстуры»; only Source files are copied into the project's folder
+    let root = match root {
+        Some(r) => r,
+        None if plan.copies.is_empty() => PathBuf::new(),
+        None => return Err("У карты нет проекта — файлы некуда положить".into()),
+    };
     // one picture dropped while a ground card waits for its second one is that second one
     if let ([img], true, true) = (plan.images.as_slice(), plan.copies.is_empty(), plan.refused.is_empty()) {
         let mut s = shared();
@@ -488,8 +592,12 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
             return Ok(json!({"second": img.display().to_string(), "card": c.id}));
         }
     }
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let added = import::copy_all(&root, &plan)?;
+    let added = if plan.copies.is_empty() {
+        Vec::new()
+    } else {
+        std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        import::copy_all(&root, &plan)?
+    };
     for (n, why) in &plan.refused {
         crate::wlog!("ресурсы: {n} не взят: {why}");
     }
@@ -517,13 +625,25 @@ fn new_card(image: PathBuf) -> u64 {
     let mut s = shared();
     s.next_card += 1;
     let id = s.next_card;
-    let usage = if import::guess_surface(&title, Use::Wall) == "grass" { Use::Ground } else { Use::Wall };
+    let usage = if s.sticker_next {
+        Use::Sticker
+    } else if import::guess_surface(&title, Use::Wall) == "grass" {
+        Use::Ground
+    } else {
+        Use::Wall
+    };
     let surface = import::guess_surface(&title, usage).to_string();
-    s.cards.push_back(Card { id, image, title, usage, second: None, surface, error: None });
+    // the size and transparency are read now so the card can speak about them; a picture that does not open
+    // says so on «Создать»
+    let pic = import::load_picture(&image).ok();
+    let size = pic.as_ref().map(|p| p.dimensions());
+    let alpha = pic.as_ref().is_some_and(|p| p.pixels().any(|x| x.0[3] < 250));
+    let clear = if alpha { Clear::Cut } else { Clear::None };
+    s.cards.push_back(Card { id, image, title, usage, second: None, surface, fit: false, clear, glow: false, size, alpha, error: None });
     id
 }
 
-/// A material name not taken yet in the project or the game.
+/// A material name not taken yet in the project, the library or the game.
 fn free_material(vfs: &Vfs, own: &str, title: &str) -> String {
     let base = format!("{own}/{}", import::slug(title));
     let mut m = base.clone();
@@ -538,7 +658,7 @@ fn free_material(vfs: &Vfs, own: &str, title: &str) -> String {
 /// Makes the material of the first card on a worker thread.
 fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
-    let (card, root, own) = {
+    let card = {
         let mut s = shared();
         let k = match id {
             Some(id) => s.cards.iter().position(|c| c.id == id).ok_or("такой карточки нет")?,
@@ -555,36 +675,60 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         }
         s.cards.remove(k);
         s.busy += 1;
-        (c, s.root.clone().ok_or("нет папки ресурсов")?, s.own.clone())
+        c
     };
+    // pictures become materials of «Мои текстуры»: shared with every map, packed into the maps that use them,
+    // handed to a teammate with the pack
+    let (pack, folder) = match library::ensure_mine() {
+        Ok(x) => x,
+        Err(e) => {
+            let mut s = shared();
+            s.busy -= 1;
+            s.cards.push_front(Card { error: Some(e.clone()), ..card });
+            return Err(e);
+        }
+    };
+    let own = if card.usage == Use::Sticker { format!("overlays/{folder}") } else { folder };
     let material = free_material(&vfs, &own, &card.title);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone() };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow };
+    let root = pack.dir.clone();
+    let id = pack.id.clone();
     crate::bg::spawn(move || {
         let result = import::make_material(&root, &job);
-        send_done(Done::Material { card, result });
+        send_done(Done::Material { card, pack: id, result });
     });
     Ok(json!({"material": material, "busy": true}))
+}
+
+/// Puts the library's state into the content index and the catalogue at once.
+fn remount(world: &mut World) {
+    rescan(world);
+    if let Some(mut cat) = world.get_resource_mut::<crate::catalog::Catalog>() {
+        cat.lib_key = None;
+    }
+    shared().usage.key = None;
 }
 
 fn finished(world: &mut World) {
     let got: Vec<Done> = DONE.lock().unwrap().as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
     for d in got {
         match d {
-            Done::Material { card, result } => {
+            Done::Material { card, pack, result } => {
                 shared().busy -= 1;
                 match result {
                     Ok(files) => {
                         let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
-                        if let Some(r) = shared().root.clone() {
-                            set_title(&r, &format!("materials/{m}.vmt"), &card.title);
+                        let note = library::TexNote { title: card.title.clone(), fit: card.fit };
+                        if let Err(e) = library::set_texture(&pack, &m, note).and_then(|_| library::recount(&pack).map(|_| ())) {
+                            crate::wlog!("ресурсы: {e}");
                         }
-                        rescan(world);
+                        remount(world);
                         let mut s = shared();
-                        s.last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Материал «{}» готов", card.title)] });
+                        s.last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» готова", card.title)] });
                         drop(s);
-                        let what = if card.usage == Use::Ground { "в «Красить» у земли" } else { "щёлкните его в «Ресурсах», выбрав грани" };
-                        world.resource_mut::<Actions>().last_ui = Some(format!("Материал «{}» готов — {what}", card.title));
+                        let what = after_made(world, &card, &m);
+                        world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» готова — {what}", card.title));
                     }
                     Err(e) => {
                         crate::wlog!("ресурсы: материал из {} не сделан: {e}", card.image.display());
@@ -592,6 +736,122 @@ fn finished(world: &mut World) {
                         s.cards.push_front(Card { error: Some(e), ..card });
                     }
                 }
+            }
+            Done::Added { from, result } => {
+                shared().lib_busy = None;
+                let text = match result {
+                    Ok(a) => {
+                        crate::wlog!("наборы: {} добавлен из {} ({} моделей, {} материалов, {} звуков)", a.pack.m.name, from.display(), a.pack.m.models, a.pack.m.materials, a.pack.m.sounds);
+                        remount(world);
+                        let n = format!(
+                            "{}, {}, {}",
+                            crate::names::count(a.pack.m.models, "модель", "модели", "моделей"),
+                            crate::names::count(a.pack.m.materials, "материал", "материала", "материалов"),
+                            crate::names::count(a.pack.m.sounds, "звук", "звука", "звуков")
+                        );
+                        Ok(if a.replaced { format!("Набор «{}» обновлён: {n}", a.pack.m.name) } else { format!("Набор «{}» добавлен: {n}", a.pack.m.name) })
+                    }
+                    Err(e) => {
+                        crate::wlog!("наборы: {} не добавлен: {e}", from.display());
+                        Err(format!("{} не добавлен: {e}", from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
+                    }
+                };
+                world.resource_mut::<Actions>().last_ui = Some(match &text {
+                    Ok(t) | Err(t) => t.clone(),
+                });
+                shared().lib_last = Some(text);
+            }
+            Done::Exported { name, to, result } => {
+                shared().lib_busy = None;
+                let text = match result {
+                    Ok(b) => Ok(format!("Набор «{name}» выгружен в {} ({}) — отдайте этот файл, у другого человека: «Добавить набор…»", to.display(), mb(b))),
+                    Err(e) => Err(format!("Набор «{name}» не выгружен: {e}")),
+                };
+                world.resource_mut::<Actions>().last_ui = Some(match &text {
+                    Ok(t) | Err(t) => t.clone(),
+                });
+                shared().lib_last = Some(text);
+            }
+        }
+    }
+}
+
+/// «Карта берёт вещи из наборов, которых у вас нет: …» in one line.
+pub fn needs_line(needs: &[library::Need]) -> String {
+    let names = |off: bool| needs.iter().filter(|n| n.off.is_some() == off).map(|n| format!("«{}»", n.name)).collect::<Vec<_>>().join(", ");
+    let (lack, off) = (names(false), names(true));
+    match (lack.is_empty(), off.is_empty()) {
+        (false, true) => format!("Карта берёт вещи из наборов, которых у вас нет: {lack}. Попросите файл набора у автора карты и добавьте его в «Наборы»."),
+        (true, false) => format!("Карта берёт вещи из выключенных наборов: {off} — включите их в «Наборы»."),
+        _ => format!("Карта берёт вещи из наборов, которых у вас нет: {lack}; выключены: {off}. Откройте «Наборы»."),
+    }
+}
+
+/// Adds packs one after another on a worker thread.
+pub fn start_add(paths: Vec<PathBuf>) {
+    let first = paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    shared().lib_busy = Some(format!("Добавляю набор «{first}»…"));
+    shared().lib_last = None;
+    crate::bg::spawn(move || {
+        for p in paths {
+            let result = library::add(&p);
+            send_done(Done::Added { from: p, result });
+        }
+    });
+}
+
+fn start_export(id: &str, to: PathBuf) {
+    let Some(p) = library::get(id) else { return };
+    shared().lib_busy = Some(format!("Выгружаю набор «{}»…", p.m.name));
+    shared().lib_last = None;
+    let id = id.to_string();
+    crate::bg::spawn(move || {
+        let result = library::export(&id, &to);
+        send_done(Done::Exported { name: p.m.name, to, result });
+    });
+}
+
+/// After the map is written: the note beside it says which packs it takes things from.
+pub fn after_save(world: &mut World, map: &Path) {
+    refresh_usage(world, true);
+    let packs = library::packs();
+    let mut used: Vec<library::Used> = shared()
+        .usage
+        .packs
+        .iter()
+        .filter_map(|(id, name, ids)| packs.iter().find(|p| &p.id == id).map(|p| library::Used { uid: p.m.uid.clone(), name: name.clone(), things: ids.len() }))
+        .collect();
+    // a pack this computer lacks or has switched off cannot be seen in use here: the note keeps it for the others
+    for old in library::read_sidecar(map) {
+        let here = packs.iter().any(|p| p.m.uid == old.uid && p.m.on);
+        if !here && !used.iter().any(|u| u.uid == old.uid) {
+            used.push(old);
+        }
+    }
+    if let Err(e) = library::write_sidecar(map, &used) {
+        crate::wlog!("наборы: {e}");
+    }
+}
+
+/// What happens to a texture once made: onto the chosen faces, into the hand of «Наклейка», or a word where it is.
+fn after_made(world: &mut World, card: &Card, material: &str) -> &'static str {
+    match card.usage {
+        Use::Ground => "она в «Красить» у земли",
+        Use::Sticker => {
+            if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+                u.decal.material = material.to_string();
+                u.tool = crate::ui::Tool::Decal;
+            }
+            "щёлкните по стене, куда её положить"
+        }
+        Use::Wall => {
+            let faces = world.get_resource::<crate::faces::FaceSel>().is_some_and(|f| !f.faces.is_empty());
+            let blocks = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|b| !b.ids.is_empty());
+            if faces || blocks {
+                world.resource_mut::<Actions>().push(crate::actions::Action::Face(crate::faces::FaceReq { op: "material".into(), material: Some(material.to_string()), ..Default::default() }));
+                "положена на выбранное (отменить — Ctrl+Z)"
+            } else {
+                "выберите грань и возьмите её в «Сменить…»"
             }
         }
     }
@@ -642,9 +902,53 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
         }
     };
     if let Some(d) = drops {
-        if let Err(e) = import(world, d) {
-            world.resource_mut::<Actions>().last_ui = Some(e);
+        // a whole pack (an addon folder, .gma, .vpk, .zip) goes into the library; single files as before
+        let (packs, rest): (Vec<PathBuf>, Vec<PathBuf>) = d.into_iter().partition(|p| library::is_pack_file(p) || library::is_pack_folder(p));
+        if !packs.is_empty() {
+            start_add(packs);
+            shared().packs_open = true;
         }
+        if !rest.is_empty() {
+            if let Err(e) = import(world, rest) {
+                world.resource_mut::<Actions>().last_ui = Some(e);
+            }
+        }
+    }
+    if let Some(p) = PICKED_PACKS.lock().unwrap().take() {
+        shared().dialog_open = false;
+        if !p.is_empty() {
+            start_add(p);
+        }
+    }
+    if let Some((id, to)) = PICKED_EXPORT.lock().unwrap().take() {
+        shared().dialog_open = false;
+        if let Some(to) = to {
+            start_export(&id, to);
+        }
+    }
+    // the catalogue takes the library's models whenever the library, the project folder or the content changes
+    if let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) {
+        let key = (library::rev(), shared().rev, std::sync::Arc::as_ptr(&vfs) as usize);
+        if world.get_resource::<crate::catalog::Catalog>().is_some_and(|c| c.lib_key != Some(key)) {
+            vfs.set_library(library::mounted());
+            let items = library_items(&vfs);
+            let mut cat = world.resource_mut::<crate::catalog::Catalog>();
+            cat.set_library(items);
+            cat.lib_key = Some(key);
+        }
+    }
+    // packs the newly opened map remembers and this computer lacks
+    let map_key = world.get_resource::<Editor>().map(|e| (e.doc.path.clone(), e.doc.epoch ^ (library::rev() << 40)));
+    if map_key.is_some() && shared().needs_for != map_key {
+        let (path, _) = map_key.clone().unwrap();
+        let needs = library::needs(&library::read_sidecar(&path));
+        let fresh = shared().needs_for.as_ref().is_none_or(|(p, _)| *p != path);
+        if fresh && !needs.is_empty() {
+            world.resource_mut::<Actions>().last_ui = Some(needs_line(&needs));
+        }
+        let mut s = shared();
+        s.needs = needs;
+        s.needs_for = map_key;
     }
     if let Some(p) = PICKED.lock().unwrap().take() {
         if !p.is_empty() {
@@ -652,7 +956,9 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
                 world.resource_mut::<Actions>().last_ui = Some(e);
             }
         }
-        shared().dialog_open = false;
+        let mut s = shared();
+        s.dialog_open = false;
+        s.sticker_next = false;
     }
     // usage while the list is on screen, at most twice a second
     let dialog = world.get_resource::<crate::buildjob::BuildUi>().is_some_and(|b| b.dialog);
@@ -721,6 +1027,53 @@ pub enum AssetsReq {
         second_image: Option<PathBuf>,
         #[serde(default)]
         second_texture: Option<String>,
+        #[serde(default)]
+        fit: Option<bool>,
+        #[serde(default)]
+        clear: Option<Clear>,
+        #[serde(default)]
+        glow: Option<bool>,
+    },
+    /// The library: its folder, packs with counts, what the open map takes from them and lacks.
+    Packs,
+    /// Opens or closes the «Наборы» window.
+    PacksWindow { open: bool },
+    /// Folders, .gma, .vpk or .zip files added as packs (on a worker; `packs` tells when it is done).
+    PackAdd { paths: Vec<PathBuf> },
+    /// The native «Добавить набор…» dialog; `folder` picks a folder instead of a file.
+    PackPick {
+        #[serde(default)]
+        folder: bool,
+    },
+    PackOn { id: String, on: bool },
+    PackRename { id: String, name: String },
+    /// Takes a pack out of the library; one the open map uses needs `force`.
+    PackRemove {
+        id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    /// One file with the pack for a teammate; without `path` the save dialog asks where.
+    PackExport {
+        id: String,
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    PackReveal {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    /// Another library folder; none — back to the usual one.
+    PackRoot {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    /// The «Своя текстура из картинки…» dialog; `pick_result` answers it.
+    PickPicture,
+    /// The window pictures of the «Окна» shelf, made on first use; `take` puts the dark one into «Наклейка».
+    Windows {
+        #[serde(default)]
+        take: bool,
     },
     Create {
         #[serde(default)]
@@ -759,7 +1112,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "error": c.error})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "size": c.size, "alpha": c.alpha, "error": c.error})
         })
         .collect();
     json!({
@@ -792,7 +1145,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow } => {
             let mut s = shared();
             let c = match id {
                 Some(id) => s.cards.iter_mut().find(|c| c.id == id),
@@ -816,6 +1169,15 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             if let Some(t) = second_texture {
                 c.second = Some(Second::Texture(normalize(&t)));
+            }
+            if let Some(f) = fit {
+                c.fit = f;
+            }
+            if let Some(x) = clear {
+                c.clear = x;
+            }
+            if let Some(g) = glow {
+                c.glow = g;
             }
             c.error = None;
             drop(s);
@@ -883,5 +1245,156 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             *PICKED.lock().unwrap() = Some(paths);
             Ok(json!({"queued": true}))
         }
+        AssetsReq::Packs => {
+            refresh_usage(world, true);
+            Ok(packs_json())
+        }
+        AssetsReq::PacksWindow { open } => {
+            shared().packs_open = open;
+            Ok(packs_json())
+        }
+        AssetsReq::PackAdd { paths } => {
+            if shared().lib_busy.is_some() {
+                return Err("Набор ещё добавляется — подождите".into());
+            }
+            start_add(paths);
+            Ok(packs_json())
+        }
+        AssetsReq::PackPick { folder } => {
+            if shared().dialog_open {
+                return Ok(json!({"dialog": "open"}));
+            }
+            shared().dialog_open = true;
+            crate::bg::spawn(move || {
+                let d = rfd::FileDialog::new().set_title("Добавить набор");
+                let r = if folder {
+                    d.pick_folder().map(|p| vec![p])
+                } else {
+                    d.add_filter("Наборы: аддон .gma, пакет .vpk, архив .zip", &["gma", "vpk", "zip"]).pick_files()
+                };
+                *PICKED_PACKS.lock().unwrap() = Some(r.unwrap_or_default());
+            });
+            Ok(json!({"dialog": "open"}))
+        }
+        AssetsReq::PackOn { id, on } => {
+            library::set_on(&id, on)?;
+            remount(world);
+            refresh_usage(world, true);
+            Ok(packs_json())
+        }
+        AssetsReq::PackRename { id, name } => {
+            library::rename(&id, &name)?;
+            remount(world);
+            Ok(packs_json())
+        }
+        AssetsReq::PackRemove { id, force } => {
+            refresh_usage(world, true);
+            let things = shared().usage.packs.iter().find(|(p, _, _)| *p == id).map(|(_, _, ids)| ids.len()).unwrap_or(0);
+            if things > 0 && !force {
+                return Err(format!("Этот набор использует {} на открытой карте — без него они пропадут из игры", crate::names::count(things, "вещь", "вещи", "вещей")));
+            }
+            library::remove(&id)?;
+            remount(world);
+            refresh_usage(world, true);
+            Ok(packs_json())
+        }
+        AssetsReq::PackExport { id, path } => {
+            let p = library::get(&id).ok_or("такого набора нет")?;
+            match path {
+                Some(to) => start_export(&id, to),
+                None => {
+                    if shared().dialog_open {
+                        return Ok(json!({"dialog": "open"}));
+                    }
+                    shared().dialog_open = true;
+                    let name = format!("{}.zip", import::slug(&p.m.name));
+                    crate::bg::spawn(move || {
+                        let r = rfd::FileDialog::new().set_title("Выгрузить набор одним файлом").set_file_name(&name).add_filter("Архив zip", &["zip"]).save_file();
+                        *PICKED_EXPORT.lock().unwrap() = Some((id, r));
+                    });
+                }
+            }
+            Ok(packs_json())
+        }
+        AssetsReq::PackReveal { id } => {
+            let root = library::root();
+            std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+            let p = id.and_then(|i| library::get(&i)).map(|p| p.dir).unwrap_or(root);
+            reveal(world, &p);
+            Ok(json!({"revealed": p.display().to_string()}))
+        }
+        AssetsReq::PackRoot { path } => {
+            if let Some(p) = &path {
+                std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            if let Some(mut s) = world.get_resource_mut::<crate::settings::Settings>() {
+                s.library_dir = path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                if let Err(e) = s.save() {
+                    crate::wlog!("наборы: {e}");
+                }
+            }
+            library::choose_root(path);
+            remount(world);
+            Ok(packs_json())
+        }
+        AssetsReq::PickPicture => {
+            if shared().dialog_open {
+                return Ok(json!({"dialog": "open"}));
+            }
+            shared().dialog_open = true;
+            crate::bg::spawn(move || {
+                let r = rfd::FileDialog::new().set_title("Своя текстура из картинки").add_filter("Картинки", &["png", "jpg", "jpeg", "tga", "bmp"]).pick_files();
+                *PICKED.lock().unwrap() = Some(r.unwrap_or_default());
+            });
+            Ok(json!({"dialog": "open"}))
+        }
+        AssetsReq::Windows { take } => {
+            let made = starter_windows(world)?;
+            if take {
+                if let (Some(first), Some(mut u)) = (made.first(), world.get_resource_mut::<crate::ui::UiState>()) {
+                    u.decal.material = first.0.clone();
+                    u.decal.shelf = true;
+                    u.tool = crate::ui::Tool::Decal;
+                }
+                world.resource_mut::<Actions>().last_ui = Some("Окно-картинка: щёлкните по стене, куда поставить окно; потяните, не отпуская, — размер".into());
+            }
+            Ok(json!({"windows": made.iter().map(|(m, t, lit)| json!({"material": m, "title": t, "lit": lit})).collect::<Vec<_>>()}))
+        }
     }
+}
+
+/// The «Окна» shelf's materials (drawn once into «Мои текстуры»): material, title, lit.
+pub fn starter_windows(world: &mut World) -> Result<Vec<(String, &'static str, bool)>, String> {
+    let (pack, folder) = library::ensure_mine()?;
+    let made = windows::ensure(&pack.dir, &folder)?;
+    let fresh = made.iter().any(|(m, k)| library::note_of(m).is_none_or(|n| n.title != k.title));
+    if fresh {
+        for (m, k) in &made {
+            library::set_texture(&pack.id, m, library::TexNote { title: k.title.into(), fit: false })?;
+        }
+        library::recount(&pack.id)?;
+        remount(world);
+    }
+    Ok(made.into_iter().map(|(m, k)| (m, k.title, k.lit)).collect())
+}
+
+pub fn packs_json() -> Value {
+    let s = shared();
+    let used: BTreeMap<&str, usize> = s.usage.packs.iter().map(|(id, _, ids)| (id.as_str(), ids.len())).collect();
+    let packs: Vec<Value> = library::packs()
+        .iter()
+        .map(|p| {
+            json!({"id": p.id, "name": p.m.name, "uid": p.m.uid, "on": p.m.on, "source": p.m.source, "added": p.m.added, "models": p.m.models,
+                "materials": p.m.materials, "sounds": p.m.sounds, "bytes": p.m.bytes, "dir": p.dir.display().to_string(), "used": used.get(p.id.as_str()).copied().unwrap_or(0)})
+        })
+        .collect();
+    json!({
+        "root": library::root().display().to_string(),
+        "packs": packs,
+        "busy": s.lib_busy,
+        "last": s.lib_last.as_ref().map(|r| match r { Ok(t) => json!({"ok": t}), Err(e) => json!({"error": e}) }),
+        "needs": s.needs,
+        "off": s.usage.off.iter().map(|(id, name, ids)| json!({"id": id, "name": name, "things": ids.len()})).collect::<Vec<_>>(),
+        "open": s.packs_open,
+    })
 }

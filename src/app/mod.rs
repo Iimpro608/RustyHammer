@@ -422,6 +422,7 @@ pub fn save_plain(world: &mut World) -> ActionResult {
 
 /// After the map is written: when, the recent list, its picture, the autosave name.
 fn after_write(world: &mut World, path: &Path) {
+    crate::content::after_save(world, path);
     let mode = mode_of(world, path);
     {
         let mut s = world.resource_mut::<Session>();

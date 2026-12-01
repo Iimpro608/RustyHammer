@@ -84,6 +84,8 @@ pub struct Settings {
     pub daylight_hint_seen: bool,
     /// Lines on the ground of the 3D view every few metres, with the edge of the map.
     pub ground_grid: bool,
+    /// Folder of «Наборы» picked by the owner; empty — Documents/RustyHammer/packs.
+    pub library_dir: String,
 }
 
 impl Default for Settings {
@@ -128,6 +130,7 @@ impl Default for Settings {
             daylight: false,
             daylight_hint_seen: false,
             ground_grid: false,
+            library_dir: String::new(),
         }
     }
 }
@@ -166,7 +169,9 @@ pub fn file() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped()
+        let s = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped();
+        crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
+        s
     }
 
     pub fn save(&self) -> Result<(), String> {

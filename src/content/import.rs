@@ -22,10 +22,6 @@ fn ext_of(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-pub fn is_image(p: &Path) -> bool {
-    IMAGE_EXT.contains(&ext_of(p).as_str())
-}
-
 /// Something the editor takes into the project (a map file is opened instead).
 pub fn is_resource(p: &Path) -> bool {
     if p.is_dir() {
@@ -435,15 +431,50 @@ pub enum Use {
     Wall,
     /// WorldVertexTransition: two textures for terrain painting.
     Ground,
+    /// An overlay picture laid on a wall without cutting it: a window, a sign, a stain.
+    Sticker,
 }
 
-/// Footstep and impact sound of a material.
-pub const SURFACES: &[(&str, &str)] = &[("stone", "камень"), ("wood", "дерево"), ("dirt", "земля"), ("grass", "трава"), ("gravel", "гравий"), ("sand", "песок"), ("metal", "металл"), ("snow", "снег"), ("mud", "грязь")];
+/// What the transparent parts of a picture do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Clear {
+    /// Drawn as they are: the picture's colour, no holes.
+    #[default]
+    None,
+    /// Holes with sharp edges (`$alphatest`): leaves, fences, grates. Cheap and sorts right.
+    Cut,
+    /// See-through by the amount of transparency (`$translucent`): glass, smoke.
+    Soft,
+}
+
+/// Footstep and impact sound of a material, in the words on the card.
+pub const SURFACES: &[(&str, &str)] = &[
+    ("brick", "кирпич"),
+    ("concrete", "бетон"),
+    ("wood", "дерево"),
+    ("metal", "металл"),
+    ("glass", "стекло"),
+    ("plaster", "штукатурка"),
+    ("rock", "камень"),
+    ("tile", "плитка"),
+    ("dirt", "земля"),
+    ("grass", "трава"),
+    ("gravel", "гравий"),
+    ("sand", "песок"),
+    ("snow", "снег"),
+    ("mud", "грязь"),
+];
 
 /// A guess from the file name; stone when nothing matches.
 pub fn guess_surface(name: &str, usage: Use) -> &'static str {
     let n = name.to_lowercase();
     for (k, words) in [
+        ("glass", &["glass", "window", "стекл", "окн"][..]),
+        ("brick", &["brick", "кирпич"][..]),
+        ("concrete", &["concrete", "бетон"][..]),
+        ("plaster", &["plaster", "штукатур", "побел"][..]),
+        ("tile", &["tile", "плитк", "кафел"][..]),
         ("wood", &["wood", "plank", "board", "дерев", "доск", "брус"][..]),
         ("grass", &["grass", "трав", "moss", "мох"][..]),
         ("gravel", &["gravel", "гравий", "pebble", "галь"][..]),
@@ -457,7 +488,7 @@ pub fn guess_surface(name: &str, usage: Use) -> &'static str {
             return k;
         }
     }
-    if usage == Use::Ground { "dirt" } else { "stone" }
+    if usage == Use::Ground { "dirt" } else { "rock" }
 }
 
 /// Where the second texture of a ground blend comes from.
@@ -476,7 +507,13 @@ pub struct MaterialJob {
     pub usage: Use,
     pub second: Option<Second>,
     pub surface: String,
+    pub clear: Clear,
+    /// Lit by itself in the dark (`$selfillum`; the opaque parts glow when the picture has transparent ones).
+    pub glow: bool,
 }
+
+/// Longest side of an overlay picture at its natural size, in units (1,8 m).
+const STICKER_LONG: f64 = 96.0;
 
 /// A picture file as RGBA; a loose VTF is read with the editor's own reader.
 pub fn load_picture(p: &Path) -> Result<image::RgbaImage, String> {
@@ -522,9 +559,22 @@ pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, Stri
             )
         }
         (Use::Ground, None) => return Err("для земли нужна вторая картинка: её смешивают с первой".into()),
-        (Use::Wall, _) => {
-            let alpha = if a.alpha { "\t\"$alphatest\" \"1\"\r\n" } else { "" };
-            format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n{alpha}}}\r\n", job.surface)
+        (Use::Wall | Use::Sticker, _) => {
+            let mut extra = String::new();
+            match (job.clear, a.alpha) {
+                (Clear::Cut, true) => extra += "\t\"$alphatest\" \"1\"\r\n",
+                (Clear::Soft, true) => extra += "\t\"$translucent\" \"1\"\r\n",
+                _ => {}
+            }
+            if job.glow {
+                extra += "\t\"$selfillum\" \"1\"\r\n";
+            }
+            if job.usage == Use::Sticker {
+                // overlays sit on the wall's own surface: the offset keeps them from flickering into it
+                let scale = STICKER_LONG / a.w.max(a.h).max(1) as f64;
+                extra += &format!("\t\"$decal\" \"1\"\r\n\t\"$decalscale\" \"{scale:.4}\"\r\n");
+            }
+            format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n{extra}}}\r\n", job.surface)
         }
     };
     write(&format!("materials/{}.vmt", job.material), vmt.as_bytes())?;

@@ -433,6 +433,7 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
     let t = std::time::Instant::now();
     let v = vfs::Vfs::build(&c.sources);
     v.set_project(Some(c.own.clone()));
+    v.set_library(crate::content::library::mounted());
     v.set_borrowed(c.borrowed.clone());
     crate::wlog!("содержимое: {} файлов, пакетов GMA {}, {:.2} с", v.file_count(), v.gma_paths.len(), t.elapsed().as_secs_f32());
     Ok(v)

@@ -27,6 +27,7 @@ mod newmap;
 mod nogame;
 mod ortho;
 pub(crate) mod overlay;
+pub(crate) mod packs;
 pub(crate) mod resources;
 pub(crate) mod kitbar;
 mod hidden_ui;
@@ -2941,7 +2942,9 @@ fn ui_system(
     {
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
-        let row = toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, simple, ready, &settings, &mut run);
+        // the row stays over the 3D view: over the right panel it hid the face card's «Сменить…»
+        let right = u.view_rect.map(|r| r.max.x / u.zoom.max(0.1)).unwrap_or(theme::work_rect().right());
+        let row = toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, &mut run);
         u.extra.cmds.extend(run);
         // the step of moving and turning, under the tool row; with «Двигать» only once something is picked
         let steps = match u.tool {

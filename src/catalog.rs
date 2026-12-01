@@ -128,6 +128,10 @@ pub struct Catalog {
     pub first_build: bool,
     /// Models of the project's own resources folder, kept apart from the export.
     own: Vec<Item>,
+    /// Models of the library's enabled packs.
+    lib: Vec<Item>,
+    /// What `lib` was taken from: the library's and the project folder's revisions, the content index.
+    pub lib_key: Option<(u64, u64, usize)>,
     /// Exported models the current content has no file for.
     no_file: Vec<Item>,
     /// Models of installed addons and workshop packages the export does not list.
@@ -203,9 +207,11 @@ const THUMB_BACK: Color = Color::srgb(0.36, 0.37, 0.39);
 pub const OWN_PACK: &str = "project";
 /// Pack name of models from installed addons and workshop packages.
 pub const ADDON_PACK: &str = "addons";
+/// Library packs: this prefix and the pack's folder name.
+pub const LIB_PACK: &str = "lib:";
 
 /// A palette category for an addon model, from words in its path.
-fn guess_cat(path: &str) -> &'static str {
+pub fn guess_cat(path: &str) -> &'static str {
     let p = path.to_ascii_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| p.contains(w));
     if has(&["stump", "log", "driftwood", "branch"]) {
@@ -488,6 +494,8 @@ impl Catalog {
             tag_state: TagState::Idle,
             rev: 0,
             own: Vec::new(),
+            lib: Vec::new(),
+            lib_key: None,
             no_file: Vec::new(),
             installed: Vec::new(),
             installed_from: 0,
@@ -586,7 +594,7 @@ impl Catalog {
         let back = std::mem::take(&mut self.no_file);
         let had = !back.is_empty();
         self.items.extend(back);
-        let (keep, gone): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.items).into_iter().partition(|i| i.on_map || i.pack == OWN_PACK || vfs.exists(&i.path));
+        let (keep, gone): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.items).into_iter().partition(|i| i.on_map || i.pack == OWN_PACK || i.pack.starts_with(LIB_PACK) || vfs.exists(&i.path));
         self.items = keep;
         self.no_file = gone;
         let n = self.no_file.len();
@@ -631,16 +639,17 @@ impl Catalog {
 
     /// How many offered models come from where, for the line over the catalogue.
     pub fn sources(&self) -> Vec<(&'static str, usize)> {
-        let mut n = [0usize; 4];
+        let mut n = [0usize; 5];
         for i in &self.items {
             n[match i.pack.as_str() {
                 OWN_PACK => 3,
                 ADDON_PACK => 1,
                 p if p == crate::stock::PACK => 2,
+                p if p.starts_with(LIB_PACK) => 4,
                 _ => 0,
             }] += 1;
         }
-        [("пакеты проекта", n[0]), ("аддоны и мастерская", n[1]), ("стандартные игры", n[2]), ("свои", n[3])].into_iter().filter(|(_, k)| *k > 0).collect()
+        [("пакеты проекта", n[0]), ("наборы", n[4]), ("аддоны и мастерская", n[1]), ("стандартные игры", n[2]), ("свои", n[3])].into_iter().filter(|(_, k)| *k > 0).collect()
     }
 
     fn merge_own(&mut self) {
@@ -668,6 +677,15 @@ impl Catalog {
             let label = cats.iter().find(|c| c.code == it.cat).map(|c| c.label.clone()).or_else(|| STOCK_CATS.iter().find(|c| c.0 == it.cat).map(|c| c.1.to_string())).unwrap_or_else(|| "Разное".into());
             self.items.push(Item { cat_label: label, on_map: placed.contains(&it.path), ..it.clone() });
         }
+        self.items.retain(|i| !i.pack.starts_with(LIB_PACK));
+        for it in &self.lib {
+            let label = cats.iter().find(|c| c.code == it.cat).map(|c| c.label.clone()).or_else(|| STOCK_CATS.iter().find(|c| c.0 == it.cat).map(|c| c.1.to_string())).unwrap_or_else(|| "Разное".into());
+            match self.items.iter_mut().find(|i| i.path == it.path) {
+                // the pack's file is the one the editor and the build use
+                Some(i) => *i = Item { on_map: i.on_map, cat_label: label, ..it.clone() },
+                None => self.items.push(Item { cat_label: label, ..it.clone() }),
+            }
+        }
         for it in &self.own {
             match self.items.iter_mut().find(|i| i.path == it.path) {
                 // the project's file is the one the editor and the build use
@@ -682,6 +700,12 @@ impl Catalog {
     /// The project's own models, shown with the rest and marked «свой».
     pub fn set_own(&mut self, items: Vec<Item>) {
         self.own = items;
+        self.merge_own();
+    }
+
+    /// The library's models, shown with the rest under their pack's name.
+    pub fn set_library(&mut self, items: Vec<Item>) {
+        self.lib = items;
         self.merge_own();
     }
 

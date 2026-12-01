@@ -57,11 +57,14 @@ def audit(name, rs=None, grid=True):
             groups.setdefault(m.group(1), []).append((int(m.group(2)), r))
     for g, cells in groups.items():
         cells.sort()
-        ws = [r[2] - r[0] for _, r in cells]
-        e.check(max(ws) - min(ws) <= TOL, f'{name}: cells of «{g}» are equally wide ({[round(w) for w in ws]})')
         rows = {}
         for _, r in cells:
             rows.setdefault(round(r[1]), []).append(r)
+        # equal cells in a row, and every row from the same left edge to the same right edge
+        ws = [[round(r[2] - r[0]) for r in rows[y]] for y in sorted(rows)]
+        e.check(all(max(w) - min(w) <= TOL for w in ws), f'{name}: cells of «{g}» are equally wide in each row ({ws})')
+        ends = [(min(r[0] for r in rows[y]), max(r[2] for r in rows[y])) for y in sorted(rows)]
+        e.check(max(a for a, _ in ends) - min(a for a, _ in ends) <= TOL and max(b for _, b in ends) - min(b for _, b in ends) <= TOL, f'{name}: rows of «{g}» span the same width ({ends})')
         counts = [len(rows[y]) for y in sorted(rows)]
         even = all(a >= b for a, b in zip(counts, counts[1:]))
         # one column is a plain list, nothing in it is left alone

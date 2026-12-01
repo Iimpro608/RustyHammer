@@ -860,6 +860,27 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     }
 }
 
+/// What happened to the map's .nav when the map was put into the game; true when it asks for a step.
+fn nav_words(nav: Option<&Value>) -> Option<(String, bool)> {
+    let nav = nav.filter(|v| v.is_object())?;
+    const AGAIN: &str = "Соберите её заново: «Оптимизация» → «Собрать навигацию» — она сама ляжет в игру рядом с картой.";
+    let stale = nav.get("stale").and_then(|x| x.as_bool()).unwrap_or(false);
+    if nav.get("put").is_some() {
+        return Some(("Навигация для ботов положена в игру вместе с картой.".into(), false));
+    }
+    let mut s = if nav.get("old").is_some() {
+        format!("Навигация в игру не положена: она собрана по прошлой сборке карты. {AGAIN}")
+    } else if let Some(e) = nav.get("failed").and_then(|x| x.as_str()) {
+        format!("Навигация в игру не записалась: {e}.")
+    } else {
+        format!("В игре лежит навигация от прошлой сборки этой карты — боты будут ходить по ней. {AGAIN}")
+    };
+    if stale && nav.get("old").is_some() {
+        s += " Пока в игре остаётся старая — боты ходят по ней.";
+    }
+    Some((s, true))
+}
+
 fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>) {
     let Some(job) = b.job.as_ref() else {
         b.show_job = false;
@@ -1021,6 +1042,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         copy = Some(format!("map {map}"));
                     }
                 });
+                if let Some((text, warn)) = nav_words(f.get("nav")) {
+                    let r = ui.add(egui::Label::new(if warn { egui::RichText::new(text).color(theme::WARN).size(12.5) } else { theme::dim(text) }).wrap());
+                    theme::mark(ui.ctx(), "job:nav", r.rect);
+                }
                 if job.launched.is_none() && !job.launch {
                     let r = ui.button("Открыть в игре");
                     theme::mark(ui.ctx(), "build:open_game", r.rect);

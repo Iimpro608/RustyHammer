@@ -64,6 +64,8 @@ pub struct Settings {
     pub surface_snap: bool,
     /// Problem markers over the 3D view.
     pub problem_marks: bool,
+    /// Where NavGen.exe is; empty — its usual place.
+    pub navgen_exe: String,
     /// A moved or copied building takes the things inside and on it along.
     pub take_along: bool,
     /// The simple layout: the few everyday tools; the rest under «Ещё инструменты» and Ctrl+K.
@@ -118,6 +120,7 @@ impl Default for Settings {
             vary_scale: 0.1,
             surface_snap: false,
             problem_marks: true,
+            navgen_exe: String::new(),
             take_along: true,
             simple: true,
             pinned: Vec::new(),

@@ -274,6 +274,16 @@ pub struct HoleTest {
 
 pub type HoleSlot = Arc<Mutex<Option<Result<HoleTest, String>>>>;
 
+static HOLE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stops a running hole test: its vbsp is killed and the test ends with «остановлено».
+pub fn stop_hole_test() {
+    HOLE_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// vbsp of a hole test that runs longer than this is stuck.
+const HOLE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// vbsp on a copy of the open map, in its own work folder that is removed after, for «Проверить карту».
 /// Neither the output folder nor the last build is touched.
 pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
@@ -285,6 +295,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
     let work = new_work(&setup.out)?;
     let slot: HoleSlot = Arc::new(Mutex::new(None));
     let out = slot.clone();
+    HOLE_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
     std::thread::Builder::new()
         .name("hole-test".into())
         .spawn(move || {
@@ -305,7 +316,19 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                     use std::os::windows::process::CommandExt;
                     c.creation_flags(NO_WINDOW | BELOW_NORMAL);
                 }
-                let code = c.status().map_err(|e| format!("{}: {e}", setup.tools[0].display()))?.code().unwrap_or(-1);
+                let mut child = c.spawn().map_err(|e| format!("{}: {e}", setup.tools[0].display()))?;
+                let code = loop {
+                    if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                        break s.code().unwrap_or(-1);
+                    }
+                    let stop = HOLE_STOP.load(std::sync::atomic::Ordering::SeqCst);
+                    if stop || t0.elapsed() > HOLE_WAIT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(if stop { "проверка остановлена".into() } else { "сборка копии не закончилась за 5 минут".into() });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                };
                 let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
                 let lines: Vec<String> = said.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
                 let leak = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
@@ -314,8 +337,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                 let trail = if leak {
                     let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
                     lin.and_then(|l| {
-                        let bounds = crate::leak::brush_box(&text, sky_room);
-                        crate::leak::trail(&l, bounds).map(|(pts, hole)| crate::leak::Trail { pts, hole, map: source.clone(), portal, shown: false, bounds })
+                        crate::leak::trail_vmf(&l, &text, sky_room).map(|(pts, hole, bounds)| crate::leak::Trail { pts, hole, map: source.clone(), portal, shown: false, bounds })
                     })
                 } else {
                     None

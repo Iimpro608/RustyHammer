@@ -76,25 +76,45 @@ pub fn read_lin(text: &str) -> Vec<[f64; 3]> {
 pub type Bounds = ([f64; 3], [f64; 3]);
 
 /// The box of every brush in a VMF text, by their plane points, leaving out brushes inside `skip` (the 3D sky
-/// room, which lies far from the playable part and would swallow the hole).
+/// room, which lies far from the playable part and would swallow the hole). A displacement's brush is grown by
+/// how far its surface can rise or sink.
 pub fn brush_box(vmf: &str, skip: Option<Bounds>) -> Option<Bounds> {
     let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
     let (mut slo, mut shi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    let (mut reach, mut in_dist) = (0.0f64, false);
     let inside = |a: [f64; 3], b: [f64; 3]| skip.is_some_and(|(l, h)| (0..3).all(|k| a[k] >= l[k] - 1.0 && b[k] <= h[k] + 1.0));
-    let mut flush = |slo: &mut [f64; 3], shi: &mut [f64; 3]| {
+    let mut flush = |slo: &mut [f64; 3], shi: &mut [f64; 3], reach: &mut f64| {
         if slo[0] <= shi[0] && !inside(*slo, *shi) {
             for k in 0..3 {
-                lo[k] = lo[k].min(slo[k]);
-                hi[k] = hi[k].max(shi[k]);
+                lo[k] = lo[k].min(slo[k] - *reach);
+                hi[k] = hi[k].max(shi[k] + *reach);
             }
         }
         *slo = [f64::MAX; 3];
         *shi = [f64::MIN; 3];
+        *reach = 0.0;
     };
     for line in vmf.lines() {
         let t = line.trim_start();
         if t == "solid" || t == "entity" {
-            flush(&mut slo, &mut shi);
+            flush(&mut slo, &mut shi, &mut reach);
+            continue;
+        }
+        if t == "distances" {
+            in_dist = true;
+            continue;
+        }
+        if t.starts_with('}') {
+            in_dist = false;
+            continue;
+        }
+        let num_after_key = |t: &str| -> Vec<f64> { t.splitn(4, '"').nth(3).unwrap_or("").trim_end_matches('"').split_whitespace().filter_map(|x| x.parse::<f64>().ok()).collect() };
+        if in_dist && t.starts_with("\"row") {
+            reach = num_after_key(t).into_iter().fold(reach, |m, d| m.max(d.abs()));
+            continue;
+        }
+        if t.starts_with("\"elevation\"") {
+            reach += num_after_key(t).first().map_or(0.0, |e| e.abs());
             continue;
         }
         if !t.starts_with("\"plane\"") {
@@ -110,7 +130,7 @@ pub fn brush_box(vmf: &str, skip: Option<Bounds>) -> Option<Bounds> {
             }
         }
     }
-    flush(&mut slo, &mut shi);
+    flush(&mut slo, &mut shi, &mut reach);
     (lo[0] <= hi[0]).then_some((lo, hi))
 }
 
@@ -129,6 +149,22 @@ pub fn trail(lin: &str, bounds: Option<Bounds>) -> Option<(Vec<[f64; 3]>, usize)
     }
     let hole = (1..pts.len()).find(|&k| !inside(&pts[k])).unwrap_or(pts.len() - 1);
     Some((pts, hole))
+}
+
+/// The trail of a VMF's leak, with the box it was judged by. A thing is called «in the void» only when it is
+/// outside every brush, the sky room's and the terrain's reach too; otherwise the hole is where the trail leaves
+/// that whole box.
+pub fn trail_vmf(lin: &str, vmf: &str, sky_room: Option<Bounds>) -> Option<(Vec<[f64; 3]>, usize, Option<Bounds>)> {
+    let bounds = brush_box(vmf, sky_room);
+    let (pts, mut hole) = trail(lin, bounds)?;
+    if hole == 0 {
+        let all = brush_box(vmf, None);
+        let within = |p: &[f64; 3]| all.is_some_and(|(lo, hi)| (0..3).all(|k| p[k] >= lo[k] && p[k] <= hi[k]));
+        if within(&pts[0]) {
+            hole = (1..pts.len()).find(|&k| !within(&pts[k])).unwrap_or(pts.len() - 1);
+        }
+    }
+    Some((pts, hole, bounds))
 }
 
 /// Back along the trail from the hole toward the thing, so the hole is seen from inside the map.
@@ -199,8 +235,11 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// After a build: the trail of a leak, or nothing. A new build always drops the old trail.
 pub fn after_build(map: &Path, lin: Option<&str>, vmf: Option<&str>, sky_room: Option<Bounds>, portal: bool) -> Option<Trail> {
-    let bounds = vmf.and_then(|v| brush_box(v, sky_room));
-    let t = lin.and_then(|l| trail(l, bounds)).map(|(pts, hole)| Trail { pts, hole, map: map.to_path_buf(), portal, shown: false, bounds });
+    let t = lin.and_then(|l| match vmf {
+        Some(v) => trail_vmf(l, v, sky_room),
+        None => trail(l, None).map(|(p, h)| (p, h, None)),
+    });
+    let t = t.map(|(pts, hole, bounds)| Trail { pts, hole, map: map.to_path_buf(), portal, shown: false, bounds });
     set(t.clone());
     t
 }
@@ -321,6 +360,15 @@ mod tests {
         let vmf = format!("world\n{{\n{}{}}}\n", solid(-512.0, 512.0), solid(9000.0, 9500.0));
         assert_eq!(brush_box(&vmf, None), Some(([-512.0; 3], [9500.0; 3])));
         assert_eq!(brush_box(&vmf, Some(([8900.0; 3], [9600.0; 3]))), Some(([-512.0; 3], [512.0; 3])));
+        // a leak that starts in the sky room is a hole, not a thing in the void
+        let (_, hole, _) = trail_vmf("20000 9400 9400\n9400 9400 9400\n9200 9200 9200\n", &vmf, Some(([8900.0; 3], [9600.0; 3]))).unwrap();
+        assert_eq!(hole, 2);
+    }
+
+    #[test]
+    fn terrain_reaches_past_its_brush() {
+        let vmf = "world\n{\n\tsolid\n\t{\n\t\tside\n\t\t{\n\t\t\t\"plane\" \"(0 0 0) (100 100 10) (0 100 0)\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"elevation\" \"0\"\n\t\t\t\tdistances\n\t\t\t\t{\n\t\t\t\t\t\"row0\" \"0 40 -5\"\n\t\t\t\t}\n\t\t\t\tnormals\n\t\t\t\t{\n\t\t\t\t\t\"row0\" \"0 0 900\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+        assert_eq!(brush_box(vmf, None), Some(([-40.0; 3], [140.0, 140.0, 50.0])));
     }
 
     #[test]

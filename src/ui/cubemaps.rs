@@ -11,13 +11,14 @@ use crate::cubemaps::{self, CubeReq, Run};
 const STEPS: [&str; 4] = [
     "положит собранную карту в папку карт игры;",
     "запустит Garry's Mod в окне сразу на этой карте;",
-    "игра сама снимет отражения в каждой точке отражений (команда buildcubemaps) и закроется;",
+    "игра сама снимет отражения в каждой точке (запуск с -buildcubemaps) и закроется; у карты со светом HDR — два раза, для каждого вида света;",
     "редактор заберёт карту с отражениями обратно в папку сборки.",
 ];
 
-pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<crate::app::Session>) -> Result {
-    let ask = cubemaps::asking();
-    let run = cubemaps::run_state();
+pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<crate::app::Session>, ed: Option<Res<crate::editor::Editor>>) -> Result {
+    let Some(map) = ed.map(|e| e.doc.path.clone()) else { return Ok(()) };
+    let ask = cubemaps::asking(&map);
+    let run = cubemaps::run_for(&map);
     if s.start || (!ask && run.is_none()) {
         return Ok(());
     }
@@ -41,7 +42,7 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
                         ui.add(egui::Label::new(egui::RichText::new(format!("{}. {s}", k + 1)).size(13.0).color(theme::TEXT)).wrap());
                     }
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(theme::dim("Это займёт минуту-две. Пока игра открыта, не трогайте её окно: она закроется сама. Если игра уже запущена, сначала закройте её.")).wrap());
+                    ui.add(egui::Label::new(theme::dim("Обычно это несколько минут, на большой карте дольше. Пока игра открыта, не трогайте её окно: она закроется сама. Если игра уже запущена, сначала закройте её. Если игра не закрылась за 10 минут, закройте её сами и запустите снова.")).wrap());
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::Button::new(egui::RichText::new("Запустить игру и снять").color(egui::Color32::from_rgb(30, 24, 16))).fill(theme::ACCENT));
@@ -60,10 +61,10 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
             } else {
                 let r = ui.vertical(|ui| {
                     match run.as_ref() {
-                        Some(Run::Running { since }) => {
+                        Some(Run::Running { since, pass }) => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(format!("Игра снимает отражения… {} с", since.elapsed().as_secs()));
+                                ui.label(format!("Игра снимает отражения ({pass})… {} с", since.elapsed().as_secs()));
                             });
                             ui.add(egui::Label::new(theme::dim("Не трогайте окно игры: оно закроется само.")).wrap());
                         }

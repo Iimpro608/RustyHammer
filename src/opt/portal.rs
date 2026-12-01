@@ -428,10 +428,20 @@ fn apply(world: &mut World) -> Result<usize, String> {
             let ed = world.resource::<Editor>();
             heads.iter().filter_map(|(id, _)| ed.doc.head(*id).map(|h| (*id, h))).collect()
         };
+        let mark = {
+            let h = world.resource::<editor::History>();
+            (h.undo.len(), h.redo.clone(), h.branch, world.resource::<Editor>().revision)
+        };
         crate::outputs::apply_heads(world, LABEL, heads, Some(stroke))?;
         if let Err(e) = editor::apply_mixed_stroke(world, LABEL, Vec::new(), solids, Some(stroke)) {
-            // the names go back in the same step, so the step changes nothing
+            // the names go back and the history is as it was: no empty step to undo, what could be redone still can
             let _ = crate::outputs::apply_heads(world, LABEL, before, Some(stroke));
+            let (len, redo, branch, revision) = mark;
+            let mut h = world.resource_mut::<editor::History>();
+            h.undo.truncate(len);
+            h.redo = redo;
+            h.branch = branch;
+            world.resource_mut::<Editor>().revision = revision;
             return Err(e);
         }
     }

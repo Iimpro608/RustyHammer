@@ -67,6 +67,26 @@ pub fn candidates(world: &World, at: Vec2, ray: Option<Ray3d>) -> Vec<u64> {
 
 /// [`candidates`], and how many of them at the front are markers or count badges.
 pub fn candidates_split(world: &World, at: Vec2, ray: Option<Ray3d>) -> (Vec<u64>, usize) {
+    let (mut out, markers) = candidates_any(world, at, ray);
+    // a work mode picks only its own kind of thing: the rest is not there for the pointer
+    if crate::modes::current(world) != crate::modes::Mode::All {
+        let mut k = 0;
+        let mut kept_markers = 0;
+        out.retain(|id| {
+            let ok = crate::modes::ent_ok(world, *id);
+            if ok && k < markers {
+                kept_markers += 1;
+            }
+            k += 1;
+            ok
+        });
+        return (out, kept_markers);
+    }
+    (out, markers)
+}
+
+/// [`candidates_split`] whatever the work mode.
+pub fn candidates_any(world: &World, at: Vec2, ray: Option<Ray3d>) -> (Vec<u64>, usize) {
     let u = world.resource::<UiState>();
     let p = egui::pos2(at.x / u.zoom, at.y / u.zoom);
     let mut out: Vec<u64> = Vec::new();
@@ -111,20 +131,6 @@ pub fn candidates_split(world: &World, at: Vec2, ray: Option<Ray3d>) -> (Vec<u64
     let mut models = out.split_off(markers);
     models.retain(|id| seen.insert(*id));
     out.extend(models);
-    // a work mode picks only its own kind of thing: the rest is not there for the pointer
-    if crate::modes::current(world) != crate::modes::Mode::All {
-        let mut k = 0;
-        let mut kept_markers = 0;
-        out.retain(|id| {
-            let ok = crate::modes::ent_ok(world, *id);
-            if ok && k < markers {
-                kept_markers += 1;
-            }
-            k += 1;
-            ok
-        });
-        return (out, kept_markers);
-    }
     (out, markers)
 }
 

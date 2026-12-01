@@ -649,6 +649,10 @@ pub fn loaded(world: &mut World) {
     };
     adopt_old_bookmarks(world, &mut l, &map);
     let ms = l.map_state(&map);
+    // the tool of the map open before would take this map out of its own saved mode
+    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+        u.drop_tool();
+    }
     {
         let mut v = world.resource_mut::<crate::editor::ViewState>();
         // a map without stored steps gets the defaults, not the steps of the map open before it

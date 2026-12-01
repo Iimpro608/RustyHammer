@@ -87,6 +87,8 @@ pub struct Ents {
     pub mine: HashSet<u64>,
     /// Point entities without a model, drawn as icons.
     pub markers: HashSet<u64>,
+    /// The work-mode kind of each thing, see `modes::thing_of_ent`.
+    pub thing: HashMap<u64, crate::modes::Thing>,
 }
 
 #[derive(Resource, Default)]
@@ -374,18 +376,19 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
     };
     let m = tf.to_matrix();
     let (lo, hi) = pick::transform_aabb(&m, lmin, lmax);
-    let (layer, mine) = {
+    let (layer, mine, thing) = {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id)),
-            None => (Layer::Other, false),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e)),
+            None => (Layer::Other, false, crate::modes::Thing::Game),
         }
     };
     let marker = model.is_none();
     let mut ents = world.resource_mut::<Ents>();
     ents.pick.insert(id, PickInfo { world_from_local: m, model, lo, hi, local_min: lmin, local_max: lmax });
     ents.layer.insert(id, layer);
+    ents.thing.insert(id, thing);
     if mine {
         ents.mine.insert(id);
     } else {
@@ -430,6 +433,7 @@ pub fn sync(world: &mut World, id: u64) {
             ents.roots.remove(&id);
             ents.pick.remove(&id);
             ents.layer.remove(&id);
+            ents.thing.remove(&id);
             ents.mine.remove(&id);
             ents.markers.remove(&id);
         }

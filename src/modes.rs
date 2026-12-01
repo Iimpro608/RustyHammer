@@ -244,26 +244,109 @@ fn game_class(c: &str) -> bool {
     ["func_door", "func_button", "func_rot_button", "func_movelinear", "func_rotating", "func_breakable", "func_physbox", "func_tracktrain", "func_lookdoor", "trigger_"].iter().any(|p| c.starts_with(p))
 }
 
-/// What kind of thing a point entity is.
-pub fn thing_of_ent(e: &Ent) -> Thing {
-    let c = e.class().to_ascii_lowercase();
-    if c == "prop_door_rotating" || game_class(&c) {
+/// The map's light and air: lamps, sun, sky, fog, exposure, reflections, wind, soundscapes. Effects one
+/// places by hand (fire, smoke, sprites, sounds) and logic (`env_explosion`, `env_shake`…) are not here:
+/// they are «Игровое», as is every class this list does not know.
+const WORLD_CLASSES: &[&str] = &[
+    "env_sun",
+    "sky_camera",
+    "env_fog_controller",
+    "env_tonemap_controller",
+    "shadow_control",
+    "env_cubemap",
+    "color_correction",
+    "color_correction_volume",
+    "water_lod_control",
+    "env_wind",
+    "postprocess_controller",
+    "env_skypaint",
+    "env_dof_controller",
+    "env_projectedtexture",
+    "fog_volume",
+    "info_lighting",
+    "edit_sky",
+    "edit_fog",
+    "edit_sun",
+    "env_soundscape",
+    "env_soundscape_triggerable",
+    "env_soundscape_proxy",
+];
+
+/// What kind of thing a point entity of class `c` (lower case) is; `model` — it is drawn as a model.
+pub fn thing_of_class(c: &str, model: bool) -> Thing {
+    if c == "prop_door_rotating" || game_class(c) {
         return Thing::Game;
     }
-    if crate::scene::prop_model(e).is_some() {
+    if model {
         return Thing::Model;
     }
-    let air = c.starts_with("light") || c.starts_with("env_") || c.starts_with("ambient_") || c.starts_with("sky_") || matches!(c.as_str(), "shadow_control" | "water_lod_control" | "color_correction" | "fog_volume");
-    if air { Thing::Light } else { Thing::Game }
+    // light, light_spot, light_environment, light_dynamic, light_directional…
+    if c.starts_with("light") || WORLD_CLASSES.contains(&c) { Thing::Light } else { Thing::Game }
+}
+
+/// What kind of thing a point entity is.
+pub fn thing_of_ent(e: &Ent) -> Thing {
+    thing_of_class(&e.class().to_ascii_lowercase(), crate::scene::prop_model(e).is_some())
+}
+
+impl Thing {
+    /// The mode that is about this kind of thing.
+    pub fn home(self) -> Mode {
+        match self {
+            Thing::Model => Mode::Models,
+            Thing::Block => Mode::Blocks,
+            Thing::Ground => Mode::Ground,
+            Thing::Light => Mode::World,
+            Thing::Game => Mode::Game,
+        }
+    }
+
+    /// Plural words for hints: «В рамке только модели».
+    pub fn words(self) -> &'static str {
+        match self {
+            Thing::Model => "модели",
+            Thing::Block => "блоки",
+            Thing::Ground => "вода и земля",
+            Thing::Light => "источники света",
+            Thing::Game => "игровые вещи",
+        }
+    }
+}
+
+/// The mode where all of `kinds` are picked: their own when they share one, else «Всё».
+pub fn home_of(kinds: &[Thing]) -> Mode {
+    let mut it = kinds.iter().map(|t| t.home());
+    match it.next() {
+        Some(m) if it.all(|n| n == m) => m,
+        _ => Mode::All,
+    }
+}
+
+/// `kinds` as words, each once, in a fixed order: «модели и блоки».
+pub fn words_of(kinds: &[Thing]) -> String {
+    let order = [Thing::Model, Thing::Block, Thing::Ground, Thing::Light, Thing::Game];
+    let w: Vec<&str> = order.iter().filter(|t| kinds.contains(t)).map(|t| t.words()).collect();
+    match w.len() {
+        0 => String::new(),
+        1 => w[0].to_string(),
+        n => format!("{} и {}", w[..n - 1].join(", "), w[n - 1]),
+    }
 }
 
 /// What kind of thing a brush is: water and ground, a part of a door or a trigger, or a block.
 pub fn thing_of_brush(world: &World, id: u64) -> Thing {
-    let water = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.info.get(&id)).is_some_and(|i| i.geo.water || i.geo.disp);
+    match world.get_resource::<crate::editor::Editor>() {
+        Some(ed) => thing_of_brush_in(world.get_resource::<crate::brushes::Brushes>(), ed, id),
+        None => Thing::Block,
+    }
+}
+
+/// [`thing_of_brush`] for code that holds the scene's resources rather than the world.
+pub fn thing_of_brush_in(brushes: Option<&crate::brushes::Brushes>, ed: &crate::editor::Editor, id: u64) -> Thing {
+    let water = brushes.and_then(|b| b.info.get(&id)).is_some_and(|i| i.geo.water || i.geo.disp);
     if water {
         return Thing::Ground;
     }
-    let Some(ed) = world.get_resource::<crate::editor::Editor>() else { return Thing::Block };
     let class = match ed.doc.solid_owner(id) {
         Some(SolidOwner::Entity(e)) => ed.doc.get(*e).map(|e| e.class().to_ascii_lowercase()),
         Some(o @ SolidOwner::New { .. }) => ed.doc.owner_kv(o).and_then(|kv| kv.into_iter().find(|(k, _)| k == "classname").map(|(_, v)| v.to_ascii_lowercase())),
@@ -276,13 +359,46 @@ pub fn current(world: &World) -> Mode {
     world.get_resource::<crate::editor::ViewState>().map_or(Mode::All, |v| v.mode)
 }
 
+/// The kind of a point entity: kept per entity in `Ents` when it is put on the scene, so a filter over
+/// many things does no string work.
+pub fn ent_thing(world: &World, id: u64) -> Option<Thing> {
+    if let Some(t) = world.get_resource::<crate::editor::Ents>().and_then(|e| e.thing.get(&id)) {
+        return Some(*t);
+    }
+    world.get_resource::<crate::editor::Editor>().and_then(|ed| ed.doc.get(id).map(thing_of_ent))
+}
+
 /// A point entity a click or a frame may pick in the current mode.
 pub fn ent_ok(world: &World, id: u64) -> bool {
     let m = current(world);
-    if m == Mode::All {
-        return true;
+    m == Mode::All || ent_thing(world, id).is_some_and(|t| m.picks(t))
+}
+
+/// [`ent_ok`] for code that holds the scene's resources rather than the world.
+pub fn ent_ok_in(m: Mode, ents: &crate::editor::Ents, id: u64) -> bool {
+    m == Mode::All || ents.thing.get(&id).is_some_and(|t| m.picks(*t))
+}
+
+/// Explicit navigation (a list row, the problems, the control port) selected these: when the current
+/// mode does not pick them, go to the one that does — theirs when they are of one kind, else «Всё».
+/// Pointer paths pick only the mode's own kind and never get here with anything else.
+pub fn follow(world: &mut World, ents: &[u64], brushes: &[u64]) {
+    let cur = current(world);
+    if cur == Mode::All || world.get_resource::<crate::ui::UiState>().is_none() {
+        return;
     }
-    world.get_resource::<crate::editor::Editor>().and_then(|ed| ed.doc.get(id).map(thing_of_ent)).is_some_and(|t| m.picks(t))
+    let mut kinds: Vec<Thing> = Vec::new();
+    for t in ents.iter().filter_map(|id| ent_thing(world, *id)).chain(brushes.iter().map(|id| thing_of_brush(world, *id))) {
+        if !kinds.contains(&t) {
+            kinds.push(t);
+        }
+    }
+    if kinds.is_empty() || kinds.iter().all(|t| cur.picks(*t)) {
+        return;
+    }
+    let m = home_of(&kinds);
+    crate::ui::modebar::switch(world, m, true, false);
+    crate::ui::modebar::say(world, format!("Режим: {}", m.def().label), None);
 }
 
 /// A brush a click or a frame may pick in the current mode.
@@ -309,6 +425,25 @@ mod tests {
                 assert!(!(k.alt && DIGITS.contains(&k.code)), "{} takes a mode key", d.id);
             }
         }
+    }
+
+    #[test]
+    fn every_thing_has_a_mode() {
+        for c in ["light", "light_spot", "light_environment", "env_sun", "sky_camera", "env_fog_controller", "env_tonemap_controller", "shadow_control", "env_cubemap", "color_correction", "water_lod_control", "env_wind", "postprocess_controller", "env_skypaint", "env_soundscape"] {
+            assert_eq!(thing_of_class(c, false), Thing::Light, "{c}");
+        }
+        for c in ["env_entity_maker", "env_explosion", "env_shake", "env_fade", "env_message", "env_fire", "env_smokestack", "env_steam", "env_spark", "env_sprite", "env_glow", "ambient_generic", "logic_relay", "info_player_start", "trigger_multiple", "func_button", "some_unknown_class"] {
+            assert_eq!(thing_of_class(c, false), Thing::Game, "{c}");
+        }
+        assert_eq!(thing_of_class("prop_static", true), Thing::Model);
+        assert_eq!(thing_of_class("prop_door_rotating", true), Thing::Game);
+        // whatever a thing is, some mode other than «Всё» picks it
+        for t in [Thing::Model, Thing::Block, Thing::Ground, Thing::Light, Thing::Game] {
+            assert!(t.home() != Mode::All && t.home().picks(t), "{t:?}");
+        }
+        assert_eq!(home_of(&[Thing::Model]), Mode::Models);
+        assert_eq!(home_of(&[Thing::Model, Thing::Light]), Mode::All);
+        assert_eq!(words_of(&[Thing::Light, Thing::Model]), "модели и источники света");
     }
 
     #[test]

@@ -920,7 +920,8 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     apply(world, &d, yaw);
     let readout = if let Some(i) = ring_of(d.part) {
         let deg = yaw.to_degrees();
-        let off = matches!(d.target, Target::Brushes) && (yaw.to_degrees() / 90.0 - (yaw.to_degrees() / 90.0).round()).abs() > 1e-4;
+        let already = world.get_resource::<crate::brushes::BrushView>().is_some_and(|v| v.off_turn > 0);
+        let off = matches!(d.target, Target::Brushes) && (already || (yaw.to_degrees() / 90.0 - (yaw.to_degrees() / 90.0).round()).abs() > 1e-4);
         let deg = if angle_snap > 0.0 && angle_snap.fract() == 0.0 { format!("{:+.0}", deg + 0.0) } else { format!("{:+.1}", deg + 0.0).replace('.', ",") };
         // a block turned off the right angle has its corners off the grid: said while it can still be changed
         format!("{} {deg}°{}", ["крен", "наклон", "поворот"][i], if off { " · не прямой угол: углы не на сетке" } else { "" })

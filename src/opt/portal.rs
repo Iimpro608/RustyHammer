@@ -29,7 +29,7 @@ const THICK: f64 = 8.0;
 const SPARE_W: f64 = 64.0;
 const SPARE_H: f64 = 96.0;
 /// Spacing of the points checked along a portal's edge, units.
-const STEP: f64 = 8.0;
+const STEP: f64 = 1.0;
 
 /// A block of the map's walls: outward planes and its box.
 pub struct Wall {
@@ -209,7 +209,7 @@ fn starts_open(h: &Head) -> bool {
     if h.class().eq_ignore_ascii_case("prop_door_rotating") {
         mech::num(h, "spawnpos", 0.0) != 0.0
     } else {
-        mech::flags(h) & 1 != 0
+        mech::num(h, "spawnpos", 0.0) != 0.0 || mech::flags(h) & 1 != 0
     }
 }
 
@@ -284,14 +284,20 @@ pub fn troubles(world: &World) -> Vec<(u64, String)> {
         return Vec::new();
     }
     let names: HashSet<String> = world.resource::<Editor>().doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(|n| n.to_ascii_lowercase())).collect();
+    let grown = |(lo, hi): &(V3, V3)| ([lo[0] - 2.0, lo[1] - 2.0, lo[2] - 2.0], [hi[0] + 2.0, hi[1] + 2.0, hi[2] + 2.0]);
+    let w = walls(world, &have.iter().map(|(_, _, b)| grown(b)).collect::<Vec<_>>());
     let mut out = Vec::new();
     for (id, h, (lo, hi)) in have {
-        let w = walls(world, &[([lo[0] - 2.0, lo[1] - 2.0, lo[2] - 2.0], [hi[0] + 2.0, hi[1] + 2.0, hi[2] + 2.0])]);
         if !sealed(&w, lo, hi) {
             out.push((id, "не прилегает к стенам проёма со всех сторон".to_string()));
         }
         if let Some(t) = h.get("target").filter(|t| !t.is_empty()) {
-            if !t.contains('*') && !names.contains(&t.to_ascii_lowercase()) {
+            let t2 = t.to_ascii_lowercase();
+            let found = match t2.strip_suffix('*') {
+                Some(pre) => names.iter().any(|n| n.starts_with(pre)),
+                None => names.contains(&t2),
+            };
+            if !found {
                 out.push((id, format!("ждёт дверь «{t}», а её на карте нет")));
             }
         }
@@ -384,8 +390,16 @@ fn apply(world: &mut World) -> Result<usize, String> {
     } else {
         // the names and the portals are one undo step: the second call joins the first by its stroke
         let stroke = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
+        let before: Vec<(u64, Head)> = {
+            let ed = world.resource::<Editor>();
+            heads.iter().filter_map(|(id, _)| ed.doc.head(*id).map(|h| (*id, h))).collect()
+        };
         crate::outputs::apply_heads(world, LABEL, heads, Some(stroke))?;
-        editor::apply_mixed_stroke(world, LABEL, Vec::new(), solids, Some(stroke))?;
+        if let Err(e) = editor::apply_mixed_stroke(world, LABEL, Vec::new(), solids, Some(stroke)) {
+            // the names go back in the same step, so the step changes nothing
+            let _ = crate::outputs::apply_heads(world, LABEL, before, Some(stroke));
+            return Err(e);
+        }
     }
     with(|p| {
         p.found.clear();
@@ -496,6 +510,9 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
         actions.push(Action::Opt(super::OptReq { op: op.into(), index, on, ..Default::default() }));
     };
     let p = cell().lock().unwrap();
+    if super::summary::take_focus("portal") {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.label(egui::RichText::new("Порталы в дверях").strong());
     ui.label(theme::faint("Портал — невидимая пластина в дверном проёме. Пока дверь закрыта, игра не рисует то, что за ней: чем больше вещей в комнате за дверью, тем больше выигрыш."));
     ui.label(theme::faint("Порталы, зоны-триггеры и невидимые стены — служебные блоки: в игре их не видно. В редакторе их показывают цветными рамками и жёлтыми квадратиками, чтобы было видно, где они стоят."));

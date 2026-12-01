@@ -534,6 +534,9 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
         actions.push(Action::Opt(super::OptReq { op: op.into(), index, on, ..Default::default() }));
     };
     let d = cell().lock().unwrap();
+    if super::summary::take_focus("detail") {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.label(egui::RichText::new("Мелкие блоки в стенах карты").strong());
     ui.label(theme::faint("Ящики, ступени, балки и столбы, сделанные частью стен карты, режут её на лишние кусочки — игре дольше считать, что откуда видно. Сделанные «деталью» (func_detail), они выглядят и мешают ходить так же, а карта считается проще. Блоки, которые закрывают карту от пустоты, остаются как есть — это проверяет сборка."));
     let b = ui.add_enabled(ready_ui && d.checking.is_none(), egui::Button::new("Найти мелкие блоки").min_size(egui::vec2(ui.available_width(), 28.0)));

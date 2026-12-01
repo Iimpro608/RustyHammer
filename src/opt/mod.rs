@@ -11,6 +11,7 @@ pub mod lod;
 pub mod nav;
 pub mod portal;
 pub mod props;
+pub mod summary;
 pub mod heavy;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -217,6 +218,7 @@ pub fn add(app: &mut App) {
     portal::add(app);
     fade::add(app);
     nav::add(app);
+    summary::add(app);
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -1559,6 +1561,9 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
     if req.op.starts_with("hidden") {
         return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op == "summary" {
+        return summary::op(world, &req.op);
     }
     if req.op.starts_with("nav") {
         return nav::op(world, &req.op, req.path);

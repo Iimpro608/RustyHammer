@@ -198,6 +198,8 @@ pub struct Sel {
     pub tower: bool,
     /// The card asked for a copy of its whole house.
     pub copy: bool,
+    /// The card asked to let its plinth go («Отвязать цоколь»).
+    pub unlink: bool,
 }
 
 /// A handle being dragged.
@@ -422,6 +424,13 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
         Part::Slab(s) if s.kind == "found" => plinth::ground_span(world, &s.poly).map(|x| x.1),
         _ => None,
     };
+    let linked: Vec<Found> = match (&f.built.group, room) {
+        (Some(g), true) => plinth::of_group(&parts, g),
+        _ => plinth::of_wall(&parts, ent).into_iter().collect(),
+    }
+    .into_iter()
+    .filter_map(|e| parts.iter().find(|x| x.ent == e).cloned())
+    .collect();
     let mut u = world.resource_mut::<BuildUi>();
     // the room's own walls, floor and ceiling give the room view its values
     let wall = if room { group.iter().find_map(|x| if let Part::Wall(w) = &x.built.part { Some(w.clone()) } else { None }) } else { None };
@@ -508,11 +517,16 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
             }
         }
     }
+    if let Some(Part::Slab(s)) = linked.first().map(|x| &x.built.part) {
+        has_found = true;
+        u.stone = s.rim.clone();
+        u.stone_top = s.top.clone();
+    }
     let under = matches!(&f.built.part, Part::Slab(s) if s.bottom != geom::NODRAW);
     let v = vals(&u);
     let tower = ring.as_ref().is_some_and(|r| r.n != 4);
     let what = if room && tower { "Башня".to_string() } else { label(&f.built.part).to_string() };
-    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false });
+    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false });
     u.egrab = None;
     u.plain = None;
     u.error = None;
@@ -633,6 +647,26 @@ pub fn edit_plan(world: &World, ent: u64, room: bool, s: &EditSet, sink: f64) ->
                 remove.push(x.ent);
                 add.push(Built { part: follow::moved(&x.built.part, &|p| p, d), group: x.built.group.clone() });
             }
+        }
+    }
+    // the plinth under the walls written again follows them; a wall's card also carries its plinth's stone
+    let low = |poly: &[V2]| plinth::ground_span(world, poly).map(|(lo, _)| (lo - sink).floor());
+    let mut under = plinth::refit(parts, &remove, &add, &low);
+    let stone = s.mats.as_ref().is_some_and(|m| m.contains_key("stone") || m.contains_key("stone_top"));
+    if let (false, true, Some(pe)) = (room, stone, plinth::of_wall(parts, ent).filter(|e| !remove.contains(e))) {
+        if !under.iter().any(|x| x.0 == pe) {
+            if let Some(x) = parts.iter().find(|x| x.ent == pe) {
+                under.push((pe, x.built.clone()));
+            }
+        }
+        if let Some(x) = under.iter_mut().find(|x| x.0 == pe) {
+            apply(world, &mut x.1.part, s, false, 0.0, 0.0, sink, false)?;
+        }
+    }
+    for (e, b) in under {
+        if parts.iter().any(|x| x.ent == e && x.built != b) {
+            remove.push(e);
+            add.push(b);
         }
     }
     if add.is_empty() {
@@ -891,6 +925,11 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
             super::clear_ghost(world);
             return;
         }
+        if s.unlink {
+            world.resource_mut::<BuildUi>().sel.as_mut().map(|x| x.unlink = false);
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "unplinth".into(), ent: Some(s.ent), room: Some(s.room), ..Default::default() }));
+            return;
+        }
         if s.delete {
             world.resource_mut::<BuildUi>().sel = None;
             world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "delete".into(), ent: Some(s.ent), room: Some(s.room), ..Default::default() }));
@@ -959,7 +998,11 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
             let parts = &world.resource::<BuiltCache>().parts;
             let these: Vec<&Found> = match (&s.group, s.room) {
                 (Some(g), true) => parts.iter().filter(|x| x.built.group.as_ref() == Some(g)).collect(),
-                _ => parts.iter().filter(|x| x.ent == s.ent).collect(),
+                // a wall with the plinth that goes with it
+                _ => {
+                    let pl = plinth::of_wall(parts, s.ent);
+                    parts.iter().filter(|x| x.ent == s.ent || Some(x.ent) == pl).collect()
+                }
             };
             let ents: Vec<u64> = these.iter().map(|x| x.ent).collect();
             let builts: Vec<Built> = these.iter().map(|x| x.built.clone()).collect();

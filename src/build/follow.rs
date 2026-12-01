@@ -213,6 +213,25 @@ fn plain_kv() -> Vec<(String, String)> {
     vec![("classname".to_string(), "func_detail".to_string())]
 }
 
+/// The plinths that go with brushes `ids`: each one whose walls are all among them, whole. Gives a brush of
+/// one of its walls and the plinth's own brushes.
+pub fn plinths_along(world: &World, ids: &HashSet<u64>) -> Vec<(u64, Vec<u64>)> {
+    let Some(cache) = world.get_resource::<BuiltCache>() else { return Vec::new() };
+    let parts = &cache.parts;
+    let whole: HashSet<u64> = parts.iter().filter(|f| matches!(f.built.part, Part::Wall(_)) && !f.solids.is_empty() && f.solids.iter().all(|s| ids.contains(s))).map(|f| f.ent).collect();
+    if whole.is_empty() {
+        return Vec::new();
+    }
+    super::plinth::taken_along(parts, &|e| whole.contains(&e))
+        .into_iter()
+        .filter_map(|(p, r)| {
+            let pf = parts.iter().find(|f| f.ent == p)?;
+            let rf = parts.iter().find(|f| f.ent == r)?;
+            Some((*rf.solids.first()?, pf.solids.clone()))
+        })
+        .collect()
+}
+
 /// Brings the recipes of the built parts touched by an ordinary brush change in line with it. `m`: the
 /// rigid motion of the change, when it is one. Returns the changes to apply and the new ids of brushes
 /// that had to move to a new entity (old id → new id), for the selection, and how many parts on the map

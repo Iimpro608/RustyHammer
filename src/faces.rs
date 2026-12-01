@@ -384,6 +384,15 @@ fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bo
     Ok(json!({"faces": n}))
 }
 
+/// Every side of the selected brushes gets `name`, as one step called `label`.
+pub fn material_whole(world: &mut World, label: &str, name: &str) -> ActionResult {
+    let name = crate::vfs::normalize(name);
+    if !brushes::ensure_material(world, &name) {
+        return Err(format!("нет материала {name}"));
+    }
+    edit(world, label, &Edit::Material(name), None, true)
+}
+
 /// With no face picked, a texture change goes to every side of the selected brushes.
 fn no_faces(world: &World) -> bool {
     world.resource::<FaceSel>().faces.is_empty()

@@ -390,6 +390,13 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - Check `scripts/checks/ladder.py [1.0|1.5]`: passes at both. Wall drag, undo/redo, the thin wall warning, the blocked warning while dragging, right press drops, card marks, move follows, Ctrl+D copy, model fit, remove + Ctrl+Z, save (only gains), reopen, draft BSP has the ladders with their points and the step-offs aimed at them.
 - Not proven without the game: that the player actually gets on with W/E, climbs and is put down at the step-offs.
 
+**Invisible wall** (`MechReq::Clip`, `ui/mech.rs` `clip_block`, `layers::Layer::Helpers`):
+- A selected block's card, section «Невидимая стена»: «Сделать невидимой: только игроков» (`tools/toolsplayerclip`) or «…: игроков и NPC» (`tools/toolsclip`) on every side; on such a block the chips switch who it stops and «Сделать видимой» gives back the «Блок» material. One sentence: not seen in the game, cannot be walked through, bullets and thrown things pass. `tools/toolsclip` was chosen for «игроков и NPC» over npcclip+playerclip: one texture, and the BSP has both PLAYERCLIP and MONSTERCLIP contents for it.
+- «Блок» tool: «Невидимая стена здесь» with the same two chips draws one directly (the material picker is hidden then).
+- Drawn see-through like zones (clip faces are no longer skipped in `scene.rs`), picked by a click. New layer «Невидимое в игре: стены и зоны» (`helpers`) holds clips and zones: the card's checkbox «Показывать в редакторе невидимые стены и зоны» and the «Слои» menu hide them; hidden, they are not picked or hovered. Ground probes (`Brushes::ground_z`) now pass through zones and invisible walls: nothing stands on them in the game.
+- Check `scripts/checks/clip.py [1.0|1.5]`: passes at both. Card → players, undo/redo, players and NPC, click pick, hide (not picked) / show, «Блок» draw, «Сделать видимой», save (only gains), reopen, draft BSP brush contents: one PLAYERCLIP-only brush and one PLAYERCLIP|MONSTERCLIP.
+- Not proven without the game: that players and NPCs really stop at it and bullets pass.
+
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.

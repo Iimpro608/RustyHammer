@@ -173,7 +173,21 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             return;
         }
     }
-    let Some((_, r)) = ray else { return };
+    let Some((_, r)) = ray else {
+        // released off the viewport: a turn ends where it is, a picture being laid goes down at the size it had
+        if buttons.just_released(MouseButton::Left) {
+            let (drag, m, angle) = {
+                let mut u = world.resource_mut::<UiState>();
+                u.decal.turn = None;
+                u.decal.preview = None;
+                (u.decal.drag.take(), u.decal.material.clone(), u.decal.angle)
+            };
+            if let Some(dr) = drag {
+                world.resource_mut::<Actions>().push(Action::Decal(DecalReq { op: "place".into(), material: Some(m), from: Some(dr.from), dir: Some(dr.dir), size: dr.half, angle: Some(angle), ..Default::default() }));
+            }
+        }
+        return;
+    };
     let (o, d) = (src(r.origin), src(*r.direction));
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         press(world, o, d);

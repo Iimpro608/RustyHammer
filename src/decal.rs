@@ -597,7 +597,7 @@ pub fn reattach(world: &mut World, id: u64) -> ActionResult {
 
 #[derive(Resource, Default)]
 struct Drawn {
-    key: Option<(u64, u64, usize)>,
+    key: Option<(u64, u64, u64)>,
     parts: Vec<Entity>,
 }
 
@@ -725,7 +725,9 @@ fn clipped_mesh(q: &Quad, faces: &[Vec<V3>]) -> Acc {
 
 fn draw_meshes(world: &mut World) {
     let (Some(ed), Some(view)) = (world.get_resource::<Editor>(), world.get_resource::<ViewState>()) else { return };
-    let key = Some((ed.doc.epoch, ed.revision, view.hidden.len()));
+    // which things are hidden, not only how many: hiding one picture and showing another keeps the count
+    let shown = view.hidden.iter().fold(view.hidden.len() as u64, |h, id| h ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17));
+    let key = Some((ed.doc.epoch, ed.revision, shown));
     if world.resource::<Drawn>().key == key || !world.contains_resource::<Brushes>() || !world.contains_resource::<crate::assets::Lib>() {
         return;
     }

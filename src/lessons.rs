@@ -810,7 +810,7 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
 }
 
 /// A step that needs a tool of another work mode switches there by itself, once.
-fn follow_mode(world: &mut World, at: (usize, usize), d: &Done) {
+fn follow_mode(world: &mut World, at: (usize, usize), d: &Done, point: &[String]) {
     use crate::modes::{self, Mode};
     if world.resource::<Lessons>().mode_for == Some(at) {
         return;
@@ -822,11 +822,15 @@ fn follow_mode(world: &mut World, at: (usize, usize), d: &Done) {
     }
     let group = d.group.as_deref().and_then(|g| crate::ui::toolgroups::Group::ALL.into_iter().find(|x| x.code() == g));
     let fits_group = group.is_none_or(|g| cur.def().groups.contains(&g));
-    let fits_row = d.row.as_deref().is_none_or(|r| modes::tools(cur, false).iter().any(|t| t.id == r));
+    // the tool of the step: the row it waits for, or else a tile it points at by name
+    let row = d.row.as_deref().or_else(|| {
+        point.iter().filter_map(|m| m.strip_prefix("tool:")).find_map(|l| crate::ui::toolgroups::TOOLS.iter().find(|t| t.label == l).map(|t| t.id))
+    });
+    let fits_row = row.is_none_or(|r| modes::tools(cur, false).iter().any(|t| t.id == r));
     if fits_group && fits_row {
         return;
     }
-    let home = match (d.row.as_deref(), group) {
+    let home = match (row, group) {
         (Some(r), _) => modes::MODES.iter().find(|m| m.mode != Mode::All && modes::tools(m.mode, false).iter().any(|t| t.id == r)).map(|m| m.mode),
         (None, Some(g)) => modes::home_of_group(g),
         _ => None,
@@ -935,7 +939,7 @@ pub fn check(world: &mut World) {
         }
         return;
     }
-    follow_mode(world, (li, si), &step.done);
+    follow_mode(world, (li, si), &step.done, &step.point);
     track(world, (li, si));
     if (step.done.rise.is_some() || step.done.dig.is_some() || step.done.painted) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z, _)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
         let (z, a) = ground_now(world);
@@ -1428,7 +1432,9 @@ fn picker(ctx: &egui::Context, l: &mut Lessons, settings: &crate::settings::Sett
         ui.label(theme::dim(format!("Каждый урок — одна вещь, несколько минут, {on}. Шаг засчитывается сам, когда вы его сделали; урок можно оставить и продолжить потом.")));
         ui.add_space(8.0);
         let room = (ctx.content_rect().height() - 220.0).max(200.0);
-        egui::ScrollArea::vertical().id_salt("lesson_list").max_height(room).show(ui, |ui| {
+        // all the tiles when the screen has room: a window grows to its content only a little each frame
+        let need = l.list.len().div_ceil(2) as f32 * (TILE.y + 10.0);
+        egui::ScrollArea::vertical().id_salt("lesson_list").max_height(room).min_scrolled_height(need.min(room)).show(ui, |ui| {
             theme::mark(ui.ctx(), "lesson:list", ui.clip_rect());
             // two tiles a row: a scroll area shrinks to its content, and wrapped tiles would stand in one column
             ui.set_width(2.0 * TILE.x + 10.0);

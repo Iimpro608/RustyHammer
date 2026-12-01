@@ -61,5 +61,6 @@
     "«Проём» — дверь или окно щелчком по стене",
     "«Крыша», «Лестница» к двери и «Ограда»"
   ],
-  "guide": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"]
+  "guide": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"],
+  "next": "blocks"
 }

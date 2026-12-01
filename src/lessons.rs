@@ -22,6 +22,13 @@ const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/look.json"),
     include_str!("../assets/lessons/place.json"),
     include_str!("../assets/lessons/build.json"),
+    include_str!("../assets/lessons/blocks.json"),
+    include_str!("../assets/lessons/faces.json"),
+    include_str!("../assets/lessons/ground.json"),
+    include_str!("../assets/lessons/light.json"),
+    include_str!("../assets/lessons/mech.json"),
+    include_str!("../assets/lessons/game.json"),
+    include_str!("../assets/lessons/new.json"),
 ];
 
 #[derive(Deserialize, Clone, Debug)]

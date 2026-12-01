@@ -79,6 +79,9 @@ try:
     ed.click('seg:Стена')
     ed.click('build:thick:64')
     ed.click('build:height:176')
+    # the card keeps battlements per kind: the tower's do not carry over to the wall
+    if not info()['card']['crenel']:
+        ed.click('build:crenel')
     drag((80, 0, 0), (480, 0, 0))
     cw = [w for w in of('wall') if w['group'] is None and w['t'] == 64]
     check(len(cw) == 1 and cw[0]['crenel'] == 24 and cw[0]['brushes'] > 2, f'castle wall 64 thick with battlements, started on the tower: {cw}')
@@ -103,7 +106,8 @@ try:
     check(info()['kind'] == 'Arch', 'card on «Арка»')
     ed.click('build:thick:16')
     ed.click('build:height:144')
-    ed.click('build:crenel')
+    if info()['card']['crenel']:
+        ed.click('build:crenel')
     check(info()['card']['crenel'] == 0, 'battlements off for the arch')
     ed.click('build:arch_pier:24')
     drag((-64, -480, 0), (96, -480, 0))

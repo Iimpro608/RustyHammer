@@ -50,9 +50,10 @@ try:
     time.sleep(2)
     cam([-300, -1100, 640], [38, 80])
     ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
-    # these checks are about walls in the ground; the plinth has h_plinth.py
-    ed.house(op='settings', plinth=False)
     ed.click('seg:Комната')
+    # these checks are about walls in the ground; the plinth has h_plinth.py. The card keeps it per kind,
+    # so it goes off once the room is chosen
+    ed.house(op='settings', plinth=False)
     check(info()['kind'] == 'Room', 'the card switches to «Комната»')
 
     # 1. a room by dragging: 4 walls, a floor, a ceiling, one group, one undo step
@@ -127,6 +128,7 @@ try:
 
     # 5. walls drawn by hand, then «Пол» and «Потолок» fill them; an L in convex pieces
     ed.click('seg:Стена')
+    ed.house(op='settings', plinth=False)
     cam([-560, -1300, 700], [40, 85])
     L = [(-832, -832), (-448, -832), (-448, -640), (-640, -640), (-640, -448), (-832, -448), (-832, -832)]
     pts = px(*[(x, y, 0) for x, y in L])

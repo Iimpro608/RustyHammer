@@ -49,9 +49,10 @@ try:
     time.sleep(2)
     cam([-260, -1300, 900], [40, 90])
     ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
-    # these checks are about walls in the ground; the plinth has h_plinth.py
-    ed.house(op='settings', plinth=False)
     ed.click('seg:Комната')
+    # these checks are about walls in the ground; the plinth has h_plinth.py. The card keeps it per kind,
+    # so it goes off once the room is chosen
+    ed.house(op='settings', plinth=False)
     ed.click('build:room_ceiling')
     for a, b in ROOMS:
         pa, pb = px((a[0], a[1], 0), (b[0], b[1], 0))

@@ -4,7 +4,7 @@ usage: world_toggle_cost.py [--limit <ms>]
 
 The map opens in «Как в игре (быстро)»; each switch is clicked several times. Read off the editor's log: how long
 each rebuild of the light buffer took; off the frame counter: the slowest frame around the clicks. --limit asserts
-the slowest frame around a click under that many ms."""
+the slowest frame around a click under that many ms and that no click rebuilds the buffer."""
 import json, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +74,7 @@ try:
         out[name] = {'rebuild_ms': after, 'worst_frame_ms': worst}
         print(name, out[name], flush=True)
         if LIMIT is not None:
+            lib.check(not after, f'{name}: the light buffer is not rebuilt for a view switch: {after}')
             lib.check(max(w or 0 for w in worst) <= LIMIT, f'{name}: slowest frame around a click {max(w or 0 for w in worst)} ms (limit {LIMIT})')
     e.call(cmd='perf', reset=True)
     time.sleep(3)

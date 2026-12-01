@@ -77,8 +77,13 @@ def free_port():
 
 
 class Ed:
-    def __init__(self, tag, path, scale=1.0):
+    def __init__(self, tag, path, scale=1.0, shown=False, extra=None):
+        """`shown`: a visible window; a hidden one is paced by the system and its frame times mean nothing."""
         settings(scale)
+        if extra:
+            s = json.load(open(W + '/settings.json'))
+            s.update(extra)
+            json.dump(s, open(W + '/settings.json', 'w'))
         self.scale = scale
         self.tag = tag
         self.log = f'{W}/{tag}.log'
@@ -86,7 +91,7 @@ class Ed:
 
         def spawn(port):
             out = open(self.log, 'w'), open(err, 'w')
-            return subprocess.Popen([EXE, '--control', str(port), '--hidden'] + ([path] if path else []), env=env(), stdout=out[0], stderr=out[1],
+            return subprocess.Popen([EXE, '--control', str(port)] + ([] if shown else ['--hidden']) + ([path] if path else []), env=env(), stdout=out[0], stderr=out[1],
                                     creationflags=0x00004000)  # below normal priority
 
         self.proc, self.port = ownport.launch(spawn, free_port, err)

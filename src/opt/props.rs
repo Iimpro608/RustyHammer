@@ -62,7 +62,7 @@ impl Kind {
         match self {
             Kind::Fade => "Мелкие и средние модели без дальности исчезания рисуются через всю карту. Им ставится дальность по размеру: мелочь пропадает за 15–20 м, средние вещи — за 30–60 м. Крупное не трогается.",
             Kind::Shadows => "Мелочь размером с ладонь отбрасывает в свет карты почти невидимые тени, а расчёт света на них тратит время. Тень у них выключается.",
-            Kind::Static => "Эти модели поставлены как подвижные, но ничем не управляются и ни с чем не связаны. Каждая всё равно занимает место в общем счёте вещей, которые сервер шлёт игрокам. Станут неподвижными: на вид то же, а счёт меньше.",
+            Kind::Static => "Эти модели поставлены как подвижные или как физические с выключенным движением, но ничем не управляются и ни с чем не связаны. Каждая всё равно занимает место в общем счёте вещей, которые сервер шлёт игрокам. Станут неподвижными: на вид то же, а счёт меньше.",
         }
     }
 }
@@ -155,14 +155,18 @@ pub fn changes(doc: &Doc, facts: &HashMap<String, Facts>, kind: Kind) -> Vec<(u6
 }
 
 /// A prop_dynamic nothing drives: no name, parent, outputs, animation or render effects, and a model built as static.
+/// A physics prop counts too when its motion is turned off (spawnflag 8) and nothing else is set: it never moves.
 fn still(e: &Ent, class: &str, f: &Facts) -> bool {
-    if class != "prop_dynamic" || !f.static_prop || has_outputs(&e.subs) {
+    let physics = matches!(class, "prop_physics" | "prop_physics_multiplayer" | "prop_physics_override");
+    if !(class == "prop_dynamic" || physics) || !f.static_prop || has_outputs(&e.subs) {
         return false;
     }
     let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
     let off = |k: &str, def: &str| e.get(k).is_some_and(|v| v.trim() != def);
-    !(busy("targetname") || busy("parentname") || busy("DefaultAnim") || off("RandomAnimation", "0") || off("rendermode", "0") || off("renderfx", "0")
-        || off("renderamt", "255") || off("rendercolor", "255 255 255") || off("modelscale", "1") || off("StartDisabled", "0") || off("spawnflags", "0"))
+    let flags_ok = if physics { e.get("spawnflags").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|f| f & 8 != 0 && f & !(1 | 2 | 8 | 512) == 0) } else { !off("spawnflags", "0") };
+    flags_ok
+        && !(busy("targetname") || busy("parentname") || busy("DefaultAnim") || off("RandomAnimation", "0") || off("rendermode", "0") || off("renderfx", "0")
+            || off("renderamt", "255") || off("rendercolor", "255 255 255") || off("modelscale", "1") || off("StartDisabled", "0") || busy("health") && off("health", "0"))
 }
 
 /// Whether the connections block (if any) holds an output.
@@ -290,5 +294,18 @@ mod tests {
         assert_eq!(ch.len(), 1);
         let kv: Vec<_> = ch[0].1.kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(kv, vec!["id=10", "classname=prop_static", "model=models/barrel.mdl", "origin=1 2 3", "solid=6"]);
+    }
+
+    #[test]
+    fn a_physics_prop_with_motion_off_becomes_static_and_a_loose_one_does_not() {
+        let d = map(&[
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"spawnflags\" \"8\"\n",
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"spawnflags\" \"0\"\n",
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"spawnflags\" \"12\"\n",
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/door.mdl\"\n\t\"spawnflags\" \"8\"\n",
+        ]);
+        let ch = changes(&d, &facts(), Kind::Static);
+        // 11 moves, 12 is debris (no collision with players), 13 has a model that cannot stand still
+        assert_eq!(ch.iter().map(|c| c.0).collect::<Vec<_>>(), vec![10]);
     }
 }

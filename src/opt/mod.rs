@@ -4,6 +4,7 @@
 pub mod cost;
 pub mod detail;
 pub mod disp;
+pub mod fade;
 pub mod fix;
 pub mod hidden;
 pub mod lod;
@@ -213,6 +214,7 @@ pub fn add(app: &mut App) {
     hidden::add(app);
     detail::add(app);
     portal::add(app);
+    fade::add(app);
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -1552,6 +1554,9 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
     if req.op.starts_with("hidden") {
         return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op.starts_with("fade") {
+        return fade::op(world, &req.op, req.index);
     }
     if req.op.starts_with("portal") {
         return portal::op(world, &req.op, req.index, req.on);

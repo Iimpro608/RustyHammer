@@ -2,7 +2,7 @@
 map F1 opens it with every tool of the strip's table listed once (the ids are read from toolgroups.rs, so the
 check follows the table), cards one under another inside the window and the window inside the editor's; the
 list scrolls with the wheel; plain words find tools («трава», «стены», «высота», «озеро»); «Показать» takes the
-tool in the right mode and closes the window; «Клавиши и значки» shows the keys; Esc and the «?» button close it;
+tool in the right mode and closes the window (one hidden in «Простой» switches to «Полный»); «Клавиши и значки» shows the keys; Esc and the «?» button close it;
 the command search finds it. Usage: assets_guide.py [scale]"""
 import os, re, struct, sys, time
 
@@ -144,6 +144,27 @@ try:
             check(tool in u.get('tool', '') and (mode is None or u.get('tool_mode') == mode), f'«Показать» on {tid}: {u.get("tool")} {u.get("tool_mode")}')
         else:
             check(u.get('tab') == 'world', f'«Показать» on «Мир» opens its tab ({u.get("tab")})')
+    ed.key('Escape', frames=4)
+    ed.key('Escape', frames=4)
+
+    # «Блок» has no tile in «Простой»: «Показать» there switches to «Полный» and says so
+    ed.call(cmd='settings', set={'simple': True})
+    # looking down already: from a flat view «Блок» tips the camera and says that instead
+    ed.call(cmd='camera', pos=[256, 20, 300], ang=[60, 90])
+    ed.settle(6)
+    simple = lambda: (ed.call(cmd='settings').get('settings') or {}).get('simple')
+    check(simple() is True, 'the simple layout is on')
+    ed.key('F1', frames=8)
+    until(lambda: guide(ed), 5)
+    s = search(ed, 'блок')
+    check('tool.block' in s, f'«блок» finds tool.block: {s}')
+    bring_into_view(ed, 'guide:show:tool.block')
+    ed.click('guide:show:tool.block', frames=10)
+    u = ui(ed)
+    check('Block' in u.get('tool', ''), f'«Показать» takes «Блок» from the simple layout ({u.get("tool")})')
+    check(simple() is False, 'and switches to the full layout, where «Блок» has its tile')
+    check('Полный' in (u.get('status_msg') or ''), f'the status line says so: {u.get("status_msg")}')
+    ed.shot('5b_block_full')
     ed.key('Escape', frames=4)
     ed.key('Escape', frames=4)
 

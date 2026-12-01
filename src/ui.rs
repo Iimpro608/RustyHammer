@@ -1308,6 +1308,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let map = world.resource::<crate::Loaded>().at;
+    world.resource_mut::<UiState>().lift.follow_map(map);
     // a placing tool with Alt down keeps the ground point the ghost was over
     let lifting = lift::Which::of(&tool);
     let hit = match lifting {
@@ -2848,6 +2850,7 @@ fn ui_system(
                 theme::mark(&ctx, "block:size", rr);
             }
         }
+        u.lift.follow_map(loaded.at);
         lift::overlay(&ctx, u, view_rect, settings.hints);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);

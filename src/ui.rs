@@ -13,6 +13,7 @@ mod card;
 mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
+pub(crate) mod ladder;
 mod grips;
 mod guide;
 mod handles;
@@ -88,6 +89,7 @@ pub enum Tool {
     Vertex,
     Clip,
     Cutout,
+    Ladder,
 }
 
 /// Height of a new block, Source units: a storey, and twice a door in the editor's scale.
@@ -115,6 +117,7 @@ impl Tool {
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
+            Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
         }
     }
 
@@ -237,6 +240,8 @@ pub struct UiState {
     pub clip_line: Option<([f64; 3], [f64; 3])>,
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
+    /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
+    pub ladder: ladder::LadderUi,
     pub grips: grips::Grips,
     /// Height over the ground of what the placing tools put down next, set with Alt and the mouse.
     pub(crate) lift: lift::Lift,
@@ -336,6 +341,7 @@ impl UiState {
             clip: None,
             clip_line: None,
             cut: Default::default(),
+            ladder: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
             browser: browser::BrowserUi::default(),
@@ -371,6 +377,8 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, ladder::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
@@ -433,6 +441,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
             ToolReq::Cutout => Tool::Cutout,
+            ToolReq::Ladder => Tool::Ladder,
         };
     }
 }
@@ -587,7 +596,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout) {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Ladder) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
@@ -1623,6 +1632,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Cutout => {
             world.resource_mut::<UiState>().ghost_origin = None;
             cutout::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Ladder => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            ladder::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -2969,7 +2982,12 @@ fn ui_system(
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
-            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            egui::ScrollArea::vertical().id_salt("build").auto_shrink([false, false]).show(ui, |ui| {
+                build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+            });
+            if std::mem::take(&mut build_ui.want_ladder) {
+                actions.tool_req = Some(ToolReq::Ladder);
+            }
             return;
         }
         if u.tool == Tool::Faces {
@@ -3692,6 +3710,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Cutout => {
             frame.show(ui, |ui| cutout::options(ui, u, actions));
+        }
+        Tool::Ladder => {
+            frame.show(ui, |ui| ladder::options(ui, u, actions));
         }
         Tool::Thing => {}
         Tool::Block => {

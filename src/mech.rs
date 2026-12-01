@@ -33,6 +33,7 @@ pub enum Kind {
     Zone,
     Light,
     Sound,
+    Ladder,
     Other,
 }
 
@@ -44,6 +45,7 @@ pub fn kind_of(class: &str) -> Kind {
         "trigger_multiple" | "trigger_once" => Kind::Zone,
         "light" | "light_spot" => Kind::Light,
         "ambient_generic" => Kind::Sound,
+        "func_useableladder" => Kind::Ladder,
         _ => Kind::Other,
     }
 }
@@ -57,6 +59,7 @@ impl Kind {
             Kind::Zone => "Зона",
             Kind::Light => "Свет",
             Kind::Sound => "Звук",
+            Kind::Ladder => "Лестница",
             Kind::Other => "Вещь",
         }
     }
@@ -75,6 +78,7 @@ pub fn moments(class: &str) -> &'static [Moment] {
         "trigger_once" => &[("Когда вошли", "OnStartTouch")],
         "func_door" | "func_door_rotating" | "prop_door_rotating" => &[("Когда открылась", "OnFullyOpen"), ("Когда закрылась", "OnFullyClosed")],
         "func_movelinear" => &[("Когда доехала", "OnFullyOpen"), ("Когда вернулась", "OnFullyClosed")],
+        "func_useableladder" => &[("Когда залезли", "OnPlayerGotOnLadder"), ("Когда слезли", "OnPlayerGotOffLadder")],
         _ => &[],
     }
 }
@@ -86,7 +90,7 @@ pub fn acts(class: &str) -> Vec<Act> {
         Kind::Sound => vec![("Играть", "PlaySound"), ("Остановить", "StopSound")],
         Kind::Mover => vec![("Поехать", "Open"), ("Вернуться", "Close")],
         Kind::Button => vec![("Нажать", "Press"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
-        Kind::Zone => vec![("Включить", "Enable"), ("Выключить", "Disable")],
+        Kind::Zone | Kind::Ladder => vec![("Включить", "Enable"), ("Выключить", "Disable")],
         Kind::Other => vec![],
     };
     v.push(("Убрать", "Kill"));
@@ -213,6 +217,14 @@ impl Names {
         h.set(NAME_KEY, plain);
         h.set("targetname", t);
     }
+}
+
+/// A new thing's plain name («Лестница 2») and its map name.
+pub fn fresh_name(doc: &Doc, word: &str) -> (String, String) {
+    let mut names = Names::of(doc);
+    let plain = names.next_plain(word);
+    let t = names.unique(&translit(&plain));
+    (plain, t)
 }
 
 /// Gives a thing a name when it has none; returns its targetname.
@@ -642,6 +654,19 @@ pub enum MechReq {
         #[serde(default)]
         delay: Option<f32>,
     },
+    /// A ladder up the wall whose face passes through `a` with `normal`, from the floor at `a` to `top`.
+    Ladder { a: [f64; 3], top: f64, normal: [f64; 3] },
+    /// A ladder worked out without putting it down, or (`ent`) the problems of one on the map.
+    LadderPlan {
+        #[serde(default)]
+        a: Option<[f64; 3]>,
+        #[serde(default)]
+        top: Option<f64>,
+        #[serde(default)]
+        normal: Option<[f64; 3]>,
+        #[serde(default)]
+        ent: Option<u64>,
+    },
     /// Takes away the row at `index` of `from`.
     Unlink { from: u64, index: usize },
     /// Gives a thing a plain name; its map name and every link to it follow.
@@ -821,6 +846,16 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
     match r {
         MechReq::Make { kind, ids } => make(world, &kind, ids),
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
+        MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
+        MechReq::LadderPlan { a, top, normal, ent } => {
+            let b = world.resource::<crate::brushes::Brushes>();
+            let p = match (ent, a, top, normal) {
+                (Some(id), ..) => crate::ladder::of_entity(&world.resource::<Editor>().doc, b, id).ok_or("это не лестница")?,
+                (None, Some(a), Some(top), Some(n)) => crate::ladder::plan(b, a, top, n),
+                _ => return Err("ladder_plan: ent, или a, top и normal".into()),
+            };
+            Ok(json!({"point0": p.p0, "point1": p.p1, "normal": p.n, "down": p.down, "up": p.up, "warns": p.warns, "refuse": p.refuse}))
+        }
         MechReq::Link { from, event, to, input, delay } => {
             let (mut fh, mut th, nl, sep) = {
                 let ed = world.resource::<Editor>();

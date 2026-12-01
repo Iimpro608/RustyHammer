@@ -380,6 +380,16 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
   - a sloped face, a displacement, or a hole across the joint of two separate walls is not supported;
   - a round hole on a «Строить» wall turns it into plain blocks, so its card no longer edits it as a wall.
 
+## Missing pieces (2026-12-01)
+
+**Ladder** (`src/ladder.rs`, `src/ui/ladder.rs`):
+- `func_useableladder` (base.fgd) with `point0`/`point1` = the player's feet at the bottom and top, a hand (17 units) off the wall, and an `info_ladder_dismount` (`target` = the ladder's name) in front at the bottom and behind the top face. Chosen over the brush `func_ladder`: two points are what a beginner drags, and the editor can trace the player's box at them the way the engine does.
+- Found at: the block card «Приставить лестницу…», «Строить» → «Ещё: Приставная лестница», the command search («Приставная лестница»). Drag up a wall from the bottom (grid; Ctrl free; the wall's top pulls the end); a click on a ladder model (a prop whose model has «ladder») fits the climb in front of it.
+- Shown: the climb line with arrows, the player's box at both ends, pink rings where he steps off; the ghost is green / orange (warning) / red (refused). Warnings: nothing to step onto at the top, cramped at the top, the path goes through a block (with its height). The ladder's card: height, the same warnings, «Убрать лестницу»; «Что происходит» has «Когда залезли / слезли», others can «Включить / Выключить» it.
+- One undo step each. Moving the ladder moves its points and step-offs; deleting it deletes them; a copy (Ctrl+D, paste, a row) gets its own name, shifted points and its own step-offs (`ladder::follow`, called by `editor::apply_full` / `apply_mixed_stroke`).
+- Check `scripts/checks/ladder.py [1.0|1.5]`: passes at both. Wall drag, undo/redo, the thin wall warning, the blocked warning while dragging, right press drops, card marks, move follows, Ctrl+D copy, model fit, remove + Ctrl+Z, save (only gains), reopen, draft BSP has the ladders with their points and the step-offs aimed at them.
+- Not proven without the game: that the player actually gets on with W/E, climbs and is put down at the step-offs.
+
 ## Where it stands (2026-11-30, later)
 
 - Item 8 (lessons) and the «Дом целиком» starter done, see above; storage options written down for the lead.

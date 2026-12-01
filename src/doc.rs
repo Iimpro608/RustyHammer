@@ -838,6 +838,11 @@ impl Doc {
         self.nl
     }
 
+    /// The separator of output fields this map's Hammer writes: the escape character in newer ones.
+    pub fn output_sep(&self) -> char {
+        if self.text.contains('\u{1b}') { '\u{1b}' } else { ',' }
+    }
+
     pub fn changed_ids(&self) -> Vec<u64> {
         if self.ch_ents.is_empty() {
             return Vec::new();
@@ -1484,21 +1489,35 @@ mod tests {
             }
             (la[i..la.len() - j].iter().map(|s| s.to_string()).collect(), lb[i..lb.len() - j].iter().map(|s| s.to_string()).collect())
         };
+        let (nl, sep) = (d.line_break(), d.output_sep());
         for (id, h0) in &with {
-            // a row added: one new line in that entity's block, nothing else
-            let mut h = h0.clone();
-            let nl = d.line_break();
-            let mut rows = crate::outputs::rows(&h.conn);
-            rows.push(crate::outputs::Output::new("OnUser4", "rh_test", "Kill"));
-            h.conn = crate::outputs::block_keep("", &rows, nl);
-            d.set_head(*id, &h).unwrap();
-            let out = d.render();
-            let (gone, added) = diff(&text, &out);
-            assert!(gone.is_empty() || gone.iter().all(|l| l.trim().starts_with('"')), "{id}: {gone:?}");
-            assert!(added.iter().any(|l| l.contains("\"OnUser4\" \"rh_test,Kill,,0,-1\"")), "{id}: {added:?}");
-            assert_eq!(Doc::from_text(path.clone().into(), out).unwrap().head(*id).unwrap(), h, "{id} reads back");
-            d.set_head(*id, h0).unwrap();
-            assert_eq!(d.render(), text, "{id}: back to the file");
+            let old = crate::outputs::rows(&h0.conn);
+            // each edit touches one row; every other line of the file stays byte for byte
+            let mut edits: Vec<(Vec<crate::outputs::Output>, Option<usize>)> = Vec::new();
+            let mut add = old.clone();
+            add.push(crate::outputs::Output::new("OnUser4", "rh_test", "Kill"));
+            edits.push((add, None));
+            if old.len() >= 2 {
+                let mut edit = old.clone();
+                edit[0].delay = "7".into();
+                edits.push((edit, Some(0)));
+                let mut cut = old.clone();
+                cut.remove(1);
+                edits.push((cut, Some(1)));
+            }
+            for (rows, touched) in edits {
+                let mut h = h0.clone();
+                h.conn = crate::outputs::splice(&h0.conn, &rows, nl, sep);
+                d.set_head(*id, &h).unwrap();
+                let out = d.render();
+                let (gone, added) = diff(&text, &out);
+                let touched_line: Vec<&str> = touched.map(|k| h0.conn.lines().filter(|l| l.trim().starts_with('"')).nth(k).unwrap()).into_iter().collect();
+                assert!(gone.iter().all(|l| touched_line.contains(&l.as_str())), "{id}: lines lost {gone:?} (touched {touched_line:?})");
+                assert!(added.len() <= 1, "{id}: {added:?}");
+                assert_eq!(crate::outputs::rows(&Doc::from_text(path.clone().into(), out).unwrap().head(*id).unwrap().conn), rows, "{id} reads back");
+                d.set_head(*id, h0).unwrap();
+                assert_eq!(d.render(), text, "{id}: back to the file");
+            }
         }
         // a key of a brush entity: one line
         let id = brush[0];

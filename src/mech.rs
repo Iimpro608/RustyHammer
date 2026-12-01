@@ -517,7 +517,7 @@ pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<Vec<(u64, Head)>, Stri
                 }
             }
             if touched {
-                x.conn = outputs::block_keep(&x.conn, &rows, nl);
+                x.conn = outputs::splice(&x.conn, &rows, nl, doc.output_sep());
             }
             for k in NAME_REFS {
                 if x.get(k).is_some_and(|v| v.eq_ignore_ascii_case(&old)) {
@@ -703,9 +703,9 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         MechReq::Make { kind, ids } => make(world, &kind, ids),
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
         MechReq::Link { from, event, to, input, delay } => {
-            let (mut fh, mut th, nl) = {
+            let (mut fh, mut th, nl, sep) = {
                 let ed = world.resource::<Editor>();
-                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.head(to).ok_or(format!("нет вещи {to}"))?, ed.doc.line_break())
+                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.head(to).ok_or(format!("нет вещи {to}"))?, ed.doc.line_break(), ed.doc.output_sep())
             };
             if !moments(fh.class()).iter().any(|m| m.1 == event) {
                 return Err(format!("{}: нет момента {event}", fh.class()));
@@ -723,7 +723,7 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
                 o.delay = fmt_num(d);
             }
             rows.push(o);
-            fh.conn = outputs::block(&rows, nl);
+            fh.conn = outputs::splice(&fh.conn, &rows, nl, sep);
             let mut heads = vec![(from, fh)];
             if from != to {
                 heads.push((to, th));
@@ -733,16 +733,16 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             Ok(links_json(&ix, from))
         }
         MechReq::Unlink { from, index: k } => {
-            let (mut h, nl) = {
+            let (mut h, nl, sep) = {
                 let ed = world.resource::<Editor>();
-                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.line_break())
+                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.line_break(), ed.doc.output_sep())
             };
             let mut rows = outputs::rows(&h.conn);
             if k >= rows.len() {
                 return Err(format!("нет связи {k}"));
             }
             rows.remove(k);
-            h.conn = outputs::block(&rows, nl);
+            h.conn = outputs::splice(&h.conn, &rows, nl, sep);
             outputs::apply_heads(world, "Связь убрана", vec![(from, h)], None)?;
             let ix = index(&world.resource::<Editor>().doc, 0);
             Ok(links_json(&ix, from))

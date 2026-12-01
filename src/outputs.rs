@@ -59,17 +59,75 @@ impl Output {
     }
 }
 
+fn row_of(line: &str) -> Option<Output> {
+    let t = line.trim();
+    let rest = t.strip_prefix('"')?;
+    let ke = rest.find('"')?;
+    let v = rest[ke + 1..].trim_start().strip_prefix('"')?;
+    Output::parse(&rest[..ke], &v[..v.rfind('"')?])
+}
+
 /// Rows of a connections block, in file order. Lines that are not outputs are skipped.
 pub fn rows(conn: &str) -> Vec<Output> {
-    conn.lines()
-        .filter_map(|l| {
-            let t = l.trim();
-            let rest = t.strip_prefix('"')?;
-            let ke = rest.find('"')?;
-            let v = rest[ke + 1..].trim_start().strip_prefix('"')?;
-            Output::parse(&rest[..ke], &v[..v.rfind('"')?])
-        })
-        .collect()
+    conn.lines().filter_map(row_of).collect()
+}
+
+/// The connections block with its rows now `now`: rows that stayed keep their lines byte for byte, a changed or
+/// new row is written like the row it stands next to (indent, line end, separator). A new block is written as
+/// Hammer does, with the map's line end and separator `sep`.
+pub fn splice(old: &str, now: &[Output], nl: &str, sep: char) -> String {
+    let lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let had: Vec<(usize, Output)> = lines.iter().enumerate().filter_map(|(i, l)| row_of(l).map(|o| (i, o))).collect();
+    if had.is_empty() {
+        if now.is_empty() {
+            return old.to_string();
+        }
+        let now: Vec<Output> = now.iter().map(|o| Output { sep, ..o.clone() }).collect();
+        return block(&now, nl);
+    }
+    if now.is_empty() {
+        return String::new();
+    }
+    let p = had.iter().zip(now).take_while(|(a, b)| a.1 == **b).count();
+    let s = had[p..].iter().rev().zip(now[p..].iter().rev()).take_while(|(a, b)| a.1 == **b).count();
+    let (gone, came) = (&had[p..had.len() - s], &now[p..now.len() - s]);
+    let like = |i: usize, o: &Output| {
+        let t = lines[i];
+        let indent = &t[..t.len() - t.trim_start().len()];
+        let end = if t.ends_with("\r\n") { "\r\n" } else if t.ends_with('\n') { "\n" } else { nl };
+        let o = Output { sep: had.iter().find(|h| h.0 == i).map_or(sep, |h| h.1.sep), ..o.clone() };
+        format!("{indent}\"{}\" \"{}\"{end}", o.event, o.value())
+    };
+    let mut put: Vec<Option<String>> = lines.iter().map(|l| Some(l.to_string())).collect();
+    let mut after: Vec<String> = Vec::new();
+    for (k, o) in came.iter().enumerate() {
+        match gone.get(k) {
+            Some((i, _)) => put[*i] = Some(like(*i, o)),
+            None => after.push(like(gone.last().map_or(had[p.saturating_sub(1)].0, |g| g.0), o)),
+        }
+    }
+    for (i, _) in gone.iter().skip(came.len()) {
+        put[*i] = None;
+    }
+    // new rows go after the last changed one, else after the row before them, else before the first row
+    let at = match (gone.last(), p) {
+        (Some(g), _) if came.len() >= gone.len() => g.0 + 1,
+        (_, 0) => had[0].0,
+        _ => had[p - 1].0 + 1,
+    };
+    let mut out = String::new();
+    for (i, l) in put.iter().enumerate() {
+        if i == at {
+            after.iter().for_each(|a| out.push_str(a));
+        }
+        if let Some(l) = l {
+            out.push_str(l);
+        }
+    }
+    if at >= put.len() {
+        after.iter().for_each(|a| out.push_str(a));
+    }
+    out
 }
 
 /// A connections block for these rows, as Hammer writes it inside an entity; empty for none.
@@ -85,10 +143,6 @@ pub fn block(rows: &[Output], nl: &str) -> String {
     s
 }
 
-/// The block for `rows`, keeping `old` as written when the rows did not change.
-pub fn block_keep(old: &str, rows_now: &[Output], nl: &str) -> String {
-    if rows(old) == rows_now { old.to_string() } else { block(rows_now, nl) }
-}
 
 pub fn row_json(o: &Output) -> Value {
     json!({"event": o.event, "target": o.target, "input": o.input, "param": o.param, "delay": o.delay, "times": o.times})
@@ -225,7 +279,10 @@ pub fn action(world: &mut World, r: IoReq) -> ActionResult {
         }
         IoReq::Add { id, event, target, input, param, delay, times } => {
             let mut h = head(world, id)?;
-            let nl = world.resource::<Editor>().doc.line_break();
+            let (nl, sep) = {
+                let d = &world.resource::<Editor>().doc;
+                (d.line_break(), d.output_sep())
+            };
             let mut all = rows(&h.conn);
             let mut o = Output::new(&event, &target, &input);
             o.param = param;
@@ -239,19 +296,22 @@ pub fn action(world: &mut World, r: IoReq) -> ActionResult {
                 return Err("запятые и кавычки в связи не допускаются".into());
             }
             all.push(o);
-            h.conn = block(&all, nl);
+            h.conn = splice(&h.conn, &all, nl, sep);
             apply_heads(world, "Связь", vec![(id, h)], None)?;
             Ok(head_json(id, &head(world, id)?, &world.resource::<Editor>().doc))
         }
         IoReq::Remove { id, index } => {
             let mut h = head(world, id)?;
-            let nl = world.resource::<Editor>().doc.line_break();
+            let (nl, sep) = {
+                let d = &world.resource::<Editor>().doc;
+                (d.line_break(), d.output_sep())
+            };
             let mut all = rows(&h.conn);
             if index >= all.len() {
                 return Err(format!("нет связи {index}"));
             }
             all.remove(index);
-            h.conn = block(&all, nl);
+            h.conn = splice(&h.conn, &all, nl, sep);
             apply_heads(world, "Связь убрана", vec![(id, h)], None)?;
             Ok(head_json(id, &head(world, id)?, &world.resource::<Editor>().doc))
         }
@@ -272,8 +332,30 @@ mod tests {
         assert_eq!(r[1].delay_s(), 2.5);
         assert_eq!(r[2].sep, '\u{1b}');
         assert_eq!(block(&r, "\n"), conn);
-        assert_eq!(block_keep(conn, &r, "\r\n"), conn);
+        assert_eq!(splice(conn, &r, "\r\n", ','), conn);
         assert_eq!(block(&[], "\n"), "");
+    }
+
+    #[test]
+    fn a_changed_row_keeps_the_rest_as_written() {
+        // odd indents, CRLF and the escape separator, as other Hammers write them
+        let row = |t: &str, i: &str, d: &str| format!("   \"OnPressed\" \"{t}\u{1b}{i}\u{1b}\u{1b}{d}\u{1b}-1\"\r\n");
+        let wrap = |rows: &str| format!("  connections\r\n  {{\r\n{rows}  }}\r\n");
+        let conn = wrap(&(row("a", "Open", "0") + &row("b", "Open", "0")));
+        let r = rows(&conn);
+        let mut add = r.clone();
+        add.push(Output::new("OnPressed", "c", "Kill"));
+        assert_eq!(splice(&conn, &add, "\n", ','), wrap(&(row("a", "Open", "0") + &row("b", "Open", "0") + &row("c", "Kill", "0"))));
+        let mut edit = r.clone();
+        edit[1].delay = "2".into();
+        assert_eq!(splice(&conn, &edit, "\n", ','), wrap(&(row("a", "Open", "0") + &row("b", "Open", "2"))));
+        assert_eq!(splice(&conn, &r[1..], "\n", ','), wrap(&row("b", "Open", "0")));
+        let mut first = r.clone();
+        first.insert(0, Output::new("OnPressed", "c", "Kill"));
+        assert_eq!(splice(&conn, &first, "\n", ','), wrap(&(row("c", "Kill", "0") + &row("a", "Open", "0") + &row("b", "Open", "0"))));
+        // a new block takes the map's own separator
+        assert!(splice("", &[Output::new("OnTrigger", "d", "Open")], "\n", '\u{1b}').contains("\"d\u{1b}Open\u{1b}\u{1b}0\u{1b}-1\""));
+        assert_eq!(splice(&conn, &[], "\n", ','), "");
     }
 
     #[test]

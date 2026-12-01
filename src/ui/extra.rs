@@ -165,6 +165,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.extra.stats = None;
         }
         Cmd::Heavy => crate::opt::open_window(),
+        Cmd::Limits => crate::limits::open_window(),
         Cmd::Problems => u.extra.problems_open = !u.extra.problems_open,
         Cmd::History => {
             u.extra.history_open = !u.extra.history_open;
@@ -184,6 +185,8 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
         Cmd::GroupLight => u.tg.req = Some(super::toolgroups::Group::Light),
+        Cmd::GroupGame if super::toolgroups::of(super::toolgroups::Group::Game).next().is_some() => u.tg.req = Some(super::toolgroups::Group::Game),
+        Cmd::GroupGame => {}
         Cmd::WorldPanel => {
             u.tab = if u.tab != super::Tab::World { super::Tab::World } else { super::Tab::Props };
         }
@@ -1668,6 +1671,7 @@ enum PalItem {
     Model(String),
     Thing(u64),
     Structure(String),
+    Mode(crate::modes::Mode),
 }
 
 const SETTING_WORDS: &[(&str, &str)] = &[
@@ -1717,7 +1721,21 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         let ok = cmds::enabled(d.cmd, ready, n, props);
         let sc = if q.is_empty() { Some(0) } else { score(&q, d.label, d.words) };
         if let Some(s) = sc {
-            items.push((s + if ok { 1 } else { -5 }, PalItem::Cmd(d.cmd), d.label.to_string(), cmds::keys_text(d.cmd, cx.settings), ok));
+            // a tool of another mode is found too, and taking it switches there
+            let label = match crate::modes::home_of_cmd(cx.view.mode, d.cmd) {
+                Some(m) => format!("{} — переключиться в режим «{}»", d.label, m.def().label),
+                None => d.label.to_string(),
+            };
+            items.push((s + if ok { 1 } else { -5 }, PalItem::Cmd(d.cmd), label, cmds::keys_text(d.cmd, cx.settings), ok));
+        }
+    }
+    for m in crate::modes::MODES {
+        if m.mode == cx.view.mode {
+            continue;
+        }
+        let words = format!("режим работа {} {}", m.words, m.about);
+        if let Some(s) = if q.is_empty() { None } else { score(&q, m.label, &words) } {
+            items.push((s + 2, PalItem::Mode(m.mode), format!("Переключиться в режим «{}»", m.label), m.mode.key_text(), true));
         }
     }
     if !q.is_empty() {
@@ -1810,7 +1828,17 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         if let Some((_, it, _, _, ok)) = items.into_iter().nth(k) {
             if ok {
                 match it {
-                    PalItem::Cmd(c) => u.extra.cmds.push(c),
+                    PalItem::Cmd(c) => {
+                        match crate::modes::home_of_cmd(cx.view.mode, c) {
+                            // the switch puts down whatever is in hand, so the tool is taken after it
+                            Some(m) => {
+                                u.mode_req = Some(m);
+                                u.mode_then = Some(c);
+                            }
+                            None => u.extra.cmds.push(c),
+                        }
+                    }
+                    PalItem::Mode(m) => u.mode_req = Some(m),
                     PalItem::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
                     PalItem::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
                     PalItem::Structure(n) => cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "select_named".into(), name: Some(n), ..Default::default() })),
@@ -1906,13 +1934,19 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
 // ------------------------------------------------------------------------------------------ hints
 
 /// What to tell in the status line now, from the tool and the selection.
-pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings) -> Option<String> {
+pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::modes::Mode) -> Option<String> {
     if !s.hints {
         return None;
     }
     let k = |c: Cmd| cmds::keys_text(c, s);
     if finder {
         return Some(format!("{} и {} — к следующему и предыдущему · Esc — закончить поиск", k(Cmd::WhereNext), k(Cmd::WherePrev)));
+    }
+    // in a work mode with nothing in hand: its number keys
+    if u.tool == Tool::Select && sel == 0 {
+        if let Some(line) = super::modebar::keys_line(mode, u.simple && !u.mode_more) {
+            return Some(line);
+        }
     }
     match &u.tool {
         Tool::Select | Tool::Move | Tool::Rotate => Some(match sel {
@@ -1942,6 +1976,7 @@ const TOUR: &[(&str, &str, &str)] = &[
     ("view", "Выбрать и что-то сделать", "Щёлкните вещь — она выделится. Щелчок правой кнопкой (не двигая мышь) открывает меню именно для неё; над выбранным появляются кнопки."),
     ("tools", "Инструменты", "Слева — что делает мышь: выбор, перемещение (W), поворот (E), свет, кисть «Рассыпать», линейка. Подсказка у каждой кнопки показывает её клавишу."),
     ("side", "Вещи и свойства", "Справа — каталог моделей и то, что уже стоит на карте. Выберите модель и щёлкайте по земле. Когда что-то выбрано, здесь его карточка: числа, окраска, ключи."),
+    ("workmode", "Режимы работы", "Наверху — режим: «Всё», «Модели», «Блоки», «Земля», «Свет и мир», «Игровое», «Оптимизация» (Alt+1…Alt+7). В режиме слева только его инструменты (клавиши 1–9), а щелчок выбирает только его вещи — модель не схватится, пока строите стены."),
     ("top", "Найти что угодно", "Ctrl+K или F3 — найти команду, место, закладку или модель словами: «на землю», «ночь», «хутор», «бочка»."),
     ("status", "Ошибиться не страшно", "Ctrl+Z отменяет; «История» (Ctrl+H) возвращает к любому шагу, «Сохранить вариант» запоминает всю карту. «Проблемы» (Alt+P) покажут, что висит в воздухе или утонуло."),
 ];
@@ -1952,6 +1987,7 @@ const TOUR_SIMPLE: &[(&str, &str, &str)] = &[
     ("side", "Поставить вещь", "Найдите вещь поиском или по виду и щёлкайте по земле — она встанет туда."),
     ("tools", "Двигать", "Щёлкните вещь и тяните её: она поедет по земле. Стрелки — точно по оси. Shift — по прямой, Alt — поднять."),
     ("tools", "Повернуть и удалить", "«Вращать» — тяните одно из трёх колец: повернуть, наклонить или завалить на бок; Ctrl — без шага. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
+    ("workmode", "Режимы", "Наверху можно выбрать режим: «Модели», «Блоки», «Земля»… Тогда слева только его инструменты, а щелчок берёт только его вещи. «Всё» — как сейчас."),
     ("more", "Остальное", "Свет, кисти, линейка и проверки — в «Ещё». Звёздочка закрепляет инструмент на панели. Ctrl+K — найти любую команду."),
 ];
 

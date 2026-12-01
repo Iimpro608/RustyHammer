@@ -319,6 +319,9 @@ pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, e
             cols[1].label(egui::RichText::new("Значки").strong());
             legend_body(&mut cols[1], &u.icons, ed, ents);
             cols[1].add_space(10.0);
+            cols[1].label(egui::RichText::new("Режимы").strong());
+            cols[1].label(theme::dim("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд (Ctrl+K) находит всё и сам переключит режим."));
+            cols[1].add_space(10.0);
             cols[1].label(egui::RichText::new("Сохранность").strong());
             cols[1].label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
         });

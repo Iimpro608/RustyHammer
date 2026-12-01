@@ -1023,6 +1023,14 @@ fn apply(world: &mut World, d: &Drag, yaw: f32) {
     }
 }
 
+/// Drops a drag in progress without applying it: what it carried goes back.
+pub(super) fn cancel(world: &mut World) {
+    if world.resource::<UiState>().hd.drag.is_some() {
+        end(world, false);
+    }
+    world.resource_mut::<UiState>().hd.press = None;
+}
+
 fn end(world: &mut World, commit: bool) {
     let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
     {

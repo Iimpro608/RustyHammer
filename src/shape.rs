@@ -307,21 +307,39 @@ impl Outline {
     pub fn area(&self) -> f64 {
         match self {
             Outline::Area { poly } => points::area(poly).abs(),
-            Outline::Strip { .. } => {
-                let b = self.bbox();
+            // cells of a 16-unit grid under the band's pieces, each once: a river that comes back closer than
+            // its width, or folds on a bend's inside, covers that water once
+            Outline::Strip { s, half, .. } => {
                 let g = 16.0;
-                let (mut n, mut y) = (0usize, b[1] + g / 2.0);
-                while y < b[3] {
-                    let mut x = b[0] + g / 2.0;
-                    while x < b[2] {
-                        if self.signed(x, y) > 0.0 {
-                            n += 1;
+                let n = s.len();
+                let side = |i: usize, k: f64| {
+                    let (a, b) = (s[i.saturating_sub(1)], s[(i + 1).min(n - 1)]);
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let l = dx.hypot(dy).max(1e-9);
+                    [s[i][0] - dy / l * half[i] * k, s[i][1] + dx / l * half[i] * k]
+                };
+                let mut cells: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+                for i in 0..n.saturating_sub(1) {
+                    let q = [side(i, 1.0), side(i + 1, 1.0), side(i + 1, -1.0), side(i, -1.0)];
+                    let lo = |c: usize| q.iter().map(|v| v[c]).fold(f64::MAX, f64::min);
+                    let hi = |c: usize| q.iter().map(|v| v[c]).fold(f64::MIN, f64::max);
+                    for cy in (lo(1) / g).floor() as i64..=(hi(1) / g).floor() as i64 {
+                        for cx in (lo(0) / g).floor() as i64..=(hi(0) / g).floor() as i64 {
+                            let (x, y) = ((cx as f64 + 0.5) * g, (cy as f64 + 0.5) * g);
+                            let mut inside = false;
+                            for k in 0..4 {
+                                let (a, b) = (q[k], q[(k + 1) % 4]);
+                                if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+                                    inside = !inside;
+                                }
+                            }
+                            if inside {
+                                cells.insert((cx, cy));
+                            }
                         }
-                        x += g;
                     }
-                    y += g;
                 }
-                n as f64 * g * g
+                cells.len() as f64 * g * g
             }
         }
     }
@@ -1110,7 +1128,8 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
 /// and it shows neither what any build left there nor what was there before (`orig`, which undo brings back).
 fn repainted(mat: &str, alpha: &[f64], orig: Option<&(String, Vec<f64>)>, wrote: Option<&Vec<(String, Vec<f64>)>>) -> bool {
     let Some(wrote) = wrote else { return false };
-    let shows = |s: &(String, Vec<f64>)| s.0 == mat && same_blend(&s.1, alpha);
+    // the map reads its materials back in its own case: a build writes the palette's spelling
+    let shows = |s: &(String, Vec<f64>)| s.0.eq_ignore_ascii_case(mat) && same_blend(&s.1, alpha);
     !(orig.is_some_and(shows) || wrote.iter().any(shows))
 }
 
@@ -1316,12 +1335,13 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
                 w.remove(0);
             }
         }
+        let t_keep = t0.elapsed().as_millis() as u64;
         d.warn = warn.clone();
         d.report = json!({
             "made": made.len(), "kept": kept.len(), "record": rid, "level": level, "margin": g.margin, "moved": g.moved, "painted": g.painted,
             "area": o.area(), "bottom": g.bottom, "warn": warn, "what": spec.what.code(), "closed": spec.closed,
             "ms": t0.elapsed().as_millis() as u64,
-            "ms_parts": {"before_ground": t_ground, "ground": t_shaped, "inside_ground": g.times, "crossing": t_cross, "pieces": t_pieces, "apply": t_apply},
+            "ms_parts": {"before_ground": t_ground, "ground": t_shaped, "inside_ground": g.times, "crossing": t_cross, "pieces": t_pieces, "apply": t_apply, "keep": t_keep},
         });
         d.sel_key = None;
     }
@@ -2185,7 +2205,14 @@ fn edge_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usiz
 
 /// The card of a selected road: its width, surface and edges, each a rebuild; its points; delete.
 /// A road that takes a hundredth of the map's brush limit or more says so in its card.
-const HEAVY_SHARE: usize = 100;
+/// A road is told it is heavy from this share of the map's brush limit on: a twentieth, so an ordinary road
+/// with kerbs (a few hundred pieces) is not.
+const HEAVY_SHARE: usize = 20;
+
+/// Pieces from which a road's card says how much of `limit` it takes.
+pub fn heavy_from(limit: usize) -> usize {
+    limit.div_ceil(HEAVY_SHARE)
+}
 
 pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &RoadCard) {
     let set = |actions: &mut crate::actions::Actions, q: ShapeReq| actions.push(Action::Shape(ShapeReq { op: "set".into(), ..q }));
@@ -2198,7 +2225,7 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
     )));
     // the same table «Лимиты движка» counts every brush against
     let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(65_536) as usize;
-    if r.pieces * HEAVY_SHARE >= limit {
+    if r.pieces >= heavy_from(limit) {
         let l = ui.label(egui::RichText::new(format!(
             "Эта дорога занимает {} из {} блоков карты ({} %). Меньше поворотов и точек — меньше блоков.",
             r.pieces,
@@ -2328,8 +2355,59 @@ mod tests {
         // anything else was painted after it, by hand
         assert!(is(&("NATURE/BLENDGRASSDIRT".into(), vec![0.0, 0.0, 0.0, 255.0]), Some(&grass), Some(&wrote)));
         assert!(is(&("NATURE/BLENDROCKDIRT".into(), bank.1.clone()), Some(&grass), Some(&wrote)));
+        // the map reads the material back in lower case
+        assert!(!is(&("nature/blendgrassdirt".into(), bank.1.clone()), Some(&grass), Some(&wrote)));
         // a patch no build painted is never taken for a hand-painted one
         assert!(!is(&bank, None, None));
+    }
+
+    #[test]
+    fn a_river_area_is_its_band() {
+        let s = spec(vec![[0.0, 0.0, 0.0], [1000.0, 300.0, 0.0], [2000.0, -200.0, 0.0], [2600.0, 600.0, 0.0]], false);
+        let o = Outline::of(&s).unwrap();
+        let b = o.bbox();
+        let mut n = 0usize;
+        let mut y = b[1] + 8.0;
+        while y < b[3] {
+            let mut x = b[0] + 8.0;
+            while x < b[2] {
+                n += (o.signed(x, y) > 0.0) as usize;
+                x += 16.0;
+            }
+            y += 16.0;
+        }
+        assert!(n > 1000);
+        let grid = n as f64 * 256.0;
+        assert!((o.area() - grid).abs() < grid * 0.02, "{} vs {grid}", o.area());
+    }
+
+    #[test]
+    fn a_hairpin_river_counts_its_water_once() {
+        // the way back runs 150 from the way out, closer than the river's width of 200
+        let s = spec(vec![[0.0, 0.0, 0.0], [1500.0, 0.0, 0.0], [1575.0, 75.0, 0.0], [1500.0, 150.0, 0.0], [0.0, 150.0, 0.0]], false);
+        let o = Outline::of(&s).unwrap();
+        let b = o.bbox();
+        let mut n = 0usize;
+        let mut y = b[1] + 8.0;
+        while y < b[3] {
+            let mut x = b[0] + 8.0;
+            while x < b[2] {
+                n += (o.signed(x, y) > 0.0) as usize;
+                x += 16.0;
+            }
+            y += 16.0;
+        }
+        let grid = n as f64 * 256.0;
+        assert!((o.area() - grid).abs() < grid * 0.02, "{} vs {grid}", o.area());
+        let Outline::Strip { s: line, half, .. } = &o else { panic!("a river is a strip") };
+        let band: f64 = line.windows(2).zip(half.windows(2)).map(|(p, h)| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]) * (h[0] + h[1])).sum();
+        assert!(band > o.area() * 1.1, "the band alone would count the middle twice: {band} vs {}", o.area());
+    }
+
+    #[test]
+    fn a_road_is_heavy_from_a_twentieth_of_the_limit() {
+        assert_eq!(heavy_from(21_845), 1093);
+        assert_eq!(heavy_from(20), 1);
     }
 
     #[test]

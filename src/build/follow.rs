@@ -67,6 +67,12 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let mut s = s.clone();
             s.poly = s.poly.iter().rev().map(|v| f(*v)).collect();
             s.holes = s.holes.iter().map(|h| h.iter().rev().map(|v| f(*v)).collect()).collect();
+            // a reversed hole numbers its edges the other way round
+            for l in s.ladders.iter_mut() {
+                let m = s.holes.get(l.hole).map_or(1, |h| h.len().max(1));
+                l.edge = (2 * m - 2 - l.edge % m) % m;
+                l.z0 = z(l.z0);
+            }
             (s.z0, s.z1) = (z(s.z0), z(s.z1));
             Part::Slab(s)
         }
@@ -90,7 +96,11 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             };
             r.stop = r.stop.iter().map(|i| edge(*i)).collect();
             r.stop.sort();
+            let at: Vec<[f64; 2]> = r.holes.iter().map(|h| f(r.hole_at(h))).collect();
             r.rect = rect;
+            for (i, p) in at.into_iter().enumerate() {
+                r.put_hole(i, p);
+            }
             r.zb = z(r.zb);
             Part::Roof(r)
         }
@@ -135,6 +145,9 @@ pub fn moved(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let mut s = s.clone();
             s.poly = s.poly.iter().map(|v| f(*v)).collect();
             s.holes = s.holes.iter().map(|h| h.iter().map(|v| f(*v)).collect()).collect();
+            for l in s.ladders.iter_mut() {
+                l.z0 = z(l.z0);
+            }
             (s.z0, s.z1) = (z(s.z0), z(s.z1));
             Part::Slab(s)
         }
@@ -265,8 +278,23 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
     let mut copied_groups: HashMap<String, String> = HashMap::new();
     let mut out: Vec<SolidCh> = Vec::new();
     let mut done: HashSet<usize> = HashSet::new();
+    let parts_now: Vec<super::Found> = cache.parts.clone();
+    let mut gone_parts: Vec<u64> = Vec::new();
     let mut plans: Vec<(u64, Vec<usize>)> = groups.into_iter().collect();
     plans.sort_by_key(|p| p.0);
+    let planned: HashSet<u64> = plans.iter().map(|p| p.0).collect();
+    // a wall of a deleted room that the next room leans on stays, in that room
+    let deleting: Vec<u64> = plans
+        .iter()
+        .filter(|(e, idx)| by_ent.get(e).is_some_and(|(_, all)| idx.iter().all(|i| solids[*i].1.is_none()) && all.iter().all(|s| idx.iter().any(|i| solids[*i].0 == *s))))
+        .map(|p| p.0)
+        .collect();
+    let kept_walls: HashMap<u64, Built> = super::room::kept_shared(&parts_now, &deleting).into_iter().collect();
+    // the climbing entities of ceiling ladders: those of the old recipes go, those of the new ones come, and a
+    // ceiling let go as plain brushes keeps them as plain entities
+    let mut hatch_old: HashSet<String> = HashSet::new();
+    let mut hatch_new: HashMap<String, Ent> = HashMap::new();
+    let mut hatch_free: HashSet<String> = HashSet::new();
     for (eid, idx) in plans {
         done.extend(idx.iter().copied());
         if let Some((built, all)) = by_ent.get(&eid) {
@@ -275,7 +303,12 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
             let whole = all.iter().all(|s| touched.contains(s));
             let gone = whole && idx.iter().all(|i| solids[*i].1.is_none());
             let tags = leaf_tags(&built.part);
+            if gone && kept_walls.contains_key(&eid) {
+                continue;
+            }
             if gone {
+                hatch_old.extend(ladder_ents(&built.part).into_iter().map(|x| x.0));
+                gone_parts.push(eid);
                 out.extend(idx.iter().map(|i| solids[*i].clone()));
                 for (id, t, _) in &leaves {
                     if tags.contains(t) {
@@ -292,6 +325,13 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
             };
             if new_built.is_none() {
                 released += 1;
+            }
+            match &new_built {
+                Some(nb) => {
+                    hatch_old.extend(ladder_ents(&built.part).into_iter().map(|x| x.0));
+                    hatch_new.extend(ladder_ents(&nb.part));
+                }
+                None => hatch_free.extend(ladder_ents(&built.part).into_iter().map(|x| x.0)),
             }
             let kv = new_built.as_ref().map(recipe_kv).unwrap_or_else(plain_kv);
             let owner = SolidOwner::New { id: world.resource_mut::<Editor>().doc.alloc_id(), kv, conn: String::new() };
@@ -347,6 +387,9 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
                 (Some((f, dz, mir)), true) => Some(Built { part: if *mir { mirrored(&built.part, f, *dz) } else { moved(&built.part, f, *dz) }, group }),
                 _ => None,
             };
+            if let Some(nb) = &new_built {
+                hatch_new.extend(ladder_ents(&nb.part));
+            }
             let kv = new_built.as_ref().map(recipe_kv).unwrap_or_else(plain_kv);
             for i in &idx {
                 let (id, t, o) = solids[*i].clone();
@@ -370,8 +413,78 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
             }
         }
     }
+    // a plinth under two rooms whose group went with the deleted one goes over to the room still on it, or
+    // alone in that group it would stop following the room
+    let regrouped: Vec<super::Found> = parts_now
+        .iter()
+        .map(|f| match kept_walls.get(&f.ent) {
+            Some(b) => super::Found { built: b.clone(), ..f.clone() },
+            None => f.clone(),
+        })
+        .collect();
+    let mut rewrite: Vec<(u64, Built)> = kept_walls.iter().map(|(e, b)| (*e, b.clone())).collect();
+    rewrite.sort_by_key(|x| x.0);
+    rewrite.extend(super::plinth::kept_alone(&regrouped, &gone_parts).into_iter().filter(|(pe, _)| !planned.contains(pe)));
+    for (pe, nb) in rewrite {
+        let Some((_, all)) = by_ent.get(&pe) else { continue };
+        let owner = SolidOwner::New { id: world.resource_mut::<Editor>().doc.alloc_id(), kv: recipe_kv(&nb), conn: String::new() };
+        for s in all {
+            let old_owner = world.resource::<Editor>().doc.solid_owner(*s).cloned().unwrap_or(SolidOwner::Entity(pe));
+            let Some(t) = world.resource::<Editor>().doc.solid(*s).map(|t| t.to_string()) else { continue };
+            out.push((*s, None, old_owner));
+            let (fresh, first) = {
+                let mut ed = world.resource_mut::<Editor>();
+                brushedit::renumber(&t, || ed.doc.alloc_id())
+            };
+            remap.insert(*s, first);
+            out.push((first, Some(fresh), owner.clone()));
+        }
+    }
+    if !(hatch_old.is_empty() && hatch_new.is_empty() && hatch_free.is_empty()) {
+        let have: Vec<(u64, String, Ent)> = {
+            let ed = world.resource::<Editor>();
+            ed.doc.points().filter_map(|(id, e)| e.get(super::hatch::KEY).map(|t| (id, t.to_string(), e.clone()))).collect()
+        };
+        // a ladder entity the brush change itself copies or moves would stand twice: the recipe's own wins. A
+        // copy is a new id still carrying its original's key
+        let known: HashSet<u64> = have.iter().map(|x| x.0).collect();
+        ents.retain(|(id, e)| e.as_ref().and_then(|e| e.get(super::hatch::KEY)).is_none_or(|t| if known.contains(id) { !hatch_new.contains_key(t) && !hatch_old.contains(t) } else { hatch_new.is_empty() }));
+        // a copy kept without a recipe of its ceiling is a plain entity
+        for (id, e) in ents.iter_mut() {
+            if let Some(x) = e.as_mut().filter(|x| !known.contains(id) && x.get(super::hatch::KEY).is_some()) {
+                x.kv.retain(|(k, _)| k != super::hatch::KEY);
+            }
+        }
+        for (id, t, e) in have {
+            if let Some(n) = hatch_new.remove(&t) {
+                if n.kv != e.kv {
+                    put(&mut ents, id, Some(n));
+                }
+            } else if hatch_old.contains(&t) {
+                put(&mut ents, id, None);
+            } else if hatch_free.contains(&t) {
+                let mut e = e;
+                e.kv.retain(|(k, _)| k != super::hatch::KEY);
+                put(&mut ents, id, Some(e));
+            }
+        }
+        let mut fresh: Vec<(String, Ent)> = hatch_new.into_iter().collect();
+        fresh.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, e) in fresh {
+            let id = world.resource_mut::<Editor>().doc.alloc_id();
+            ents.push((id, Some(e)));
+        }
+    }
     out.extend(solids.into_iter().enumerate().filter(|(i, _)| !done.contains(i)).map(|(_, s)| s));
     (out, ents, remap, released)
+}
+
+/// The climbing entities a ceiling's ladders want, by their keys.
+fn ladder_ents(p: &Part) -> Vec<(String, Ent)> {
+    match p {
+        Part::Slab(s) => s.ladders.iter().flat_map(|l| super::hatch::entities(s, l)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -444,7 +557,7 @@ mod tests {
     }
 
     fn roof(shape: &str, rect: Vec<V2>, side: usize, stop: Vec<usize>) -> Part {
-        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into() })
+        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new(), holes: vec![] })
     }
 
     fn op(kind: &str, at: f64, w: f64, z0: f64, h: f64, leaf: bool) -> Opening {
@@ -460,8 +573,8 @@ mod tests {
             wall([x1, y0], [x1, y1], vec![]),
             wall([x1, y1], [x0, y1], vec![op("arch", 128.0, 64.0, 0.0, 100.0, false)]),
             wall([x0, y1], [x0, y0], vec![]),
-            Part::Slab(Slab { kind: "floor".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: -8.0, z1: 0.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![] }),
-            Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 120.0, z1: 128.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![vec![[150.0, 40.0], [230.0, 40.0], [230.0, 90.0], [150.0, 90.0]]] }),
+            Part::Slab(Slab { kind: "floor".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: -8.0, z1: 0.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![], ladders: vec![] }),
+            Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 120.0, z1: 128.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![vec![[150.0, 40.0], [230.0, 40.0], [230.0, 90.0], [150.0, 90.0]]], ladders: vec![] }),
         ];
         let rect = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let l = vec![[0.0, 0.0], [512.0, 0.0], [512.0, 256.0], [256.0, 256.0], [256.0, 512.0], [0.0, 512.0]];

@@ -4,6 +4,8 @@
 //! wall between the wall tops and the underside) belong to the roof, as prisms over the walls' ring.
 
 use super::geom::{self, Lab, Piece, SideSpec, V2, ZPlane, add2, dot2, len2, mul2, sub2, unit2};
+use super::roofhole::{self, Place};
+pub use super::roofhole::RoofHole;
 
 pub const SHAPES: [(&str, &str); 4] = [("gable", "Двускатная"), ("hip", "Четырёхскатная"), ("shed", "Односкатная"), ("flat", "Плоская")];
 
@@ -31,6 +33,25 @@ pub struct Roof {
     pub edge: String,
     pub out: String,
     pub inn: String,
+    /// What is under it, a code of `attic::ATTICS`.
+    pub attic: String,
+    /// Windows, hatches and dormers in its slopes.
+    pub holes: Vec<RoofHole>,
+}
+
+impl Roof {
+    /// Where opening `h` is wanted in plan (before it is kept inside its slope).
+    pub fn hole_at(&self, h: &RoofHole) -> V2 {
+        roofhole::at_fraction(&self.rect, h.fx, h.fy)
+    }
+
+    /// Sets the wanted place of opening `i` to plan point `p`.
+    pub fn put_hole(&mut self, i: usize, p: V2) {
+        let (fx, fy) = roofhole::fraction_at(&self.rect, p);
+        if let Some(h) = self.holes.get_mut(i) {
+            (h.fx, h.fy) = (fx, fy);
+        }
+    }
 }
 
 /// Local frame of a rectangle: centre, axis along the ridge, axis across, the two side lengths.
@@ -294,16 +315,26 @@ fn ring(p: &[V2], h: f64, start: usize) -> Vec<Vec<(V2, Lab)>> {
 
 /// Sides of the brushes of a roof, each brush pruned of sides that touch it only along an edge.
 pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
+    let (slopes, start) = slopes_of(r)?;
+    pieces(r, slopes, start)
+}
+
+/// Height of a slope's top over its underside.
+fn lift_of(r: &Roof) -> f64 {
+    if r.shape == "flat" { r.thick } else { r.thick / r.pitch.to_radians().cos() }
+}
+
+/// The slopes in plan with their undersides, and the corner the gables are laid from.
+fn slopes_of(r: &Roof) -> Result<(Vec<Slope>, usize), String> {
     if !(0.0..=70.0).contains(&r.pitch) {
         return Err("уклон крыши — от 0 до 70°".into());
     }
     let tan = r.pitch.to_radians().tan();
-    let lift = r.thick / r.pitch.to_radians().cos();
     if r.rect.len() == 6 {
-        return pieces(r, l_slopes(r, tan)?, lift, 0);
+        return Ok((l_slopes(r, tan)?, 0));
     }
     if r.rect.len() == 8 {
-        return pieces(r, t_slopes(r, tan)?, lift, 0);
+        return Ok((t_slopes(r, tan)?, 0));
     }
     let (c, ex, ey, lx, ly) = frame(r)?;
     // outer faces of the walls, and the eaves
@@ -342,45 +373,226 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
         }
         s => return Err(format!("{s}: неизвестная крыша")),
     }
-    pieces(r, slopes, lift, r.side % 4)
+    Ok((slopes, r.side % 4))
 }
 
-/// Slabs over the slopes and, with gables on, the fill between the wall tops and the underside.
-fn pieces(r: &Roof, slopes: Vec<Slope>, lift: f64, start: usize) -> Result<Vec<Vec<SideSpec>>, String> {
-    let stops: Vec<(V2, V2)> = r
-        .stop
+/// Edges of the outline the roof stops on, as (a point, the outward normal).
+fn stops_of(r: &Roof) -> Vec<(V2, V2)> {
+    r.stop
         .iter()
         .filter(|&&i| i < 4 && r.rect.len() == 4)
         .map(|&i| {
             let d = sub2(r.rect[(i + 1) % 4], r.rect[i]);
             (r.rect[i], [d[1], -d[0]])
         })
-        .collect();
-    let stopped = |mut p: Vec<(V2, Lab)>, lab: Lab| {
-        for (a, n) in &stops {
-            p = geom::clip_poly(&p, *a, *n, lab);
+        .collect()
+}
+
+fn stopped(stops: &[(V2, V2)], mut p: Vec<(V2, Lab)>, lab: Lab) -> Vec<(V2, Lab)> {
+    for (a, n) in stops {
+        p = geom::clip_poly(&p, *a, *n, lab);
+    }
+    p
+}
+
+/// The slopes cut round their openings: each slope's convex pieces, and where each opening went (none for one
+/// that does not fit on its slope, or that would overlap one before it).
+struct Cut {
+    slopes: Vec<Slope>,
+    cells: Vec<Vec<Vec<(V2, Lab)>>>,
+    places: Vec<Option<Place>>,
+    /// Per opening, the pieces of its slope inside it.
+    inside: Vec<Vec<Vec<(V2, Lab)>>>,
+}
+
+fn cut(r: &Roof, slopes: &[Slope]) -> Cut {
+    let stops = stops_of(r);
+    let slopes: Vec<Slope> = slopes.iter().map(|(p, z)| (stopped(&stops, p.clone(), Lab::Rim), *z)).filter(|(p, _)| p.len() >= 3 && area(p) >= 1.0).collect();
+    let lift = lift_of(r);
+    let axis = unit2(sub2(r.rect[1 % r.rect.len()], r.rect[0]));
+    let mut places: Vec<Option<Place>> = Vec::with_capacity(r.holes.len());
+    for h in &r.holes {
+        let q = r.hole_at(h);
+        // the slope over the wanted middle, the one it is deepest inside when two meet there
+        let depth = |p: &[(V2, Lab)]| {
+            let n = p.len();
+            (0..n).map(|i| geom::cross2(unit2(sub2(p[(i + 1) % n].0, p[i].0)), sub2(q, p[i].0))).fold(f64::MAX, f64::min)
+        };
+        let Some(si) = (0..slopes.len()).max_by(|&a, &b| depth(&slopes[a].0).total_cmp(&depth(&slopes[b].0))) else {
+            places.push(None);
+            continue;
+        };
+        let p = roofhole::place(si, &slopes[si].0, slopes[si].1, lift, axis, if r.shape == "flat" { 0.0 } else { r.pitch }, h, q);
+        let clash = p.as_ref().is_some_and(|p| places.iter().flatten().any(|o| geom::overlap_area(&o.foot, &p.foot) > 0.5));
+        places.push(p.filter(|_| !clash));
+    }
+    // Every side of every opening is carried as a straight cut across the whole roof, through every slope it
+    // meets. A corner it makes on a ridge, hip or valley is then made on both slopes there, and where two cuts
+    // cross every piece round the crossing has the corner: nothing ends on the middle of a neighbour's edge.
+    let mut lines: Vec<(V2, V2)> = Vec::new();
+    for p in places.iter().flatten() {
+        let k = p.hole.len();
+        for i in 0..k {
+            let (a, b) = (p.hole[i], p.hole[(i + 1) % k]);
+            let e = unit2(sub2(b, a));
+            let n = [e[1], -e[0]];
+            let same = lines.iter().any(|(q, m)| geom::cross2(*m, n).abs() < 1e-9 && dot2(sub2(a, *q), *m).abs() < 1e-6);
+            if !same {
+                lines.push((a, n));
+            }
         }
-        p
-    };
-    let rim = Lab::Rim;
-    let mut out = Vec::new();
-    let flat = r.shape == "flat";
-    for (poly, under) in &slopes {
-        let poly = stopped(poly.clone(), rim);
-        if poly.len() < 3 || area(&poly) < 1.0 {
+    }
+    let joint = Lab::End { contact: true };
+    let mut cells: Vec<Vec<Vec<(V2, Lab)>>> = slopes.iter().map(|(p, _)| vec![p.clone()]).collect();
+    for (a, n) in &lines {
+        for cs in cells.iter_mut() {
+            let mut out = Vec::with_capacity(cs.len() + 1);
+            for c in cs.drain(..) {
+                match roofhole::halve(&c, *a, *n, joint) {
+                    Some((x, y)) => {
+                        out.push(x);
+                        out.push(y);
+                    }
+                    None => out.push(c),
+                }
+            }
+            *cs = out;
+        }
+    }
+    // the pieces inside an opening go; the edges of the rest along it show the slab's edge
+    let mut inside: Vec<Vec<Vec<(V2, Lab)>>> = vec![Vec::new(); places.len()];
+    for (si, cs) in cells.iter_mut().enumerate() {
+        let mut keep = Vec::with_capacity(cs.len());
+        for c in cs.drain(..) {
+            let m = mul2(c.iter().fold([0.0, 0.0], |s, q| add2(s, q.0)), 1.0 / c.len() as f64);
+            let within = |h: &[V2]| (0..h.len()).all(|j| geom::cross2(sub2(h[(j + 1) % h.len()], h[j]), sub2(m, h[j])) > 0.0);
+            match places.iter().position(|p| p.as_ref().is_some_and(|p| p.slope == si && within(&p.hole))) {
+                Some(h) => inside[h].push(c),
+                None => keep.push(c),
+            }
+        }
+        for c in keep.iter_mut() {
+            let k = c.len();
+            for i in 0..k {
+                let mid = mul2(add2(c[i].0, c[(i + 1) % k].0), 0.5);
+                let on = places.iter().flatten().filter(|p| p.slope == si).any(|p| {
+                    let h = &p.hole;
+                    (0..h.len()).any(|j| geom::seg_dist(mid, h[j], h[(j + 1) % h.len()]).0 < 1e-4)
+                });
+                if on {
+                    c[i].1 = Lab::Cut { reveal: true };
+                }
+            }
+        }
+        *cs = keep;
+    }
+    Cut { slopes, cells, places, inside }
+}
+
+/// Where a ray from `o` along `d` first meets the top of a slope: distance along `d` and the plan point.
+pub fn top_hit(r: &Roof, o: [f64; 3], d: [f64; 3]) -> Option<(f64, V2)> {
+    let (slopes, _) = slopes_of(r).ok()?;
+    let stops = stops_of(r);
+    let lift = lift_of(r);
+    let mut best: Option<(f64, V2)> = None;
+    for (poly, under) in slopes {
+        let poly = stopped(&stops, poly, Lab::Rim);
+        if poly.len() < 3 {
             continue;
         }
-        let pc = Piece {
-            poly,
-            lo: *under,
-            hi: lifted(*under, if flat { r.thick } else { lift }),
-            lo_mat: r.under.clone(),
-            hi_mat: r.roof.clone(),
-        };
-        let edge = r.edge.clone();
-        let sides = geom::piece_sides(&pc, &move |l| if matches!(l, Lab::End { contact: true }) { geom::NODRAW.into() } else { edge.clone() }, &|_, _| None);
-        out.push(prune(sides)?);
+        let top = lifted(under, lift);
+        let den = d[2] - dot2(top.g, [d[0], d[1]]);
+        if den.abs() < 1e-9 {
+            continue;
+        }
+        let t = (top.c + dot2(top.g, [o[0], o[1]]) - o[2]) / den;
+        let p = [o[0] + d[0] * t, o[1] + d[1] * t];
+        let n = poly.len();
+        let inside = (0..n).all(|i| geom::cross2(sub2(poly[(i + 1) % n].0, poly[i].0), sub2(p, poly[i].0)) >= -1e-6);
+        if t > 0.0 && inside && best.is_none_or(|b| t < b.0) {
+            best = Some((t, p));
+        }
     }
+    best
+}
+
+/// Where the roof's openings went: per opening, its place on its slope, or none when it did not fit.
+pub fn layout(r: &Roof) -> Vec<Option<Place>> {
+    match slopes_of(r) {
+        Ok((slopes, _)) => cut(r, &slopes).places,
+        Err(_) => vec![None; r.holes.len()],
+    }
+}
+
+/// Opening `i` of `r`, just put or moved, is refused when it does not go into its slope, or when it would
+/// take the place of one that stood before (`before`: the roof's layout without the change). The cut drops
+/// such an opening quietly, so without this it would be saved and never built.
+pub fn hole_check(r: &Roof, i: usize, before: &[Option<Place>]) -> Result<(), String> {
+    let now = layout(r);
+    let lost = before.iter().enumerate().any(|(j, p)| j != i && p.is_some() && now.get(j).is_none_or(|q| q.is_none()));
+    if now.get(i).is_some_and(|p| p.is_some()) && !lost {
+        return Ok(());
+    }
+    let h = &r.holes[i];
+    if h.kind == "dormer" && r.pitch < roofhole::DORMER_MIN_PITCH {
+        return Err(format!("слуховое окно ставится на крышу круче {}°", roofhole::DORMER_MIN_PITCH));
+    }
+    let alone = Roof { holes: vec![h.clone()], ..r.clone() };
+    Err(if layout(&alone).first().is_some_and(|p| p.is_some()) { "Здесь уже есть проём".into() } else { "Проём не помещается в скат".into() })
+}
+/// Slabs over the slopes and, with gables on, the fill between the wall tops and the underside.
+fn pieces(r: &Roof, slopes: Vec<Slope>, start: usize) -> Result<Vec<Vec<SideSpec>>, String> {
+    let stops = stops_of(r);
+    let mut out = Vec::new();
+    let flat = r.shape == "flat";
+    let lift = lift_of(r);
+    let (under_mat, inn_mat) = super::attic::inside_mats(r);
+    let edge = r.edge.clone();
+    let mat = move |l: Lab| if matches!(l, Lab::End { contact: true }) { geom::NODRAW.into() } else { edge.clone() };
+    let cut = cut(r, &slopes);
+    for (si, (poly, under)) in cut.slopes.iter().enumerate() {
+        let piece = |poly: Vec<(V2, Lab)>| Piece { poly, lo: *under, hi: lifted(*under, lift), lo_mat: under_mat.clone(), hi_mat: r.roof.clone() };
+        let whole = geom::piece_sides(&piece(poly.clone()), &mat, &|_, _| None);
+        let cells = &cut.cells[si];
+        if cells.len() == 1 {
+            out.push(prune(whole)?);
+            continue;
+        }
+        // every piece writes the slope's top and underside through the same three points as the whole slope
+        let caps = whole[whole.len() - 2..].to_vec();
+        let mut sides: Vec<Vec<SideSpec>> = cells
+            .iter()
+            .map(|c| {
+                let mut s = geom::piece_sides(&piece(c.clone()), &mat, &|_, _| None);
+                let k = s.len();
+                s[k - 2..].clone_from_slice(&caps);
+                s
+            })
+            .collect();
+        geom::stagger(&mut sides, 1.0e5);
+        for s in sides {
+            out.push(prune(s)?);
+        }
+        for ((h, p), inside) in r.holes.iter().zip(&cut.places).zip(&cut.inside) {
+            let Some(p) = p.as_ref().filter(|p| p.slope == si) else { continue };
+            match h.kind.as_str() {
+                // a pane per piece of the hole, so its corners are its neighbours'
+                "window" => {
+                    for c in inside {
+                        out.push(prune(roofhole::pane(&c.iter().map(|q| q.0).collect::<Vec<_>>(), *under, p.top))?);
+                    }
+                }
+                "dormer" => {
+                    let m = roofhole::DormerMats { roof: &r.roof, under: &under_mat, edge: &r.edge, out: &r.out, inn: &inn_mat };
+                    for b in roofhole::dormer(p, h, *under, lift, r.pitch, &m)? {
+                        out.push(prune(b)?);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let stopped = |p: Vec<(V2, Lab)>, lab: Lab| stopped(&stops, p, lab);
     if r.fill && !flat {
         let o = Lab::Outer;
         let e = Lab::End { contact: true };
@@ -417,7 +629,7 @@ fn pieces(r: &Roof, slopes: Vec<Slope>, lift: f64, start: usize) -> Result<Vec<V
                     continue;
                 }
                 let pc = Piece { poly: p, lo: ZPlane::flat(r.zb), hi: *under, lo_mat: geom::NODRAW.into(), hi_mat: geom::NODRAW.into() };
-                let (mo, mi) = (r.out.clone(), r.inn.clone());
+                let (mo, mi) = (r.out.clone(), inn_mat.clone());
                 let sides = geom::piece_sides(&pc, &move |l| match l {
                     Lab::Outer => mo.clone(),
                     Lab::Inner => mi.clone(),
@@ -492,7 +704,22 @@ mod tests {
             edge: "E".into(),
             out: "O".into(),
             inn: "I".into(),
+            attic: String::new(),
+            holes: vec![],
         }
+    }
+
+    #[test]
+    fn a_shut_attic_draws_nothing_inside() {
+        let mut r = roof("gable");
+        r.attic = "shut".into();
+        let b = roof_brushes(&r).unwrap();
+        let mats: Vec<&str> = b.iter().flatten().map(|s| s.mat.as_str()).collect();
+        assert!(mats.contains(&"R") && mats.contains(&"O"), "{mats:?}");
+        assert!(!mats.contains(&"U") && !mats.contains(&"I"), "{mats:?}");
+        // the same blocks as an attic one walks in: only materials differ
+        r.attic = String::new();
+        assert_eq!(roof_brushes(&r).unwrap().len(), b.len());
     }
 
     fn parse_all(b: &[Vec<SideSpec>]) {
@@ -640,6 +867,220 @@ mod tests {
         let t = dot2(sub2(q, a), d) / dot2(d, d);
         let p = add2(a, mul2(d, t.clamp(0.0, 1.0)));
         (len2(sub2(q, p)), t)
+    }
+
+    fn inside_brush(b: &[SideSpec], p: [f64; 3], eps: f64) -> bool {
+        b.iter().all(|s| {
+            let (n, d) = geom::plane_of(&s.pts);
+            n[0] * p[0] + n[1] * p[1] + n[2] * p[2] <= d + eps
+        })
+    }
+
+    fn holed(shape: &str, kinds: &[(&str, f64, f64, f64, f64)]) -> Roof {
+        let mut r = roof(shape);
+        r.holes = kinds.iter().map(|(k, fx, fy, w, l)| RoofHole { kind: (*k).into(), fx: *fx, fy: *fy, w: *w, l: *l }).collect();
+        r
+    }
+
+    /// The roof's slab (slopes only, not gables) is sampled in columns: each column through the slope plane
+    /// must meet exactly one roof slab piece, except over a hole, where it meets none, or only the pane.
+    fn check_slopes(r: &Roof, label: &str) {
+        let b = roof_brushes(r).unwrap();
+        parse_all(&b);
+        let places = layout(r);
+        assert!(places.iter().all(|p| p.is_some()), "{label}: every opening placed: {places:?}");
+        let (slopes, _) = slopes_of(r).unwrap();
+        let lift = lift_of(r);
+        let roofed: Vec<&Vec<SideSpec>> = b.iter().filter(|s| s.iter().any(|x| x.mat == "R")).collect();
+        let glass: Vec<&Vec<SideSpec>> = b.iter().filter(|s| s.iter().all(|x| x.mat == roofhole::GLASS || x.mat == geom::NODRAW)).collect();
+        let cut = cut(r, &slopes);
+        for (si, (poly, under)) in cut.slopes.iter().enumerate() {
+            let pl: Vec<V2> = poly.iter().map(|p| p.0).collect();
+            let (lo, hi) = pl.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
+            let mut x = lo[0] + 0.53;
+            while x < hi[0] {
+                let mut y = lo[1] + 0.29;
+                while y < hi[1] {
+                    let q = [x, y];
+                    y += 5.0;
+                    if inside_convex(poly, q).is_none_or(|m| m < 0.6) {
+                        continue;
+                    }
+                    let z = under.at(q) + lift / 2.0;
+                    let p3 = [q[0], q[1], z];
+                    let in_hole = places.iter().flatten().any(|p| p.slope == si && room_in(&p.hole, q, 0.6) == Some(true));
+                    let on_edge = places.iter().flatten().any(|p| p.slope == si && room_in(&p.hole, q, 0.6).is_none());
+                    if on_edge {
+                        continue;
+                    }
+                    let n = roofed.iter().filter(|s| inside_brush(s, p3, -1e-4)).count();
+                    if in_hole {
+                        assert_eq!(n, 0, "{label}: slope {si} closed over the hole at {q:?}");
+                    } else {
+                        // a dormer's own roof may stand over the slope; the slope itself is there once
+                        let own = roofed.iter().filter(|s| inside_brush(s, p3, -1e-4) && s.iter().any(|x| {
+                            let (nn, _) = geom::plane_of(&x.pts);
+                            x.mat == "R" && (nn[0] + under.g[0] / (1.0 + dot2(under.g, under.g)).sqrt()).abs() < 1e-3 && (nn[1] + under.g[1] / (1.0 + dot2(under.g, under.g)).sqrt()).abs() < 1e-3
+                        })).count();
+                        assert_eq!(own, 1, "{label}: slope {si} at {q:?} covered {own} times ({n} roof slabs)");
+                    }
+                    let panes = glass.iter().filter(|s| inside_brush(s, p3, -1e-4)).count();
+                    let want = usize::from(in_hole && places.iter().zip(&r.holes).any(|(p, h)| h.kind == "window" && p.as_ref().is_some_and(|p| p.slope == si && room_in(&p.hole, q, 0.6) == Some(true))));
+                    assert_eq!(panes, want, "{label}: pane at {q:?}");
+                }
+                x += 5.0;
+            }
+        }
+    }
+
+    /// Inside (true), outside (false), or within `pad` of the edge (none) of a convex counter-clockwise polygon.
+    fn room_in(p: &[V2], q: V2, pad: f64) -> Option<bool> {
+        let n = p.len();
+        let d = (0..n).map(|i| geom::cross2(unit2(sub2(p[(i + 1) % n], p[i])), sub2(q, p[i]))).fold(f64::MAX, f64::min);
+        if d.abs() < pad { None } else { Some(d > 0.0) }
+    }
+
+    #[test]
+    fn openings_in_slopes_leave_the_slope_whole_round_them() {
+        let w = ("window", 0.3, 0.75, 40.0, 48.0);
+        let h = ("hatch", 0.7, 0.25, 40.0, 40.0);
+        let d = ("dormer", 0.6, 0.78, 72.0, 56.0);
+        for (shape, ks) in [("gable", vec![w, h]), ("gable", vec![d]), ("gable", vec![w, h, ("window", 0.7, 0.75, 40.0, 48.0)]), ("hip", vec![w, h]), ("shed", vec![w, h]), ("flat", vec![("hatch", 0.5, 0.5, 40.0, 40.0)])] {
+            let r = holed(shape, &ks);
+            check_slopes(&r, &format!("{shape} {}", ks.len()));
+        }
+    }
+
+    #[test]
+    fn slope_pieces_meet_corner_to_corner_and_keep_one_texture() {
+        for shape in ["gable", "hip"] {
+            let r = holed(shape, &[("window", 0.3, 0.75, 40.0, 48.0), ("hatch", 0.7, 0.25, 40.0, 40.0), ("window", 0.06, 0.5, 30.0, 30.0)]);
+            let (slopes, _) = slopes_of(&r).unwrap();
+            let cut = cut(&r, &slopes);
+            assert!(cut.places.iter().all(|p| p.is_some()), "{shape}");
+            // no corner of any piece in the middle of the edge of another, on its slope or over a ridge or hip;
+            // the pieces inside the openings count, since panes stand there
+            let all: Vec<&Vec<(V2, Lab)>> = cut.cells.iter().flatten().chain(cut.inside.iter().flatten()).collect();
+            for (i, c) in all.iter().enumerate() {
+                for (q, _) in c.iter() {
+                    for (j, o) in all.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        for e in 0..o.len() {
+                            let (dd, t) = geom::seg_dist(*q, o[e].0, o[(e + 1) % o.len()].0);
+                            let len = len2(sub2(o[(e + 1) % o.len()].0, o[e].0));
+                            assert!(!(dd < 1e-6 && t * len > 1e-4 && (1.0 - t) * len > 1e-4), "{shape}: corner {q:?} on an edge of another piece");
+                        }
+                    }
+                }
+            }
+        }
+        let r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0), ("hatch", 0.7, 0.25, 40.0, 40.0)]);
+        let b = roof_brushes(&r).unwrap();
+        // every roof-covered top on one slope is one plane with the same axes; shifts differ by whole periods
+        let tops: Vec<&SideSpec> = b.iter().flatten().filter(|s| s.mat == "R").collect();
+        for a in &tops {
+            for c in &tops {
+                let (na, da) = geom::plane_of(&a.pts);
+                let (nc, dc) = geom::plane_of(&c.pts);
+                if (na[0] - nc[0]).abs() + (na[1] - nc[1]).abs() + (na[2] - nc[2]).abs() < 1e-9 && (da - dc).abs() < 1e-6 {
+                    assert_eq!(a.u.0, c.u.0);
+                    assert_eq!(a.v.0, c.v.0);
+                    let k = (a.u.1 - c.u.1) / geom::SHIFT_PERIOD;
+                    assert!((k - k.round()).abs() < 1e-9 && ((a.v.1 - c.v.1) / geom::SHIFT_PERIOD - k).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slopes_still_meet_at_the_ridge_with_holes() {
+        let r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0), ("hatch", 0.3, 0.25, 40.0, 40.0)]);
+        let b = roof_brushes(&r).unwrap();
+        // just under the ridge's top line on both sides, along its length, inside some slab
+        let tan = r.pitch.to_radians().tan();
+        let zr = 144.0 + (128.0 + 6.0) * tan;
+        for x in (-10..=390).step_by(10) {
+            for y in [127.0, 129.0] {
+                let p = [x as f64 + 0.3, y, zr + 1.0];
+                assert!(b.iter().any(|s| inside_brush(s, p, 1e-6)), "no slab at the ridge at {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_opening_that_would_not_be_built_is_refused() {
+        let mut r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0), ("window", 0.7, 0.75, 40.0, 48.0)]);
+        let before = layout(&r);
+        assert!(before.iter().all(|p| p.is_some()));
+        // the first moved onto the second: the cut would keep it and drop the second
+        let at = r.hole_at(&r.holes[1]);
+        r.put_hole(0, at);
+        assert_eq!(hole_check(&r, 0, &before), Err("Здесь уже есть проём".into()));
+        // a new one bigger than any slope
+        let mut big = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0)]);
+        let before = layout(&big);
+        big.holes.push(RoofHole { kind: "window".into(), fx: 0.6, fy: 0.75, w: 900.0, l: 48.0 });
+        assert_eq!(hole_check(&big, 1, &before), Err("Проём не помещается в скат".into()));
+        // moved clear of the other: fine
+        let mut ok = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0), ("window", 0.7, 0.75, 40.0, 48.0)]);
+        let before = layout(&ok);
+        let at = ok.hole_at(&RoofHole { kind: "window".into(), fx: 0.5, fy: 0.75, w: 40.0, l: 48.0 });
+        ok.put_hole(0, at);
+        assert_eq!(hole_check(&ok, 0, &before), Ok(()));
+    }
+
+    #[test]
+    fn an_opening_follows_the_roof() {        let mut r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0)]);
+        let a = layout(&r)[0].clone().unwrap();
+        // a steeper roof: the same slope, the same middle
+        r.pitch = 55.0;
+        let b = layout(&r)[0].clone().unwrap();
+        assert_eq!(a.slope, b.slope);
+        assert!(len2(sub2(a.c, b.c)) < 1e-6);
+        check_slopes(&r, "steeper");
+        // the room made longer: the window keeps its share of the length
+        r.rect = vec![[0.0, 0.0], [512.0, 0.0], [512.0, 256.0], [0.0, 256.0]];
+        let c = layout(&r)[0].clone().unwrap();
+        assert!((c.c[0] - 0.3 * 512.0).abs() < 1e-3, "{:?}", c.c);
+        // a hip instead: the window stays on the slope its middle is on
+        r.shape = "hip".into();
+        check_slopes(&r, "hip");
+        // a window near the edge is moved inside its slope
+        (r.holes[0].fx, r.holes[0].fy) = (0.99, 0.99);
+        let want = r.hole_at(&r.holes[0]);
+        let d = layout(&r)[0].clone().unwrap();
+        assert!(len2(sub2(d.c, want)) > 5.0, "{:?}", d.c);
+        check_slopes(&r, "hip, moved in");
+        // too big for any slope: not built, the rest of the roof is
+        r.holes[0].w = 900.0;
+        assert!(layout(&r)[0].is_none());
+        assert!(roof_brushes(&r).is_ok());
+    }
+
+    #[test]
+    fn a_dormer_stands_on_the_slope_and_runs_into_it() {
+        let r = holed("gable", &[("dormer", 0.5, 0.75, 72.0, 56.0)]);
+        let b = roof_brushes(&r).unwrap();
+        parse_all(&b);
+        let p = layout(&r)[0].clone().unwrap();
+        // the window pane of the front, upright, in the middle
+        let panes: Vec<&Vec<SideSpec>> = b.iter().filter(|s| s.iter().any(|x| x.mat == roofhole::GLASS)).collect();
+        assert_eq!(panes.len(), 1);
+        // a dormer on a flat roof is not placed
+        let mut f = r.clone();
+        f.shape = "flat".into();
+        assert!(layout(&f)[0].is_none());
+        // the dormer's roof meets the slope: just above the slope's top over the dormer's middle line there is
+        // the dormer's roof, up to where its ridge runs in
+        let tan = r.pitch.to_radians().tan();
+        let (_, depth, cheek) = (36.0, 56.0 / tan + 36.0, 56.0 / tan);
+        let _ = cheek;
+        let front = add2(p.c, mul2(p.v, -depth / 2.0));
+        let z = p.top.at(front) + 56.0 + 36.0 * tan + 2.0;
+        assert!(b.iter().any(|s| inside_brush(s, [front[0] + p.v[0] * 2.0, front[1] + p.v[1] * 2.0, z], 1e-6)), "dormer ridge at its front");
+        check_slopes(&r, "dormer");
     }
 
     #[test]

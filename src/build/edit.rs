@@ -36,6 +36,9 @@ pub struct EditSet {
     pub over: Option<f64>,
     #[serde(default)]
     pub gables: Option<bool>,
+    /// What goes under a roof, a code of `attic::ATTICS`.
+    #[serde(default)]
+    pub attic: Option<String>,
     #[serde(default)]
     pub width: Option<f64>,
     #[serde(default)]
@@ -74,6 +77,7 @@ pub struct Vals {
     pitch: f64,
     over: f64,
     gables: bool,
+    attic: usize,
     rise: f64,
     stair_w: f64,
     fence_kind: usize,
@@ -104,6 +108,7 @@ pub fn vals(u: &BuildUi) -> Vals {
         pitch: u.pitch,
         over: u.over,
         gables: u.gables,
+        attic: u.attic,
         rise: u.rise,
         stair_w: u.stair_w,
         fence_kind: u.fence_kind,
@@ -145,6 +150,7 @@ fn diff(o: &Vals, n: &Vals) -> EditSet {
         pitch: f(o.pitch, n.pitch),
         over: f(o.over, n.over),
         gables: (o.gables != n.gables).then_some(n.gables),
+        attic: (o.attic != n.attic).then(|| super::attic::ATTICS[n.attic.min(super::attic::ATTICS.len() - 1)].0.to_string()),
         width: f(o.stair_w, n.stair_w).or(f(o.ramp_w, n.ramp_w)),
         rise: f(o.rise, n.rise).or(f(o.ramp_rise, n.ramp_rise)),
         crenel: f(o.crenel, n.crenel),
@@ -200,6 +206,10 @@ pub struct Sel {
     pub copy: bool,
     /// The card asked to let its plinth go («Отвязать цоколь»).
     pub unlink: bool,
+    /// A roof's openings that no longer go into its slopes (after a pitch or size change): kept in the
+    /// recipe, not built. The card offers to remove them.
+    pub unplaced: usize,
+    pub drop_holes: bool,
 }
 
 /// A handle being dragged.
@@ -476,6 +486,7 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
             u.pitch = r.pitch;
             u.over = r.over;
             u.gables = r.fill;
+            u.attic = super::attic::shown(&parts, r);
             u.mr = r.roof.clone();
             u.mu = r.under.clone();
             u.mats.edge = r.edge.clone();
@@ -525,8 +536,12 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let under = matches!(&f.built.part, Part::Slab(s) if s.bottom != geom::NODRAW);
     let v = vals(&u);
     let tower = ring.as_ref().is_some_and(|r| r.n != 4);
+    let unplaced = match &f.built.part {
+        Part::Roof(r) => super::roof::layout(r).iter().filter(|p| p.is_none()).count(),
+        _ => 0,
+    };
     let what = if room && tower { "Башня".to_string() } else { label(&f.built.part).to_string() };
-    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false });
+    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false, unplaced, drop_holes: false });
     u.egrab = None;
     u.plain = None;
     u.error = None;
@@ -604,6 +619,16 @@ pub fn edit_plan(world: &World, ent: u64, room: bool, s: &EditSet, sink: f64) ->
             remove.push(t.ent);
             add.push(Built { part: p, group: t.built.group.clone() });
         }
+    }
+    if let (Some(_), Part::Roof(old)) = (&s.attic, &f.built.part) {
+        // the ceiling under the roof goes, comes back or changes its top with the choice
+        let new = add.iter().find_map(|b| if let Part::Roof(r) = &b.part { Some(r.clone()) } else { None }).unwrap_or_else(|| old.clone());
+        let walls: Vec<Wall> = parts.iter().filter_map(|x| if let Part::Wall(w) = &x.built.part { Some(w.clone()) } else { None }).collect();
+        let u = world.resource::<BuildUi>();
+        let group = f.built.group.clone().unwrap_or_default();
+        let (gone, lay) = super::attic::ceiling_change(parts, &walls, &new, &group, (&u.fm, &u.mats.edge, &u.cm))?;
+        remove.extend(gone);
+        add.extend(lay);
     }
     if let (false, Some(i), Part::Wall(old)) = (room, sel_idx, &f.built.part) {
         // a corner is shared: the walls meeting the moved end on the same level take it along
@@ -768,6 +793,12 @@ fn apply(world: &World, p: &mut Part, s: &EditSet, room: bool, sel_top: f64, dz:
             if let Some(v) = s.gables {
                 r.fill = v;
             }
+            if let Some(a) = &s.attic {
+                r.attic = a.clone();
+            }
+            if super::attic::needs_gables(&r.attic) {
+                r.fill = true;
+            }
             if room {
                 r.zb += dz;
             }
@@ -923,6 +954,11 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
             u.sel = None;
             u.ghost_key.clear();
             super::clear_ghost(world);
+            return;
+        }
+        if s.drop_holes {
+            world.resource_mut::<BuildUi>().sel.as_mut().map(|x| x.drop_holes = false);
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "drop_roof_holes".into(), ent: Some(s.ent), ..Default::default() }));
             return;
         }
         if s.unlink {

@@ -155,10 +155,12 @@ try:
         cam(pos, ang)
         shot = ed.shot(name)
         # strips of patches, so the mortar between stones averages out; clear of the reveal's edge
-        dz = [8, 12, 16, 20, 24]
+        # a patch of wall over the crown against the same band of wall on both sides of the arch: one stone
+        # block alone is lighter or darker than the next by as much as the view through differs
+        dz = [10, 16, 22, 28]
         zt = east['base'] + o['z0'] + o['h'] * 0.45
-        crown = px(*[(x, yc, zh + z) for z in dz])
-        side = px(*[(x, yc + o['w'] / 2 + 24, zh + z) for z in dz])
+        crown = px(*[(x, yc + k, zh + z) for z in dz for k in (-16, -8, 0, 8, 16)])
+        side = px(*[(x, yc + s * (o['w'] / 2 + 24 + k), zh + z) for z in dz for k in (0, 12, 24) for s in (-1, 1)])
         thru = px(*[(x, yc + k, zt) for k in (-12, -6, 0, 6, 12)])
         cp, sp, tp = (avg([patch(shot, p, scale) for p in strip]) for strip in (crown, side, thru))
         if cdist(sp, tp) <= 12:

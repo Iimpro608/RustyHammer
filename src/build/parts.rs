@@ -6,7 +6,7 @@
 //!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch[,leaf]|...]
 //!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [h=x,y;...|x,y;...] [g=GROUP]
 //!         (h: convex holes, a stairwell or a hatch)
-//!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
+//!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1 [at=shut|open]
 //!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
 //!   stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=GROUP]
 //!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=AT,W|...] [gz=Z,Z,...] [sl=1] [g=GROUP]  (o: gates; sl: stakes slant the other way round; gz: ground at stations evenly from a to b)
@@ -33,6 +33,18 @@ pub struct Slab {
     pub rim: String,
     /// Convex counter-clockwise holes through it.
     pub holes: Vec<Vec<V2>>,
+    /// Ladders up through holes.
+    pub ladders: Vec<HatchLadder>,
+}
+
+/// A ladder from the floor below up through a hole, standing against one edge of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HatchLadder {
+    pub hole: usize,
+    /// The edge it leans on: from corner `edge` of the hole to the next.
+    pub edge: usize,
+    /// Where its foot stands.
+    pub z0: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +73,13 @@ fn v2(s: &str) -> Option<V2> {
 
 fn nums(s: &str) -> Option<Vec<f64>> {
     s.split(',').map(|x| x.trim().parse::<f64>().ok()).collect()
+}
+
+/// A share of a length: kept to a hundredth of a unit on a room of a thousand.
+fn frac(v: f64) -> String {
+    let s = format!("{v:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }
 
 fn clean(m: &str) -> String {
@@ -107,6 +126,10 @@ pub fn format(b: &Built) -> String {
             if !s.holes.is_empty() {
                 let h: Vec<String> = s.holes.iter().map(|h| h.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect::<Vec<_>>().join(";")).collect();
                 t.push_str(&format!(" h={}", h.join("|")));
+            }
+            if !s.ladders.is_empty() {
+                let l: Vec<String> = s.ladders.iter().map(|l| format!("{},{},{}", l.hole, l.edge, fmt(l.z0))).collect();
+                t.push_str(&format!(" l={}", l.join("|")));
             }
             t
         }
@@ -179,6 +202,12 @@ pub fn format(b: &Built) -> String {
                 clean(&r.out),
                 clean(&r.inn)
             ) + &if r.stop.is_empty() { String::new() } else { format!(" st={}", r.stop.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")) }
+                + &if r.attic.is_empty() { String::new() } else { format!(" at={}", clean(&r.attic)) }
+                + &if r.holes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ho={}", r.holes.iter().map(|h| format!("{},{},{},{},{}", clean(&h.kind).replace(',', ""), frac(h.fx), frac(h.fy), fmt(h.w), fmt(h.l))).collect::<Vec<_>>().join("|"))
+                }
         }
     };
     if let Some(g) = &b.group {
@@ -231,11 +260,27 @@ pub fn parse(s: &str) -> Option<Built> {
                 return None;
             }
             let poly: Option<Vec<V2>> = get("p")?.split(';').map(v2).collect();
-            let holes = match get("h") {
-                Some(h) => h.split('|').map(|x| x.split(';').map(v2).collect::<Option<Vec<V2>>>()).collect::<Option<Vec<_>>>()?,
+            // a hole or ladder that does not read is dropped on its own; ladders are renumbered to the holes kept
+            let read: Vec<Option<Vec<V2>>> = match get("h") {
+                Some(h) => h.split('|').map(|x| x.split(';').map(v2).collect::<Option<Vec<V2>>>().filter(|p| p.len() >= 3)).collect(),
                 None => Vec::new(),
             };
-            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into(), holes })
+            let kept: Vec<Option<usize>> = read.iter().scan(0, |n, h| Some(h.as_ref().map(|_| { *n += 1; *n - 1 }))).collect();
+            let holes: Vec<Vec<V2>> = read.into_iter().flatten().collect();
+            let ladders = match get("l") {
+                Some(l) => l
+                    .split('|')
+                    .filter_map(|x| {
+                        let f: Vec<&str> = x.split(',').collect();
+                        (f.len() == 3).then_some(())?;
+                        let hole = (*kept.get(f[0].parse::<usize>().ok()?)?)?;
+                        let z0 = f[2].parse::<f64>().ok().filter(|z| z.is_finite())?;
+                        Some(HatchLadder { hole, edge: f[1].parse().ok()?, z0 })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into(), holes, ladders })
         }
         "stair1" => {
             let z = nums(get("z")?)?;
@@ -284,6 +329,23 @@ pub fn parse(s: &str) -> Option<Built> {
                 edge: get("me")?.into(),
                 out: get("mo")?.into(),
                 inn: get("mi")?.into(),
+                attic: get("at").unwrap_or("").into(),
+                // an opening that does not read is dropped on its own: the roof itself stays editable
+                holes: match get("ho") {
+                    Some(v) => v
+                        .split('|')
+                        .filter_map(|x| {
+                            let f: Vec<&str> = x.split(',').collect();
+                            if f.len() != 5 || f[0].is_empty() {
+                                return None;
+                            }
+                            let n = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite());
+                            let h = super::roof::RoofHole { kind: f[0].into(), fx: n(1)?, fy: n(2)?, w: n(3)?, l: n(4)? };
+                            (h.w > 0.0 && h.l > 0.0).then_some(h)
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                },
             })
         }
         _ => return None,
@@ -316,9 +378,9 @@ mod tests {
         let t = format(&b);
         assert!(t.len() < 1000);
         assert_eq!(parse(&t), Some(b));
-        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![] }), group: None };
+        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![], ladders: vec![] }), group: None };
         assert_eq!(parse(&format(&s)), Some(s));
-        let s = Built { part: Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], z0: 136.0, z1: 144.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![vec![[10.0, 10.0], [40.0, 10.0], [40.0, 30.0], [10.0, 30.0]], vec![[60.0, 60.0], [70.0, 60.0], [65.0, 70.0]]] }), group: Some("r1".into()) };
+        let s = Built { part: Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], z0: 136.0, z1: 144.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![vec![[10.0, 10.0], [40.0, 10.0], [40.0, 30.0], [10.0, 30.0]], vec![[60.0, 60.0], [70.0, 60.0], [65.0, 70.0]]], ladders: vec![HatchLadder { hole: 0, edge: 1, z0: 8.5 }] }), group: Some("r1".into()) };
         assert_eq!(parse(&format(&s)), Some(s));
         assert_eq!(parse("wall1 a=0,0"), None);
         let r = Built {
@@ -338,10 +400,15 @@ mod tests {
                 edge: "E".into(),
                 out: "O".into(),
                 inn: "I".into(),
+                attic: "shut".into(),
+                holes: vec![crate::build::roof::RoofHole { kind: "window".into(), fx: 0.25, fy: 0.5, w: 40.0, l: 48.0 }, crate::build::roof::RoofHole { kind: "dormer".into(), fx: 0.75, fy: 0.3125, w: 72.0, l: 56.0 }],
             }),
             group: Some("r2".into()),
         };
-        assert_eq!(parse(&format(&r)), Some(r));
+        assert_eq!(parse(&format(&r)), Some(r.clone()));
+        // a roof saved before the choice is an attic
+        let old = format(&r).replace(" at=shut", "");
+        assert!(matches!(parse(&old).map(|b| b.part), Some(Part::Roof(x)) if x.attic.is_empty()));
         let s = Built {
             part: Part::Stair(Stair { a: [0.0, 8.0], b: [160.0, 8.0], w: 48.0, bottom: -8.0, z0: 4.0, z1: 148.0, tread: "T".into(), side: "S".into() }),
             group: None,
@@ -354,5 +421,29 @@ mod tests {
         assert_eq!(parse(&format(&f)), Some(f));
         let r = Built { part: Part::Ramp(Ramp { a: [0.0, 0.0], b: [64.0, 0.0], w: 48.0, bottom: 0.0, z0: 0.0, z1: 32.0, top: "T".into(), side: "S".into() }), group: None };
         assert_eq!(parse(&format(&r)), Some(r));
+    }
+
+    #[test]
+    fn a_bad_opening_or_ladder_is_dropped_and_the_part_stays() {
+        let roof = "roof1 k=gable p=0,0;256,0;256,192;0,192 s=0 z=128 a=40 ov=12 th=8 wt=8 f=1 mr=R mu=U me=E mo=O mi=I";
+        let Some(Built { part: Part::Roof(r), .. }) = parse(&format!("{roof} ho=window,0.3,0.2,32,40|hatch,0.5,x,32,32|dormer,0.1,0.2|window,0.6,0.7,0,40")) else {
+            panic!("the roof is lost")
+        };
+        assert_eq!(r.holes.len(), 1);
+        assert_eq!((r.holes[0].kind.as_str(), r.holes[0].fx), ("window", 0.3));
+
+        let slab = "slab1 k=ceiling p=0,0;256,0;256,192;0,192 z=120,128 mt=T mb=B mr=R";
+        // the first hole does not read: the ladder on the second goes over to it as hole 0, the one on the bad
+        // hole and the one past the end are dropped
+        let Some(Built { part: Part::Slab(s), .. }) = parse(&format!("{slab} h=1,2|100,80;148,80;148,120;100,120 l=0,1,0|1,1,0|5,0,0|1,x,0")) else {
+            panic!("the ceiling is lost")
+        };
+        assert_eq!(s.holes.len(), 1);
+        assert_eq!(s.ladders, vec![HatchLadder { hole: 0, edge: 1, z0: 0.0 }]);
+        // an empty hole never reaches the ladder's maths
+        let mut bad = s.clone();
+        bad.holes[0].clear();
+        assert!(super::super::hatch::brushes(&bad, &bad.ladders[0]).is_empty());
+        assert!(super::super::hatch::fits(&bad, &bad.ladders[0]).is_err());
     }
 }

@@ -1298,7 +1298,7 @@ pub const SHIFT_PERIOD: f64 = 4096.0;
 /// vbsp merges coplanar faces of one texinfo across brushes and drops the corners where they met; a corner
 /// the next piece keeps there is a t-junction after all. Pieces whose faces of one material meet in one
 /// plane get texture shifts a whole number of periods apart: the texinfo differs and the face looks the same.
-fn stagger(pieces: &mut [Vec<SideSpec>], size: f64) {
+pub fn stagger(pieces: &mut [Vec<SideSpec>], size: f64) {
     let drawn: Vec<Vec<(V3, f64, String, Vec<V3>)>> = pieces
         .iter()
         .map(|sides| {

@@ -1,5 +1,65 @@
 # Строить (branch `house`): status
 
+## HANDOVER 2026-12-02 — roof openings, ladder hatch, dormer, Alt wall height, turned plinth
+
+Commits on `house` after 1934289: 72c2f50 (Alt height, Esc, keys panel), 456a54a (h20 + fixes),
+14b2725 (turned-room plinth, shared plinth on brush delete, h21), faa0372 (roof hatch icon), this STATUS.
+
+Done:
+- Alt in «Строить» (Стена / Комната): height line from the foot, readout in metres, Ctrl — no grid step,
+  release keeps it, Esc gives the height back (Alt ignored until let go), one undo step; keys panel
+  states «Стена», «Комната», «Высота стен».
+- Roof openings (window, hatch, dormer presets) and ladder hatch: drag to move (`move_hole` for the ceiling
+  hatch, ladder goes with it), Delete fills in without the «Удалить: сначала выберите вещь» toast
+  (`UiState.build_delete` → `kept_keys`). Openings keep their world place when a Room arrow moves a wall
+  under the roof (room.rs). Dormer cheeks end square at the hole's back corners.
+- `plinth::refit` works in a turned room's own axes (kept corners keep their saved points). A brush-tool
+  delete of a room hands a shared plinth to the room still standing on it (follow.rs via `kept_alone`).
+- Icons compared in the editor at 1.0 (`WF_ICONS=set_x`): act_roof_hatch → variant b (raised lid shows
+  at chip size); act_roof_window, act_dormer, act_ladder_hatch stay a. At ~12 px the three slope icons
+  are close to each other; the label carries the meaning.
+
+Proven how:
+- Unit tests 394 passed / 0 failed (2 ignored).
+- `scripts/checks/h20_roof_openings.py` 83 ok / 0 fail: real input at 1.0, openings in their slope and
+  through, no new slope t-junctions, dormer on the slope, ladder floor→hatch + func_useableladder + 2
+  dismounts, pitch change / wall move follow, drag, Delete, undo, save → reopen, byte-stable re-save,
+  vbsp++ rc 0, entities in the BSP, Alt height for wall and room.
+- `scripts/checks/h21_plinth_turned.py` 14 ok / 0 fail (turned room arrow, shared plinth, reopen, vbsp).
+- Reruns: h15 69/0, h16 39/0, h17 51/0, h18 17/0, h19_attic 26/0, mirror_parts 49/0, carry_house 56/0,
+  h4_roof 20/0, h3_open 16/1 before the check fix below.
+
+Review fixes (commit after 26d4087):
+- Recipes: a bad `ho=` opening, or a bad slab hole / ladder entry, is dropped on its own; the roof or
+  ceiling stays a part. Ladders are renumbered to the holes kept; `hatch::edge_of` refuses an empty or
+  degenerate hole (no `% 0`).
+- New or moved roof openings are checked (`roof::hole_check`): not fitting its slope →
+  «Проём не помещается в скат», over another or pushing one out of the layout → «Здесь уже есть проём»;
+  red outline (`GhostLines.bad`), nothing saved. Openings left unbuilt by a later pitch or size change are
+  told on the roof card in «Править» with «Убрать непоместившиеся» (op `drop_roof_holes`, one undo step).
+- Brush tool (follow.rs): copy, mirror, move and delete of a ceiling with a ladder hatch write its
+  func_useableladder and dismounts again from the recipe (new tags per copy, old ones removed; a copy of
+  the entities themselves is dropped). A ceiling let go as plain blocks keeps them as plain entities.
+- Deleting a whole room (house tool or brush tool) keeps a wall the next room was built against: it goes
+  over to that room (`room::kept_shared`), one undo step.
+- h3_open `3e_arch_low`: a check problem, not the product (the frame shows the wall whole over the arch;
+  it failed since the arch colour test was added on a dark map sky, one stone block against one other).
+  The check now compares a patch over the crown with the same band on both sides: 17/0.
+- Ladder markers: only the selected ladder is drawn through walls and roofs; the others are drawn with
+  depth (ladder.rs).
+
+Checks after the fixes: unit 397/0; h20 109/0 (new: refused drag/new/too long with red outline; the
+card's «Убрать непоместившиеся» + undo; Ctrl+D, mirror, move of the house with undo/redo, save → reopen,
+ladder entities counted and in their holes, tags unique, vbsp of that map and its BSP ladder); h21 17/0
+(the shared wall stays, closed second room, undo/redo); h3_open 17/0; carry_house 56/0; mirror_parts 49/0.
+Not covered by real input: the house-tool «Убрать» of a room with a shared wall (unit test only).
+Known, not fixed: 8 dormer–slope t-junction points (vbsp patches them); faint shading seam on a slope
+underside joint.
+
+Not run: Codex review of this branch's diff; UI scale 1.5 (not checked by decision).
+
+Next step: hand 72c2f50..HEAD to the merger; Codex review of roofhole.rs, hatch.rs, follow.rs plinth regroup.
+
 ## How built parts are stored
 
 Every part (one straight wall for now) is its own `func_detail` brush entity. Its key `rh_part` says what it is:
@@ -700,9 +760,62 @@ What a newcomer wants under a roof is one of three things; the roof's card offer
   - h3_open 16/1. The fail is `3e_arch_low`, a colour sample in a dark view; the start commit f1e4d23 fails the same way.
 - Codex reads: HOUSE_FLUSH2 none; HOUSE_PLINTH 2 (1 fixed, 2 open, listed above); HOUSE_HEAL 3 fixed; HOUSE_SHAPECUT none.
 - Tomorrow, in order:
-  1. The roof («Под крышей»), from the design above.
-  2. «Отрезать по линии».
-  3. Group the pieces of a world block cut to a shape, so that one click takes them all.
-  4. Whole-unit points on slanted faces.
-  5. The plinth gaps from HOUSE_PLINTH.
-  6. Check the stock wall texture sizes against the 4096 shift.
+  1. Rerun `h10_lroof.py` on the build with 2df158e. Its last run died of a GPU DeviceLost (five editors on the card), not a fail of its own. Then run h19 on an L and a T roof: the ceiling search takes any outline, but a ceiling laid anew follows the wall loop under the roof's inner point.
+  2. Openings in roof slopes with «Вырезать форму…»:
+     - the slope's recipe keeps a hole list, like `Wall.openings`;
+     - the pieces stay flush with the neighbouring slope;
+     - the check compiles it.
+  3. A ladder up through the attic hatch: the «Приставная лестница» under a ceiling hole, from the room's floor to the hatch.
+  4. Keep a ceiling's holes through «открыто до крыши» and back, so it need not be refused: store them on the roof's recipe while the ceiling is gone.
+  5. «Отрезать по линии».
+  6. Group the pieces of a world block cut to a shape, so that one click takes them all.
+  7. Whole-unit points on slanted faces.
+  8. The plinth gaps from HOUSE_PLINTH: a turned room's plinth; a delete with the brush tool.
+  9. Check the stock wall texture sizes against the 4096 shift.
+  10. Dormers, later: a small gable roof on a wall opening in the slope.
+## «Под крышей» on the roof card (2026-12-02, 3a622fc 2df158e)
+
+- **The card row:** «Под крышей: чердак / закрыто / открыто до крыши» on the roof card (`build:attic:0|1|2`), with a plain line under it saying what each one does.
+  - It is chosen before building and changed later in «Править».
+  - Recipe: `Roof.attic`, saved as ` at=shut|open`. Absent means an attic, as for roofs saved before the choice.
+  - The card shows an older roof with no ceiling under it as open.
+- **Открыто до крыши:**
+  - The ceiling under the roof is removed.
+  - The gables are forced on and close the ends.
+  - The roof's underside is drawn.
+  - Refused, with the reason, while that ceiling has a hatch or a stairwell: a ceiling laid again would come back without them.
+- **Закрыто:**
+  - The ceiling stays, its top nodraw.
+  - The roof's underside and the gables' inner faces are nodraw.
+  - The gables are forced on, so the nodraw underside never shows from outside.
+  - The attic is left as an empty leaf with no faces in it. That is the cheapest option:
+    - a detail fill does not seal vis;
+    - a world fill would cost blocks, and its corners would meet the slopes off their corners (t-junctions).
+  - Measured on the test map:
+
+| Choice | Faces | Leaves | Lump 39 |
+|---|---|---|---|
+| Чердак | 199 | 65 | 144 |
+| Закрыто | 192 | 65 | 144 |
+| Открыто до крыши | 193 | 65 | 144 |
+
+- **Чердак:**
+  - A ceiling is laid where there is none (wall loop at the roof's level); its top is the room's floor material.
+  - Built with «чердак» chosen, a roof leaves the room as it was.
+  - A hatch into the attic is the existing «Проём» over the ceiling.
+- Each switch is one undo step: the ceiling change goes into the roof's plan.
+- **Checks:**
+  - unit tests in `attic.rs`, `roof.rs` and `parts.rs`;
+  - `scripts/checks/h19_attic.py`:
+    - built open by a click; Ctrl+Z / Ctrl+Y;
+    - attic, then closed, in «Править»;
+    - a hatch, after which open is refused;
+    - each state saved; reopened;
+    - draft compiles of the three;
+    - frames from inside looking up: `sbhouse/shots/h19_*_up.png`.
+- **Codex HOUSE_ATTIC:** two real findings, both fixed: closed with the gables off, and a ceiling with holes lost.
+- **Not done:**
+  - openings in the slopes;
+  - a ladder from the hatch;
+  - dormers;
+  - L and T roofs were not tried in h19. The ceiling search works on any outline, but the ceiling laid anew follows the wall loop under the roof's inner point.

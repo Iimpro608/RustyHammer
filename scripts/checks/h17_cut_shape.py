@@ -334,9 +334,13 @@ finally:
     ed.stop()
 
 
+# h_vbsp.py compiles into its own fixed folder, not under WF_HOUSE_SB
+VBSP_OUT = 'C:/rh_sandbox/sbhouse/vbsp'
+
+
 def compile_(path):
     r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'h_vbsp.py'), path], capture_output=True, text=True, errors='replace')
-    bsp = f'{W}/vbsp/' + os.path.splitext(os.path.basename(path))[0] + '.bsp'
+    bsp = f'{VBSP_OUT}/' + os.path.splitext(os.path.basename(path))[0] + '.bsp'
     return r, (lumps(bsp) if os.path.exists(bsp) else None)
 
 

@@ -1441,6 +1441,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
         return;
     }
+    let pointer = ray.map(|r| r.0).filter(|_| !over_ui);
+    let left = (buttons.just_pressed(MouseButton::Left) && !over_ui, buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left));
+    if crate::cordon::input(world, pointer, hit.map(|h| h.0), left.0, left.1, left.2, esc) {
+        return;
+    }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
@@ -2343,7 +2348,7 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
-    (lit, tview, ggrid): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>),
+    (lit, tview, ggrid, cordon_ui): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Res<crate::cordon::CordonUi>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -3084,7 +3089,7 @@ fn ui_system(
             Tab::Opt => {
                 let rev = ed.as_deref().map_or((0, 0), |e| (e.doc.epoch, e.revision));
                 let u = &mut *u;
-                optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, rev, &u.icons)
+                optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, rev, &u.icons, &cordon_ui)
             }
         }
     });
@@ -3193,6 +3198,7 @@ fn ui_system(
         }
         u.lift.follow_map(loaded.at);
         lift::overlay(&ctx, u, view_rect, settings.hints);
+        crate::cordon::overlay(&ctx, &cordon_ui, view_rect, zoom);
         keypanel::paint(&ctx, u, &mut settings, view_rect);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
@@ -3661,6 +3667,7 @@ fn ui_system(
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
         actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);
+        actions.ui_report["cordon"] = crate::cordon::json(&cordon_ui);
         // the numbers the «Свойства» card shows for the thing it is open on
         actions.ui_report["card_num"] = serde_json::json!({"id": u.num.id, "origin": u.num.origin, "angles": u.num.angles});
         actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});

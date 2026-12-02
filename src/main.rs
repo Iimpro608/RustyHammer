@@ -68,6 +68,7 @@ mod decal;
 mod render;
 mod names;
 mod opt;
+mod cordon;
 mod scene;
 mod settings;
 mod sound;
@@ -599,6 +600,7 @@ fn main() {
         ui::add(&mut app);
         limits::add(&mut app);
         opt::add(&mut app);
+        cordon::add(&mut app);
         buildjob::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);

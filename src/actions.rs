@@ -2069,7 +2069,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 .collect();
             // a named thing's copy gets a name of its own, or a button would drive both doors
             let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
-            crate::repeat::rename_copies(&mut names, &mut copies);
+            crate::repeat::rename_copies(&world.resource::<Editor>().doc, &mut names, &mut copies);
             for e in copies {
                 let nid = world.resource_mut::<Editor>().doc.alloc_id();
                 new_ids.push(nid);

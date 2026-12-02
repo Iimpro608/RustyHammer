@@ -57,6 +57,18 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The most ghost boxes drawn at once.
+const GHOSTS: usize = 1500;
+
+/// Another map is open: nothing to repeat, no ring waiting for its centre.
+pub fn forget() {
+    let mut s = state();
+    s.brushes = None;
+    s.things = None;
+    s.ring = None;
+    s.again = false;
+}
+
 fn mul(r: &M3, p: V3) -> V3 {
     [0, 1, 2].map(|i| r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2])
 }
@@ -158,9 +170,7 @@ fn thing_steps(world: &World, orig: &[u64], copies: &[u64], n: u32) -> Option<Ve
 /// A turn about the vertical through `c` (Source), as the blocks take it and as Bevy draws it.
 fn ring_step(c: [f64; 3], deg: f64) -> (Rigid, Transform) {
     let m = Rigid::rot_z(deg, c);
-    let cb = Vec3::from_array(to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32]));
-    let q = Quat::from_rotation_y((deg as f32).to_radians());
-    (m, Transform::from_translation(cb) * Transform::from_rotation(q) * Transform::from_translation(-cb))
+    (m, rigid_bevy(&m))
 }
 
 fn rigid_bevy(m: &Rigid) -> Transform {
@@ -243,7 +253,7 @@ fn things_by(world: &mut World, ids: &[u64], steps: &[Transform], label: &str) -
             }
             made.push(c);
         }
-        rename_copies(&mut names, &mut made);
+        rename_copies(&world.resource::<crate::editor::Editor>().doc, &mut names, &mut made);
         for c in made {
             let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
             last.push(nid);
@@ -401,6 +411,8 @@ fn draw(world: &mut World) {
             boxes.push(Transform::from_matrix(p.world_from_local) * local);
         }
     }
+    // a big selection shows the outline of its first pieces only: the ghosts are a hint, not the copies
+    boxes.truncate((GHOSTS / steps.len()).max(1));
     let mut g = world.resource_mut::<GizmoStorageHack>();
     g.0.clear();
     let mut k_step = Transform::IDENTITY;
@@ -501,12 +513,26 @@ pub fn card_ui(ui: &mut bevy_egui::egui::Ui, set: &crate::icons::IconSet, action
     }
 }
 
-/// Named copies get names of their own; things that shared a name keep sharing a new one, so a button that
-/// drives four lamps drives all four copies.
-pub fn rename_copies(names: &mut crate::mech::Names, ents: &mut [crate::doc::Ent]) {
+/// A copy of a thing that drives others by its own links (a door's button) gets a name of its own, and so does
+/// a thing copied together with what drives it (the door copied with its button); the copies' links then aim
+/// at each other. Things copied together that shared one name keep sharing a new one. A name several things on
+/// the map answer to, or one that only receives links from outside the copy (lamps of one switch, a set shown
+/// and hidden together), stays: the copy joins that set.
+pub fn rename_copies(doc: &crate::doc::Doc, names: &mut crate::mech::Names, ents: &mut [crate::doc::Ent]) {
+    let mut users: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (_, h) in doc.heads() {
+        if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
+            *users.entry(n.to_ascii_lowercase()).or_default() += 1;
+        }
+    }
+    let aimed: std::collections::HashSet<String> = ents.iter().flat_map(|c| crate::outputs::rows(&c.conn())).map(|r| r.target.to_ascii_lowercase()).collect();
     let mut shared: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
     for c in ents.iter_mut() {
         let Some(old) = c.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { continue };
+        let drives = !crate::outputs::rows(&c.conn()).is_empty();
+        if users.get(&old).copied().unwrap_or(0) > 1 || !(drives || aimed.contains(&old)) {
+            continue;
+        }
         if let Some((t, plain)) = shared.get(&old) {
             c.set("targetname", t.clone());
             if let Some(p) = plain {
@@ -525,5 +551,18 @@ pub fn rename_copies(names: &mut crate::mech::Names, ents: &mut [crate::doc::Ent
         names.fresh_copy(&mut h);
         c.kv = h.kv;
         shared.insert(old, (c.get("targetname").unwrap_or("").to_string(), c.get(crate::mech::NAME_KEY).map(str::to_string)));
+    }
+    let map: std::collections::HashMap<String, String> = shared.into_iter().map(|(old, (new, _))| (old, new)).collect();
+    if map.is_empty() {
+        return;
+    }
+    let (nl, sep) = (doc.line_break(), doc.output_sep());
+    for c in ents.iter_mut() {
+        let conn = c.conn();
+        let now = crate::mech::retarget(&conn, &map, nl, sep);
+        if now != conn {
+            c.set_conn(&now);
+        }
+        crate::mech::retarget_keys(&mut c.kv, &map);
     }
 }

@@ -151,6 +151,8 @@ try:
     crate = r.get('id') or (r.get('ids') or r.get('changed') or [None])[0]
     print('placed', r)
     e.call(cmd='set', ids=[crate], kv={'targetname': 'box_a'})
+    # it drives something by its own link: its copies need names of their own
+    e.call(cmd='io', op='add', ent=crate, event='OnBreak', target='nobody_here', input='Kill')
     e.call(cmd='select', ids=[crate])
     e.settle(6)
     ctrl(e, 'd')
@@ -168,13 +170,52 @@ try:
     check(sorted(names) == ['box_a', 'box_a_2', 'box_a_3', 'box_a_4', 'box_a_5'], f'each crate has a name of its own, counted on: {names}')
     print(e.shot('crates'))
 
+    # names that stay: a set two things answer to, and a name that only receives links
+    def placed(x, name):
+        r = e.call(cmd='place', model=CRATE, pos=[x, -300, ground_z(e, x, -300)])
+        i = r.get('id') or (r.get('ids') or r.get('changed') or [None])[0]
+        e.call(cmd='set', ids=[i], kv={'targetname': name})
+        return i
+
+    def name_of(i):
+        return next(x for x in e.call(cmd='list', expr=f'id={i}', limit=1)['entities']).get('targetname')
+
+    s1 = placed(-600, 'lamps_a')
+    placed(-500, 'lamps_a')
+    lone = placed(-400, 'only_target')
+    for i, name, why in ((s1, 'lamps_a', 'a name two things share'), (lone, 'only_target', 'a name with no links of its own')):
+        e.call(cmd='select', ids=[i])
+        e.settle(4)
+        had = {x['id'] for x in e.call(cmd='list', model=CRATE, limit=50)['entities']}
+        ctrl(e, 'd')
+        new = [x['id'] for x in e.call(cmd='list', model=CRATE, limit=50)['entities'] if x['id'] not in had]
+        got = name_of(new[0]) if new else None
+        check(got == name, f'Ctrl+D keeps {why}: the copy answers to {got}')
+
+    # a driver copied together with what it drives: both renamed, the copy's link aims at the copied target
+    drv = placed(-600, 'drv_a')
+    tgt = placed(-500, 'tgt_a')
+    e.call(cmd='io', op='add', ent=drv, event='OnBreak', target='tgt_a', input='Break')
+    e.call(cmd='select', ids=[drv, tgt])
+    e.settle(4)
+    had = {x['id'] for x in e.call(cmd='list', model=CRATE, limit=50)['entities']}
+    ctrl(e, 'd')
+    new = [x for x in e.call(cmd='list', model=CRATE, limit=50)['entities'] if x['id'] not in had]
+    nd = next((x for x in new if (x.get('targetname') or '').startswith('drv')), None)
+    nt = next((x for x in new if (x.get('targetname') or '').startswith('tgt')), None)
+    rows = e.call(cmd='io', op='get', ent=nd['id']).get('outputs') if nd else None
+    print('pair copy', nd and nd.get('targetname'), nt and nt.get('targetname'), rows)
+    check(nd and nt and nd['targetname'] != 'drv_a' and nt['targetname'] != 'tgt_a', 'both of the pair got names of their own')
+    targets = [r.get('target') for r in rows or []]
+    check(nt and targets == [nt['targetname']], f'the copied link aims at the copied target: {targets}')
+
     st = e.status()
     r = e.call(cmd='save')
     path = (r.get('path') if isinstance(r, dict) else None) or st.get('map') or st.get('path')
     e.call(cmd='open', path=path)
     e.wait_loaded()
     crates2 = e.call(cmd='list', model=CRATE, limit=50)['entities']
-    check(len(crates2) == 5, f'after opening again: {len(crates2)} crates')
+    check(len(crates2) == 14, f'after opening again: {len(crates2)} crates')
     r = e.try_call(cmd='brush', op='select', at=compose(1))
     check(r[0] and r[1].get('ids'), 'after opening again: the moved copy is there')
 finally:

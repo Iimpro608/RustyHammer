@@ -1095,6 +1095,11 @@ impl Doc {
     }
 
     /// Children a new brush entity is written with after its brushes and connections; see [`Doc::shell`].
+    /// What `set_extra` holds for `id`.
+    pub fn extra(&self, id: u64) -> Option<&str> {
+        self.extras.get(&id).map(String::as_str)
+    }
+
     pub fn set_extra(&mut self, id: u64, rest: String) {
         if rest.trim().is_empty() {
             self.extras.remove(&id);

@@ -838,6 +838,7 @@ enum Back {
     World(String, Option<String>),
     Solid(u64, Option<String>),
     Head(u64, crate::doc::Head),
+    Extra(u64, Option<String>),
 }
 
 pub fn undo(world: &mut World, redo: bool) -> Option<String> {
@@ -908,6 +909,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                     let o = c.owner_now(&ed.doc, &g.shells).ok_or(GONE)?;
                     if let (crate::doc::SolidOwner::New { id, .. }, Some(sh)) = (&o, g.shells.iter().find(|s| Some(s.0) == c.owner.entity())) {
                         if !ed.doc.has_slot(*id) {
+                            back.push(Back::Extra(*id, ed.doc.extra(*id).map(str::to_string)));
                             ed.doc.set_extra(*id, sh.2.clone());
                         }
                     }
@@ -943,6 +945,10 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                         Back::World(k, prev) => ed.doc.set_world_key(&k, prev),
                         Back::Solid(id, prev) => ed.doc.put_solid(id, prev),
                         Back::Head(id, prev) => ed.doc.set_head(id, &prev).map(|_| ()),
+                        Back::Extra(id, prev) => {
+                            ed.doc.set_extra(id, prev.unwrap_or_default());
+                            Ok(())
+                        }
                     };
                 }
                 false
@@ -1194,6 +1200,24 @@ mod tests {
         let ed = w.resource::<Editor>();
         assert_eq!(ed.doc.solid(10), Some(now.as_str()));
         assert_eq!(ed.doc.solid_owner(10).and_then(|o| o.entity()), Some(11));
+    }
+
+    #[test]
+    fn a_failed_undo_takes_back_the_entity_it_wrote_again() {
+        // the step brings back brush 20 in entity 9, which a save dropped, then meets brush 10 under 11
+        let d = Doc::from_text("x.vmf".into(), moved_map()).unwrap();
+        let now = d.solid(10).unwrap().to_string();
+        let back = now.replace("\"id\" \"10\"", "\"id\" \"20\"");
+        let head = crate::doc::Head { kv: vec![("id".into(), "9".into()), ("classname".into(), "func_detail".into()), ("targetname".into(), "mine".into())], conn: String::new() };
+        let shells = vec![(9, head, "\teditor\n\t{\n\t\t\"visgroupid\" \"3\"\n\t}\n".to_string())];
+        let fail = SolidChange { id: 10, before: Some(back.replace("20", "10").replace("\"id\" \"10\"", "\"id\" \"10\"\n\t\t\"x\" \"1\"")), after: Some(now), owner: SolidOwner::Entity(9) };
+        let again = SolidChange { id: 20, before: Some(back), after: None, owner: SolidOwner::Entity(9) };
+        let mut w = world_with(d, step(vec![fail, again], shells));
+        assert!(undo(&mut w, false).is_none());
+        let ed = w.resource::<Editor>();
+        assert!(ed.doc.solid(20).is_none(), "brush 20 taken back");
+        assert_eq!(ed.doc.extra(9), None, "and the editor block it set for entity 9");
+        assert!(!ed.doc.render().contains("\"targetname\" \"mine\""));
     }
 
     #[test]

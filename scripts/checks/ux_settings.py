@@ -161,7 +161,7 @@ e.check(rs.get('settings:row:ui_scale') is not None and rs.get('settings:nothing
 
 # ---------------------------------------------------------------- keys
 click('settings:section:keys')
-e.check(e.mark('settings:row:hotkeys') is not None and e.mark('settings:keys_note') is not None, '«Клавиши»: the set of keys and a line that own keys cannot be set yet')
+e.check(e.mark('settings:row:hotkeys') is not None and e.mark('settings:keys_note') is not None, '«Клавиши»: the set of keys and a line on how to give a command an own key')
 click('settings:keys_find')
 e.inp({'text': 'Ctrl+S'}, frames=6)
 rs = rects()

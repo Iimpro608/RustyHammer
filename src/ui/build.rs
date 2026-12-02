@@ -335,7 +335,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                 b.want_ladder = true;
             }
         });
-        kind_rows(ui, b);
+        kind_rows(ui, set, b);
         let editing = b.kind == Kind::Edit;
         let view = b.view_kind();
         if !editing {
@@ -459,7 +459,7 @@ fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option
 }
 
 /// The rows of the chosen kind, or of the part picked with «Править».
-fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
+fn kind_rows(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi) {
     let editing = b.kind == Kind::Edit;
     if editing {
         if let (None, Some((_, why))) = (&b.sel, b.plain.clone()) {
@@ -523,6 +523,18 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
                 }
             }
         });
+        if s.unplaced > 0 {
+            prop::note(ui, &format!("Не построено окон в крыше: {}. Они не помещаются в скат после смены уклона или размера. Верните уклон или уберите их.", s.unplaced));
+            prop::bare(ui, |ui| {
+                let r = ui.button("Убрать непоместившиеся").on_hover_text("Остальные окна останутся; Ctrl+Z вернёт");
+                theme::mark(ui.ctx(), "build:drop_holes", r.rect);
+                if r.clicked() {
+                    if let Some(x) = b.sel.as_mut() {
+                        x.drop_holes = true;
+                    }
+                }
+            });
+        }
         if s.room && s.tower {
             chips(ui, "Вид", "tower", &mut b.tower_shape, &crate::build::tower::TOWERS.iter().map(|t| t.1).collect::<Vec<_>>());
             let expert = b.expert;
@@ -553,15 +565,59 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
     let floor_tip = format!("«на этаж» — высота стены, {}", metres_short(floor));
     match view {
         Kind::Opening => {
+            use crate::build::{OP_LADDER, OP_ROOF, roofhole};
             prop::section(ui, "Проём");
-            prop::row(ui, "Что", "", |ui| {
+            prop::row(ui, "В стене", "", |ui| {
                 let cells: Vec<prop::Cell> = OPENINGS.iter().map(|p| prop::Cell::new(p.1, format!("build:op:{}", p.0))).collect();
-                if let Some(k) = prop::choice(ui, "op", &cells, Some(b.op_kind)) {
+                if let Some(k) = prop::choice(ui, "op", &cells, (b.op_kind < OP_ROOF).then_some(b.op_kind)) {
                     let p = OPENINGS[k];
                     b.op_kind = k;
                     (b.op_w, b.op_h, b.op_z0, b.op_arch) = (p.2, p.3, p.4, p.5);
                 }
             });
+            let roof_tips = ["Стеклянное окно, лежащее в скате: свет на чердак", "Открытый люк в скате: вылезти на крышу", "Домик с окном и своей двускатной крышей, врезанный в скат"];
+            let roof_icons = [Icon::RoofWindow, Icon::RoofHatch, Icon::Dormer];
+            prop::row(ui, "В крыше", "Щелчок по скату построенной крыши", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (k, (code, name)) in roofhole::KINDS.iter().enumerate() {
+                        let r = theme::chip(ui, set, Some(roof_icons[k]), name, None, b.op_kind == OP_ROOF + k).on_hover_text(roof_tips[k]);
+                        theme::mark(ui.ctx(), format!("build:op:roof_{code}"), r.rect);
+                        if r.clicked() && b.op_kind != OP_ROOF + k {
+                            b.op_kind = OP_ROOF + k;
+                            (b.op_w, b.op_h) = if *code == "hatch" { (40.0, 40.0) } else { (40.0, 48.0) };
+                        }
+                    }
+                });
+            });
+            prop::row(ui, "В потолке", "Щелчок по потолку снизу или по полу под ним", |ui| {
+                let r = theme::chip(ui, set, Some(Icon::LadderHatch), "Люк с лестницей", None, b.op_kind == OP_LADDER).on_hover_text("Дыра в потолке и лестница к ней от пола: залезть на чердак");
+                theme::mark(ui.ctx(), "build:op:ladder_hatch", r.rect);
+                if r.clicked() && b.op_kind != OP_LADDER {
+                    b.op_kind = OP_LADDER;
+                    (b.op_w, b.op_h) = (40.0, 48.0);
+                }
+            });
+            if b.op_kind == OP_ROOF + 2 {
+                prop::section(ui, "Размер");
+                chips(ui, "Какое", "dormer", &mut b.dormer, &roofhole::DORMERS.iter().map(|d| d.0).collect::<Vec<_>>());
+                prop::note(ui, &format!("Ставится на скат круче {}°. Его крыша того же уклона, что у ската; окно в передней стенке.", roofhole::DORMER_MIN_PITCH));
+                return;
+            }
+            if b.op_kind >= OP_ROOF {
+                prop::section(ui, "Размер");
+                let along = if b.op_kind == OP_LADDER { "Длина люка; лестница встаёт у его дальнего края" } else { "Длина по скату, сверху вниз" };
+                num_row(ui, expert, "Ширина", "Поперёк", "op_w", &mut b.op_w, 24.0..=256.0, &[(32.0, None), (40.0, None), (48.0, None), (64.0, None)], Unit::Len);
+                num_row(ui, expert, "Длина", along, "op_h", &mut b.op_h, 24.0..=256.0, &[(32.0, None), (40.0, None), (48.0, None), (64.0, None)], Unit::Len);
+                prop::note(
+                    ui,
+                    if b.op_kind == OP_LADDER {
+                        "Игроку нужно хотя бы 33 ед. в ширину и 48 вдоль, чтобы пролезть. Лестница сама встаёт от пола до люка; по ней лезут клавишей «Использовать»."
+                    } else {
+                        "Окно встаёт в скат ровно; если не помещается у края — сдвигается внутрь. Меняете уклон или размер дома — окно едет вместе с крышей."
+                    },
+                );
+                return;
+            }
             prop::section(ui, "Размер");
             let hatch = "Над полом или потолком — люк: «Ширина» поперёк, «Высота» вдоль";
             num_row(ui, expert, "Ширина", hatch, "op_w", &mut b.op_w, 8.0..=512.0, &[(40.0, None), (56.0, None), (64.0, None), (128.0, None)], Unit::Len);
@@ -584,6 +640,15 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
             num_row(ui, expert, "Свес", "Насколько скат выходит за стену", "over", &mut b.over, 0.0..=128.0, &[(0.0, Some("нет")), (8.0, None), (16.0, None), (32.0, None)], Unit::Len);
             prop::section(ui, "Вид");
             toggle_row(ui, "Фронтоны", "Заложить треугольники под скатами на торцах", "gables", &mut b.gables, None);
+            chips(ui, "Под крышей", "attic", &mut b.attic, &crate::build::attic::ATTICS.iter().map(|s| s.1).collect::<Vec<_>>());
+            prop::note(
+                ui,
+                match b.attic {
+                    1 => "Закрыто: внутрь никто не ходит, изнутри ничего не рисуется — карта на это не тратится.",
+                    2 => "Открыто до крыши: потолка нет, комната поднимается до скатов, фронтоны закрывают торцы.",
+                    _ => "Чердак: потолок комнаты — его пол, внутри всё нарисовано.",
+                },
+            );
             prop::note(ui, "Крыша встаёт на верх стен комнаты; две комнаты буквой Г или Т одной высоты получают одну крышу; крыша, уже стоящая на соседней комнате, разрастается на обе. R поворачивает конёк.");
             return;
         }

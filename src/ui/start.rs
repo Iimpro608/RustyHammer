@@ -579,7 +579,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     y += bh + 12.0;
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    if action_button(ui, set, r, Icon::Lessons, "Обучение", "Короткие уроки: вид, вещи, стены, блоки, земля, свет", "", false, "start:lessons").clicked() && !busy {
+    if action_button(ui, set, r, Icon::Lessons, "Обучение", "Короткие уроки по шагам на учебных картах", "", false, "start:lessons").clicked() && !busy {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
     y += bh + 12.0;

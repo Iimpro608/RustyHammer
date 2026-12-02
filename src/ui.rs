@@ -13,6 +13,7 @@ mod card;
 mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
+pub(crate) mod shapecut;
 pub(crate) mod ladder;
 mod grips;
 mod guide;
@@ -89,6 +90,7 @@ pub enum Tool {
     Vertex,
     Clip,
     Cutout,
+    ShapeCut,
     Ladder,
 }
 
@@ -117,6 +119,7 @@ impl Tool {
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
+            Tool::ShapeCut => ("Вырезать форму", "нажмите в середине формы на грани блока и тяните, или щёлкайте точки; правая кнопка — сбросить, Esc — хватит"),
             Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
         }
     }
@@ -240,6 +243,9 @@ pub struct UiState {
     pub clip_line: Option<([f64; 3], [f64; 3])>,
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
+    /// «Вырезать форму»: the outline on a block's face and what it gives.
+    pub shape: shapecut::ShapeUi,
+    pub shape_refresh: bool,
     /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
     pub ladder: ladder::LadderUi,
     pub grips: grips::Grips,
@@ -341,6 +347,8 @@ impl UiState {
             clip: None,
             clip_line: None,
             cut: Default::default(),
+            shape: Default::default(),
+            shape_refresh: false,
             ladder: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
@@ -377,6 +385,8 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, shapecut::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, shapecut::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, ladder::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
@@ -441,6 +451,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
             ToolReq::Cutout => Tool::Cutout,
+            ToolReq::ShapeCut => Tool::ShapeCut,
             ToolReq::Ladder => Tool::Ladder,
         };
     }
@@ -596,7 +607,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::Ladder) {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Ladder) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now() });
     }
     if looking {
@@ -773,6 +784,8 @@ fn hotkeys(
             } else {
                 ui.tab = Tab::Props;
             }
+        } else if ui.tool == Tool::ShapeCut && ui.shape.busy() {
+            ui.shape.reset();
         } else if ui.tool == Tool::Build {
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
@@ -867,6 +880,17 @@ fn hotkeys(
         }
         if jp(KeyCode::Backspace) {
             ui.terrain.path_pop = true;
+            return;
+        }
+    }
+    // the outline being clicked takes Enter (close it) and Backspace (take the last point back)
+    if ui.tool == Tool::ShapeCut && !ui.shape.points.is_empty() && !ctrl && !alt {
+        if jp(KeyCode::Enter) || jp(KeyCode::NumpadEnter) {
+            ui.shape.enter = true;
+            return;
+        }
+        if jp(KeyCode::Backspace) {
+            ui.shape.pop = true;
             return;
         }
     }
@@ -1637,6 +1661,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Cutout => {
             world.resource_mut::<UiState>().ghost_origin = None;
             cutout::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::ShapeCut => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            shapecut::refresh(world);
+            shapecut::viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Ladder => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -3716,6 +3745,9 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         }
         Tool::Cutout => {
             frame.show(ui, |ui| cutout::options(ui, u, actions));
+        }
+        Tool::ShapeCut => {
+            frame.show(ui, |ui| shapecut::options(ui, u, actions));
         }
         Tool::Ladder => {
             frame.show(ui, |ui| ladder::options(ui, u, actions));

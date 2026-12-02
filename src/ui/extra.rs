@@ -138,6 +138,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolShapeCut => u.tool = Tool::ShapeCut,
         Cmd::ToolLadder => u.tool = Tool::Ladder,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
             if c == Cmd::ToolScatter {

@@ -41,6 +41,8 @@ f = e.call(cmd='face', op='info') or {}
 e.check(f.get('material') and f.get('material') != m0, f'the side has the clicked material ({m0} → {f.get("material")})')
 e.shot('faces_material')
 
+# the materials window stays open over the card; the step asks to close it
+e.inp({'key': 'Escape'}, frames=6)
 L.click('face:По размеру', frames=10)
 L.done(3, 'fitted to the side')
 e.shot('faces_fit')

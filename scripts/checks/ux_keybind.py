@@ -9,10 +9,13 @@ ux_keybind.py bind   — open the settings with Ctrl+, and the «Клавиши�
 ux_keybind.py again  — the editor restarted on the settings file `bind` left (ux_run.sh with UX_KEEP_SET=1):
                        the keys are still there and work; «Вернуть все как было» brings every default back, in
                        the file too.
+ux_keybind.py proof  — «Найти команду» moved from Ctrl+K / F3 to F7 by real input: «Клавиши сейчас», the status
+                       line, the hover hint of «Ещё», the last step of the lesson «Осмотреться» (the `ui` report
+                       and the text on screen) say F7; Ctrl+K and F3 no longer open the search, F7 does.
 ux_keybind.py broken — started on a settings file whose `keys` is damaged (UX_SET=set_badkeys.json): the
                        other settings are kept and every key is the default.
 
-usage: ux_keybind.py <bind|again|broken>   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW; the settings file is
+usage: ux_keybind.py <bind|again|proof|broken>   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW; the settings file is
 WF_SETTINGS or settings_run.json beside the shots folder, as ux_run.sh lays the sandbox out)
 """
 import json, os, sys, time
@@ -222,6 +225,75 @@ elif PHASE == 'again':
     rows = [r[0] for r in (e.ui().get('keys_now') or {}).get('rows') or []]
     vals = list((e.ui().get('key_caps') or {}).values())
     e.check('Ctrl+D' in rows and 'Ctrl+D' in vals and 'Ctrl+J' not in vals, f'the panel and the caps say Ctrl+D again ({rows})')
+
+elif PHASE == 'proof':
+    # «Найти команду» on F7 instead of Ctrl+K / F3: every place that names the key says F7 at once
+    e.call(cmd='settings', set={'simple': False, 'keys_panel': True, 'hints': True})
+    old = keys('view.palette') or ''
+    e.check('Ctrl+K' in old, f'«Найти команду» starts on Ctrl+K ({old})')
+    open_keys()
+    find('найти команду')
+    e.check(click('keybind:key:view.palette'), 'the key of «Найти команду» is on the page')
+    until(lambda: bind().get('wait') == 'view.palette', 2)
+    e.inp({'key': 'F7'}, frames=6)
+    e.check(until(lambda: keys('view.palette') == 'F7', 2) and not bind().get('ask'), f'F7 is free: «Найти команду» takes it ({keys("view.palette")})')
+    click('settings:section:keys')
+    e.inp({'key': 'Escape'}, frames=6)
+    until(lambda: e.mark('win:settings') is None, 3)
+    e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
+    e.call(cmd='select', ids=[], clear=True)
+    e.inp({'move': centre(vr)}, frames=6)
+    e.settle(8)
+
+    def lines():
+        return (e.ui().get('texts') or {}).get('lines') or []
+
+    rows = [r[0] for r in (e.ui().get('keys_now') or {}).get('rows') or []]
+    e.check('F7' in rows and 'Ctrl+K' not in ' '.join(rows), f'«Клавиши сейчас» lists F7 ({rows})')
+    hint = e.ui().get('hint') or ''
+    e.check('F7 — найти команду' in hint and 'Ctrl+K' not in hint, f'the status line names F7 ({hint})')
+    # the hover hint of «Ещё» (the simple strip) names the key of the search
+    e.call(cmd='settings', set={'simple': True})
+    e.settle(10)
+    more = until(lambda: e.mark('tool:Ещё'), 3)
+    if e.check(more is not None, 'the «Ещё» tile is on the simple strip'):
+        e.inp({'move': centre(more)}, {'wait': 30}, frames=6)
+        time.sleep(1.0)
+        e.settle(6)
+        tip = [t for t in lines() if 'найти любую команду' in t]
+        e.check(tip and 'F7' in tip[0] and 'Ctrl+K' not in tip[0], f'its hover hint says F7 ({tip})')
+        e.shot('proof_tip')
+        e.inp({'move': centre(vr)}, frames=6)
+    e.call(cmd='settings', set={'simple': False})
+    e.settle(10)
+    # the old key does nothing, the new one opens the search
+    e.inp({'move': centre(vr)}, frames=4)
+    chord('Control', key='K')
+    e.check(e.ui().get('palette') is None, f'Ctrl+K no longer opens the search ({e.ui().get("palette")!r})')
+    e.inp({'key': 'F3'}, frames=6)
+    e.check(e.ui().get('palette') is None, 'nor does F3')
+    e.inp({'key': 'F7'}, frames=6)
+    e.check(until(lambda: e.ui().get('palette') is not None, 2), 'F7 opens it')
+    e.shot('proof_palette')
+    e.inp({'key': 'Escape'}, frames=6)
+    # a lesson step: «Осмотреться» names the key of the search in its last step
+    e.check(click('top:lessons'), 'the top bar has «Обучение»')
+    if e.check(until(lambda: e.mark('lesson:pick:look'), 10) is not None, 'the lesson list is open'):
+        click('lesson:pick:look')
+        lesson = lambda: e.ui().get('lesson') or {}
+        e.check(until(lambda: lesson().get('id') == 'look', 120), f'the lesson «Осмотреться» runs ({lesson()})')
+        e.settle(20)
+        for _ in range(8):
+            if lesson().get('step') == lesson().get('of', 99) - 1:
+                break
+            n = lesson().get('step')
+            click('lesson:skip')
+            until(lambda: lesson().get('step') != n, 10)
+        say = lesson().get('say') or ''
+        e.check('F7' in say and 'Ctrl+K' not in say, f'the lesson step names F7 ({say})')
+        card = [t for t in lines() if 'найдёт любую команду' in t]
+        e.check(card and 'F7' in card[0], f'and the card on screen says so ({card})')
+        e.shot('proof_lesson')
 
 elif PHASE == 'broken':
     s = saved()

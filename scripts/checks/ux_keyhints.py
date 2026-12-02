@@ -373,22 +373,32 @@ if not ONLY_LOOK:
     same_as_click('bar:sel.ground', 'End', lifted, ['t_z'])
     same_as_click('card:На землю', 'End', lifted, ['t_z'])
     # the menu by the right button shows the same keys
-    # aimed a little up the model from its foot; a miss (the foot hidden by a bar or by the ground) is tried higher
+    # the model stands where the map's own blocks may cover it and the gizmo sits on its foot: it is lifted
+    # until the line from the camera meets it first, and the press goes to its middle
     mk = {}
-    for up in (8, 24, 40):
+    for lift, up in ((80, 12), (160, 12), (160, 20), (240, 12), (320, 12)):
         selected()
-        pm = e.call(cmd='house', op='screen', pts=[list(e.ent(M)['origin'])])['px'][0]
-        e.inp({'move': [pm[0], pm[1] - up]}, {'wait': 3}, frames=2)
-        if e.ui().get('over_ui'):
-            continue
-        e.rclick([pm[0], pm[1] - up])
-        mk = e.ui().get('menu_keys') or {}
+        z0 = e.ent(M)['origin'][2]
+        e.call(cmd='move', ids=[M], delta=[0, 0, lift])
+        e.settle(3)
+        o = e.ent(M)['origin']
+        aim = [o[0], o[1], o[2] + up]
+        cp = (e.call(cmd='status').get('camera') or {}).get('pos') or CAM['pos']
+        hit = e.call(cmd='raycast', **{'from': cp}, dir=[aim[i] - cp[i] for i in range(3)]) or {}
+        if ((hit.get('entity') or {}).get('id')) == M:
+            at = e.call(cmd='house', op='screen', pts=[aim])['px'][0]
+            e.inp({'move': at}, {'wait': 3}, frames=2)
+            if not e.ui().get('over_ui'):
+                e.rclick(at)
+                mk = e.ui().get('menu_keys') or {}
+                if 'ctx:Удалить' in mk:
+                    frame('menu')
+            e.key('Escape', frames=4)
+        e.call(cmd='move', ids=[M], delta=[0, 0, z0 - e.ent(M)['origin'][2]])
+        e.settle(3)
         if 'ctx:Удалить' in mk:
             break
-        e.key('Escape', frames=4)
     e.check(mk.get('ctx:Удалить') == 'Del' and mk.get('ctx:Копия рядом') == 'Ctrl+D', f'the menu over the selection shows the same keys ({mk})')
-    frame('menu')
-    e.key('Escape', frames=4)
 T = None
 base()
 

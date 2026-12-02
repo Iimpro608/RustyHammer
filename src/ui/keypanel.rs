@@ -34,7 +34,7 @@ const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке
 const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или {mouse:right}", "вернуть как было")];
 const BLOCK: &[(&str, &str)] = &[("{mouse:drag} по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
 const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить кнопку", "поставить блок")];
-const BLOCK_POINTS: &[(&str, &str)] = &[("{mouse:left} по земле", "угол контура"), ("первый угол или Enter", "поставить блок"), ("первый угол + Alt", "зажать и вести вверх-вниз: высота"), ("Backspace", "убрать последний угол"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "начать заново")];
+const BLOCK_POINTS: &[(&str, &str)] = &[("{mouse:left} по земле или стене", "угол контура"), ("первый угол или Enter", "поставить блок"), ("первый угол + Alt", "зажать и вести вверх-вниз: высота"), ("Backspace", "убрать последний угол"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "начать заново")];
 const OUTLINE_EDIT: &[(&str, &str)] = &[("{mouse:drag} за угол", "передвинуть угол"), ("{mouse:drag} за сторону", "появится новый угол"), ("Backspace или Delete", "убрать угол под мышью"), ("Ctrl", "без сетки"), ("Esc", "готово")];
 const PLACE: &[(&str, &str)] = &[("{mouse:left}", "поставить на землю"), ("{mouse:wheel} или Z / X", "повернуть"), ("Esc", "хватит")];
 const LIGHT: &[(&str, &str)] = &[("{mouse:left}", "поставить свет"), ("Esc", "хватит")];
@@ -213,10 +213,20 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if t.rows.is_empty() {
         return;
     }
+    let id = egui::Id::new("keys_now");
     // a lesson card takes the same corner: the panel stands on top of it (its rect is a frame old)
     let card = u.extra.rects.iter().rev().find(|(n, _, _)| n == "lesson:card" || n == "lesson:end").map(|(_, r, _)| *r).filter(|r| r.intersects(view));
-    let foot = card.map_or(view.bottom() - 10.0, |c| c.top() - 8.0);
-    let r = egui::Area::new(egui::Id::new("keys_now")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, foot)).constrain_to(view).show(ctx, |ui| {
+    let mut bottom = card.map_or(view.bottom() - 10.0, |c| c.top() - 8.0);
+    // «С чего начать» sits centred at the bottom; when it reaches this corner the panel stands on top of it
+    let starter = egui::Id::new("starter_tiles");
+    let (shown, tiles, mine) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, starter)), m.area_rect(starter), m.area_rect(id)));
+    if let (true, Some(tiles)) = (shown, tiles) {
+        let w = mine.map_or(316.0, |r| r.width());
+        if tiles.left() < view.left() + 10.0 + w {
+            bottom = bottom.min(tiles.top() - 8.0);
+        }
+    }
+    let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);
             ui.spacing_mut().item_spacing.y = 1.0;

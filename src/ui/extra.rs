@@ -816,6 +816,49 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
 
 // ------------------------------------------------------------------------------------------ bar beside the selection
 
+/// Where a bar over the selection goes: above the selection's whole box on screen and its handles, under
+/// them when there is no room above, beside them when there is none below either; never over the box.
+/// `lo`, `hi`: the selection's box in the view's space. None when the box is off the view or behind the eye.
+#[allow(clippy::too_many_arguments)]
+fn bar_place(ctx: &egui::Context, id: &str, u: &UiState, cam: &Camera, gt: &GlobalTransform, lo: Vec3, hi: Vec3, view: Rect) -> Option<(egui::Pos2, egui::Align2)> {
+    let z = u.zoom;
+    let mut sb: Option<Rect> = None;
+    for k in 0..8 {
+        let p = Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
+        if (gt.translation() - p).dot(gt.forward().as_vec3()) > 0.0 {
+            continue;
+        }
+        let Ok(sp) = cam.world_to_viewport(gt, p) else { continue };
+        let q = egui::pos2(sp.x / z, sp.y / z);
+        sb = Some(sb.map_or(Rect::from_min_max(q, q), |r| r.union(Rect::from_min_max(q, q))));
+    }
+    let mut b = sb?;
+    if !view.shrink(20.0).contains(b.center()) {
+        return None;
+    }
+    if let Some(h) = u.hd.screen_box(z) {
+        b = b.union(h);
+    }
+    let size = ctx.memory(|m| m.area_rect(egui::Id::new(id))).map_or(egui::vec2(420.0, 32.0), |r| r.size());
+    let gap = 6.0;
+    let x = b.center().x.clamp(view.left() + size.x / 2.0 + 4.0, (view.right() - size.x / 2.0 - 4.0).max(view.left() + size.x / 2.0 + 4.0));
+    if b.min.y - gap - size.y >= view.top() + 4.0 {
+        return Some((egui::pos2(x, b.min.y - gap), egui::Align2::CENTER_BOTTOM));
+    }
+    if b.max.y + gap + size.y <= view.bottom() - 4.0 {
+        return Some((egui::pos2(x, b.max.y + gap), egui::Align2::CENTER_TOP));
+    }
+    let y = b.center().y.clamp(view.top() + size.y / 2.0 + 4.0, view.bottom() - size.y / 2.0 - 4.0);
+    if b.max.x + gap + size.x <= view.right() - 4.0 {
+        return Some((egui::pos2(b.max.x + gap, y), egui::Align2::LEFT_CENTER));
+    }
+    if b.min.x - gap - size.x >= view.left() + 4.0 {
+        return Some((egui::pos2(b.min.x - gap, y), egui::Align2::RIGHT_CENTER));
+    }
+    // the selection fills the view: the bar at its top edge, over the box but clear of the handles' middle
+    Some((egui::pos2(x, view.top() + 4.0), egui::Align2::CENTER_TOP))
+}
+
 pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera, gt: &GlobalTransform, view_rect: Rect) {
     if !cx.settings.float_bar || cx.sel.ids.is_empty() || u.drag.is_some() || u.extra.ctx.is_some() || !matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) {
         return;
@@ -831,32 +874,12 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
     if lo.x > hi.x {
         return;
     }
-    let top = Vec3::new((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5);
-    let Ok(sp) = cam.world_to_viewport(gt, top) else { return };
-    if (gt.translation() - top).dot(gt.forward().as_vec3()) > 0.0 {
-        return;
-    }
-    let z = u.zoom;
-    let mut anchor = egui::pos2(sp.x / z, sp.y / z - 14.0);
-    if !view_rect.shrink(20.0).contains(anchor) {
-        return;
-    }
-    // above the handles, or under them when there is no room above
-    let mut pivot = egui::Align2::CENTER_BOTTOM;
-    if let Some(b) = u.hd.screen_box(z) {
-        if anchor.y > b.min.y - 6.0 {
-            anchor = egui::pos2(b.center().x, b.min.y - 6.0);
-            if anchor.y < view_rect.min.y + 44.0 {
-                anchor = egui::pos2(b.center().x, b.max.y + 6.0);
-                pivot = egui::Align2::CENTER_TOP;
-            }
-        }
-    }
+    let Some((anchor, pivot)) = bar_place(ctx, "float_bar", u, cam, gt, lo, hi, view_rect) else { return };
     let sgl = single(cx);
     let mut out = Vec::new();
     let mut push: Vec<Action> = Vec::new();
     let set_ref = &*cx.settings;
-    egui::Area::new(egui::Id::new("float_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
+    let bar = egui::Area::new(egui::Id::new("float_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
@@ -906,6 +929,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
             });
         });
     });
+    theme::mark(ctx, "bar:area", bar.response.rect);
     if let Some((id, c)) = u.extra.light_edit.take() {
         set_light_color(cx.actions, cx.ed, id, c);
     }
@@ -951,32 +975,10 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
     if !cx.settings.float_bar || !cx.sel.ids.is_empty() || u.drag.is_some() || u.extra.ctx.is_some() || !matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) {
         return;
     }
-    let top = Vec3::from_array(scene::to_bevy([(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, v.hi[2]]));
-    if (gt.translation() - top).dot(gt.forward().as_vec3()) > 0.0 {
-        return;
-    }
-    let Ok(sp) = cam.world_to_viewport(gt, top) else { return };
-    let z = u.zoom;
-    let mut anchor = egui::pos2(sp.x / z, sp.y / z - 14.0);
-    if !view_rect.shrink(20.0).contains(anchor) {
-        return;
-    }
-    // clear of the handles: above them, or under them when there is no room above
-    let mut pivot = egui::Align2::CENTER_BOTTOM;
-    if let Some(b) = u.hd.screen_box(z) {
-        if anchor.y > b.min.y - 6.0 {
-            anchor = egui::pos2(b.center().x, b.min.y - 6.0);
-        }
-        if anchor.y < view_rect.min.y + 44.0 {
-            anchor = egui::pos2(b.center().x, b.max.y + 6.0);
-            pivot = egui::Align2::CENTER_TOP;
-        }
-    } else if anchor.y < view_rect.min.y + 44.0 {
-        anchor.y += 28.0;
-        pivot = egui::Align2::CENTER_TOP;
-    }
+    let (a, b) = (Vec3::from_array(scene::to_bevy(v.lo)), Vec3::from_array(scene::to_bevy(v.hi)));
+    let Some((anchor, pivot)) = bar_place(ctx, "brush_bar", u, cam, gt, a.min(b), a.max(b), view_rect) else { return };
     let mut out = Vec::new();
-    egui::Area::new(egui::Id::new("brush_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
+    let bar = egui::Area::new(egui::Id::new("brush_bar")).order(egui::Order::Middle).pivot(pivot).fixed_pos(anchor).constrain_to(view_rect).show(ctx, |ui| {
         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 230)).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1015,6 +1017,7 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
             });
         });
     });
+    theme::mark(ctx, "bar:area", bar.response.rect);
     u.extra.cmds.extend(out);
 }
 

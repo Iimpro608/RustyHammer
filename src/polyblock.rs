@@ -103,14 +103,82 @@ pub fn pieces(pts: &[V2]) -> Result<Vec<Vec<V2>>, &'static str> {
     Ok(out)
 }
 
+fn dot3(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit(a: V3) -> V3 {
+    let l = dot3(a, a).sqrt().max(1e-12);
+    [a[0] / l, a[1] / l, a[2] / l].map(clean_axis)
+}
+
+/// A component within float noise of 0 or ±1 is that number: an axis-aligned wall keeps whole corners.
+fn clean_axis(x: f64) -> f64 {
+    if x.abs() < 1e-9 {
+        0.0
+    } else if (x.abs() - 1.0).abs() < 1e-9 {
+        x.signum()
+    } else {
+        x
+    }
+}
+
+/// The plane an outline is drawn in: a corner (x, y) at `z` off the plane stands at `o + u x + v y + n z`.
+/// The ground has u, v, n along the world axes; on a wall n is the wall's outward normal, u runs level along
+/// the wall and v up it, so the grid in the plane is the world grid on an upright wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub o: V3,
+    pub u: V3,
+    pub v: V3,
+    pub n: V3,
+}
+
+impl Frame {
+    pub const FLOOR: Frame = Frame { o: [0.0; 3], u: [1.0, 0.0, 0.0], v: [0.0, 1.0, 0.0], n: [0.0, 0.0, 1.0] };
+
+    /// The frame of a face with outward normal `n` at distance `d` from the origin.
+    pub fn on_face(n: V3, d: f64) -> Frame {
+        let n = unit(n);
+        let level = cross3([0.0, 0.0, 1.0], n);
+        let u = if dot3(level, level) < 1e-12 { [1.0, 0.0, 0.0] } else { unit(level) };
+        let v = unit(cross3(n, u));
+        Frame { o: [n[0] * d, n[1] * d, n[2] * d].map(tidy), u, v, n }
+    }
+
+    pub fn at(&self, p: V2, z: f64) -> V3 {
+        [0, 1, 2].map(|k| self.o[k] + self.u[k] * p[0] + self.v[k] * p[1] + self.n[k] * z)
+    }
+
+    /// `p` in the frame: along u, along v, off the plane.
+    pub fn local(&self, p: V3) -> V3 {
+        let q = [p[0] - self.o[0], p[1] - self.o[1], p[2] - self.o[2]];
+        [dot3(q, self.u), dot3(q, self.v), dot3(q, self.n)]
+    }
+
+    pub(crate) fn moved(&self, m: &crate::brushedit::Rigid) -> Frame {
+        let d = |a: V3| m.dir(a).map(clean_axis);
+        Frame { o: m.point(self.o).map(tidy), u: d(self.u), v: d(self.v), n: d(self.n) }
+    }
+}
+
 /// The solids of a block of this outline from `z` up `height`, every side in `material`.
-pub fn solids(pts: &[V2], z: f64, height: f64, material: &str, mut fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
-    if height < 1.0 {
-        return Err("Высота меньше единицы".into());
+pub fn solids(pts: &[V2], z: f64, height: f64, material: &str, fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
+    solids_in(&Frame::FLOOR, pts, z, z + height, material, fresh)
+}
+
+/// The solids of the outline `pts` drawn in `frame`, from `z0` to `z1` off its plane.
+pub fn solids_in(frame: &Frame, pts: &[V2], z0: f64, z1: f64, material: &str, mut fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
+    if z1 - z0 < 1.0 {
+        return Err(if *frame == Frame::FLOOR { "Высота меньше единицы" } else { "Толщина меньше единицы" }.into());
     }
     let mut out = Vec::new();
     for piece in pieces(pts)? {
-        let corners: Vec<V3> = piece.iter().flat_map(|q| [[q[0], q[1], z], [q[0], q[1], z + height]]).collect();
+        let corners: Vec<V3> = piece.iter().flat_map(|q| [frame.at(*q, z0), frame.at(*q, z1)]).collect();
         let t = crate::reshape::solid_from_points(&corners, material, &mut fresh).ok_or("Кусок контура слишком узкий — раздвиньте углы")?;
         out.push(t);
     }
@@ -119,20 +187,25 @@ pub fn solids(pts: &[V2], z: f64, height: f64, material: &str, mut fresh: impl F
 
 /// The edges of the block the outline gives, for the ghost: bottom and top rings and the uprights.
 pub fn ghost(pts: &[V2], z: f64, height: f64) -> Vec<(V3, V3)> {
+    ghost_in(&Frame::FLOOR, pts, z, z + height)
+}
+
+pub fn ghost_in(frame: &Frame, pts: &[V2], z0: f64, z1: f64) -> Vec<(V3, V3)> {
     let mut out = Vec::new();
     let n = pts.len();
     for i in 0..n {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
-        for h in [z, z + height] {
-            out.push(([a[0], a[1], h], [b[0], b[1], h]));
+        for h in [z0, z1] {
+            out.push((frame.at(a, h), frame.at(b, h)));
         }
-        out.push(([a[0], a[1], z], [a[0], a[1], z + height]));
+        out.push((frame.at(a, z0), frame.at(a, z1)));
     }
     out
 }
 
 /// The brush entity of an outline block keeps its outline in this keyvalue, as a built part keeps its recipe
-/// in `rh_part`: `outline1 p=x,y;x,y;... z=bottom,top`. A block that was cut or reshaped by hand has
+/// in `rh_part`: `outline1 p=x,y;x,y;... z=bottom,top`, drawn on a wall or tilted with its plane after
+/// `f=o;u;v;n` (see [`Frame`]; none means the ground's). A block that was cut or reshaped by hand has
 /// [`PLAIN`] there: it is an ordinary group of blocks now, whose corners are no longer edited.
 pub const KEY: &str = "rh_outline";
 pub const PLAIN: &str = "plain";
@@ -155,6 +228,19 @@ pub struct Recipe {
     pub pts: Vec<V2>,
     pub z0: f64,
     pub z1: f64,
+    /// None: on the ground, the corners in world x, y and the levels in world z.
+    pub frame: Option<Frame>,
+}
+
+impl Recipe {
+    pub fn frame(&self) -> Frame {
+        self.frame.unwrap_or(Frame::FLOOR)
+    }
+
+    /// The pieces of the block, every side in `material`.
+    pub fn solids(&self, material: &str, fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
+        solids_in(&self.frame(), &self.pts, self.z0, self.z1, material, fresh)
+    }
 }
 
 fn num(v: f64) -> String {
@@ -169,7 +255,12 @@ fn tidy(v: f64) -> f64 {
 
 pub fn format(r: &Recipe) -> String {
     let p: Vec<String> = r.pts.iter().map(|q| format!("{},{}", num(q[0]), num(q[1]))).collect();
-    format!("outline1 p={} z={},{}", p.join(";"), num(r.z0), num(r.z1))
+    let mut s = format!("outline1 p={} z={},{}", p.join(";"), num(r.z0), num(r.z1));
+    if let Some(f) = &r.frame {
+        let v = |a: V3| a.map(|x| crate::brushedit::fmt(x, 9)).join(",");
+        s += &format!(" f={};{};{};{}", v(f.o), v(f.u), v(f.v), v(f.n));
+    }
+    s
 }
 
 pub fn parse(s: &str) -> Option<Recipe> {
@@ -177,18 +268,25 @@ pub fn parse(s: &str) -> Option<Recipe> {
     if it.next()? != "outline1" {
         return None;
     }
-    let (mut pts, mut z) = (None, None);
+    let (mut pts, mut z, mut frame) = (None, None, None);
     for tok in it {
         let (k, v) = tok.split_once('=')?;
         let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok()).collect::<Option<Vec<f64>>>();
         match k {
             "p" => pts = v.split(';').map(|q| nums(q).filter(|n| n.len() == 2).map(|n| [n[0], n[1]])).collect::<Option<Vec<V2>>>(),
             "z" => z = nums(v).filter(|n| n.len() == 2),
+            "f" => {
+                let a: Vec<V3> = v.split(';').map(|q| nums(q).filter(|n| n.len() == 3).map(|n| [n[0], n[1], n[2]])).collect::<Option<Vec<V3>>>()?;
+                if a.len() != 4 {
+                    return None;
+                }
+                frame = Some(Frame { o: a[0], u: a[1], v: a[2], n: a[3] });
+            }
             _ => {}
         }
     }
     let (pts, z) = (pts?, z?);
-    (pts.len() >= 3 && z[1] > z[0]).then(|| Recipe { pts, z0: z[0], z1: z[1] })
+    (pts.len() >= 3 && z[1] > z[0]).then(|| Recipe { pts, z0: z[0], z1: z[1], frame })
 }
 
 /// The recipe in a brush entity's keyvalues, if it still has one.
@@ -211,7 +309,9 @@ pub fn fits(r: &Recipe, texts: &[&str]) -> bool {
         return false;
     }
     let on_rim = |c: V2| (0..p.len()).any(|i| dist_to_seg(c, p[i], p[(i + 1) % p.len()]) < FIT);
+    let f = r.frame();
     texts.iter().flat_map(|t| crate::reshape::corners(t)).all(|c| {
+        let c = f.local(c);
         ((c[2] - r.z0).abs() < FIT || (c[2] - r.z1).abs() < FIT) && (on_rim([c[0], c[1]]) || inside(&p, [c[0], c[1]]))
     })
 }
@@ -227,29 +327,29 @@ fn inside(poly: &[V2], p: V2) -> bool {
     inside
 }
 
-/// The recipe after the block moved rigidly by `m`. Upside down (z flipped) is still a prism on the two
-/// levels; a tilt leaves no outline on a level: then None.
+/// The recipe after the block moved rigidly by `m`. On the ground a level turn or an upside-down flip keeps
+/// the corners in world x, y; any other motion carries the plane along.
 pub fn moved(r: &Recipe, m: &crate::brushedit::Rigid) -> Option<Recipe> {
     let q = &m.r;
     let tilt = q[0][2].abs() + q[1][2].abs() + q[2][0].abs() + q[2][1].abs() + (q[2][2].abs() - 1.0).abs();
-    if tilt > 1e-6 {
-        return None;
+    if r.frame.is_some() || tilt > 1e-6 {
+        return Some(Recipe { frame: Some(r.frame().moved(m)), ..r.clone() });
     }
     let pts = r.pts.iter().map(|p| {
         let w = m.point([p[0], p[1], 0.0]);
         [tidy(w[0]), tidy(w[1])]
     }).collect();
     let (a, b) = (tidy(q[2][2] * r.z0 + m.t[2]), tidy(q[2][2] * r.z1 + m.t[2]));
-    Some(Recipe { pts, z0: a.min(b), z1: a.max(b) })
+    Some(Recipe { pts, z0: a.min(b), z1: a.max(b), frame: None })
 }
 
-/// A brush entity's keys after all its blocks moved by `m`: the outline goes along; a tilt makes it plain.
+/// A brush entity's keys after all its blocks moved by `m`: the outline goes along.
 pub fn carry(h: &mut crate::doc::Head, m: &crate::brushedit::Rigid) {
     let Some(r) = h.get(KEY).and_then(parse) else { return };
     h.set(KEY, moved(&r, m).map_or_else(|| PLAIN.to_string(), |n| format(&n)));
 }
 
-fn side_plane(kv: &[(String, String)]) -> Option<(V3, f64)> {
+pub fn side_plane(kv: &[(String, String)]) -> Option<(V3, f64)> {
     let p = crate::brushedit::plane_points(&kv.iter().find(|(k, _)| k == "plane")?.1);
     if p.len() < 3 {
         return None;
@@ -273,9 +373,14 @@ const LOOK: [&str; 6] = ["material", "uaxis", "vaxis", "rotation", "lightmapscal
 /// pushed out) takes those of the old side facing the same way that was nearest. A side facing a new way
 /// keeps the material it was made with.
 pub fn repaint(new: &str, old: &[&str]) -> String {
-    let olds: Vec<((V3, f64), Vec<(String, String)>)> = old.iter().flat_map(|t| crate::brushedit::side_kvs(t)).filter_map(|kv| side_plane(&kv).map(|p| (p, kv))).collect();
+    // a hidden joint (nodraw) neither gives its look to a side that shows nor takes one
+    let tool = |kv: &[(String, String)]| kv.iter().any(|(k, m)| k == "material" && m.to_ascii_uppercase().starts_with("TOOLS/"));
+    let olds: Vec<((V3, f64), Vec<(String, String)>)> = old.iter().flat_map(|t| crate::brushedit::side_kvs(t)).filter(|kv| !tool(kv)).filter_map(|kv| side_plane(&kv).map(|p| (p, kv))).collect();
     let mut out = new.to_string();
     for (i, kv) in crate::brushedit::side_kvs(new).iter().enumerate() {
+        if tool(kv) {
+            continue;
+        }
         let Some((n, d)) = side_plane(kv) else { continue };
         let same_way = olds.iter().filter(|((m, _), _)| n[0] * m[0] + n[1] * m[1] + n[2] * m[2] > 0.9999);
         let Some((_, like)) = same_way.min_by(|a, b| (a.0.1 - d).abs().total_cmp(&(b.0.1 - d).abs())) else { continue };
@@ -387,7 +492,7 @@ mod tests {
     #[test]
     fn the_recipe_follows_the_block() {
         let l = vec![[0.0, 0.0], [256.0, 0.0], [256.0, 128.0], [128.0, 128.0], [128.0, 256.0], [0.0, 256.0]];
-        let r = Recipe { pts: l.clone(), z0: 16.0, z1: 144.0 };
+        let r = Recipe { pts: l.clone(), z0: 16.0, z1: 144.0, frame: None };
         assert_eq!(parse(&format(&r)), Some(r.clone()));
         assert_eq!(parse(PLAIN), None);
         let s = solids(&l, 16.0, 128.0, "X", ids()).unwrap();
@@ -405,7 +510,10 @@ mod tests {
         assert_eq!((up.pts[0], up.z0, up.z1), ([8.0, 0.0], 48.0, 176.0));
         let mut tilt = crate::brushedit::Rigid::translate([0.0; 3]);
         tilt.r = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
-        assert!(moved(&r, &tilt).is_none());
+        let rt = moved(&r, &tilt).unwrap();
+        let tilted: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &tilt)).collect();
+        assert!(rt.frame.is_some() && fits(&rt, &tilted.iter().map(String::as_str).collect::<Vec<_>>()), "{rt:?}");
+        assert_eq!(parse(&format(&rt)), Some(rt.clone()));
         // upside down about z = 100: the same outline between 56 and 184
         let mut flip = crate::brushedit::Rigid::translate([0.0, 0.0, 200.0]);
         flip.r = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
@@ -414,6 +522,57 @@ mod tests {
         let rf = moved(&r, &flip).unwrap();
         assert_eq!((rf.pts.clone(), rf.z0, rf.z1), (l.clone(), 56.0, 184.0));
         assert!(fits(&rf, &fl), "{rf:?}");
+    }
+
+    /// Turned 30 degrees, the outline and its height still rebuild the very block, on the ground and on a wall.
+    #[test]
+    fn a_turn_by_any_angle_keeps_the_outline() {
+        let l = vec![[0.0, 0.0], [256.0, 0.0], [256.0, 128.0], [128.0, 128.0], [128.0, 256.0], [0.0, 256.0]];
+        let m = crate::brushedit::Rigid::rot_z(30.0, [64.0, 32.0, 0.0]);
+        for frame in [None, Some(Frame::on_face([0.0, -1.0, 0.0], 256.0))] {
+            let r = Recipe { pts: l.clone(), z0: 0.0, z1: 64.0, frame };
+            let s = r.solids("X", ids()).unwrap();
+            let turned: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &m)).collect();
+            let rm = moved(&r, &m).unwrap();
+            assert!(fits(&rm, &turned.iter().map(String::as_str).collect::<Vec<_>>()), "{rm:?}");
+            assert_eq!(parse(&format(&rm)).map(|x| x.pts.len()), Some(l.len()));
+            let thick = Recipe { z1: 96.0, ..rm.clone() };
+            let st = thick.solids("X", ids()).unwrap();
+            assert!(st.iter().all(|t| crate::freecut::fault(t).is_none()));
+            let want: f64 = s.iter().map(|t| crate::reshape::volume(t).unwrap()).sum::<f64>() * 1.5;
+            let got: f64 = st.iter().map(|t| crate::reshape::volume(t).unwrap()).sum();
+            assert!((got - want).abs() < want * 1e-4, "{got} {want}");
+        }
+    }
+
+    /// An outline on a wall: the corners in the wall's plane, the block grows out along the wall's normal;
+    /// on an upright wall every corner is whole, on a slope the block still fits its recipe after the file.
+    #[test]
+    fn an_outline_on_a_wall() {
+        let f = Frame::on_face([0.0, -1.0, 0.0], 256.0);
+        assert_eq!((f.o, f.u, f.v, f.n), ([0.0, -256.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]));
+        let sign = vec![[0.0, 64.0], [128.0, 64.0], [128.0, 96.0], [96.0, 128.0], [32.0, 128.0], [0.0, 96.0]];
+        let r = Recipe { pts: sign.clone(), z0: 0.0, z1: 8.0, frame: Some(f) };
+        assert_eq!(parse(&format(&r)), Some(r.clone()));
+        let s = r.solids("X", ids()).unwrap();
+        let texts: Vec<&str> = s.iter().map(String::as_str).collect();
+        assert!(fits(&r, &texts));
+        let cs: Vec<V3> = s.iter().flat_map(|t| crate::reshape::corners(t)).collect();
+        assert!(cs.iter().all(|c| c.iter().all(|x| (x - x.round()).abs() < 1e-6) && (c[1] == -256.0 || c[1] == -264.0)), "{cs:?}");
+        let vol: f64 = texts.iter().map(|t| crate::reshape::volume(t).unwrap()).sum();
+        assert!((vol - area(&clean(&sign).unwrap()) * 8.0).abs() < 1.0);
+        // a roof slope at 30°: the pieces stand on the slope, closed and convex, and keep fitting when read back
+        let a = 30f64.to_radians();
+        let slope = Frame::on_face([0.0, -a.sin(), a.cos()], 40.0);
+        let r = Recipe { pts: vec![[0.0, 0.0], [96.0, 0.0], [96.0, 64.0], [48.0, 96.0], [0.0, 64.0]], z0: 0.0, z1: 16.0, frame: Some(slope) };
+        let s = r.solids("X", ids()).unwrap();
+        assert!(s.iter().all(|t| crate::freecut::fault(t).is_none()));
+        let back = parse(&format(&r)).unwrap();
+        assert!(fits(&back, &s.iter().map(String::as_str).collect::<Vec<_>>()));
+        // carried by a turn the wall's plane goes along
+        let m = crate::brushedit::Rigid::rot_z(90.0, [0.0, 0.0, 0.0]);
+        let turned: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &m)).collect();
+        assert!(fits(&moved(&r, &m).unwrap(), &turned.iter().map(String::as_str).collect::<Vec<_>>()));
     }
 
     /// A rebuilt block keeps the look of its old sides: the same plane takes the old side's material and

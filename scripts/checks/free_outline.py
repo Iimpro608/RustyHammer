@@ -15,6 +15,12 @@ corner counted, the block changed), not on a count of frames.
 - A second block: the button held on its first corner and Alt with the mouse up sets its height with the
   line and the words by the pointer; Esc puts the height back and makes nothing; done again, the block
   stands that tall.
+- On a wall: the pointer on an upright wall takes its face; seven corners clicked on it lie on the wall on
+  the grid; held on the first corner with Alt the mouse sets the thickness (the line runs out of the wall);
+  the arrow sign stands out of the wall by that much, every corner whole, one step; its card is one block
+  with the wall's normal and says thickness; its corners edited in the wall; «Толщина» typed rebuilds it;
+  turned and mirrored it keeps the plane. On the slope of a wedge a buttress clicked the same way stands
+  on the slope, closed convex pieces. Both read back byte for byte after the file and keep their corners.
 - The L stays one thing: dragged by the arrow or turned on the card, all pieces move together in one step
   and its corners go along; «Зеркально по высоте» keeps its corners and their editing; Ctrl+D copies it as one thing with its own corners, Del takes the copy away
   whole; «Отрезать по линии» across one piece cuts that piece only, the parts stay with the L and the card
@@ -167,6 +173,7 @@ def front_mats(texts, y):
 
 M = 52.4934
 PAINT = 'DEV/DEV_MEASUREGENERIC01B'
+SLOPE_CAM = dict(pos=[480, -250, 210], ang=[12, 90])
 
 
 L = [(-256, -256, 0), (128, -256, 0), (128, -128, 0), (-128, -128, 0), (-128, 128, 0), (-256, 128, 0)]
@@ -397,6 +404,142 @@ try:
     TP = pts2(T)
     keys(e, 'Escape')
 
+    # 1e. on a wall: a sign board clicked corner by corner on its face grows out of it by the thickness
+    e.call(cmd='brush', op='box', lo=[-256, 400, 0], hi=[256, 432, 256], material='DEV/DEV_MEASUREWALL01A')
+    e.call(cmd='brush', op='box', lo=[320, 400, 0], hi=[640, 656, 256], shape='wedge', material='DEV/DEV_MEASUREWALL01A')
+    e.call(cmd='brush', op='clear')
+    e.call(cmd='camera', pos=[120, -300, 150], ang=[6, 90])
+    e.call(cmd='tool', name='block')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Block')
+    if not oui(e):
+        e.click('block:shape:outline', frames=2)
+        until(lambda: e.call(cmd='ui').get('outline') is not None)
+    S = [(-128, 96), (64, 96), (64, 64), (160, 128), (64, 192), (64, 160), (-128, 160)]
+    w = lambda p, y=400: (p[0], y, p[1])
+    hover(e, w(S[0]), lambda: oui(e).get('face') is not None)
+    check([round(x, 3) for x in (oui(e).get('face') or [0, 0, 0])] == [0, -1, 0], f'the pointer on the wall: its face is taken: {oui(e).get("face")}')
+    check('стен' in str((e.call(cmd='ui').get('keys_now') or {}).get('rows')), 'the key panel says corners go on a wall too')
+    print(e.shot('1e_wall_face'))
+    u1 = undo_n(e)
+    for p in S:
+        n = corners(e)
+        hover(e, w(p), lambda: oui(e).get('pointer') == [float(p[0]), 400.0, float(p[1])])
+        check(oui(e).get('pointer') == [float(p[0]), 400.0, float(p[1])], f'the corner sits on the wall on the grid: {oui(e).get("pointer")}')
+        send(e, {'click': 'left'})
+        until(lambda: corners(e) != n)
+    check([round(x, 3) for x in (oui(e).get('normal') or [0, 0, 0])] == [0, -1, 0] and corners(e) == len(S), f'the outline lies on the wall: {oui(e).get("normal")}')
+    print(e.shot('1e_sign_ghost'))
+    h0 = oui(e).get('height')
+    q = hover(e, w(S[0]), lambda: oui(e).get('closing') is True)
+    send(e, {'press': 'left'})
+    until(lambda: oui(e).get('armed') is True)
+    send(e, {'key_down': 'Alt'}, {'wait': 3}, {'drag': {'to': [q[0], q[1] + 60], 'frames': 16}}, {'wait': 3})
+    until(lambda: (e.call(cmd='ui').get('lift') or {}).get('holding') and oui(e).get('height') != h0)
+    thick = oui(e).get('height')
+    line = (e.call(cmd='ui').get('lift') or {}).get('line') or [[0, 0, 0], [0, 0, 0]]
+    check(thick < h0 and abs(abs(line[1][1] - line[0][1]) - thick) < 0.6, f'Alt and the mouse down: thinner, the line runs out of the wall: {thick} {line}')
+    print(e.shot('1e_sign_alt'))
+    send(e, {'release': 'left'})
+    until(lambda: undo_n(e) == u1 + 1)
+    send(e, {'key_up': 'Alt'})
+    sign = picked(e)
+    st = [text(e, i) for i in sign]
+    proper('sign', st)
+    ys = sorted({round(c[1], 3) for t in st for c in G.corners(t)[0]})
+    check(ys == [400 - round(thick), 400.0], f'the sign stands out of the wall by its thickness: {ys}')
+    check(all(abs(x - round(x)) < 1e-6 for t in st for c in G.corners(t)[0] for x in c), 'on an upright wall every corner is whole')
+    check(abs(sum(G.volume(t) for t in st) - area(S) * round(thick)) < 1.0 and undo_n(e) == u1 + 1, 'the volume is the outline times the thickness, one step')
+    keys(e, 'Escape')
+    whole(e, (-64, 400 - round(thick), 128), sign, 'the sign')
+    co = card_outline(e)
+    check(co.get('editable') is True and co.get('points') == pts2(S) and co.get('normal') == [0.0, -1.0, 0.0], f'the card: one block on the wall: {co}')
+    check(e.call(cmd='brush', op='info').get('height') is None, 'a block on a wall is not said to hang over the ground')
+    print(e.shot('1e_sign_card'))
+    # its corners edited on the wall
+    n0 = undo_n(e)
+    e.click('brush:outline_edit', frames=2)
+    until(lambda: (e.call(cmd='ui').get('keys_now') or {}).get('state') == 'outline_edit' and edit_ui(e).get('points'))
+    check(edit_ui(e).get('normal') == [0.0, -1.0, 0.0], f'the handles are in the wall: {edit_ui(e)}')
+    front = 400 - round(thick)
+    hover(e, (160, front, 128), lambda: edit_ui(e).get('hover') == 3)
+    b = px(e, (192, front, 128))[0]
+    send(e, {'press': 'left'}, {'drag': {'to': b, 'frames': 12}}, {'wait': 3}, {'release': 'left'})
+    until(lambda: undo_n(e) == n0 + 1)
+    S2 = S[:3] + [(192, 128)] + S[4:]
+    until(lambda: edit_ui(e).get('points') == pts2(S2))
+    st = [text(e, i) for i in picked(e)]
+    check(edit_ui(e).get('points') == pts2(S2) and abs(sum(G.volume(t) for t in st) - area(S2) * round(thick)) < 1.0, f'the arrow tip dragged along the wall: {edit_ui(e).get("points")}')
+    print(e.shot('1e_sign_edited'))
+    keys(e, 'Escape')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Select')
+    # «Толщина» on the card
+    whole(e, (-64, front, 128), sign, 'the sign before «Толщина»')
+    n0 = undo_n(e)
+    type_into(e, 'brush:height', 0.3)
+    until(lambda: undo_n(e) == n0 + 1)
+    st = [text(e, i) for i in picked(e)]
+    ys = sorted({round(c[1], 3) for t in st for c in G.corners(t)[0]})
+    check(ys == [384.0, 400.0] and undo_n(e) == n0 + 1, f'«Толщина» 0.3 m: 16 out of the wall, one step: {ys}')
+    sign = picked(e)
+    # turned and mirrored it stays one block with its corners
+    n0 = undo_n(e)
+    type_into(e, 'brush:turn', 90)
+    until(lambda: undo_n(e) == n0 + 1)
+    co = card_outline(e)
+    check(co.get('editable') is True and co.get('normal') and abs(abs(co['normal'][0]) - 1) < 1e-6, f'turned 90°: the plane goes along, corners still edited: {co}')
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == n0)
+    whole(e, (-64, 384, 128), sign, 'the sign turned back')
+    e.click('bar:arrange', frames=6)
+    e.click('arrange:sel.mirror_x', frames=6)
+    until(lambda: undo_n(e) == n0 + 1)
+    co = card_outline(e)
+    check(co.get('editable') is True and co.get('normal') == [0.0, -1.0, 0.0], f'mirrored: still one block on the wall: {co}')
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == n0)
+    whole(e, (-64, 384, 128), sign, 'the sign mirrored back')
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 1)
+    type_into(e, 'brush:height', 0.5)
+    until(lambda: undo_n(e) == n0 + 2)
+    co = card_outline(e)
+    st = [text(e, i) for i in picked(e)]
+    nrm = co.get('normal') or [0, 0, 0]
+    check(co.get('editable') is True and abs(nrm[0] - 0.5) < 1e-6 and abs(nrm[1] + 0.866025) < 1e-5 and co.get('points') == pts2(S2) and abs(sum(G.volume(t) for t in st) - area(S2) * round(0.5 * M)) < area(S2) * round(0.5 * M) * 1e-4,
+          f'the sign turned 30°, then «Толщина» 0.5 m: its plane turned, the same corners, that thick: {co} volume {sum(G.volume(t) for t in st):.1f} of {area(S2) * round(0.5 * M)}')
+    for k in (2, 1):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == n0 + k - 1)
+    # on the slope of a wedge: a buttress
+    e.call(cmd='camera', **SLOPE_CAM)
+    e.call(cmd='tool', name='block')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Block')
+    if not oui(e):
+        e.click('block:shape:outline', frames=2)
+        until(lambda: e.call(cmd='ui').get('outline') is not None)
+    u1 = undo_n(e)
+    for k, (x, s) in enumerate([(352, 48), (608, 48), (608, 112), (512, 112), (512, 176), (448, 176), (448, 112), (352, 112)]):
+        n = corners(e)
+        hover(e, (x, 400 + s, s), lambda: oui(e).get('pointer') is not None and (k > 0 or oui(e).get('face') is not None))
+        send(e, {'click': 'left'})
+        until(lambda: corners(e) != n)
+        check(corners(e) == n + 1, f'a corner on the slope: {oui(e).get("pointer")}')
+    nrm = oui(e).get('normal') or [0, 0, 0]
+    check(abs(nrm[1] + 0.7071) < 1e-3 and abs(nrm[2] - 0.7071) < 1e-3, f'the outline lies on the slope: {nrm}')
+    slope_h = oui(e).get('height')
+    hover(e, tuple(oui(e)['points'][0]), lambda: oui(e).get('closing') is True)
+    send(e, {'click': 'left'})
+    until(lambda: undo_n(e) == u1 + 1)
+    slope = picked(e)
+    sl = [text(e, i) for i in slope]
+    proper('buttress', sl)
+    co = card_outline(e)
+    check(co.get('editable') is True and abs(sum(G.volume(t) for t in sl) - area(co.get('points') or []) * slope_h) < 1.0 + 0.002 * area(co.get('points') or []) * slope_h, f'a buttress on the slope, the volume its outline times the thickness: {co}')
+    print(e.shot('1e_buttress'))
+    keys(e, 'Escape')
+    e.call(cmd='camera', pos=[-60, -1000, 900], ang=[42, 90])
+    until(lambda: True, 0.3)
+
 
     # 2. moved by a drag: every piece goes along, by the same step
     whole(e, (-200, 0, height), known, 'before the drag')
@@ -438,6 +581,28 @@ try:
     until(lambda: undo_n(e) == u1)
     whole(e, (-200, 0, height), known, 'turned back')
     check(card_outline(e).get('points') == pts2(P2), 'Ctrl+Z turns it back')
+    # by an odd angle, then a new height: the same outline turned, as tall as typed
+    u1 = undo_n(e)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == u1 + 1)
+    co = card_outline(e)
+    tt = [text(e, i) for i in picked(e)]
+    # a free turn writes the planes to a thousandth: the volume within a ten-thousandth
+    v30 = sum(G.volume(t) for t in tt)
+    check(co.get('editable') is True and abs(area(co.get('points') or [[0, 0]]) - AREA) < 1 and abs(v30 - vol) < vol * 1e-4, f'turned 30° on the card: still one block, the same outline: area {area(co.get("points") or [[0, 0]]):.1f} of {AREA}, volume {v30:.1f} of {vol}')
+    type_into(e, 'brush:height', 4)
+    until(lambda: undo_n(e) == u1 + 2)
+    tt = [text(e, i) for i in picked(e)]
+    proper('turned 30°, 4 m', tt)
+    co = card_outline(e)
+    v4, w4 = sum(G.volume(t) for t in tt), AREA * (round(4 * M) - tops(tt)[0][0])
+    check(co.get('editable') is True and tops(tt)[1] == [round(4 * M)] and abs(v4 - w4) < w4 * 1e-4,
+          f'turned 30°, then «Высота» 4 m: the turned outline that tall, one step: {tops(tt)} volume {v4:.1f} of {w4}')
+    for k in (2, 1):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == u1 + k - 1)
+    whole(e, (-200, 0, height), known, 'turned 30° back')
+    check(card_outline(e).get('points') == pts2(P2), 'two Ctrl+Z: the block as it was')
     # «Зеркально по высоте»: upside down in place it is still the same block, its corners still edited
     u1 = undo_n(e)
     e.click('bar:arrange', frames=6)
@@ -543,8 +708,21 @@ try:
     keys(e, 'Escape')
     print(e.shot('5_done'))
 
-    # 6. saved, opened again, built
+    # 6. a copy of the sign set far back and turned 30°, then all saved, opened again, built
+    whole(e, (-64, 384, 128), sign, 'the sign before the copy')
+    n0 = undo_n(e)
+    keys(e, 'd', ctrl=True)
+    until(lambda: undo_n(e) == n0 + 1 and set(picked(e)).isdisjoint(sign))
+    odd = sorted(picked(e))
+    type_into(e, 'brush:place_y', 12)
+    until(lambda: undo_n(e) == n0 + 2)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 3)
+    until(lambda: card_outline(e).get('editable') is not None)
+    check(card_outline(e).get('editable') is True and sorted(picked(e)) == odd, f'the turned copy of the sign is one block with its corners: {card_outline(e)}')
     vols = {i: G.volume(text(e, i)) for i in known}
+    wall_texts = {i: text(e, i) for i in list(sign) + list(slope) + odd}
+    check(any(abs(x - round(x)) > 1e-3 for i in odd for c in G.corners(wall_texts[i])[0] for x in c), 'the turned copy has corners off the grid')
     r = e.call(cmd='save')
     path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
     saved = G.solids_of(open(path, encoding='utf-8', errors='replace').read())
@@ -560,9 +738,25 @@ try:
     until(lambda: undo_n(e) == n0 + 1)
     tt = [text(e, i) for i in picked(e)]
     check(tops(tt) == ([0], [round(2 * M)]), f'and takes a new height: {tops(tt)}')
+    tnew = sorted(picked(e))
+    check(all(text(e, i) == t for i, t in wall_texts.items()), 'the sign, its turned copy and the buttress read back byte for byte (off-grid corners too)')
+    e.call(cmd='brush', op='select', ids=odd)
+    until(lambda: sorted(picked(e)) == odd)
+    until(lambda: card_outline(e).get('editable') is not None)
+    check(card_outline(e).get('editable') is True and card_outline(e).get('points') == pts2(S2), f'the turned copy keeps its corners through the file: {card_outline(e)}')
+    whole(e, (-64, 384, 128), sign, 'the sign opened again')
+    co = card_outline(e)
+    check(co.get('editable') is True and co.get('normal') == [0.0, -1.0, 0.0] and co.get('points') == pts2(S2), f'the sign keeps its wall and corners through the file: {co}')
+    e.call(cmd='camera', **SLOPE_CAM)
+    until(lambda: True, 0.3)
+    bc = G.corners(wall_texts[slope[0]])[0]
+    whole(e, tuple(sum(c[k] for c in bc) / len(bc) for k in range(3)), slope, 'the buttress opened again')
+    check(card_outline(e).get('editable') is True, f'the buttress keeps its slope through the file: {card_outline(e)}')
     G.draft_build(e, F, check)
 
     # 7. one piece of the second block deleted: what stays is an ordinary build, its outline dropped
+    e.call(cmd='brush', op='select', ids=tnew)
+    until(lambda: sorted(picked(e)) == tnew)
     tnow = sorted(picked(e))
     check(len(tnow) >= 2, f'the second block has pieces to lose one of: {tnow}')
     e.call(cmd='brush', op='select', ids=[tnow[0]])

@@ -172,6 +172,10 @@ pub static TOOLS: &[ToolDef] = &[
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     // doors, buttons and links go here as Group::Game rows
     t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Stats, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.hidden", Group::Opt, Cmd::OptHidden, Icon::OptHidden, "Грани", "Найти стороны блоков, которых не видно, и закрасить их «пустотой»", true, false),
+    t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
+    t("opt.portal", Group::Opt, Cmd::OptPortal, Icon::OptPortal, "Порталы", "Найти двери, где портал не даст рисовать комнату за закрытой дверью", true, false),
+    t("opt.fade", Group::Opt, Cmd::OptFade, Icon::OptFade, "Дальность", "Мелким вещам без дальности поставить её: вдали они пропадают", true, false),
     t("opt.limits", Group::Opt, Cmd::Limits, Icon::Problems, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
     t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];

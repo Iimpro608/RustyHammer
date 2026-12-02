@@ -111,6 +111,21 @@ pub struct ExtraUi {
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
     let sel_n = sel_ids.len();
+    let opt = match c {
+        Cmd::OptHidden => Some("hidden"),
+        Cmd::OptDetail => Some("detail"),
+        Cmd::OptPortal => Some("portal"),
+        Cmd::OptFade => Some("fade"),
+        _ => None,
+    };
+    if let Some(key) = opt {
+        // the tools live in the «Оптимизация» panel: it opens on the tool, which looks at once
+        if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {
+            world.resource_mut::<UiState>().tab = Tab::Opt;
+        }
+        crate::opt::summary::go(&mut world.resource_mut::<Actions>(), key);
+        return true;
+    }
     let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
     match c {
         Cmd::ToolSelect => u.tool = Tool::Select,

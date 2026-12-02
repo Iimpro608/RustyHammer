@@ -1801,6 +1801,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     _ => {}
                 }
             }
+            if world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Escape) && world.resource::<UiState>().frame.over == Some(frame::Over::View) {
+                // Esc lets the frame go; the release then selects nothing
+                world.resource_mut::<UiState>().press = None;
+            }
             if world.resource::<UiState>().press.is_none() && world.resource::<UiState>().frame.over == Some(frame::Over::View) {
                 frame::end(world);
             }
@@ -3061,7 +3065,11 @@ fn ui_system(
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
             Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
-            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, ed.as_deref().map_or((0, 0), |e| (e.doc.epoch, e.revision))),
+            Tab::Opt => {
+                let rev = ed.as_deref().map_or((0, 0), |e| (e.doc.epoch, e.revision));
+                let u = &mut *u;
+                optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, rev, &u.icons)
+            }
         }
     });
 

@@ -60,7 +60,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, can
     if list.is_empty() {
         ui.add(egui::Label::new(theme::dim("Здесь будут ваши заготовки. Выберите на карте вещи или блоки и нажмите в карточке «Сохранить как заготовку» — они запомнятся и встанут на любой карте.")).wrap());
     } else {
-        ui.add(egui::Label::new(theme::faint("Щёлкните заготовку, потом место на земле или стене — встанет копия. R поворачивает её.")).wrap());
+        ui.add(egui::Label::new(theme::faint(crate::cmds::fill("{mouse:left} по заготовке, потом по месту на земле или стене — встанет копия. R поворачивает её."))).wrap());
     }
     for i in list.iter() {
         let on = held == i.slug;

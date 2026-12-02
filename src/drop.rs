@@ -147,6 +147,23 @@ pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> 
     (!free).then(|| WAIT.to_string())
 }
 
+/// The window's close button puts the things back first, so the question about unsaved changes is
+/// asked about the map as it was before the fall.
+pub fn on_close(world: &mut World, mut seen: Local<bevy::ecs::message::MessageCursor<bevy::window::WindowCloseRequested>>) {
+    let asked = world.get_resource::<Messages<bevy::window::WindowCloseRequested>>().is_some_and(|m| seen.read(m).count() > 0);
+    if asked && world.get_resource::<Dropping>().is_some_and(|d| d.active()) {
+        cancel(world);
+    }
+}
+
+/// Whatever ends the program, a fall still running is put back before anything is written on the way out.
+pub fn on_exit(world: &mut World) {
+    let exiting = world.get_resource::<Messages<bevy::app::AppExit>>().is_some_and(|m| !m.is_empty());
+    if exiting && world.get_resource::<Dropping>().is_some_and(|d| d.active()) {
+        cancel(world);
+    }
+}
+
 /// The open map is about to be replaced or closed: a fall still running is dropped without writing anything.
 pub fn map_replaced(world: &mut World) {
     MAP.fetch_add(1, Ordering::Relaxed);
@@ -491,13 +508,32 @@ fn scatter(world: &mut World, ids: Option<Vec<u64>>, count: u32, radius: f32, se
     Ok(r)
 }
 
+/// What the pointer or the keyboard is in the middle of ends before a fall: a field being typed in is not
+/// cut short, a drag goes back, a sculpt stroke is finished.
+fn let_go(world: &mut World) -> Result<(), String> {
+    if world.resource::<Dropping>().active() {
+        return Err("Вещи ещё падают: подождите или нажмите Esc".into());
+    }
+    if world.get_resource::<crate::ui::UiState>().is_some_and(|u| u.typing()) {
+        return Err("Сначала закончите ввод в поле (Enter), потом роняйте".into());
+    }
+    if world.contains_resource::<crate::ui::UiState>() {
+        crate::ui::modebar::let_go(world);
+    }
+    Ok(())
+}
+
 pub fn action(world: &mut World, r: DropReq) -> ActionResult {
     match r {
         DropReq::Start { ids } => {
+            let_go(world)?;
             let ids = chosen(world, ids);
             prepare(world, &ids, "Уронить", Vec::new(), None)
         }
-        DropReq::Scatter { ids, count, radius, seed } => scatter(world, ids, count, radius, seed),
+        DropReq::Scatter { ids, count, radius, seed } => {
+            let_go(world)?;
+            scatter(world, ids, count, radius, seed)
+        }
         DropReq::Status => {
             let d = world.resource::<Dropping>();
             Ok(json!({"active": d.active(), "steps": d.run.as_ref().map(|r| r.steps), "last": d.last}))

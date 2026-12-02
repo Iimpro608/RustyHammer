@@ -684,6 +684,14 @@ pub struct Draft {
     pub b: Bx,
 }
 
+impl CordonUi {
+    /// A drag of an area or one being drawn is dropped, nothing written.
+    pub fn let_go(&mut self) {
+        self.drag = None;
+        self.draft = None;
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct CordonUi {
     /// Drawing and changing areas is on: the view draws and drags them instead of selecting.

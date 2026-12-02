@@ -346,6 +346,11 @@ impl UiState {
         self.hd.drag.is_some()
     }
 
+    /// A text field has the keyboard, or a dialog is asking something.
+    pub fn typing(&self) -> bool {
+        self.typing
+    }
+
     /// The 3D view between the panels as of the last frame, in interface points.
     pub fn view_area(&self) -> Option<egui::Rect> {
         self.extra.marks.get("view").copied()
@@ -486,7 +491,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, crate::shape::overlay_system.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
-        .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
+        .add_systems(Update, (icon_occlusion, (crate::drop::on_close, close_requests).chain(), sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))

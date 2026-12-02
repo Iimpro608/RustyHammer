@@ -312,7 +312,7 @@ fn other_list(ui: &mut egui::Ui, t: &mut ThingUi, words: &[String]) {
         Some((c, solid)) => {
             let r = ui.label(egui::RichText::new(c.as_str()).strong());
             theme::mark(ui.ctx(), "thing:other:chosen", r.rect);
-            super::prop::note(ui, if *solid { "Щёлкните по полу — встанет зона 2,4 × 2,4 м; края потом тянут. Её настройки — в карточке." } else { "Щёлкните по месту — встанет объект. Его настройки — в карточке." });
+            super::prop::note(ui, if *solid { "{mouse:left} по полу — встанет зона 2,4 × 2,4 м; края потом тянут. Её настройки — в карточке." } else { "{mouse:left} по месту — встанет объект. Его настройки — в карточке." });
         }
         None => {
             ui.label(theme::faint("Нажмите на строку, чтобы взять объект."));
@@ -436,7 +436,7 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         (Some(_), None) if mount == Mount::Feet => Some("Точку появления — на землю или пол"),
         (Some(_), None) if matches!(mount, Mount::Zone(_)) => Some("Зону ставят на землю или пол"),
         (Some(_), None) if k.key == "fire" && !other => Some("Огонь горит только на земле или полу"),
-        (Some(_), None) => Some("Сюда не встанет: щёлкните по земле или полу"),
+        (Some(_), None) => Some("Сюда не встанет: только на землю или пол"),
         _ => None,
     };
     {
@@ -710,8 +710,18 @@ pub fn sound_extra(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id
 // ------------------------------------------------------------------------------------------ game objects
 
 fn io_set(actions: &mut Actions, id: u64, pairs: &[(&str, Option<String>)]) {
+    actions.push(io_req(id, pairs));
+}
+
+fn io_req(id: u64, pairs: &[(&str, Option<String>)]) -> Action {
     let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
-    actions.push(Action::Io(crate::outputs::IoReq::Set { id, kv }));
+    Action::Io(crate::outputs::IoReq::Set { id, kv })
+}
+
+/// A key's text typed into the editor's own buffer (see `typing`) and written for this thing whatever comes next.
+fn typed_key(ui: &mut egui::Ui, id: u64, key: &str, cur: &str, look: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>) -> egui::Response {
+    let (k, was) = (key.to_string(), cur.to_string());
+    super::typing::text(ui, super::typing::Owner::Ent(id), egui::Id::new(("thing_key", id, key.to_string())), cur, look, move |t| (t != was).then(|| io_req(id, &[(k.as_str(), Some(t.to_string()))]))).resp
 }
 
 fn hnum(h: &Head, k: &str, d: f32) -> f32 {
@@ -723,16 +733,11 @@ fn hflags(h: &Head) -> u32 {
 }
 
 /// A text field written on Enter or when it loses the keyboard, if it changed.
-fn text_key(ui: &mut egui::Ui, actions: &mut Actions, id: u64, h: &Head, key: &str, hint: &str, mark: &str) {
+fn text_key(ui: &mut egui::Ui, id: u64, h: &Head, key: &str, hint: &str, mark: &str) {
     let cur = h.get(key).unwrap_or("").to_string();
-    let mem = egui::Id::new(("game_text", id, key.to_string()));
-    let mut buf: String = ui.data_mut(|d| d.get_temp::<(String, String)>(mem)).filter(|(was, _)| *was == cur).map(|(_, b)| b).unwrap_or_else(|| cur.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut buf).hint_text(hint).desired_width(ui.available_width() - 4.0));
+    let w = ui.available_width() - 4.0;
+    let r = typed_key(ui, id, key, &cur, |t| t.hint_text(hint).desired_width(w));
     theme::mark(ui.ctx(), mark.to_string(), r.rect);
-    if r.lost_focus() && buf != cur {
-        io_set(actions, id, &[(key, Some(buf.clone()))]);
-    }
-    ui.data_mut(|d| d.insert_temp(mem, (cur, buf)));
 }
 
 /// A number shown in metres, kept in engine units; written when the drag ends or the typed value is taken.
@@ -817,13 +822,13 @@ pub fn game_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed:
         }
         "point_message" => {
             theme::section(ui, "Надпись в воздухе");
-            text_key(ui, actions, id, &h, "message", "Надпись", "game:message:text");
+            text_key(ui, id, &h, "message", "Надпись", "game:message:text");
             metres_key(ui, actions, id, &h, "radius", 128.0, 1.0, 1.0..=40.0, "видно с", "game:message:radius");
             ui.label(theme::faint("Русские буквы в игре не проверены: если вместо них квадраты — пишите латиницей."));
         }
         "game_text" => {
             theme::section(ui, "Текст на экране");
-            text_key(ui, actions, id, &h, "message", "Подсказка", "game:hint:text");
+            text_key(ui, id, &h, "message", "Подсказка", "game:hint:text");
             let mut s = hnum(&h, "holdtime", 4.0);
             let r = ui.add(egui::Slider::new(&mut s, 1.0..=20.0).step_by(0.5).suffix(" с").text("на экране"));
             if committed(&r) {
@@ -921,7 +926,7 @@ pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
             let (tid, t) = hint.unwrap();
             theme::section(ui, "Подсказка в зоне");
             ui.add(egui::Label::new(theme::dim(things::kind("hint").map(|k| k.what).unwrap_or_default())).wrap());
-            text_key(ui, actions, tid, &t, "message", "Подсказка", "game:hint:text");
+            text_key(ui, tid, &t, "message", "Подсказка", "game:hint:text");
             let mut s = hnum(&t, "holdtime", 4.0);
             let r = ui.add(egui::Slider::new(&mut s, 1.0..=20.0).step_by(0.5).suffix(" с").text("на экране"));
             if committed(&r) {
@@ -1031,14 +1036,9 @@ pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
                     }
                 }
                 _ => {
-                    let mem = egui::Id::new(("fgd_t", id, k.name.clone()));
-                    let mut buf: String = ui.data_mut(|d| d.get_temp::<(String, String)>(mem)).filter(|(was, _)| *was == val).map(|(_, b)| b).unwrap_or_else(|| val.clone());
-                    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width((ui.available_width() - 4.0).max(80.0)).font(egui::TextStyle::Small));
+                    let w = (ui.available_width() - 4.0).max(80.0);
+                    let r = typed_key(ui, id, &k.name, &val, |t| t.desired_width(w).font(egui::TextStyle::Small));
                     theme::mark(ui.ctx(), mark, r.rect);
-                    if r.lost_focus() && buf != val {
-                        io_set(actions, id, &[(k.name.as_str(), Some(buf.clone()))]);
-                    }
-                    ui.data_mut(|d| d.insert_temp(mem, (val.clone(), buf)));
                 }
             }
             ui.end_row();

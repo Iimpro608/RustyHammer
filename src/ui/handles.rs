@@ -529,6 +529,15 @@ fn on_grid(abs: bool, o: f32, v: f32, step: f32) -> f32 {
 }
 
 pub fn update(world: &mut World) {
+    // things falling are the fall's until they lie still
+    if world.get_resource::<crate::drop::Dropping>().is_some_and(|d| d.active()) {
+        let mut u = world.resource_mut::<UiState>();
+        u.hd.hover = None;
+        u.hd.shape = None;
+        u.hd.press = None;
+        u.hd.readout = None;
+        return;
+    }
     // drawing new water or new ground takes the mouse: a press on a thing must not grab it
     if world.resource::<crate::water::WaterDraw>().armed || world.get_resource::<crate::disp_new::TerrainDraw>().is_some_and(|d| d.armed) {
         return;

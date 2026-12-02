@@ -559,7 +559,7 @@ fn place(world: &mut World, slug: &str, at: [f64; 3], yaw: f64) -> ActionResult 
         let inside = own_names(&parts);
         let present: std::collections::HashSet<String> = ed.doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(str::to_ascii_lowercase)).collect();
         for h in heads_of(&parts) {
-            for n in aims(&h) {
+            for n in aims(&h).into_iter().filter(|n| !n.contains('*')) {
                 let l = n.to_ascii_lowercase();
                 if !inside.contains(&l) && !present.contains(&l) && !missing.iter().any(|m: &String| m.eq_ignore_ascii_case(&n)) {
                     missing.push(n);
@@ -652,12 +652,21 @@ fn heads_of(parts: &Parts) -> Vec<Head> {
     parts.points.iter().map(|(_, e)| Head { kv: e.kv.clone(), conn: e.conn() }).chain(parts.owners.values().cloned()).collect()
 }
 
-/// Names the piece's wires and name keys point at, with the word of the thing they start from.
+/// Names the piece's wires and name keys point at; a name with `*` stands for every name it matches.
 fn aims(h: &Head) -> Vec<String> {
     let mut v: Vec<String> = crate::outputs::rows(&h.conn).into_iter().map(|r| r.target).collect();
     v.extend(crate::mech::NAME_REFS.iter().filter_map(|k| h.get(k).map(str::to_string)));
-    v.retain(|n| !n.is_empty() && !n.starts_with('!') && !n.contains('*'));
+    v.retain(|n| !n.is_empty() && !n.starts_with('!'));
     v
+}
+
+/// Whether a wire's target `aim` reaches `name`, both lower case. As in the game, everything from a `*` on
+/// matches anything: `lampa*` reaches `lampa`, `lampa_2` and `lampa-ulica`.
+fn matches(aim: &str, name: &str) -> bool {
+    match aim.split_once('*') {
+        Some((head, _)) => name.starts_with(head),
+        None => aim == name,
+    }
 }
 
 fn own_names(parts: &Parts) -> std::collections::HashSet<String> {
@@ -675,8 +684,10 @@ fn outside(parts: &Parts, doc: &Doc) -> Vec<Link> {
                 continue;
             }
             // a wire that is already empty on this map is not lost by leaving the piece
-            let Some((_, t)) = doc.heads().into_iter().find(|(_, t)| t.get("targetname").is_some_and(|x| x.eq_ignore_ascii_case(&n))) else { continue };
-            out.push(Link { from: crate::mech::word_of(&h), target: n.clone(), shown: crate::mech::shown_name(&t) });
+            let hit = |t: &Head| t.get("targetname").map(str::to_ascii_lowercase).is_some_and(|x| !inside.contains(&x) && matches(&low, &x));
+            let Some((_, t)) = doc.heads().into_iter().find(|(_, t)| hit(t)) else { continue };
+            let shown = if low.contains('*') { n.clone() } else { crate::mech::shown_name(&t) };
+            out.push(Link { from: crate::mech::word_of(&h), target: n.clone(), shown });
         }
     }
     out
@@ -700,6 +711,15 @@ fn reach(doc: &Doc, names: &[String], inside: &std::collections::HashSet<String>
     let mut todo: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).filter(|n| seen.insert(n.clone())).collect();
     let (mut points, mut owners) = (Vec::new(), Vec::new());
     while let Some(n) = todo.pop() {
+        if n.contains('*') {
+            // each pattern looks over the map's names once; what it matches is followed like a plain name
+            for name in by.keys().filter(|k| matches(&n, k)) {
+                if seen.insert(name.clone()) {
+                    todo.push(name.clone());
+                }
+            }
+            continue;
+        }
         for (id, h) in by.get(&n).into_iter().flatten() {
             if doc.is_point(*id) { points.push(*id) } else { owners.push(*id) }
             for a in aims(h) {
@@ -880,6 +900,31 @@ mod tests {
         // the door, the lamp it lights and the sound the lamp plays; not the piece itself, not the unwired lamp
         assert_eq!(points, vec![20, 22, 23]);
         assert!(owners.is_empty());
+    }
+    #[test]
+    fn a_wire_with_a_star_reaches_every_name_it_matches() {
+        let ent = |id: u32, class: &str, name: &str, conn: &str| format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\tconnections\n\t{{\n{conn}\t}}\n\t\"origin\" \"0 0 0\"\n}}\n");
+        let map = format!(
+            "{ROOM}{}{}{}{}{}{}",
+            ent(21, "logic_relay", "r1", "\t\t\"OnTrigger\" \"Ulica*,TurnOn,,0,-1\"\n"),
+            ent(22, "light", "ulica_1", ""),
+            ent(23, "light", "ULICA_2", "\t\t\"OnTrigger\" \"zvuk,PlaySound,,0,-1\"\n"),
+            ent(24, "ambient_generic", "zvuk", ""),
+            ent(25, "light", "dom_ulica", ""),
+            ent(26, "logic_relay", "ulica_svoya", "\t\t\"OnTrigger\" \"r1,Trigger,,0,-1\"\n"),
+        );
+        let doc = Doc::from_text(PathBuf::from("m.vmf"), map).unwrap();
+        let piece = Parts::of(&doc, &[21], &[]);
+        let out = outside(&piece, &doc);
+        assert_eq!(out.iter().map(|l| (l.target.as_str(), l.shown.as_str())).collect::<Vec<_>>(), vec![("Ulica*", "Ulica*")]);
+        let names: Vec<String> = out.iter().map(|l| l.target.clone()).collect();
+        let (points, _) = reach(&doc, &names, &own_names(&piece));
+        // both lamps the pattern matches, the sound one of them plays and the relay; not the name that only
+        // contains it
+        assert_eq!(points, vec![22, 23, 24, 26]);
+        // a pattern that matches only what the piece holds loses nothing
+        assert!(outside(&Parts::of(&doc, &[21, 22, 23, 24, 26], &[]), &doc).is_empty());
+        assert!(matches("lampa*", "lampa") && matches("la*pa", "lazzz") && matches("*", "x") && !matches("lampa*", "lamp"));
     }
     #[test]
     fn parts_stand_on_their_bottom_middle() {

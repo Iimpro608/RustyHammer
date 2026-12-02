@@ -322,6 +322,9 @@ fn model_has(e: &crate::doc::Ent, pat: &str) -> bool {
 #[derive(Resource, Default)]
 pub struct Lessons {
     pub list: Vec<Lesson>,
+    /// The lesson and step last written to the settings: «Пропустить» and «Назад» move the step outside
+    /// the frame system, which saves when this falls behind.
+    pub saved: Option<(usize, usize)>,
     /// Problems reading lesson files, shown in the picker.
     pub errors: Vec<String>,
     pub picker: bool,
@@ -925,6 +928,9 @@ pub fn check(world: &mut World) {
         return;
     }
     let Some((li, si)) = world.resource::<Lessons>().run.as_ref().map(|r| (r.lesson, r.step)) else { return };
+    if open && world.resource::<Lessons>().saved != Some((li, si)) {
+        save_progress(world);
+    }
     if !open {
         world.resource_mut::<Lessons>().run = None;
         return;
@@ -1018,6 +1024,8 @@ fn save_progress(world: &mut World) {
         let Some(x) = l.list.get(r.lesson) else { return };
         (x.id.clone(), r.step)
     };
+    let at = world.resource::<Lessons>().run.as_ref().map(|r| (r.lesson, r.step));
+    world.resource_mut::<Lessons>().saved = at;
     let map = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
     let mut s = world.resource_mut::<crate::settings::Settings>();
     s.lessons.insert(id, Progress { step, map, finished: false, ready: true });
@@ -1354,10 +1362,11 @@ fn offer(ctx: &egui::Context, l: &mut Lessons, u: &UiState, s: &mut crate::setti
     }
     let row = u.tg.held_row().map(str::to_string);
     if l.offer.is_none() {
-        if !s.tour_done {
+        // a run without offers (the control port) leaves the first-start offer for a real start
+        if !s.tour_done && on {
             s.tour_done = true;
             let _ = s.save();
-            if on && !l.list.is_empty() {
+            if !l.list.is_empty() {
                 l.offer = Some((0, String::new()));
             }
         } else if let Some(r) = row.as_ref().filter(|r| on && !s.lessons_offered.contains(r)) {

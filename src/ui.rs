@@ -192,6 +192,10 @@ pub struct UiState {
     pub hit: Option<(Vec3, Vec3)>,
     over_ui: bool,
     typing: bool,
+    /// The focused field gives up its focus on the next frame, so it writes what was typed.
+    focus_drop: bool,
+    /// A text field has the keys (no question on screen).
+    text_typing: bool,
     /// The right button is down: the letters fly the camera.
     flying: bool,
     /// A menu or a drop-down of the interface is open: letter keys stay off the map.
@@ -306,6 +310,16 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// A text field has the keys, or a question is on screen.
+    pub fn is_typing(&self) -> bool {
+        self.typing
+    }
+
+    /// The field being typed into writes what it holds on the next frame.
+    pub fn drop_focus(&mut self) {
+        self.focus_drop = true;
+    }
+
     /// Something is being carried by its handles.
     pub fn carrying(&self) -> bool {
         self.hd.drag.is_some()
@@ -345,6 +359,8 @@ impl UiState {
             hit: None,
             over_ui: false,
             typing: false,
+            focus_drop: false,
+            text_typing: false,
             flying: false,
             popup_open: false,
             toast: None,
@@ -811,6 +827,11 @@ fn hotkeys(
                 return;
             }
         }
+    }
+    // Ctrl+S saves while a number is being typed too: the field gives it up first (see Actions::leaves_fields)
+    if kc.typing && ui.text_typing && ctrl && !shift && !alt && keys.just_pressed(KeyCode::KeyS) {
+        actions.push(Action::Save { path: None });
+        return;
     }
     if kc.typing || kc.busy {
         return;
@@ -1420,6 +1441,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let ray = cursor_ray(world);
     let over_ui = world.resource::<UiState>().over_ui;
     let typing = world.resource::<UiState>().typing;
+    // a click in the view while a number is typed takes the number for the thing it was typed for and does
+    // nothing else: picking another thing on the same click would show its card before the field could write
+    if world.resource::<UiState>().text_typing && !over_ui && world.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left) {
+        world.resource_mut::<ButtonInput<MouseButton>>().reset(MouseButton::Left);
+        world.resource_mut::<UiState>().focus_drop = true;
+        return;
+    }
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -3792,12 +3820,13 @@ fn ui_system(
             .unwrap_or(false);
     // A clicked button or list row keeps egui's keyboard focus: Tab, Space and Enter would then go to it
     // and every shortcut would stay off. Only a text field holds the keyboard.
-    if !ctx.text_edit_focused() {
+    if !ctx.text_edit_focused() || std::mem::take(&mut u.focus_drop) {
         if let Some(id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
     }
     // a question on screen takes the keys: no hotkey reaches the map behind it
+    u.text_typing = ctx.text_edit_focused() && !u.confirm_exit && session.confirm.is_none();
     u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some();
     u.popup_open = egui::Popup::is_any_open(&ctx);
     if crate::input::port_only() {

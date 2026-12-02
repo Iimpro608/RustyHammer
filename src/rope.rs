@@ -74,7 +74,14 @@ pub struct Rope {
     pub ours: bool,
     /// The thing each node is put on.
     pub on: Vec<Option<u64>>,
+    /// The spans drawn, as indices into `ids`: each node to the next for a plain chain.
+    pub spans: Vec<(usize, usize)>,
+    /// Not one plain chain (a name twice, a node named by two, a ring): shown as it is, never rewritten.
+    pub odd: bool,
 }
+
+/// What the card says of a rope that is shown but not edited.
+pub const ODD_NOTE: &str = "Эту верёвку сделали в другом редакторе необычным способом — здесь её можно только посмотреть.";
 
 impl Rope {
     pub fn slack(&self) -> f64 {
@@ -86,12 +93,26 @@ impl Rope {
     }
 
     pub fn length(&self) -> f64 {
-        self.pts.windows(2).map(|w| dist(w[0], w[1])).sum()
+        self.spans.iter().map(|(a, b)| dist(self.pts[*a], self.pts[*b])).fold(0.0, |a, b| a + b)
+    }
+
+    /// How low each span hangs in its middle.
+    pub fn sags(&self) -> Vec<f64> {
+        self.spans.iter().map(|(a, b)| sag_depth(dist(self.pts[*a], self.pts[*b]), self.slacks[*a])).collect()
+    }
+
+    /// The rope as it hangs: one line for a plain chain, a line a span otherwise.
+    pub fn pieces(&self) -> Vec<Vec<[f64; 3]>> {
+        if self.odd {
+            self.spans.iter().map(|(a, b)| span(self.pts[*a], self.pts[*b], self.slacks[*a])).collect()
+        } else {
+            vec![curve(&self.pts, &self.slacks)]
+        }
     }
 }
 
 fn num(e: &Ent, k: &str, or: f64) -> f64 {
-    e.get(k).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(or)
+    e.get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(or)
 }
 
 fn origin(e: &Ent) -> [f64; 3] {
@@ -104,50 +125,107 @@ pub fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 fn on_of(e: &Ent) -> Option<(u64, [f64; 3])> {
     let v: Vec<f64> = e.get(ON_KEY)?.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-    (v.len() == 4).then(|| (v[0] as u64, [v[1], v[2], v[3]]))
+    (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| (v[0] as u64, [v[1], v[2], v[3]]))
 }
 
-/// Every rope of the map: chains from a node nobody names as next, two nodes or more.
+fn root(g: &mut [usize], mut i: usize) -> usize {
+    while g[i] != i {
+        g[i] = g[g[i]];
+        i = g[i];
+    }
+    i
+}
+
+/// Every rope of the map: nodes joined by NextKey, two nodes or more. A plain chain runs from the node nobody
+/// names as next; anything else (a name on two nodes, a node named by two, a ring) is shown as it is.
 pub fn ropes(doc: &Doc) -> Vec<Rope> {
-    let nodes: Vec<(u64, &Ent)> = doc.points().filter(|(_, e)| is_node(e)).collect();
+    let mut nodes: Vec<(u64, &Ent)> = doc.points().filter(|(_, e)| is_node(e)).collect();
     if nodes.is_empty() {
         return Vec::new();
     }
-    let mut by_name: HashMap<String, u64> = HashMap::new();
-    for (id, e) in &nodes {
+    nodes.sort_unstable_by_key(|n| n.0);
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_, e)) in nodes.iter().enumerate() {
         if let Some(n) = e.get("targetname").filter(|n| !n.is_empty()) {
-            by_name.entry(n.to_ascii_lowercase()).or_insert(*id);
+            by_name.entry(n.to_ascii_lowercase()).or_default().push(i);
         }
     }
-    let ent: HashMap<u64, &Ent> = nodes.iter().copied().collect();
-    let next = |e: &Ent| e.get("NextKey").filter(|n| !n.is_empty()).and_then(|n| by_name.get(&n.to_ascii_lowercase()).copied());
-    let named: HashSet<u64> = nodes.iter().filter_map(|(_, e)| next(e)).collect();
-    let mut starts: Vec<u64> = nodes.iter().filter(|(id, _)| !named.contains(id)).map(|(id, _)| *id).collect();
-    starts.sort_unstable();
-    let mut out = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
-    for s in starts {
-        let mut ids = vec![s];
-        seen.insert(s);
-        let mut cur = s;
-        while let Some(n) = next(ent[&cur]).filter(|n| !seen.contains(n)) {
-            ids.push(n);
-            seen.insert(n);
-            cur = n;
+    let n = nodes.len();
+    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg = vec![0usize; n];
+    for (i, (_, e)) in nodes.iter().enumerate() {
+        let Some(t) = e.get("NextKey").filter(|t| !t.is_empty()) else { continue };
+        for &j in by_name.get(&t.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or(&[]) {
+            if j != i {
+                out_edges[i].push(j);
+                indeg[j] += 1;
+            }
         }
-        if ids.len() < 2 {
+    }
+    // a rope is a group of nodes joined either way
+    let mut group: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        for k in 0..out_edges[i].len() {
+            let (a, b) = (root(&mut group, i), root(&mut group, out_edges[i][k]));
+            if a != b {
+                group[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut members: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for i in 0..n {
+        let r = root(&mut group, i);
+        members.entry(r).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    for (_, m) in members {
+        if m.len() < 2 {
             continue;
         }
-        let first = ent[&ids[0]];
+        let named: Vec<String> = m.iter().filter_map(|i| nodes[*i].1.get("targetname").filter(|t| !t.is_empty()).map(str::to_ascii_lowercase)).collect();
+        let names_twice = named.iter().collect::<HashSet<_>>().len() < named.len();
+        let starts: Vec<usize> = m.iter().copied().filter(|i| indeg[*i] == 0).collect();
+        let plain = !names_twice && starts.len() == 1 && m.iter().all(|i| indeg[*i] <= 1 && out_edges[*i].len() <= 1);
+        let order: Vec<usize> = if plain {
+            let mut o = vec![starts[0]];
+            while let Some(&nx) = out_edges[*o.last().unwrap()].first() {
+                o.push(nx);
+            }
+            o
+        } else {
+            // from the starts (a ring has none: from its lowest id) along the names, then whatever is left
+            let mut o: Vec<usize> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
+            for s in starts.iter().chain(m.iter()) {
+                let mut cur = *s;
+                while seen.insert(cur) {
+                    o.push(cur);
+                    match out_edges[cur].first() {
+                        Some(&nx) => cur = nx,
+                        None => break,
+                    }
+                }
+            }
+            o
+        };
+        let pos: HashMap<usize, usize> = order.iter().enumerate().map(|(k, i)| (*i, k)).collect();
+        let spans: Vec<(usize, usize)> = if plain {
+            (0..order.len() - 1).map(|k| (k, k + 1)).collect()
+        } else {
+            order.iter().flat_map(|i| out_edges[*i].iter().map(|j| (pos[i], pos[j])).collect::<Vec<_>>()).collect()
+        };
+        let first = nodes[order[0]].1;
         out.push(Rope {
-            pts: ids.iter().map(|i| origin(ent[i])).collect(),
-            slacks: ids.iter().map(|i| num(ent[i], "Slack", 25.0)).collect(),
+            pts: order.iter().map(|i| origin(nodes[*i].1)).collect(),
+            slacks: order.iter().map(|i| num(nodes[*i].1, "Slack", 25.0)).collect(),
             width: num(first, "Width", 2.0),
             material: first.get("RopeMaterial").unwrap_or("cable/cable.vmt").to_string(),
             wind: num(first, "NoWind", 0.0) == 0.0,
             ours: first.get(MARK).is_some(),
-            on: ids.iter().map(|i| on_of(ent[i]).map(|o| o.0)).collect(),
-            ids,
+            on: order.iter().map(|i| on_of(nodes[*i].1).map(|o| o.0)).collect(),
+            ids: order.iter().map(|i| nodes[*i].0).collect(),
+            spans,
+            odd: !plain,
         });
     }
     out
@@ -197,9 +275,8 @@ pub fn curve(pts: &[[f64; 3]], slacks: &[f64]) -> Vec<[f64; 3]> {
 
 /// What a node's place is measured from on the thing it is put on: a thing's origin, a brush thing's middle.
 pub fn anchor(doc: &Doc, id: u64) -> Option<[f64; 3]> {
-    if let Some(e) = doc.get(id) {
-        return e.vec3("origin").map(|o| [o[0] as f64, o[1] as f64, o[2] as f64]);
-    }
+    // a brush thing is where its blocks are, whether it was made here or read from the file (with or
+    // without an origin key); a point thing is its origin
     let (mut sum, mut n) = ([0.0; 3], 0.0);
     for (sid, o) in doc.solids() {
         if o.entity() != Some(id) {
@@ -212,7 +289,10 @@ pub fn anchor(doc: &Doc, id: u64) -> Option<[f64; 3]> {
         }
         n += 1.0;
     }
-    (n > 0.0).then(|| sum.map(|s| s / n))
+    if n > 0.0 {
+        return Some(sum.map(|s| s / n));
+    }
+    doc.get(id).and_then(|e| e.vec3("origin")).map(|o| [o[0] as f64, o[1] as f64, o[2] as f64])
 }
 
 fn fmt3(p: [f64; 3]) -> String {
@@ -230,19 +310,21 @@ struct OnThings {
 }
 
 fn put_on(doc: &Doc, node: &mut Ent, at: [f64; 3], on: Option<u64>, things: &mut OnThings) {
-    let Some(tid) = on.filter(|t| doc.get(*t).is_some_and(|e| !is_node(e)) || doc.is_brush_ent(*t)) else {
+    // a parent the node had of its own (a rope of another map) stays; one this editor gave goes with the thing
+    let ours = node.get(ON_KEY).is_some();
+    let Some((tid, a)) = on.filter(|t| doc.get(*t).is_some_and(|e| !is_node(e)) || doc.is_brush_ent(*t)).and_then(|t| anchor(doc, t).map(|a| (t, a))) else {
         node.remove(ON_KEY);
-        node.remove("parentname");
-        return;
-    };
-    let Some(a) = anchor(doc, tid) else {
-        node.remove(ON_KEY);
+        if ours {
+            node.remove("parentname");
+        }
         return;
     };
     node.set(ON_KEY, format!("{tid} {} {} {}", fmtn(at[0] - a[0]), fmtn(at[1] - a[1]), fmtn(at[2] - a[2])));
     let class = doc.head(tid).map(|h| h.class().to_ascii_lowercase()).unwrap_or_default();
     if !MOVING.contains(&class.as_str()) {
-        node.remove("parentname");
+        if ours {
+            node.remove("parentname");
+        }
         return;
     }
     // a thing named in this call already
@@ -303,6 +385,9 @@ pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>]) 
     if pts.len() < 2 {
         return Err("нужны две точки: где верёвка начинается и где кончается".into());
     }
+    if pts.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("точка верёвки не число".into());
+    }
     if pts.windows(2).any(|w| dist(w[0], w[1]) < 4.0) {
         return Err("две точки верёвки почти в одном месте".into());
     }
@@ -340,6 +425,12 @@ pub fn set(world: &mut World, id: u64, slack: Option<f64>, width: Option<f64>, k
     let (nodes, start) = {
         let ed = world.resource::<Editor>();
         let r = rope_of(&ed.doc, id).ok_or("это не верёвка")?;
+        if r.odd {
+            return Err(ODD_NOTE.into());
+        }
+        if slack.iter().chain(width.iter()).any(|v| !v.is_finite()) {
+            return Err("провис и толщина — числа".into());
+        }
         let k = key.map(|k| kind(k).ok_or("вид: rope, wire, chain, cable")).transpose()?;
         let mut nodes = Vec::new();
         for (i, nid) in r.ids.iter().enumerate() {
@@ -378,9 +469,15 @@ pub fn points(world: &mut World, id: u64, pts: &[[f64; 3]], on: Option<&[Option<
     if pts.len() < 2 {
         return Err("у верёвки остаётся не меньше двух точек".into());
     }
+    if pts.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("точка верёвки не число".into());
+    }
     let (nodes, things, ids) = {
         let mut ed = world.resource_mut::<Editor>();
         let r = rope_of(&ed.doc, id).ok_or("это не верёвка")?;
+        if r.odd {
+            return Err(ODD_NOTE.into());
+        }
         let extra: Vec<u64> = (r.ids.len()..pts.len()).map(|_| ed.doc.alloc_id()).collect();
         let doc = &ed.doc;
         let mut names = crate::mech::Names::of(doc);
@@ -444,7 +541,7 @@ pub fn rope_json(r: &Rope) -> Value {
     json!({
         "ids": r.ids, "points": r.pts, "slack": r.slack(), "slacks": r.slacks, "width": r.width, "material": r.material,
         "kind": r.kind().map(|k| k.key), "wind": r.wind, "ours": r.ours, "on": r.on,
-        "sag": r.pts.windows(2).zip(&r.slacks).map(|(w, s)| sag_depth(dist(w[0], w[1]), *s)).collect::<Vec<_>>(),
+        "sag": r.sags(), "spans": r.spans, "odd": r.odd,
     })
 }
 
@@ -457,11 +554,19 @@ pub fn list(world: &World) -> Value {
     })
 }
 
-/// Copies of rope nodes get names of their own and point at each other; a copy hangs free of the things the
-/// original was on.
-pub fn copied(doc: &Doc, states: &mut [(u64, Option<Ent>)]) {
+/// A thing copied along with rope nodes: its copy's id, and its name before and in the copy.
+pub struct Copied {
+    pub id: u64,
+    pub was: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Copies of rope nodes get names of their own and point at each other. An end on a thing copied too goes on
+/// the copy (and its parent is the copy); on a thing not copied it hangs free.
+pub fn copied(doc: &Doc, states: &mut [(u64, Option<Ent>)], things: &HashMap<u64, Copied>) {
     let mut names = crate::mech::Names::of(doc);
     let mut map: HashMap<String, String> = HashMap::new();
+    let same = |a: Option<&str>, b: &Option<String>| a.zip(b.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
     for (_, e) in states.iter_mut() {
         let Some(e) = e.as_mut().filter(|e| is_node(e)) else { continue };
         if let Some(old) = e.get("targetname").filter(|n| !n.is_empty()).map(str::to_string) {
@@ -473,8 +578,31 @@ pub fn copied(doc: &Doc, states: &mut [(u64, Option<Ent>)]) {
             let word = e.get(MARK).and_then(kind).map_or("Верёвка", |k| k.label);
             e.set(crate::mech::NAME_KEY, names.fresh(word).0);
         }
-        e.remove(ON_KEY);
-        e.remove("parentname");
+        match on_of(e) {
+            Some((tid, d)) => match things.get(&tid) {
+                Some(c) => {
+                    e.set(ON_KEY, format!("{} {} {} {}", c.id, fmtn(d[0]), fmtn(d[1]), fmtn(d[2])));
+                    if same(e.get("parentname"), &c.was) {
+                        match &c.name {
+                            Some(n) => e.set("parentname", n.clone()),
+                            None => e.remove("parentname"),
+                        }
+                    }
+                }
+                None => {
+                    e.remove(ON_KEY);
+                    e.remove("parentname");
+                }
+            },
+            // a parent of a rope from another map: the copy of that thing when it was copied too
+            None => {
+                if let Some(c) = things.values().find(|c| same(e.get("parentname"), &c.was)) {
+                    if let Some(n) = &c.name {
+                        e.set("parentname", n.clone());
+                    }
+                }
+            }
+        }
     }
     // a node whose next one was not copied ends the copy, it must not run on into the original
     for (_, e) in states.iter_mut() {
@@ -487,20 +615,120 @@ pub fn copied(doc: &Doc, states: &mut [(u64, Option<Ent>)]) {
     }
 }
 
-/// Ends on a thing that moved go after it. Joined to the step that moved the thing.
+/// The nodes that go with `things` when they move or are copied: every node of a rope whose two ends are on
+/// them, and the ends on them of other ropes (`whole` false: those stretch, they are not copied).
+pub fn going_with(doc: &Doc, things: &HashSet<u64>) -> (Vec<u64>, Vec<u64>) {
+    let (mut whole, mut ends) = (Vec::new(), Vec::new());
+    if things.is_empty() {
+        return (whole, ends);
+    }
+    for r in ropes(doc) {
+        let on = |i: usize| r.on.get(i).copied().flatten().is_some_and(|t| things.contains(&t));
+        if !r.odd && on(0) && on(r.ids.len() - 1) {
+            whole.extend(r.ids.iter().copied());
+        } else {
+            ends.extend(r.ids.iter().enumerate().filter(|(i, _)| on(*i)).map(|(_, id)| *id));
+        }
+    }
+    (whole, ends)
+}
+
+/// A node moved by `m` with what it is on: its place from the thing stays the same on the moved thing.
+pub fn moved(doc: &Doc, id: u64, m: &dyn Fn([f64; 3]) -> [f64; 3]) -> Option<Ent> {
+    let mut e = doc.get(id).filter(|e| is_node(e))?.clone();
+    let p = m(origin(&e));
+    e.set("origin", fmt3(p));
+    if let Some((tid, _)) = on_of(&e) {
+        if let Some(a) = anchor(doc, tid).map(m) {
+            e.set(ON_KEY, format!("{tid} {} {} {}", fmtn(p[0] - a[0]), fmtn(p[1] - a[1]), fmtn(p[2] - a[2])));
+        }
+    }
+    Some(e)
+}
+
+/// The corners of a brush's plane points.
+fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for l in t.lines() {
+        let Some(v) = l.trim().strip_prefix("\"plane\" \"") else { continue };
+        for p in v.trim_end_matches('"').split(')') {
+            let c: Vec<f64> = p.trim().trim_start_matches('(').split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if c.len() == 3 {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(c[k]);
+                    hi[k] = hi[k].max(c[k]);
+                }
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// The brush thing a point sits on, the smallest when several: where an end goes when its thing became another
+/// (a pole made a door gets a new entity for the same blocks).
+fn holder(doc: &Doc, p: [f64; 3]) -> Option<u64> {
+    const TOUCH: f64 = 1.5;
+    let mut best: Option<(f64, u64)> = None;
+    for (sid, o) in doc.solids() {
+        let Some(tid) = o.entity() else { continue };
+        let Some((lo, hi)) = doc.solid(sid).and_then(solid_box) else { continue };
+        if (0..3).all(|k| p[k] >= lo[k] - TOUCH && p[k] <= hi[k] + TOUCH) {
+            let v = (0..3).map(|k| hi[k] - lo[k]).product::<f64>();
+            if best.is_none_or(|b| v < b.0) {
+                best = Some((v, tid));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// What an end on `tid` says of it: where on it, and the parent when the thing moves in the game and has a name.
+fn attach(doc: &Doc, e: &mut Ent, tid: u64, a: [f64; 3]) {
+    let p = origin(e);
+    e.set(ON_KEY, format!("{tid} {} {} {}", fmtn(p[0] - a[0]), fmtn(p[1] - a[1]), fmtn(p[2] - a[2])));
+    let h = doc.head(tid);
+    let moving = h.as_ref().is_some_and(|h| MOVING.contains(&h.class().to_ascii_lowercase().as_str()));
+    match h.as_ref().and_then(|h| h.get("targetname")).filter(|n| moving && !n.is_empty()) {
+        Some(n) => e.set("parentname", n),
+        None => e.remove("parentname"),
+    }
+}
+
+/// Ends on a thing go after it: moved, renamed, made into another thing (the same blocks under a new entity),
+/// or gone (the end stays where it was, free). Joined to the step that did it, so one undo takes both back.
 pub fn follow(world: &mut World, mut seen: Local<u64>) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
     if ed.revision == *seen {
         return;
     }
+    let doc = &ed.doc;
     let mut fix = Vec::new();
-    for (id, e) in ed.doc.points().filter(|(_, e)| is_node(e)) {
+    for (id, e) in doc.points().filter(|(_, e)| is_node(e)) {
         let Some((tid, d)) = on_of(e) else { continue };
-        let Some(a) = anchor(&ed.doc, tid) else { continue };
-        let want = [a[0] + d[0], a[1] + d[1], a[2] + d[2]];
-        if dist(origin(e), want) > 0.5 {
-            let mut n = e.clone();
-            n.set("origin", fmt3(want));
+        let mut n = e.clone();
+        match anchor(doc, tid) {
+            Some(a) => {
+                let want = [a[0] + d[0], a[1] + d[1], a[2] + d[2]];
+                if dist(origin(&n), want) > 0.5 {
+                    n.set("origin", fmt3(want));
+                }
+                let h = doc.head(tid);
+                let moving = h.as_ref().is_some_and(|h| MOVING.contains(&h.class().to_ascii_lowercase().as_str()));
+                match h.as_ref().and_then(|h| h.get("targetname")).filter(|t| moving && !t.is_empty()) {
+                    Some(t) if n.get("parentname") != Some(t) => n.set("parentname", t),
+                    None if n.get("parentname").is_some() => n.remove("parentname"),
+                    _ => {}
+                }
+            }
+            None => match holder(doc, origin(e)).and_then(|t| anchor(doc, t).map(|a| (t, a))) {
+                Some((t, a)) => attach(doc, &mut n, t, a),
+                None => {
+                    n.remove(ON_KEY);
+                    n.remove("parentname");
+                }
+            },
+        }
+        if &n != e {
             fix.push((id, Some(n)));
         }
     }
@@ -518,7 +746,8 @@ pub struct Drawn {
     rev: u64,
     parts: Vec<Entity>,
     pub ropes: Vec<Rope>,
-    pub curves: Vec<Vec<[f64; 3]>>,
+    /// Each rope's lines as it hangs (one for a plain chain, one a span otherwise).
+    pub curves: Vec<Vec<Vec<[f64; 3]>>>,
     /// Ropes shown, built at `rev`; rebuild time in ms, for the perf check.
     pub build_ms: f32,
 }
@@ -568,7 +797,7 @@ pub fn refresh(world: &mut World) {
     let t0 = std::time::Instant::now();
     let hidden = world.resource::<crate::editor::ViewState>().hidden.clone();
     let ropes: Vec<Rope> = ropes(&world.resource::<Editor>().doc).into_iter().filter(|r| !r.ids.iter().any(|i| hidden.contains(i))).collect();
-    let curves: Vec<Vec<[f64; 3]>> = ropes.iter().map(|r| curve(&r.pts, &r.slacks)).collect();
+    let curves: Vec<Vec<Vec<[f64; 3]>>> = ropes.iter().map(Rope::pieces).collect();
     let old = std::mem::take(&mut world.resource_mut::<Drawn>().parts);
     for e in old {
         if let Ok(e) = world.get_entity_mut(e) {
@@ -579,7 +808,9 @@ pub fn refresh(world: &mut World) {
     for (r, c) in ropes.iter().zip(&curves) {
         let m = crate::vfs::normalize(r.material.trim().trim_end_matches(".vmt"));
         let mesh = by_mat.entry(m).or_insert_with(|| crate::scene::MeshCpu { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), color: None, idx: Vec::new() });
-        tube(c, r.width, mesh);
+        for piece in c {
+            tube(piece, r.width, mesh);
+        }
     }
     let mut parts = Vec::new();
     for (m, mesh) in by_mat {
@@ -654,11 +885,78 @@ mod tests {
         assert_eq!(span([0.0; 3], [100.0, 0.0, 0.0], 0.0).iter().map(|p| p[2]).fold(0.0, f64::min), 0.0);
     }
 
+    fn node(id: u32, class: &str, name: &str, next: &str, at: &str, more: &str) -> String {
+        let next = if next.is_empty() { String::new() } else { format!("\t\"NextKey\" \"{next}\"\n") };
+        format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n{next}\t\"origin\" \"{at}\"\n{more}}}\n")
+    }
+
+    fn doc_of(ents: &[String]) -> Doc {
+        Doc::from_text("t.vmf".into(), format!("world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{}", ents.concat())).unwrap()
+    }
+
+    #[test]
+    fn odd_chains_are_shown_as_they_are() {
+        // a ring: no start, every node drawn, closed
+        let ring = doc_of(&[node(2, START, "a", "b", "0 0 0", ""), node(3, NODE, "b", "c", "100 0 0", ""), node(4, NODE, "c", "a", "100 100 0", "")]);
+        let r = ropes(&ring);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].odd && r[0].ids.len() == 3 && r[0].spans.len() == 3, "{:?}", r[0]);
+        // a node named by two
+        let fork = doc_of(&[node(2, START, "a", "c", "0 0 0", ""), node(3, START, "b", "c", "0 100 0", ""), node(4, NODE, "c", "", "100 0 0", "")]);
+        let r = ropes(&fork);
+        assert!(r.len() == 1 && r[0].odd && r[0].spans.len() == 2, "{r:?}");
+        // one name on two nodes
+        let twice = doc_of(&[node(2, START, "a", "b", "0 0 0", ""), node(3, NODE, "b", "", "100 0 0", ""), node(4, NODE, "b", "", "0 100 0", "")]);
+        let r = ropes(&twice);
+        assert!(r.len() == 1 && r[0].odd && r[0].ids.len() == 3, "{r:?}");
+        // a plain chain is not odd
+        assert!(!ropes(&map(""))[0].odd);
+    }
+
+    #[test]
+    fn a_brush_thing_from_the_file_holds_its_ends() {
+        // a door read from a file has no origin key: it is where its blocks are
+        let side = |id: u32, p: &str| format!("\t\tside\n\t\t{{\n\t\t\t\"id\" \"{id}\"\n\t\t\t\"plane\" \"{p}\"\n\t\t}}\n");
+        let planes = [
+            "(0 0 100) (0 10 100) (10 10 100)",
+            "(0 10 0) (0 0 0) (10 0 0)",
+            "(0 0 0) (0 10 0) (0 10 100)",
+            "(10 10 0) (10 0 0) (10 0 100)",
+            "(10 0 0) (0 0 0) (0 0 100)",
+            "(0 10 0) (10 10 0) (10 10 100)",
+        ];
+        let sides: String = planes.iter().enumerate().map(|(i, p)| side(30 + i as u32, p)).collect();
+        let door = format!("entity\n{{\n\t\"id\" \"8\"\n\t\"classname\" \"func_door\"\n\t\"targetname\" \"door\"\n\tsolid\n\t{{\n\t\t\"id\" \"20\"\n{sides}\t}}\n}}\n");
+        let d = doc_of(&[door, node(2, START, "a", "b", "5 5 100", "\t\"rh_rope_on\" \"8 0 0 50\"\n\t\"parentname\" \"door\"\n"), node(3, NODE, "b", "", "300 0 100", "")]);
+        let a = anchor(&d, 8).unwrap();
+        assert!((0..3).all(|k| a[k] > 0.0 && a[k] < [10.0, 10.0, 100.0][k]), "{a:?}");
+        assert_eq!(holder(&d, [5.0, 5.0, 100.0]), Some(8));
+        assert_eq!(holder(&d, [300.0, 0.0, 100.0]), None);
+        assert_eq!(ropes(&d)[0].on[0], Some(8));
+    }
+
+    #[test]
+    fn a_copy_hangs_on_the_copied_thing() {
+        let d = doc_of(&[
+            node(2, START, "a", "b", "0 0 100", "\t\"rh_rope_on\" \"8 0 0 4\"\n\t\"parentname\" \"door\"\n"),
+            node(3, NODE, "b", "", "100 0 100", "\t\"rh_rope_on\" \"9 0 0 4\"\n"),
+        ]);
+        let mut st: Vec<(u64, Option<Ent>)> = [2u64, 3].iter().map(|i| (*i + 100, d.get(*i).cloned())).collect();
+        let mut things = HashMap::new();
+        things.insert(8, Copied { id: 58, was: Some("door".into()), name: Some("door_2".into()) });
+        copied(&d, &mut st, &things);
+        let e = |i: usize| st[i].1.as_ref().unwrap();
+        assert_eq!(e(0).get(ON_KEY), Some("58 0 0 4"));
+        assert_eq!(e(0).get("parentname"), Some("door_2"));
+        // the other end's thing was not copied: that end hangs free
+        assert_eq!((e(1).get(ON_KEY), e(1).get("parentname")), (None, None));
+    }
+
     #[test]
     fn copies_point_at_each_other() {
         let d = map("");
         let mut st: Vec<(u64, Option<Ent>)> = [2u64, 4, 6].iter().map(|i| (*i + 100, d.get(*i).cloned())).collect();
-        copied(&d, &mut st);
+        copied(&d, &mut st, &HashMap::new());
         let n: Vec<String> = st.iter().map(|(_, e)| e.as_ref().unwrap().get("targetname").unwrap().to_string()).collect();
         assert!(n.iter().all(|x| !["a", "b", "c"].contains(&x.as_str())), "{n:?}");
         let e = |i: usize| st[i].1.as_ref().unwrap();

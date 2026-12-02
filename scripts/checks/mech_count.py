@@ -256,5 +256,31 @@ try:
         check('2 из 3' in words, f'the build says so: {job.get("note")}')
         print(ed.shot('10_piece_note'))
     check(gc and R.head(int(gc[0]['kv']['id'])).get('max') == '3', 'the map itself still counts three')
+
+    # 11. a piece with no lever in it, on a map that opens the gate at start itself: opened once, not twice
+    if ed.rect('job:close'):
+        ed.click('job:close', frames=6)
+    R.cam([200, -420, g + 90], [6, 90])
+    for x in (208, 268):
+        R.click3((x, -80, g + 20))
+        ed.call(cmd='brush', op='transform', r=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], t=[1400, 0, 0])
+        ed.key('Escape')
+    R.save()
+    t11 = open(R.path, encoding='utf-8').read()
+    auto = f'entity\n{{\n\t"id" "99001"\n\t"classname" "logic_auto"\n\t"spawnflags" "1"\n\t"origin" "48 -40 {g + 8}"\n\tconnections\n\t{{\n\t\t"OnMapSpawn" "{gname},Open,,0,-1"\n\t}}\n}}\n'
+    cut = t11.index('\ncameras') if '\ncameras' in t11 else len(t11)
+    open(R.path, 'w', encoding='utf-8').write(t11[:cut + 1] + auto + t11[cut + 1:])
+    R.reopen()
+    R.cam([48, -330, g + 70], [6, 90])
+    R.click3((16, 0, g + 80))
+    bents = R.draft(around='selection')
+    if bents:
+        starts = [r for e in by_class(bents, 'logic_auto') for r in e['out'] if r[0] == 'OnMapSpawn' and r[1] == gname]
+        check(len(starts) == 1, f'BSP of the piece: the gate is opened at start once: {starts}')
+        check(not [e for e in by_class(bents, 'math_counter') if any(r[1] == gname for r in e['out'])], 'BSP of the piece: no counter for the gate, no lever in the piece')
+        check(len(by_class(bents, 'func_rot_button')) == 0, 'BSP of the piece: no lever')
+        words = json.dumps(getattr(R, 'job', None) or {}, ensure_ascii=False)
+        check('выполнится само' in words, 'the build says the gate opens by itself')
+        print(ed.shot('11_piece_start'))
 finally:
     R.done()

@@ -1846,7 +1846,7 @@ fn carried(world: &World, since: u64) -> Carried {
     let faces: HashSet<u64> = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).flat_map(crate::carry::side_ids).collect();
     for (id, e) in ed.doc.points() {
         // a counter is not seen in the view: one going along would be a thing nobody can find
-        if id < since || GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) || crate::mechcount::backstage(e) {
+        if id < since || GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) || crate::mechcount::backstage(e) || crate::rope::is_node(e) {
             continue;
         }
         if crate::carry::is_overlay(e) && crate::carry::overlay_sides(e).iter().any(|f| faces.contains(f)) {
@@ -2059,6 +2059,16 @@ fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u6
         tf.rotation = q * tf.rotation;
         editor::set_transform(&mut e, &tf);
         ents.push((*id, Some(e)));
+    }
+    // ropes on what moves: a rope with both ends on it goes whole, one end of another rope goes with its thing
+    let things: HashSet<u64> = solids.iter().filter_map(|s| s.2.entity()).chain(carried.iter().copied()).collect();
+    let (whole, ends) = crate::rope::going_with(&ed.doc, &things);
+    for id in whole.into_iter().chain(ends) {
+        if !carried.contains(&id) && !ents.iter().any(|e| e.0 == id) {
+            if let Some(e) = crate::rope::moved(&ed.doc, id, &|p| m.point(p)) {
+                ents.push((id, Some(e)));
+            }
+        }
     }
     (solids, ents)
 }
@@ -3060,6 +3070,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let m = Rigid::translate(d);
             let (mut solids, mut ents) = moved_states(world, &m);
+            {
+                let doc = &world.resource::<Editor>().doc;
+                let have: HashSet<u64> = ents.iter().map(|e| e.0).collect();
+                let partial: HashSet<u64> = crate::rope::ropes(doc).into_iter().filter(|r| !r.ids.iter().all(|i| have.contains(i))).flat_map(|r| r.ids).collect();
+                ents.retain(|e| !partial.contains(&e.0));
+            }
             let counted = {
                 let ed = world.resource::<Editor>();
                 let ix = crate::mech::index(&ed.doc, 0);
@@ -3124,7 +3140,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 for (src, e) in ents.iter_mut() {
                     let Some(x) = e.as_mut() else { continue };
                     let c = x.class().to_ascii_lowercase();
-                    if c == "func_useableladder" || c == "info_ladder_dismount" || x.get("targetname").is_none_or(|n| n.is_empty()) {
+                    if c == "func_useableladder" || c == "info_ladder_dismount" || crate::rope::is_node(x) || x.get("targetname").is_none_or(|n| n.is_empty()) {
                         continue;
                     }
                     let mut h = crate::doc::Head { kv: std::mem::take(&mut x.kv), conn: x.conn() };
@@ -3155,7 +3171,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         }
                     }
                     for (_, e) in ents.iter_mut() {
-                        let Some(x) = e.as_mut() else { continue };
+                        let Some(x) = e.as_mut().filter(|x| !crate::rope::is_node(x)) else { continue };
                         let conn = x.conn();
                         if !conn.is_empty() {
                             let now = crate::mech::retarget(&conn, &map, nl, sep);
@@ -3165,10 +3181,24 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         crate::mech::retarget_keys(&mut x.kv, &map);
                     }
                 }
+                let mut things: HashMap<u64, crate::rope::Copied> = HashMap::new();
+                for (src, o) in &new_owner {
+                    if let SolidOwner::New { id, kv, .. } = o {
+                        let was = ed.doc.head(*src).and_then(|h| h.get("targetname").map(str::to_string));
+                        let name = kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("targetname")).map(|(_, v)| v.clone());
+                        things.insert(*src, crate::rope::Copied { id: *id, was, name });
+                    }
+                }
                 for (id, e) in ents.iter_mut() {
+                    let src = *id;
                     *id = ed.doc.alloc_id();
                     *e = e.take().map(|x| editor::clone_for_copy(&x));
+                    if let Some(x) = e.as_ref().filter(|x| !crate::rope::is_node(x)) {
+                        let was = ed.doc.get(src).and_then(|o| o.get("targetname").map(str::to_string));
+                        things.insert(src, crate::rope::Copied { id: *id, was, name: x.get("targetname").map(str::to_string) });
+                    }
                 }
+                crate::rope::copied(&ed.doc, &mut ents, &things);
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
             // an overlay copied along lies on the copied faces; one with none of its faces copied is not copied
@@ -3201,7 +3231,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             {
                 // the copy carries the copies of the things, not the originals it now stands on
                 let mut s = world.resource_mut::<BrushSel>();
-                s.carried = ents.iter().map(|(id, _)| *id).collect();
+                s.carried = ents.iter().filter(|(_, e)| !e.as_ref().is_some_and(crate::rope::is_node)).map(|(id, _)| *id).collect();
                 s.carried_solids = carried_new;
                 s.carried_key = Some((s.ids.iter().copied().collect(), s.take_along));
                 s.carried_rev = rev;

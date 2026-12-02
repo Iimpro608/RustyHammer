@@ -844,6 +844,12 @@ impl Action {
         "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab",
     ];
 
+    /// Saving, building, opening another map or selecting another thing: a number typed into a card and not yet
+    /// taken with Enter is taken first, for the thing it was typed for.
+    pub fn leaves_fields(&self) -> bool {
+        matches!(self, Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit)
+    }
+
     fn needs_scene(&self) -> bool {
         !matches!(
             self,
@@ -916,6 +922,9 @@ pub struct Actions {
     tx: mpsc::Sender<Pending>,
     rx: Mutex<mpsc::Receiver<Pending>>,
     queue: VecDeque<Pending>,
+    /// Actions that leave what a field is typed into (save, build, open, select), held a few frames while the
+    /// field gives up its focus and writes what was typed: (frames left, the actions in their order).
+    held: Option<(u8, VecDeque<Pending>)>,
     job: Option<Job>,
     /// A window shot taken while a map loads, so the loading screen itself can be checked.
     side: Option<Job>,
@@ -965,7 +974,8 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(),
+            held: None, job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -2071,17 +2081,38 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                 }
             };
+            // a rope is copied whole: any node of it picked, or both its ends on things copied
+            let ids: Vec<u64> = {
+                let doc = &world.resource::<Editor>().doc;
+                let things: HashSet<u64> = ids.iter().copied().filter(|i| !doc.get(*i).is_some_and(crate::rope::is_node)).collect();
+                let mut all = ids.clone();
+                for r in crate::rope::ropes(doc) {
+                    if r.ids.iter().any(|i| ids.contains(i)) {
+                        all.extend(r.ids.iter().copied());
+                    }
+                }
+                all.extend(crate::rope::going_with(doc, &things).0);
+                let mut seen = HashSet::new();
+                all.retain(|i| seen.insert(*i));
+                all
+            };
             let mut states = Vec::new();
             let mut new_ids = Vec::new();
+            let mut things = std::collections::HashMap::new();
             for id in &ids {
-                let mut e = editor::clone_for_copy(&get_ent(world, *id));
+                let was = get_ent(world, *id);
+                let mut e = editor::clone_for_copy(&was);
                 let o = e.vec3("origin").unwrap_or([0.0; 3]);
                 e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
                 let nid = world.resource_mut::<Editor>().doc.alloc_id();
                 new_ids.push(nid);
+                if !crate::rope::is_node(&was) {
+                    let name = was.get("targetname").map(str::to_string);
+                    things.insert(*id, crate::rope::Copied { id: nid, was: name.clone(), name });
+                }
                 states.push((nid, Some(e)));
             }
-            crate::rope::copied(&world.resource::<Editor>().doc, &mut states);
+            crate::rope::copied(&world.resource::<Editor>().doc, &mut states, &things);
             let counted = {
                 let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
                 ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())
@@ -3216,8 +3247,36 @@ pub fn run_actions(world: &mut World) {
             return;
         }
     }
+    // what was typed into a field goes in before the action that leaves it
+    let released = {
+        let mut a = world.resource_mut::<Actions>();
+        match a.held.take() {
+            Some((0, held)) => {
+                a.queue.extend(held);
+                true
+            }
+            Some((n, held)) => {
+                a.held = Some((n - 1, held));
+                false
+            }
+            None => false,
+        }
+    };
+    let typing = world.get_resource::<crate::ui::UiState>().is_some_and(|u| u.is_typing());
     // several quick actions per frame, so a scripted session does not crawl at the frame rate
     for _ in 0..32 {
+        if world.resource::<Actions>().held.is_some() {
+            return;
+        }
+        if typing && !released && world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
+            let mut a = world.resource_mut::<Actions>();
+            let rest = std::mem::take(&mut a.queue);
+            a.held = Some((2, rest));
+            if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+                u.drop_focus();
+            }
+            return;
+        }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
         let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
         let failed = world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()));

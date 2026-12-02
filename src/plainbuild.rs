@@ -631,14 +631,16 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
         let what = what.unwrap_or_else(|| name.clone());
         if now == 0 {
             d.put(id, None)?;
-            let rows: Vec<crate::outputs::Output> = hits.iter().map(|r| crate::outputs::Output { event: "OnMapSpawn".into(), sep, ..r.clone() }).collect();
-            let mut a = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
-            a.set("classname", "logic_auto");
-            a.set("origin", e.get("origin").unwrap_or("0 0 0"));
-            a.set("spawnflags", "1");
-            a.set_conn(&crate::outputs::splice("", &rows, nl_of(&d), sep));
-            let aid = d.alloc_id();
-            d.put(aid, Some(a))?;
+            let rows = at_start(&d, &hits, sep);
+            if !rows.is_empty() {
+                let mut a = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+                a.set("classname", "logic_auto");
+                a.set("origin", e.get("origin").unwrap_or("0 0 0"));
+                a.set("spawnflags", "1");
+                a.set_conn(&crate::outputs::splice("", &rows, nl_of(&d), sep));
+                let aid = d.alloc_id();
+                d.put(aid, Some(a))?;
+            }
             notes.push(format!("«По счёту» у «{what}»: в кусок не попала ни одна кнопка или рычаг — в пробной сборке действие выполнится само в начале игры."));
         } else if e.get(crate::mechcount::MODE_KEY) == Some("all") || e.get("max").and_then(|m| m.trim().parse::<f64>().ok()) == Some(before as f64) {
             e.set("max", &now.to_string());
@@ -669,6 +671,34 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
     e.set("angles", "0 0 0");
     d.put(id, Some(e))?;
     Ok((d.render(), kept_solids, kept_points, notes))
+}
+
+/// The counter's actions done once at map start instead: a toggle becomes what it would do to a thing standing
+/// at rest (a door opens, a lamp lights, a wheel starts), and an action the map already does at start to the same
+/// thing is not done twice (two toggles would cancel).
+fn at_start(d: &crate::doc::Doc, hits: &[crate::outputs::Output], sep: char) -> Vec<crate::outputs::Output> {
+    let heads = d.heads();
+    let class_of = |target: &str| heads.iter().find(|(_, h)| h.get("targetname").is_some_and(|n| crate::outputs::names(target, n))).map(|(_, h)| h.class().to_ascii_lowercase());
+    let already: Vec<crate::outputs::Output> = heads
+        .iter()
+        .flat_map(|(_, h)| crate::outputs::rows(&h.conn))
+        .filter(|r| r.event.eq_ignore_ascii_case("OnMapSpawn") || r.event.eq_ignore_ascii_case("OnNewGame"))
+        .collect();
+    let mut out: Vec<crate::outputs::Output> = Vec::new();
+    for r in hits {
+        let input = match (r.input.to_ascii_lowercase().as_str(), class_of(&r.target).as_deref()) {
+            ("toggle", Some(c)) if c.starts_with("func_door") || c == "prop_door_rotating" || c == "func_movelinear" => "Open".to_string(),
+            ("toggle", Some(c)) if c.starts_with("light") => "TurnOn".to_string(),
+            ("toggle", Some("func_rotating")) => "Start".to_string(),
+            _ => r.input.clone(),
+        };
+        let same_thing = |o: &crate::outputs::Output| o.target.eq_ignore_ascii_case(&r.target);
+        if already.iter().any(|o| same_thing(o) && (o.input.eq_ignore_ascii_case(&input) || o.input.eq_ignore_ascii_case(&r.input))) || out.iter().any(|o| same_thing(o) && o.input.eq_ignore_ascii_case(&input)) {
+            continue;
+        }
+        out.push(crate::outputs::Output { event: "OnMapSpawn".into(), input, sep, ..r.clone() });
+    }
+    out
 }
 
 fn nl_of(d: &crate::doc::Doc) -> &'static str {
@@ -1501,6 +1531,26 @@ mod tests {
         let (out, _, _, notes) = cut_area(Path::new("t.vmf"), none_in, bx, [0.0; 3]).unwrap();
         assert!(!out.contains("math_counter") && out.contains("logic_auto") && out.contains("OnMapSpawn"), "{out}");
         assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn a_piece_opens_at_start_once() {
+        let ent = |id: u32, class: &str, name: &str, at: &str, more: &str| {
+            format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{at}\"\n{more}}}\n")
+        };
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n".to_string();
+        let counter = |input: &str| ent(9, "math_counter", "c", "0 0 0", &format!("\t\"rh_count\" \"all\"\n\t\"max\" \"1\"\n\tconnections\n\t{{\n\t\t\"OnHitMax\" \"gate,{input},,0,-1\"\n\t}}\n"));
+        let press = ent(3, "logic_relay", "k", "900 0 0", "\tconnections\n\t{\n\t\t\"OnTrigger\" \"c,Add,1,0,-1\"\n\t}\n");
+        let gate = ent(2, "func_door_rotating", "gate", "0 0 0", "");
+        let bx = [-100.0, -100.0, -100.0, 100.0, 100.0, 100.0];
+        let starts = |out: &str| out.matches("\"OnMapSpawn\" \"gate").count();
+        // a toggle at start is an opening: a door at rest only opens
+        let (out, ..) = cut_area(Path::new("t.vmf"), world.clone() + &gate + &counter("Toggle") + &press, bx, [0.0; 3]).unwrap();
+        assert!(out.contains("\"OnMapSpawn\" \"gate,Open,,0,-1\"") && starts(&out) == 1, "{out}");
+        // the map opens the gate at start itself: not a second time
+        let auto = ent(7, "logic_auto", "", "0 0 0", "\tconnections\n\t{\n\t\t\"OnMapSpawn\" \"gate,Toggle,,0,-1\"\n\t}\n");
+        let (out, ..) = cut_area(Path::new("t.vmf"), world + &gate + &auto + &counter("Toggle") + &press, bx, [0.0; 3]).unwrap();
+        assert_eq!(starts(&out), 1, "{out}");
     }
 
     fn proj(output: &str) -> Located {

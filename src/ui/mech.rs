@@ -223,7 +223,7 @@ fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key
     let touched = r.drag_stopped() || r.lost_focus();
     if taken && (!outside || touched) {
         m.drag = None;
-        if (v as f64 - cur).abs() > 1e-4 {
+        if v.is_finite() && (v as f64 - cur).abs() > 1e-4 {
             set(actions, id, &[(key, fmt_num(v))]);
         }
     }
@@ -249,7 +249,7 @@ fn comma<'a>(dv: egui::DragValue<'a>, suffix: &str) -> egui::DragValue<'a> {
         .custom_parser(move |t| {
             let t = t.trim();
             let t = if b.is_empty() { t } else { t.trim_end_matches(b.as_str()) };
-            t.trim().replace(',', ".").parse().ok()
+            super::prop::finite(&t.replace(',', "."))
         })
 }
 

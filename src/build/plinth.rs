@@ -283,6 +283,28 @@ pub fn deleted(parts: &[Found], gone: &[u64]) -> Vec<u64> {
     out
 }
 
+/// Plinths a delete of `gone` keeps but leaves alone in their group, which would make them foundations of
+/// their own: each goes over to the group of a wall still standing on it. (plinth, the same with that group)
+pub fn kept_alone(parts: &[Found], gone: &[u64]) -> Vec<(u64, Built)> {
+    let on = riders_all(parts);
+    let mut out = Vec::new();
+    for f in parts {
+        let (Some(_), Some(g)) = (slab_of(f), f.built.group.as_deref()) else { continue };
+        if gone.contains(&f.ent) {
+            continue;
+        }
+        let rest = parts.iter().any(|x| x.ent != f.ent && !gone.contains(&x.ent) && x.built.group.as_deref() == Some(g));
+        if rest {
+            continue;
+        }
+        let stay = on.get(&f.ent).and_then(|r| r.iter().find(|w| !gone.contains(w))).and_then(|w| parts.iter().find(|x| x.ent == *w));
+        if let Some(w) = stay {
+            out.push((f.ent, Built { part: f.built.part.clone(), group: w.built.group.clone() }));
+        }
+    }
+    out
+}
+
 fn wall_box(w: &Wall) -> Rect {
     let e = w.t / 2.0 + LEDGE;
     Rect { x0: w.a[0].min(w.b[0]) - e, y0: w.a[1].min(w.b[1]) - e, x1: w.a[0].max(w.b[0]) + e, y1: w.a[1].max(w.b[1]) + e }
@@ -433,7 +455,15 @@ mod tests {
         }
         assert_eq!(of_group(&parts, "r2"), vec![10]);
         // the first room deleted leaves it under the second
-        assert!(!deleted(&parts, &[1, 2, 3, 4, 10]).contains(&10));
+        let gone = deleted(&parts, &[1, 2, 3, 4, 10]);
+        assert!(!gone.contains(&10));
+        // and gives it the second room's group, or alone in "r1" it would stop following the second room
+        let kept = kept_alone(&parts, &gone);
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].0, kept[0].1.group.as_deref()), (10, Some("r2")));
+        let after: Vec<Found> = parts.iter().filter(|f| !gone.contains(&f.ent) && f.ent != 10).cloned().chain([Found { ent: 10, solids: vec![], built: kept[0].1.clone() }]).collect();
+        assert_eq!(of_group(&after, "r2"), vec![10]);
+        assert!(kept_alone(&parts, &[2]).is_empty());
         assert!(taken_along(&parts, &|e| e <= 4).is_empty());
         // the second room's far wall moved out: only that side of the block follows
         let mut w6 = parts[6].built.clone();

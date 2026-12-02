@@ -75,9 +75,25 @@ n0 = look('start')
 e.check(n0 > 20, f'the audit reads the text on screen ({n0} texts)')
 ps, over = panels_apart(rects())
 e.shot('fit_start_panels')
-# «С чего начать» shows only over a map as «Новая карта» made it; on a sandbox with a real map it is checked at the end
-starter_now = 'starter:panel' in ps
 e.check('keys:panel' in ps and not over, f'{SIZE}: the panels over the view at the start cover none of each other: {sorted(ps)}, over {over}')
+# «С чего начать» shows only over a map as «Новая карта» made it, with no window open: on a sandbox with a real map
+# a new one is made for it, then the sandbox's map is opened again for the rest
+if 'starter:panel' not in ps:
+    back = e.call(cmd='app', op='state').get('map')
+    new_map(e, 'fit_starter')
+    e.settle(30)
+    until(lambda: rects().get('starter:panel'), 20)
+    look('new_map')
+    ps, over = panels_apart(rects())
+    e.shot('fit_new_map_panels')
+    e.call(cmd='app', op='open', path=back, force=True)
+    until(lambda: e.call(cmd='app', op='state').get('map') == back and e.call(cmd='status').get('loaded'), 120)
+    e.wait_loaded()
+    e.settle(20)
+    e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
+    e.settle(10)
+e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
+        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}')
 
 # ---------------------------------------------------------------- a toast clear of the panels at the bottom
 # saving the sandbox's map says «Сохранено: …» in a toast, with the keys panel and the light offer shown
@@ -144,17 +160,6 @@ for w in WINDOWS:
     look(f'win_{w[:12]}')
     esc(2)
     e.settle(4)
-
-if not starter_now:
-    esc(2)
-    new_map(e, 'fit_starter')
-    e.settle(30)
-    until(lambda: rects().get('starter:panel'), 20)
-    look('new_map')
-    ps, over = panels_apart(rects())
-    e.shot('fit_new_map_panels')
-e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
-        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}')
 
 for b in bad:
     print('  ', b)

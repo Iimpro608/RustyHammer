@@ -742,6 +742,11 @@ fn slab(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> Option<f64> {
 }
 
 impl Brushes {
+    /// The ground: displacement triangles, without see-through materials (water among them).
+    pub fn ground_tris(&self) -> &[[Vec3; 3]] {
+        &self.static_tris
+    }
+
     pub(crate) fn pickable(&self, id: u64) -> bool {
         self.info.get(&id).is_some_and(|i| !i.geo.disp && (!i.geo.tools || i.geo.trigger || i.geo.clip) && !self.hidden.contains(&id) && self.shown(i))
     }

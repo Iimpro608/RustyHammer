@@ -177,7 +177,7 @@ pub fn dialog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions) {
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                let r = ui.button("Добавить в выделение");
+                let r = ui.button(format!("Добавить в выделение: ещё {} {}", o.more, crate::names::plural(o.more, "вещь", "вещи", "вещей"))).on_hover_text("Всё, к чему ведут связи, и дальше по цепочке");
                 theme::mark(ui.ctx(), "prefab:outside:add", r.rect);
                 if r.clicked() {
                     actions.push(Action::Prefab(PrefabReq::Include { names: o.links.iter().map(|l| l.target.clone()).collect() }));

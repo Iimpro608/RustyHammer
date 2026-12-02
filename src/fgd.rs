@@ -138,16 +138,35 @@ fn decode(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { HIGH[(b - 0x80) as usize] } else { b as char }).collect()
 }
 
+/// The file when it fits in `left` bytes: the size is asked first, and no more than that is ever read.
+/// `Err(true)` when it is bigger, `Err(false)` when it cannot be read.
+fn read_bounded(path: &Path, left: usize) -> Result<Vec<u8>, bool> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|_| false)?;
+    if f.metadata().map_err(|_| false)?.len() > left as u64 {
+        return Err(true);
+    }
+    let mut bytes = Vec::new();
+    f.take(left as u64 + 1).read_to_end(&mut bytes).map_err(|_| false)?;
+    if bytes.len() > left {
+        return Err(true);
+    }
+    Ok(bytes)
+}
+
 fn load_file(path: &Path, raw: &mut Vec<Class>, seen: &mut HashSet<PathBuf>, read_from: &mut Vec<PathBuf>, depth: usize, total: &mut usize) {
     if depth > MAX_DEPTH || !seen.insert(normal(path)) {
         return;
     }
-    let Ok(bytes) = std::fs::read(path) else { return };
+    let bytes = match read_bounded(path, MAX_BYTES.saturating_sub(*total)) {
+        Ok(b) => b,
+        Err(true) => {
+            crate::wlog!("описания игровых объектов: больше {} МБ, {} не прочитан", MAX_BYTES >> 20, path.display());
+            return;
+        }
+        Err(false) => return,
+    };
     *total += bytes.len();
-    if *total > MAX_BYTES {
-        crate::wlog!("описания игровых объектов: больше {} МБ, {} не прочитан", MAX_BYTES >> 20, path.display());
-        return;
-    }
     let text = decode(&bytes);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut includes = Vec::new();
@@ -519,6 +538,10 @@ mod tests {
         assert_eq!(f.class("thing_a").unwrap().desc.trim(), "Thing ©");
         std::fs::write(d.join("u.fgd"), "@PointClass = thing_u : \"Ящик\" []\n").unwrap();
         assert_eq!(Fgd::read(&[d.join("u.fgd")]).class("thing_u").unwrap().desc, "Ящик");
+        // a file over what is left is refused by its size, not read
+        assert_eq!(read_bounded(&a, bytes.len()).map(|b| b.len()), Ok(bytes.len()));
+        assert_eq!(read_bounded(&a, bytes.len() - 1), Err(true));
+        assert_eq!(read_bounded(&d.join("none.fgd"), 100), Err(false));
         let _ = std::fs::remove_dir_all(&d);
     }
     const SAMPLE: &str = r#"

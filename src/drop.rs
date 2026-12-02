@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use bevy::prelude::*;
@@ -82,7 +83,19 @@ struct Run {
     made: Vec<u64>,
     stroke: Option<u64>,
     bounds: (Vec3, Vec3),
+    /// The map the fall started on ([`MAP`] then).
+    map: u64,
+    /// What stood still around: counts and the time it took to gather.
+    still: Value,
+    /// The redo steps and history branch from before the copies were put in, for Esc to give back.
+    kept: Option<(Vec<editor::Group>, u64)>,
 }
+
+/// Bumped whenever the open map is replaced or closed: a fall belongs to the map it started on.
+static MAP: AtomicU64 = AtomicU64::new(0);
+
+/// Said when something would change the map while things fall.
+pub const WAIT: &str = "Подождите, пока вещи улягутся — или Esc";
 
 #[derive(Resource, Default)]
 pub struct Dropping {
@@ -94,6 +107,53 @@ pub struct Dropping {
 impl Dropping {
     pub fn active(&self) -> bool {
         self.run.is_some()
+    }
+}
+
+/// Whether `a` must wait for the fall to end: anything that changes the map, the selection or the history.
+/// Opening or closing a map, or quitting, first puts everything back as Esc does.
+pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> {
+    use crate::actions::Action as A;
+    if !world.resource::<Dropping>().active() {
+        return None;
+    }
+    if crate::actions::replaces_map(a) || matches!(a, A::Quit) {
+        cancel(world);
+        return None;
+    }
+    let free = matches!(
+        a,
+        A::Status
+            | A::Perf { .. }
+            | A::Camera { .. }
+            | A::Shot { .. }
+            | A::WindowShot { .. }
+            | A::List { .. }
+            | A::Raycast { .. }
+            | A::Focus { .. }
+            | A::Goto { .. }
+            | A::View { .. }
+            | A::Where { .. }
+            | A::Stats { .. }
+            | A::Limits { .. }
+            | A::Problems { .. }
+            | A::Input { .. }
+            | A::Ui(_)
+            | A::Explain { .. }
+            | A::Thumbs { .. }
+            | A::Measure { .. }
+            | A::Drop(DropReq::Status | DropReq::Cancel | DropReq::Shape { .. })
+    ) || matches!(a, A::House(r) if r.op == "screen");
+    (!free).then(|| WAIT.to_string())
+}
+
+/// The open map is about to be replaced or closed: a fall still running is dropped without writing anything.
+pub fn map_replaced(world: &mut World) {
+    MAP.fetch_add(1, Ordering::Relaxed);
+    if let Some(mut d) = world.get_resource_mut::<Dropping>() {
+        if d.run.take().is_some() {
+            d.last = Some(json!({"cancelled": true, "map_closed": true}));
+        }
     }
 }
 
@@ -165,25 +225,42 @@ fn overlaps(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
     a.0.x <= b.1.x && a.1.x >= b.0.x && a.0.y <= b.1.y && a.1.y >= b.0.y && a.0.z <= b.1.z && a.1.z >= b.0.z
 }
 
-/// The still world round `region` (Bevy inches): displacements and other ground as surfaces, solid brushes as
-/// solids, models with a shape that are not falling. Returns how many of each.
+/// The still world round `region` (Bevy inches): displacements as surfaces, solid brushes as solids, models
+/// that are not falling by their shape (their box when the shape cannot be read). Water, triggers and other
+/// brushes things pass through in the game are left out. Only what lies in the region is looked at closely:
+/// the brushes and the ground are picked by their boxes first. Returns how many of each and the time taken.
 fn add_still(world: &mut World, pw: &mut rp::PhysicsWorld, region: (Vec3, Vec3), falling: &HashSet<u64>) -> Value {
+    let t0 = Instant::now();
     let fixed = pw.insert_body(rp::RigidBodyBuilder::fixed());
-    let (verts, idx) = {
-        let ed = world.resource::<Editor>();
+    let (verts, idx, candidates) = {
+        let Some(b) = world.get_resource::<crate::brushes::Brushes>() else {
+            return json!({"ground_tris": 0, "solids": 0, "models": 0, "ms": 0.0});
+        };
         let mut verts: Vec<rp::Vector> = Vec::new();
         let mut idx: Vec<[u32; 3]> = Vec::new();
-        for t in ed.world_bvh.ground_tris() {
+        for t in b.ground_tris() {
             let lo = t[0].min(t[1]).min(t[2]);
             let hi = t[0].max(t[1]).max(t[2]);
             if !overlaps((lo, hi), region) || (t[1] - t[0]).cross(t[2] - t[0]).length_squared() < 1e-6 {
                 continue;
             }
-            let b = verts.len() as u32;
+            let n = verts.len() as u32;
             verts.extend(t.iter().map(|p| v(*p / INCH)));
-            idx.push([b, b + 1, b + 2]);
+            idx.push([n, n + 1, n + 2]);
         }
-        (verts, idx)
+        // in id order: the same map always builds the same world
+        let mut candidates: Vec<(u64, SolidOwner, bool)> = b
+            .info
+            .iter()
+            .filter(|(_, i)| !i.geo.disp && !i.geo.water && !i.geo.trigger)
+            .filter(|(_, i)| {
+                let (a, c) = (Vec3::from_array(crate::scene::to_bevy(i.geo.lo)), Vec3::from_array(crate::scene::to_bevy(i.geo.hi)));
+                overlaps((a.min(c), a.max(c)), region)
+            })
+            .map(|(id, i)| (*id, i.owner.clone(), i.geo.tools))
+            .collect();
+        candidates.sort_unstable_by_key(|c| c.0);
+        (verts, idx, candidates)
     };
     let n_tris = idx.len();
     if !idx.is_empty() {
@@ -192,34 +269,24 @@ fn add_still(world: &mut World, pw: &mut rp::PhysicsWorld, region: (Vec3, Vec3),
         }
     }
     let solids: Vec<Vec<rp::Vector>> = {
-        let ed = world.resource::<Editor>();
-        let doc = &ed.doc;
+        let doc = &world.resource::<Editor>().doc;
         let mut out = Vec::new();
-        // in id order: the same map always builds the same world
-        let mut all: Vec<(u64, &SolidOwner)> = doc.solids().collect();
-        all.sort_unstable_by_key(|(id, _)| *id);
-        for (sid, owner) in all {
+        for (sid, owner, tools) in candidates {
             if let SolidOwner::Entity(e) = owner {
-                if doc.get(*e).is_some_and(|x| passable(x.class())) {
+                if doc.get(e).is_some_and(|x| passable(x.class())) {
                     continue;
                 }
             }
             let Some(text) = doc.solid(sid) else { continue };
-            if crate::brushedit::has_disp(text) {
-                continue;
+            if tools {
+                let mats: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("\"material\" \"")).map(|m| m.trim_end_matches('"')).collect();
+                if !mats.is_empty() && mats.iter().all(|m| passable_material(m)) {
+                    continue;
+                }
             }
-            let mats: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("\"material\" \"")).map(|m| m.trim_end_matches('"')).collect();
-            if !mats.is_empty() && mats.iter().all(|m| passable_material(m)) {
-                continue;
-            }
-            let pts: Vec<Vec3> = crate::reshape::corners(text).into_iter().map(|c| Vec3::from_array(crate::scene::to_bevy(c))).collect();
-            if pts.len() < 4 {
-                continue;
-            }
-            let lo = pts.iter().fold(Vec3::splat(f32::MAX), |a, p| a.min(*p));
-            let hi = pts.iter().fold(Vec3::splat(f32::MIN), |a, p| a.max(*p));
-            if overlaps((lo, hi), region) {
-                out.push(pts.into_iter().map(|p| v(p / INCH)).collect());
+            let pts: Vec<rp::Vector> = crate::reshape::corners(text).into_iter().map(|c| v(Vec3::from_array(crate::scene::to_bevy(c)) / INCH)).collect();
+            if pts.len() >= 4 {
+                out.push(pts);
             }
         }
         out
@@ -231,28 +298,37 @@ fn add_still(world: &mut World, pw: &mut rp::PhysicsWorld, region: (Vec3, Vec3),
             n_solids += 1;
         }
     }
-    let mut n_props = 0;
-    let props: Vec<(String, Transform)> = {
+    let props: Vec<(String, Transform, Vec3, Vec3)> = {
         let ed = world.resource::<Editor>();
         let picks = &world.resource::<Ents>().pick;
         ed.doc
             .points()
-            .filter(|(id, e)| !falling.contains(id) && is_model(e) && picks.get(id).is_some_and(|p| overlaps((p.lo, p.hi), region)))
-            .map(|(_, e)| (e.get("model").unwrap_or_default().to_string(), editor::ent_transform(e)))
+            .filter(|(id, e)| !falling.contains(id) && is_model(e) && e.get("solid") != Some("0"))
+            .filter_map(|(id, e)| picks.get(&id).filter(|p| overlaps((p.lo, p.hi), region)).map(|p| (e, p.local_min, p.local_max)))
+            .map(|(e, a, b)| (e.get("model").unwrap_or_default().to_string(), editor::ent_transform(e), a, b))
             .collect()
     };
-    for (m, tf) in props {
-        let Some(s) = shape_of(world, &m) else { continue };
-        let pieces = hulls(&s, tf.scale.x);
+    let (mut n_props, mut n_boxes) = (0, 0);
+    for (m, tf, a, c) in props {
         let b = pw.insert_body(rp::RigidBodyBuilder::fixed().pose(pose(&tf)));
+        let pieces = shape_of(world, &m).map(|s| hulls(&s, tf.scale.x)).unwrap_or_default();
+        if pieces.is_empty() {
+            // no shape to read: its drawn box stands in, so nothing falls through it
+            let (half, mid) = ((c - a) * tf.scale / 2.0 / INCH, (a + c) * tf.scale / 2.0 / INCH);
+            if half.min_element() <= 0.0 {
+                continue;
+            }
+            pw.insert_collider(rp::ColliderBuilder::cuboid(half.x, half.y, half.z).translation(v(mid)).friction(0.7), Some(b));
+            n_boxes += 1;
+            continue;
+        }
         for h in pieces {
             pw.insert_collider(rp::ColliderBuilder::new(h).friction(0.7), Some(b));
         }
         n_props += 1;
     }
-    json!({"ground_tris": n_tris, "solids": n_solids, "models": n_props})
+    json!({"ground_tris": n_tris, "solids": n_solids, "models": n_props, "model_boxes": n_boxes, "ms": t0.elapsed().as_secs_f64() * 1000.0})
 }
-
 /// Puts the falling things into a fresh physics world; things without a shape go to `straight`.
 fn prepare(world: &mut World, ids: &[u64], label: &'static str, made: Vec<u64>, stroke: Option<u64>) -> ActionResult {
     if world.resource::<Dropping>().active() {
@@ -310,7 +386,7 @@ fn prepare(world: &mut World, ids: &[u64], label: &'static str, made: Vec<u64>, 
         bodies.push(Body { id, h, start: tf, lost: false });
     }
     let r = json!({"started": true, "falling": bodies.iter().map(|b| b.id).collect::<Vec<_>>(), "straight": straight.iter().map(|s| s.0).collect::<Vec<_>>(), "made": made, "still": still});
-    let run = Run { pw, bodies, straight, steps: 0, rest: Rest::default(), t0: Instant::now(), label, made, stroke, bounds };
+    let run = Run { pw, bodies, straight, steps: 0, rest: Rest::default(), t0: Instant::now(), label, made, stroke, bounds, map: MAP.load(Ordering::Relaxed), still: still.clone(), kept: None };
     let mut d = world.resource_mut::<Dropping>();
     d.run = Some(run);
     d.last = None;
@@ -402,9 +478,17 @@ fn scatter(world: &mut World, ids: Option<Vec<u64>>, count: u32, radius: f32, se
         }
     }
     let stroke = Some(0xd809_0000_0000 ^ seed.wrapping_add(made[0]));
+    let kept = {
+        let h = world.resource::<editor::History>();
+        (h.redo.clone(), h.branch)
+    };
     editor::apply_stroke(world, "Набросать", states, stroke)?;
     let made2 = made.clone();
-    prepare(world, &made2, "Набросать", made, stroke)
+    let r = prepare(world, &made2, "Набросать", made, stroke)?;
+    if let Some(run) = world.resource_mut::<Dropping>().run.as_mut() {
+        run.kept = Some(kept);
+    }
+    Ok(r)
 }
 
 pub fn action(world: &mut World, r: DropReq) -> ActionResult {
@@ -462,12 +546,44 @@ fn cancel(world: &mut World) {
     for b in &run.bodies {
         show(world, b.id, b.start);
     }
-    if !run.made.is_empty() {
-        editor::undo(world, false);
-        world.resource_mut::<editor::History>().redo.pop();
+    if let (false, Some(stroke)) = (run.made.is_empty(), run.stroke) {
+        take_back_copies(world, &run.made, stroke, run.kept);
     }
     world.resource_mut::<Actions>().last_ui = Some("Падение отменено: всё на прежних местах".into());
     world.resource_mut::<Dropping>().last = Some(json!({"cancelled": true}));
+}
+
+/// Takes the copies of a cancelled «Набросать» out by its own undo step, wherever that step now is.
+fn take_back_copies(world: &mut World, made: &[u64], stroke: u64, kept: Option<(Vec<editor::Group>, u64)>) {
+    let at = world.resource::<editor::History>().undo.iter().rposition(|g| g.stroke == Some(stroke));
+    let Some(at) = at else { return };
+    if at + 1 == world.resource::<editor::History>().undo.len() {
+        editor::undo(world, false);
+        let mut h = world.resource_mut::<editor::History>();
+        h.redo.pop();
+        // nothing else came after the copies: what could be redone before still can
+        if let Some((redo, branch)) = kept {
+            h.redo = redo;
+            h.branch = branch;
+        }
+        return;
+    }
+    world.resource_mut::<editor::History>().undo.remove(at);
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        for id in made {
+            let prev = ed.doc.get(*id).cloned();
+            if prev.is_some() {
+                let _ = ed.doc.put(*id, None);
+                ed.retouch(*id, &prev);
+            }
+        }
+        ed.revision += 1;
+    }
+    for id in made {
+        editor::sync(world, *id);
+        world.resource_mut::<Selection>().ids.remove(id);
+    }
 }
 
 fn finish(world: &mut World, run: Run) {
@@ -528,7 +644,7 @@ fn finish(world: &mut World, run: Run) {
     world.resource_mut::<Dropping>().last = Some(json!({
         "done": true, "steps": run.steps, "fastest": run.bodies.iter().map(|b| run.pw.bodies[b.h].linvel().length() * INCH).fold(0.0f32, f32::max), "sim_s": secs, "wall_s": wall, "settled": still, "outside": outside,
         "straight": run.straight.iter().map(|s| s.0).collect::<Vec<_>>(), "made": run.made, "error": res.err(),
-        "bodies": each, "deepest": deepest,
+        "bodies": each, "deepest": deepest, "still": run.still,
     }));
 }
 
@@ -589,6 +705,10 @@ pub fn tick(world: &mut World) {
         return;
     }
     let mut run = world.resource_mut::<Dropping>().run.take().unwrap();
+    if run.map != MAP.load(Ordering::Relaxed) || !world.contains_resource::<Editor>() {
+        world.resource_mut::<Dropping>().last = Some(json!({"cancelled": true, "map_closed": true}));
+        return;
+    }
     let due = ((run.t0.elapsed().as_secs_f32() / STEP) as u32).min(MAX_STEPS);
     let t = Instant::now();
     let mut settled = false;

@@ -1476,7 +1476,7 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
 }
 
 /// Actions that put another map in the editor's place.
-fn replaces_map(a: &Action) -> bool {
+pub(crate) fn replaces_map(a: &Action) -> bool {
     use crate::app::{AppReq, DialogKind};
     match a {
         Action::Open { .. } | Action::NewMap(_) => true,
@@ -1499,6 +1499,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if crate::collab::active(world) && replaces_map(&action) && !crate::collab::client::is_shared_copy(world, &action) {
         finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+        return None;
+    }
+    if let Some(text) = crate::drop::refuses(world, &action) {
+        crate::ui::modebar::say(world, text.clone(), None);
+        finish(world, p, Err(text));
         return None;
     }
     if let Some(what) = crate::collab::client::unshared_action(&action) {

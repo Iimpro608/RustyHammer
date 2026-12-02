@@ -30,6 +30,9 @@ const SURFACE: usize = 48;
 const NODE: usize = 28;
 const LEDGE: usize = 16;
 const TRI: usize = 16;
+/// Most convex pieces and points one model may have; more is not a real model.
+const MAX_HULLS: usize = 1024;
+const MAX_POINTS: usize = 65_536;
 
 /// The points of one ledge, IVP metres turned into Bevy axes: IVP's y points down and its z is Source's y.
 fn ledge_points(b: &[u8], at: usize) -> Option<Vec<[f32; 3]>> {
@@ -59,13 +62,15 @@ fn ledge_points(b: &[u8], at: usize) -> Option<Vec<[f32; 3]>> {
     (out.len() >= 4).then_some(out)
 }
 
-/// The leaf ledges of a compact surface starting at `s`, by its ledge tree.
+/// The leaf ledges of a compact surface starting at `s`, by its ledge tree; a ledge two leaves point at is read once.
 fn surface_hulls(b: &[u8], s: usize) -> Option<Vec<Vec<[f32; 3]>>> {
     if b.get(s + 44..s + 48) != Some(b"IVPS".as_slice()) {
         return None;
     }
     let root = s.checked_add_signed(i32_at(b, s + 32)? as isize)?;
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<[f32; 3]>> = Vec::new();
+    let mut ledges = std::collections::HashSet::new();
+    let mut points = 0;
     let mut stack = vec![root];
     let mut seen = 0;
     while let Some(node) = stack.pop() {
@@ -76,7 +81,14 @@ fn surface_hulls(b: &[u8], s: usize) -> Option<Vec<Vec<[f32; 3]>>> {
         let right = i32_at(b, node)?;
         if right == 0 {
             let ledge = node.checked_add_signed(i32_at(b, node + 4)? as isize)?;
-            out.push(ledge_points(b, ledge)?);
+            if ledges.insert(ledge) {
+                let pts = ledge_points(b, ledge)?;
+                points += pts.len();
+                if out.len() >= MAX_HULLS || points > MAX_POINTS {
+                    return None;
+                }
+                out.push(pts);
+            }
         } else {
             stack.push(node.checked_add_signed(right as isize)?);
             stack.push(node + NODE);
@@ -194,7 +206,28 @@ pub(crate) mod tests {
             assert_eq!([hi(0), hi(1), hi(2)], [0.5, 0.25, 1.0]);
         }
         assert!(parse(&[0u8; 10]).is_none());
-        let mut broken = box_phy([1.0; 3], 1.0, true);
+        // a tree of thousands of leaves that all point at one ledge: read once, not once per leaf
+        let phy = box_phy([0.5; 3], 1.0, false);
+        let mut surf = phy[20..20 + SURFACE + LEDGE + 12 * TRI + 8 * 16 + NODE].to_vec();
+        let tree = surf.len();
+        let n = 3000;
+        for k in 0..n {
+            let at = surf.len();
+            let leaf_at = |at: usize| (SURFACE as i64 - at as i64) as i32;
+            if k + 1 == n {
+                surf.extend(0i32.to_le_bytes());
+                surf.extend(leaf_at(at).to_le_bytes());
+                surf.extend([0u8; NODE - 8]);
+            } else {
+                surf.extend(((NODE * 2) as i32).to_le_bytes());
+                surf.extend([0u8; NODE - 4]);
+                surf.extend(0i32.to_le_bytes());
+                surf.extend(leaf_at(at + NODE).to_le_bytes());
+                surf.extend([0u8; NODE - 8]);
+            }
+        }
+        surf[32..36].copy_from_slice(&(tree as i32).to_le_bytes());
+        assert_eq!(surface_hulls(&surf, 0).map(|h| h.len()), Some(1));        let mut broken = box_phy([1.0; 3], 1.0, true);
         broken.truncate(120);
         assert!(parse(&broken).is_none());
     }

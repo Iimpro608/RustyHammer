@@ -236,14 +236,21 @@ pub fn plinths_along(world: &World, ids: &HashSet<u64>) -> Vec<(u64, Vec<u64>)> 
 pub fn free_group(world: &World) -> u64 {
     // read off the document: the cache of parts may not have caught up with the last change
     let doc = &world.resource::<Editor>().doc;
-    let n = doc
+    let used: std::collections::BTreeSet<u64> = doc
         .heads()
         .iter()
         .filter_map(|(_, h)| h.get(parts::KEY).and_then(parts::parse))
         .filter_map(|b| b.group.and_then(|g| g.strip_prefix('r').and_then(|x| x.parse::<u64>().ok())))
-        .max()
-        .unwrap_or(0);
-    n + 1
+        .collect();
+    next_free(&used)
+}
+
+/// One past the highest number in use; when that runs past u64 (a hand-written map), the lowest free one.
+fn next_free(used: &std::collections::BTreeSet<u64>) -> u64 {
+    match used.last() {
+        None => 1,
+        Some(n) => n.checked_add(1).unwrap_or_else(|| (1..).find(|k| !used.contains(k)).unwrap_or(1)),
+    }
 }
 
 /// A whole part's recipe carried by a rigid motion, as for a part copied off the map and back (a prefab).
@@ -425,6 +432,14 @@ mod tests {
     use crate::build::parts::Slab;
     use crate::build::roof::Roof;
     use crate::build::site::{Fence, Ramp, Stair};
+
+    #[test]
+    fn group_numbers_do_not_run_over() {
+        let used = |v: &[u64]| v.iter().copied().collect::<std::collections::BTreeSet<u64>>();
+        assert_eq!(next_free(&used(&[])), 1);
+        assert_eq!(next_free(&used(&[1, 7])), 8);
+        assert_eq!(next_free(&used(&[1, 2, u64::MAX])), 3);
+    }
 
     #[test]
     fn a_copied_room_gets_groups_of_its_own() {

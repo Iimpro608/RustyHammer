@@ -740,6 +740,17 @@ fn inspect_model(mount: &std::path::Path, gmod: &std::path::Path, path: &str) {
             for (i, sm) in m.meshes.iter().enumerate() {
                 let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k] as f32)), [0, 1, 2].map(|k| hi[k].max(p[k] as f32))));
                 println!("mesh {i}: {} verts, {} tris, min {lo:?} max {hi:?}", sm.pos.len(), sm.idx.len() / 3);
+                for cands in &sm.materials {
+                    let found = cands.iter().find(|c| vfs.exists(&material::vmt_path(c)));
+                    let base = found.and_then(|c| material::resolve(&vfs, c).base);
+                    let tex = base.as_ref().map(|b| match vfs.read(b).map(|bytes| texture::load(&bytes)) {
+                        None => "missing".to_string(),
+                        Some(Ok(t)) => format!("{:?} {}x{}", t.src_format, t.src_width, t.src_height),
+                        Some(Err(texture::TexError::Unsupported(f))) => format!("unsupported {f:?}"),
+                        Some(Err(texture::TexError::Parse(e))) => e,
+                    });
+                    println!("  material {cands:?} -> {found:?}, base {base:?}: {tex:?}");
+                }
             }
         }
     }
@@ -845,6 +856,7 @@ fn poll_loader(world: &mut World) {
             world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
         }
     });
+    drop::map_replaced(world);
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());

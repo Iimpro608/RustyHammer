@@ -1,0 +1,51 @@
+{
+  "id": "look",
+  "title": "Осмотреться",
+  "about": "Повернуть вид, полететь над картой и подлететь к вещи",
+  "minutes": 2,
+  "picture": "view_tour",
+  "map": { "size": "small", "ground": "grass", "time": "day" },
+  "setup": [
+    { "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [640, 480, 0], "ground": true },
+    { "cmd": "select", "clear": true }
+  ],
+  "steps": [
+    {
+      "say": "Зажмите правую кнопку мыши над картой и ведите мышь вбок — вид повернётся.",
+      "point": ["view"],
+      "done": { "turn": 40 },
+      "show": [{ "cmd": "look", "by": [0, 60] }]
+    },
+    {
+      "say": "Держите правую кнопку и нажмите W — вы полетите вперёд. S — назад, A и D — вбок.",
+      "point": ["view"],
+      "done": { "fly": 300 },
+      "show": [{ "cmd": "look", "fly": 400 }]
+    },
+    {
+      "say": "Найдите на земле бочку и щёлкните её левой кнопкой — она выделится.",
+      "point": ["view"],
+      "done": { "picked": "oildrum" },
+      "show": [{ "cmd": "select", "model": "oildrum" }]
+    },
+    {
+      "say": "Нажмите F — вид сам подлетит к выбранной бочке.",
+      "point": ["view"],
+      "done": { "near": "oildrum", "within": 600 },
+      "show": [{ "cmd": "look", "focus": true }]
+    },
+    {
+      "say": "Ошиблись — Ctrl+Z отменит. Ctrl+K найдёт любую команду словами, F1 расскажет про каждый инструмент.",
+      "point": ["top:help"],
+      "done": { "ack": true }
+    }
+  ],
+  "learned": [
+    "правая кнопка и мышь — повернуть вид",
+    "правая кнопка и W A S D — лететь",
+    "щелчок — выбрать вещь, F — подлететь к ней",
+    "Ctrl+Z — отменить, Ctrl+K — найти команду, F1 — справочник"
+  ],
+  "guide": ["tool.select"],
+  "next": "place"
+}

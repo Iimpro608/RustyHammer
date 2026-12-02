@@ -867,7 +867,7 @@ fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
                 }
             });
         };
-        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y")], out);
+        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y"), (Cmd::MirrorZ, "по высоте")], out);
         row(ui, "Выровнять по X", 2, &[(Cmd::AlignXMin, "к хвосту"), (Cmd::AlignXMid, "середины"), (Cmd::AlignXMax, "к острию")], out);
         row(ui, "Выровнять по Y", 2, &[(Cmd::AlignYMin, "к хвосту"), (Cmd::AlignYMid, "середины"), (Cmd::AlignYMax, "к острию")], out);
         row(ui, "По высоте", 2, &[(Cmd::AlignZMin, "низ к низу")], out);

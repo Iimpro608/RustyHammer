@@ -2036,6 +2036,14 @@ pub fn turn_pivot(world: &World) -> Option<[f64; 3]> {
     Some([r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()])
 }
 
+/// The turning point chosen by hand for the selection as it is, or none for the middle.
+pub fn set_turn_pivot(world: &mut World, pivot: Option<[f64; 3]>) {
+    match pivot {
+        Some(p) => remember_turn(world, p),
+        None => world.resource_mut::<BrushSel>().turned = None,
+    }
+}
+
 fn remember_turn(world: &mut World, pivot: [f64; 3]) {
     let ids = world.resource::<BrushSel>().ids.clone();
     let bx = world.resource::<Brushes>().bounds(&ids);
@@ -2477,7 +2485,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
                     let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
                     let pts = crate::reshape::shape_points(shape, lo, hi, r.sides.unwrap_or(8)).ok_or_else(|| format!("box: shape is one of {}", crate::reshape::SHAPES.map(|s| s.0).join(", ")))?;
-                    crate::reshape::solid_from_points(&pts, &mat, || ed.doc.alloc_id()).ok_or("Фигура не вышла: основание слишком мало для стольких сторон")?
+                    let t = crate::reshape::solid_from_points(&pts, &mat, || ed.doc.alloc_id()).ok_or("Фигура не вышла: основание слишком мало для стольких сторон")?;
+                    if shape == "cylinder" { crate::reshape::smooth_round(&t) } else { t }
                 };
                 let sid = brushedit::key_id(&text).ok_or("box: no id")?;
                 let owner = if r.detail.unwrap_or(true) {

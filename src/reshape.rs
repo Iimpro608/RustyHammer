@@ -876,6 +876,32 @@ pub fn shape_points(shape: &str, lo: V3, hi: V3, sides: u32) -> Option<Vec<V3>> 
     })
 }
 
+/// Sides of `text` whose outward normal passes `pick` go into smoothing group `group`: the engine shades
+/// their shared edges round, so the facets of a cylinder read as one curved surface.
+pub fn smooth_sides(text: &str, group: u32, pick: impl Fn(V3) -> bool) -> String {
+    let mut t = text.to_string();
+    for (i, kv) in brushedit::side_kvs(text).iter().enumerate() {
+        let Some((_, plane)) = kv.iter().find(|(k, _)| k == "plane") else { continue };
+        let p = brushedit::plane_points(plane);
+        if p.len() < 3 {
+            continue;
+        }
+        let (a, b) = ([p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]], [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]);
+        // Hammer winds plane points so that (p2 - p0) x (p1 - p0) faces out
+        let n = [b[1] * a[2] - b[2] * a[1], b[2] * a[0] - b[0] * a[2], b[0] * a[1] - b[1] * a[0]];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if l > 1e-9 && pick([n[0] / l, n[1] / l, n[2] / l]) {
+            t = brushedit::set_side(&t, i, &[("smoothing_groups", group.to_string())]);
+        }
+    }
+    t
+}
+
+/// The upright sides of a cylinder, smoothed as one.
+pub fn smooth_round(text: &str) -> String {
+    smooth_sides(text, 1, |n| n[2].abs() < 0.01)
+}
+
 /// A solid wrapped round `pts`, every side in `material` with texture axes lined up with the world.
 /// None when the points do not span a volume or one of them would not be a corner.
 pub fn solid_from_points(pts: &[V3], material: &str, mut fresh: impl FnMut() -> u64) -> Option<String> {
@@ -913,6 +939,22 @@ mod tests {
             n += 1;
             n
         })
+    }
+
+    #[test]
+    fn cylinder_sides_smoothed_caps_not() {
+        let mut id = 0;
+        let pts = shape_points("cylinder", [0.0, 0.0, 0.0], [128.0, 128.0, 64.0], 12).unwrap();
+        let t = smooth_round(&solid_from_points(&pts, "dev/dev_measuregeneric01b", || {
+            id += 1;
+            id
+        })
+        .unwrap());
+        let groups: Vec<String> = brushedit::side_kvs(&t).iter().map(|kv| kv.iter().find(|(k, _)| k == "smoothing_groups").unwrap().1.clone()).collect();
+        assert_eq!(groups.len(), 14);
+        assert_eq!(groups.iter().filter(|g| *g == "1").count(), 12, "{groups:?}");
+        assert_eq!(groups.iter().filter(|g| *g == "0").count(), 2, "the caps stay sharp");
+        assert!(brushedit::parse(&t).is_some());
     }
 
     #[test]

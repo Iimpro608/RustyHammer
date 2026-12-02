@@ -1779,6 +1779,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             if buttons.just_released(MouseButton::Left) {
                 let press = world.resource_mut::<UiState>().press.take();
                 let (Some(p0), Some((p1, r))) = (press, ray) else { return };
+                if p0.distance(p1) < 5.0 && alt && tool == Tool::Rotate {
+                    // with the turn rings shown, Alt+click moves the turning point
+                    if let Some((p, _)) = hit {
+                        crate::pivot::set(world, p);
+                    }
+                    return;
+                }
                 if p0.distance(p1) < 5.0 && alt && !world.resource::<Selection>().ids.is_empty() {
                     // a click on a tree crown or grass puts the copy on the ground straight below, not up in it
                     let sel: HashSet<u64> = world.resource::<Selection>().ids.iter().copied().collect();

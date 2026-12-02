@@ -8,9 +8,14 @@ stays as an outside door), its floor and ceiling as they were, the plinth the tw
 to its walls with the same ledge, a roof over it alone; nothing of the
 west room left. One Ctrl+Z gives back every part as it was; Ctrl+Y, save, reopen: the same; draft compile
 (vbsp++) without a leak.
+Then, the same way, each with one Ctrl+Z back: three rooms in a row on one plinth, the middle one removed (a
+plinth under each room left, in its own group); two rooms on one plinth with a room on the storey above the
+west one, the east ground room removed (the plinth cut back to the west room, the room above neither keeps
+nor claims it); an L, the long room removed (the short one closed, on its own plinth); two rooms on one plinth
+turned 30°, the first removed (the plinth cut back square to the turn).
 Frames: sbhouse/shots/h23_*.png
 usage: h23_remove_shared.py"""
-import os, shutil, subprocess, sys, time
+import math, os, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hlib import *
 
@@ -155,6 +160,126 @@ try:
     ctrl('y')
     after = state()
     check(len(walls_of(ge)) == 4 and not [p for p in parts() if p['group'] == gw], 'Ctrl+Y takes the west room away again')
+
+    def build_tool():
+        if ed.rect('seg:Править') is None:
+            ed.click('group:build') if ed.rect('tool:Стена') is None else None
+            ed.click('tool:Стена')
+
+    def room(a, b, **kw):
+        n0 = {p['group'] for p in parts() if p['group']}
+        ed.house(op='room', a=list(a), b=list(b), **kw)
+        return next(iter({p['group'] for p in parts() if p['group']} - n0), None)
+
+    def remove_by_card(g, which):
+        """«Править» → a click on the wall `which` picks from the room `g` → «Вся комната» → «Убрать»."""
+        ws = walls_of(g)
+        cx = sum(w['a'][0] + w['b'][0] for w in ws) / (2 * len(ws))
+        cy = sum(w['a'][1] + w['b'][1] for w in ws) / (2 * len(ws))
+        w = which(ws)
+        mid = [(w['a'][0] + w['b'][0]) / 2, (w['a'][1] + w['b'][1]) / 2]
+        d = [w['b'][0] - w['a'][0], w['b'][1] - w['a'][1]]
+        ln = math.hypot(*d)
+        n = [-d[1] / ln, d[0] / ln]
+        if n[0] * (mid[0] - cx) + n[1] * (mid[1] - cy) < 0:
+            n = [-n[0], -n[1]]
+        build_tool()
+        ed.click('seg:Править')
+        cam([mid[0] + n[0] * 520, mid[1] + n[1] * 520, w['base'] + 220], [18, math.degrees(math.atan2(-n[1], -n[0]))])
+        ed.inp({'move': px((mid[0] + n[0] * (w['t'] / 2 + 1), mid[1] + n[1] * (w['t'] / 2 + 1), w['base'] + 60))[0]}, {'wait': 2}, {'click': 'left'}, frames=8)
+        s = info()['sel']
+        picked = s and s['ent'] == w['ent']
+        if picked:
+            ed.click('build:edit_room', frames=8)
+            ed.settle(4)
+            ed.click('build:edit_delete', frames=10)
+            ed.settle(10)
+        ed.key('Escape')
+        return picked
+
+    def plinths_in(x0, y0, x1, y1):
+        return [p for p in parts('found') if all(x0 <= q[0] <= x1 and y0 <= q[1] <= y1 for q in p['poly'])]
+
+    def box(poly):
+        return [min(q[0] for q in poly), min(q[1] for q in poly), max(q[0] for q in poly), max(q[1] for q in poly)]
+
+    build_tool()
+    # three rooms in a row on one plinth, the middle one removed: a plinth under each of the two left
+    g1 = room((-1500, 64), (-1244, 384))
+    g2 = room((-1244, 64), (-988, 384))
+    g3 = room((-988, 64), (-732, 384))
+    pl = plinths_in(-1600, -100, -600, 500)
+    check(len(pl) == 1 and box(pl[0]['poly'])[0] < -1500 and box(pl[0]['poly'])[2] > -732, f'three rooms in a row on one plinth: {[box(p["poly"]) for p in pl]}')
+    st0 = state()
+    ok = remove_by_card(g2, lambda ws: next(w for w in ws if w['a'][1] == w['b'][1] == 64))
+    pl = plinths_in(-1600, -100, -600, 500)
+    got = sorted((box(p['poly']), p['group']) for p in pl)
+    check(ok and len(walls_of(g1)) == 4 and len(walls_of(g3)) == 4 and not walls_of(g2), f'the middle room removed, both others closed: {len(walls_of(g1))} {len(walls_of(g3))} {len(walls_of(g2))}')
+    check(got == [([-1510.0, 54.0, -1234.0, 394.0], g1), ([-998.0, 54.0, -722.0, 394.0], g3)], f'two plinths, one under each room left, in its group: {got}')
+    ed.shot('4_row_middle_removed')
+    ctrl('z')
+    check(state() == st0, 'one Ctrl+Z: the three rooms on one plinth again')
+
+    # two rooms on one plinth and a room on the storey above the west one; the east ground room removed
+    gw2 = room((600, 64), (856, 384))
+    ge2 = room((856, 64), (1112, 384))
+    top = max(w['top'] for w in walls_of(gw2))
+    gu = room((600, 64), (856, 384), base=top, upper=True, plinth=False)
+    # the room above is compared by its parts, not by the ids of their brushes
+    upper = lambda: sorted(repr(sorted((k, v) for k, v in p.items() if k != 'solids')) for p in parts() if p['group'] == gu)
+    up0 = upper()
+    st0 = state()
+    ok = remove_by_card(ge2, lambda ws: next(w for w in ws if w['a'][1] == w['b'][1] == 64))
+    pl = plinths_in(500, -100, 1300, 500)
+    got = [(box(p['poly']), p['group'], p['z']) for p in pl]
+    check(ok and not walls_of(ge2) and len(walls_of(gw2)) == 4, f'the east ground room removed: {len(walls_of(ge2))} left, west {len(walls_of(gw2))}')
+    check(len(pl) == 1 and got[0][0] == [590.0, 54.0, 866.0, 394.0] and got[0][1] == gw2, f'the plinth cut back to the west room; the room above claims nothing: {got}')
+    up1 = upper()
+    check(up1 == up0, f'the room on the storey above is as it was: was {sorted(set(up0) - set(up1))[:2]} now {sorted(set(up1) - set(up0))[:2]}')
+    ed.shot('5_storey')
+    ctrl('z')
+    check(state() == st0, 'one Ctrl+Z: both ground rooms and their plinth again')
+
+    # an L: a long room and a short one built against its north side; the long one removed
+    ga = room((100, 1000), (612, 1256))
+    gb = room((100, 1256), (356, 1576))
+    pl0 = sorted((box(p['poly']), p['group']) for p in plinths_in(0, 900, 700, 1700))
+    st0 = state()
+    ok = remove_by_card(ga, lambda ws: next(w for w in ws if w['a'][1] == w['b'][1] == 1000))
+    wb = walls_of(gb)
+    xs = sorted({w['a'][0] for w in wb if w['a'][0] == w['b'][0]})
+    ys = sorted({w['a'][1] for w in wb if w['a'][1] == w['b'][1]})
+    pl = sorted((box(p['poly']), p['group']) for p in plinths_in(0, 900, 700, 1700))
+    check(ok and not walls_of(ga) and len(wb) == 4 and xs == [100, 356] and ys == [1256, 1576], f'L: the long room removed, the short one closed: {len(wb)} walls x {xs} y {ys}')
+    check(len(pl) == 1 and pl[0][1] == gb and pl[0][0] == [90.0, 1246.0, 366.0, 1586.0], f'L: one plinth left, under the short room only: {pl} (before {pl0})')
+    ed.shot('6_l')
+    ctrl('z')
+    check(state() == st0, 'one Ctrl+Z: the L again')
+
+    # two rooms on one plinth turned 30°, the first removed: the plinth cut back square to the turn
+    t1 = room((-1500, 1000), (-1244, 1320))
+    t2 = room((-1244, 1000), (-988, 1320))
+    ids = [s for p in parts() if p['group'] in (t1, t2) for s in p['solids']]
+    ids += [s for p in plinths_in(-1600, 900, -900, 1400) for s in p['solids']]
+    piv = [-1244, 1160, 0]
+    ed.call(cmd='brush', op='select', ids=ids)
+    ed.call(cmd='brush', op='rotate', deg=30, pivot=piv)
+    ed.settle(8)
+    ed.call(cmd='brush', op='select', ids=[])
+    c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+    loc = lambda q: [(q[0] - piv[0]) * c + (q[1] - piv[1]) * s, -(q[0] - piv[0]) * s + (q[1] - piv[1]) * c]
+    st0 = state()
+    ok = remove_by_card(t1, lambda ws: min(ws, key=lambda w: loc(w['a'])[1] + loc(w['b'])[1]))
+    pl = [p for p in parts('found') if p['group'] in (t1, t2)]
+    lb = box([loc(q) for q in pl[0]['poly']]) if len(pl) == 1 else None
+    want = [-10.0, -170.0, 266.0, 170.0]
+    check(ok and not walls_of(t1) and len(walls_of(t2)) == 4, f'turned: the first room removed, the second closed: {len(walls_of(t2))}')
+    check(lb is not None and pl[0]['group'] == t2 and all(abs(a - b) < 0.05 for a, b in zip(lb, want)), f'turned: the plinth cut back to the second room, square to the turn: {lb} (want {want})')
+    ed.shot('7_turned')
+    ctrl('z')
+    check(state() == st0, 'one Ctrl+Z: both turned rooms on their plinth again')
+    ctrl('y')
+    after = state()
     check(save(), 'saved')
     ed.stop()
     ed = Ed(tag + 'b', {'WF_SCALE': '1.0'}, args=(MAP,))

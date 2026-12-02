@@ -1837,36 +1837,62 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     _ => vec![e],
                 };
                 let room_gone = gone.len() > 1;
-                let mut gone = plinth::deleted(&c.parts, &gone);
-                // `gone` already holds the shared wall: it is written again in the room it still closes
+                // a wall of the removed room that the next room leans on is written again in that room, so the plinth
+                // under it still carries a wall that stays
                 let shared = room::kept_shared(&c.parts, &gone);
-                let kept: Vec<u64> = shared.iter().map(|x| x.0).collect();
+                let held: Vec<u64> = gone.iter().copied().filter(|e| !shared.iter().any(|x| x.0 == *e)).collect();
+                let mut gone = plinth::deleted(&c.parts, &held);
+                gone.extend(shared.iter().map(|x| x.0));
                 let walls_gone = gone.clone();
+                let alone: HashMap<u64, Built> = plinth::kept_alone(&c.parts, &gone).into_iter().collect();
+                // per part written: the part it is, when it is one already on the map
                 let mut add = Vec::new();
-                let mut moved: Vec<u64> = Vec::new();
-                for (e, mut b) in plinth::kept_alone(&c.parts, &gone) {
-                    if let (Some(p), Part::Slab(s)) = (plinth::fitted_after(&c.parts, e, &walls_gone, &kept), &mut b.part) {
-                        s.poly = p;
+                let mut same: Vec<Option<u64>> = Vec::new();
+                for f in c.parts.iter().filter(|f| !walls_gone.contains(&f.ent)) {
+                    match (plinth::fitted_after(&c.parts, f.ent, &walls_gone, &shared), &f.built.part) {
+                        // a plinth that carried the removed walls too is cut back to the rooms left on it
+                        (Some(pieces), Part::Slab(s)) => {
+                            gone.push(f.ent);
+                            for (k, (poly, group)) in pieces.into_iter().enumerate() {
+                                add.push(Built { part: Part::Slab(parts::Slab { poly, ..s.clone() }), group });
+                                same.push((k == 0).then_some(f.ent));
+                            }
+                        }
+                        _ => {
+                            if let Some(b) = alone.get(&f.ent) {
+                                gone.push(f.ent);
+                                add.push(b.clone());
+                                same.push(Some(f.ent));
+                            }
+                        }
                     }
-                    moved.push(e);
-                    add.push(b);
                 }
-                // a plinth that stays in its own room but carried the removed walls too comes back to the rest
-                let alone = moved.clone();
-                for f in c.parts.iter().filter(|f| !walls_gone.contains(&f.ent) && !alone.contains(&f.ent)) {
-                    if let (Some(p), Part::Slab(s)) = (plinth::fitted_after(&c.parts, f.ent, &walls_gone, &kept), &f.built.part) {
-                        moved.push(f.ent);
-                        add.push(Built { part: Part::Slab(parts::Slab { poly: p, ..s.clone() }), group: f.built.group.clone() });
+                // a piece left under a kept wall alone joins the plinth of the room it now closes, when the two
+                // make one block
+                let mut i = 0;
+                while i < add.len() {
+                    let joined = match &add[i].part {
+                        Part::Slab(s) if s.kind == "found" => c.parts.iter().filter(|f| !gone.contains(&f.ent) && f.built.group == add[i].group).find_map(|f| match &f.built.part {
+                            Part::Slab(o) if o.kind == "found" && (o.z0 - s.z0).abs() < 0.5 && (o.z1 - s.z1).abs() < 0.5 => plinth::joined(&s.poly, &o.poly).map(|u| (f.ent, Built { part: Part::Slab(parts::Slab { poly: u, ..o.clone() }), group: f.built.group.clone() })),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    match joined {
+                        Some((e, b)) => {
+                            gone.push(e);
+                            add[i] = b;
+                            same[i] = Some(e);
+                        }
+                        None => i += 1,
                     }
                 }
-                let mut same = moved.clone();
-                gone.extend(moved);
-                same.extend(shared.iter().map(|x| x.0));
+                same.extend(shared.iter().map(|x| Some(x.0)));
                 add.extend(shared.into_iter().map(|x| x.1));
                 let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
                 let mut p = plan(&c.parts, &gone, add)?;
                 for (i, e) in same.into_iter().enumerate() {
-                    p.from[i] = Some(e);
+                    p.from[i] = e;
                 }
                 (p, label)
             };

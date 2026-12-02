@@ -115,7 +115,7 @@ pub struct SolidChange {
     pub owner: crate::doc::SolidOwner,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Group {
     pub label: String,
     pub changes: Vec<Change>,
@@ -128,6 +128,8 @@ pub struct Group {
     pub world: Vec<(String, Option<String>, Option<String>)>,
     /// Keyvalues and outputs of brush entities: id, before, after.
     pub heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>,
+    /// The build areas' block text (cordon.rs): before, after.
+    pub cordons: Option<(Option<String>, Option<String>)>,
 }
 
 impl Group {
@@ -597,7 +599,7 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads, cordons: None }),
         }
     }
     Ok(ids)
@@ -629,7 +631,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
                 }
             }
         }
-        None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads }),
+        None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None }),
     }
     Ok(())
 }
@@ -715,7 +717,7 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None }),
         }
     }
     Ok(())
@@ -736,7 +738,7 @@ pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String)
     let mut h = world.resource_mut::<History>();
     h.redo.clear();
     h.branch += 1;
-    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new() });
+    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new(), cordons: None });
     Ok(())
 }
 
@@ -758,7 +760,7 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     h.branch += 1;
     match h.undo.last_mut() {
         Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
-        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new() }),
+        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new(), cordons: None }),
     }
     Ok(())
 }
@@ -778,7 +780,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new() });
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new(), cordons: None });
         }
     }
 }
@@ -843,6 +845,9 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             if let Ok(s) = ed.doc.set_head(*id, if redo { after } else { before }) {
                 head_brushes.extend(s);
             }
+        }
+        if let Some((before, after)) = &g.cordons {
+            ed.doc.set_cordons(if redo { after.clone() } else { before.clone() });
         }
         if redo {
             for k in &g.forget {

@@ -1279,9 +1279,16 @@ impl Doc {
     }
 
     /// Replaces the cordon blocks with `text` (the whole `cordons` block), or takes them out with None.
+    /// The file's own text given back counts as untouched: an undo to it writes the file as it was.
     pub fn set_cordons(&mut self, text: Option<String>) {
-        self.cordon_set = Some(text);
+        let own = (!self.cordon_ranges.is_empty()).then(|| self.cordon_ranges.iter().map(|r| &self.text[r.clone()]).collect::<String>());
+        self.cordon_set = if text == own { None } else { Some(text) };
         self.cordon_rev += 1;
+    }
+
+    /// The file as read has a cordon block, empty or not.
+    pub fn has_cordons_block(&self) -> bool {
+        !self.cordon_ranges.is_empty()
     }
 
     /// Changes with every cordon edit.

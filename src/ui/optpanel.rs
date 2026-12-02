@@ -40,7 +40,7 @@ fn body(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actio
         crate::limits::status_chip(ui);
     });
     ui.separator();
-    cordon(ui, ready, actions, cordons);
+    cordon(ui, ready, actions, cordons, icons);
     ui.separator();
     crate::opt::hidden::panel(ui, ready, rev, actions);
     ui.separator();
@@ -59,7 +59,7 @@ const ACTIONS: &[(Cmd, Option<&str>, Icon, &str, &str)] = &[
     (Cmd::OptDetail, Some("detail"), Icon::OptDetail, "Мелкие блоки — в детали", "ящики, ступени, балки в стенах: карта считается проще"),
     (Cmd::OptPortal, Some("portal"), Icon::OptPortal, "Порталы в дверях", "за закрытой дверью игра не рисует комнату"),
     (Cmd::OptFade, Some("fade"), Icon::OptFade, "Дальность мелких вещей", "мелочь пропадает вдали, а не рисуется через всю карту"),
-    (Cmd::Cordon, None, Icon::OptCordon, "Собрать только часть карты", "рамка вокруг места: сборка возьмёт только то, что внутри"),
+    (Cmd::Cordon, None, Icon::OptCordon, "Собрать только часть карты", "области вокруг мест: сборка возьмёт только то, что внутри них"),
     (Cmd::Heavy, None, Icon::Stats, "Что тяжёлое", "соберёт карту и покажет цветом, что нагружает больше всего"),
     (Cmd::Limits, None, Icon::Problems, "Лимиты карты", "сколько карта взяла от пределов движка: грани, свет, сущности"),
     (Cmd::Stats, None, Icon::Stats, "Счёт вещей", "сколько на карте моделей, блоков и источников света"),
@@ -128,45 +128,110 @@ fn action_row(ui: &mut egui::Ui, icons: &IconSet, icon: Icon, title: &str, about
     r
 }
 
-/// «Собрать только часть карты»: the cordon's switch, its size, and the way to draw or change it.
-fn cordon(ui: &mut egui::Ui, ready: bool, actions: &mut crate::actions::Actions, c: &crate::cordon::CordonUi) {
+/// A button with its icon in front of the words.
+fn icon_text(ui: &mut egui::Ui, icons: &IconSet, icon: Icon, text: &str, enabled: bool) -> egui::Response {
+    match icons.tex.get(icon.id()) {
+        Some(t) => ui.add_enabled(enabled, egui::Button::image_and_text(egui::Image::new((t.id(), egui::vec2(16.0, 16.0))).tint(theme::TEXT), text)),
+        None => ui.add_enabled(enabled, egui::Button::new(text)),
+    }
+}
+
+/// «Собрать только часть карты»: the build areas, each with its name, tick, «Показать» and «Убрать»,
+/// the main switch, and the way to draw more.
+fn cordon(ui: &mut egui::Ui, ready: bool, actions: &mut crate::actions::Actions, c: &crate::cordon::CordonUi, icons: &IconSet) {
     use crate::actions::Action;
     use crate::cordon::CordonReq;
-    let req = |op: &str, on: Option<bool>| Action::Cordon(CordonReq { op: op.into(), on, ..Default::default() });
+    let req = |op: &str, index: Option<usize>, on: Option<bool>| Action::Cordon(CordonReq { op: op.into(), index, on, ..Default::default() });
     ui.label(egui::RichText::new("Собрать только часть карты").strong());
-    ui.add(egui::Label::new(theme::faint("Рамка (кордон) вокруг места: включённая, она оставляет в сборке только то, что внутри, и закрывает себя небом.")).wrap());
-    let first = c.c.list.first();
-    match first {
-        Some(k) => {
-            let mut on = c.c.active;
-            let r = ui.add_enabled(ready, egui::Checkbox::new(&mut on, "Собирать только внутри рамки"));
-            theme::mark(ui.ctx(), "cordon:on", r.rect);
-            if r.changed() {
-                actions.push(req("on", Some(on)));
-            }
-            let m = |v: f32| crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 0);
-            ui.label(theme::dim(format!("Рамка {} × {} м, высота {} м", m(k.hi[0] - k.lo[0]), m(k.hi[1] - k.lo[1]), m(k.hi[2] - k.lo[2]))));
+    ui.add(egui::Label::new(theme::faint("Области сборки — коробки вокруг мест карты. Пока включена хоть одна, сборка возьмёт только то, что внутри них, и закроет их небом: так быстро проверить одно место.")).wrap());
+    let list = &c.c.list;
+    let building = !c.c.build_boxes().is_empty();
+    if list.is_empty() {
+        let r = ui.label(theme::dim("Областей нет — сборка возьмёт всю карту."));
+        theme::mark(ui.ctx(), "cordon:state", r.rect);
+    } else {
+        let mut on = c.c.active;
+        let r = ui.add_enabled(ready, egui::Checkbox::new(&mut on, "Собирать только отмеченные области"));
+        theme::mark(ui.ctx(), "cordon:on", r.rect);
+        if r.changed() {
+            actions.push(req(if on { "on" } else { "off" }, None, None));
         }
-        None => {
-            ui.label(theme::dim("Рамки пока нет."));
+        let m = |v: f32| crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 0);
+        for (i, k) in list.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut tick = k.active;
+                let t = ui.add_enabled(ready, egui::Checkbox::without_text(&mut tick)).on_hover_text("Собирать эту область");
+                theme::mark(ui.ctx(), format!("cordon:area:{i}:on"), t.rect);
+                if t.changed() {
+                    actions.push(req("area", Some(i), Some(tick)));
+                }
+                // the name is edited in a copy and written when the field is left: one undo step per rename
+                let id = egui::Id::new(("cordon_name", i));
+                let mut name = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| k.name.clone());
+                let side = 24.0 * 2.0 + 8.0;
+                let w = (ui.available_width() - side - 70.0).clamp(60.0, 170.0);
+                let n = ui.add_enabled(ready, egui::TextEdit::singleline(&mut name).desired_width(w)).on_hover_text("Имя области: впишите своё");
+                theme::mark(ui.ctx(), format!("cordon:area:{i}:name"), n.rect);
+                if n.changed() {
+                    ui.data_mut(|d| d.insert_temp(id, name.clone()));
+                }
+                if n.lost_focus() || (!n.has_focus() && ui.data(|d| d.get_temp::<String>(id)).is_some()) {
+                    ui.data_mut(|d| d.remove::<String>(id));
+                    if name.trim() != k.name && !name.trim().is_empty() {
+                        actions.push(Action::Cordon(CordonReq { op: "rename".into(), index: Some(i), name: Some(name.trim().to_string()), ..Default::default() }));
+                    }
+                }
+                let b = &k.boxes[0];
+                let size = if k.boxes.len() > 1 { format!("{} коробки", k.boxes.len()) } else { format!("{} × {} м", m(b.hi[0] - b.lo[0]), m(b.hi[1] - b.lo[1])) };
+                let col = if k.active && c.c.active { theme::TEXT_DIM } else { theme::TEXT_FAINT };
+                let sz = ui.label(egui::RichText::new(size).size(12.0).color(col));
+                theme::mark(ui.ctx(), format!("cordon:area:{i}:size"), sz.rect);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let d = theme::icon_button_sized(ui, icons, Icon::OptAreaRemove, &format!("Убрать область «{}» (карта остаётся как есть)", k.name), false, ready, 20.0);
+                    theme::mark(ui.ctx(), format!("cordon:area:{i}:remove"), d.rect);
+                    if d.clicked() {
+                        actions.push(req("remove", Some(i), None));
+                    }
+                    let s = theme::icon_button_sized(ui, icons, Icon::OptAreaShow, &format!("Показать область «{}» в 3D-виде", k.name), false, ready, 20.0);
+                    theme::mark(ui.ctx(), format!("cordon:area:{i}:show"), s.rect);
+                    if s.clicked() {
+                        actions.push(req("show", Some(i), None));
+                    }
+                });
+            });
         }
+        let names: Vec<&str> = if c.c.active { list.iter().filter(|k| k.active).map(|k| k.name.as_str()).collect() } else { Vec::new() };
+        let r = if building {
+            ui.add(egui::Label::new(egui::RichText::new(format!("Сборка возьмёт только: {}.", names.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", "))).size(12.5).color(theme::ACCENT)).wrap())
+        } else {
+            ui.add(egui::Label::new(theme::dim("Все области выключены — сборка возьмёт всю карту.")).wrap())
+        };
+        theme::mark(ui.ctx(), "cordon:state", r.rect);
     }
     ui.horizontal_wrapped(|ui| {
-        let label = if c.edit { "Хватит править" } else if first.is_some() { "Править рамку" } else { "Нарисовать рамку" };
-        let b = ui.add_enabled(ready, egui::Button::new(label));
+        let label = if c.edit { "Готово" } else if list.is_empty() { "Нарисовать область" } else { "Добавить область" };
+        let b = icon_text(ui, icons, Icon::OptAreaAdd, label, ready).on_hover_text(if c.edit { "Закончить рисование областей (Esc)" } else { "Протяните по земле прямоугольник — появится область сборки" });
         theme::mark(ui.ctx(), "cordon:edit", b.rect);
         if b.clicked() {
-            actions.push(req("edit", Some(!c.edit)));
+            actions.push(req("edit", None, Some(!c.edit)));
         }
-        if first.is_some() {
-            let d = ui.add_enabled(ready, egui::Button::new("Убрать рамку"));
+        if building {
+            let a = icon_text(ui, icons, Icon::OptAreaAll, "Собирать всю карту", ready).on_hover_text("Выключить все области: они останутся на карте и включатся галочкой");
+            theme::mark(ui.ctx(), "cordon:all", a.rect);
+            if a.clicked() {
+                actions.push(req("off", None, None));
+            }
+        }
+        if !list.is_empty() {
+            let one = list.len() == 1;
+            let d = icon_text(ui, icons, Icon::OptAreaRemove, if one { "Убрать область" } else { "Убрать все области" }, ready).on_hover_text("Убрать области сборки; карта остаётся как есть, Ctrl+Z вернёт");
             theme::mark(ui.ctx(), "cordon:clear", d.rect);
             if d.clicked() {
-                actions.push(req("clear", None));
+                actions.push(req("clear", None, None));
             }
         }
     });
     if c.edit {
-        ui.add(egui::Label::new(theme::faint("Тяните по земле — новая рамка; квадратные ручки — размер, круглая — переставить; Esc — хватит.")).wrap());
+        ui.add(egui::Label::new(theme::faint("Протяните по земле прямоугольник — появится ещё одна область во всю высоту карты. Тяните квадратную ручку — сторона сдвинется, круглую — область переедет, треугольники — верх и низ. Esc — отменить, ещё раз Esc — готово.")).wrap());
     }
 }

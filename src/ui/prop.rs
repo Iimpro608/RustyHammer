@@ -307,13 +307,14 @@ fn lay_cells(ui: &mut Ui, id: &str, cells: &[Cell], cols: usize, on: &dyn Fn(usi
     let mut first = 0;
     for len in rows(cells.len(), cols) {
         // every row spans the whole width: a shorter last row has wider cells, not a gap at its end
-        let w = ((room - (len.max(1) - 1) as f32 * GAP) / len.max(1) as f32).floor();
+        let w = (room - (len.max(1) - 1) as f32 * GAP) / len.max(1) as f32;
         let (strip, _) = ui.allocate_exact_size(vec2(room, CELL_H), Sense::hover());
         let start = first;
         first += len;
         for (k, c) in cells[start..first].iter().enumerate() {
             let i = start + k;
-            let rect = Rect::from_min_size(egui::pos2(strip.left() + k as f32 * (w + GAP), strip.top()), vec2(w, CELL_H));
+            let left = strip.left() + k as f32 * (w + GAP);
+            let rect = Rect::from_min_size(egui::pos2(left, strip.top()), vec2(w, CELL_H));
             let resp = ui.interact(rect, ui.id().with((id, i)), if enabled { Sense::click() } else { Sense::hover() });
             paint_cell(ui, rect, &c.text, on(i), resp.hovered() && enabled, enabled);
             theme::mark(ui.ctx(), c.mark.clone(), rect);

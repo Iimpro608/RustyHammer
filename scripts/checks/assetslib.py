@@ -10,7 +10,7 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
-W = SB + '/sbassets'
+W = os.environ.get('RH_ASSETS_SB') or SB + '/sbassets'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
 FILES = W + '/files'
@@ -281,10 +281,11 @@ class Ed:
         self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames, button)
 
     def scrolled_to(self, name, r):
-        """The «Оптимизация» panel is one scroll: a tool's button can lie below its fold, where the mark still is
-        but a click lands on nothing. Wheels the panel until the button is inside it and has stopped."""
+        """The «Оптимизация» panel and the «Игровые объекты» list are scrolls: a button can lie below the fold,
+        where the mark still is but a click lands on nothing. Wheels the panel until the button is inside it and
+        has stopped."""
         for _ in range(60):
-            box = self.rect('opt:tools')
+            box = self.rect('thing:panel' if name.startswith('thing:') else 'opt:tools')
             if box is None or not box[0] <= (r[0] + r[2]) / 2 <= box[2]:
                 return r
             if r[1] >= box[1] and r[3] <= box[3]:

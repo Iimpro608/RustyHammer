@@ -119,6 +119,7 @@ pub struct ShapeDraw {
     /// What the shape will make, for the preview: lines in Source units.
     ghost: Vec<Vec<V3>>,
     drape: Vec<Vec<V3>>,
+    pts_px: Vec<Option<[f32; 2]>>,
     ghost_key: Option<(Points, u64)>,
     clock: Option<std::time::Instant>,
 }
@@ -144,6 +145,7 @@ impl Default for ShapeDraw {
             labels: Vec::new(),
             ghost: Vec::new(),
             drape: Vec::new(),
+            pts_px: Vec::new(),
             ghost_key: None,
             clock: None,
         }
@@ -201,7 +203,8 @@ pub fn add(app: &mut App) {
 
 /// The water or patch outline in plan: a band along a line, or a polygon.
 pub enum Outline {
-    Strip { s: Vec<V3>, half: Vec<f64> },
+    /// `knot`: the sample is one of the clicked points.
+    Strip { s: Vec<V3>, half: Vec<f64>, knot: Vec<bool> },
     Area { poly: Vec<[f64; 2]> },
 }
 
@@ -224,7 +227,8 @@ impl Outline {
             let c = points::curve(&spec.pts, &spec.widths, false, STEP);
             let s: Vec<V3> = c.iter().map(|x| x.0).collect();
             let half: Vec<f64> = c.iter().map(|x| x.1.max(16.0) / 2.0).collect();
-            Some(Outline::Strip { s, half })
+            let knot = s.iter().map(|p| spec.pts.iter().any(|q| (q[0] - p[0]).abs() < 1e-6 && (q[1] - p[1]).abs() < 1e-6)).collect();
+            Some(Outline::Strip { s, half, knot })
         }
     }
 
@@ -232,7 +236,7 @@ impl Outline {
     pub fn signed(&self, x: f64, y: f64) -> f64 {
         match self {
             Outline::Area { poly } => points::signed_poly(poly, x, y),
-            Outline::Strip { s, half } => {
+            Outline::Strip { s, half, .. } => {
                 let (d, i) = crate::trail::nearest(s, x, y);
                 let mut v = half[i] - d;
                 let n = s.len();
@@ -259,7 +263,7 @@ impl Outline {
         };
         match self {
             Outline::Area { poly } => poly.iter().for_each(|p| add(p[0], p[1], 0.0)),
-            Outline::Strip { s, half } => s.iter().zip(half).for_each(|(p, h)| add(p[0], p[1], *h)),
+            Outline::Strip { s, half, .. } => s.iter().zip(half).for_each(|(p, h)| add(p[0], p[1], *h)),
         }
         b
     }
@@ -303,7 +307,7 @@ impl Outline {
                 p.push(p[0]);
                 vec![p]
             }
-            Outline::Strip { s, half } => {
+            Outline::Strip { s, half, .. } => {
                 let (l, r) = sides(s, half, grow);
                 let mut ring = l.clone();
                 ring.extend(r.iter().rev());
@@ -321,13 +325,14 @@ impl Outline {
                 let g: Vec<[f64; 2]> = grown(poly, grow).into_iter().map(r).collect();
                 points::convex_pieces(&g)
             }
-            Outline::Strip { s, half } => {
-                // a piece every PIECE along, plus the last sample
+            Outline::Strip { s, half, knot } => {
+                // a piece every PIECE along, and one ends at every clicked point: moving a point then leaves
+                // the pieces of the far stretches as they were
                 let mut keep = vec![0usize];
                 let mut run = 0.0;
                 for i in 1..s.len() {
                     run += ((s[i][0] - s[i - 1][0]).powi(2) + (s[i][1] - s[i - 1][1]).powi(2)).sqrt();
-                    if run >= PIECE || i + 1 == s.len() {
+                    if run >= PIECE || knot[i] || i + 1 == s.len() {
                         keep.push(i);
                         run = 0.0;
                     }
@@ -776,7 +781,16 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         if let Some((_, old)) = &restore {
             match &known {
                 Some(map) => {
+                    // only patches the old build could have reached
+                    let ob = old.as_ref().map(|(oo, _, om)| {
+                        let b = oo.bbox();
+                        let r = om * 2.0 + 512.0;
+                        [b[0] - r, b[1] - r, b[2] + r, b[3] + r]
+                    });
                     for (pi, p) in t.patches.iter_mut().enumerate() {
+                        if ob.is_some_and(|b| p.hi[0] < b[0] || p.lo[0] > b[2] || p.hi[1] < b[1] || p.lo[1] > b[3]) {
+                            continue;
+                        }
                         if let Some((m, a)) = map.paint.get(&(p.solid, p.side, p.power)) {
                             if p.material != *m || p.alpha != *a {
                                 pre_paint.entry(pi).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
@@ -1121,6 +1135,7 @@ fn info(world: &mut World) -> ActionResult {
         "armed": d.armed, "what": d.what.code(), "pts": d.pts.pts, "widths": d.pts.widths, "closed": d.pts.closed, "finished": d.pts.finished,
         "width": d.width, "depth": d.depth, "bank": d.bank, "level": d.level, "last": d.last, "warn": d.warn, "report": d.report,
         "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "ids": ids})),
+        "pts_px": d.pts_px,
         "edit": d.edit.pts, "labels": d.labels, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
     }))
 }
@@ -1501,6 +1516,12 @@ fn labels(mut d: ResMut<ShapeDraw>, ui: Option<Res<crate::ui::UiState>>, cams: Q
         return;
     };
     let zoom = ui.zoom.max(0.1);
+    let pts = if d.armed { d.pts.pts.clone() } else { d.edit.pts.clone() };
+    // where each point is on screen, for the control port's checks
+    d.pts_px = pts
+        .iter()
+        .map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).ok().map(|px| [px.x / zoom, px.y / zoom]))
+        .collect();
     d.labels = src
         .iter()
         .filter_map(|(m, len)| {

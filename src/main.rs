@@ -7,6 +7,7 @@ mod arrange;
 mod assets;
 mod fgd;
 mod gameobj;
+mod prefab;
 mod bg;
 mod brush;
 mod bsp;

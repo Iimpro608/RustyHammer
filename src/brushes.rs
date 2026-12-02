@@ -1885,7 +1885,7 @@ fn carried(world: &World, since: u64) -> Carried {
 
 // ------------------------------------------------------------------------------------------ edits
 
-fn src_m3_to_bevy_quat(r: &[[f64; 3]; 3]) -> Quat {
+pub(crate) fn src_m3_to_bevy_quat(r: &[[f64; 3]; 3]) -> Quat {
     // bevy = (x, z, -y) of Source
     let b = |i: usize, j: usize| -> f32 {
         let map = [(0usize, 1.0f64), (2, 1.0), (1, -1.0)];
@@ -3807,6 +3807,11 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         }
         if b(ui, Icon::Hide, crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
             actions.push(req("hide"));
+        }
+        let (r, _) = theme::icon_button_key(ui, set, Icon::PrefabSave, "Запомнить как заготовку: поставить такую же в любом месте и на другой карте", false, true, 28.0, None);
+        theme::mark(ui.ctx(), "brush:prefab", r.rect);
+        if r.clicked() {
+            crate::prefab::ASK.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if b(ui, Icon::Delete, "Удалить", crate::cmds::Cmd::Delete, "brush:delete") {
             actions.push(Action::Brush(BrushReq { op: "delete".into(), ask: Some(true), ..Default::default() }));

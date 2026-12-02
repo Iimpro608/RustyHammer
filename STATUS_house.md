@@ -626,7 +626,7 @@ Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U a
 
 - An existing map's walls do not heal by themselves: a wall is written again from its recipe only when it is touched (an opening, a move, a height, any card edit), together with the walls it meets.
 - When a map is opened the editor now looks for built walls with openings or battlements whose blocks are not what the recipe writes now (`src/build/heal.rs`).
-  - It counts them as an older version when the saved blocks fill what the recipe's pieces fill. The test samples points over the wall; points within 2 units of a recipe face are skipped, and 1 in 100 may differ. The blocks must also stay inside the wall's box, keep its volume to the opening recesses, and use no material the recipe does not.
+  - It counts them as an older version when the saved blocks fill what the recipe's pieces fill. The test samples points over the wall; points within 2 units of a recipe face are skipped, and 1 in 100 may differ. The blocks must also stay inside the wall's box and use no material the recipe does not. The volume is not tested: the older pieces fall short of the recipe near openings (7 696 of 638 976 on a wall with a door and a window) while filling the same space at every sampled point.
   - Anything else counts as changed by hand. Older walls that meet such a wall are left alone too, because rebuilding a wall also rebuilds the walls it meets.
 - It offers once per opening: «На карте N стен со швами от старой версии — выровнять все? M изменены вручную — не тронуты.»
   - «Выровнять все» rebuilds them as one undo step.

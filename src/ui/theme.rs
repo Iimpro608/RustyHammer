@@ -296,6 +296,10 @@ pub fn tool_tile_key(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip: &
     icons::paint(ui.painter(), ir, icon, fg, set);
     if !bare {
         let (dy, px) = if big { (9.0, 12.5) } else if compact { (7.5, 10.5) } else { (9.0, 11.5) };
+        // a long caption in a narrow column («Река по точкам» in a one-column strip) gets smaller, not cut
+        let room = rect.width() - 6.0;
+        let w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(px), fg).size().x;
+        let px = if w > room { (px * room / w).max(8.0) } else { px };
         ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - dy), egui::Align2::CENTER_CENTER, label, FontId::proportional(px), fg);
     }
     if let Some(k) = key {

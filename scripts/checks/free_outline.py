@@ -296,7 +296,7 @@ try:
     check(slant and PAINT not in slant, f'the new slanted side is in the block material: {slant}')
     # a side pressed grabs a new corner under the mouse; let go where it was, nothing changes
     rows = str((e.call(cmd='ui').get('keys_now') or {}).get('rows'))
-    check('тянуть сторону' in rows, f'the key panel says a side is dragged for a new corner: {rows}')
+    check('за сторону' in rows and 'новый угол' in rows, f'the key panel says a side is dragged for a new corner: {rows}')
     n0 = undo_n(e)
     hover(e, (-64, -256, height), lambda: edit_ui(e).get('side') == 0)
     check(edit_ui(e).get('side') == 0, f'the pointer is on the front side: {edit_ui(e)}')

@@ -44,7 +44,10 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
     egui::Popup::menu(&resp).width(330.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         for (i, m) in MODES.iter().enumerate() {
-            let (r, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+            // the row is as tall as its wrapped line on what the mode is for
+            let w = ui.available_width();
+            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, w - 44.0);
+            let (r, row) = ui.allocate_exact_size(egui::vec2(w, (21.0 + about.size().y + 5.0).max(40.0)), egui::Sense::click());
             let here = m.mode == cur;
             if here {
                 ui.painter().rect_filled(r, theme::RADIUS, theme::ACCENT_BG);
@@ -55,7 +58,6 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
             icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(r.left() + 18.0, r.center().y), egui::vec2(20.0, 20.0)), m.icon, c, set);
             ui.painter().text(egui::pos2(r.left() + 36.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, m.label, egui::FontId::proportional(14.0), if here { theme::TEXT } else { egui::Color32::from_gray(215) });
             ui.painter().text(egui::pos2(r.right() - 8.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("Alt+{}", i + 1), egui::FontId::proportional(11.5), theme::TEXT_DIM);
-            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, r.width() - 44.0);
             ui.painter().galley(egui::pos2(r.left() + 36.0, r.top() + 21.0), about, theme::TEXT_FAINT);
             theme::mark(ui.ctx(), format!("workmode:{}", m.code), r);
             if row.clicked() {

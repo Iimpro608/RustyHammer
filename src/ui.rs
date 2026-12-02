@@ -11,6 +11,7 @@ mod heightmap;
 mod foreign;
 mod frame;
 mod keypanel;
+mod textaudit;
 mod leak;
 pub(crate) mod ready;
 mod cubemaps;
@@ -408,6 +409,7 @@ impl UiState {
 }
 
 pub fn add(app: &mut App) {
+    textaudit::add(app);
     app.add_plugins(EguiPlugin::default())
         .insert_resource(UiState::new())
         .init_resource::<Finder>()
@@ -2802,15 +2804,7 @@ fn ui_system(
                 ui.colored_label(theme::ERROR, format!("Карта не загрузилась: {}", crate::log::ru(e)));
                 return;
             }
-            if let Some(j) = actions.job_label() {
-                ui.spinner();
-                ui.label(theme::dim(j));
-            } else if explain.note.is_none() {
-                let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
-                ui.label(egui::RichText::new(name).size(12.5));
-                let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
-                ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
-            }
+            // the right side first: the hint takes what is left and is cut short there, not under it
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
                 if !simple {
@@ -2831,6 +2825,17 @@ fn ui_system(
                     ui.label(egui::RichText::new(m).color(theme::ACCENT).size(12.5));
                 }
                 explain::status(ui, &u.icons, &explain, &mut actions);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some(j) = actions.job_label() {
+                        ui.spinner();
+                        ui.add(egui::Label::new(theme::dim(j)).truncate());
+                    } else if explain.note.is_none() {
+                        let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
+                        ui.label(egui::RichText::new(name).size(12.5));
+                        let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
+                        ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
+                    }
+                });
             });
         });
     });
@@ -3623,6 +3628,7 @@ fn ui_system(
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         actions.ui_report["frame"] = u.frame.json();
         actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
+        actions.ui_report["texts"] = textaudit::report();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);

@@ -217,6 +217,10 @@ icon_table! {
     Forget "act_forget" 14 "Забыть правку";
     WarnStale "warn_stale" 16 "Правка блока не нашла свой блок";
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
+    // a thing's own history (the card)
+    ObjHist "act_objhist" 14 "История вещи: что с ней делали";
+    HistShow "act_hist_show" 14 "Показать, какой вещь была после записи";
+    HistBack "act_hist_back" 14 "Вернуть вещь к виду после записи";
     // faces and materials (stage 6b)
     ToolFaces "tool_faces" 22 "Грани и материал";
     ToolVertex "tool_vertex" 22 "Вершины и рёбра блока";

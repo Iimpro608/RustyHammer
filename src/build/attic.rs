@@ -11,6 +11,12 @@ use super::{Found, room};
 /// Recipe value and card name. An empty value is what maps saved before the choice read as.
 pub const ATTICS: [(&str, &str); 3] = [("", "чердак"), ("shut", "закрыто"), ("open", "открыто до крыши")];
 
+/// Open or shut, the gables close the ends: open, the room would see out; shut, the outside would see the
+/// nodraw underside.
+pub fn needs_gables(code: &str) -> bool {
+    code == "open" || code == "shut"
+}
+
 pub fn index(code: &str) -> usize {
     ATTICS.iter().position(|a| a.0 == code).unwrap_or(0)
 }
@@ -40,6 +46,10 @@ pub fn ceiling_change(parts: &[Found], walls: &[Wall], r: &Roof, group: &str, ma
     let have = ceilings(parts, r);
     let (mut gone, mut add) = (Vec::new(), Vec::new());
     if r.attic == "open" {
+        // a ceiling laid again would come back without them
+        if have.iter().any(|f| matches!(&f.built.part, Part::Slab(s) if !s.holes.is_empty())) {
+            return Err("в потолке под крышей люк или лестница — уберите их, чтобы открыть комнату до крыши".into());
+        }
         gone.extend(have.iter().map(|f| f.ent));
         return Ok((gone, add));
     }
@@ -93,6 +103,50 @@ pub fn inside_mats(r: &Roof) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roof(attic: &str) -> Roof {
+        Roof {
+            shape: "gable".into(),
+            rect: vec![[0.0, 0.0], [256.0, 0.0], [256.0, 192.0], [0.0, 192.0]],
+            side: 0,
+            zb: 128.0,
+            pitch: 35.0,
+            over: 16.0,
+            thick: 8.0,
+            wt: 12.0,
+            fill: false,
+            stop: vec![],
+            roof: "R".into(),
+            under: "U".into(),
+            edge: "E".into(),
+            out: "O".into(),
+            inn: "I".into(),
+            attic: attic.into(),
+        }
+    }
+
+    fn ceiling(holes: Vec<Vec<[f64; 2]>>) -> Found {
+        let s = super::super::parts::Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 118.0, z1: 126.0, top: "F".into(), bottom: "C".into(), rim: "E".into(), holes };
+        Found { ent: 7, solids: vec![], built: Built { part: Part::Slab(s), group: Some("r1".into()) } }
+    }
+
+    #[test]
+    fn open_takes_the_ceiling_and_shut_hides_its_top() {
+        let parts = vec![ceiling(vec![])];
+        let (gone, add) = ceiling_change(&parts, &[], &roof("open"), "r1", ("F", "E", "C")).unwrap();
+        assert_eq!((gone, add.len()), (vec![7], 0));
+        let (gone, add) = ceiling_change(&parts, &[], &roof("shut"), "r1", ("F", "E", "C")).unwrap();
+        assert_eq!(gone, vec![7]);
+        assert!(matches!(&add[0].part, Part::Slab(s) if s.top == geom::NODRAW && s.holes.is_empty()));
+        // a ceiling one floor lower is not under this roof
+        let mut low = roof("open");
+        low.zb = 256.0;
+        assert!(ceiling_change(&parts, &[], &low, "r1", ("F", "E", "C")).unwrap().0.is_empty());
+        // a hatch would be lost with the ceiling
+        let holed = vec![ceiling(vec![vec![[40.0, 40.0], [80.0, 40.0], [80.0, 80.0], [40.0, 80.0]]])];
+        assert!(ceiling_change(&holed, &[], &roof("open"), "r1", ("F", "E", "C")).is_err());
+        assert!(needs_gables("open") && needs_gables("shut") && !needs_gables(""));
+    }
 
     #[test]
     fn an_older_roof_reads_as_an_attic() {

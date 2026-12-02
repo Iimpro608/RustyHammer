@@ -2117,7 +2117,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 inn: wl[0].mats.inn.clone(),
                 attic: attic::ATTICS[u.attic.min(attic::ATTICS.len() - 1)].0.to_string(),
             };
-            if roof.attic == "open" {
+            if attic::needs_gables(&roof.attic) {
                 roof.fill = true;
             }
             let mut gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();

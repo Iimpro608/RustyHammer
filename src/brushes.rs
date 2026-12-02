@@ -2043,8 +2043,11 @@ fn remember_turn(world: &mut World, pivot: [f64; 3]) {
 }
 
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
-    let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
-    commit_moves(world, label, vec![(ids, *m)], true)
+    let before = world.resource::<BrushSel>().ids.clone();
+    let ids: Vec<u64> = before.iter().copied().collect();
+    let v = commit_moves(world, label, vec![(ids, *m)], true)?;
+    crate::repeat::moved_brushes(&before, &world.resource::<BrushSel>().ids, m);
+    Ok(v)
 }
 
 /// Each group of brushes moved by its own motion, all in one step. Things carried along all go with the one
@@ -2940,7 +2943,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     crate::actions::beside_offset(world, lo.min(hi), lo.max(hi)).map(|x| x as f64)
                 }
             };
-            let m = Rigid::translate(d);
+            // «Ещё так же» and the ring copy by a turn as well
+            let m = match r.r {
+                Some(rr) => Rigid { r: rr, t: r.t.unwrap_or([0.0; 3]), lock: true },
+                None => Rigid::translate(d),
+            };
             let (mut solids, mut ents) = moved_states(world, &m);
             let picked: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
             let olds: Vec<u64> = solids.iter().map(|s| s.0).collect();
@@ -3071,6 +3078,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 (a, c)
             };
             select(world, sel_new.clone(), false, sel_new.first().copied(), None);
+            if let Some((lo, hi)) = world.resource::<Brushes>().bounds(&sel_new.iter().copied().collect()) {
+                crate::repeat::copied_brushes(&sel_new, m, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]);
+            }
             let (rev, world_mark) = {
                 let ed = world.resource::<Editor>();
                 (ed.revision, ed.doc.peek_id())
@@ -3810,6 +3820,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     if let Some(h) = v.height {
         ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
     }
+    crate::repeat::card_ui(ui, set, actions);
     ui.add_space(6.0);
     theme::section(ui, "Размер и место");
     size_and_place(ui, actions, v);

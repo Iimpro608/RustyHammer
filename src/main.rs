@@ -19,6 +19,7 @@ mod litcheck;
 mod litglow;
 mod brushedit;
 mod reshape;
+mod repeat;
 mod brushes;
 mod build;
 mod buildjob;
@@ -602,6 +603,7 @@ fn main() {
         buildjob::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);
+    repeat::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
     if app.run().is_error() {

@@ -1422,6 +1422,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
         return;
     }
+    if crate::repeat::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
+        return;
+    }
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
         return;
     }

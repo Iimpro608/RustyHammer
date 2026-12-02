@@ -40,7 +40,6 @@ impl Rigid {
     }
 
     /// `self`, then `next`.
-    #[cfg(test)]
     pub fn then(&self, next: &Rigid) -> Rigid {
         let mut r = [[0.0; 3]; 3];
         for i in 0..3 {

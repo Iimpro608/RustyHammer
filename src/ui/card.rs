@@ -412,6 +412,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     header(ui, u, e, id, c.groups, c.cat.as_deref(), thumb);
     ui.add_space(4.0);
     toolbar(ui, u, actions, &c);
+    crate::repeat::card_ui(ui, &u.icons, actions);
     let info = model.as_ref().and_then(|m| c.lib.and_then(|l| l.models.get(m)).map(|r| r.info.clone()));
     more_block(ui, u, actions, &c, Some(e));
     theme::rule(ui);
@@ -922,6 +923,7 @@ fn multi(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor:
     });
     ui.add_space(4.0);
     toolbar(ui, u, actions, c);
+    crate::repeat::card_ui(ui, &u.icons, actions);
     more_block(ui, u, actions, c, None);
     egui::CollapsingHeader::new("Числа для всех").default_open(false).show(ui, |ui| multi_numbers(ui, u, actions));
     egui::CollapsingHeader::new("Ключи выбранных").default_open(false).show(ui, |ui| multi_keys(ui, u, actions, ed, sel));

@@ -53,6 +53,8 @@ icon_table! {
     Hide "act_hide" 18 "Скрыть в редакторе";
     Show "act_show" 18 "Показать скрытое";
     Copy "act_copy" 18 "Копия рядом (Ctrl+D)";
+    RepeatAgain "act_repeat_again" 18 "Ещё так же: копии с тем же сдвигом и поворотом";
+    RepeatRing "act_repeat_ring" 18 "Копии по кругу";
     ClipCopy "act_clip_copy" 18 "Копировать в буфер (Ctrl+C)";
     Paste "act_paste" 18 "Вставить у курсора (Ctrl+V)";
     Delete "act_delete" 18 "Удалить";

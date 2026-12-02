@@ -210,6 +210,8 @@ pub struct BuildUi {
     pub hover_roof: Option<(u64, usize)>,
     /// Alt is held over the wall or room tool: the wall's height follows the mouse.
     pub alt_hold: Option<AltHold>,
+    /// Esc gave the height back during an Alt hold: Alt does nothing more until it is let go.
+    pub alt_off: bool,
     /// New doors, windows and gates get a leaf model.
     pub op_leaf: bool,
     /// Expected t-junction indices in use (see `seam_budget`), refreshed each frame the tool is on.
@@ -383,6 +385,7 @@ impl Default for BuildUi {
             roof_slide: None,
             hover_roof: None,
             alt_hold: None,
+            alt_off: false,
             op_leaf: false,
             seams: None,
             active_room: None,
@@ -449,6 +452,17 @@ impl Default for BuildUi {
 impl BuildUi {
     /// Esc: drops the chain being drawn. False when there was nothing to drop.
     pub fn back(&mut self) -> bool {
+        if let Some(h) = self.alt_hold.take() {
+            self.height = h.was;
+            if let Some(d) = self.draw.as_mut() {
+                d.top = d.base + h.base as f64;
+                if let Some(p) = d.press_at.as_mut() {
+                    p.2 = p.1 + h.base as f64;
+                }
+            }
+            self.alt_off = true;
+            return true;
+        }
         if self.picking.take().is_some() || self.grab.take().is_some() || self.slide.take().is_some() || self.roof_slide.take().is_some() || self.egrab.take().is_some() || self.copy.take().is_some() {
             self.ghost_key.clear();
             return true;
@@ -2911,6 +2925,8 @@ pub struct Slide {
 pub struct AltHold {
     px0: f32,
     base: f32,
+    /// The card's height when Alt went down, given back by Esc.
+    was: f64,
     /// World units per window point of mouse travel, taken once so a moving camera does not change the feel.
     unit: f32,
     sn: Option<Snap>,
@@ -2928,7 +2944,10 @@ fn alt_height(world: &mut World, kind: Kind, ray: Option<(Vec2, Ray3d)>, over_ui
     let on = matches!(kind, Kind::Wall | Kind::Room) && world.resource::<BuildUi>().copy.is_none() && world.resource::<BuildUi>().grab.is_none();
     let held = world.resource::<BuildUi>().alt_hold;
     let px = ray.map(|r| r.0);
-    if !on || !alt || px.is_none() {
+    if !alt {
+        world.resource_mut::<BuildUi>().alt_off = false;
+    }
+    if !on || !alt || px.is_none() || world.resource::<BuildUi>().alt_off {
         if held.is_some() {
             world.resource_mut::<BuildUi>().alt_hold = None;
         }
@@ -2944,7 +2963,7 @@ fn alt_height(world: &mut World, kind: Kind, ray: Option<(Vec2, Ray3d)>, over_ui
             let now = draw.as_ref().map_or(world.resource::<BuildUi>().height, |d| d.top - d.base);
             let at = Vec3::from_array(to_bevy([s.p[0], s.p[1], foot_z(&s, hit) + now]));
             let unit = crate::ui::lift::unit_at(world, at);
-            AltHold { px0: px.unwrap_or_default().y, base: now as f32, unit, sn, hit }
+            AltHold { px0: px.unwrap_or_default().y, base: now as f32, was: world.resource::<BuildUi>().height, unit, sn, hit }
         }
     };
     let step = (!free).then_some(grid.max(1.0) as f32);
@@ -2974,7 +2993,7 @@ fn alt_words(u: &mut BuildUi) -> bool {
         return false;
     }
     u.readout = Some(format!("Высота стены {}", crate::ui::lift::words(u.height as f32)));
-    u.hint = "мышь вверх — выше, вниз — ниже · низ стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into();
+    u.hint = "мышь вверх — выше, вниз — ниже · низ стоит на месте · Ctrl — без шага · отпустите Alt — высота останется · Esc — как было".into();
     true
 }
 
@@ -4296,6 +4315,9 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         } else {
             format!("тяните — прямоугольник: {what} · внутри комнаты щелчок кладёт его целиком")
         };
+        if kind == Kind::Room {
+            alt_words(&mut u);
+        }
     }
     if f.left_down {
         if let (Some((wall, n, top)), Some((_, r))) = (hot, f.ray) {

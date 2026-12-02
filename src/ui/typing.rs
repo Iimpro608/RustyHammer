@@ -1,4 +1,4 @@
-//! The number being typed into a card. Its text lives here, owned by the editor and kept from frame to frame,
+//! The number or name being typed into a card. Its text lives here, owned by the editor and kept from frame to frame,
 //! not inside the widget: whatever comes next (a press in the view, save, build, open, another thing picked,
 //! the card going away) writes it at once for the thing it was typed for.
 
@@ -16,10 +16,11 @@ pub enum Owner {
     Ent(u64),
     /// One brush.
     Brush(u64),
+    /// The map as a whole: its areas, its world settings.
+    Map,
 }
 
-type Parse = Box<dyn Fn(&str) -> Option<f64> + Send>;
-type Write = Box<dyn FnOnce(f64) -> Option<Action> + Send>;
+type Write = Box<dyn FnOnce(&str) -> Option<Action> + Send>;
 
 struct Field {
     id: egui::Id,
@@ -27,8 +28,7 @@ struct Field {
     text: String,
     /// The text when typing began: unchanged, nothing is written.
     first: String,
-    parse: Parse,
-    /// What writing the number does, made when typing began, for that thing.
+    /// What writing the text does, made when typing began, for that thing; None writes nothing.
     write: Write,
     width: f32,
     fresh: bool,
@@ -83,7 +83,42 @@ pub fn num(
     let resp = ui.add(dv);
     if g.is_none() && resp.has_focus() && !resp.dragged() {
         let t = text();
-        *g = Some(Field { id, owner, first: t.clone(), text: t, parse: Box::new(parse), write: Box::new(write), width: resp.rect.width(), fresh: true, seen: pass, done: false });
+        let write = move |t: &str| parse(t).filter(|v| v.is_finite()).and_then(write);
+        *g = Some(Field { id, owner, first: t.clone(), text: t, write: Box::new(write), width: resp.rect.width(), fresh: true, seen: pass, done: false });
+    }
+    Typed { resp, typing: false }
+}
+
+/// A line of text of `owner` (a name), kept as `num` keeps a number: the field shows `shown` until it is typed
+/// into, then the editor's own text; `write` makes the action for `owner` from what was typed. `look` sets the
+/// field's width, hint and the like. Escape drops the text.
+pub fn text(
+    ui: &mut egui::Ui,
+    owner: Owner,
+    id: egui::Id,
+    shown: &str,
+    look: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+    write: impl FnOnce(&str) -> Option<Action> + Send + 'static,
+) -> Typed {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let te = id.with("typed");
+    let mut g = FIELD.lock().unwrap();
+    if let Some(f) = g.as_mut().filter(|f| f.id == id && f.owner == owner && !f.done) {
+        f.seen = pass;
+        let resp = ui.add(look(egui::TextEdit::singleline(&mut f.text).id(te)));
+        if resp.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                *g = None;
+            } else {
+                f.done = true;
+            }
+        }
+        return Typed { resp, typing: true };
+    }
+    let mut t = shown.to_string();
+    let resp = ui.add(look(egui::TextEdit::singleline(&mut t).id(te)));
+    if g.is_none() && resp.has_focus() {
+        *g = Some(Field { id, owner, first: shown.to_string(), text: t, write: Box::new(write), width: resp.rect.width(), fresh: false, seen: pass, done: false });
     }
     Typed { resp, typing: false }
 }
@@ -103,7 +138,7 @@ pub fn active() -> bool {
     FIELD.lock().unwrap().is_some()
 }
 
-/// The typed number written now for its own thing, the field closed. Nothing is written when the text was not
+/// The typed text written now for its own thing, the field closed. Nothing is written when the text was not
 /// changed, is not a number, or the thing is gone.
 pub fn flush(world: &mut World) {
     let Some(f) = FIELD.lock().unwrap().take() else { return };
@@ -116,15 +151,15 @@ pub fn flush(world: &mut World) {
     if f.text.trim() == f.first.trim() {
         return;
     }
-    let Some(v) = (f.parse)(&f.text).filter(|v| v.is_finite()) else { return };
     let there = world.get_resource::<crate::editor::Editor>().is_some_and(|ed| match f.owner {
         Owner::Ent(id) => ed.doc.head(id).is_some(),
         Owner::Brush(id) => ed.doc.solid(id).is_some(),
+        Owner::Map => true,
     });
     if !there {
         return;
     }
-    if let Some(a) = (f.write)(v) {
+    if let Some(a) = (f.write)(&f.text) {
         crate::actions::run_now(world, a);
     }
 }
@@ -167,5 +202,48 @@ mod tests {
         assert_eq!(p("30.0 об/мин"), Some(30.0));
         assert_eq!(p("NaN"), None);
         assert_eq!(p("inf"), None);
+    }
+
+    /// Fields that take what was typed when they are left, outside `num` and `text`: none of them writes the map.
+    /// A field of the map taking its text on `lost_focus` loses it to Ctrl+S, a click in the view or another
+    /// thing picked; it goes through `num` or `text` instead.
+    const NOT_THE_MAP: &[(&str, &str, &str)] = &[
+        ("brushes.rs", "Button::new(\"Запомнить\")", "a structure's name in the catalogue"),
+        ("nav.rs", "n.path_edit", "the path of the navigation tool, a setting"),
+        ("browser.rs", "let enter = r.lost_focus()", "a search, run on Enter"),
+        ("card.rs", "|| (r.lost_focus() && ui.input", "a new key needs its name and value: added by Enter or the button"),
+        ("extra.rs", "Сохранить вариант", "a saved version's name"),
+        ("files_win.rs", "if r.lost_focus() {", "the project's paths, not the map"),
+        ("foliage.rs", "let enter = r.lost_focus()", "a plant set's name"),
+        ("packs.rs", "packs:rename_ok", "a content pack's name"),
+    ];
+
+    #[test]
+    fn map_fields_go_through_the_buffer() {
+        fn scan(dir: &std::path::Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    scan(&p, out);
+                    continue;
+                }
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                if !name.ends_with(".rs") || name == "typing.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                for (i, line) in code.lines().enumerate() {
+                    if line.contains("lost_focus()") && !NOT_THE_MAP.iter().any(|(f, piece, _)| *f == name && line.contains(piece)) {
+                        out.push(format!("{}:{}: {}", p.display(), i + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut bad);
+        assert!(bad.is_empty(), "fields taking typed text on lost_focus outside typing::num / typing::text ({}):
+{}", bad.len(), bad.join("
+"));
     }
 }

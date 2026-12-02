@@ -43,7 +43,6 @@ pub struct CardUi {
     /// Keys over a selection of several: key, the shared value or `None` when they differ, how many have it.
     /// Shared keys of the selection: revision, the ids they were read from, rows.
     multi_kv: Option<(u64, Vec<u64>, Vec<(String, Option<String>, usize)>)>,
-    multi_edit: HashMap<String, String>,
     nudge: [f32; 3],
     turn: f32,
     size: f32,
@@ -59,6 +58,18 @@ fn set_kv(actions: &mut Actions, pairs: &[(&str, String)]) {
 
 fn num(e: &Ent, k: &str) -> Option<f32> {
     e.get(k).and_then(|v| v.trim().parse::<f32>().ok())
+}
+
+/// The keys of thing `id` set, whatever is selected when it runs.
+fn set_for(id: u64, pairs: &[(&str, String)]) -> Action {
+    let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String(v.clone()))).collect();
+    Action::Set { ids: Some(vec![id]), model: None, skin: None, class: None, kv: Some(kv) }
+}
+
+/// A number of thing `id` on the card: dragged as `dv`, or typed into the editor's own text (see `typing`)
+/// and written by `write` whatever comes next. The caller writes a drag when it ends.
+fn typed_num(ui: &mut egui::Ui, id: u64, key: &str, dv: egui::DragValue<'_>, shown: f64, decimals: usize, suffix: &'static str, write: impl FnOnce(f64) -> Option<Action> + Send + 'static) -> super::typing::Typed {
+    super::typing::num(ui, super::typing::Owner::Ent(id), egui::Id::new(("card_num", key, id)), dv, || super::typing::comma(shown, decimals, suffix), super::typing::parse_comma(suffix), write)
 }
 
 fn committed(r: &egui::Response) -> bool {
@@ -485,7 +496,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     match lc.as_str() {
         "light" | "light_spot" | "light_dynamic" => {
             theme::rule(ui);
-            light_block(ui, u, actions, e, &lc);
+            light_block(ui, u, actions, id, e, &lc);
         }
         "env_fire" => {
             theme::rule(ui);
@@ -512,7 +523,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         }
         "env_sprite" | "env_glow" => {
             theme::rule(ui);
-            sprite_block(ui, u, actions, e, c.lib);
+            sprite_block(ui, u, actions, id, e, c.lib);
         }
         "ambient_generic" | "env_soundscape" | "env_soundscape_triggerable" => {
             theme::rule(ui);
@@ -596,7 +607,7 @@ fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str
     }
 }
 
-fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, lc: &str) {
+fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, e: &Ent, lc: &str) {
     theme::section(ui, "Свет");
     let mut apply = false;
     ui.horizontal(|ui| {
@@ -628,14 +639,19 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
     // in metres on the card, in units in the file
     let mut z = num(e, "_zero_percent_distance").unwrap_or(0.0) / UNITS_PER_M;
     let mut f = num(e, "_fifty_percent_distance").unwrap_or(0.0) / UNITS_PER_M;
+    let units = |m: f32| crate::doc::fmt_num((m * UNITS_PER_M).round());
+    let (f0, z0) = (f, z);
     ui.horizontal(|ui| {
         ui.label(theme::dim("Вполсилы до"));
-        let r1 = ui.add(egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м"));
+        let dv = egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м");
+        let t1 = typed_num(ui, id, "fifty", dv, f0 as f64, 1, " м", move |x| Some(set_for(id, &[("_fifty_percent_distance", units(x.clamp(0.0, 400.0) as f32))])));
+        theme::mark(ui.ctx(), "card:light:fifty", t1.resp.rect);
         ui.label(theme::dim("гаснет на"));
-        let r2 = ui.add(egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м"));
-        if committed(&r1) || committed(&r2) {
-            let u = |m: f32| crate::doc::fmt_num((m * UNITS_PER_M).round());
-            set_kv(actions, &[("_fifty_percent_distance", u(f)), ("_zero_percent_distance", u(z))]);
+        let dv = egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м");
+        let t2 = typed_num(ui, id, "zero", dv, z0 as f64, 1, " м", move |x| Some(set_for(id, &[("_zero_percent_distance", units(x.clamp(0.0, 400.0) as f32))])));
+        theme::mark(ui.ctx(), "card:light:zero", t2.resp.rect);
+        if (!t1.typing && t1.resp.drag_stopped()) || (!t2.typing && t2.resp.drag_stopped()) {
+            actions.push(set_for(id, &[("_fifty_percent_distance", units(f)), ("_zero_percent_distance", units(z))]));
         }
     })
     .response
@@ -645,11 +661,16 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
         let mut cone = num(e, "_cone").unwrap_or(45.0);
         ui.horizontal(|ui| {
             ui.label(theme::dim("Ширина луча"));
-            let r1 = ui.add(egui::DragValue::new(&mut inner).update_while_editing(false).range(0.0..=89.0).suffix("°"));
+            let (i0, c0) = (inner, cone);
+            let dv = egui::DragValue::new(&mut inner).update_while_editing(false).range(0.0..=89.0).suffix("°");
+            let t1 = typed_num(ui, id, "inner_cone", dv, i0 as f64, 1, "°", move |x| Some(set_for(id, &[("_inner_cone", crate::doc::fmt_num(x.clamp(0.0, 89.0) as f32))])));
+            theme::mark(ui.ctx(), "card:light:inner", t1.resp.rect);
             ui.label("—");
-            let r2 = ui.add(egui::DragValue::new(&mut cone).update_while_editing(false).range(1.0..=89.0).suffix("°"));
-            if committed(&r1) || committed(&r2) {
-                set_kv(actions, &[("_inner_cone", crate::doc::fmt_num(inner)), ("_cone", crate::doc::fmt_num(cone))]);
+            let dv = egui::DragValue::new(&mut cone).update_while_editing(false).range(1.0..=89.0).suffix("°");
+            let t2 = typed_num(ui, id, "cone", dv, c0 as f64, 1, "°", move |x| Some(set_for(id, &[("_cone", crate::doc::fmt_num(x.clamp(1.0, 89.0) as f32))])));
+            theme::mark(ui.ctx(), "card:light:cone", t2.resp.rect);
+            if (!t1.typing && t1.resp.drag_stopped()) || (!t2.typing && t2.resp.drag_stopped()) {
+                actions.push(set_for(id, &[("_inner_cone", crate::doc::fmt_num(inner)), ("_cone", crate::doc::fmt_num(cone))]));
             }
         });
     }
@@ -670,7 +691,7 @@ fn fire_block(ui: &mut egui::Ui, actions: &mut Actions, e: &Ent) {
     ui.label(theme::faint(format!("пламя около {:.2} м", size / UNITS_PER_M)));
 }
 
-fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, lib: Option<&Lib>) {
+fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, e: &Ent, lib: Option<&Lib>) {
     theme::section(ui, "Свечение");
     let mat = e.get("model").unwrap_or("").to_string();
     let rc = rgb_of(e, "rendercolor", [255, 255, 255]);
@@ -706,9 +727,12 @@ fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &E
             set_kv(actions, &[("rendercolor", format!("{} {} {}", col[0], col[1], col[2]))]);
         }
         ui.label(theme::dim("Масштаб"));
-        let r = ui.add(egui::DragValue::new(&mut scale).update_while_editing(false).range(0.001..=64.0).speed(0.005).max_decimals(3));
-        if committed(&r) {
-            set_kv(actions, &[("scale", crate::doc::fmt_num(scale))]);
+        let s0 = scale;
+        let dv = egui::DragValue::new(&mut scale).update_while_editing(false).range(0.001..=64.0).speed(0.005).max_decimals(3);
+        let t = typed_num(ui, id, "sprite_scale", dv, s0 as f64, 3, "", move |x| Some(set_for(id, &[("scale", crate::doc::fmt_num(x.clamp(0.001, 64.0) as f32))])));
+        theme::mark(ui.ctx(), "card:sprite:scale", t.resp.rect);
+        if !t.typing && t.resp.drag_stopped() {
+            actions.push(set_for(id, &[("scale", crate::doc::fmt_num(scale))]));
         }
     });
     let r = ui.add(egui::Slider::new(&mut a, 0.0..=255.0).text("непрозрачность"));
@@ -732,9 +756,12 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
     let mut radius = num(e, "radius").unwrap_or(if scape { -1.0 } else { 1250.0 });
     ui.horizontal(|ui| {
         ui.label(theme::dim("Радиус"));
-        let r = ui.add(egui::DragValue::new(&mut radius).update_while_editing(false).range(-1.0..=20000.0).speed(4.0).suffix(" ед."));
-        if committed(&r) {
-            set_kv(actions, &[("radius", crate::doc::fmt_num(radius))]);
+        let r0 = radius;
+        let dv = egui::DragValue::new(&mut radius).update_while_editing(false).range(-1.0..=20000.0).speed(4.0).suffix(" ед.");
+        let t = typed_num(ui, id, "sound_radius", dv, r0 as f64, 0, " ед.", move |x| Some(set_for(id, &[("radius", crate::doc::fmt_num(x.clamp(-1.0, 20000.0) as f32))])));
+        theme::mark(ui.ctx(), "card:sound:radius", t.resp.rect);
+        if !t.typing && t.resp.drag_stopped() {
+            actions.push(set_for(id, &[("radius", crate::doc::fmt_num(radius))]));
         }
         ui.label(theme::faint(if radius < 0.0 { "везде".to_string() } else { format!("{:.1} м · сфера на карте", radius / UNITS_PER_M) }));
     });
@@ -784,14 +811,13 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
     }
 }
 
-/// Keyvalues with Russian captions; values edit in place and apply on Enter.
+/// Keyvalues with Russian captions; a value edits in place and is written on Enter or whatever comes next.
 fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, all: bool) {
     let id = u.num.id;
     let rev = u.num.rev;
     if !matches!(&u.card.kv, Some((i, r, _)) if *i == id && *r == rev) {
         u.card.kv = Some((id, rev, e.kv.clone()));
     }
-    let mut commit: Option<(String, String)> = None;
     let skip = ["classname", "origin", "angles", "id", "hammerid"];
     let mut remove: Option<String> = None;
     if u.card.kv.as_ref().is_some_and(|(_, _, rows)| rows.iter().all(|(k, _)| skip.contains(&k.as_str()))) {
@@ -807,10 +833,8 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
                     Some(ru) => ui.label(egui::RichText::new(ru).size(12.5)).on_hover_text(k.as_str()),
                     None => ui.label(theme::dim(k.as_str())),
                 };
-                let r = ui.add(egui::TextEdit::singleline(v).desired_width((ui.available_width() - 24.0).max(80.0)).font(egui::TextStyle::Small));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    commit = Some((k.clone(), v.clone()));
-                }
+                let (key, was, w) = (k.clone(), v.clone(), (ui.available_width() - 24.0).max(80.0));
+                super::typing::text(ui, super::typing::Owner::Ent(id), egui::Id::new(("kv", id, k.as_str())), v, |t| t.desired_width(w).font(egui::TextStyle::Small), move |t| (t != was).then(|| set_for(id, &[(key.as_str(), t.to_string())])));
                 if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать ключ {k}"), false, true, 16.0).clicked() {
                     remove = Some(k.clone());
                 }
@@ -820,9 +844,6 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
     }
     if all {
         new_key_row(ui, u, actions);
-    }
-    if let Some((k, v)) = commit {
-        set_kv(actions, &[(k.as_str(), v)]);
     }
     if let Some(k) = remove {
         let mut kv = serde_json::Map::new();
@@ -847,6 +868,13 @@ fn new_key_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     });
 }
 
+/// One key set on all of `ids`: the things the rows were read from, even if the selection moved on meanwhile.
+fn set_many(ids: Vec<u64>, k: &str, v: &str) -> Action {
+    let mut kv = serde_json::Map::new();
+    kv.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+    Action::Set { ids: Some(ids), model: None, skin: None, class: None, kv: Some(kv) }
+}
+
 /// Keys of several selected things side by side; a value typed here goes to all of them.
 fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, sel: &Selection) {
     let rev = ed.revision;
@@ -869,10 +897,8 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
         }
         let rows = seen.into_iter().map(|(k, (v, n, same))| (k, if same && n == ents.len() { v } else { None }, n)).collect();
         u.card.multi_kv = Some((rev, ids.clone(), rows));
-        u.card.multi_edit.clear();
     }
     let total = sel.ids.len();
-    let mut commit: Option<(String, String)> = None;
     let mut remove: Option<String> = None;
     egui::Grid::new("multi_kv").num_columns(3).spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
         let Some((_, _, rows)) = u.card.multi_kv.as_ref() else { return };
@@ -886,11 +912,11 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
                 None if *n < total => format!("есть у {n} из {total}"),
                 None => "разные".to_string(),
             };
-            let buf = u.card.multi_edit.entry(k.clone()).or_insert_with(|| v.clone().unwrap_or_default());
-            let r = ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width((ui.available_width() - 24.0).max(80.0)).font(egui::TextStyle::Small));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                commit = Some((k.clone(), buf.clone()));
-            }
+            let (key, was, w, all) = (k.clone(), v.clone().unwrap_or_default(), (ui.available_width() - 24.0).max(80.0), ids.clone());
+            let owner = super::typing::Owner::Ent(ids.first().copied().unwrap_or_default());
+            super::typing::text(ui, owner, egui::Id::new(("multi_kv", k.as_str())), &was.clone(), |t| t.hint_text(hint).desired_width(w).font(egui::TextStyle::Small), move |t| {
+                (t != was).then(|| if key == "classname" { Action::Set { ids: Some(all), model: None, skin: None, class: Some(t.to_string()), kv: None } } else { set_many(all, &key, t) })
+            });
             if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать {k} у всех выбранных"), false, true, 16.0).clicked() {
                 remove = Some(k.clone());
             }
@@ -898,16 +924,6 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
         }
     });
     new_key_row(ui, u, actions);
-    // the edit goes to the things the rows were read from, even if the selection moved on meanwhile
-    if let Some((k, v)) = commit {
-        if k == "classname" {
-            actions.push(Action::Set { ids: Some(ids.clone()), model: None, skin: None, class: Some(v), kv: None });
-        } else {
-            let mut kv = serde_json::Map::new();
-            kv.insert(k, serde_json::Value::String(v));
-            actions.push(Action::Set { ids: Some(ids.clone()), model: None, skin: None, class: None, kv: Some(kv) });
-        }
-    }
     if let Some(k) = remove {
         let mut kv = serde_json::Map::new();
         kv.insert(k, serde_json::Value::Null);

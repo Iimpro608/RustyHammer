@@ -2281,6 +2281,15 @@ fn remember_turn(world: &mut World, pivot: [f64; 3]) {
     world.resource_mut::<BrushSel>().turned = bx.map(|(lo, hi)| (ids, lo, hi, pivot));
 }
 
+/// A move made for given blocks (a number typed on their card, written late) runs only while they are the ones
+/// selected: what goes with them is the selection's.
+fn still_selected(world: &World, r: &BrushReq) -> Result<(), String> {
+    match &r.ids {
+        Some(ids) if ids.iter().copied().collect::<BTreeSet<u64>>() != world.resource::<BrushSel>().ids => Err("the blocks are no longer selected".into()),
+        _ => Ok(()),
+    }
+}
+
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     let before = world.resource::<BrushSel>().ids.clone();
     let ids = with_pairs(world, before.iter().copied());
@@ -2791,12 +2800,14 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             info(world)
         }
         "move" => {
+            still_selected(world, &r)?;
             let d = r.delta.ok_or("delta")?;
             let mut m = Rigid::translate(d);
             m.lock = r.lock.unwrap_or(true);
             commit(world, "Сдвинуть блоки", &m)
         }
         "rotate" => {
+            still_selected(world, &r)?;
             let deg = r.deg.ok_or("deg")?;
             let pivot = r.pivot.or_else(|| turn_pivot(world)).ok_or("no brushes selected")?;
             let mut m = Rigid::rot_z(deg, pivot);
@@ -4175,34 +4186,61 @@ use bevy_egui::egui;
 
 /// A number typed in metres, with the engine's units quiet beside. The typed or dragged value is held until it
 /// is let go; then the new value in units comes back once, as one undo step.
-fn metre_field(ui: &mut egui::Ui, key: &str, label: &str, tip: &str, cur: f64, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
+#[allow(clippy::too_many_arguments)]
+fn metre_field(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, owner: Option<u64>, key: &str, label: &str, tip: &str, cur: f64, range: std::ops::RangeInclusive<f64>, write: impl Fn(f64) -> Option<Action> + Clone + Send + 'static) {
     let upm = crate::tools::UNITS_PER_M as f64;
     ui.label(theme::dim(label));
-    let hid = egui::Id::new(("brush_num", key, cur.to_bits()));
     // a typed «1 м» lands on whole units (52) and would read back as 0.99: a round number within half a unit is shown
     let nice = ((cur / upm) / 0.05).round() * 0.05;
     let shown = if (nice * upm - cur).abs() < 0.5 { nice } else { cur / upm } + 0.0;
-    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(shown);
-    let r = ui.add(egui::DragValue::new(&mut x).range(*range.start() / upm..=*range.end() / upm).speed(0.02).max_decimals(2).suffix(" м")).on_hover_text(tip);
+    let (lo, hi) = (*range.start(), *range.end());
+    let r = card_num(ui, actions, owner, key, shown, lo / upm..=hi / upm, 0.02, 2, " м", move |x| {
+        let u = (x * upm).clamp(lo, hi);
+        ((x - shown).abs() > 1e-9 && (u - cur).abs() >= 0.5).then_some(u).and_then(&write)
+    });
+    let r = r.on_hover_text(tip);
     theme::mark(ui.ctx(), format!("brush:{key}"), r.rect);
+    let x: f64 = ui.data(|d| d.get_temp(egui::Id::new(("card_num", key, owner)))).unwrap_or(shown);
     ui.label(theme::faint(format!("{:.0} ед.", (x * upm).round() + 0.0)));
     ui.end_row();
-    if r.drag_stopped() || r.lost_focus() {
-        ui.data_mut(|d| d.remove::<f64>(hid));
-        let u = x * upm;
-        return ((x - shown).abs() > 1e-9 && (u - cur).abs() >= 0.5).then_some(u);
+}
+
+/// A number of the block card: dragged, or typed into the editor's own text (see `ui::typing`) and written
+/// whatever comes next. `write` makes the action from the value, None when nothing would change.
+#[allow(clippy::too_many_arguments)]
+fn card_num(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, owner: Option<u64>, key: &str, start: f64, range: std::ops::RangeInclusive<f64>, speed: f64, decimals: usize, suffix: &'static str, write: impl Fn(f64) -> Option<Action> + Clone + Send + 'static) -> egui::Response {
+    use crate::ui::typing;
+    // a drag is held until it is let go, then written once
+    let hid = egui::Id::new(("card_num", key, owner));
+    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(start);
+    let dv = egui::DragValue::new(&mut x).range(range.clone()).speed(speed).max_decimals(decimals).suffix(suffix);
+    let (lo, hi) = (*range.start(), *range.end());
+    let t = match owner {
+        Some(o) => {
+            let w = write.clone();
+            typing::num(ui, typing::Owner::Brush(o), hid.with("typed"), dv, move || typing::comma(start, decimals, suffix), typing::parse_comma(suffix), move |v| w(v.clamp(lo, hi)))
+        }
+        None => typing::Typed { resp: ui.add(dv), typing: false },
+    };
+    if t.typing {
+        return t.resp;
     }
-    if r.changed() || r.dragged() || r.has_focus() {
+    if t.resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<f64>(hid));
+        if let Some(a) = write(x) {
+            actions.push(a);
+        }
+    } else if t.resp.dragged() {
         ui.data_mut(|d| d.insert_temp(hid, x));
     }
-    None
+    t.resp
 }
 
 /// Said when a pipe or dome was cut or reshaped and its numbers no longer rebuild it.
 const ROUND_PLAIN: &str = "Числа этой постройки больше не меняют её: её резали или меняли по-другому — теперь это обычная постройка";
 
 /// The numbers of a pipe or dome on its card; each change rebuilds it in one step.
-fn round_fields(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, first: Option<u64>, rd: &crate::roundblock::Round, mid: [f64; 3]) {
+fn round_fields(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, first: Option<u64>, sel: &[u64], rd: &crate::roundblock::Round, mid: [f64; 3]) {
     use crate::roundblock::{Kind, ARCS, RINGS, SIDES};
     let edit = |f: &dyn Fn(&mut BrushReq)| {
         let mut q = BrushReq { op: "round_edit".into(), brush: first, ..Default::default() };
@@ -4210,14 +4248,17 @@ fn round_fields(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, first:
         Action::Brush(q)
     };
     let tip = if rd.kind == Kind::Pipe { "Труба станет такой высоты: низ остаётся на месте" } else { "Купол станет такой высоты: низ остаётся на месте; сначала он высотой в половину ширины" };
-    if let Some(h) = metre_field(ui, "height", "Высота", tip, rd.h, 1.0..=16384.0) {
-        actions.push(edit(&|q| q.dist = Some(h.round())));
-    }
+    let round = move |f: fn(&mut BrushReq, f64)| {
+        move |x: f64| {
+            let mut q = BrushReq { op: "round_edit".into(), brush: first, ..Default::default() };
+            f(&mut q, x);
+            Some(Action::Brush(q))
+        }
+    };
+    metre_field(ui, actions, first, "height", "Высота", tip, rd.h, 1.0..=16384.0, round(|q, h| q.dist = Some(h.round())));
     let wall_tip = if rd.kind == Kind::Pipe { "Толщина стенки трубы; снаружи труба остаётся той же ширины" } else { "Толщина стенки купола; 0 — купол сплошной" };
     let lo = if rd.kind == Kind::Pipe { 2.0 } else { 0.0 };
-    if let Some(w) = metre_field(ui, "wall", "Толщина стенки", wall_tip, rd.wall, lo..=4096.0) {
-        actions.push(edit(&|q| q.wall = Some(w.round())));
-    }
+    metre_field(ui, actions, first, "wall", "Толщина стенки", wall_tip, rd.wall, lo..=4096.0, round(|q, w| q.wall = Some(w.round())));
     ui.label(theme::dim("Сторон")).on_hover_text("Сколько ровных граней по кругу: больше — круглее, но тяжелее для карты");
     ui.horizontal(|ui| {
         for n in SIDES {
@@ -4247,37 +4288,32 @@ fn round_fields(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, first:
         }
         Kind::Dome => {
             ui.label(theme::dim("Колец")).on_hover_text("Сколько поясов от низа до верха: больше — круглее, но тяжелее для карты");
-            let hid = egui::Id::new(("round_rings", first));
-            let mut x: u32 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(rd.rings);
-            let r = ui.add(egui::DragValue::new(&mut x).range(RINGS).speed(0.1));
+            let now = rd.rings;
+            let r = card_num(ui, actions, first, "round_rings", now as f64, *RINGS.start() as f64..=*RINGS.end() as f64, 0.1, 0, "", move |x| {
+                let n = x.round() as u32;
+                (n != now).then(|| Action::Brush(BrushReq { op: "round_edit".into(), brush: first, rings: Some(n), ..Default::default() }))
+            });
             theme::mark(ui.ctx(), "brush:round_rings", r.rect);
             ui.label("");
             ui.end_row();
-            if r.drag_stopped() || r.lost_focus() {
-                ui.data_mut(|d| d.remove::<u32>(hid));
-                if x != rd.rings {
-                    actions.push(edit(&|q| q.rings = Some(x)));
-                }
-            } else if r.changed() || r.dragged() || r.has_focus() {
-                ui.data_mut(|d| d.insert_temp(hid, x));
-            }
         }
     }
-    ui.label(theme::dim("Повернуть"));
-    let hid = egui::Id::new(("round_turn", first));
-    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(0.0);
-    let r = ui.add(egui::DragValue::new(&mut x).range(-360.0..=360.0).speed(1.0).max_decimals(1).suffix("°")).on_hover_text("Повернуть весь блок вокруг его середины на столько градусов, против часовой стрелки при взгляде сверху");
-    theme::mark(ui.ctx(), "brush:turn", r.rect);
+    turn_field(ui, actions, first, sel, "round_turn", 0.0, mid, "Повернуть весь блок вокруг его середины на столько градусов, против часовой стрелки при взгляде сверху");
+}
+
+/// «Повернуть» (from 0) or «Поворот» (from the block's own turn): the selection turned about `mid` by what is
+/// set less `from`.
+#[allow(clippy::too_many_arguments)]
+fn turn_field(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, first: Option<u64>, sel: &[u64], key: &str, from: f64, mid: [f64; 3], tip: &str) {
+    ui.label(theme::dim(if key == "brush_turn" { "Поворот" } else { "Повернуть" }));
+    let ids = sel.to_vec();
+    let r = card_num(ui, actions, first, key, from, -360.0..=360.0, 1.0, 1, "°", move |x| {
+        let deg = ((x - from) * 10.0).round() / 10.0;
+        (deg.abs() >= 0.05).then(|| Action::Brush(BrushReq { op: "rotate".into(), ids: Some(ids.clone()), deg: Some(deg), pivot: Some(mid), ..Default::default() }))
+    });
+    theme::mark(ui.ctx(), "brush:turn", r.on_hover_text(tip).rect);
     ui.label("");
     ui.end_row();
-    if r.drag_stopped() || r.lost_focus() {
-        ui.data_mut(|d| d.remove::<f64>(hid));
-        if x.abs() >= 0.05 {
-            actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some((x * 10.0).round() / 10.0), pivot: Some(mid), ..Default::default() }));
-        }
-    } else if r.changed() || r.dragged() || r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(hid, x));
-    }
 }
 
 /// Width, depth, height and turn of one block; height above the ground and the place of any selection.
@@ -4289,7 +4325,7 @@ fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &
     let mid = [(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, (v.lo[2] + v.hi[2]) / 2.0];
     egui::Grid::new("brush_size_place").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
         if let Some(rd) = v.round.as_ref().and_then(|r| r.live()) {
-            round_fields(ui, actions, v.ids.first().copied(), rd, mid);
+            round_fields(ui, actions, v.ids.first().copied(), &v.ids, rd, mid);
         }
         if let Some(o) = v.outline.as_ref().filter(|o| o.editable) {
             let first = v.ids.first().copied();
@@ -4298,74 +4334,44 @@ fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &
             } else {
                 ("Высота", "Блок станет такой высоты: низ остаётся на месте, все его куски вместе")
             };
-            if let Some(h) = metre_field(ui, "height", name, tip, o.z1 - o.z0, 1.0..=16384.0) {
-                actions.push(Action::Brush(BrushReq { op: "outline_edit".into(), brush: first, dist: Some(h.round()), ..Default::default() }));
-            }
-            ui.label(theme::dim("Повернуть"));
-            let hid = egui::Id::new(("outline_turn", first));
-            let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(0.0);
-            let r = ui.add(egui::DragValue::new(&mut x).range(-360.0..=360.0).speed(1.0).max_decimals(1).suffix("°")).on_hover_text("Повернуть весь блок вокруг его середины на столько градусов, против часовой стрелки при взгляде сверху");
-            theme::mark(ui.ctx(), "brush:turn", r.rect);
-            ui.label("");
-            ui.end_row();
-            if r.drag_stopped() || r.lost_focus() {
-                ui.data_mut(|d| d.remove::<f64>(hid));
-                if x.abs() >= 0.05 {
-                    actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some((x * 10.0).round() / 10.0), pivot: Some(mid), ..Default::default() }));
-                }
-            } else if r.changed() || r.dragged() || r.has_focus() {
-                ui.data_mut(|d| d.insert_temp(hid, x));
-            }
+            metre_field(ui, actions, first, "height", name, tip, o.z1 - o.z0, 1.0..=16384.0, move |h| Some(Action::Brush(BrushReq { op: "outline_edit".into(), brush: first, dist: Some(h.round()), ..Default::default() })));
+            turn_field(ui, actions, first, &v.ids, "outline_turn", 0.0, mid, "Повернуть весь блок вокруг его середины на столько градусов, против часовой стрелки при взгляде сверху");
         }
         if let (Some(id), Some((yaw, size))) = (one, v.own) {
             let along = if yaw == 0.0 { "" } else { " (вдоль его поворота)" };
-            if let Some(w) = metre_field(ui, "width", "Ширина", &format!("Ширина блока{along}; середина остаётся на месте"), size[0], 1.0..=32768.0) {
-                actions.push(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([w, size[1], size[2]]), ..Default::default() }));
-            }
-            if let Some(d) = metre_field(ui, "depth", "Глубина", &format!("Глубина блока{along}; середина остаётся на месте"), size[1], 1.0..=32768.0) {
-                actions.push(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([size[0], d, size[2]]), ..Default::default() }));
-            }
+            metre_field(ui, actions, Some(id), "width", "Ширина", &format!("Ширина блока{along}; середина остаётся на месте"), size[0], 1.0..=32768.0, move |w| Some(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([w, size[1], size[2]]), ..Default::default() })));
+            metre_field(ui, actions, Some(id), "depth", "Глубина", &format!("Глубина блока{along}; середина остаётся на месте"), size[1], 1.0..=32768.0, move |d| Some(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([size[0], d, size[2]]), ..Default::default() })));
             let cur = v.hi[2] - v.lo[2];
-            if let Some(h) = metre_field(ui, "height", "Высота", "Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани", cur, 1.0..=16384.0) {
+            let flat = v.flat_top;
+            metre_field(ui, actions, Some(id), "height", "Высота", "Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани", cur, 1.0..=16384.0, move |h| {
                 // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
-                let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(id), dist: Some(h.round()), ..Default::default() } };
-                actions.push(Action::Brush(req));
-            }
-            ui.label(theme::dim("Поворот"));
-            let hid = egui::Id::new(("brush_turn", id, yaw.to_bits()));
-            let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(yaw);
-            let r = ui.add(egui::DragValue::new(&mut x).range(-360.0..=360.0).speed(1.0).max_decimals(1).suffix("°")).on_hover_text("Поворот блока вокруг его середины, против часовой стрелки при взгляде сверху");
-            theme::mark(ui.ctx(), "brush:turn", r.rect);
-            ui.label("");
-            ui.end_row();
-            if r.drag_stopped() || r.lost_focus() {
-                ui.data_mut(|d| d.remove::<f64>(hid));
-                if (x - yaw).abs() >= 0.05 {
-                    actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(((x - yaw) * 10.0).round() / 10.0), pivot: Some(mid), ..Default::default() }));
-                }
-            } else if r.changed() || r.dragged() || r.has_focus() {
-                ui.data_mut(|d| d.insert_temp(hid, x));
-            }
+                let req = if flat { BrushReq { op: "face_toward".into(), brush: Some(id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(id), dist: Some(h.round()), ..Default::default() } };
+                Some(Action::Brush(req))
+            });
+            turn_field(ui, actions, Some(id), &v.ids, "brush_turn", yaw, mid, "Поворот блока вокруг его середины, против часовой стрелки при взгляде сверху");
         }
-        let lift = |dz: f64| Action::Brush(BrushReq { op: "move".into(), delta: Some([0.0, 0.0, dz.round()]), ..Default::default() });
+        let first = v.ids.first().copied();
+        let ids = v.ids.clone();
+        let lift = move |dz: f64| Some(Action::Brush(BrushReq { op: "move".into(), ids: Some(ids.clone()), delta: Some([0.0, 0.0, dz.round()]), ..Default::default() }));
         match v.height {
             Some(h) => {
-                if let Some(z) = metre_field(ui, "above", "Над землёй", "Низ встанет на эту высоту над землёй под ним; 0 — стоит на земле", h.min.round(), -16384.0..=16384.0) {
-                    actions.push(lift(z - h.min.round()));
-                }
+                let from = h.min.round();
+                let lift = lift.clone();
+                metre_field(ui, actions, first, "above", "Над землёй", "Низ встанет на эту высоту над землёй под ним; 0 — стоит на земле", from, -16384.0..=16384.0, move |z| lift(z - from));
             }
             None => {
-                if let Some(z) = metre_field(ui, "bottom", "Низ на", "Высота низа над серединой карты: земли под ним нет", v.lo[2], -16384.0..=16384.0) {
-                    actions.push(lift(z - v.lo[2]));
-                }
+                let from = v.lo[2];
+                let lift = lift.clone();
+                metre_field(ui, actions, first, "bottom", "Низ на", "Высота низа над серединой карты: земли под ним нет", from, -16384.0..=16384.0, move |z| lift(z - from));
             }
         }
         for (k, (key, label)) in [("place_x", "Место X"), ("place_y", "Место Y")].into_iter().enumerate() {
-            if let Some(c) = metre_field(ui, key, label, "Где середина выбранного на карте; сдвигает всё выбранное вместе с вещами на нём", mid[k], -32768.0..=32768.0) {
+            let (from, ids) = (mid[k], v.ids.clone());
+            metre_field(ui, actions, first, key, label, "Где середина выбранного на карте; сдвигает всё выбранное вместе с вещами на нём", from, -32768.0..=32768.0, move |c| {
                 let mut d = [0.0; 3];
-                d[k] = (c - mid[k]).round();
-                actions.push(Action::Brush(BrushReq { op: "move".into(), delta: Some(d), ..Default::default() }));
-            }
+                d[k] = (c - from).round();
+                Some(Action::Brush(BrushReq { op: "move".into(), ids: Some(ids.clone()), delta: Some(d), ..Default::default() }))
+            });
         }
     });
 }
@@ -4609,26 +4615,21 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
                 }
             });
             // a typed or dragged number is held until it is let go, then the opening changes once
-            let mut sz = [c.w, c.h, c.z0];
+            let sz = [c.w, c.h, c.z0];
             let mut sides = c.sides;
             let mut changed = false;
             egui::Grid::new(("hole_size", k)).num_columns(4).spacing([6.0, 4.0]).show(ui, |ui| {
                 for (j, (name, tip)) in [("ширина", "Ширина проёма; середина остаётся на месте"), ("высота", "Высота проёма; низ остаётся на месте"), ("от пола", "Низ проёма над низом стены; 0 — проём до самого низа, как дверь")].into_iter().enumerate() {
                     ui.label(theme::dim(name));
-                    let hid = egui::Id::new(("hole_size", k, j, c.w.to_bits(), c.h.to_bits(), c.z0.to_bits()));
-                    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(sz[j]);
                     let lo = if j == 2 { 0.0 } else { crate::cutout::MIN_SIZE };
-                    let r = ui.add(egui::DragValue::new(&mut x).range(lo..=4096.0).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text(tip);
-                    theme::mark(ui.ctx(), format!("hole:{k}:size{j}"), r.rect);
-                    if r.drag_stopped() || r.lost_focus() {
-                        ui.data_mut(|d| d.remove::<f64>(hid));
-                        if (x - sz[j]).abs() >= 0.5 {
-                            sz[j] = x.round();
-                            changed = true;
-                        }
-                    } else if r.changed() || r.dragged() || r.has_focus() {
-                        ui.data_mut(|d| d.insert_temp(hid, x));
-                    }
+                    let (was, brush, op) = ([c.w, c.h, c.z0], v.ids.first().copied(), size);
+                    let key = format!("hole_size:{k}:{j}");
+                    let r = card_num(ui, actions, brush, &key, was[j], lo..=4096.0, 1.0, 0, " ед.", move |x| {
+                        let mut sz = was;
+                        sz[j] = x.round();
+                        ((x - was[j]).abs() >= 0.5).then(|| Action::Brush(BrushReq { op: op.into(), brush, side: Some(k), size: Some(sz), ..Default::default() }))
+                    });
+                    theme::mark(ui.ctx(), format!("hole:{k}:size{j}"), r.on_hover_text(tip).rect);
                     if j == 1 {
                         ui.end_row();
                     }

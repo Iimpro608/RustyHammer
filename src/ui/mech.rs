@@ -24,7 +24,6 @@ pub struct MechUi {
     pub chosen: Option<(u64, String, Vec<u64>)>,
     moment: usize,
     delay: f32,
-    name: Option<(u64, String)>,
     /// A number being dragged: entity, key, value.
     drag: Option<(u64, &'static str, f32)>,
     /// The «Блок» tool draws a zone.
@@ -43,8 +42,6 @@ pub struct MechUi {
     pub end_press: Option<Vec2>,
     /// What the view shows of a set: its base name and side (none: all).
     pub set_view: Option<(String, Option<u8>)>,
-    /// The name field of a set's card, apart from the card's own name field below it.
-    pub set_name: Option<(u64, String)>,
     /// Choosing what is pressed for «По счёту»: the thing that does the action, «все» or N presses of one,
     /// what is picked so far.
     pub count_pick: Option<(u64, bool, Vec<u64>)>,
@@ -224,19 +221,14 @@ fn committed(r: &egui::Response) -> bool {
     r.drag_stopped() || (r.changed() && !r.dragged())
 }
 
-/// A dragged or typed number is held in `slot` until the drag ends or the typing is taken (Enter, a click
-/// away); Escape drops it. True when it is taken. Writing every keystroke would round the value under the
-/// text being typed («2» of «2,5» comes back as 2,00).
-fn held(ui: &egui::Ui, r: &egui::Response, slot: &mut Option<(u64, &'static str, f32)>, id: u64, key: &'static str, v: f32) -> bool {
-    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        *slot = None;
-        return false;
-    }
+/// A dragged number is held in `slot` until the drag ends; true when it ends. A typed one goes through
+/// `typing`, which writes it once.
+fn held(r: &egui::Response, slot: &mut Option<(u64, &'static str, f32)>, id: u64, key: &'static str, v: f32) -> bool {
     let was = slot.is_some_and(|s| s.0 == id && s.1 == key);
-    if r.dragged() || (r.has_focus() && r.changed()) {
+    if r.dragged() {
         *slot = Some((id, key, v));
     }
-    ((r.drag_stopped() || r.lost_focus()) && (was || r.changed())) || (r.changed() && !r.dragged() && !r.has_focus())
+    r.drag_stopped() && (was || r.changed())
 }
 
 /// A number of a thing, written when the drag ends or the typed value is taken.
@@ -262,8 +254,8 @@ fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key
     if t.typing {
         return;
     }
-    let taken = held(ui, &r, &mut m.drag, id, key, v);
-    let touched = r.drag_stopped() || r.lost_focus();
+    let taken = held(&r, &mut m.drag, id, key, v);
+    let touched = r.drag_stopped();
     if taken && (!outside || touched) {
         m.drag = None;
         if v.is_finite() && (v as f64 - cur).abs() > 1e-4 {
@@ -411,18 +403,13 @@ fn set_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edit
     if let Some(st) = s.state {
         ui.horizontal(|ui| {
             ui.label(super::kb("Имя"));
-            if u.mech.set_name.as_ref().is_none_or(|n| n.0 != st) {
-                u.mech.set_name = Some((st, s.plain.clone()));
-            }
-            let buf = &mut u.mech.set_name.as_mut().unwrap().1;
-            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 8.0));
-            theme::mark(ui.ctx(), "mech:set:name", r.rect);
+            let (w, was) = (ui.available_width() - 8.0, s.plain.clone());
             // only the plain name: the map names of the set and every row aimed at them stay
-            if r.lost_focus() && buf.trim() != s.plain && !buf.trim().is_empty() && !buf.contains(['"', '\n']) {
-                set(actions, st, &[(mech::NAME_KEY, buf.trim().to_string())]);
-            } else if !r.has_focus() && !r.lost_focus() && *buf != s.plain {
-                *buf = s.plain.clone();
-            }
+            let t = super::typing::text(ui, super::typing::Owner::Ent(st), egui::Id::new(("mech_set_name", st)), &s.plain, |t| t.desired_width(w), move |name| {
+                let name = name.trim();
+                (name != was && !name.is_empty() && !name.contains(['"', '\n'])).then(|| io_set(st, &[(mech::NAME_KEY, name.to_string())]))
+            });
+            theme::mark(ui.ctx(), "mech:set:name", t.resp.rect);
         });
     }
     let (a, b) = (s.count(1), s.count(0));
@@ -696,7 +683,7 @@ fn lift(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &
         }).inner;
         let r = t.resp.on_hover_text("Сколько проедет вверх от нижней остановки");
         theme::mark(ui.ctx(), "mech:num:travel", r.rect);
-        let taken = !t.typing && held(ui, &r, &mut u.mech.drag, id, "lip", up);
+        let taken = !t.typing && held(&r, &mut u.mech.drag, id, "lip", up);
         if taken {
             u.mech.drag = None;
             set(actions, id, &[("lip", fmt_num((span - up as f64) as f32))]);
@@ -788,7 +775,7 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
                     }).inner;
                     let r = t.resp.on_hover_text("Сколько проедет");
                     theme::mark(ui.ctx(), "mech:num:distance", r.rect);
-                    let taken = !t.typing && held(ui, &r, &mut u.mech.drag, id, "lip", dist);
+                    let taken = !t.typing && held(&r, &mut u.mech.drag, id, "lip", dist);
                     if taken {
                         u.mech.drag = None;
                         set(actions, id, &[("lip", fmt_num((span - dist as f64) as f32))]);
@@ -1096,18 +1083,12 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
     ui.horizontal(|ui| {
         ui.label(super::kb("Имя"));
         let cur = mech::shown_name(h);
-        if u.mech.name.as_ref().is_none_or(|n| n.0 != id) {
-            u.mech.name = Some((id, cur.clone()));
-        }
-        let buf = &mut u.mech.name.as_mut().unwrap().1;
-        let r = ui.add(egui::TextEdit::singleline(buf).hint_text("без имени").desired_width(ui.available_width() - 8.0));
-        theme::mark(ui.ctx(), "mech:name", r.rect);
-        if r.lost_focus() && buf.trim() != cur && !buf.trim().is_empty() {
-            actions.push(Action::Mech(MechReq::Rename { id, name: buf.trim().to_string() }));
-        }
-        if !r.has_focus() && !r.lost_focus() && *buf != cur {
-            *buf = cur;
-        }
+        let (w, was) = (ui.available_width() - 8.0, cur.clone());
+        let t = super::typing::text(ui, super::typing::Owner::Ent(id), egui::Id::new(("mech_name", id)), &cur, |t| t.hint_text("без имени").desired_width(w), move |name| {
+            let name = name.trim();
+            (name != was && !name.is_empty()).then(|| Action::Mech(MechReq::Rename { id, name: name.to_string() }))
+        });
+        theme::mark(ui.ctx(), "mech:name", t.resp.rect);
     });
     if !moments.is_empty() || !ix.links.is_empty() {
         theme::section(ui, "Что происходит");
@@ -1517,7 +1498,7 @@ fn pair_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, p: [u64
     if t.typing {
         return;
     }
-    let taken = held(ui, &r, &mut m.drag, p[0], key, v);
+    let taken = held(&r, &mut m.drag, p[0], key, v);
     if taken {
         m.drag = None;
         if (v as f64 - cur).abs() > 1e-4 {
@@ -1615,7 +1596,7 @@ fn rpm_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64,
     if t.typing {
         return;
     }
-    let taken = held(ui, &r, &mut m.drag, id, "rpm", v);
+    let taken = held(&r, &mut m.drag, id, "rpm", v);
     if taken {
         m.drag = None;
         if (v as f64 - cur).abs() > 1e-3 {
@@ -1835,7 +1816,7 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
             });
             let r = t.resp;
             theme::mark(ui.ctx(), "mech:count:n", r.rect);
-            let taken = !t.typing && held(ui, &r, &mut u.mech.count_drag, id, "n", v);
+            let taken = !t.typing && held(&r, &mut u.mech.count_drag, id, "n", v);
             if taken {
                 u.mech.count_drag = None;
                 if v.round() as u32 != c.max {
@@ -1865,7 +1846,7 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
                 });
                 let r = tf.resp;
                 theme::mark(ui.ctx(), "mech:count:secs", r.rect);
-                let taken = !tf.typing && held(ui, &r, &mut u.mech.count_drag, id, "reset", v);
+                let taken = !tf.typing && held(&r, &mut u.mech.count_drag, id, "reset", v);
                 if taken {
                     u.mech.count_drag = None;
                     if (v - t).abs() > 0.01 {

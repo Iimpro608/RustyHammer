@@ -413,21 +413,23 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
             let (mut wm, mut hm, mut a) = (2.0 * w / k, 2.0 * h / k, s.q.angle().round());
             let mut size: Option<[f64; 2]> = None;
             let mut turn: Option<f64> = None;
+            let (id, owner) = (s.id, super::typing::Owner::Ent(s.id));
+            let resize = move |half: [f64; 2]| Some(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(id), size: Some(half), ..Default::default() }));
             prop::row(ui, "Ширина", "", |ui| {
-                let r = prop::field(ui, "decal:width", &mut wm, 0.08..=39.0, 0.01, prop::Unit::Plain(" м", 2), false);
-                if r.drag_started() {
+                let t = prop::typed_field(ui, "decal:width", owner, &mut wm, 0.08..=39.0, 0.01, 2, " м", move |x| resize([x * k / 2.0, h * (x * k / 2.0) / w.max(0.01)]));
+                if t.resp.drag_started() {
                     u.decal.stroke += 1;
                 }
-                if r.changed() {
+                if !t.typing && t.resp.changed() {
                     size = Some([wm * k / 2.0, h * (wm * k / 2.0) / w.max(0.01)]);
                 }
             });
             prop::row(ui, "Высота", "", |ui| {
-                let r = prop::field(ui, "decal:height", &mut hm, 0.08..=39.0, 0.01, prop::Unit::Plain(" м", 2), false);
-                if r.drag_started() {
+                let t = prop::typed_field(ui, "decal:height", owner, &mut hm, 0.08..=39.0, 0.01, 2, " м", move |x| resize([w, x * k / 2.0]));
+                if t.resp.drag_started() {
                     u.decal.stroke += 1;
                 }
-                if r.changed() {
+                if !t.typing && t.resp.changed() {
                     size = Some([w, hm * k / 2.0]);
                 }
             });

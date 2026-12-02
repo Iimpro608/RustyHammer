@@ -165,22 +165,21 @@ fn cordon(ui: &mut egui::Ui, ready: bool, actions: &mut crate::actions::Actions,
                 if t.changed() {
                     actions.push(req("area", Some(i), Some(tick)));
                 }
-                // the name is edited in a copy and written when the field is left: one undo step per rename
-                let id = egui::Id::new(("cordon_name", i));
-                let mut name = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| k.name.clone());
+                // the name is typed into the editor's own text and written once, whatever comes next: one undo step
                 let side = 24.0 * 2.0 + 8.0;
                 let w = (ui.available_width() - side - 70.0).clamp(60.0, 170.0);
-                let n = ui.add_enabled(ready, egui::TextEdit::singleline(&mut name).desired_width(w)).on_hover_text("Имя области: впишите своё");
+                let was = k.name.clone();
+                let n = ui
+                    .add_enabled_ui(ready, |ui| {
+                        super::typing::text(ui, super::typing::Owner::Map, egui::Id::new(("cordon_name", i)), &k.name, |t| t.desired_width(w), move |name| {
+                            let name = name.trim();
+                            (name != was && !name.is_empty()).then(|| Action::Cordon(CordonReq { op: "rename".into(), index: Some(i), name: Some(name.to_string()), ..Default::default() }))
+                        })
+                    })
+                    .inner
+                    .resp
+                    .on_hover_text("Имя области: впишите своё");
                 theme::mark(ui.ctx(), format!("cordon:area:{i}:name"), n.rect);
-                if n.changed() {
-                    ui.data_mut(|d| d.insert_temp(id, name.clone()));
-                }
-                if n.lost_focus() || (!n.has_focus() && ui.data(|d| d.get_temp::<String>(id)).is_some()) {
-                    ui.data_mut(|d| d.remove::<String>(id));
-                    if name.trim() != k.name && !name.trim().is_empty() {
-                        actions.push(Action::Cordon(CordonReq { op: "rename".into(), index: Some(i), name: Some(name.trim().to_string()), ..Default::default() }));
-                    }
-                }
                 let b = &k.boxes[0];
                 let size = if k.boxes.len() > 1 { format!("{} коробки", k.boxes.len()) } else { format!("{} × {} м", m(b.hi[0] - b.lo[0]), m(b.hi[1] - b.lo[1])) };
                 let chosen = c.edit && c.chosen == Some(i);

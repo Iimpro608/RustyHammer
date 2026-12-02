@@ -7,7 +7,7 @@ use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, WARN};
 use super::{NumEdit, Tab, Tool, UiState, light_reach};
 use crate::actions::{Action, Actions, TfItem};
-use crate::cmds::Cmd;
+use crate::cmds::{self, Cmd};
 use crate::assets::Lib;
 use crate::catalog::Catalog;
 use crate::doc::Ent;
@@ -141,7 +141,7 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
         ui.label(egui::RichText::new("Ничего не выбрано").color(TEXT_DIM).size(15.0));
         ui.label(theme::faint("щелчок по вещи или значку на карте"));
         if !clip.ents.is_empty() {
-            ui.label(theme::faint(format!("в буфере {} — Ctrl+V у курсора", clip.ents.len())));
+            ui.label(theme::faint(format!("в буфере {} — {} у курсора", clip.ents.len(), cmds::kt(Cmd::Paste))));
         }
     });
 }
@@ -220,13 +220,13 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
             }
             r.clicked()
         };
-        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", Some(Cmd::Focus)) {
+        if b(ui, Icon::Focus, "Показать", &cmds::fill("Подлететь камерой ({key:sel.focus})"), Some(Cmd::Focus)) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", Some(Cmd::Ground)) {
+        if b(ui, Icon::Ground, "На землю", &cmds::fill("Опустить на землю ({key:sel.ground})"), Some(Cmd::Ground)) {
             actions.push(Action::Ground { ids: None });
         }
-        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)", Some(Cmd::Duplicate)) {
+        if b(ui, Icon::Copy, "Копия", &cmds::fill("Копия рядом ({key:sel.duplicate})"), Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
         if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место", None) {
@@ -279,26 +279,26 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
             }
             on && r.clicked()
         };
-        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", true, false) {
+        if b(ui, Icon::Focus, "Показать", &cmds::fill("Подлететь камерой ({key:sel.focus})"), true, false) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", true, false) {
+        if b(ui, Icon::Ground, "На землю", &cmds::fill("Опустить на землю ({key:sel.ground})"), true, false) {
             actions.push(Action::Ground { ids: None });
         }
         if b(ui, Icon::Align, "По склону", "Встать по наклону земли, поворот вокруг вертикали сохраняется", true, false) {
             actions.push(Action::Align { ids: None });
         }
-        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D); Shift при перетаскивании — тоже копия", true, false) {
+        if b(ui, Icon::Copy, "Копия", &cmds::fill("Копия рядом ({key:sel.duplicate}); Shift при перетаскивании — тоже копия"), true, false) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
-        if b(ui, Icon::Hide, "Скрыть", super::hidden_ui::HIDE_TIP, true, false) {
+        if b(ui, Icon::Hide, "Скрыть", &super::hidden_ui::hide_tip(), true, false) {
             actions.push(Action::Hide { ids: None });
         }
         if grouped {
-            if b(ui, Icon::Ungroup, "Разгруппировать", "Ctrl+Shift+G", true, false) {
+            if b(ui, Icon::Ungroup, "Разгруппировать", &cmds::kt(Cmd::Ungroup), true, false) {
                 actions.push(Action::Group { ids: None, ungroup: true });
             }
-        } else if n > 1 && b(ui, Icon::Group, "Сгруппировать", "Двигаются вместе (Ctrl+G)", true, false) {
+        } else if n > 1 && b(ui, Icon::Group, "Сгруппировать", &cmds::fill("Двигаются вместе ({key:sel.group})"), true, false) {
             actions.push(Action::Group { ids: None, ungroup: false });
         }
         if b(ui, Icon::RandomYaw, "Поворот наугад", "Случайный поворот вокруг вертикали", true, false) {
@@ -331,10 +331,10 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
     }
     egui::Frame::new().fill(Color32::from_rgb(33, 35, 39)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("Копировать (Ctrl+C)").clicked() {
+            if ui.button(cmds::fill("Копировать ({key:sel.copy})")).clicked() {
                 actions.push(Action::Copy { ids: None });
             }
-            if ui.add_enabled(!c.clip.ents.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.ents.len()))).on_hover_text("Ctrl+V вставляет у курсора").clicked() {
+            if ui.add_enabled(!c.clip.ents.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.ents.len()))).on_hover_text(cmds::fill("{key:edit.paste} вставляет у курсора")).clicked() {
                 actions.push(Action::Paste { pos: None });
             }
         });

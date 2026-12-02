@@ -463,7 +463,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
     with(|p| {
         p.found.clear();
         p.scanned = false;
-        p.note = Some(format!("Поставлено порталов: {n}. Они открываются и закрываются вместе со своими дверями. Отменить — Ctrl+Z."));
+        p.note = Some(format!("Поставлено порталов: {n}. Они открываются и закрываются вместе со своими дверями. Отменить — {}.", crate::cmds::kt(crate::cmds::Cmd::Undo)));
     });
     Ok(n)
 }
@@ -637,7 +637,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     }
     let a = ui
         .add_enabled(!stale && on > 0, egui::Button::new(if on > 0 { format!("Поставить порталы ({on})") } else { "Поставить порталы".into() }).min_size(egui::vec2(ui.available_width(), 28.0)))
-        .on_hover_text("Одним шагом: Ctrl+Z отменит. Двери без имени получат имя — портал слушается дверь по имени.");
+        .on_hover_text(crate::cmds::fill("Одним шагом: {key:edit.undo} отменит. Двери без имени получат имя — портал слушается дверь по имени."));
     theme::mark(ui.ctx(), "opt:portal:apply", a.rect);
     if a.clicked() {
         send(actions, "portal_apply", None, None);

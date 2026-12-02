@@ -60,7 +60,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::Stats, "Статистика", "Сколько чего на карте"),
             (Cmd::Keys, "Клавиши", "Шпаргалка сочетаний"),
             (Cmd::Tour, "Обучение", "Короткие уроки: каждый — одна вещь руками"),
-            (Cmd::Palette, "Найти команду", "Любая команда словами — Ctrl+K"),
+            (Cmd::Palette, "Найти команду", "Любая команда словами — {key:view.palette}"),
         ],
     ),
 ];
@@ -130,7 +130,7 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
                                 super::keycap::note(ui.ctx(), format!("more:{}", d.id), &k);
                             }
                         }
-                        let line = if *c == Cmd::Problems && problems > 0 { format!("{line} · найдено {problems}") } else { line.to_string() };
+                        let line = if *c == Cmd::Problems && problems > 0 { format!("{} · найдено {problems}", cmds::fill(line)) } else { cmds::fill(line) };
                         let g = ui.painter().layout(line, egui::FontId::proportional(11.5), theme::TEXT_DIM, r.width() - 52.0);
                         ui.painter().galley(r.left_top() + vec2(44.0, 28.0), g, theme::TEXT_DIM);
                         let star_hover = hover && ui.ctx().pointer_hover_pos().is_some_and(|p| star.expand(4.0).contains(p));

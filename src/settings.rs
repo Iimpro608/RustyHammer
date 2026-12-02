@@ -46,6 +46,8 @@ pub struct Settings {
     pub legend: bool,
     /// "default" or "hammer".
     pub hotkeys: String,
+    /// Keys the user gave commands over the chosen set.
+    pub keys: crate::cmds::UserKeys,
     /// Buttons beside the selection in the 3D view.
     pub float_bar: bool,
     /// Hints in the status line that follow what is going on.
@@ -131,6 +133,7 @@ impl Default for Settings {
             marker_range: 3500.0,
             legend: false,
             hotkeys: "default".into(),
+            keys: Default::default(),
             float_bar: true,
             hints: true,
             key_caps: true,

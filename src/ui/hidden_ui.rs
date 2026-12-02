@@ -19,7 +19,9 @@ use crate::names;
 use crate::settings::Settings;
 
 /// The one tooltip of every «Скрыть» button: what it does and where hidden things are found.
-pub const HIDE_TIP: &str = "Скрыть в редакторе (H) — карта и игра не меняются.\nСкрытое — на плашке «Скрыто» внизу вида: там список, «Показать» и «Показать всё» (Alt+H); Ctrl+Z тоже возвращает.\nСкрытое не сохраняется: при новом открытии карты всё снова видно.";
+pub fn hide_tip() -> String {
+    crate::cmds::fill("Скрыть в редакторе ({key:sel.hide}) — карта и игра не меняются.\nСкрытое — на плашке «Скрыто» внизу вида: там список, «Показать» и «Показать всё» ({key:view.show_all}); {key:edit.undo} тоже возвращает.\nСкрытое не сохраняется: при новом открытии карты всё снова видно.")
+}
 
 const PLATE_SECS: f32 = 6.0;
 

@@ -47,7 +47,7 @@ const fn it(sec: &'static str, field: &'static str, label: &'static str, note: &
 /// first-start pick, lesson progress, what was offered or read, pinned tools, «не проблема») is not here.
 const ITEMS: &[Item] = &[
     it("general", "ui_scale", "Размер интерфейса", "", "масштаб крупнее мельче шрифт буквы кнопки"),
-    it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и Ctrl+K", "простой полный режим"),
+    it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и {key:view.palette}", "простой полный режим"),
     it("general", "autosave_min", "Автокопия каждые", "Карта сама пишется в запасную копию, даже если её не сохранять", "сохранение копия резерв autosave"),
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
     it("general", "collab_name", "Имя в общей правке", "Так вас видят остальные в «Править вместе»", "вместе общая правка имя сеть"),
@@ -85,7 +85,8 @@ const ITEMS: &[Item] = &[
     it("hints", "lesson_offers", "Предлагать уроки", "Когда инструмент взят впервые — предложить короткий урок о нём", "обучение урок"),
     it("hints", "keys_panel", "«Клавиши сейчас»", "Окошко слева внизу: какие клавиши работают в эту минуту. Свёрнутое — одна строка", "клавиши горячие панель сейчас"),
     it("hints", "game_view_hint_seen", "Совет про игровой свет", "Один раз предложить показать карту как в игре, когда у неё своя погода", "свет погода как в игре совет"),
-    it("keys", "hotkeys", "Набор клавиш", "«Как в Hammer» — клавиши старого редактора Valve", "горячие клавиши hammer"),
+    it("keys", "hotkeys", "Набор клавиш", "«Как в Hammer» — клавиши старого редактора Valve. Свои клавиши остаются при смене набора", "горячие клавиши hammer"),
+    it("keys", "keys", "Свои клавиши", "", "горячие клавиши назначить сменить свои"),
     it("game", "navgen_exe", "Программа NavGen", "Строит карту ходьбы для ботов. Пусто — её обычное место", "навигация боты nav путь"),
     it("game", "library_dir", "Папка наборов", "Где лежат «Наборы»; меняется в окне «Наборы»", "наборы паки библиотека папка"),
 ];
@@ -118,7 +119,7 @@ fn metres(units: f64) -> String {
 }
 
 /// The value part of a setting's row.
-fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
+fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bind: &mut super::keybind::BindUi) {
     ui.spacing_mut().slider_width = (ui.available_width() - prop::FIELD_W).max(80.0);
     let pct = |v: f64, _: RangeInclusive<usize>| format!("{:.0} %", v * 100.0);
     let mark = format!("set:{field}");
@@ -297,6 +298,9 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
         "keys_panel" => {
             prop::switch(ui, &mark, &mut s.keys_panel, "");
         }
+        "keys" => {
+            super::keybind::own_row(ui, s, bind);
+        }
         "game_view_hint_seen" => {
             // on means the hint is still to come
             let mut on = !s.game_view_hint_seen;
@@ -336,13 +340,13 @@ fn under(ui: &mut egui::Ui, text: &str) {
     ui.add_space(prop::GAP + 2.0);
 }
 
-fn item_row(ui: &mut egui::Ui, item: &Item, s: &mut Settings, zoom: &mut f32) {
+fn item_row(ui: &mut egui::Ui, item: &Item, s: &mut Settings, zoom: &mut f32, bind: &mut super::keybind::BindUi) {
     let on = !matches!(item.field, "vary_yaw" | "vary_scale") || s.place_vary;
     let r = ui.add_enabled_ui(on, |ui| {
-        prop::row_w(ui, item.label, NAME_W, "", |ui| control(ui, item.field, s, zoom));
+        prop::row_w(ui, item.label, NAME_W, "", |ui| control(ui, item.field, s, zoom, bind));
         if !item.note.is_empty() {
             ui.add_space(-prop::GAP);
-            under(ui, item.note);
+            under(ui, &crate::cmds::fill(item.note));
         }
     });
     theme::mark(ui.ctx(), format!("settings:row:{}", item.field), r.response.rect);
@@ -372,7 +376,7 @@ fn sec_entry(ui: &mut egui::Ui, set: &IconSet, icon: Icon, name: &str, on: bool,
 }
 
 /// What a section's page has besides its rows.
-fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool) {
+fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool, bind: &mut super::keybind::BindUi) {
     match sec {
         "hints" => {
             ui.add_space(6.0);
@@ -401,25 +405,12 @@ fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool
             }
         }
         "keys" => {
-            let r = prop::note(ui, "Свою клавишу на действие пока не назначить — можно выбрать один из двух наборов.");
-            theme::mark(ui.ctx(), "settings:keys_note", r.rect);
-            ui.add_space(6.0);
-            let id = egui::Id::new("settings_keys_find");
-            let mut find: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-            let r = ui.add(egui::TextEdit::singleline(&mut find).hint_text("Найти действие или клавишу").desired_width(ui.available_width()));
-            theme::mark(ui.ctx(), "settings:keys_find", r.rect);
-            ui.data_mut(|d| d.insert_temp(id, find.clone()));
             ui.add_space(4.0);
-            let rows = super::extra::key_matches(s, &find);
-            if rows.is_empty() {
-                prop::note(ui, "Такого действия или клавиши нет.");
-            } else {
-                super::extra::key_grid(ui, "settings_keys", &rows);
-            }
+            super::keybind::page(ui, s, bind);
         }
         "game" => {
             ui.add_space(4.0);
-            prop::note(ui, "Игра, папки с моделями и сборщики карты у каждой карты свои — они в окне «Проект…» (Ctrl+K → «Проект»).");
+            prop::note(ui, crate::cmds::fill("Игра, папки с моделями и сборщики карты у каждой карты свои — они в окне «Проект…» ({key:view.palette} → «Проект»)."));
             ui.add_space(6.0);
             let r = prop::note(ui, format!("Настройки хранятся в {}", crate::settings::file().display()));
             theme::mark(ui.ctx(), "settings:file", r.rect);
@@ -493,7 +484,7 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                                 find.clear();
                             }
                             for item in list {
-                                item_row(ui, item, s, &mut zoom);
+                                item_row(ui, item, s, &mut zoom, &mut u.extra.bind);
                             }
                             ui.add_space(6.0);
                         }
@@ -503,7 +494,7 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                             let r = sec_entry(ui, set, Icon::SetKeys, "Клавиши", false, None).on_hover_text("Открыть раздел");
                             if r.clicked() {
                                 sec = "keys";
-                                ui.data_mut(|d| d.insert_temp(egui::Id::new("settings_keys_find"), find.clone()));
+                                u.extra.bind.find = find.clone();
                                 find.clear();
                             }
                             super::extra::key_grid(ui, "settings_found_keys", &keys);
@@ -520,9 +511,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                             });
                         }
                         for item in ITEMS.iter().filter(|i| i.sec == sec) {
-                            item_row(ui, item, s, &mut zoom);
+                            item_row(ui, item, s, &mut zoom, &mut u.extra.bind);
                         }
-                        page_extra(ui, sec, s, &mut lessons);
+                        page_extra(ui, sec, s, &mut lessons, &mut u.extra.bind);
                     }
                 });
             });
@@ -568,6 +559,10 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
     });
     if let Some(w) = &win {
         crate::ui::theme::mark(ctx, "win:settings", w.response.rect);
+    }
+    // a row waits for its key only while its page is in front
+    if sec != "keys" || !find.trim().is_empty() || !open {
+        u.extra.bind.stop();
     }
     let si = SECS.iter().position(|x| x.0 == sec).unwrap_or(0);
     ctx.data_mut(|d| {
@@ -659,7 +654,7 @@ pub fn keys_and_icons(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Edit
             ui.add_space(10.0);
         }
         ui.label(egui::RichText::new("Режимы").strong());
-        ui.label(theme::dim("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд (Ctrl+K) находит всё и сам переключит режим."));
+        ui.label(theme::dim(crate::cmds::fill("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд ({key:view.palette}) находит всё и сам переключит режим.")));
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Сохранность").strong());
         ui.label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));

@@ -309,13 +309,283 @@ pub fn by_id(id: &str) -> Option<&'static Def> {
     DEFS.iter().find(|d| d.id == id)
 }
 
-pub fn keys_of(c: Cmd, set: &Settings) -> &'static [Key] {
-    keys_in(c, set.hotkeys == "hammer")
+fn index(c: Cmd) -> usize {
+    DEFS.iter().position(|d| d.cmd == c).expect("every command has a definition")
 }
 
-pub(crate) fn keys_in(c: Cmd, hammer: bool) -> &'static [Key] {
+/// The preset's own keys of a command, before anything the user set.
+pub fn preset_keys(c: Cmd, hammer: bool) -> &'static [Key] {
     let d = def(c);
     if hammer { d.hammer.unwrap_or(d.keys) } else { d.keys }
+}
+
+/// Keys the user gave commands, by command id, as written in the settings file: «Ctrl+Shift+KeyG». A command
+/// that is not here keeps its preset keys; an empty list means no key. Read leniently: a damaged entry or a
+/// command that no longer exists is dropped, never the rest of the settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct UserKeys(pub std::collections::BTreeMap<String, Vec<String>>);
+
+impl<'de> serde::Deserialize<'de> for UserKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let mut out = std::collections::BTreeMap::new();
+        if let Value::Object(m) = v {
+            for (id, list) in m {
+                if by_id(&id).is_none() {
+                    continue;
+                }
+                let Value::Array(a) = list else { continue };
+                let keys: Vec<String> = a.iter().filter_map(|x| x.as_str()).filter(|s| parse_key(s).is_some()).map(str::to_string).collect();
+                // a list that had keys and lost them all to damage is dropped, so the preset comes back
+                if keys.is_empty() && !a.is_empty() {
+                    continue;
+                }
+                out.insert(id, keys);
+            }
+        }
+        Ok(UserKeys(out))
+    }
+}
+
+/// Keys that can be given to a command: letters, digits, F-keys, signs, the keys over the arrows, the keypad.
+const BINDABLE: &[KeyCode] = &[
+    K::KeyA, K::KeyB, K::KeyC, K::KeyD, K::KeyE, K::KeyF, K::KeyG, K::KeyH, K::KeyI, K::KeyJ, K::KeyK, K::KeyL, K::KeyM,
+    K::KeyN, K::KeyO, K::KeyP, K::KeyQ, K::KeyR, K::KeyS, K::KeyT, K::KeyU, K::KeyV, K::KeyW, K::KeyX, K::KeyY, K::KeyZ,
+    K::Digit0, K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9,
+    K::F1, K::F2, K::F3, K::F4, K::F5, K::F6, K::F7, K::F8, K::F9, K::F10, K::F11, K::F12,
+    K::Comma, K::Period, K::Slash, K::Semicolon, K::Quote, K::BracketLeft, K::BracketRight, K::Backslash, K::Minus, K::Equal, K::Backquote,
+    K::Space, K::Enter, K::Backspace, K::Delete, K::Insert, K::Home, K::End, K::PageUp, K::PageDown, K::Escape, K::Tab,
+    K::ArrowUp, K::ArrowDown, K::ArrowLeft, K::ArrowRight,
+    K::Numpad0, K::Numpad1, K::Numpad2, K::Numpad3, K::Numpad4, K::Numpad5, K::Numpad6, K::Numpad7, K::Numpad8, K::Numpad9,
+    K::NumpadAdd, K::NumpadSubtract, K::NumpadMultiply, K::NumpadDivide, K::NumpadDecimal, K::NumpadEnter,
+];
+
+/// The modifier keys themselves: pressed alone they are not a key of a command.
+pub fn is_modifier(code: KeyCode) -> bool {
+    matches!(code, K::ControlLeft | K::ControlRight | K::ShiftLeft | K::ShiftRight | K::AltLeft | K::AltRight | K::SuperLeft | K::SuperRight)
+}
+
+/// A key as the settings file keeps it: «Ctrl+Alt+Shift+KeyG». The code's own name, so no sign of the key
+/// itself is mistaken for the «+» between parts.
+pub fn key_code_text(key: &Key) -> String {
+    format!("{}{}{}{:?}", if key.ctrl { "Ctrl+" } else { "" }, if key.alt { "Alt+" } else { "" }, if key.shift { "Shift+" } else { "" }, key.code)
+}
+
+pub fn parse_key(s: &str) -> Option<Key> {
+    let mut parts: Vec<&str> = s.trim().split('+').collect();
+    let last = parts.pop()?;
+    let code = *BINDABLE.iter().find(|c| format!("{c:?}") == last)?;
+    let mut key = k(code);
+    for p in parts {
+        match p {
+            "Ctrl" => key.ctrl = true,
+            "Alt" => key.alt = true,
+            "Shift" => key.shift = true,
+            _ => return None,
+        }
+    }
+    Some(key)
+}
+
+/// Why a key cannot be given to a command, in words for the key list; None when it can.
+pub fn reserved(key: &Key) -> Option<&'static str> {
+    let plain = !key.ctrl && !key.alt && !key.shift;
+    if !BINDABLE.contains(&key.code) {
+        return Some("эту клавишу редактор не различает");
+    }
+    if key.code == K::Escape {
+        return Some("Esc всегда закрывает и отменяет");
+    }
+    if key.code == K::Tab && !key.ctrl {
+        return Some("Tab перебирает то, что под курсором");
+    }
+    if key.code == K::F12 && plain {
+        return Some("F12 делает снимок экрана");
+    }
+    if key.alt && !key.ctrl && !key.shift && DIGITS.iter().position(|d| *d == key.code).and_then(crate::modes::by_key).is_some() {
+        return Some("Alt с цифрой переключает режимы работы");
+    }
+    None
+}
+
+/// The keys in use: the preset with what the user set over it. One table answers the key handler, the caps
+/// on buttons, tooltips, menus, «Клавиши сейчас», the key list and lessons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binds {
+    pub hammer: bool,
+    /// Keys of each command, in the order of `DEFS`.
+    keys: Vec<Vec<Key>>,
+}
+
+impl Default for Binds {
+    fn default() -> Self {
+        Binds::new(false, &UserKeys::default())
+    }
+}
+
+impl Binds {
+    #[cfg(test)]
+    pub fn preset(hammer: bool) -> std::sync::Arc<Binds> {
+        std::sync::Arc::new(Binds::new(hammer, &UserKeys::default()))
+    }
+
+    /// A key the user gave a command wins over a preset key of another one; two commands the file gives
+    /// the same key (a hand-edited file) keep it on the first.
+    pub fn new(hammer: bool, user: &UserKeys) -> Binds {
+        let mut keys = vec![Vec::new(); DEFS.len()];
+        let mut own = vec![false; DEFS.len()];
+        let mut taken: Vec<Key> = Vec::new();
+        for (i, d) in DEFS.iter().enumerate() {
+            let Some(list) = user.0.get(d.id) else { continue };
+            own[i] = true;
+            for key in list.iter().filter_map(|s| parse_key(s)) {
+                if reserved(&key).is_none() && !taken.contains(&key) {
+                    taken.push(key);
+                    keys[i].push(key);
+                }
+            }
+        }
+        for (i, d) in DEFS.iter().enumerate() {
+            if !own[i] {
+                keys[i] = preset_keys(d.cmd, hammer).iter().copied().filter(|k| !taken.contains(k)).collect();
+            }
+        }
+        Binds { hammer, keys }
+    }
+
+    pub fn keys(&self, c: Cmd) -> &[Key] {
+        &self.keys[index(c)]
+    }
+
+    /// The keys differ from the preset's.
+    pub fn changed(&self, c: Cmd) -> bool {
+        self.keys(c) != preset_keys(c, self.hammer)
+    }
+
+    /// The command this key press runs in the table, before modes and tools have their say.
+    pub fn bound(&self, key: &Key) -> Option<Cmd> {
+        self.keys.iter().position(|ks| ks.contains(key)).map(|i| DEFS[i].cmd)
+    }
+
+    /// The same key on two commands; empty when the table is sound.
+    #[cfg(test)]
+    pub fn clashes(&self) -> Vec<String> {
+        let mut seen: Vec<(Key, &str)> = Vec::new();
+        let mut out = Vec::new();
+        for (i, d) in DEFS.iter().enumerate() {
+            for k in &self.keys[i] {
+                if let Some((_, other)) = seen.iter().find(|(s, _)| s == k) {
+                    out.push(format!("{}: {} и {}", key_name(k), other, d.id));
+                }
+                seen.push((*k, d.id));
+            }
+        }
+        out
+    }
+}
+
+/// `user` with `c` on `key` alone; the command that had the key keeps its other keys.
+pub fn assign(user: &mut UserKeys, hammer: bool, c: Cmd, key: Key) {
+    let now = Binds::new(hammer, user);
+    if let Some(other) = now.bound(&key).filter(|o| *o != c) {
+        let rest: Vec<String> = now.keys(other).iter().filter(|k| **k != key).map(key_code_text).collect();
+        user.0.insert(def(other).id.to_string(), rest);
+    }
+    user.0.insert(def(c).id.to_string(), vec![key_code_text(&key)]);
+}
+
+/// No key on `c`.
+pub fn clear(user: &mut UserKeys, c: Cmd) {
+    user.0.insert(def(c).id.to_string(), Vec::new());
+}
+
+/// `c` back on its preset keys; those another command holds now are taken from it.
+pub fn reset(user: &mut UserKeys, hammer: bool, c: Cmd) {
+    let now = Binds::new(hammer, user);
+    for key in preset_keys(c, hammer) {
+        if let Some(other) = now.bound(key).filter(|o| *o != c) {
+            let rest: Vec<String> = Binds::new(hammer, user).keys(other).iter().filter(|k| *k != key).map(key_code_text).collect();
+            user.0.insert(def(other).id.to_string(), rest);
+        }
+    }
+    user.0.remove(def(c).id);
+    // a command left with exactly its preset keys needs no entry
+    let after = Binds::new(hammer, user);
+    user.0.retain(|id, _| by_id(id).is_some_and(|d| after.keys(d.cmd) != preset_keys(d.cmd, hammer)));
+}
+
+/// Other commands whose key `c` would take back on «Вернуть как было».
+pub fn reset_takes(binds: &Binds, c: Cmd) -> Vec<(Key, Cmd)> {
+    preset_keys(c, binds.hammer).iter().filter_map(|k| binds.bound(k).filter(|o| *o != c).map(|o| (*k, o))).collect()
+}
+
+static ACTIVE: std::sync::RwLock<Option<(String, UserKeys, std::sync::Arc<Binds>)>> = std::sync::RwLock::new(None);
+
+/// The keys these settings give; the last answer is kept, so this is cheap on every frame.
+pub fn binds_for(set: &Settings) -> std::sync::Arc<Binds> {
+    if let Ok(a) = ACTIVE.read() {
+        if let Some((h, u, b)) = a.as_ref() {
+            if *h == set.hotkeys && *u == set.keys {
+                return b.clone();
+            }
+        }
+    }
+    let b = std::sync::Arc::new(Binds::new(set.hotkeys == "hammer", &set.keys));
+    if let Ok(mut a) = ACTIVE.write() {
+        *a = Some((set.hotkeys.clone(), set.keys.clone(), b.clone()));
+    }
+    b
+}
+
+/// The keys in use, for text that is written without the settings at hand.
+pub fn active() -> std::sync::Arc<Binds> {
+    ACTIVE.read().ok().and_then(|a| a.as_ref().map(|(_, _, b)| b.clone())).unwrap_or_default()
+}
+
+/// The key to name in a sentence: the command's first key now, or its name in quotes when it has none.
+pub fn kt(c: Cmd) -> String {
+    kt_in(&active(), c)
+}
+
+fn kt_in(b: &Binds, c: Cmd) -> String {
+    b.keys(c).first().map(key_name).unwrap_or_else(|| format!("«{}»", def(c).label))
+}
+
+/// `{key:edit.undo}` in a text (lessons, the guide) becomes that command's key now.
+pub fn fill(text: &str) -> String {
+    fill_in(&active(), text)
+}
+
+fn fill_in(b: &Binds, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("{key:") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 5..];
+        match tail.find('}').and_then(|end| by_id(&tail[..end]).map(|d| (end, d))) {
+            Some((end, d)) => {
+                rest = &tail[end + 1..];
+                // «(F)» after a word just goes when the command has no key; elsewhere its name stands in
+                if b.keys(d.cmd).is_empty() && out.ends_with(" (") && rest.starts_with(')') {
+                    out.truncate(out.len() - 2);
+                    rest = &rest[1..];
+                } else {
+                    out.push_str(&kt_in(b, d.cmd));
+                }
+            }
+            None => {
+                out.push_str("{key:");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn keys_of(c: Cmd, set: &Settings) -> Vec<Key> {
+    binds_for(set).keys(c).to_vec()
 }
 
 pub fn key_name(key: &Key) -> String {
@@ -344,8 +614,28 @@ pub fn key_name(key: &Key) -> String {
         K::BracketRight => "]".to_string(),
         K::Escape => "Esc".to_string(),
         K::Tab => "Tab".to_string(),
+        K::Slash => "/".to_string(),
+        K::Backslash => "\\".to_string(),
+        K::Semicolon => ";".to_string(),
+        K::Quote => "'".to_string(),
+        K::Minus => "-".to_string(),
+        K::Equal => "=".to_string(),
+        K::Backquote => "`".to_string(),
+        K::ArrowUp => "Вверх".to_string(),
+        K::ArrowDown => "Вниз".to_string(),
+        K::ArrowLeft => "Влево".to_string(),
+        K::ArrowRight => "Вправо".to_string(),
+        K::NumpadAdd => "Num плюс".to_string(),
+        K::NumpadSubtract => "Num минус".to_string(),
+        K::NumpadMultiply => "Num *".to_string(),
+        K::NumpadDivide => "Num /".to_string(),
+        K::NumpadDecimal => "Num .".to_string(),
+        K::NumpadEnter => "Num Enter".to_string(),
         c => {
             let d = format!("{c:?}");
+            if let Some(n) = d.strip_prefix("Numpad") {
+                return format!("{s}Num {n}");
+            }
             d.strip_prefix("Key").or_else(|| d.strip_prefix("Digit")).unwrap_or(&d).to_string()
         }
     };
@@ -374,21 +664,12 @@ pub fn enabled(c: Cmd, ready: bool, sel: usize, sel_props: usize) -> bool {
     }
 }
 
-/// Commands bound to this key press in the active preset.
-pub fn bound(set: &Settings, code: KeyCode, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
-    bound_in(set.hotkeys == "hammer", &Key { code, ctrl, shift, alt })
-}
-
-fn bound_in(hammer: bool, key: &Key) -> Option<Cmd> {
-    DEFS.iter().find_map(|d| d.hammer.filter(|_| hammer).unwrap_or(d.keys).contains(key).then_some(d.cmd))
-}
-
 pub const DIGITS: [KeyCode; 9] = [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
 
 /// What the key presses reach in the editor's current state, besides the table itself.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyCtx {
-    pub hammer: bool,
+    pub binds: std::sync::Arc<Binds>,
     pub mode: crate::modes::Mode,
     /// How many tools the strip of a work mode shows: its number keys take them.
     pub mode_tools: usize,
@@ -433,7 +714,7 @@ pub fn resolve(kc: &KeyCtx, key: &Key) -> Option<Press> {
         return None;
     }
     if kc.covered {
-        return bound_in(kc.hammer, key).filter(|c| OVER_CATALOGUE.contains(c)).map(Press::Cmd);
+        return kc.binds.bound(key).filter(|c| OVER_CATALOGUE.contains(c)).map(Press::Cmd);
     }
     let plain = !key.ctrl && !key.alt;
     if plain && kc.kept.contains(&key.code) {
@@ -446,12 +727,12 @@ pub fn resolve(kc: &KeyCtx, key: &Key) -> Option<Press> {
         }
     }
     // a key of a tool of another mode does nothing here
-    bound_in(kc.hammer, key).filter(|c| crate::modes::allows_cmd(kc.mode, *c)).map(Press::Cmd)
+    kc.binds.bound(key).filter(|c| crate::modes::allows_cmd(kc.mode, *c)).map(Press::Cmd)
 }
 
 /// The first key of the command that does run it now, if any.
 pub fn live_key(kc: &KeyCtx, c: Cmd) -> Option<Key> {
-    keys_in(c, kc.hammer).iter().copied().find(|k| resolve(kc, k) == Some(Press::Cmd(c)))
+    kc.binds.keys(c).iter().copied().find(|k| resolve(kc, k) == Some(Press::Cmd(c)))
 }
 
 /// The number key that takes the tool at place `i` of a work mode's strip now.
@@ -463,23 +744,6 @@ pub fn mode_tool_key(kc: &KeyCtx, i: usize) -> Option<Key> {
 /// Alt and the mode's number.
 pub fn mode_key(kc: &KeyCtx, m: crate::modes::Mode) -> Option<Key> {
     DIGITS.iter().map(|d| alt(*d)).find(|k| resolve(kc, k) == Some(Press::Mode(m)))
-}
-
-/// Hammer preset clashes: the same key on two commands. Empty when the table is sound.
-#[cfg(test)]
-pub fn clashes(hammer: bool) -> Vec<String> {
-    let mut seen: Vec<(Key, &str)> = Vec::new();
-    let mut out = Vec::new();
-    for d in DEFS {
-        let keys = if hammer { d.hammer.unwrap_or(d.keys) } else { d.keys };
-        for k in keys {
-            if let Some((_, other)) = seen.iter().find(|(s, _)| s == k) {
-                out.push(format!("{}: {} и {}", key_name(k), other, d.id));
-            }
-            seen.push((*k, d.id));
-        }
-    }
-    out
 }
 
 /// The map-changing half of the commands; tools and windows are switched by `ui::ui_command`.
@@ -613,8 +877,127 @@ mod tests {
         let n = ids.len();
         ids.dedup();
         assert_eq!(n, ids.len());
-        assert!(clashes(false).is_empty(), "{:?}", clashes(false));
-        assert!(clashes(true).is_empty(), "{:?}", clashes(true));
+        for hammer in [false, true] {
+            let b = Binds::preset(hammer);
+            assert!(b.clashes().is_empty(), "{:?}", b.clashes());
+            // every preset key can be written to the file and read back, and none is one the list refuses
+            for d in DEFS {
+                for key in preset_keys(d.cmd, hammer) {
+                    assert_eq!(parse_key(&key_code_text(key)), Some(*key), "{}", d.id);
+                    assert_eq!(reserved(key), None, "{}", d.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_taken_key_moves_to_the_new_command() {
+        let mut u = UserKeys::default();
+        let b = Binds::new(false, &u);
+        assert_eq!(b.bound(&k(K::KeyQ)), Some(Cmd::ToolSelect));
+        assert_eq!(b.bound(&ctrl(K::KeyS)), Some(Cmd::Save));
+        assign(&mut u, false, Cmd::Save, k(K::KeyQ));
+        let b = Binds::new(false, &u);
+        assert_eq!(b.keys(Cmd::Save), &[k(K::KeyQ)]);
+        assert!(b.keys(Cmd::ToolSelect).is_empty());
+        assert_eq!(b.bound(&ctrl(K::KeyS)), None);
+        assert!(b.changed(Cmd::Save) && b.changed(Cmd::ToolSelect) && !b.changed(Cmd::Undo));
+        assert!(b.clashes().is_empty());
+        // a command with two keys keeps the one not taken
+        assign(&mut u, false, Cmd::Night, k(K::F3));
+        assert_eq!(Binds::new(false, &u).keys(Cmd::Palette), &[ctrl(K::KeyK)]);
+        // back as it was: Save takes Ctrl+S again, Q stays where it is until Выбор is put back too
+        reset(&mut u, false, Cmd::Save);
+        let b = Binds::new(false, &u);
+        assert_eq!(b.keys(Cmd::Save), &[ctrl(K::KeyS)]);
+        assert_eq!(reset_takes(&b, Cmd::ToolSelect), vec![]);
+        reset(&mut u, false, Cmd::ToolSelect);
+        assert_eq!(Binds::new(false, &u).keys(Cmd::ToolSelect), &[k(K::KeyQ)]);
+        // the preset key another command took is taken back from it
+        assign(&mut u, false, Cmd::Hide, k(K::KeyM));
+        let b = Binds::new(false, &u);
+        assert_eq!(reset_takes(&b, Cmd::Minimap), vec![(k(K::KeyM), Cmd::Hide)]);
+        assert_eq!(reset_takes(&b, Cmd::Hide), vec![]);
+        reset(&mut u, false, Cmd::Minimap);
+        let b = Binds::new(false, &u);
+        assert_eq!(b.keys(Cmd::Minimap), &[k(K::KeyM)]);
+        assert!(b.keys(Cmd::Hide).is_empty());
+        clear(&mut u, Cmd::Undo);
+        assert!(Binds::new(false, &u).keys(Cmd::Undo).is_empty());
+    }
+
+    #[test]
+    fn own_keys_hold_over_either_preset() {
+        let mut u = UserKeys::default();
+        assign(&mut u, false, Cmd::ToolBuild, shift(K::KeyS));
+        // in the Hammer set Shift+S is «Выбор»: the user's key wins there too
+        let h = Binds::new(true, &u);
+        assert_eq!(h.bound(&shift(K::KeyS)), Some(Cmd::ToolBuild));
+        assert!(h.keys(Cmd::ToolSelect).is_empty());
+        assert!(h.clashes().is_empty());
+    }
+
+    #[test]
+    fn some_keys_cannot_be_given() {
+        assert!(reserved(&k(K::Escape)).is_some());
+        assert!(reserved(&k(K::Tab)).is_some());
+        assert!(reserved(&alt(K::Digit3)).is_some());
+        assert!(reserved(&k(K::F12)).is_some());
+        assert!(reserved(&ctrl(K::F12)).is_none());
+        assert!(reserved(&k(K::ShiftLeft)).is_some());
+        // a file that gives one anyway is not obeyed
+        let mut u = UserKeys::default();
+        u.0.insert("file.save".into(), vec!["Escape".into()]);
+        assert!(Binds::new(false, &u).keys(Cmd::Save).is_empty());
+    }
+
+    #[test]
+    fn keys_survive_the_settings_file() {
+        let mut s = Settings::default();
+        assign(&mut s.keys, false, Cmd::Save, ctrl_shift(K::KeyQ));
+        clear(&mut s.keys, Cmd::Night);
+        s.fov = 80.0;
+        let text = serde_json::to_string_pretty(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        let b = Binds::new(false, &back.keys);
+        assert_eq!(b.keys(Cmd::Save), &[ctrl_shift(K::KeyQ)]);
+        assert!(b.keys(Cmd::Night).is_empty());
+        assert_eq!(key_name(&b.keys(Cmd::Save)[0]), "Ctrl+Shift+Q");
+    }
+
+    #[test]
+    fn a_damaged_key_list_keeps_the_other_settings() {
+        // keys of the wrong shape: the preset comes back, the field of view stays
+        for keys in [r#"5"#, r#""Ctrl+S""#, r#"[1, 2]"#, r#"null"#] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"fov": 80, "keys": {keys}}}"#)).unwrap();
+            assert_eq!(s.fov, 80.0);
+            assert!(s.keys.0.is_empty(), "{keys}");
+        }
+        // a broken entry, a command that is gone and a bad key drop alone; the good one stays
+        let s: Settings = serde_json::from_str(r#"{"fov": 80, "keys": {"file.save": ["Ctrl+Nope"], "gone.cmd": ["KeyQ"], "view.night": "KeyN", "edit.undo": ["Ctrl+KeyU", 7], "sel.hide": []}}"#).unwrap();
+        assert_eq!(s.fov, 80.0);
+        let b = Binds::new(false, &s.keys);
+        assert_eq!(b.keys(Cmd::Save), &[ctrl(K::KeyS)]);
+        assert_eq!(b.keys(Cmd::Night), &[k(K::KeyN)]);
+        assert_eq!(b.keys(Cmd::Undo), &[ctrl(K::KeyU)]);
+        assert!(b.keys(Cmd::Hide).is_empty());
+        // a file from before own keys
+        let s: Settings = serde_json::from_str(r#"{"fov": 80, "hotkeys": "hammer"}"#).unwrap();
+        assert_eq!(Binds::new(true, &s.keys), *Binds::preset(true));
+    }
+
+    #[test]
+    fn texts_name_the_key_in_use() {
+        let mut u = UserKeys::default();
+        let b = Binds::new(false, &u);
+        assert_eq!(fill_in(&b, "Отменить — {key:edit.undo}."), "Отменить — Ctrl+Z.");
+        assert_eq!(fill_in(&b, "{key:nope} {key:"), "{key:nope} {key:");
+        assign(&mut u, false, Cmd::Undo, ctrl(K::KeyU));
+        clear(&mut u, Cmd::Help);
+        let b = Binds::new(false, &u);
+        assert_eq!(fill_in(&b, "{key:edit.undo} отменит, {key:view.help}"), format!("Ctrl+U отменит, «{}»", def(Cmd::Help).label));
+        assert_eq!(fill_in(&b, "Справочник ({key:view.help}), отмена ({key:edit.undo})"), "Справочник, отмена (Ctrl+U)");
     }
 
     #[test]

@@ -429,7 +429,7 @@ pub fn workshop_block(ui: &mut egui::Ui, actions: &mut Actions, at: &str) {
                 push(actions, json!({"cmd": "focus"}));
             }
             if w.packed {
-                let b = mark_btn(ui, "Не вкладывать", &format!("{at}:ws_unpack")).on_hover_text("Модели останутся в аддонах; игрокам без них они будут ошибкой. Отменить — Ctrl+Z");
+                let b = mark_btn(ui, "Не вкладывать", &format!("{at}:ws_unpack")).on_hover_text(crate::cmds::fill("Модели останутся в аддонах; игрокам без них они будут ошибкой. Отменить — {key:edit.undo}"));
                 if b.clicked() {
                     push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": false}));
                 }
@@ -437,7 +437,7 @@ pub fn workshop_block(ui: &mut egui::Ui, actions: &mut Actions, at: &str) {
                 if mark_btn(ui, "Отмена", &format!("{at}:ws_no")).clicked() {
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
-                if mark_btn(ui, "Да, вложить", &format!("{at}:ws_yes")).on_hover_text("Отменить — Ctrl+Z").clicked() {
+                if mark_btn(ui, "Да, вложить", &format!("{at}:ws_yes")).on_hover_text(crate::cmds::fill("Отменить — {key:edit.undo}")).clicked() {
                     push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": true}));
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }

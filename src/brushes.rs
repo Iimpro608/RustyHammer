@@ -2234,7 +2234,7 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         let sel = world.resource::<BrushSel>().ids.clone();
         world.resource_mut::<BrushSel>().released = Some((sel, released));
         // only a part taken whole keeps its recipe through a move, a turn or a mirror
-        v["notice"] = json!(format!("Постройка стала простыми блоками ({released}): взята не целиком. Чтобы она осталась постройкой, выберите её всю двойным щелчком. Ctrl+Z вернёт её"));
+        v["notice"] = json!(format!("Постройка стала простыми блоками ({released}): взята не целиком. Чтобы она осталась постройкой, выберите её всю двойным щелчком. {} вернёт её", crate::cmds::kt(crate::cmds::Cmd::Undo)));
         v["released"] = json!(released);
     }
     Ok(v)
@@ -3643,7 +3643,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::mark(ui.ctx(), "brush:off_turn", r.rect);
     }
     if v.released > 0 {
-        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми блоками ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
+        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми блоками ({}): «Строить» её больше не правит. {} вернёт её.", v.released, crate::cmds::kt(crate::cmds::Cmd::Undo))).color(theme::WARN));
         theme::mark(ui.ctx(), "brush:released", r.rect);
     } else if v.built > 0 {
         let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми блоками."));
@@ -3651,7 +3651,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным блокам или по одной грани");
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text(crate::cmds::fill("Инструмент «Грани» ({key:tool.faces}): материал всем выбранным блокам или по одной грани"));
         theme::mark(ui.ctx(), "brush:faces", b.rect);
         if b.clicked() {
             actions.tool_req = Some(crate::actions::ToolReq::Faces);
@@ -3799,13 +3799,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             }
             r.clicked()
         };
-        if b(ui, Icon::Copy, "Копия рядом (Ctrl+D)", crate::cmds::Cmd::Duplicate, "brush:duplicate") {
+        if b(ui, Icon::Copy, &crate::cmds::fill("Копия рядом ({key:sel.duplicate})"), crate::cmds::Cmd::Duplicate, "brush:duplicate") {
             actions.push(req("duplicate"));
         }
         if b(ui, Icon::Ground, "Поставить на землю по нижней грани", crate::cmds::Cmd::Ground, "brush:ground") {
             actions.push(req("ground"));
         }
-        if b(ui, Icon::Hide, crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
+        if b(ui, Icon::Hide, &crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
             actions.push(req("hide"));
         }
         if b(ui, Icon::Delete, "Удалить", crate::cmds::Cmd::Delete, "brush:delete") {

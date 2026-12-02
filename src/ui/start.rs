@@ -482,9 +482,9 @@ fn error_banner(ui: &mut egui::Ui, set: &IconSet, msg: &str) -> bool {
 fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
     let w = area.width().min(760.0);
     let steps = [
-        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, Ctrl+O или перетащите файл в окно."),
+        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, {key:file.open} или перетащите файл в окно."),
         ("Осмотритесь", "Правая кнопка мыши — повернуть взгляд, с ней W A S D — лететь, колесо — скорость. Щелчок выбирает вещь, стрелки на ней двигают."),
-        ("Сохраните", "Ctrl+S. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
+        ("Сохраните", "{key:file.save}. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
     ];
     let h = 96.0 * steps.len() as f32 + 150.0;
     let top = area.top() + ((area.height() - h) * 0.35).max(0.0);
@@ -500,7 +500,7 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
         p.circle_stroke(c, 22.0, egui::Stroke::new(1.5, ACCENT));
         p.text(c, egui::Align2::CENTER_CENTER, (n + 1).to_string(), egui::FontId::proportional(19.0), ACCENT);
         let t = p.text(egui::pos2(area.left() + 62.0, y + 2.0), egui::Align2::LEFT_TOP, *title, egui::FontId::proportional(17.0), TEXT);
-        let g = p.layout(text.to_string(), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        let g = p.layout(crate::cmds::fill(text), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
         let body = egui::Rect::from_min_size(egui::pos2(area.left() + 62.0, y + 26.0), g.size());
         p.galley(body.min, g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("start:first:step{n}"), t.union(body).union(egui::Rect::from_center_size(c, egui::vec2(44.0, 44.0))));

@@ -737,7 +737,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
         h.found.clear();
         h.scanned = false;
         h.back_rev = None;
-        h.note = Some(format!("Перекрашено граней: {n}. Отменить — Ctrl+Z; вернуть потом — «Вернуть как было»."));
+        h.note = Some(format!("Перекрашено граней: {n}. Отменить — {}; вернуть потом — «Вернуть как было».", crate::cmds::kt(crate::cmds::Cmd::Undo)));
     });
     Ok(n)
 }
@@ -947,7 +947,7 @@ pub fn panel(ui: &mut egui::Ui, ready: bool, rev: (u64, u64), actions: &mut Acti
             }
             let a = ui
                 .add_enabled(!stale && !on.is_empty(), egui::Button::new(format!("Перекрасить {}", words_ru(on.len(), "грань", "грани", "граней"))).min_size(egui::vec2(ui.available_width(), 28.0)))
-                .on_hover_text("Одним шагом: Ctrl+Z отменит. Прежние материалы запоминаются рядом с картой — «Вернуть как было» вернёт их и после сохранения.");
+                .on_hover_text(crate::cmds::fill("Одним шагом: {key:edit.undo} отменит. Прежние материалы запоминаются рядом с картой — «Вернуть как было» вернёт их и после сохранения."));
             theme::mark(ui.ctx(), "opt:hidden:apply", a.rect);
             if a.clicked() {
                 send(actions, "hidden_apply", None, None);

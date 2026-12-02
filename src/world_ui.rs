@@ -435,7 +435,7 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
 
     let r = egui::ScrollArea::vertical().id_salt("world_scroll").auto_shrink([false, false]).show(ui, |ui| {
         let full = ui.available_width();
-        ui.label(theme::dim("Погода всей карты: щёлкните плитку. Всё сразу видно в окне; отменяется Ctrl+Z"));
+        ui.label(theme::dim(crate::cmds::fill("Погода всей карты: щёлкните плитку. Всё сразу видно в окне; отменяется {key:edit.undo}")));
         ui.add_space(4.0);
         let tw = ((full - 12.0) / 3.0).floor();
         let own_sky = sky.as_deref().is_some_and(|s| !world::stock_sky(s));

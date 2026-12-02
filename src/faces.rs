@@ -1021,7 +1021,7 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                     actions.push(a);
                 }
             }
-            let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — Ctrl+V");
+            let b = ui.button("Вставить из буфера").on_hover_text(crate::cmds::fill("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — {key:edit.paste}"));
             theme::mark(ui.ctx(), "mat:paste_picture", b.rect);
             if b.clicked() {
                 if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "paste_picture"})) {

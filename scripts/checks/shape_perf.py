@@ -49,6 +49,14 @@ try:
     rep = i.get('report') or {}
     print('  parts', rep.get('ms_parts'))
     print(f'first build: wall {wall * 1000:.0f} ms, report {rep.get("ms")} ms, pieces {rep.get("made")}, moved {rep.get("moved")}, level {rep.get("level")}, steps +{steps(e) - n0}')
+    # the level fixed where it came out (as the card's level field does): a rebuild at the same level
+    # keeps every piece
+    if 'fixed' in sys.argv[1:]:
+        r2 = e.call(cmd='shape', op='set', level=rep.get('level'))
+        i = info(e)
+        rep = i.get('report') or {}
+        print(f'level fixed: report {rep.get("ms")} ms, kept {rep.get("kept")} of {rep.get("made")} pieces, parts {rep.get("ms_parts")}')
+        check(rep.get('kept') == rep.get('made'), f'the same level keeps every piece ({rep.get("kept")} of {rep.get("made")})')
     sel = i.get('sel')
     check(sel is not None and len(sel['pts']) == len(pts), f'the long river is selected with its points ({sel and len(sel["pts"])})')
 
@@ -87,10 +95,13 @@ try:
     i = info(e)
     check(i.get('sel') is not None, f'the river is still selected after drawing stopped ({i.get("sel") is not None})')
     p = i['sel']['pts'][K] if i.get('sel') else pts[K]
-    q = s(p)
+    px = (i.get('pts_px') or [None] * N)[K]
+    print('  point on screen: mapped', [round(v) for v in s(p)], 'projected', px)
+    q = px if px else s(p)
     n0 = steps(e)
     e.call(cmd='perf', reset=True)
-    moves = [{'move': [q[0] + 4 * k, q[1] - 3 * k]} for k in range(1, 61)]
+    # about 200 units: one point nudged, as a user corrects a bend
+    moves = [{'move': [q[0] + k, q[1] - k]} for k in range(1, 41)]
     e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, *[x for mv in moves for x in (mv, {'sleep': 25})], frames=2)
     pf = e.call(cmd='perf', reset=True)
     t0 = time.time()
@@ -101,7 +112,7 @@ try:
     rep = info(e).get('report') or {}
     print('drag perf:', {k: pf.get(k) for k in ('fps', 'ms_avg', 'ms_p99', 'ms_max', 'low1_fps', 'hitches_50ms')})
     print('  parts', rep.get('ms_parts'))
-    print(f'rebuild on release: wall {wall * 1000:.0f} ms, report {rep.get("ms")} ms, kept {rep.get("kept")} of {rep.get("made")} pieces, moved {rep.get("moved")}, steps +{steps(e) - n0}')
+    print(f'rebuild on release: wall {wall * 1000:.0f} ms, report {rep.get("ms")} ms, kept {rep.get("kept")} of {rep.get("made")} pieces, level {rep.get("level")}, moved {rep.get("moved")}, steps +{steps(e) - n0}')
     print('  history', str(e.call(cmd='history'))[:600])
     check(steps(e) - n0 == 1, 'the drag rebuilds as one undo step')
     check((rep.get('ms') or 1e9) <= 100, f'rebuild within 100 ms ({rep.get("ms")})')

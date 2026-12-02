@@ -652,8 +652,11 @@ try:
     e.settle(8)
     i = info(e)
     u = e.ui().get('rects') or {}
-    heavy = made * 100 >= 65536
-    check(i['sel'] is not None and len(i['sel']['pts']) == 11 and ('road:heavy' in u) == heavy, f'winding road: {made} pieces, the card {"warns" if "road:heavy" in u else "says nothing"} (warns from 656)')
+    # the card warns from a twentieth of the brush limit the limits table holds
+    limit = next(x['limit'] for x in e.call(cmd='limits')['limits'] if x['id'] == 'brushes')
+    heavy_from = -(-limit // 20)
+    heavy = made >= heavy_from
+    check(i['sel'] is not None and len(i['sel']['pts']) == 11 and ('road:heavy' in u) == heavy, f'winding road: {made} pieces, the card {"warns" if "road:heavy" in u else "says nothing"} (warns from {heavy_from} of {limit})')
     e.shot('road_heavy')
     # the markings in a bend close up: from above and along the road, at the turn of the sixth point
     cz = curve(Z)

@@ -34,6 +34,8 @@ act_focus                   18  Показать: подлететь к выбр
 act_hide                    18  Скрыть в редакторе
 act_show                    18  Показать скрытое
 act_copy                    18  Копия рядом (Ctrl+D)
+act_repeat_again            18  Ещё так же: копии с тем же сдвигом и поворотом
+act_repeat_ring             18  Копии по кругу
 act_clip_copy               18  Копировать в буфер (Ctrl+C)
 act_paste                   18  Вставить у курсора (Ctrl+V)
 act_delete                  18  Удалить

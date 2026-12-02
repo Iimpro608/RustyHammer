@@ -205,6 +205,21 @@ pub enum Action {
     CopyTo {
         items: Vec<TfItem>,
     },
+    /// Many copies at once (repeat.rs): «Ещё так же» after a moved copy, or with `ring` the copies around the
+    /// chosen centre; `pick` starts or drops choosing that centre, `centre` sets it.
+    Repeat {
+        #[serde(default)]
+        count: Option<u32>,
+        #[serde(default)]
+        ring: bool,
+        #[serde(default)]
+        pick: Option<bool>,
+        #[serde(default)]
+        centre: Option<[f64; 3]>,
+        /// Only report: whether «Ещё так же» applies, the ring's centre and the counts.
+        #[serde(default)]
+        info: bool,
+    },
     /// A row: `count` copies of the things, each `step` (Source units) further on, as one undo step.
     Row {
         #[serde(default)]
@@ -840,7 +855,7 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
         "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
     ];
 
@@ -2043,19 +2058,31 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             };
             let mut states = Vec::new();
             let mut new_ids = Vec::new();
-            for id in &ids {
-                let mut e = editor::clone_for_copy(&get_ent(world, *id));
-                let o = e.vec3("origin").unwrap_or([0.0; 3]);
-                e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
+            let mut copies: Vec<crate::doc::Ent> = ids
+                .iter()
+                .map(|id| {
+                    let mut e = editor::clone_for_copy(&get_ent(world, *id));
+                    let o = e.vec3("origin").unwrap_or([0.0; 3]);
+                    e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
+                    e
+                })
+                .collect();
+            // a named thing's copy gets a name of its own, or a button would drive both doors
+            let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
+            crate::repeat::rename_copies(&mut names, &mut copies);
+            for e in copies {
                 let nid = world.resource_mut::<Editor>().doc.alloc_id();
                 new_ids.push(nid);
                 states.push((nid, Some(e)));
             }
             let r = edited(world, "Копия", states)?;
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
+            crate::repeat::copied_things(ids.clone(), new_ids);
             Ok(r)
         })(),
         Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
+        Action::Repeat { info: true, .. } => Ok(crate::repeat::status(world)),
+        Action::Repeat { count, ring, pick, centre, .. } => crate::repeat::op(world, count, ring, pick, centre),
         Action::CopyTo { items } => crate::kit::copy_to(world, &items),
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;

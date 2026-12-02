@@ -161,8 +161,11 @@ try:
     e.call(cmd='brush', op='clear')
     e.settle(4)
     wt = ft + 128
-    a, b = px(e, (24, -141, ft + 60), (90, -120, wt))
+    # the wall is taken low on its face: the bar over the picked door stands above the door, by the wall's top
+    a, b = px(e, (24, -141, ft + 60), (90, -129, ft + 40))
     e.inp({'move': a}, {'wait': 3}, {'click': 'left'}, frames=8)
+    bar = e.rect('bar:area')
+    check(not bar or not (bar[0] <= b[0] <= bar[2] and bar[1] <= b[1] <= bar[3]), f'the bar over the door leaves the wall clear: {bar} {b}')
     e.inp({'move': b}, {'wait': 3}, {'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}, frames=8)
     e.settle(6)
     i = e.call(cmd='brush', op='info')

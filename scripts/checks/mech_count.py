@@ -8,7 +8,7 @@ takes all of it away, redo brings it back. A lamp is lit «После неско
 same counts. A counter made elsewhere (no editor keys) reads the same. «Убрать счёт» takes the counter and its
 rows away in one step. A draft build passes and the BSP holds the counters and their rows.
 Usage: mech_count.py [scale]."""
-import os, re, sys, time
+import json, os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import check  # noqa: E402
@@ -234,5 +234,27 @@ try:
         check(len(bm) == 2 and sorted(e['kv'].get('max') for e in bm) == ['3', '5'], f'BSP: two counters: {[e["kv"] for e in bm]}')
         lv = by_class(bents, 'func_rot_button')
         check(len(lv) == 3 and all(sorted(r[2] for r in e['out']) == ['Add', 'Subtract'] for e in lv), f'BSP: levers add and take back: {[e["out"] for e in lv]}')
+
+    # 10. a piece around the gate that leaves one lever out: the two inside open it in the test build
+    open(R.path, 'w', encoding='utf-8').write(text)
+    R.reopen()
+    R.cam([200, -420, g + 90], [6, 90])
+    R.click3((328, -80, g + 20))
+    ed.call(cmd='brush', op='transform', r=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], t=[1400, 0, 0])
+    ed.key('Escape')
+    R.click3((16, 0, g + 80))
+    check(R.owner(R.picked()[0]).get('id') == gate if R.picked() else False, 'the gate picked for the piece')
+    bents = R.draft(around='selection')
+    if bents:
+        bm = by_class(bents, 'math_counter')
+        gcb = [e for e in bm if any(r[1] == gname for r in e['out'])]
+        check(len(gcb) == 1 and gcb[0]['kv'].get('max') == '2', f'BSP of the piece: the gate counts the two levers in it: {[e["kv"] for e in bm]}')
+        lv = by_class(bents, 'func_rot_button')
+        check(len(lv) == 2, f'BSP of the piece: two levers, the far one left out: {len(lv)}')
+        job = getattr(R, 'job', None) or {}
+        words = json.dumps(job, ensure_ascii=False)
+        check('2 из 3' in words, f'the build says so: {job.get("note")}')
+        print(ed.shot('10_piece_note'))
+    check(gc and R.head(int(gc[0]['kv']['id'])).get('max') == '3', 'the map itself still counts three')
 finally:
     R.done()

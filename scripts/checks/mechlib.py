@@ -142,12 +142,16 @@ class Run:
         self.ed.wait_loaded()
         time.sleep(1)
 
-    def draft(self):
-        """A draft build; the BSP's entities, or [] when none came out."""
+    def draft(self, around=None):
+        """A draft build, or with `around` ('selection' / 'camera') a build of the piece around it; the BSP's
+        entities, or [] when none came out. The job is kept in self.job."""
         ed = self.ed
         ed.click('tool:Собрать', frames=10)
         self.wait(lambda: ed.rect('build:go'), 20)
-        ed.click('build:mode:draft')
+        ed.click('build:mode:area' if around else 'build:mode:draft')
+        if around:
+            self.wait(lambda: ed.rect(f'build:around:{around}'), 10)
+            ed.click(f'build:around:{around}')
         ed.click('build:go', frames=8)
         job, t0 = None, time.time()
         while time.time() - t0 < 400:
@@ -156,6 +160,7 @@ class Run:
                 break
             time.sleep(1)
         check(job and job['exit'] == 0 and not job['error'], f'draft build finished: {job and (job.get("exit"), job.get("error"))}')
+        self.job = job
         bsps = sorted(glob.glob(self.W + '/out/**/*.bsp', recursive=True), key=os.path.getmtime)
         check(bool(bsps), 'a BSP came out')
         if not bsps:

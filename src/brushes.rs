@@ -1935,9 +1935,24 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 }
 
 /// The selection moved: new brush texts and carried entity states.
+/// The brushes with the other leaf of every double door one of them is in: a pair moves and copies whole.
+fn with_pairs(world: &World, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let ed = world.resource::<Editor>();
+    let mut out: Vec<u64> = ids.into_iter().collect();
+    let leaves: HashSet<u64> = out.iter().filter_map(|id| ed.doc.solid_owner(*id).and_then(|o| o.entity())).filter_map(|e| crate::mechpair::leaves(&ed.doc, e)).flatten().collect();
+    if leaves.is_empty() {
+        return out;
+    }
+    let mut more: Vec<u64> = ed.doc.solids().filter(|(i, o)| !out.contains(i) && o.entity().is_some_and(|e| leaves.contains(&e))).map(|(i, _)| i).collect();
+    more.sort_unstable();
+    out.extend(more);
+    out
+}
+
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
-    let mut ids: Vec<u64> = s.ids.iter().chain(s.carried_solids.iter().filter(|id| !s.ids.contains(id))).copied().collect();
+    let picked = with_pairs(world, s.ids.iter().copied());
+    let mut ids: Vec<u64> = picked.iter().copied().chain(s.carried_solids.iter().filter(|id| !picked.contains(id)).copied()).collect();
     ids.extend(plinths_of_sel(world).into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>());
     states_of(world, &ids, &s.carried, m)
 }
@@ -2073,7 +2088,7 @@ fn remember_turn(world: &mut World, pivot: [f64; 3]) {
 }
 
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
-    let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
+    let ids = with_pairs(world, world.resource::<BrushSel>().ids.iter().copied());
     commit_moves(world, label, vec![(ids, *m)], true)
 }
 
@@ -3030,6 +3045,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(with_release(info(world)?, parts))
         }
         "duplicate" => {
+            let whole = with_pairs(world, world.resource::<BrushSel>().ids.iter().copied());
+            world.resource_mut::<BrushSel>().ids.extend(whole);
             let d = match r.delta {
                 Some(d) => d,
                 None => {

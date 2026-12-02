@@ -130,6 +130,97 @@ try:
     print(ed.shot('5_second_pair'))
     ed.key('Escape')
 
+    def pair_now():
+        """The pair selected now: its two owners and their keys."""
+        ow = sorted({R.owner(x).get('id') for x in R.picked()})
+        return ow, [R.head(x) for x in ow]
+
+    def whole(ks, name=None):
+        """Two leaves under one name of their own, chained to it, one turning the other way."""
+        n = ks[0].get('targetname') if len(ks) == 2 else None
+        return len(ks) == 2 and n and ks[1].get('targetname') == n and all(k.get('chainstodoor') == n for k in ks) \
+            and (flags(ks[0]) ^ flags(ks[1])) & 2 == 2 and (name is None or n == name)
+
+    def hinges(ks):
+        return sorted(tuple(round(float(v)) for v in k.get('origin', '0 0 0').split()) for k in ks)
+
+    name2 = R.head(owners2[0]).get('targetname') if len(owners2) == 2 else None
+    h2 = hinges([R.head(x) for x in owners2])
+
+    # 5b. Ctrl+D of the pair: a pair of its own, chained to itself, not to the original
+    R.cam([360, -330, g + 60], [6, 90])
+    R.click3((330, 0, g + 50))
+    R.ctrl('d')
+    cow, cks = pair_now()
+    check(len(cow) == 2 and not set(cow) & set(owners2) and whole(cks) and cks[0].get('targetname') != name2, f'the copy is a pair of its own: {cks}')
+    check(whole([R.head(x) for x in owners2], name2), 'the original pair is as it was')
+    print(ed.shot('5b_copy'))
+    R.ctrl('z')
+    check(not any(ed.try_call(cmd='io', op='get', ent=x)[0] for x in cow), 'one undo takes the copy away')
+    ed.key('Escape')
+
+    # 5c. mirrored along X: still one pair, the hinges at the outer edges, each leaf turns the other way now
+    R.click3((330, 0, g + 50))
+    f0 = {x: flags(R.head(x)) for x in owners2}
+    ed.inp({'move': R.px((360, 0, g + 50))}, {'key_down': 'Control'}, {'key': 'k'}, {'key_up': 'Control'}, frames=6)
+    for c in 'зеркально вдоль x':
+        ed.inp({'text': c}, frames=2)
+    ed.key('Enter', frames=12)
+    ks = [R.head(x) for x in owners2]
+    check(whole(ks, name2) and hinges(ks) == h2 and all(flags(R.head(x)) == f0[x] ^ 2 for x in owners2), f'mirrored: one pair, hinges outside, turns mirrored: {ks}')
+    R.ctrl('z')
+    ed.key('Escape')
+
+    # 5d. turned 90°: the hinges turn about the middle, still one pair
+    R.click3((330, 0, g + 50))
+    R.cclick('brush:rot_r', frames=12)
+    ks = [R.head(x) for x in owners2]
+    hz = h2[0][2]
+    hh = hinges(ks)
+    check(whole(ks, name2) and hh[0][0] == hh[1][0] and abs(hh[1][1] - hh[0][1]) == 120 and hh[0][2] == hh[1][2] == hz, f'turned: one pair, hinges across the turned doorway: {hh}')
+    print(ed.shot('5d_turned'))
+    R.ctrl('z')
+    ed.key('Escape')
+
+    # 5e. moved with the arrow: both leaves go, still one pair
+    R.click3((330, 0, g + 50))
+    ed.click('tool:Двигать', frames=6) if ed.rect('tool:Двигать') else ed.key('g')
+    ed.settle(6)
+    hd = ed.call(cmd='ui').get('handles') or {}
+    tip = (hd.get('tips') or [None])[0]
+    if tip and hd.get('pivot'):
+        piv = hd['pivot']
+        a_, b_ = R.px(piv), R.px((piv[0] + 64, piv[1], piv[2]))
+        st = [tip[0] * 0.85 + hd['centre'][0] * 0.15, tip[1] * 0.85 + hd['centre'][1] * 0.15]
+        en = [st[0] + b_[0] - a_[0], st[1] + b_[1] - a_[1]]
+        ed.inp({'move': st}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': [(st[0] + en[0]) / 2, (st[1] + en[1]) / 2], 'frames': 8}},
+               {'drag': {'to': en, 'frames': 8}}, {'wait': 3}, {'release': 'left'}, frames=10)
+        ks = [R.head(x) for x in owners2]
+        dx = hinges(ks)[0][0] - h2[0][0]
+        check(whole(ks, name2) and dx > 16 and all(a[0] - b[0] == dx and a[1:] == b[1:] for a, b in zip(hinges(ks), h2)), f'moved: both leaves by {dx}, one pair: {hinges(ks)}')
+        R.ctrl('z')
+    else:
+        check(False, f'the move arrow is shown: {hd}')
+    ed.key('Escape')
+
+    # 5f. a room around the second pair, copied whole: the copied pair is its own
+    walls = [R.new_box(lo, hi) for lo, hi in [([236, 0, g], [300, 8, g + 120]), ([420, 0, g], [484, 8, g + 120]), ([300, 0, g + 96], [420, 8, g + 120]),
+                                             ([236, 192, g], [484, 200, g + 120]), ([236, 8, g], [244, 192, g + 120]), ([476, 8, g], [484, 192, g + 120])]]
+    R.cam([360, -420, g + 200], [18, 90])
+    ed.inp({'move': R.px((260, 0, g + 60))}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
+    sel = set(R.picked())
+    leaf_blocks = {b for b in sel if R.owner(b).get('id') in owners2}
+    check(len(sel) >= 6 and len(leaf_blocks) == 2, f'the room is taken with its pair: {len(sel)} blocks, {len(leaf_blocks)} leaves')
+    R.ctrl('d')
+    new = set(R.picked())
+    cow = sorted({R.owner(b).get('id') for b in new if R.owner(b).get('id') and R.head(R.owner(b)['id']).get('chainstodoor')})
+    cks = [R.head(x) for x in cow]
+    check(len(cow) == 2 and not set(cow) & set(owners2) and whole(cks) and cks[0].get('targetname') != name2, f'the copied room has a pair of its own: {cks}')
+    print(ed.shot('5f_room_copy'))
+    R.ctrl('z')
+    ed.key('Escape')
+    R.cam([360, -330, g + 60], [6, 90])
+
     # two more plain doors, for the file made elsewhere
     for x in (630, 680):
         R.cam([x, -300, g + 60], [6, 90])

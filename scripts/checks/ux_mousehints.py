@@ -19,6 +19,7 @@ e = Ed()
 e.wait_loaded()
 e.settle(20)
 e.call(cmd='settings', set={'simple': False, 'keys_panel': True, 'hints': True})
+e.call(cmd='ui', lines=True)
 e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
 e.settle(10)
 vr = e.ui()['view_rect']
@@ -37,7 +38,20 @@ def keys_col():
 
 
 def lines():
-    return (ui().get('texts') or {}).get('lines') or []
+    t = ui().get('texts') or {}
+    e.check(not t.get('lines_full'), 'the report holds every painted text of the frame')
+    return t.get('lines') or []
+
+
+def strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from strings(x)
 
 
 def painted():
@@ -64,6 +78,8 @@ def emblems_ok(where, need=(), box=None):
     e.check(not dark, f'{where}: the pressed button is lit ({[x["text"] for x in dark][:2]})')
     raw = [t for t in lines() if '{mouse:' in t or '{key:' in t]
     e.check(not raw, f'{where}: no token left unfilled on screen ({raw[:2]})')
+    raw = [s for s in strings(ui()) if '{mouse:' in s or '{key:' in s]
+    e.check(not raw, f'{where}: no field of the report keeps a raw token ({raw[:2]})')
     return p
 
 
@@ -162,7 +178,7 @@ clear()
 e.inp({'move': centre(vr)}, {'key': 'R'}, frames=6)
 e.settle(10)
 note = [t for t in lines() if 'первую точку' in t]
-e.check(note and '[ЛКМ]' in note[0], f'the panel note of «Линейка»: «Щёлкните [ЛКМ] первую точку» ({note})')
+e.check(note and '[ЛКМ]' in note[0], f'the panel note of «Линейка»: «Поставьте первую точку: [ЛКМ] по нужному месту» ({note})')
 pn = [x for x in painted() if 'первую точку' in x['text']]
 e.check(pn and pn[0]['rect'][0] > vr[2] - 5, f'its emblem is drawn in the panel on the right ({[x["rect"] for x in pn]})')
 emblems_ok('measure', ('left',))
@@ -176,9 +192,9 @@ if e.check(t is not None, 'the «Выбор» tile is on the strip'):
     e.inp({'move': centre(t)}, {'wait': 30}, frames=6)
     time.sleep(1.2)
     e.settle(6)
-    tip = [x for x in lines() if '— выбрать' in x and 'вещь — двигать' in x]
-    e.check(tip and '[ЛКМ] — выбрать' in tip[0] and '[тянуть с ЛКМ] вещь' in tip[0] and '[ПКМ] — меню' in tip[0], f'its hover hint shows the buttons ({tip})')
-    tp = [x for x in painted() if 'вещь — двигать' in x['text']]
+    tip = [x for x in lines() if '— выбрать' in x and 'по вещи — двигать' in x]
+    e.check(tip and '[ЛКМ] — выбрать' in tip[0] and '[тянуть с ЛКМ] по вещи — двигать' in tip[0] and '[ПКМ] — меню' in tip[0], f'its hover hint shows the buttons ({tip})')
+    tp = [x for x in painted() if 'по вещи — двигать' in x['text']]
     e.check({x['act'] for x in tp} >= {'left', 'drag', 'right'}, f'and paints them ({sorted({x["act"] for x in tp})})')
     emblems_ok('tooltip')
     e.shot('tooltip')
@@ -214,6 +230,10 @@ if e.check(r is not None, 'the top bar has «Обучение»'):
         t = ui().get('texts') or {}
         cut = [c for c in t.get('cut') or [] if card and inside(c['box'], card, 2.0)]
         e.check(not cut, f'the step card text fits ({cut[:2]})')
+        kp = e.mark('keys:panel')
+        e.check(kp is not None and card is not None and (kp[3] <= card[1] + 1 or kp[1] >= card[3] - 1 or kp[2] <= card[0] + 1 or kp[0] >= card[2] - 1), f'«Клавиши сейчас» stands clear of the step card ({kp} / {card})')
+        over = [o for o in t.get('overlap') or [] if card and kp and (inside(o['a_rect'], card, 2.0) or inside(o['b_rect'], card, 2.0))]
+        e.check(not over, f'no text of the panel lies over the card ({over[:2]})')
         e.shot('lesson')
 
 sys.exit(1 if e.done() else 0)

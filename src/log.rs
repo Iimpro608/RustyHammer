@@ -117,7 +117,7 @@ pub fn ru(e: &str) -> String {
         ("select a brush first", "сначала выберите блок"),
         ("no brushes selected", "блоки не выбраны"),
         ("no brush there", "в этой точке нет блока"),
-        ("no faces selected", "грани не выбраны — щёлкните {mouse:left} по грани"),
+        ("no faces selected", "грани не выбраны — нажмите {mouse:left} по грани"),
         ("no face there", "в этой точке нет грани"),
         ("nothing to copy", "нечего копировать — сначала выберите вещь"),
         ("nothing to focus on", "не на что смотреть — сначала выберите вещь"),

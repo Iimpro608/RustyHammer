@@ -971,7 +971,7 @@ pub fn check(world: &mut World) {
     let wrong = if ok {
         None
     } else if step.done.to_door && holds(world, &Done { to_door: false, ..step.done.clone() }) {
-        Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. {key:edit.undo} и тяните {mouse:drag} от земли прямо к двери.")
+        Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. {key:edit.undo}, потом зажмите {mouse:left} на земле и тяните прямо к двери.")
     } else if step.done.painted && holds(world, &Done { painted: false, ..step.done.clone() }) {
         Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {

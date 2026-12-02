@@ -12,6 +12,8 @@ from uxlib import Ed, centre, until
 
 e = Ed()
 e.wait_loaded()
+# every painted text in the report: what a tooltip says is read from it
+e.call(cmd='ui', lines=True)
 e.settle(20)
 e.call(cmd='settings', set={'simple': False})
 e.settle(6)

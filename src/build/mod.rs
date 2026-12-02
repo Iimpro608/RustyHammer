@@ -3790,7 +3790,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         } else if u.fill_ok.is_some() {
             format!("{{mouse:left}} — {what} на всю комнату · {{mouse:drag}} — прямоугольник")
         } else {
-            format!("{{mouse:drag}} — прямоугольник: {what} · внутри комнаты {{mouse:left}} кладёт его целиком")
+            format!("{{mouse:drag}} — прямоугольник: {what} · {{mouse:left}} внутри комнаты — на всю комнату")
         };
     }
     if f.left_down {

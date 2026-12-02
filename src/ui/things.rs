@@ -135,7 +135,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
     ui.add(egui::Label::new(egui::RichText::new(k.what).size(13.0).color(TEXT)).wrap());
     match k.key {
         "spawn" => {
-            super::prop::note(ui, "Щёлкните {mouse:left} по земле или полу. {mouse:wheel} или Z / X — повернуть, куда игрок будет смотреть.");
+            super::prop::note(ui, "Нажмите {mouse:left} по земле или полу. {mouse:wheel} или Z / X — повернуть, куда игрок будет смотреть.");
         }
         "sound" => {
             ui.horizontal(|ui| {
@@ -154,11 +154,11 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             if let Some(s) = sound_picker(ui, t, set, actions, vfs, playing, "tool") {
                 t.sound = s;
             }
-            super::prop::note(ui, "Щёлкните {mouse:left} по месту — там встанет звук. Свои звуки — во вкладке «Ресурсы»: нажмите там на звук, и он возьмётся сюда.");
+            super::prop::note(ui, "Нажмите {mouse:left} по месту — там встанет звук. Свои звуки — во вкладке «Ресурсы»: нажмите там на звук, и он возьмётся сюда.");
         }
         _ => {
             let on_wall = matches!(k.mount, Mount::Surface(_));
-            super::prop::note(ui, if on_wall { "Щёлкните {mouse:left} по земле, стене или потолку: вещь смотрит от поверхности." } else { "Щёлкните {mouse:left} по земле или полу — там она встанет." });
+            super::prop::note(ui, if on_wall { "Нажмите {mouse:left} по земле, стене или потолку: вещь смотрит от поверхности." } else { "Нажмите {mouse:left} по земле или полу — там она встанет." });
         }
     }
 }

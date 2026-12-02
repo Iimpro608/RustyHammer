@@ -23,7 +23,7 @@
       "show": [{ "cmd": "look", "fly": 400 }]
     },
     {
-      "say": "Найдите на земле бочку и щёлкните её {mouse:left} — она выделится.",
+      "say": "Найдите на земле бочку и нажмите по ней {mouse:left} — она выделится.",
       "point": ["view"],
       "done": { "picked": "oildrum" },
       "show": [{ "cmd": "select", "model": "oildrum" }]

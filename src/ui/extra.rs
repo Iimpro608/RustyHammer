@@ -1188,7 +1188,7 @@ fn fix_sentence(p: &work::Problem) -> String {
         (Trouble::Twin, _) => "Удалит эту копию; вторая, такая же, останется на месте.".into(),
         (Trouble::Outside, _) => "Удалит вещь.".into(),
         (Trouble::NotStatic, _) => "Сменит класс на prop_dynamic; модель и место не меняются.".into(),
-        (Trouble::NoSpawn, _) => cmds::fill("Возьмёт «Игровые» с точкой появления: щёлкните {mouse:left} по земле, где игрок должен появиться."),
+        (Trouble::NoSpawn, _) => cmds::fill("Возьмёт «Игровые» с точкой появления: нажмите {mouse:left} по земле, где игрок должен появиться."),
         _ => match p.kind.fix() {
             Some(f) => format!("Кнопка: {f}."),
             None => "Одной кнопкой не исправить.".into(),
@@ -2168,7 +2168,7 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::mo
             ),
             n => format!("{n} выбрано · {} группа · Alt + {{mouse:left}} — копия сюда · {{mouse:right}} — «сделать естественно»", k(Cmd::Group)),
         },
-        Tool::Place(m) if m.is_empty() => "Выберите модель в каталоге справа, потом щёлкайте {mouse:left} по земле".into(),
+        Tool::Place(m) if m.is_empty() => "Выберите модель в каталоге справа, потом нажимайте {mouse:left} по земле".into(),
         Tool::Place(_) => format!(
             "{{mouse:left}} — поставить · {{mouse:wheel}}, Z/X — поворот · {} · Esc — хватит",
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }

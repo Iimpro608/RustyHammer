@@ -27,6 +27,8 @@ FILE = os.environ.get('WF_SETTINGS') or os.path.join(os.path.dirname(os.path.abs
 
 e = Ed()
 e.wait_loaded()
+# every painted text in the report: what a tooltip says is read from it
+e.call(cmd='ui', lines=True)
 e.settle(20)
 
 

@@ -64,7 +64,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             _ => "подходящих моделей нет ни на карте, ни в каталоге, ни среди стандартных моделей игры; модель из каталога можно взять в кисть, нажав на её плитку".to_string(),
         };
         let verb = if empty.len() == 1 { "пуст" } else { "пусты" };
-        prop::warn(ui, format!("{names} {verb}: {why}."));
+        prop::warn_plain(ui, format!("{names} {verb}: {why}."));
         let r = ui.small_button("Выбрать в каталоге");
         theme::mark(ui.ctx(), "foliage:find", r.rect);
         if r.clicked() {
@@ -119,7 +119,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
                         let on = u.foliage.own.as_deref() == Some(name.as_str());
                         let r = ui
                             .scope(|ui| add_tile(ui, !list.is_empty(), set_tile(&crate::names::capital(name), on, w), w)).inner
-                            .on_hover_text(crate::cmds::fill(&format!("Мой набор\n{}\n{{mouse:right}} — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))));
+                            .on_hover_text(format!("Мой набор\n{}\n{}", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "), crate::cmds::fill("{mouse:right} — удалить")));
                         theme::mark(ui.ctx(), format!("foliage:own:{k}"), r.rect);
                         if r.clicked() {
                             u.foliage.models = list.clone();
@@ -151,7 +151,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         });
     }
     if let Some(p) = presets.iter().find(|p| u.foliage.preset == Some(p.key) && !p.models.is_empty()) {
-        prop::note(ui, format!("«{}»: модели {}", p.label, p.from));
+        prop::note_plain(ui, format!("«{}»: модели {}", p.label, p.from));
     }
     let shop = crate::foliage::workshop_count(cat.as_deref(), &u.foliage.models);
     if shop > 0 {
@@ -360,8 +360,8 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     });
     if p.area == AreaKind::Rect {
         let t = match p.rect {
-            Some(r) => format!("рамка {} × {} ед. — протяните {{mouse:drag}} по земле, чтобы задать другую", crate::names::num((r[2] - r[0]).abs() as f64, 0), crate::names::num((r[3] - r[1]).abs() as f64, 0)),
-            None => "Протяните {mouse:drag} рамку по земле".into(),
+            Some(r) => format!("рамка {} × {} ед. — зажмите {{mouse:left}} и протяните по земле, чтобы задать другую", crate::names::num((r[2] - r[0]).abs() as f64, 0), crate::names::num((r[3] - r[1]).abs() as f64, 0)),
+            None => "Зажмите {mouse:left} и протяните рамку по земле".into(),
         };
         let t = crate::cmds::fill(&t);
         ui.label(if p.rect.is_none() { egui::RichText::new(t).color(theme::ACCENT) } else { theme::dim(t) });

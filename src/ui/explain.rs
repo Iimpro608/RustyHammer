@@ -151,15 +151,15 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
     if let Some((id, t, kind)) = skipped.filter(|s| (s.1 as f32) <= g + 2.0 || s.2 == "displacement" && (s.1 as f32 - g).abs() < 512.0) {
         let _ = t;
         let text = match kind {
-            "brush_hidden" => crate::cmds::fill(&format!("Блок {id} скрыт — выбрать его {{mouse:left}} нельзя")),
-            "tool_brush" => crate::cmds::fill(&format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо): выбрать его {{mouse:left}} нельзя")),
-            _ => crate::cmds::fill("Рельеф: земля карты, а не вещь — выбрать её {mouse:left} нельзя; её лепят в «Земля»"),
+            "brush_hidden" => format!("Блок {id} скрыт — его не выбрать"),
+            "tool_brush" => format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо) — его не выбрать"),
+            _ => "Рельеф — это земля карты, её не выбрать. Лепят её в «Земля».".to_string(),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });
     }
     if brushes.is_some_and(|b| b.info.values().any(|i| i.geo.disp)) {
-        return Some(Why { code: "displacement", text: crate::cmds::fill("Рельеф: земля карты, а не вещь — выбрать её {mouse:left} нельзя"), id: None, fix: None });
+        return Some(Why { code: "displacement", text: "Рельеф — это земля карты, её не выбрать. Лепят её в «Земля».".into(), id: None, fix: None });
     }
     Some(Why { code: "ground", text: "Геометрия карты без блока в этом редакторе: не выбирается".into(), id: None, fix: None })
 }
@@ -180,7 +180,7 @@ fn filtered_ent(world: &World, o: Vec3, d: Vec3, inv: Vec3, limit: f32) -> Optio
     let (id, _) = best?;
     let name = overlay::title(ed, world.get_resource::<crate::catalog::Catalog>().map(|c| &*c), id);
     if view.hidden.contains(&id) {
-        return Some(Why { code: "hidden", text: crate::cmds::fill(&format!("«{name}» скрыта — выбрать её {{mouse:left}} нельзя")), id: Some(id), fix: Some(Fix::Show(id)) });
+        return Some(Why { code: "hidden", text: format!("«{name}» скрыта — её не выбрать"), id: Some(id), fix: Some(Fix::Show(id)) });
     }
     let layer = ents.layer.get(&id).copied().unwrap_or(Layer::Other);
     if view.layers_off.contains(&layer) {

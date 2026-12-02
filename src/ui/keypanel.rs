@@ -125,13 +125,14 @@ pub fn table(world: &World) -> Table {
         Tool::Cutout => t("cutout", "Проём", rows(CUTOUT)),
         Tool::Build => t("build", "Строить", rows(BUILD)),
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {
-            let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| matches!(d.need, cmds::Need::Sel | cmds::Need::SelProp)).map(|d| d.cmd));
-            r.extend(rows(SELECTED));
+            // the mouse first: the panel shows only its first rows
+            let mut r = rows(SELECTED);
+            r.extend(cmd_rows(world, cmds::DEFS.iter().filter(|d| matches!(d.need, cmds::Need::Sel | cmds::Need::SelProp)).map(|d| d.cmd)));
             t("selected", "Выбрано", r)
         }
         Tool::Select | Tool::Move | Tool::Rotate if blocks > 0 => {
-            let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| cmds::brush_verb(d.cmd)).map(|d| d.cmd));
-            r.extend(rows(SELECTED_BLOCKS));
+            let mut r = rows(SELECTED_BLOCKS);
+            r.extend(cmd_rows(world, cmds::DEFS.iter().filter(|d| cmds::brush_verb(d.cmd)).map(|d| d.cmd)));
             // the grid keys grow and shrink a building only when it was taken from one of its blocks; else they
             // change the grid
             if world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.seed.is_some()) {
@@ -174,7 +175,10 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if t.rows.is_empty() {
         return;
     }
-    let r = egui::Area::new(egui::Id::new("keys_now")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(view.left_bottom() + egui::vec2(10.0, -10.0)).constrain_to(view).show(ctx, |ui| {
+    // a lesson card takes the same corner: the panel stands on top of it (its rect is a frame old)
+    let card = u.extra.rects.iter().rev().find(|(n, _, _)| n == "lesson:card" || n == "lesson:end").map(|(_, r, _)| *r).filter(|r| r.intersects(view));
+    let foot = card.map_or(view.bottom() - 10.0, |c| c.top() - 8.0);
+    let r = egui::Area::new(egui::Id::new("keys_now")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, foot)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);
             ui.spacing_mut().item_spacing.y = 1.0;

@@ -93,14 +93,24 @@ fn heading(ui: &mut Ui, text: &str, gap: bool) {
 
 /// A plain sentence under the rows: what a click does, a limit, a way back.
 pub fn note(ui: &mut Ui, text: impl Into<String>) -> Response {
+    note_plain(ui, crate::cmds::fill(&Into::<String>::into(text)))
+}
+
+/// A note that carries names (models, textures, files): taken as written, no `{key:}`/`{mouse:}` looked for.
+pub fn note_plain(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add_space(2.0);
-    ui.add(egui::Label::new(theme::faint(crate::cmds::fill(&Into::<String>::into(text)))).wrap())
+    ui.add(egui::Label::new(theme::faint(text)).wrap())
 }
 
 /// A warning in the same place as a note.
 pub fn warn(ui: &mut Ui, text: impl Into<String>) -> Response {
+    warn_plain(ui, crate::cmds::fill(&Into::<String>::into(text)))
+}
+
+/// A warning that carries names, taken as written.
+pub fn warn_plain(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add_space(2.0);
-    ui.add(egui::Label::new(RichText::new(crate::cmds::fill(&Into::<String>::into(text))).size(12.5).color(theme::WARN)).wrap())
+    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme::WARN)).wrap())
 }
 
 /// The name of a row in its column; it wraps rather than run under the value, and its tooltip says more.

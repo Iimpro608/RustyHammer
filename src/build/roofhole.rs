@@ -389,14 +389,16 @@ pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: 
         let pc = Piece { poly, lo: z, hi: lifted(z), lo_mat: m.under.into(), hi_mat: m.roof.into() };
         out.push(geom::piece_sides(&pc, &roof_mat, &|_, _| None));
     }
-    // cheeks: on the slope's top, up to the dormer's underside
+    // cheeks: on the slope's top, up to the dormer's underside, ending square with the hole so the hole's
+    // back corners are theirs; the sliver past that, under the dormer's roof, is open to the inside
+    let (_, _, cheek) = dormer_depth(h, tan);
     let wall_mat = |l: Lab| match l {
         Lab::Outer => m.out.to_string(),
         Lab::Inner => m.inn.to_string(),
         _ => geom::NODRAW.to_string(),
     };
-    for (a0, a1, z, labs) in [(-hw, -hw + t, left, [JOINT, Lab::Inner, JOINT, Lab::Outer]), (hw - t, hw, right, [JOINT, Lab::Outer, JOINT, Lab::Inner])] {
-        let poly: Vec<(V2, Lab)> = [(a0, bf + t), (a1, bf + t), (a1, bf + far), (a0, bf + far)].iter().zip(labs).map(|((a, b), l)| (at(*a, *b), l)).collect();
+    for (a0, a1, z, labs) in [(-hw, -hw + t, left, [JOINT, Lab::Inner, Lab::Inner, Lab::Outer]), (hw - t, hw, right, [JOINT, Lab::Outer, Lab::Inner, Lab::Inner])] {
+        let poly: Vec<(V2, Lab)> = [(a0, bf + t), (a1, bf + t), (a1, bf + cheek), (a0, bf + cheek)].iter().zip(labs).map(|((a, b), l)| (at(*a, *b), l)).collect();
         let poly = above(&poly, z, top);
         if poly.len() < 3 {
             return Err("слуховое окно: боковина не сошлась".into());

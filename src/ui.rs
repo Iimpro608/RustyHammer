@@ -292,6 +292,8 @@ pub struct UiState {
     pub(crate) extra: extra::ExtraUi,
     /// Esc was taken by the keys this frame.
     esc_done: bool,
+    /// The build tool is over an opening it fills in with Delete: the key is not «Удалить» then.
+    pub build_delete: bool,
     /// A work mode asked for by its key, the top bar, the command search or a lesson; switched next.
     pub mode_req: Option<crate::modes::Mode>,
     /// A command to run once that switch is done.
@@ -414,6 +416,7 @@ impl UiState {
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
             esc_done: false,
+            build_delete: false,
             mode_req: None,
             mode_then: None,
             mode_more: false,
@@ -953,6 +956,9 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     // the build tool turns its roof ridge with R, the terrain stamp turns with it too
     if u.tool == Tool::Build || (u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Stamp) {
         v.push(KeyCode::KeyR);
+    }
+    if u.tool == Tool::Build && u.build_delete {
+        v.push(KeyCode::Delete);
     }
     // the build strip takes 1-9 while it is open
     if kitbar::takes_digits() {

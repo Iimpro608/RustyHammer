@@ -3480,7 +3480,8 @@ fn ui_system(
             build::take_pick(&mut build_ui, &mut face_ui);
         }
         extra::history_window(&ctx, u, &mut cx);
-        extra::problems_window(&ctx, u, &mut cx);
+        extra::problems_window(&ctx, u, &mut cx, &mut build_ui);
+        build::heal_offer(&ctx, &mut build_ui);
         extra::stats_window(&ctx, u, &mut cx);
         extra::confirm_delete(&ctx, u, cx.actions);
     }

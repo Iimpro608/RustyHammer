@@ -1318,7 +1318,7 @@ pub fn problem_callout(ctx: &egui::Context, u: &mut UiState, pr: &Problems, ents
     }
 }
 
-pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &mut crate::build::BuildUi) {
     if !u.extra.problems_open {
         return;
     }
@@ -1347,6 +1347,15 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         });
         ui.label(theme::faint("То, что в игре будет выглядеть или работать неправильно. Наведите на кнопку — в 3D-виде видно, что она сделает. Любое исправление отменяется Ctrl+Z."));
         ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
+        if let Some(text) = bu.heal_offer.clone() {
+            ui.add_space(4.0);
+            ui.label(theme::dim(text));
+            let r = ui.button("Выровнять все").on_hover_text("Стены пересоберутся по своим рецептам, без швов; один шаг Ctrl+Z");
+            theme::mark(ui.ctx(), "problems:heal", r.rect);
+            if r.clicked() {
+                bu.heal_now = true;
+            }
+        }
         crate::ui::resources::workshop_block(ui, cx.actions, "problems");
         let mut by_kind: HashMap<Trouble, Vec<&work::Problem>> = HashMap::new();
         for p in &pr.items {

@@ -599,6 +599,8 @@ struct GhostLines {
     handles: Vec<(Vec3, Vec3, bool)>,
     /// A wall's foot and top while Alt sets its height.
     lift: Option<(Vec3, Vec3)>,
+    /// Where a part would go but is refused, drawn red.
+    bad: Vec<(Vec3, Vec3)>,
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -644,6 +646,9 @@ fn draw_lines(mut g: Gizmos<GhostGizmos>, l: Res<GhostLines>, u: Option<Res<crat
     let c = Color::srgb(0.95, 0.78, 0.35);
     for (a, b) in &l.lines {
         g.line(*a, *b, c);
+    }
+    for (a, b) in &l.bad {
+        g.line(*a, *b, Color::srgb(1.0, 0.3, 0.25));
     }
     if let Some((p, k)) = l.marker {
         let col = match k {
@@ -1430,6 +1435,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             v["alt"] = json!(u.alt_hold.is_some());
             v["hatch_slide"] = json!(u.hatch_slide.map(|s| json!({"ent": s.0, "idx": s.1})));
             v["lift"] = json!(world.resource::<GhostLines>().lift.map(|(a, b)| [to_source(a), to_source(b)]));
+            v["bad"] = json!(world.resource::<GhostLines>().bad.len());
             Ok(v)
         }
         "level_site" => {
@@ -1509,7 +1515,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" | "move_hole" | "ladder_hatch" | "roof_hole" | "move_roof_hole" | "remove_roof_hole" | "tower" | "ramp" | "gate" | "remove_gate" | "copy_house" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" | "move_hole" | "ladder_hatch" | "roof_hole" | "move_roof_hole" | "remove_roof_hole" | "drop_roof_holes" | "tower" | "ramp" | "gate" | "remove_gate" | "copy_house" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -1539,6 +1545,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 ("roof_hole", _) => "Окно в крыше",
                 ("move_roof_hole", _) => "Сдвинуть окно в крыше",
                 ("remove_roof_hole", _) => "Заделать окно в крыше",
+                ("drop_roof_holes", _) => "Убрать непоместившиеся окна",
                 ("move_wall", _) => "Сдвинуть стену",
                 (_, Some("ceiling")) => "Потолок",
                 _ => "Пол",
@@ -1608,6 +1615,8 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     gone.push(e);
                     add.push(b);
                 }
+                // `gone` already holds the shared wall: it is written again in the room it still closes
+                add.extend(room::kept_shared(&c.parts, &gone).into_iter().map(|x| x.1));
                 let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
                 (plan(&c.parts, &gone, add)?, label)
             };
@@ -2111,11 +2120,12 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             sl.ladders.push(l);
             plan(parts, &[e], vec![Built { part: Part::Slab(sl), group: f.built.group.clone() }])
         }
-        "roof_hole" | "move_roof_hole" | "remove_roof_hole" => {
+        "roof_hole" | "move_roof_hole" | "remove_roof_hole" | "drop_roof_holes" => {
             let e = r.ent.ok_or("ent")?;
             let f = parts.iter().find(|f| f.ent == e).ok_or("нет такой крыши")?;
             let Part::Roof(rf) = &f.built.part else { return Err("это не крыша".into()) };
             let mut rf = rf.clone();
+            let before = roof::layout(&rf);
             let i = match r.op.as_str() {
                 "roof_hole" => {
                     let kind = r.kind.clone().unwrap_or_else(|| "window".into());
@@ -2136,6 +2146,14 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     rf.put_hole(i, r.at.ok_or("at")?);
                     Some(i)
                 }
+                "drop_roof_holes" => {
+                    let mut k = before.iter().map(|p| p.is_some());
+                    rf.holes.retain(|_| k.next().unwrap_or(true));
+                    if rf.holes.len() == before.len() {
+                        return Err("все окна в крыше стоят на месте".into());
+                    }
+                    None
+                }
                 _ => {
                     let i = r.idx.ok_or("idx")?;
                     if i >= rf.holes.len() {
@@ -2146,14 +2164,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             };
             if let Some(i) = i {
-                if roof::layout(&rf).get(i).is_none_or(|p| p.is_none()) {
-                    let h = &rf.holes[i];
-                    return Err(if h.kind == "dormer" && rf.pitch < roofhole::DORMER_MIN_PITCH {
-                        format!("слуховое окно ставится на крышу круче {}°", roofhole::DORMER_MIN_PITCH)
-                    } else {
-                        "здесь не помещается: скат мал или рядом другое окно".into()
-                    });
-                }
+                roof::hole_check(&rf, i, &before)?;
             }
             plan(parts, &[e], vec![Built { part: Part::Roof(rf), group: f.built.group.clone() }])
         }
@@ -2570,6 +2581,7 @@ fn clear_ghost(world: &mut World) {
     }
     let mut l = world.resource_mut::<GhostLines>();
     l.lines.clear();
+    l.bad.clear();
 }
 
 /// Ghost of a plan: the brushes as they will look, with their edges outlined.
@@ -3094,6 +3106,30 @@ fn roof_under(world: &World, ray: &Ray3d) -> Option<(u64, roof::Roof, V2)> {
 
 /// «Проём» with a roof kind picked: a click on a slope puts it there; an opening already in the roof is
 /// dragged along the roof, and Delete fills it in.
+/// The red outline of a refused opening: its own place on the slope when it would go there alone, or a cross
+/// where the cursor meets the roof.
+fn refused_hole(rf: &roof::Roof, req: &HouseReq, p: V2, ray: Option<Ray3d>) -> Vec<(Vec3, Vec3)> {
+    let lift = 0.8;
+    let at = req.at.unwrap_or(p);
+    let h = match req.idx.and_then(|i| rf.holes.get(i)) {
+        Some(h) => h.clone(),
+        None => roof::RoofHole { kind: req.kind.clone().unwrap_or_else(|| "window".into()), fx: 0.0, fy: 0.0, w: req.w.unwrap_or(32.0), l: req.h.unwrap_or(32.0) },
+    };
+    let mut alone = roof::Roof { holes: vec![h], ..rf.clone() };
+    alone.put_hole(0, at);
+    let v = |q: V2, z: f64| Vec3::from_array(to_bevy([q[0], q[1], z]));
+    if let Some(Some(pl)) = roof::layout(&alone).first() {
+        let n = pl.foot.len();
+        return (0..n).map(|k| (v(pl.foot[k], pl.top.at(pl.foot[k]) + lift), v(pl.foot[(k + 1) % n], pl.top.at(pl.foot[(k + 1) % n]) + lift))).collect();
+    }
+    let Some(ray) = ray else { return Vec::new() };
+    let (o, d) = ray_src(&ray);
+    let Some((t, _)) = roof::top_hit(rf, o, d) else { return Vec::new() };
+    let c = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t + lift];
+    let s = 12.0;
+    vec![(v([c[0] - s, c[1] - s], c[2]), v([c[0] + s, c[1] + s], c[2])), (v([c[0] - s, c[1] + s], c[2]), v([c[0] + s, c[1] - s], c[2]))]
+}
+
 fn roof_hole_frame(world: &mut World, f: &Frame) {
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
     let hit = f.ray.filter(|_| !f.over_ui).and_then(|(_, r)| roof_under(world, &r));
@@ -3135,6 +3171,10 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
                 Err(e) => {
                     clear_ghost(world);
                     error = Some(e);
+                    if let Some((_, rf, p)) = &hit {
+                        let bad = refused_hole(rf, r, *p, f.ray.map(|(_, ray)| ray));
+                        world.resource_mut::<GhostLines>().bad = bad;
+                    }
                 }
             },
             None => {

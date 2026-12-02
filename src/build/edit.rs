@@ -206,6 +206,10 @@ pub struct Sel {
     pub copy: bool,
     /// The card asked to let its plinth go («Отвязать цоколь»).
     pub unlink: bool,
+    /// A roof's openings that no longer go into its slopes (after a pitch or size change): kept in the
+    /// recipe, not built. The card offers to remove them.
+    pub unplaced: usize,
+    pub drop_holes: bool,
 }
 
 /// A handle being dragged.
@@ -532,8 +536,12 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let under = matches!(&f.built.part, Part::Slab(s) if s.bottom != geom::NODRAW);
     let v = vals(&u);
     let tower = ring.as_ref().is_some_and(|r| r.n != 4);
+    let unplaced = match &f.built.part {
+        Part::Roof(r) => super::roof::layout(r).iter().filter(|p| p.is_none()).count(),
+        _ => 0,
+    };
     let what = if room && tower { "Башня".to_string() } else { label(&f.built.part).to_string() };
-    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false });
+    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false, unplaced, drop_holes: false });
     u.egrab = None;
     u.plain = None;
     u.error = None;
@@ -946,6 +954,11 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
             u.sel = None;
             u.ghost_key.clear();
             super::clear_ghost(world);
+            return;
+        }
+        if s.drop_holes {
+            world.resource_mut::<BuildUi>().sel.as_mut().map(|x| x.drop_holes = false);
+            world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "drop_roof_holes".into(), ent: Some(s.ent), ..Default::default() }));
             return;
         }
         if s.unlink {

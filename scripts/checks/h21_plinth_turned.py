@@ -143,14 +143,22 @@ try:
     check(not left, f'the first room is gone with the brush tool: {[(p["kind"], p["group"]) for p in left]}')
     check(len(blocks) == 1 and blocks[0]['group'] == gb, f'the block stays, now the second room\'s: {[(b["group"], box(b["poly"])) for b in blocks]}')
     ed.shot('4_first_deleted')
+    wb = group_of(gb, 'wall')
+    shared = [w for w in wb if w['a'][0] == w['b'][0] == R1[1][0]]
+    check(len(wb) == 4 and len(shared) == 1, f'the wall the second room leans on stays, now its own: {len(wb)} walls, shared {len(shared)}')
+    ctrl('z')
+    back = [p for p in parts() if p['group'] == ga]
+    check(len([p for p in back if p['kind'] == 'wall']) == 4 and len(group_of(gb, 'wall')) == 3, f'one Ctrl+Z: the first room back with its four walls ({len(back)} parts)')
+    ctrl('y')
+    check(len(group_of(gb, 'wall')) == 4 and not [p for p in parts() if p['group'] == ga], 'Ctrl+Y: deleted again, the second room closed')
     # the second room's east wall pushed out: the block follows
     ed.click('group:build') if ed.rect('tool:Стена') is None else None
     ed.click('tool:Стена')
     ed.click('seg:Комната')
-    # the shared wall went with the first room, so the second is open on that side: hover next to its east wall
+    # a closed room: the cursor over its middle gives its arrows
     cam([512, -700, 900], [62, 90])
     east = next(w for w in group_of(gb, 'wall') if w['a'][0] == R2[1][0] and w['b'][0] == R2[1][0])
-    hp = arrow(east['ent'], (R2[1][0] - 24, (R2[0][1] + R2[1][1]) / 2, 0))
+    hp = arrow(east['ent'], ((R2[0][0] + R2[1][0]) / 2, (R2[0][1] + R2[1][1]) / 2, 0))
     check(hp is not None, 'the second room\'s east arrow')
     if hp is None:
         i = info()

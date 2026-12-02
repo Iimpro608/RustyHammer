@@ -524,6 +524,22 @@ pub fn layout(r: &Roof) -> Vec<Option<Place>> {
     }
 }
 
+/// Opening `i` of `r`, just put or moved, is refused when it does not go into its slope, or when it would
+/// take the place of one that stood before (`before`: the roof's layout without the change). The cut drops
+/// such an opening quietly, so without this it would be saved and never built.
+pub fn hole_check(r: &Roof, i: usize, before: &[Option<Place>]) -> Result<(), String> {
+    let now = layout(r);
+    let lost = before.iter().enumerate().any(|(j, p)| j != i && p.is_some() && now.get(j).is_none_or(|q| q.is_none()));
+    if now.get(i).is_some_and(|p| p.is_some()) && !lost {
+        return Ok(());
+    }
+    let h = &r.holes[i];
+    if h.kind == "dormer" && r.pitch < roofhole::DORMER_MIN_PITCH {
+        return Err(format!("слуховое окно ставится на крышу круче {}°", roofhole::DORMER_MIN_PITCH));
+    }
+    let alone = Roof { holes: vec![h.clone()], ..r.clone() };
+    Err(if layout(&alone).first().is_some_and(|p| p.is_some()) { "Здесь уже есть проём".into() } else { "Проём не помещается в скат".into() })
+}
 /// Slabs over the slopes and, with gables on, the fill between the wall tops and the underside.
 fn pieces(r: &Roof, slopes: Vec<Slope>, start: usize) -> Result<Vec<Vec<SideSpec>>, String> {
     let stops = stops_of(r);
@@ -994,8 +1010,29 @@ mod tests {
     }
 
     #[test]
-    fn an_opening_follows_the_roof() {
-        let mut r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0)]);
+    fn an_opening_that_would_not_be_built_is_refused() {
+        let mut r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0), ("window", 0.7, 0.75, 40.0, 48.0)]);
+        let before = layout(&r);
+        assert!(before.iter().all(|p| p.is_some()));
+        // the first moved onto the second: the cut would keep it and drop the second
+        let at = r.hole_at(&r.holes[1]);
+        r.put_hole(0, at);
+        assert_eq!(hole_check(&r, 0, &before), Err("Здесь уже есть проём".into()));
+        // a new one bigger than any slope
+        let mut big = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0)]);
+        let before = layout(&big);
+        big.holes.push(RoofHole { kind: "window".into(), fx: 0.6, fy: 0.75, w: 900.0, l: 48.0 });
+        assert_eq!(hole_check(&big, 1, &before), Err("Проём не помещается в скат".into()));
+        // moved clear of the other: fine
+        let mut ok = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0), ("window", 0.7, 0.75, 40.0, 48.0)]);
+        let before = layout(&ok);
+        let at = ok.hole_at(&RoofHole { kind: "window".into(), fx: 0.5, fy: 0.75, w: 40.0, l: 48.0 });
+        ok.put_hole(0, at);
+        assert_eq!(hole_check(&ok, 0, &before), Ok(()));
+    }
+
+    #[test]
+    fn an_opening_follows_the_roof() {        let mut r = holed("gable", &[("window", 0.3, 0.75, 40.0, 48.0)]);
         let a = layout(&r)[0].clone().unwrap();
         // a steeper roof: the same slope, the same middle
         r.pitch = 55.0;

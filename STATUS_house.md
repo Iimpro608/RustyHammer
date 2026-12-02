@@ -27,11 +27,34 @@ Proven how:
   vbsp++ rc 0, entities in the BSP, Alt height for wall and room.
 - `scripts/checks/h21_plinth_turned.py` 14 ok / 0 fail (turned room arrow, shared plinth, reopen, vbsp).
 - Reruns: h15 69/0, h16 39/0, h17 51/0, h18 17/0, h19_attic 26/0, mirror_parts 49/0, carry_house 56/0,
-  h4_roof 20/0, h3_open 16/1 (`3e_arch_low`, failed before this work too).
+  h4_roof 20/0, h3_open 16/1 before the check fix below.
 
+Review fixes (commit after 26d4087):
+- Recipes: a bad `ho=` opening, or a bad slab hole / ladder entry, is dropped on its own; the roof or
+  ceiling stays a part. Ladders are renumbered to the holes kept; `hatch::edge_of` refuses an empty or
+  degenerate hole (no `% 0`).
+- New or moved roof openings are checked (`roof::hole_check`): not fitting its slope →
+  «Проём не помещается в скат», over another or pushing one out of the layout → «Здесь уже есть проём»;
+  red outline (`GhostLines.bad`), nothing saved. Openings left unbuilt by a later pitch or size change are
+  told on the roof card in «Править» with «Убрать непоместившиеся» (op `drop_roof_holes`, one undo step).
+- Brush tool (follow.rs): copy, mirror, move and delete of a ceiling with a ladder hatch write its
+  func_useableladder and dismounts again from the recipe (new tags per copy, old ones removed; a copy of
+  the entities themselves is dropped). A ceiling let go as plain blocks keeps them as plain entities.
+- Deleting a whole room (house tool or brush tool) keeps a wall the next room was built against: it goes
+  over to that room (`room::kept_shared`), one undo step.
+- h3_open `3e_arch_low`: a check problem, not the product (the frame shows the wall whole over the arch;
+  it failed since the arch colour test was added on a dark map sky, one stone block against one other).
+  The check now compares a patch over the crown with the same band on both sides: 17/0.
+- Ladder markers: only the selected ladder is drawn through walls and roofs; the others are drawn with
+  depth (ladder.rs).
+
+Checks after the fixes: unit 397/0; h20 109/0 (new: refused drag/new/too long with red outline; the
+card's «Убрать непоместившиеся» + undo; Ctrl+D, mirror, move of the house with undo/redo, save → reopen,
+ladder entities counted and in their holes, tags unique, vbsp of that map and its BSP ladder); h21 17/0
+(the shared wall stays, closed second room, undo/redo); h3_open 17/0; carry_house 56/0; mirror_parts 49/0.
+Not covered by real input: the house-tool «Убрать» of a room with a shared wall (unit test only).
 Known, not fixed: 8 dormer–slope t-junction points (vbsp patches them); faint shading seam on a slope
-underside joint; ladder editor markers show through the roof. A brush-tool delete of one room also takes a
-wall shared with its neighbour (the neighbour is left open on that side).
+underside joint.
 
 Not run: Codex review of this branch's diff; UI scale 1.5 (not checked by decision).
 

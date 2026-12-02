@@ -22,6 +22,8 @@ import flushlib as F
 
 tag = 'h20'
 MAP = f'{W}/maps/{tag}.vmf'
+# a copy of the saved house for the brush tool's copy, mirror and move
+DMAP = f'{W}/maps/{tag}_d.vmf'
 shutil.copy2(TESTMAP, MAP)
 install_copy()
 ed = None
@@ -190,6 +192,34 @@ def brushes_by_id(text):
 def entities(text):
     return [kv for kv, sols in F.parse(text)]
 
+
+def ents_of(cls):
+    out = []
+    for x in ed.call(cmd='list', **{'class': cls}, limit=200)['entities']:
+        out.append({k: v for k, v in ed.call(cmd='io', op='get', ent=x['id'])['kv']})
+    return out
+
+
+def lad_check(label, n=1):
+    """Each ceiling ladder has its own climbing entities where its recipe puts them: the climb starts in its
+    hole on the floor, both step-off points name it, no two share a key."""
+    cs = [c for c in parts('ceiling') if c['ladders']]
+    lads = [e for e in ents_of('func_useableladder') if 'rh_hatch' in e]
+    dis = [e for e in ents_of('info_ladder_dismount') if 'rh_hatch' in e]
+    tags = [e['rh_hatch'] for e in lads + dis]
+    bad = []
+    for c in cs:
+        for l in c['ladders']:
+            hole = c['holes'][l['hole']]
+            mine = [e for e in lads if in_poly(hole, [float(v) for v in e['point0'].split()][:2]) and abs(float(e['point0'].split()[2]) - l['z0']) < 1.5]
+            if len(mine) != 1:
+                bad.append(('no ladder in its hole', [p for p in hole][:2]))
+                continue
+            name = mine[0].get('targetname')
+            if sum(1 for d in dis if d.get('target') == name) != 2:
+                bad.append(('step-offs', name))
+    check(len(cs) == n and len(lads) == n and len(dis) == 2 * n and len(set(tags)) == len(tags) and not bad,
+          f'{label}: {len(cs)} ceiling ladders, {len(lads)} climbing entities, {len(dis)} step-offs, keys unique {len(set(tags)) == len(tags)}, {bad}')
 
 def judge_roof(label, text, r, cut=True):
     """Assertions on the saved roof `r` (from info) and its brushes in `text`."""
@@ -438,6 +468,30 @@ try:
     ctrl('y')
     check(holes()[0]['placed']['c'] == w1['c'], 'Ctrl+Y moves it again')
 
+    # refused: a window dragged onto the hatch, a new one put half over it, one bigger than the slope
+    hs0 = [(h['kind'], h['placed'] and h['placed']['c']) for h in holes()]
+    hp = holes()[1]['placed']
+    at, to = (w1['c'][0], w1['c'][1], w1['z']), (hp['c'][0], hp['c'][1], hp['z'])
+    p0, p1 = px(at, to)
+    ed.inp({'move': p0}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': p1, 'frames': 14}}, {'wait': 4}, frames=6)
+    i = info()
+    check(i['error'] == 'Здесь уже есть проём' and i['bad'] > 0, f'dragged onto the hatch: red outline and «{i["error"]}» ({i["bad"]} red lines)')
+    ed.shot('3a_refused_drag')
+    ed.inp({'release': 'left'}, frames=10)
+    ed.settle(8)
+    check([(h['kind'], h['placed'] and h['placed']['c']) for h in holes()] == hs0, 'let go there: nothing moved, nothing lost')
+    half = holes()[1]['w'] / 2
+    near = (hp['c'][0] + half + 8, hp['c'][1], hp['z'])
+    hover(near)
+    i = info()
+    check(i['error'] == 'Здесь уже есть проём' and i['bad'] > 0, f'a new window half over the hatch: red outline and «{i["error"]}»')
+    ed.shot('3b_refused_new')
+    ed.inp({'click': 'left'}, frames=12)
+    ed.settle(8)
+    check(len(holes()) == 3, f'the click puts nothing: {len(holes())} openings')
+    ok, err = ed.try_call(cmd='house', op='roof_hole', ent=roof()['ent'], at=list(slope_point(0, True, 80)[:2]), kind='window', w=64, h=600)
+    check(not ok and 'не помещается в скат' in str(err) and len(holes()) == 3, f'a window longer than the slope is refused: {err}')
+
     # Delete over the hatch
     h1 = holes()[1]['placed']
     hover((h1['c'][0], h1['c'][1], h1['z']))
@@ -539,6 +593,14 @@ try:
         r = roof()
         st = [(h['kind'], bool(h['placed'])) for h in r['holes']] if r else None
         check(r and len(r['holes']) == 3 and st[2] == ('dormer', False) and st[0][1] and st[1][1], f'pitch 15: the dormer is kept but not built, window and hatch stay: {st}')
+        ed.settle(6)
+        check(ed.rect('build:drop_holes') is not None, 'the roof card says one opening is not built and offers to remove it')
+        ed.shot('7b_not_built')
+        ed.click('build:drop_holes')
+        ed.settle(10)
+        check([h['kind'] for h in holes()] == ['window', 'hatch'] and ed.rect('build:drop_holes') is None, f'removed: {[h["kind"] for h in holes()]}')
+        ctrl('z')
+        check([h['kind'] for h in holes()] == ['window', 'hatch', 'dormer'], 'one Ctrl+Z brings the dormer back')
         ctrl('z')
     else:
         print('info: pitch 15 by op:', err)
@@ -641,6 +703,74 @@ try:
     check(len(ws) == 4 and all(abs(w['top'] - w['base'] - hr) < 0.5 for w in ws), f'the room drawn next has walls that tall: {[w["top"] - w["base"] for w in ws]}')
     ctrl('z')
     check(len(parts('wall')) == n0, 'one Ctrl+Z takes the room')
+    ed.stop()
+
+    # the house with its ladder hatch copied, mirrored and moved with the brush tool
+    shutil.copy2(f'{W}/maps/{tag}_a.vmf', DMAP)
+    ed = Ed(tag + 'c', {'WF_SCALE': '1.0'}, args=(DMAP,))
+    ed.wait_loaded()
+    time.sleep(2)
+    lad_check('opened')
+    ed.call(cmd='tool', name='select')
+    ed.key('Escape', frames=4)
+    cam([MID[0], MID[1] - 700, 300], [12, 90])
+    q = px((MID[0], A[1], 70))[0]
+    # Ctrl+click takes the whole house (a double click does too, but a busy machine can split its two clicks)
+    ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
+    sel = ed.call(cmd='brush', op='info')
+    house_solids = {s for p in info()['parts'] for s in p['solids']}
+    # the reply lists 64 ids at most: the count says the rest
+    check(sel['selected'] >= len(house_solids) and set(sel['ids']) <= house_solids,f'Ctrl+click takes the whole house: {sel["selected"]} blocks for {len(house_solids)}')
+    n_undo = len(ed.call(cmd='history')['undo'])
+    ctrl('d')
+    ed.settle(10)
+    check(len(ed.call(cmd='history')['undo']) == n_undo + 1, 'Ctrl+D is one undo step')
+    lad_check('copied', 2)
+    ed.shot('10_copied')
+    ctrl('z')
+    lad_check('copy undone')
+    ctrl('y')
+    lad_check('copy redone', 2)
+    ctrl('z')
+    lad_check('copy undone again')
+    # mirrored along X from the «Расставить» menu
+    ed.key('Escape', frames=4)
+    ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
+    ed.click('bar:arrange', frames=6)
+    ed.settle(6)
+    ed.click('arrange:sel.mirror_x', frames=12)
+    ed.settle(10)
+    check(ed.call(cmd='brush', op='info').get('released', 0) == 0, 'mirrored: nothing let go as plain blocks')
+    lad_check('mirrored')
+    ed.shot('10_mirrored')
+    ctrl('z')
+    lad_check('mirror undone')
+    ctrl('y')
+    lad_check('mirror redone')
+    # moved by the X arrow of the move tool
+    ed.key('Escape', frames=4)
+    ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
+    tips = (ed.ui().get('handles') or {}).get('tips') or []
+    if not tips:
+        ed.key('w', frames=8)
+        tips = (ed.ui().get('handles') or {}).get('tips') or []
+    check(bool(tips), f'the move arrows: {tips}')
+    if tips:
+        c0 = [p for p in parts('ceiling') if p['ladders']][0]
+        ed.inp({'move': tips[0]}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [tips[0][0] + 120, tips[0][1]], 'frames': 14}}, {'wait': 3}, {'release': 'left'}, frames=10)
+        ed.settle(10)
+        c1 = [p for p in parts('ceiling') if p['ladders']][0]
+        check(c1['poly'] != c0['poly'], f'the house moved: {c0["poly"][0]} -> {c1["poly"][0]}')
+        lad_check('moved')
+        ctrl('z')
+        lad_check('move undone')
+        ctrl('y')
+    check(save(), 'saved the mirrored, moved house')
+    ed.stop()
+    ed = Ed(tag + 'd', {'WF_SCALE': '1.0'}, args=(DMAP,))
+    ed.wait_loaded()
+    time.sleep(2)
+    lad_check('reopened')
 finally:
     if ed:
         ed.stop()
@@ -659,11 +789,21 @@ if os.path.exists(bsp):
     check(ents.count('"func_useableladder"') == 1 and ents.count('"info_ladder_dismount"') == 2, f'the ladder and its step-off points are in the BSP: {ents.count("func_useableladder")} {ents.count("info_ladder_dismount")}')
     check('rh_' not in ents, 'no editor keys in the BSP')
     print('info:', [l for l in r.stdout.splitlines() if 'brushes' in l.lower()][:6])
+if os.path.exists(DMAP):
+    import struct
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'h_vbsp.py'), DMAP], capture_output=True, text=True, errors='replace')
+    check(r.returncode == 0, 'vbsp++ on the mirrored, moved house: no leak, no warning')
+    bsp = f'{W}/vbsp/{tag}_d.bsp'
+    if os.path.exists(bsp):
+        b = open(bsp, 'rb').read()
+        ofs, ln = struct.unpack('<ii', b[8:16])
+        ents = b[ofs:ofs + ln].decode('latin1')
+        check(ents.count('"func_useableladder"') == 1 and ents.count('"info_ladder_dismount"') == 2, f'its ladder is in the BSP: {ents.count("func_useableladder")} {ents.count("info_ladder_dismount")}')
 print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
 if not FAILS:
-    for p in (MAP, f'{W}/maps/{tag}_0.vmf', f'{W}/maps/{tag}_a.vmf', f'{W}/maps/{tag}_c.vmf'):
+    for p in (MAP, f'{W}/maps/{tag}_0.vmf', f'{W}/maps/{tag}_a.vmf', f'{W}/maps/{tag}_c.vmf', DMAP):
         if os.path.exists(p):
             os.remove(p)
     for p in [x for x in os.listdir(f'{W}/vbsp') if x.startswith(tag + '_')] if os.path.isdir(f'{W}/vbsp') else []:

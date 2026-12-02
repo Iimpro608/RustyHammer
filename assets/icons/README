@@ -64,6 +64,7 @@ view_sky                    18  Небо карты
 view_legend                 18  Легенда значков
 view_settings               18  Настройки
 view_help                   18  Справка
+view_lessons                16  Обучение: уроки по шагам на учебных картах
 src_catalog                 18  Источник: каталог моделей
 src_map                     18  Источник: что стоит на карте
 view_tiles_large            14  Плитка крупная

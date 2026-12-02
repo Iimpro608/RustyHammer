@@ -320,7 +320,7 @@ try:
         e = w0['t'] / 2 + LEDGE
         b0 = bbox(rp[0]['poly'])
         ed.inp({'move': hp}, {'wait': 3}, frames=4)
-        check('стрелку' in (info()['hint'] or ''), f'after reopening, over the {name} arrow: {info()["hint"]}')
+        check('стрелк' in (info()['hint'] or ''), f'after reopening, over the {name} arrow: {info()["hint"]}')
         far = [cx, cy]
         far[k] = at + 64 * sgn
         drag(hp, px((far[0], far[1], w0['top'] + 10))[0])

@@ -26,6 +26,18 @@ COUCH = 'models/props_c17/furniturecouch001a.mdl'
 PLANK_Z = 96
 
 
+
+def into_view(ed, name):
+    """The card is longer than the panel: scrolled until `name` is in sight."""
+    r = ed.wait_rect(name)
+    for _ in range(30):
+        v = ed.rect('card:view')
+        if v is None or (v[1] - 1 <= r[1] and r[3] <= v[3] + 1):
+            break
+        ed.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 2}, {'wheel': -2 if r[3] > v[3] else 2}, frames=4)
+        r = ed.rect(name) or r
+    return r
+
 def prop(eid, cls, model, origin, angles):
     return (f'entity\n{{\n\t"id" "{eid}"\n\t"classname" "{cls}"\n\t"model" "{model}"\n\t"angles" "{angles}"\n\t"spawnflags" "0"\n'
             f'\t"origin" "{origin[0]} {origin[1]} {origin[2]}"\n}}\n')
@@ -204,7 +216,7 @@ try:
     choose(ed, [900])
     ed.call(cmd='ui', panel='props')
     ed.settle(6)
-    ed.wait_rect('card:scatter:n')
+    into_view(ed, 'card:scatter:n')
     ed.click('card:scatter:n', frames=3)
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, frames=2)
     ed.inp({'text': '30'}, frames=2)
@@ -236,7 +248,7 @@ try:
     choose(ed, [900])
     ed.call(cmd='ui', panel='props')
     ed.settle(6)
-    ed.wait_rect('card:scatter')
+    into_view(ed, 'card:scatter')
     t0 = time.time()
     ed.click('card:scatter', frames=2)
     last4, took4 = drop_done(ed, 120)

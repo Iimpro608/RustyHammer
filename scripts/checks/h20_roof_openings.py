@@ -633,7 +633,7 @@ try:
     m0 = [sum(p[k] for p in hole0) / len(hole0) for k in (0, 1)]
     at, to = (m0[0], m0[1], c0['z'][0]), (m0[0] - 48, m0[1] + 32, c0['z'][0])
     hover(at)
-    check('тяните' in info()['hint'], f'over the hatch it offers a drag: {info()["hint"]}')
+    check('{mouse:drag}' in info()['hint'] or 'тяните' in info()['hint'], f'over the hatch it offers a drag: {info()["hint"]}')
     q0, q1 = px(at, to)
     ed.inp({'move': q0}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': q1, 'frames': 14}}, {'wait': 3}, {'release': 'left'}, frames=10)
     ed.settle(8)

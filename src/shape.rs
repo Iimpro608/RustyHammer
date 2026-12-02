@@ -1427,8 +1427,15 @@ fn selected(world: &mut World) {
     let (Some(ed), Some(bs), Some(sel)) = (world.get_resource::<Editor>(), world.get_resource::<BrushSel>(), world.get_resource::<editor::Selection>()) else { return };
     let first = bs.ids.iter().next().copied().or_else(|| sel.ids.iter().next().copied());
     let key = first.map(|f| (f, ed.revision));
-    if world.resource::<ShapeDraw>().sel_key == key && key.is_some() {
-        return;
+    {
+        let d = world.resource::<ShapeDraw>();
+        if d.sel_key == key && key.is_some() {
+            return;
+        }
+        // the same thing still selected and it is not a by-points body: an edit (a sculpt dab) cannot make it one
+        if d.sel.is_none() && d.sel_key.map(|k| k.0) == first {
+            return;
+        }
     }
     if world.resource::<ShapeDraw>().edit.drag.is_some() {
         return;

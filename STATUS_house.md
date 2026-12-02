@@ -1,56 +1,41 @@
 # Строить (branch `house`): status
 
-## HANDOVER 2026-12-02 — roof openings, ladder hatch, dormer, Alt wall height (UNFINISHED)
+## HANDOVER 2026-12-02 — roof openings, ladder hatch, dormer, Alt wall height, turned plinth
 
-Work stopped on request. Everything is in the last commit on `house` ("unfinished: ..."), on top of
-54bf70a (merge of `batch`).
+Commits on `house` after 1934289: 72c2f50 (Alt height, Esc, keys panel), 456a54a (h20 + fixes),
+14b2725 (turned-room plinth, shared plinth on brush delete, h21), faa0372 (roof hatch icon), this STATUS.
 
-Done (code + unit tests, `cargo test --release --bin rusty-hammer -- build::` passed 63/63 on the tree
-before the Alt-height edits; that tree compiled clean):
-- `src/build/roofhole.rs` (new): `RoofHole {kind window|hatch|dormer, fx, fy, w, l}`, place kept as fractions
-  of the roof outline's box (`at_fraction`/`fraction_at`), `place()` keeps it inside its slope (`fit`),
-  `halve()`, `split()` (used only for the dormer's front window), `pane()`, `dormer()` (two slopes of the
-  same pitch clipped at the valleys, two cheeks, front with a glass pane). Presets `DORMERS`, min pitch 20°.
-- `roof.rs`: `Roof.holes`, recipe ` ho=kind,fx,fy,w,l|...`. `cut()` carries every side of every opening as a
-  straight cut across ALL slopes (so corners on ridge/hip/valley exist on both sides — no t-junctions),
-  drops the pieces inside openings (panes per piece for windows), labels the hole sides as reveal.
-  Caps of every piece are the whole slope's caps, then `geom::stagger` (now `pub`). `layout()`, `top_hit()`.
-  Tests: openings_in_slopes_leave_the_slope_whole_round_them, slope_pieces_meet_corner_to_corner_and_keep_one_texture
-  (gable+hip, across slopes), slopes_still_meet_at_the_ridge_with_holes, an_opening_follows_the_roof (pitch,
-  resize, shape change, moved in at the edge, too big → skipped), a_dormer_stands_on_the_slope_and_runs_into_it.
-- follow.rs: mirror/move carry holes (world centres re-fractioned) and hatch ladders (edge renumbered).
-  Grown roof (mod.rs "roof" op) keeps hole world positions.
-- Ops: `roof_hole {ent, at, kind, w, h}`, `move_roof_hole {ent, idx, at}`, `remove_roof_hole {ent, idx}`;
-  `ladder_hatch {ent(ceiling), at, w, h, [z0]}` (refused under a shut attic or when the hole is too small);
-  `remove_hole` drops/reindexes ladders. `info` roof json lists holes with `placed`.
-- `src/build/hatch.rs` (new): ladder brushes (rails + rungs, slab rim material) inside the hole against edge
-  `edge`, `func_useableladder` + two `info_ladder_dismount` tagged `rh_hatch`, kept in step by
-  `hatch_changes()` in `commit` (like leaves). Slab recipe ` l=hole,edge,z0|...`. Unit tests in hatch.rs.
-- UI: «Проём» card rows «В крыше» (Окно в крыше / Люк / Слуховое окно + dormer presets) and «В потолке»
-  (Люк с лестницей); `op_kind` 4..6 roof kinds (`OP_ROOF`), 7 ladder (`OP_LADDER`). `roof_hole_frame`
-  (click on slope, drag to move, Delete), `ladder_hatch_frame` (ceiling from below or floor under it).
-- Icons: ids act_roof_window, act_roof_hatch, act_dormer, act_ladder_hatch in icons.rs + README. Codex drew
-  3 variants each (prompt qa_cmp/prompts/HOUSE_ICONS_ROOF.txt); variant **a** is in assets/icons as a
-  placeholder. Variants and three full icon sets for comparison (`WF_ICONS=<set dir>`) are in
-  `C:/Users/user/AppData/Local/Temp/claude/7e752c86baaa9fb9/1339560a-df86-4801-857f-dec9546b114d/scratchpad/icon_variants/set_{a,b,c}`.
-  NOT yet compared in the editor.
+Done:
+- Alt in «Строить» (Стена / Комната): height line from the foot, readout in metres, Ctrl — no grid step,
+  release keeps it, Esc gives the height back (Alt ignored until let go), one undo step; keys panel
+  states «Стена», «Комната», «Высота стен».
+- Roof openings (window, hatch, dormer presets) and ladder hatch: drag to move (`move_hole` for the ceiling
+  hatch, ladder goes with it), Delete fills in without the «Удалить: сначала выберите вещь» toast
+  (`UiState.build_delete` → `kept_keys`). Openings keep their world place when a Room arrow moves a wall
+  under the roof (room.rs). Dormer cheeks end square at the hole's back corners.
+- `plinth::refit` works in a turned room's own axes (kept corners keep their saved points). A brush-tool
+  delete of a room hands a shared plinth to the room still standing on it (follow.rs via `kept_alone`).
+- Icons compared in the editor at 1.0 (`WF_ICONS=set_x`): act_roof_hatch → variant b (raised lid shows
+  at chip size); act_roof_window, act_dormer, act_ladder_hatch stay a. At ~12 px the three slope icons
+  are close to each other; the label carries the meaning.
 
-In progress where I stopped — task 4, Alt sets wall height in «Строить» (NOT COMPILED YET):
-- `ui/lift.rs`: `unit_at`, `height_for` made pub(crate); new `lift::mark()` draws the height line.
-- `build/mod.rs`: `AltHold`, `alt_height()` (called in `viewport` right after `snap`; pins snap/hit while Alt
-  is down, sets `BuildUi.height` and the drawn chain's top), `alt_words()`, `GhostLines.lift` drawn in
-  `draw_lines`. Hints in `wall_frame` and the room hint mention Alt.
-- Still to do: call `alt_words(&mut u)` at the end of the hint block in `area_frame` (room); add Alt rows to
-  `ui/keypanel.rs` for Tool::Build with kind Wall/Room (like BLOCK / BLOCK_DRAG); compile and fix.
+Proven how:
+- Unit tests 394 passed / 0 failed (2 ignored).
+- `scripts/checks/h20_roof_openings.py` 83 ok / 0 fail: real input at 1.0, openings in their slope and
+  through, no new slope t-junctions, dormer on the slope, ladder floor→hatch + func_useableladder + 2
+  dismounts, pitch change / wall move follow, drag, Delete, undo, save → reopen, byte-stable re-save,
+  vbsp++ rc 0, entities in the BSP, Alt height for wall and room.
+- `scripts/checks/h21_plinth_turned.py` 14 ok / 0 fail (turned room arrow, shared plinth, reopen, vbsp).
+- Reruns: h15 69/0, h16 39/0, h17 51/0, h18 17/0, h19_attic 26/0, mirror_parts 49/0, carry_house 56/0,
+  h4_roof 20/0, h3_open 16/1 (`3e_arch_low`, failed before this work too).
 
-Not started: task 5 (plinth gaps: turned room plinth with Room arrows; brush-tool delete of a room whose
-group carries a shared plinth); real-input check `scripts/checks/h20_roof_open.py` (house, attic «чердак»,
-roof window, hatch, dormer, ladder hatch by clicks, pitch change follows, save/reopen, vbsp compile, frames);
-icon comparison in the editor; Codex review; rerun h15–h18.
+Known, not fixed: 8 dormer–slope t-junction points (vbsp patches them); faint shading seam on a slope
+underside joint; ladder editor markers show through the roof. A brush-tool delete of one room also takes a
+wall shared with its neighbour (the neighbour is left open on that side).
 
-Checks: unit tests only (above). No editor was run, no real-input check, no compile through vbsp. No
-processes of mine are running. Build helper: scratchpad/house_build.ps1 (target dir
-`C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/housetarget`).
+Not run: Codex review of this branch's diff; UI scale 1.5 (not checked by decision).
+
+Next step: hand 72c2f50..HEAD to the merger; Codex review of roofhole.rs, hatch.rs, follow.rs plinth regroup.
 
 ## How built parts are stored
 

@@ -186,7 +186,7 @@ pub struct BuildUi {
     /// Walls of an older version found when the map was opened: what the offer to rebuild them says.
     pub heal_offer: Option<String>,
     /// The map the older walls were last looked for in, so the offer comes once per opening.
-    pub heal_seen: Option<std::path::PathBuf>,
+    pub heal_seen: Option<u64>,
     /// «Выровнять все» was pressed on the offer.
     pub heal_now: bool,
     /// «Не сейчас»: the offer stays in «Проблемы» only.
@@ -698,15 +698,16 @@ fn look_for_old_walls(world: &mut World) {
         }
         return;
     }
-    let path = world.resource::<Editor>().doc.path.clone();
-    if world.resource::<BuildUi>().heal_seen.as_ref() == Some(&path) {
+    // per load of the document, not per path: the same file reopened after a change is looked at again
+    let opened = world.resource::<Editor>().doc.opened;
+    if world.resource::<BuildUi>().heal_seen == Some(opened) {
         return;
     }
     refresh(world);
     let (old, hand) = heal::stale(world);
     let mut u = world.resource_mut::<BuildUi>();
     u.heal_offer = heal::offer_text(old.len(), hand.len());
-    u.heal_seen = Some(path);
+    u.heal_seen = Some(opened);
     u.heal_later = false;
 }
 

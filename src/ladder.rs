@@ -230,6 +230,10 @@ fn near(a: V3, b: V3) -> bool {
 /// A copied ladder (duplicate, paste, a row) is a ladder of its own: its points go where its origin went, it
 /// gets names of its own, and so do its step-off points — copied with it, or copied from the original.
 fn copies(doc: &mut Doc, states: &mut Vec<(u64, Option<Ent>)>) {
+    // every edit passes here, a sculpt dab too: the map's names are gathered only when a ladder is new
+    if !states.iter().any(|(id, after)| after.as_ref().is_some_and(|a| a.class().eq_ignore_ascii_case(CLASS)) && doc.get(*id).is_none()) {
+        return;
+    }
     let mut names = crate::mech::Names::of(doc);
     let mut extra: Vec<(u64, Option<Ent>)> = Vec::new();
     let mut taken: HashSet<usize> = HashSet::new();

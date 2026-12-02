@@ -210,6 +210,14 @@ impl Names {
         (1..).map(|n| format!("{word} {n}")).find(|c| !self.shown.contains(c)).unwrap()
     }
 
+    /// Names for a thing that has none: «Дверь 3» and its map name, both taken from then on.
+    pub fn fresh(&mut self, word: &str) -> (String, String) {
+        let plain = self.next_plain(word);
+        self.shown.insert(plain.clone());
+        let t = self.unique(&translit(&plain));
+        (plain, t)
+    }
+
     /// A copy of a named thing gets names of its own: «Кнопка у входа 2» and its map name.
     pub fn fresh_copy(&mut self, h: &mut Head) {
         if h.get("targetname").is_none_or(|n| n.is_empty()) {
@@ -1436,7 +1444,14 @@ pub fn turn(p: [f64; 3], hinge: [f64; 3], axis: usize, deg: f64) -> [f64; 3] {
 /// What is drawn for the selected thing, worked out when the map or the selection changes.
 #[derive(Resource, Default)]
 pub struct Lines {
-    key: Option<(u64, u64, Option<u64>, Option<std::time::Instant>)>,
+    key: Option<(u64, Option<u64>, Option<std::time::Instant>)>,
+    /// Names and links, kept while only places change: a thing dragged with its links shown.
+    ix: Option<Index>,
+    /// The brushes' revision this was worked out on, and whether one more pass is owed once their boxes
+    /// catch up: they are rebuilt a frame after the document changes. Not part of the key: a sculpt dab
+    /// bumps it every frame.
+    brev: u64,
+    settle: bool,
     /// Source → target of each link of the selected thing, and of those aimed at it.
     links: Vec<(Vec3, Vec3)>,
     /// Hinge of a swinging door: its two ends.
@@ -1626,16 +1641,24 @@ fn prepare(world: &mut World) {
         world.resource_mut::<Preview>().0 = None;
     }
     let pv = world.resource::<Preview>().0.map(|p| p.1);
-    // the brushes' boxes come a frame after the document changes
+    let key = Some((world.resource::<Editor>().doc.heads_rev(), sel, pv));
     let brev = world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.rev);
-    let key = Some((world.resource::<Editor>().revision, brev, sel, pv));
-    if world.resource::<Lines>().key == key {
+    let (same, owed) = {
+        let l = world.resource::<Lines>();
+        (l.key == key, l.settle && l.brev != brev)
+    };
+    if same && !owed {
         return;
     }
-    let mut l = Lines { key, ..Default::default() };
+    let mut kept = world.resource_mut::<Lines>().ix.take();
+    let mut l = Lines { key, brev, settle: !same, ..Default::default() };
     if let Some(id) = sel {
         l.from = middle(world, id).map(bevy);
-        let ix = index(&world.resource::<Editor>().doc, 0);
+        let links_rev = world.resource::<Editor>().doc.links_rev();
+        if kept.as_ref().is_none_or(|ix| ix.rev != links_rev) {
+            kept = Some(index(&world.resource::<Editor>().doc, links_rev));
+        }
+        let ix = kept.as_ref().unwrap();
         let mut pairs: Vec<(u64, u64)> = ix.links(id).iter().flat_map(|k| k.targets.iter().map(move |t| (id, *t))).collect();
         pairs.extend(ix.incoming(id).into_iter().map(|(f, _)| (f, id)));
         for (a, b) in pairs {
@@ -1726,6 +1749,7 @@ fn prepare(world: &mut World) {
             }
         }
     }
+    l.ix = kept;
     world.insert_resource(l);
 }
 

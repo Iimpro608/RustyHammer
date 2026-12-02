@@ -109,7 +109,8 @@ pub fn scan(text: &str) -> Vec<Item> {
     push("hidden", "Скрытое в Hammer: не показывается".into(), hidden);
     push("group", "Группы Hammer (Ctrl+G): выбираются по одному".into(), groups);
     push("no_id", "Сущности без номера или с повторным: только как текст".into(), no_id);
-    push("cordon", "Рамки обрезки (кордоны): не показываются".into(), cordons);
+    // cordons are shown and edited («Собрать только часть карты»)
+    let _ = cordons;
     for (name, n) in &top {
         push(&format!("block:{name}"), format!("Раздел файла «{name}»"), *n);
     }
@@ -296,7 +297,7 @@ fn build_shapes(doc: &crate::doc::Doc, cache: &mut std::collections::HashMap<std
                 let anchor = bevy(o.to_array());
                 cross(anchor, 4.0, &mut lines);
                 let m = e.get("material").unwrap_or("?");
-                out.push(Shape { id, kind: Kind::Overlay, lines, anchor, label: format!("Наложение: {}", short(m)), missing: false });
+                out.push(Shape { id, kind: Kind::Overlay, lines, anchor, label: format!("Наклейка: {}", short(m)), missing: false });
             }
             "infodecal" => {
                 let Some(o) = e.vec3("origin") else { continue };
@@ -430,7 +431,7 @@ mod tests {
     fn finds_what_is_not_shown() {
         let t = "versioninfo\n{\n}\nworld\n{\n\t\"id\" \"1\"\n\tgroup\n\t{\n\t\t\"id\" \"9\"\n\t}\n\thidden\n\t{\n\t\tsolid\n\t\t{\n\t\t}\n\t}\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"func_instance\"\n}\nentity\n{\n\t\"id\" \"3\"\n\t\"classname\" \"ttt_random_weapon\"\n}\nentity\n{\n\t\"id\" \"3\"\n\t\"classname\" \"light\"\n}\nentity\n{\n\t\"id\" \"4\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"m.mdl\"\n}\ncordons\n{\n\t\"active\" \"0\"\n\tcordon\n\t{\n\t\t\"name\" \"c\"\n\t}\n}\ncameras\n{\n}\nfoo_plus\n{\n}\n";
         let keys: Vec<(String, usize)> = scan(t).into_iter().map(|i| (i.key, i.count)).collect();
-        assert_eq!(keys, vec![("instance".into(), 1), ("hidden".into(), 1), ("group".into(), 1), ("no_id".into(), 1), ("cordon".into(), 1), ("block:foo_plus".into(), 1)]);
+        assert_eq!(keys, vec![("instance".into(), 1), ("hidden".into(), 1), ("group".into(), 1), ("no_id".into(), 1), ("block:foo_plus".into(), 1)]);
     }
 
     #[test]

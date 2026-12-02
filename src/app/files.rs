@@ -143,8 +143,10 @@ pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value,
         ed.doc.disk = doc::stamp(target);
         ed.doc.path = target.to_path_buf();
         let _s = bevy::log::info_span!("save_rebase").entered();
+        let before = ed.doc.epoch;
         ed.doc.rebase(text)?;
         ed.saved_revision = ed.revision;
+        crate::ready::saved(before, ed.doc.epoch, ed.revision);
     }
     Ok(json!({
         "file": target.display().to_string(), "bytes": bytes, "changed_entities": changed, "changed_brushes": changed_brushes,

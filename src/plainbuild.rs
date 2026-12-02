@@ -180,6 +180,8 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     if own.is_dir() {
         search.push(own);
     }
+    // then the library's enabled packs, in the order the editor reads them
+    search.extend(crate::content::library::mounted().into_iter().map(|(_, _, dir)| dir));
     // the compilers see what the editor shows: the launch mount.cfg stands in for the project's, or adds its folders
     let content = crate::app::project::content(l);
     let cli_mount = crate::app::project::cli().0.clone();
@@ -253,6 +255,114 @@ pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String
     let st = Arc::new(Mutex::new(JobState::default()));
     let log = vmf.parent().map(|d| d.join("vbsp.log")).unwrap_or_else(|| PathBuf::from("vbsp.log"));
     run(&st, "vbsp", &setup.tools[0], &args(setup, 0, "draft", &base, false), &log, false)
+}
+
+/// What vbsp alone said about a copy of the map: whether it is sealed.
+#[derive(Clone, Debug)]
+pub struct HoleTest {
+    pub leak: bool,
+    pub portal: bool,
+    /// The areaportal brush that touches only one area, by its id in the file.
+    pub portal_brush: Option<u64>,
+    /// Areaportal brushes that touch only one area: they hide nothing.
+    pub lonely_portals: Vec<u64>,
+    /// The thing the trail starts at: plain name and class.
+    pub thing: Option<(String, String)>,
+    pub trail: Option<crate::leak::Trail>,
+    /// vbsp failed for another reason: its first fatal line in words.
+    pub error: Option<String>,
+    pub secs: f64,
+}
+
+pub type HoleSlot = Arc<Mutex<Option<Result<HoleTest, String>>>>;
+
+static HOLE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stops a running hole test: its vbsp is killed and the test ends with «остановлено».
+pub fn stop_hole_test() {
+    HOLE_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// vbsp of a hole test that runs longer than this is stuck.
+const HOLE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// vbsp on a copy of the open map, in its own work folder that is removed after, for «Проверить карту».
+/// Neither the output folder nor the last build is touched.
+pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
+    let Some((_, s)) = current(world) else { return Err("карта не открыта".into()) };
+    let setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
+    let source = world.resource::<Editor>().doc.path.clone();
+    let text = world.resource::<Editor>().doc.render();
+    let sky_room = crate::sky3d::room_box(world);
+    let work = new_work(&setup.out)?;
+    let slot: HoleSlot = Arc::new(Mutex::new(None));
+    let out = slot.clone();
+    HOLE_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("hole-test".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let r = (|| -> Result<HoleTest, String> {
+                let (text, _) = seal_under(&source, text)?;
+                let base = work.join(&setup.name);
+                std::fs::write(base.with_extension("vmf"), &text).map_err(|e| format!("{}: {e}", base.display()))?;
+                let log = work.join("vbsp.log");
+                let file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+                let mut c = Command::new(&setup.tools[0]);
+                c.args(args(&setup, 0, "draft", &base, false)).stdin(Stdio::null()).stdout(file).stderr(Stdio::null());
+                if let Some(d) = setup.tools[0].parent() {
+                    c.current_dir(d);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(NO_WINDOW | BELOW_NORMAL);
+                }
+                let mut child = c.spawn().map_err(|e| format!("{}: {e}", setup.tools[0].display()))?;
+                let code = loop {
+                    if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                        break s.code().unwrap_or(-1);
+                    }
+                    let stop = HOLE_STOP.load(std::sync::atomic::Ordering::SeqCst);
+                    if stop || t0.elapsed() > HOLE_WAIT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(if stop { "проверка остановлена".into() } else { "сборка копии не закончилась за 5 минут".into() });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                };
+                let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+                let lines: Vec<String> = said.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                let leak = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+                let e = explain("vbsp", &lines, &base, &setup.tie_key);
+                let portal = e["portal"].as_bool().unwrap_or(false);
+                let trail = if leak {
+                    let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
+                    lin.and_then(|l| {
+                        crate::leak::trail_vmf(&l, &text, sky_room).map(|(pts, hole, bounds)| crate::leak::Trail { pts, hole, map: source.clone(), portal, shown: false, bounds })
+                    })
+                } else {
+                    None
+                };
+                let error = (!leak && (code != 0 || !base.with_extension("bsp").is_file())).then(|| e["ru"].as_str().unwrap_or("").to_string());
+                Ok(HoleTest {
+                    leak,
+                    portal,
+                    portal_brush: e["brush"].as_u64(),
+                    lonely_portals: lines.iter().filter(|l| l.contains("doesn't touch two areas")).filter_map(|l| l.split("Brush ").nth(1)?.split(':').next()?.trim().parse().ok()).collect(),
+                    thing: e["thing"].as_str().map(|t| (t.to_string(), e["thing_class"].as_str().unwrap_or("").to_string())),
+                    trail,
+                    error,
+                    secs: t0.elapsed().as_secs_f64(),
+                })
+            })();
+            if work.join(MARK).is_file() && work.parent().is_some_and(|p| p.ends_with(WORK)) {
+                let _ = std::fs::remove_dir_all(&work);
+            }
+            *out.lock().unwrap() = Some(r);
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(slot)
 }
 
 fn fatal(line: &str) -> bool {
@@ -359,26 +469,48 @@ fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log:
     Ok((code, lines))
 }
 
-fn explain(stage: &str, lines: &[String], base: &Path, tie: &str) -> Value {
+/// A thing standing in the void beyond every wall: vbsp calls it a leak too, but there is no hole to close.
+pub fn outside_words(thing: Option<&str>) -> String {
+    let what = thing.map(|t| format!("Вещь «{t}»")).unwrap_or_else(|| "Одна из вещей".into());
+    format!("{what} стоит снаружи карты, в пустоте за стенами. Пока она там, карта собирается без расчёта видимости и в игре будет тормозить. Нажмите «Показать, где»: вид встанет у этой вещи. Перенесите её внутрь карты или удалите и соберите снова.")
+}
+
+/// The thing vbsp names in «Entity info_player_start (0.00 0.00 8.00) leaked!»: its plain name and class.
+fn leaked_thing(line: &str) -> Option<(String, String)> {
+    let rest = line.trim().strip_prefix("Entity ")?;
+    if !line.to_ascii_lowercase().contains("leaked") {
+        return None;
+    }
+    let class = rest.split_whitespace().next()?.to_string();
+    Some((crate::names::class_ru(&class), class))
+}
+
+fn explain(stage: &str, lines: &[String], _base: &Path, tie: &str) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
         // an areaportal leak is not a hole to the void: the portal does not close its doorway, the map is sealed
         let portal = lines.iter().any(|l| l.to_ascii_lowercase().contains("areaportal leak"));
         let brush = lines.iter().find_map(|l| l.split("Brush ").nth(1).and_then(|r| r.split(':').next()).filter(|_| l.contains("areaportal")).map(str::to_string));
+        let thing = lines.iter().find_map(|l| leaked_thing(l));
         e["ru"] = json!(if portal {
             format!(
-                "Заслонка видимости (func_areaportal{}) не закрывает свой проём целиком: в обход неё есть щель между двумя частями карты. Дорожка утечки ведёт к щели — закройте её блоком или растяните заслонку на весь проём.",
-                brush.map(|b| format!(", блок №{b}")).unwrap_or_default()
+                "Заслонка видимости (func_areaportal{}) не закрывает свой проём целиком: в обход неё есть щель между двумя частями карты. Нажмите «Показать, где» — линия приведёт к щели. Закройте её блоком или растяните заслонку на весь проём.",
+                brush.as_ref().map(|b| format!(", блок №{}", b.trim())).unwrap_or_default()
             )
         } else {
-            "Карта не замкнута: из неё есть дыра наружу, в пустоту. Дорожка утечки ведёт к дыре — закройте её блоком или небом.".into()
+            format!(
+                "В карте дыра наружу, в пустоту{}. Пока она есть, карта собирается без расчёта видимости и в игре будет тормозить. Нажмите «Показать, где»: яркая линия пройдёт от вещи до дыры, вид встанет у дыры. Закройте дыру блоком или небом и соберите снова.",
+                thing.as_ref().map(|t| format!(": к ней есть путь от вещи «{}»", t.0)).unwrap_or_default()
+            )
         });
-        if let Ok(t) = std::fs::read_to_string(base.with_extension("lin")) {
-            let pts: Vec<Vec<f64>> = t.lines().map(|l| l.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect::<Vec<f64>>()).filter(|p| p.len() == 3).collect();
-            if let Some(h) = pts.get(1).or(pts.first()) {
-                e["hole"] = json!(h);
-            }
+        e["portal"] = json!(portal);
+        if let Some(b) = brush.as_deref().and_then(|b| b.trim().parse::<u64>().ok()) {
+            e["brush"] = json!(b);
+        }
+        if let Some((what, class)) = thing {
+            e["thing"] = json!(what);
+            e["thing_class"] = json!(class);
         }
     } else if first.contains("Skybox vtf files") {
         // the game's own vbsp refuses several stock GMod skies; vbsp++ builds them
@@ -797,11 +929,12 @@ fn close_work(work: &Path, out: &Path, name: &str) {
 }
 
 /// `to` replaced by `from` only once the new file is whole: a copy beside it, then a rename over it.
-fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let part = to.with_extension("bsp.rh_part");
+    let ext = to.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let part = to.with_extension(format!("{ext}.rh_part"));
     let r = std::fs::copy(from, &part).and_then(|n| if n == std::fs::metadata(from)?.len() { Ok(()) } else { Err(std::io::Error::other("копия неполная")) });
     match r.and_then(|_| std::fs::rename(&part, to)) {
         Ok(()) => Ok(()),
@@ -825,6 +958,10 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
 
 fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    // the game holds the built map while it takes reflections; a new build would race it for the same file
+    if crate::cubemaps::busy() {
+        return Err("Игра сейчас снимает отражения в этой карте. Дождитесь, пока она закроется, и соберите снова.".into());
+    }
     if mode == "area" && area.is_none() {
         return Err("для «Области» нужен кусок карты".into());
     }
@@ -850,6 +987,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     }
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
     let text = world.resource::<Editor>().doc.render();
+    let sky_room = crate::sky3d::room_box(world);
     let cut = area.map(|(b, spawn)| json!({"box": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
     let prepared = unpack_addon_models(world, &work.join(".rh_addon_models"));
@@ -876,6 +1014,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     if install {
         stages.push("install".into());
     }
+    // the trail of the last build is about the map as it was then
+    crate::leak::set(None);
     let state = Arc::new(Mutex::new(JobState::default()));
     {
         let mut s = state.lock().unwrap();
@@ -896,7 +1036,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
         .spawn(move || {
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
-                Ok(true) => build(&st, &setup, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
+                Ok(true) => build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
                     1
@@ -951,7 +1091,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
         if st.lock().unwrap().cancelled {
@@ -980,7 +1120,20 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
                 // A leak still writes a map, without visibility.
                 let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                 if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
-                    s.error = Some(explain(stage, &lines, base, &setup.tie_key));
+                    let mut e = explain(stage, &lines, base, &setup.tie_key);
+                    if bad {
+                        let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
+                        let vmf = std::fs::read_to_string(base.with_extension("vmf")).ok();
+                        if let Some(t) = crate::leak::after_build(source, lin.as_deref(), vmf.as_deref(), sky_room, e["portal"].as_bool().unwrap_or(false)) {
+                            e["hole"] = json!(t.pts[t.hole]);
+                            e["trail"] = json!(t.pts.len());
+                            if t.thing_outside() {
+                                e["outside"] = json!(true);
+                                e["ru"] = json!(outside_words(e["thing"].as_str()));
+                            }
+                        }
+                    }
+                    s.error = Some(e);
                     return if code == 0 { 1 } else { code };
                 }
                 // what the compiler threw away and went on: said in words, a few of each
@@ -1052,8 +1205,11 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
     }
     // vbsp.log of the output folder is the last run of any map built there; this one stays with the map
     let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
+    let lost = crate::opt::lost_of(&published);
+    st.lock().unwrap().lost = lost;
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
+    let mut nav_said = Value::Null;
     if let Some(t) = target {
         {
             let mut s = st.lock().unwrap();
@@ -1079,13 +1235,36 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, work: &Path, base: &Path, m: 
             s.error = Some(json!({"stage": "install", "ru": format!("Карта собрана и лежит в папке сборки, но в игру не легла. {why}"), "line": ""}));
             return 1;
         }
+        drop(s);
+        let nav = nav_to_game(&published, t);
+        let mut s = st.lock().unwrap();
         s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
         installed = Some(t.display().to_string());
+        nav_said = nav;
     }
     let mut s = st.lock().unwrap();
     save_times(&setup.out, m, &s.done);
-    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
+    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "nav": nav_said, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
     0
+}
+
+/// The .nav beside the build goes into the game with the map when it was made for this very map file; a .nav of an
+/// earlier build is left where it is and said. The game takes a .nav of another build without a word, so an old
+/// one already in the game is said too.
+fn nav_to_game(published: &Path, target: &Path) -> Value {
+    let nav = published.with_extension("nav");
+    let to = target.with_extension("nav");
+    let stale = to.is_file() && !crate::opt::nav::nav_fits(&to, target);
+    if !nav.is_file() {
+        return if stale { json!({"stale": true}) } else { Value::Null };
+    }
+    if !crate::opt::nav::nav_fits(&nav, published) {
+        return json!({"old": true, "stale": stale});
+    }
+    match replace_with_copy(&nav, &to) {
+        Ok(()) => json!({"put": to.display().to_string()}),
+        Err(e) => json!({"failed": format!("{}: {e}", to.display()), "stale": stale}),
+    }
 }
 
 /// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's

@@ -179,6 +179,17 @@ pub struct Shape {
     pub z_from: f32,
 }
 
+/// The drag of blocks going on, for the others in shared editing: offset, pivot, turn axis and angle (Bevy
+/// space). Blocks and what they carry are only shown moved until let go; point things move in the map as
+/// they are dragged, so the others see those anyway.
+pub fn moving(world: &World) -> Option<crate::collab::proto::Moving> {
+    let d = world.get_resource::<UiState>()?.hd.drag.as_ref()?;
+    if !matches!(d.target, Target::Brushes) {
+        return None;
+    }
+    Some(crate::collab::proto::Moving { t: d.t.to_array(), pivot: d.pivot.to_array(), axis: d.axis.to_array(), angle: d.yaw })
+}
+
 pub struct Drag {
     pub part: Part,
     pivot: Vec3,
@@ -1027,6 +1038,14 @@ fn apply(world: &mut World, d: &Drag, yaw: f32) {
             }
         }
     }
+}
+
+/// Drops a drag in progress without applying it: what it carried goes back.
+pub(super) fn cancel(world: &mut World) {
+    if world.resource::<UiState>().hd.drag.is_some() {
+        end(world, false);
+    }
+    world.resource_mut::<UiState>().hd.press = None;
 }
 
 fn end(world: &mut World, commit: bool) {

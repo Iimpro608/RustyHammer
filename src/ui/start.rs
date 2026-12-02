@@ -552,7 +552,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     // the line about a missing game takes its room from the emblem, so the buttons stay where they were
     let es = ((lw * 0.42).clamp(128.0, 236.0) - line).max(64.0);
     // on a short window the emblem gives way so the buttons end above the version line in the corner
-    let buttons = if wf { 4.0 } else { 3.0 };
+    let buttons = if wf { 5.0 } else { 4.0 };
     let below = 14.0 + 56.0 * 1.25 + 46.0 + buttons * (62.0 + 12.0) + 4.0;
     let es = es.min(full.bottom() - m * 0.55 - 8.0 - 24.0 - inner.top() - below).max(48.0);
     let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
@@ -579,8 +579,13 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     y += bh + 12.0;
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    if action_button(ui, set, r, Icon::Help, "Обучение", "Построить дом, замок или поляну по шагам", "", false, "start:lessons").clicked() && !busy {
+    if action_button(ui, set, r, Icon::Lessons, "Обучение", "Короткие уроки: вид, вещи, стены, блоки, земля, свет", "", false, "start:lessons").clicked() && !busy {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
+    }
+    y += bh + 12.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
+    if action_button(ui, set, r, Icon::EntSpawn, "Править вместе…", "Подключиться к карте друга по адресу и коду", "", false, "start:together").clicked() && !busy {
+        crate::collab::room::open_join(ui.ctx());
     }
     y += bh + 12.0;
     if wf {
@@ -933,7 +938,6 @@ pub fn system(
         screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
-        let zoom = ctx.zoom_factor();
         actions.ui_report = serde_json::json!({
             "screen": "start",
             "recent": s.recent.len(),
@@ -942,7 +946,7 @@ pub fn system(
             "about": s.about,
             "asking": s.confirm.is_some(),
             "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
-            "rects": rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
+            "rects": theme::marks_json(&rects),
         });
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
@@ -957,8 +961,10 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
     let m = ui.menu_button("Файл", |ui| {
         ui.set_min_width(280.0);
         let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
-            let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(cmds::keys_text(c, settings)));
+            let key = super::keycap::menu(c);
+            let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(&key));
             theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
+            super::keycap::note_menu(ui.ctx(), format!("file:{}", cmds::def(c).id), &key);
             r.clicked()
         };
         let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));
@@ -1030,6 +1036,26 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             }
         }
         if s.mode == Some(MapMode::Plain) {
+            let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
+            theme::mark(ui.ctx(), "file:ready", r.rect);
+            if r.clicked() {
+                actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                ui.close();
+            }
+            let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
+            theme::mark(ui.ctx(), "file:sendpack", r.rect);
+            if r.clicked() {
+                actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
+                ui.close();
+            }
+            let r = ui
+                .add_enabled(ready && !s.dialog_open(), egui::Button::new("Отдать карту товарищу…"))
+                .on_hover_text("Один файл: карта и все наборы, из которых она берёт модели и текстуры. Товарищ перетащит его в окно своего редактора — и карта откроется со всеми вещами");
+            theme::mark(ui.ctx(), "file:share", r.rect);
+            if r.clicked() {
+                actions.push(Action::Assets(crate::content::AssetsReq::ShareMap { path: None, whole_mine: false }));
+                ui.close();
+            }
             let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
             theme::mark(ui.ctx(), "file:buildset", r.rect);
             if r.clicked() {

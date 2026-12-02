@@ -201,3 +201,157 @@ Dark night maps and fog (not done): «Как в игре» should apply the map'
 
 Proof (build from fbb6310, `WS_EXE=… newmap_workshop.py`, sandbox sbnew, 1.0 and 1.5): rp_downtown_v2, dm1_suburbs, gm_fork, ttt_rooftops_2016_v1 open with «Текст сущностей» yellow-free (215–831 КБ, level ok) and the status «без изменений»; prop click+carry on all four, block click+carry on all four (dm1 after the candidate spread), sculpt one undo step with the cursor note on a press off the ground (downtown, gm_fork at 1.5 seen in the shots); drafts of dm1, gm_fork, rooftops build with yellow notes for physics models set as static. rp_southside `--plain`: «В одном месте карты слишком много блоков…» in the build window. `fallprobe` (scratch): rooftops handrail carried off the roof lands 2368 units below with the status line saying so, 1.0 and 1.5.
 Known, not fixed: downtown and k9 leak as decompiled (not ours); dm1's draft after the check moves a roof piece hits an areaportal leak (the check's own move); the rooftops' only displacement lies under the map and is not reached by the walk; gm_fork's sky-room stroke changes 14 tiny patches, over the walk's «a few» threshold.
+
+## Getting the map into the game (2026-12-01)
+
+Task list: leak trail, readiness check, cubemaps, full packing, decals — one commit each.
+
+1. **Leak trail** (`src/leak.rs`, `src/ui/leak.rs`; `plainbuild::explain`, the build window). A plain build that leaks
+   keeps vbsp's pointfile (`<map>.lin`) as a trail: from the thing that leaked (vbsp's «Entity … leaked» line, named in
+   words) to the hole, which is the first trail point, walking out, that leaves the box of all brushes. The build
+   window says «В карте дыра наружу…» and «Показать, где»: the trail is drawn over the walls (pink inside, dim past
+   the hole, yellow ball at the hole, green at the thing), the view stands on the trail 160 units before the hole and
+   looks at it; a hole in the outer shell (within 32 of the box side) is looked at from 192 units inside that side.
+   The build window steps aside, a card over the view («Дыра наружу», «К дыре», «Скрыть») stays with the trail. The
+   trail lives until the next build of any mode or «Скрыть», only over the map it was built from; the starter tiles
+   step aside while it shows. An areaportal leak names the portal's brush and offers «Выбрать блок N». Control
+   command `leak` (state, show, hide).
+   - `newmap_leak.py [scale]`: new map, east sky wall lifted 256 (a slit along the ground), Ctrl+S, «Собрать» →
+     «Черновик» by input: «дыра наружу» and the spawn named, trail of 8 points, the hole point inside the slit, the view
+     267 units from it, pink trail and yellow marker in the middle of the shot, card «К дыре» brings the view back,
+     «Скрыть» clears both; Ctrl+Z, Ctrl+S, the next draft has no leak, no trail, no pink; close → reopen, no trail.
+     Passes at 1.0 and 1.5, shots `nml10_leak_shown/card`, `nml15_leak_shown` looked at. Unit tests `leak::`.
+   After the review: the 3D sky room is left out of the box the hole is measured against; the card names a portal
+   gap differently and has «Окно сборки» back to the result. A thing standing in the void (vbsp also calls it a
+   leak) gets its own words: «Вещь … стоит снаружи карты», the view stands 160 units from it on the map's side, the
+   card offers «Выбрать её» (the selection's own «Удалить» then does the rest).
+
+2. **«Проверить карту»** (`src/ready.rs`, `src/ui/ready.rs`; «Файл → Проверить карту…», the top of «Собрать карту»).
+   One row per fact, red stops the build or breaks the game, yellow spoils it; a click goes to the place:
+   a hole / a thing in the void / an areaportal gap (from `plainbuild::hole_test`: vbsp alone on a copy of the map,
+   0.1–0.4 s on a small map, answer kept for that map state, «Карта менялась после проверки дыр» after an edit), no
+   spawn, spawn stuck, links to missing names, areaportals waiting for a door nobody has, things outside the map,
+   past ±16384, missing models / materials (faces selected and framed, ground squares too) / sounds, no light at
+   all, limits close or over (rescanned when the limits chip changes), unsaved. The build dialog shows the first 4
+   and «Ещё N — «Проверить карту»». Control command `ready` (state, scan, open, holes, close).
+   - No light measured: vrad++ with no light entity writes every lightmap sample at (204,204,204, exp −11), about a
+     tenth of full light — the map is evenly dim, not black and not fullbright. The row says so.
+   - `newmap_ready.py [scale]`: clean new map → nothing and «sealed»; a block whose material is nowhere (put in the
+     saved file while closed, as a foreign map has it), spawn sunk, a prop's model swapped for one that is nowhere,
+     an output to «nobody_here», the sun deleted, the east sky wall lifted → the hole row leads to the hole (267);
+     a crate at x 17000 → the leak row names it, view 172 from it, «Выбрать её» selects it; every one of the 10 rows
+     present and no other; each row clicked by input (scrolling the list with the wheel) goes to its place; build
+     dialog shows 4 + «Ещё»; undo all → only the file's material and «не сохранена», sealed; redo all, save, close,
+     reopen → the same rows; a real material on the faces → its row goes. Passes at 1.0 and 1.5, shots looked at.
+   - Only unit-tested: areaportal rows (`portal_without_its_door`; the portal leak and lonely-portal parsing come
+     from vbsp's text, not run on a real portal map).
+
+3. **Reflections** (`src/cubemaps.rs`, `src/ui/cubemaps.rs`; two rows of «Проверить карту»).
+   - Research (read-only, sandbox vbsp runs): tools++ has no cubemap builder (bspzip++ only extracts or deletes
+     them). vbsp++ «fixes up env_cubemap materials» (patched VMTs `materials/maps/<map>/<mat>_x_y_z.vmt`) and writes
+     «blank default cubemaps»: `c<x>_<y>_<z>.vtf` and `cubemapdefault.vtf`, 32×32, every byte 0 (black). With no
+     env_cubemap only the blank default is written. The pictures are rendered by the engine (`buildcubemaps`). Without
+     the game it could only be done by rendering the six faces in the editor's own renderer and writing VTFs — not
+     done: the editor's preview light is not vrad's, the reflections would not match the game.
+   - Rows: «Блестящее без точки отражений: «…»» (brush materials whose VMT, or its `patch` include, has `$envmap
+     env_cubemap`; no env_cubemap on the map) → the thing tool with the reflection point; «Отражения не собраны:
+     точек N» (the built map's c*.vtf are all blank) → «Собрать отражения…».
+   - «Собрать отражения»: a window says what will happen (map into the game's maps folder, Garry's Mod windowed on
+     it, buildcubemaps, it closes, the map comes back) and waits for «Запустить игру и снять» / «Отмена». The run:
+     refuses when gmod.exe is already running; copies the map; starts `gmod.exe -windowed -w 1280 -h 720 -novid
+     -buildcubemaps +sv_cheats 1 +map <name>`; waits up to 10 min for it to exit; takes the map back only when its
+     c*.vtf hold pictures (`take_back`, unit-tested on a synthetic BSP). Control command `cubemaps`.
+   - **The game was never started.** `newmap_cubemaps.py [scale]` runs the dry path (WF_LAUNCH_DRY, maps folder in
+     the sandbox): shiny tile block → row names it → the row's tool, a click in the view puts the point → row gone →
+     draft build: the BSP pak holds one placeholder, every byte the same → «Отражения не собраны» → the window,
+     «Отмена» changes nothing, «Запустить» copies the map to the sandbox maps folder and shows the line. Passes at 1.0
+     and 1.5, shots looked at. Not verified: that `-buildcubemaps` with `+map` builds and quits in GMod's engine
+     branch, LDR vs HDR (the game builds the pictures for its own HDR setting), how long it takes.
+   After the review: «Запустить» runs only while the window asks about the open map (the control command cannot
+   skip it; another map's window or result is not shown); a map with HDR light gets two passes (`+mat_hdr_level 2`,
+   then `0`) and is taken back only when every point holds a picture in both sets; the row says «собраны не
+   везде: N из M» for a half-built map; only all-zero bodies count as placeholders; a compressed pak entry is not
+   read as blank; shiny detection follows nested `patch` includes and is forgotten when the content changes. Kept
+   against the review: `-buildcubemaps` is a launch option of the Source engine (build on map load, then quit), not
+   only the console command; unverified here because the game is not started.
+   Readiness review fixes: `light_dynamic` and `point_spotlight` no longer count as light (vrad bakes neither); «in
+   the void» only when the thing is outside every brush including the sky room and a displacement's reach, else the
+   ordinary hole; the hole test can be stopped («Остановить», op `stop`) and gives up after 5 min; a start that
+   fails stays in the window with its reason; lonely portals and stuck spawns past 3 get an «И ещё N» row.
+
+4. **«Упаковать карту для отправки»** (`src/content/sendpack.rs`, `src/ui/sendpack.rs`; «Файл → Упаковать карту для
+   отправки…»; control command `send_pack`: state, open, refresh, pack, close).
+   - What the map uses is read from the built BSP itself (texdata materials except tools/, static props, entity
+     models, `skyname` → six sides and the HDR set when it exists, `detailmaterial`, overlay/decal `material`/
+     `texture`, sound file names in any key, `effect_name`), so a foreign map is judged the same way. Each is
+     followed: model → parts (vvd, vtx, phy, ani) → the MDL's texture folders → VMT → its textures (more keys than
+     before: `$detail2`, `$dudvmap`, `$envmap` files, …), `patch` includes, water's `$bottommaterial` and the like.
+   - Everyone has: a file of the game's own VPKs (even when an addon here shadows it). Everything else — the
+     project folder, mounted folders, loose files in garrysmod/, addon folders and .gma packages — is listed with
+     its size, where it is read from and where the map uses it; files found nowhere are listed apart with what
+     names them. Particle files of the map's own folders go in when they hold an effect the map names, with a
+     `maps/<map>_particles.txt` manifest; effects not found in them are named as «если это эффекты игры, всё в
+     порядке» (the game's own particle names are not checked).
+   - «Упаковать» puts the files into the built map's pak (stored zip, as vbsp does) and lists again.
+   - `newmap_sendpack.py [scale]`: a sandbox folder plays an addon only this computer has (the game's crate model
+     under another name with all parts, a wall material and texture, a six-sided sky, a sound, a particle file),
+     mounted in the project; the map uses all of them (the sky through the saved file) plus a sound that is nowhere.
+     Before a build the window says to build first; after «Черновик» it lists every own file with its real size, the
+     addon's name and the use, the missing sound with the thing, nothing of the game; «Упаковать» → the BSP's pak
+     lump read back in Python holds each file byte for byte and the manifest, the build's own entries stay; «Проверить
+     снова» and close → reopen: nothing left to put in, the missing sound still named.
+   - Found while checking: a workshop .gma on this computer shadowed the game's `detail/detailsprites` — it was
+     listed as the map's own. Fixed: the game's VPKs win for the question «does the player have it».
+   - Not covered: a .gma or folder output instead of the pak (the pak is what a player downloads with the map);
+     compressed pak entries written by other tools are kept but not read; the game was not started with the packed
+     map.
+   After the review (NM_PACK1): particle files inside .gma packages are found through the content (not only loose
+   folders); a model already in the map's pak still has its parts and materials followed; packing and «Собрать
+   отражения» refuse while a build runs, and a map rebuilt while the game took pictures is not overwritten by the
+   old one; the pak reader decodes the game's LZMA entries (a compressed placeholder is no longer counted as a
+   picture; an entry it cannot read is not a picture), and a rewrite keeps other tools' zip data descriptors
+   (unit test with a hand-made LZMA entry); the check compares the build's own pak entries byte for byte.
+
+Final reader over 725c7bb..a3cbce1 (`qa_cmp/logs/NM_FINAL1_carbon.md`, 13 findings). Fixed: a displacement grows the
+leak box only up and down; a leak from inside the 3D sky room is judged against the sky room; rows of brush things
+(doors, buttons, areaportals) select their blocks and frame them, lonely-portal rows frame too; saving keeps the
+hole test's answer (the save gives the document a new epoch); closing a map closes «Проверить карту», «Упаковать»,
+hides the leak trail and stops a running hole test; reflections: no start without points in the built map, the
+32-bit `gmod.exe` / `hl2.exe` are found too, a game left open 10 min is closed, the second pass is skipped when the
+first did not finish, plain words instead of HDR/LDR; the zip reader errors instead of panicking on a cut table;
+sprites, rope materials and HDR sky textures are followed; plural for «файл». Kept: the areaportal leak names the
+brush vbsp calls lonely (that line is the reason vbsp gives); mounted VPKs count as the game (a project that
+mounts another game's VPK expects players to have that game). Not done from the list: a per-test stop flag (one
+global flag, tests do not overlap), refusing builds while reflections run (the map rebuilt during the run is
+detected and not overwritten instead), kv-parser for VMT shiny/patch detection, `content::refs` over brush things'
+sounds and the sky, wider check coverage. From now on checks run at UI scale 1.0 only (owner's rule, 2026-12-01).
+
+5. «Наклейка» (2026-12-01). One tool, `info_overlay` underneath (sized and turned, unlike `infodecal`).
+   - Ways in: the bar over a picked block («Наклейка…»), the «Строить» group's tile, the command search.
+   - The card lists the decal and overlay pictures of the game and the mounted content (`materials/decals/`,
+     `materials/overlays/`) with previews and a search. A press on a wall, floor or terrain lays the picked one there;
+     a drag while pressed sets its size (the picture's proportions kept); a click alone gives the natural size
+     (texture pixels × `$decalscale`, a half when unset). The knob above the chosen picture turns it (15° steps, Ctrl
+     free); the card has width, height and turn; a picture clicked on the card while one is chosen changes it.
+     Each is one undo step. It is drawn on the surface at once, cut to the faces under it as the game cuts it, and on
+     terrain it follows the ground.
+   - Bound to the faces under it by side id (world and func_detail blocks; doors and lifts do not hold one). After
+     every edit the pictures it touched are bound again in the same undo step: an opening, a clip or a rebuild gives
+     the faces round it; a face pushed or a block moved along its normal takes the picture with it; a copy elsewhere
+     leaves it alone. A picture whose faces are all gone is in «Проблемы» (`lost_decal`, «прикрепить заново»), and the
+     card says so with the same button: it lays the picture on the surface just in front of or behind it, size and
+     turn kept.
+   - `newmap_decal.py` at 1.0: real clicks and drags for the bar, the picker, laying, turning, the width field and
+     «Прикрепить заново»; the opening, the push, the copy and the delete go through the control port. Asserts: one
+     undo step each; the face ids (one face, then the four pieces round the opening, back with Ctrl+Z, again with
+     Ctrl+Y); the ground picture bound to two terrain faces (read from the saved VMF); the lost one listed and
+     re-laid 4 units back with its turn; save → close → reopen keeps both; the draft build has both in the BSP's
+     overlay lump with the material and 1 and 2 faces.
+   - Not covered: the game was not started, so how the picture faces in the game (not mirrored, top up) follows
+     Hammer's rule (V = N × U, top towards +V) and is not seen; `$decalscale` sizes are not compared with the game;
+     a block moved sideways leaves the picture where it was (bound to whatever is still under it); pictures of maps
+     made elsewhere with non-rectangular corners are drawn by their bounding rectangle.
+   Also in this round: a build is refused while the game takes reflections (`plainbuild::start`).
+   After the review (NM_DECAL1): the drawn pictures follow which things are hidden (not only how many); a press
+   released off the viewport still lays the picture or ends the turn. Kept: a picture over two coplanar blocks is
+   bound to both (a picture across two wall blocks must hold on both; a covered face is dropped by vbsp itself).

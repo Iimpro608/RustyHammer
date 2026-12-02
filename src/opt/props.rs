@@ -90,7 +90,7 @@ fn num(e: &Ent, k: &str) -> f32 {
 }
 
 fn model_of(e: &Ent) -> Option<String> {
-    e.get("model").filter(|m| m.ends_with(".mdl")).map(|m| m.to_ascii_lowercase().replace('\\', "/"))
+    e.get("model").filter(|m| m.to_ascii_lowercase().ends_with(".mdl")).map(crate::vfs::normalize)
 }
 
 /// Size of this copy: the model's size times its scale.
@@ -130,7 +130,9 @@ pub fn changes(doc: &Doc, facts: &HashMap<String, Facts>, kind: Kind) -> Vec<(u6
         match kind {
             Kind::Fade => {
                 let Some((a, b)) = fade_for(size) else { continue };
-                if num(e, "fademaxdist") > 0.0 || num(e, "fademindist") > 0.0 {
+                // a named or parented prop may be a moving part; screen-space fade reads the numbers as pixels
+                let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
+                if num(e, "fademaxdist") > 0.0 || num(e, "fademindist") > 0.0 || num(e, "screenspacefade") != 0.0 || busy("targetname") || busy("parentname") {
                     continue;
                 }
                 n.set("fademindist", a.to_string());
@@ -155,13 +157,14 @@ pub fn changes(doc: &Doc, facts: &HashMap<String, Facts>, kind: Kind) -> Vec<(u6
 }
 
 /// A prop_dynamic nothing drives: no name, parent, outputs, animation or render effects, and a model built as static.
+/// Physics props stay as they are even with motion off: in Garry's Mod the physics gun picks them up and moves them.
 fn still(e: &Ent, class: &str, f: &Facts) -> bool {
     if class != "prop_dynamic" || !f.static_prop || has_outputs(&e.subs) {
         return false;
     }
     let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
     let off = |k: &str, def: &str| e.get(k).is_some_and(|v| v.trim() != def);
-    !(busy("targetname") || busy("parentname") || busy("DefaultAnim") || off("RandomAnimation", "0") || off("rendermode", "0") || off("renderfx", "0")
+    !(busy("targetname") || busy("parentname") || busy("DefaultAnim") || off("health", "0") || off("body", "0") || off("SetBodyGroup", "0") || off("texframeindex", "0") || off("RandomAnimation", "0") || off("rendermode", "0") || off("renderfx", "0")
         || off("renderamt", "255") || off("rendercolor", "255 255 255") || off("modelscale", "1") || off("StartDisabled", "0") || off("spawnflags", "0"))
 }
 
@@ -181,7 +184,9 @@ fn has_outputs(subs: &str) -> bool {
 }
 
 /// The keys a prop_static reads, in the copy's order; the rest of prop_dynamic's keys are dropped.
-const STATIC_KEYS: [&str; 10] = ["id", "classname", "origin", "angles", "model", "skin", "solid", "fademindist", "fademaxdist", "disableshadows"];
+const STATIC_KEYS: [&str; 13] = [
+    "id", "classname", "origin", "angles", "model", "skin", "solid", "fademindist", "fademaxdist", "fadescale", "screenspacefade", "lightingorigin", "disableshadows",
+];
 
 fn to_static(e: &Ent) -> Ent {
     let mut n = Ent { kv: Vec::new(), subs: e.subs.clone() };
@@ -211,12 +216,13 @@ pub fn facts(world: &mut World) -> HashMap<String, Facts> {
     models.dedup();
     let mut out = HashMap::new();
     for m in models {
-        let key = m.to_ascii_lowercase().replace('\\', "/");
+        let key = crate::vfs::normalize(&m);
         if out.contains_key(&key) {
             continue;
         }
-        let f = match editor::model_info(world, &m) {
-            Some(i) => Facts { ok: i.ok, tris: i.tris, lods: i.lods.max(1), size: (i.max - i.min).max_element(), static_prop: i.static_prop, cards: i.card_share },
+        let f = match editor::model_info(world, &key) {
+            // vbsp deletes a prop_static whose model may only be physics, so such a model is never offered as static
+            Some(i) => Facts { ok: i.ok, tris: i.tris, lods: i.lods.max(1), size: (i.max - i.min).max_element(), static_prop: i.static_prop && !i.physics_only, cards: i.card_share },
             None => Facts::default(),
         };
         out.insert(key, f);
@@ -290,5 +296,18 @@ mod tests {
         assert_eq!(ch.len(), 1);
         let kv: Vec<_> = ch[0].1.kv.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(kv, vec!["id=10", "classname=prop_static", "model=models/barrel.mdl", "origin=1 2 3", "solid=6"]);
+    }
+
+    #[test]
+    fn physics_props_stay_physics_even_with_motion_off() {
+        let d = map(&[
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"spawnflags\" \"8\"\n",
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"spawnflags\" \"0\"\n",
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"spawnflags\" \"12\"\n",
+            "\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/door.mdl\"\n\t\"spawnflags\" \"8\"\n",
+        ]);
+        let ch = changes(&d, &facts(), Kind::Static);
+        // the physics gun moves a prop with motion off, so none of them is still
+        assert!(ch.is_empty());
     }
 }

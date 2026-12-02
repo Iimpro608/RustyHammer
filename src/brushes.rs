@@ -762,7 +762,7 @@ impl Brushes {
     }
 
     /// [Self::ray]; without helpers zones and invisible walls are passed through: nothing stands on them.
-    fn cast(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool, helpers: bool) -> Option<(u64, f64)> {
+    pub(crate) fn cast(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool, helpers: bool) -> Option<(u64, f64)> {
         let mut best: Option<(u64, f64)> = None;
         // a vertical ray only meets the brushes of its column; the height check fires hundreds of them
         let all: Box<dyn Iterator<Item = (&u64, &Info)>> = if d[0] == 0.0 && d[1] == 0.0 {
@@ -2332,6 +2332,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 _ => None,
             };
             if let Some(ids) = r.ids {
+                crate::modes::follow(world, &[], &ids);
                 select(world, ids, r.add, None, None);
                 return info(world);
             }
@@ -2341,6 +2342,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 Some(i) if i.geo.disp => return Err(format!("{id}: not an editable brush (displacements are read-only)")),
                 Some(_) => {}
             }
+            crate::modes::follow(world, &[], &[id]);
             if r.structure {
                 let mut reach = r.reach.unwrap_or(REACH_DEFAULT).min(REACH.len() - 1);
                 let mut ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
@@ -2348,6 +2350,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     reach -= 1;
                     ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
                 }
+                // a work mode takes only its own kind out of the touching blocks: a door beside a wall stays out
+                ids.retain(|b| crate::modes::brush_ok(world, *b));
                 select(world, ids, r.add, Some(id), Some(reach));
             } else {
                 let ids = cut_group(world, id);
@@ -2499,6 +2503,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let ids: Vec<u64> = world.resource::<Brushes>().info.iter().filter(|(_, i)| set.contains(i.key.hash.as_str())).map(|(id, _)| *id).collect();
             let found = ids.len();
             let seed = ids.first().copied();
+            crate::modes::follow(world, &[], &ids);
             select(world, ids, false, seed, None);
             world.resource_mut::<BrushSel>().name = Some(name);
             let mut v = info(world)?;
@@ -3446,6 +3451,10 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     if ground.is_some_and(|g| g + 1.0 < t) {
         return false;
     }
+    // a work mode without blocks does not pick them
+    if !crate::modes::brush_ok(world, id) {
+        return false;
+    }
     let split = world.resource::<BrushSel>().split_next;
     // water is taken as the whole body it belongs to
     if !split && !shift && !ctrl {
@@ -3779,16 +3788,27 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if b.clicked() {
             actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(-90.0), ..Default::default() }));
         }
-        if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
+        // the same commands the keys run on selected blocks, each with its key
+        let b = |ui: &mut egui::Ui, icon: Icon, tip: &str, c: crate::cmds::Cmd, mark: &str| {
+            // a square button as before, the cap in its corner when short enough
+            let key = crate::ui::keycap::cmd(c);
+            let (r, capped) = theme::icon_button_key(ui, set, icon, tip, false, true, 28.0, key.as_deref());
+            theme::mark(ui.ctx(), mark.to_string(), r.rect);
+            if let Some(k) = key.as_deref().filter(|_| capped) {
+                crate::ui::keycap::note(ui.ctx(), mark.to_string(), k);
+            }
+            r.clicked()
+        };
+        if b(ui, Icon::Copy, "Копия рядом (Ctrl+D)", crate::cmds::Cmd::Duplicate, "brush:duplicate") {
             actions.push(req("duplicate"));
         }
-        if theme::icon_button(ui, set, Icon::Ground, "Поставить на землю по нижней грани", false, true).clicked() {
+        if b(ui, Icon::Ground, "Поставить на землю по нижней грани", crate::cmds::Cmd::Ground, "brush:ground") {
             actions.push(req("ground"));
         }
-        if theme::icon_button(ui, set, Icon::Hide, crate::ui::hidden_tip(), false, true).clicked() {
+        if b(ui, Icon::Hide, crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
             actions.push(req("hide"));
         }
-        if theme::icon_button(ui, set, Icon::Delete, "Удалить", false, true).clicked() {
+        if b(ui, Icon::Delete, "Удалить", crate::cmds::Cmd::Delete, "brush:delete") {
             actions.push(Action::Brush(BrushReq { op: "delete".into(), ask: Some(true), ..Default::default() }));
         }
     });

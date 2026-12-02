@@ -160,6 +160,41 @@ if e.check(gx is not None, 'area 1 shows its east handle'):
     ctrl('y')
     e.check(until(lambda: lst()[0]['boxes'][0]['hi'][0] == k2['hi'][0], 5) if k2 else False, 'Ctrl+Y moves it out again')
 
+# ---------------------------------------------------------------- the area keys, a handle's words, Delete
+kn = e.ui().get('keys_now') or {}
+rows = kn.get('rows') or []
+e.check(kn.get('state') == 'cordon' and kn.get('title') == 'Области сборки' and any(r[0] == 'Esc' for r in rows), f'while drawing areas the keys panel shows the area tool\'s keys ({kn.get("title")}: {rows})')
+gm = until(lambda: e.ui().get('rects', {}).get('cordon:grip:1:0:move'), 5)
+if e.check(gm is not None, 'area 2 shows its move handle'):
+    e.inp({'move': centre(gm)}, {'wait': 4}, frames=4)
+    tip = until(lambda: cord().get('tip'), 5) or ''
+    e.check(tip.startswith('Тяните') and '«Область 2»' in tip and e.ui().get('rects', {}).get('cordon:tip') is not None, f'over a handle a line says what it does ({tip})')
+    e.check(not e.ui().get('hover') and e.ui().get('rects', {}).get('surface_label') is None and not e.ui().get('surface'), f'…and not what lies under it ({e.ui().get("hover")}, {e.ui().get("surface")})')
+    e.shot('handle_tip')
+    gz = e.ui().get('rects', {}).get('cordon:grip:1:0:x-')
+    if gz:
+        e.inp({'move': centre(gz)}, {'wait': 4}, frames=4)
+        t2 = until(lambda: (cord().get('tip') or '').find('раздвинуть') >= 0 and cord().get('tip'), 5)
+        e.check(bool(t2), f'a side handle says it widens or narrows the area ({t2})')
+    # a click on a handle without moving chooses the area and changes nothing
+    n = undo_len()
+    e.click(centre(gm), frames=8)
+    e.check(cord().get('chosen') == 1 and undo_len() == n, f'a click on its handle chooses area 2, no step ({cord().get("chosen")})')
+    rows = (e.ui().get('keys_now') or {}).get('rows') or []
+    e.check(any(r[0] == 'Delete' and '«Область 2»' in r[1] for r in rows), f'the keys panel offers Delete for the chosen area ({rows})')
+    e.shot('keys_chosen')
+    # a marker selected on the map: Delete still takes the area, not the marker
+    marks = lambda: [x['id'] for x in e.call(cmd='list', expr='class=info_target').get('entities') or []]
+    e.call(cmd='select', ids=marks()[:1])
+    before = lst()
+    e.key('Delete', frames=8)
+    hist = e.call(cmd='history')['undo']
+    e.check(until(lambda: len(lst()) == 1, 5) and len(hist) == n + 1 and 'Область 2' in hist[-1]['label'] and hist[-1]['things'] == 0, f'Delete takes the chosen area away, one step, nothing else ({len(lst())} areas, {hist[-1]["label"]})')
+    e.check(len(marks()) == 3, f'the three markers are all still there ({len(marks())})')
+    ctrl('z')
+    e.check(until(lambda: lst() == before, 5), 'Ctrl+Z brings the area back')
+    e.call(cmd='select', ids=[])
+
 # ---------------------------------------------------------------- Esc while drawing
 n = undo_len()
 e.inp({'move': scr([-100, -700, g])}, {'wait': 2}, {'press': 'left'}, {'wait': 1}, {'drag': {'to': scr([200, -400, g]), 'frames': 10}}, {'wait': 2}, frames=3)
@@ -170,6 +205,7 @@ e.key('Escape', frames=6)
 e.check(not cord().get('edit'), 'Esc again ends drawing')
 
 # ---------------------------------------------------------------- the list: rename, tick, main switch, show
+e.inp({'key_down': 'Alt'}, {'key': '7'}, {'key_up': 'Alt'}, frames=8)
 nm = panel_mark('cordon:area:0:name')
 if e.check(nm is not None, 'the list has a name field'):
     n = undo_len()
@@ -299,6 +335,7 @@ m = re.search(rb'cordons\s*\{.*?\n\}\r?\n', text1, re.S)
 block = m.group(0).decode('utf-8') if m else ''
 L = lst()
 want = all(f'"name" "{k["name"]}"' in block for k in L) and block.count('\tcordon') == 2 and block.count('box') == 2
+e.check(block.count('\r\n') in (0, block.count('\n')), 'the block has one kind of line end')
 e.check('"active" "1"' in block and want, f'the file has Hammer\'s cordons block with both areas: {block[:400]!r}')
 e.check(strip_block(text1) == strip_block(text0), 'every byte outside the block is as it was before')
 n_steps = undo_len() - u0
@@ -368,9 +405,12 @@ def build(label, all_map=False):
         return data[ofs:ofs + ln]
     ents = [dict(re.findall(r'"([^"]+)" "([^"]*)"', x)) for x in re.findall(r'\{[^{}]*\}', lump(0).decode('latin1', 'replace'))]
     names = lump(43).decode('latin1', 'replace').upper()
+    global REUSED
+    REUSED = bool(job.get('reused'))
     return (ents, names), took, note
 
 
+REUSED = False
 res, t_area, note = build('areas')
 e.check(note is not None, 'the build dialog says only the areas are built')
 if res:
@@ -388,7 +428,11 @@ if res2:
     tn = {x.get('targetname') for x in ents if x.get('classname') == 'info_target'}
     e.check(tn == {'mark_a', 'mark_b', 'mark_out'}, f'BSP with «Собирать всю карту»: all three markers ({tn})')
     e.check(all(m in names for m in MATS.values()), 'BSP of the whole map: every block')
-e.check(t_area < t_full, f'the areas build faster than the whole map ({t_area:.1f} s against {t_full:.1f} s)')
+# a whole-map build of the same map left by an earlier run is taken again, and then it is no measure
+if REUSED:
+    print(f'  timing not compared: the whole-map build reused an earlier one ({t_area:.1f} s against {t_full:.1f} s)')
+else:
+    e.check(t_area < t_full, f'the areas build faster than the whole map ({t_area:.1f} s against {t_full:.1f} s)')
 e.inp({'key': 'Escape'}, frames=4)
 
 # ---------------------------------------------------------------- removed
@@ -433,5 +477,82 @@ ctrl('s')
 until(lambda: not e.call(cmd='status').get('unsaved'), 30)
 t3 = open(hp, 'rb').read()
 e.check(HAMMER.encode() in t3, 'another change saved: Hammer\'s block byte for byte as it was')
+
+# ---------------------------------------------------------------- a block with things of its own
+OWN = HAMMER.replace('\t\"active\" \"1\"\r\n\tcordon', '\t// written by hand\r\n\t\"active\" \"1\"\r\n\t\"note\" \"x\"\r\n\tcordon', 1).replace(
+    '\t\t\"name\" \"cordon2\"\r\n', '\t\t\"name\" \"cordon2\"\r\n\t\t\"color\" \"0 255 0\"\r\n\t\teditor\r\n\t\t{\r\n\t\t\t\"visgroupid\" \"3\"\r\n\t\t}\r\n', 1)
+e.check(OWN != HAMMER, 'the block with a comment, unknown keys and a nested block is made')
+op_ = os.path.join(os.path.dirname(path), 'own_cordons.vmf')
+open(op_, 'w', encoding='utf-8', newline='').write(src.replace('\r\n', '\n').replace('\n', '\r\n') + OWN)
+e.call(cmd='open', path=op_, force=True)
+e.wait_loaded()
+e.settle(20)
+until(lambda: len(lst()) == 2, 10)
+e.inp({'key_down': 'Alt'}, {'key': '7'}, {'key_up': 'Alt'}, frames=8)
+t1 = panel_mark('cordon:area:1:on')
+if e.check(t1 is not None and lst()[1]['active'] is False, 'the second area of that block is off, with its tick'):
+    e.click(centre(t1), frames=8)
+    e.check(until(lambda: lst()[1]['active'] is True, 5), 'ticked on')
+    ctrl('s')
+    until(lambda: not e.call(cmd='status').get('unsaved'), 30)
+    t4 = open(op_, 'rb').read().decode('utf-8')
+    want = OWN.replace('\t\t\"name\" \"cordon2\"\r\n\t\t\"color\" \"0 255 0\"\r\n\t\teditor\r\n\t\t{\r\n\t\t\t\"visgroupid\" \"3\"\r\n\t\t}\r\n\t\t\"active\" \"0\"',
+                       '\t\t\"name\" \"cordon2\"\r\n\t\t\"color\" \"0 255 0\"\r\n\t\teditor\r\n\t\t{\r\n\t\t\t\"visgroupid\" \"3\"\r\n\t\t}\r\n\t\t\"active\" \"1\"', 1)
+    e.check(want != OWN and want in t4, 'saved: the block as it was with that one tick changed — comment, unknown keys, nested block and CRLF kept')
+    e.check(t4.replace(want, '') == src.replace('\r\n', '\n').replace('\n', '\r\n'), 'and nothing else in the file changed')
+for f in (hp, op_):
+    try:
+        os.remove(f)
+    except OSError:
+        pass
+
+# ---------------------------------------------------------------- an area across a long wall, a house and the ground
+if not LOOK:
+    d2 = new_map(e, 'cordx')
+    e.settle(30)
+    p2 = e.call(cmd='status').get('map')
+    # a long wall right through the area, a house half in it, the ground under all of them
+    e.try_call(cmd='brush', op='box', lo=[-1900, -16, g], hi=[1900, 16, g + 256], material='DEV/DEV_MEASUREWALL01A', detail=False)
+    for lo, hi in (([400, 300, g], [1000, 316, g + 240]), ([400, 884, g], [1000, 900, g + 240]), ([400, 316, g], [416, 884, g + 240]), ([984, 316, g], [1000, 884, g + 240]), ([400, 300, g + 240], [1000, 900, g + 256])):
+        e.try_call(cmd='brush', op='box', lo=lo, hi=hi, material='DEV/DEV_MEASUREGENERIC01B', detail=False)
+    # wiring: a timer inside starts a relay outside, the relay a counter further out; a light out there is used too
+    ids = {}
+    for cls, nm, pos in (('logic_timer', 'tick_in', [0, -300, g + 32]), ('logic_relay', 'relay_out', [-2000, -1500, g + 32]), ('math_counter', 'count_out', [-2200, -1600, g + 32]), ('light', 'lamp_out', [-2000, -1700, g + 64])):
+        r = e.call(cmd='place', **{'class': cls}, pos=pos, ground=False)
+        ids[nm] = r.get('id') or (r.get('ids') or [None])[0]
+        e.call(cmd='set', ids=[ids[nm]], kv={'targetname': nm})
+    e.call(cmd='io', op='add', ent=ids['tick_in'], event='OnTimer', target='relay_out', input='Trigger')
+    e.call(cmd='io', op='add', ent=ids['relay_out'], event='OnTrigger', target='count_out', input='Add', param='1')
+    e.call(cmd='io', op='add', ent=ids['relay_out'], event='OnTrigger', target='lamp_out', input='TurnOn')
+    AREA = ([-700, -700, -256], [700, 700, 1024])
+    e.call(cmd='cordon', op='add', lo=AREA[0], hi=AREA[1])
+    ctrl('s')
+    until(lambda: not e.call(cmd='status').get('unsaved'), 30)
+    res3, t3_, _ = build('across')
+    if res3:
+        ents, names = res3
+        tn = {x.get('targetname'): x for x in ents if x.get('targetname')}
+        e.check({'tick_in', 'relay_out', 'count_out'} <= set(tn) and 'lamp_out' not in tn, f'BSP: the timer inside, the relay and the counter it drives are in, the light out there is not ({sorted(tn)})')
+        job = e.call(cmd='compile', op='status').get('job') or {}
+        words = ((job.get('shown') or {}).get('area') or '')
+        e.check('«lamp_out»' in words, f'the build window names what stayed out though the area uses it ({words})')
+        data = open(max([q for q in glob.glob(root + '/**/*.bsp', recursive=True)], key=os.path.getmtime), 'rb').read()
+
+        def lump2(i):
+            ofs, ln = struct.unpack_from('<ii', data, 8 + i * 16)
+            return data[ofs:ofs + ln]
+        # the world's own box (model 0) reaches the wall's ends and the house's far side: kept whole, inside the sky
+        mins = struct.unpack_from('<3f', lump2(14), 0)
+        maxs = struct.unpack_from('<3f', lump2(14), 12)
+        e.check(mins[0] <= -1900 and maxs[0] >= 1900 and maxs[1] >= 900, f'BSP: the long wall and the house are whole ({mins} .. {maxs})')
+        e.check(all(abs(v) <= 16384 for v in mins + maxs), 'BSP: inside the engine\'s edge')
+        # and the sky walls stand right around them: 16 thick just past the wall's ends, not around the area alone
+        e.check(-1900 - 16.5 <= mins[0] and maxs[0] <= 1900 + 16.5, f"BSP: the sky walls close in right past the wall's ends ({mins[0]} .. {maxs[0]})")
+        for q in ('relay_out', 'count_out'):
+            o = [float(v) for v in tn[q].get('origin', '0 0 0').split()]
+            e.check(all(mins[k] < o[k] < maxs[k] for k in range(3)), f'BSP: {q} stands inside the sky ({o})')
+    e.call(cmd='camera', pos=[-1800, -2600, 1500], ang=[30, 55])
+    e.settle(10)
+    e.shot('across_editor')
 
 sys.exit(1 if e.done() else 0)

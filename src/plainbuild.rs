@@ -2,6 +2,7 @@
 //! with the game, content and compilers of the map's project, into the project's output folder. Nothing is put
 //! into the game. Progress goes into the same job state the build window shows.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -631,51 +632,220 @@ pub fn union_shell(parts: &[[f64; 6]], t: f64) -> Vec<([f64; 3], [f64; 3])> {
     out
 }
 
+/// The true extent of a brush: its corners, and the vertices of its displaced sides, which rise and sink
+/// away from the brush. None when it does not parse.
+fn piece_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
+    let solid = crate::brushedit::parse(t)?;
+    let (faces, _) = crate::brush::solid_faces(&solid);
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    let mut grow = |v: [f64; 3]| {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    };
+    for f in &faces {
+        f.verts.iter().for_each(|v| grow(*v));
+        if let Some(info) = &solid.sides[f.side_index].dispinfo {
+            if let Some(m) = crate::brush::build_disp(f, info) {
+                m.pos.iter().for_each(|v| grow(*v));
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// How far from the engine's edge an area may reach: the sky walls go outside it.
+pub const EDGE: f64 = 16384.0 - SEAL - 16.0;
+/// The thinnest an area is built, Source units; a thinner one from a file is widened around its middle.
+pub const THIN: f64 = 64.0;
+
+/// An area as the build can take it: inside the engine's edge with room for the sky walls, at least
+/// [`THIN`] on every axis. The second value says whether it had to change.
+pub fn fit_part(b: [f64; 6]) -> ([f64; 6], bool) {
+    let mut o = b;
+    for k in 0..3 {
+        let (mut lo, mut hi) = (o[k].min(o[k + 3]), o[k].max(o[k + 3]));
+        if !lo.is_finite() || !hi.is_finite() {
+            (lo, hi) = (-THIN / 2.0, THIN / 2.0);
+        }
+        lo = lo.clamp(-EDGE, EDGE - THIN);
+        hi = hi.clamp(-EDGE + THIN, EDGE);
+        if hi - lo < THIN {
+            let m = ((lo + hi) / 2.0).clamp(-EDGE + THIN / 2.0, EDGE - THIN / 2.0);
+            (lo, hi) = (m - THIN / 2.0, m + THIN / 2.0);
+        }
+        o[k] = lo;
+        o[k + 3] = hi;
+    }
+    let moved = (0..6).any(|i| (o[i] - b[i]).abs() > 1e-6);
+    (o, moved)
+}
+
+/// What [`cut_area`] kept and left out.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Cut {
+    pub text: String,
+    pub solids: usize,
+    pub entities: usize,
+    /// Things outside the areas brought in because kept things are wired to them (relays, counters, timers…).
+    pub linked: usize,
+    /// Things outside the areas that kept things are wired to and that stay out: brush things, models,
+    /// lights. Their name, else their class.
+    pub left_out: Vec<String>,
+    /// Some area reached past the engine's edge or was thinner than [`THIN`] and was fitted.
+    pub fitted: bool,
+}
+
+fn spawnish(class: &str) -> bool {
+    matches!(class.to_ascii_lowercase().as_str(), "info_player_start" | "info_player_deathmatch" | "sky_camera")
+}
+
+/// Point entities that are only wiring: nothing to see, so standing elsewhere changes nothing.
+fn wiring(h: &crate::doc::Head) -> bool {
+    let c = h.class().to_ascii_lowercase();
+    h.get("model").is_none_or(str::is_empty) && !c.starts_with("light") && !c.starts_with("prop_") && !c.starts_with("info_overlay") && c != "infodecal" && !spawnish(&c)
+}
+
+/// The names an entity is wired to: its outputs' targets and any keyvalue (target, parentname, filtername,
+/// template01…) naming an entity of the map.
+fn wired_to(h: &crate::doc::Head, named: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = crate::outputs::rows(&h.conn).into_iter().map(|r| r.target).filter(|t| !t.is_empty() && !t.starts_with('!')).collect();
+    for (k, v) in &h.kv {
+        let k = k.to_ascii_lowercase();
+        if matches!(k.as_str(), "id" | "classname" | "targetname" | "origin" | "angles" | "model") || v.is_empty() || v.starts_with('!') {
+            continue;
+        }
+        if named(v) {
+            out.push(v.clone());
+        }
+    }
+    out
+}
+
 /// The map cut to `parts` and sealed with sky: brushes and things that reach into any of them, the
 /// whole-map entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the parts.
-pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) -> Result<(String, usize, usize), String> {
+/// A brush or a ground patch crossing an area's edge is kept whole and the sky walls go around it, so
+/// nothing reaches out through the sky; only a slab of the map's own sealing shell across an edge is left out. Wiring outside the areas comes along into the nearest area: a
+/// thing outside is kept exactly when it is wired to something kept or something kept is wired to it.
+pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) -> Result<Cut, String> {
     let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
-    let parts: Vec<[f64; 6]> = parts.iter().map(|b| b.map(|v| v as f64)).collect();
+    let mut fitted = false;
+    let parts: Vec<[f64; 6]> = parts
+        .iter()
+        .map(|b| {
+            let (p, f) = fit_part(b.map(|v| v as f64));
+            fitted |= f;
+            p
+        })
+        .collect();
     if parts.is_empty() {
         return Err("no area to cut".into());
     }
-    let inside = |a: [f64; 3], z: [f64; 3]| parts.iter().any(|b| (0..3).all(|k| a[k] <= b[k + 3] && z[k] >= b[k]));
-    let solids: Vec<u64> = d.solids().map(|(id, _)| id).collect();
+    let hits = |b: &[f64; 6], a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] <= b[k + 3] && z[k] >= b[k]);
+    let inside = |a: [f64; 3], z: [f64; 3]| parts.iter().any(|b| hits(b, a, z));
+    // each area grown to the pieces kept across its edges; the sky walls go around these
+    let mut room = parts.clone();
+    // who is who before anything goes: a brush thing whose brushes all go is still a name to report
+    let heads = d.heads();
+    let points: BTreeSet<u64> = d.points().map(|(id, _)| id).collect();
+    let solids: Vec<(u64, Option<u64>)> = d.solids().map(|(id, o)| (id, o.entity())).collect();
     let mut kept_solids = 0;
-    for id in solids {
-        let keep = d.solid(id).and_then(solid_box).is_some_and(|(a, z)| inside(a, z));
-        if keep {
-            kept_solids += 1;
-        } else {
+    let mut keep: BTreeSet<u64> = BTreeSet::new();
+    for (id, owner) in solids {
+        let Some(t) = d.solid(id) else { continue };
+        let piece = piece_box(t).or_else(|| solid_box(t));
+        // a nodraw or sky slab of the map's own shell across an edge only seals; the sky walls do that here
+        let across = |(a, z): &([f64; 3], [f64; 3])| !parts.iter().any(|b| (0..3).all(|k| a[k] >= b[k] && z[k] <= b[k + 3]));
+        let sealing = piece.as_ref().is_some_and(across) && shell_piece(t);
+        let Some((a, z)) = piece.filter(|(a, z)| inside(*a, *z) && !sealing) else {
             d.put_solid(id, None)?;
+            continue;
+        };
+        kept_solids += 1;
+        if let Some(o) = owner {
+            keep.insert(o);
+        }
+        for (r, p) in room.iter_mut().zip(&parts) {
+            if hits(p, a, z) {
+                for k in 0..3 {
+                    r[k] = r[k].min(a[k]).max(-EDGE);
+                    r[k + 3] = r[k + 3].max(z[k]).min(EDGE);
+                }
+            }
         }
     }
-    let points: Vec<(u64, String, Option<[f32; 3]>)> = d.points().map(|(id, e)| (id, e.class().to_ascii_lowercase(), e.vec3("origin"))).collect();
+    for (id, h) in &heads {
+        if !points.contains(id) || spawnish(h.class()) {
+            continue;
+        }
+        let o = h.get("origin").map(|s| s.split_whitespace().filter_map(|x| x.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() >= 3);
+        if GLOBAL.contains(&h.class().to_ascii_lowercase().as_str()) || o.is_some_and(|o| inside([o[0], o[1], o[2]], [o[0], o[1], o[2]])) {
+            keep.insert(*id);
+        }
+    }
+    // the wiring, both ways, until nothing more joins
+    let names: Vec<(u64, String)> = heads.iter().filter_map(|(id, h)| h.get("targetname").filter(|n| !n.is_empty()).map(|n| (*id, n.to_string()))).collect();
+    let named = |v: &str| names.iter().any(|(_, n)| crate::outputs::names(v, n));
+    let links: Vec<(u64, Vec<String>)> = heads.iter().map(|(id, h)| (*id, wired_to(h, &named))).collect();
+    let name_of = |id: u64| names.iter().find(|(i, _)| *i == id).map(|(_, n)| n.as_str());
+    let mut by_link: Vec<u64> = Vec::new();
+    let mut left_out: Vec<u64> = Vec::new();
+    loop {
+        let mut grew = false;
+        for (id, h) in &heads {
+            if keep.contains(id) {
+                continue;
+            }
+            let to_kept = links.iter().find(|(i, _)| i == id).is_some_and(|(_, l)| l.iter().any(|t| names.iter().any(|(i, n)| keep.contains(i) && crate::outputs::names(t, n))));
+            let from_kept = name_of(*id).is_some_and(|n| links.iter().any(|(i, l)| keep.contains(i) && l.iter().any(|t| crate::outputs::names(t, n))));
+            if !to_kept && !from_kept {
+                continue;
+            }
+            if points.contains(id) && wiring(h) {
+                keep.insert(*id);
+                by_link.push(*id);
+                grew = true;
+            } else if from_kept && !left_out.contains(id) {
+                left_out.push(*id);
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     let mut kept_points = 0;
-    for (id, class, o) in points {
-        let spawnpoint = matches!(class.as_str(), "info_player_start" | "info_player_deathmatch");
-        let keep = !spawnpoint && class != "sky_camera" && (GLOBAL.contains(&class.as_str()) || o.is_some_and(|o| inside([o[0] as f64, o[1] as f64, o[2] as f64], [o[0] as f64, o[1] as f64, o[2] as f64])));
-        if !keep {
+    for &id in &points {
+        if !keep.contains(&id) {
             d.put(id, None)?;
             continue;
         }
         kept_points += 1;
-        // a whole-map entity left outside the sky walls would leak the map: into the nearest part
-        if let Some(o) = o {
-            let into = |b: &[f64; 6]| [0, 1, 2].map(|k| (o[k] as f64).clamp(b[k] + 8.0, b[k + 3] - 8.0) as f32);
-            let c = parts.iter().map(into).min_by(|a, b| {
-                let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - o[k]).powi(2)).sum::<f32>();
-                d2(a).total_cmp(&d2(b))
-            });
-            if let Some(c) = c.filter(|c| *c != o) {
-                let mut e = d.get(id).cloned().ok_or("entity")?;
-                e.set("origin", crate::doc::fmt_vec3(c));
-                d.put(id, Some(e))?;
-            }
+        let Some(e) = d.get(id) else { continue };
+        let Some(o) = e.vec3("origin") else { continue };
+        if !by_link.contains(&id) && !GLOBAL.contains(&e.class().to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        // anything left outside the sky walls would leak the map: into the nearest area
+        let into = |b: &[f64; 6]| {
+            [0, 1, 2].map(|k| {
+                let (lo, hi) = (b[k] + 8.0, b[k + 3] - 8.0);
+                let v = o[k] as f64;
+                (if lo <= hi { v.clamp(lo, hi) } else { (b[k] + b[k + 3]) / 2.0 }) as f32
+            })
+        };
+        let c = room.iter().map(into).min_by(|a, b| {
+            let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - o[k]).powi(2)).sum::<f32>();
+            d2(a).total_cmp(&d2(b))
+        });
+        if let Some(c) = c.filter(|c| *c != o) {
+            let mut e = e.clone();
+            e.set("origin", crate::doc::fmt_vec3(c));
+            d.put(id, Some(e))?;
         }
     }
     let nl = d.line_break();
-    for (a, z) in union_shell(&parts, SEAL) {
+    for (a, z) in union_shell(&room, SEAL) {
         let sid = d.alloc_id();
         let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
         let t = crate::water::box_text(sid, &sides, a, z, "TOOLS/TOOLSSKYBOX", nl).replace("TOOLS/TOOLSNODRAW", "TOOLS/TOOLSSKYBOX");
@@ -687,7 +857,8 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
     e.set("origin", crate::doc::fmt_vec3(spawn));
     e.set("angles", "0 0 0");
     d.put(id, Some(e))?;
-    Ok((d.render(), kept_solids, kept_points))
+    let left_out = left_out.iter().filter(|id| !keep.contains(id)).filter_map(|id| heads.iter().find(|(i, _)| i == id)).map(|(_, h)| h.get("targetname").filter(|n| !n.is_empty()).unwrap_or(h.class()).to_string()).collect();
+    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted })
 }
 
 /// Room left between the lowest ground or water and the floor of the map's shell.
@@ -1144,9 +1315,9 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
         return Ok(false);
     }
     if let Some((b, spawn)) = area {
-        let (t, ns, np) = cut_area(source, text, &b, spawn)?;
-        text = t;
-        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": ns, "entities": np}));
+        let cut = cut_area(source, text, &b, spawn)?;
+        text = cut.text;
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted}));
     }
     if cancelled() {
         return Ok(false);
@@ -1788,5 +1959,132 @@ mod tests {
             assert_eq!(bad, 0, "{parts:?}");
             assert!(sh.len() <= 40 * parts.len(), "{} boxes", sh.len());
         }
+    }
+
+    fn with_ent(t: &str, class: &str, name: &str, origin: &str, outputs: &[&str]) -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        let id = d.alloc_id();
+        let mut e = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+        e.set("classname", class);
+        e.set("targetname", name);
+        e.set("origin", origin);
+        if !outputs.is_empty() {
+            e.subs = format!("\tconnections\n\t{{\n{}\t}}\n", outputs.iter().map(|o| format!("\t\t{o}\n")).collect::<String>());
+        }
+        d.put(id, Some(e)).unwrap();
+        d.render()
+    }
+
+    fn sky_walls(d: &crate::doc::Doc) -> Vec<([f64; 3], [f64; 3])> {
+        d.solids().filter_map(|(id, _)| d.solid(id)).filter(|t| materials(t).all(|m| m == "TOOLS/TOOLSSKYBOX")).filter_map(solid_box).collect()
+    }
+
+    #[test]
+    fn what_crosses_an_area_edge_stays_inside_the_sky() {
+        // a long wall through the area, a house half in it, the ground under all of it
+        let mut t = with_box(&new_map(), [-1800.0, -16.0, 0.0], [1800.0, 16.0, 256.0], "DEV/DEV_MEASUREWALL01A");
+        t = with_box(&t, [500.0, 200.0, 0.0], [900.0, 600.0, 300.0], "DEV/DEV_MEASUREGENERIC01B");
+        // and a ground patch raised where it leaves the area
+        let raised = t.replacen("\"row8\" \"0 0 0 0 0 0 0 0 0\"", "\"row8\" \"0 0 0 0 0 0 0 0 300\"", 1);
+        assert_ne!(raised, t);
+        let area = [-700.0f32, -700.0, -128.0, 700.0, 700.0, 640.0];
+        let cut = cut_area(Path::new("m.vmf"), raised, &[area], [0.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        let walls = sky_walls(&d);
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for (a, z) in &walls {
+            for k in 0..3 {
+                lo[k] = lo[k].min(a[k]);
+                hi[k] = hi[k].max(z[k]);
+            }
+        }
+        let pieces: Vec<([f64; 3], [f64; 3])> = d.solids().filter_map(|(id, _)| d.solid(id)).filter(|t| !materials(t).all(|m| m == "TOOLS/TOOLSSKYBOX")).filter_map(piece_box).collect();
+        assert!(pieces.len() >= 3, "{}", pieces.len());
+        let wide = pieces.iter().filter(|(a, z)| a[0] < -700.0 || z[0] > 700.0).count();
+        assert!(wide >= 2, "the wall and the house are kept whole");
+        assert!(pieces.iter().any(|(_, z)| z[2] >= 299.0), "the raised ground is kept");
+        for (a, z) in &pieces {
+            // within the shell's outside and through none of its walls
+            assert!((0..3).all(|k| a[k] >= lo[k] + SEAL - 0.01 && z[k] <= hi[k] - SEAL + 0.01), "{a:?} {z:?} out of {lo:?} {hi:?}");
+            for (wa, wz) in &walls {
+                assert!(!(0..3).all(|k| a[k] < wz[k] - 0.01 && z[k] > wa[k] + 0.01), "{a:?} {z:?} goes through the wall {wa:?} {wz:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wiring_outside_the_area_comes_with_what_uses_it() {
+        let mut t = new_map();
+        t = with_ent(&t, "logic_auto", "start", "0 0 64", &["\"OnMapSpawn\" \"relay_out,Trigger,,0,-1\"", "\"OnMapSpawn\" \"door_model,SetAnimation,open,0,-1\""]);
+        t = with_ent(&t, "logic_relay", "relay_out", "3000 0 64", &["\"OnTrigger\" \"timer_out,Enable,,0,-1\"", "\"OnTrigger\" \"far_lamp,TurnOn,,0,-1\""]);
+        t = with_ent(&t, "logic_timer", "timer_out", "3000 200 64", &[]);
+        t = with_ent(&t, "light", "far_lamp", "3000 300 64", &[]);
+        t = with_ent(&t, "math_counter", "count_out", "-3000 0 64", &["\"OnHitMax\" \"start,Kill,,0,-1\""]);
+        t = with_ent(&t, "logic_relay", "lonely", "3000 -300 64", &["\"OnTrigger\" \"far_lamp,TurnOff,,0,-1\""]);
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t).unwrap();
+        let id = d.alloc_id();
+        let mut e = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+        e.set("classname", "prop_dynamic");
+        e.set("targetname", "door_model");
+        e.set("model", "models/props_c17/door01_left.mdl");
+        e.set("origin", "-3000 300 64");
+        d.put(id, Some(e)).unwrap();
+        let area = [-512.0f32, -512.0, -128.0, 512.0, 512.0, 640.0];
+        let cut = cut_area(Path::new("m.vmf"), d.render(), &[area], [0.0, 0.0, 64.0]).unwrap();
+        let out = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        let walls = sky_walls(&out);
+        let lo: Vec<f64> = (0..3).map(|k| walls.iter().map(|w| w.0[k]).fold(f64::MAX, f64::min) + SEAL).collect();
+        let hi: Vec<f64> = (0..3).map(|k| walls.iter().map(|w| w.1[k]).fold(f64::MIN, f64::max) - SEAL).collect();
+        let at = |n: &str| out.points().find(|(_, e)| e.get("targetname") == Some(n)).and_then(|(_, e)| e.vec3("origin"));
+        for n in ["start", "relay_out", "timer_out", "count_out"] {
+            let o = at(n).unwrap_or_else(|| panic!("{n} is gone"));
+            assert!((0..3).all(|k| o[k] as f64 >= lo[k] && o[k] as f64 <= hi[k]), "{n} at {o:?} is outside the sky");
+        }
+        assert!(at("lonely").is_none() && at("far_lamp").is_none() && at("door_model").is_none());
+        assert_eq!(cut.linked, 3);
+        let mut left = cut.left_out.clone();
+        left.sort();
+        assert_eq!(left, vec!["door_model".to_string(), "far_lamp".to_string()]);
+    }
+
+    #[test]
+    fn areas_at_the_edge_or_thin_are_fitted_not_a_panic() {
+        let (b, moved) = fit_part([-16384.0, -16384.0, -16384.0, 16384.0, 16384.0, 16384.0]);
+        assert!(moved && b.iter().all(|v| v.abs() <= EDGE));
+        let (b, moved) = fit_part([0.0, 0.0, 0.0, 8.0, 512.0, 512.0]);
+        assert!(moved && b[3] - b[0] >= THIN && b[4] - b[1] == 512.0);
+        let (b, moved) = fit_part([20000.0, 0.0, 0.0, 20010.0, 512.0, 512.0]);
+        assert!(moved && b[3] <= EDGE && b[3] - b[0] >= THIN, "{b:?}");
+        assert!(!fit_part([-512.0, -512.0, 0.0, 512.0, 512.0, 512.0]).1);
+        // a whole-map light far off is put into a thin area without panicking; the walls stay inside the edge
+        for area in [[0.0f32, 0.0, 0.0, 8.0, 512.0, 512.0], [-16384.0, -16384.0, -16384.0, 16384.0, 16384.0, 16384.0]] {
+            let cut = cut_area(Path::new("m.vmf"), new_map(), &[area], [0.0, 0.0, 64.0]).unwrap();
+            assert!(cut.fitted);
+            let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text).unwrap();
+            for (a, z) in sky_walls(&d) {
+                assert!((0..3).all(|k| a[k] >= -16384.0 && z[k] <= 16384.0), "{a:?} {z:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn thirty_two_areas_build_quickly() {
+        let parts: Vec<[f32; 6]> = (0..32).map(|i| {
+            let (x, y) = ((i % 8) as f32 * 600.0 - 2400.0, (i / 8) as f32 * 600.0 - 1200.0);
+            [x, y, -128.0, x + 400.0, y + 400.0, 512.0 + i as f32 * 8.0]
+        }).collect();
+        let t0 = Instant::now();
+        let cut = cut_area(Path::new("m.vmf"), new_map(), &parts, [0.0, 0.0, 64.0]).unwrap();
+        let took = t0.elapsed().as_secs_f64();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text).unwrap();
+        eprintln!("32 areas on a new map: {took:.2} s, {} sky walls", sky_walls(&d).len());
+        assert!(took < 5.0, "{took} s");
+        // apart, each of its own height: the shell's grid at its largest
+        let apart: Vec<[f64; 6]> = parts.iter().map(|p| p.map(|v| v as f64)).collect();
+        let t0 = Instant::now();
+        let sh = union_shell(&apart, SEAL);
+        let took = t0.elapsed().as_secs_f64();
+        eprintln!("32 areas apart: shell {took:.2} s, {} walls", sh.len());
+        assert!(took < 5.0 && sh.len() <= 32 * 6 * 4, "{took} s, {} walls", sh.len());
     }
 }

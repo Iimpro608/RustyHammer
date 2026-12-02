@@ -42,6 +42,7 @@ const CLIP: &[(&str, &str)] = &[("щелчок", "выбрать блок"), ("�
 const CUTOUT: &[(&str, &str)] = &[("тянуть по стене", "проём"), ("Ctrl", "без сетки"), ("ПКМ", "отменить проём"), ("Esc", "хватит")];
 const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
+const AREA: &[(&str, &str)] = &[("тянуть по земле", "новая область"), ("тянуть за метку", "размер или место области")];
 const SELECT: &[(&str, &str)] = &[("щелчок", "выбрать"), ("тянуть по пустому", "рамка: выбрать много"), ("Shift + щелчок", "добавить или убрать"), ("ПКМ + W A S D", "лететь")];
 const SELECTED: &[(&str, &str)] = &[("Shift + щелчок", "добавить или убрать"), ("Alt + щелчок", "копия сюда")];
 const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + щелчок", "добавить блок"), ("[ / ]", "меньше или больше постройки")];
@@ -95,6 +96,14 @@ pub fn table(world: &World) -> Table {
             Part::Ring | Part::Pitch | Part::Roll => t("turn", "Поворачиваете", rows(TURN)),
             _ => t("arrow", "Тянете стрелку", rows(ARROW)),
         };
+    }
+    if let Some(chosen) = &u.area_tool {
+        let mut r = rows(AREA);
+        if let Some((_, name)) = chosen {
+            r.push(Row { keys: "Delete".into(), what: format!("убрать область «{name}»") });
+        }
+        r.push(Row { keys: "Esc".into(), what: "отменить начатое, ещё раз — хватит".into() });
+        return t("cordon", "Области сборки", r);
     }
     match &u.tool {
         Tool::Block if u.block.is_some() => t("block_drag", "Рисуете блок", rows(BLOCK_DRAG)),

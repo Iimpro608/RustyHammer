@@ -12,7 +12,7 @@ usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW; it saves the ope
 """
 import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from uxlib import Ed, centre, until
+from uxlib import Ed, centre, new_map, until
 
 e = Ed()
 e.wait_loaded()
@@ -75,8 +75,9 @@ n0 = look('start')
 e.check(n0 > 20, f'the audit reads the text on screen ({n0} texts)')
 ps, over = panels_apart(rects())
 e.shot('fit_start_panels')
-e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
-        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}')
+# «С чего начать» shows only over a map as «Новая карта» made it; on a sandbox with a real map it is checked at the end
+starter_now = 'starter:panel' in ps
+e.check('keys:panel' in ps and not over, f'{SIZE}: the panels over the view at the start cover none of each other: {sorted(ps)}, over {over}')
 
 # ---------------------------------------------------------------- a toast clear of the panels at the bottom
 # saving the sandbox's map says «Сохранено: …» in a toast, with the keys panel and the light offer shown
@@ -143,6 +144,17 @@ for w in WINDOWS:
     look(f'win_{w[:12]}')
     esc(2)
     e.settle(4)
+
+if not starter_now:
+    esc(2)
+    new_map(e, 'fit_starter')
+    e.settle(30)
+    until(lambda: rects().get('starter:panel'), 20)
+    look('new_map')
+    ps, over = panels_apart(rects())
+    e.shot('fit_new_map_panels')
+e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
+        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}')
 
 for b in bad:
     print('  ', b)

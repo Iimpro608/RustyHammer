@@ -67,9 +67,9 @@ def click(mark, frames=6):
 e.inp({'key_down': 'Control'}, {'key': ','}, {'key_up': 'Control'}, frames=8)
 w = until(lambda: e.mark('win:settings'), 5)
 e.check(w is not None, f'Ctrl+, opens «Настройки» ({w})')
-ui = e.ui() or {}
-size = ui.get('window_size') or ui.get('window')
-if w and size:
+# the editor window is the size the run asked for
+size = [int(v) for v in os.environ.get('WF_WINDOW', '1280x800').split('x')]
+if e.check(w is not None, 'the settings window has a rect'):
     e.check(w[0] >= -TOL and w[1] >= -TOL and w[2] <= size[0] + TOL and w[3] <= size[1] + TOL, f'the window fits the editor window {size}: {w}')
 
 rs = rects()

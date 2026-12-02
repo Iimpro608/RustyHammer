@@ -22,6 +22,12 @@ pub const DEFAULT_RINGS: u32 = 4;
 /// Smallest radius and wall, units: thinner pieces make vbsp drop faces.
 const MIN_R: f64 = 8.0;
 const MIN_WALL: f64 = 2.0;
+/// No piece may be thinner across any of its faces, nor have two corners closer: vbsp drops such slivers
+/// or mixes up their faces.
+const MIN_PIECE: f64 = 1.0;
+/// What a recipe read from a file may hold at most; the card offers far less.
+const MAX_SIDES: u32 = 64;
+const MAX_RINGS: u32 = 32;
 /// A round block taking more than this share of what a build accepts for the whole map is called heavy.
 const HEAVY_SHARE: f64 = 0.004;
 
@@ -140,19 +146,28 @@ impl Round {
 
     fn steps(&self) -> usize {
         match self.kind {
-            Kind::Pipe => (self.sides * self.arc / 360) as usize,
+            Kind::Pipe => (self.sides as u64 * self.arc.min(360) as u64 / 360) as usize,
             Kind::Dome => self.sides as usize,
         }
+    }
+
+    /// Numbers its pieces can be worked out from at all, whether or not the block may be made.
+    fn sane(&self) -> bool {
+        (3..=MAX_SIDES).contains(&self.sides)
+            && (1..=MAX_RINGS).contains(&self.rings)
+            && (1..=360).contains(&self.arc)
+            && [self.r[0], self.r[1], self.h, self.wall].iter().all(|x| x.is_finite())
     }
 
     fn whole(&self) -> bool {
         self.kind == Kind::Dome || self.arc >= 360
     }
 
-    /// The angle of step `k` round the axis.
+    /// The angle of step `k` round the axis; round a whole circle the last step is the first.
     fn angle(&self, k: usize) -> f64 {
         let step = TAU / self.sides as f64;
         if self.whole() {
+            let k = k % self.sides.max(1) as usize;
             // a flat side faces -y, as the cylinder's does
             (k as f64 + 0.5) * step - FRAC_PI_2
         } else {
@@ -187,6 +202,14 @@ impl Round {
 
     /// Why this block cannot be made, in words for the card and the pointer.
     pub fn why_not(&self) -> Option<String> {
+        self.why_not_numbers().or_else(|| self.built().err())
+    }
+
+    /// What is wrong with the numbers themselves, before any piece is made.
+    fn why_not_numbers(&self) -> Option<String> {
+        if !self.sane() {
+            return Some("Такой формы не бывает — нарисуйте заново".into());
+        }
         let rmin = self.r[0].min(self.r[1]);
         if rmin < MIN_R {
             return Some("Слишком маленький круг — тяните шире".into());
@@ -298,23 +321,39 @@ impl Round {
         match self.kind {
             Kind::Pipe => self.steps(),
             Kind::Dome if self.wall <= 0.0 => self.rings as usize,
-            Kind::Dome => (self.rings * self.sides) as usize,
+            Kind::Dome => (self.rings as usize).saturating_mul(self.sides as usize),
         }
     }
 
-    /// Sides of all its pieces, as a build counts them.
+    /// Sides of all its pieces, as a build counts them: the top ring of a dome comes to a point, so its
+    /// pieces have a side less.
     pub fn side_count(&self) -> usize {
+        let (m, n) = (self.rings as usize, self.sides as usize);
         match self.kind {
-            Kind::Dome if self.wall <= 0.0 => self.rings as usize * (self.sides as usize + 2) - 1,
-            _ => self.count() * 6,
+            Kind::Dome if self.wall <= 0.0 => m.saturating_mul(n + 2).saturating_sub(1),
+            Kind::Dome => self.count().saturating_mul(6).saturating_sub(n),
+            Kind::Pipe => self.count().saturating_mul(6),
         }
     }
 
     /// The pieces, the curved faces smoothed and textured on round, the joints between pieces hidden.
-    pub fn solids(&self, material: &str, mut fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
-        if let Some(w) = self.why_not() {
+    pub fn solids(&self, material: &str, fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
+        if let Some(w) = self.why_not_numbers() {
             return Err(w);
         }
+        self.make(material, fresh)
+    }
+
+    /// The pieces, once the numbers are good: refused when one of them comes out a sliver.
+    fn built(&self) -> Result<Vec<String>, String> {
+        let mut id = 0;
+        self.make("X", || {
+            id += 1;
+            id
+        })
+    }
+
+    fn make(&self, material: &str, mut fresh: impl FnMut() -> u64) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         let n = self.steps();
         let lengths = self.arc_lengths();
@@ -325,6 +364,9 @@ impl Round {
                 Kind::Dome => "Кусок купола не вышел ровным — сделайте стенку тоньше, сторон или колец меньше",
             };
             let mut t = crate::reshape::solid_from_points(&pts, material, &mut fresh).ok_or(thin)?;
+            if slimmest(&t) < MIN_PIECE {
+                return Err(self.sliver());
+            }
             for (i, kv) in crate::brushedit::side_kvs(&t.clone()).iter().enumerate() {
                 let Some((nn, d)) = crate::polyblock::side_plane(kv) else { continue };
                 let on: Vec<&(V3, Tag)> = p.pts.iter().filter(|q| (dot(nn, q.0) - d).abs() < 0.05).collect();
@@ -363,6 +405,24 @@ impl Round {
             out.push(t);
         }
         Ok(out)
+    }
+
+    /// Said when a piece comes out thinner than [`MIN_PIECE`]: fewer rings when they help.
+    fn sliver(&self) -> String {
+        match self.kind {
+            Kind::Pipe => "Куски трубы выходят тоньше единицы — сделайте стенку толще, сторон меньше или трубу круглее".into(),
+            Kind::Dome => {
+                let fewer = (*RINGS.start()..self.rings).rev().find(|&m| {
+                    let d = Round { rings: m, ..self.clone() };
+                    d.why_not_numbers().is_none() && d.built().is_ok()
+                });
+                match fewer {
+                    Some(m) => format!("Купол слишком низкий или мал для {} колец — поставьте не больше {m}", self.rings),
+                    None if self.wall <= 0.0 => "Купол слишком низкий или маленький — сделайте его выше или шире".into(),
+                    None => "Стенка купола выходит тоньше единицы — сделайте купол выше, сторон или колец меньше, или сплошным (0)".into(),
+                }
+            }
+        }
     }
 
     /// Lengths round the outer and inner surface at each level up to each step, for textures that run on.
@@ -412,7 +472,10 @@ impl Round {
         let k0 = if k1 - k0 > 1 { k1 } else { k0 };
         let a = self.surface_point(outer, k0, j);
         let b = self.surface_point(outer, k0 + 1, j);
-        let side = if outer { 1.0 } else { -1.0 };
+        // in a mirrored frame the steps go round the other way
+        let f = &self.frame;
+        let hand = dot([f.u[1] * f.v[2] - f.u[2] * f.v[1], f.u[2] * f.v[0] - f.u[0] * f.v[2], f.u[0] * f.v[1] - f.u[1] * f.v[0]], f.n).signum();
+        let side = if outer { hand } else { -hand };
         let u = unit(sub(b, a)).map(|x| x * side);
         // down the face, across u
         let c = unit([n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]]);
@@ -434,6 +497,9 @@ impl Round {
     /// The edges of the block for the ghost: its rings and the lines between them.
     pub fn ghost(&self) -> Vec<(V3, V3)> {
         let mut out = Vec::new();
+        if !self.sane() {
+            return out;
+        }
         let n = self.steps();
         let levels = match self.kind {
             Kind::Pipe => 2,
@@ -537,7 +603,7 @@ pub fn parse(s: &str) -> Option<Round> {
     if it.next()? != "round1" {
         return None;
     }
-    let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok()).collect::<Option<Vec<f64>>>();
+    let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<Vec<f64>>>();
     let (mut kind, mut r, mut h, mut sides, mut rings, mut wall, mut arc, mut frame) = (None, None, None, None, DEFAULT_RINGS, 0.0, 360, None);
     for tok in it {
         let (k, v) = tok.split_once('=')?;
@@ -559,7 +625,10 @@ pub fn parse(s: &str) -> Option<Round> {
             _ => {}
         }
     }
-    Some(Round { kind: kind?, frame: frame?, r: r?, h: h?, sides: sides?, rings, wall, arc })
+    let r = Round { kind: kind?, frame: frame?, r: r?, h: h?, sides: sides?, rings, wall, arc };
+    let f = &r.frame;
+    let unit_axes = [f.u, f.v, f.n].iter().all(|a| (dot(*a, *a) - 1.0).abs() < 1e-3);
+    (r.sane() && unit_axes && r.r[0] > 0.0 && r.r[1] > 0.0 && r.h > 0.0 && r.wall >= 0.0).then_some(r)
 }
 
 /// The round block in a brush entity's keyvalues, if it still is one.
@@ -584,26 +653,28 @@ pub fn make_plain(h: &mut crate::doc::Head) {
 /// How far (units) a corner may stand off the rebuilt one: a free turn writes the pieces through rounded corners.
 const FIT: f64 = 1.0;
 
-/// Whether `texts` still are the pieces the recipe makes: as many, the same volume, every corner on one of
-/// the recipe's corners.
+/// Whether `texts` still are the pieces the recipe makes, piece for piece.
 pub fn fits(r: &Round, texts: &[&str]) -> bool {
-    let mut id = 0;
-    let Ok(made) = r.solids("X", || {
-        id += 1;
-        id
-    }) else {
-        return false;
-    };
-    if made.len() != texts.len() {
-        return false;
+    r.why_not_numbers().is_none() && r.built().is_ok_and(|made| crate::polyblock::same_pieces(&made, texts, FIT))
+}
+
+/// How thin a closed piece is: the least of its depth behind each face and of the distance between two
+/// of its corners.
+fn slimmest(t: &str) -> f64 {
+    let cs = crate::reshape::corners(t);
+    let mut least = f64::MAX;
+    for kv in crate::brushedit::side_kvs(t) {
+        if let Some((n, d)) = crate::polyblock::side_plane(&kv) {
+            least = least.min(cs.iter().map(|c| d - dot(n, *c)).fold(0.0, f64::max));
+        }
     }
-    let want: f64 = made.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
-    let got: f64 = texts.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
-    if (got - want).abs() > 1.0 + want * 0.005 {
-        return false;
+    for (i, a) in cs.iter().enumerate() {
+        // corners nearer than this are one corner, met by its faces a little apart in the file's numbers
+        for b in cs[i + 1..].iter().filter(|b| dist(*a, **b) > 0.1) {
+            least = least.min(dist(*a, *b));
+        }
     }
-    let corners: Vec<V3> = made.iter().flat_map(|t| crate::reshape::corners(t)).collect();
-    texts.iter().flat_map(|t| crate::reshape::corners(t)).all(|c| corners.iter().any(|q| dist(*q, c) < FIT))
+    least
 }
 
 /// The recipe after the block moved rigidly by `m`: its frame goes along.
@@ -737,7 +808,8 @@ mod tests {
             for m in RINGS {
                 for t in [0.0, 8.0, 32.0] {
                     let d = Round { sides: n, rings: m, wall: t, ..solid.clone() };
-                    assert!(d.solids("X", ids()).is_ok(), "{n} sides, {m} rings, wall {t}");
+                    let s = d.solids("X", ids());
+                    assert!(s.is_ok(), "{n} sides, {m} rings, wall {t}: {s:?}");
                 }
             }
         }
@@ -833,6 +905,176 @@ mod tests {
         assert!(fits(&dt, &ds.iter().map(String::as_str).collect::<Vec<_>>()));
         let lower = Round { h: 128.0, ..dt };
         assert!(lower.solids("X", ids()).unwrap().iter().all(|t| crate::freecut::fault(t).is_none()));
+    }
+
+    fn strs(s: &[String]) -> Vec<&str> {
+        s.iter().map(String::as_str).collect()
+    }
+
+    /// Pieces missing, doubled or split are not the block the recipe makes, though as many pieces with
+    /// nearly the same volume and every corner on a corner of the recipe may be left.
+    #[test]
+    fn pieces_gone_doubled_or_split_do_not_fit() {
+        let d = Round::new(Kind::Dome, [-192.0, -192.0, 0.0], [192.0, 192.0, 0.0], 192.0, 16, 6, 16.0, 360);
+        let mut s = d.solids("X", ids()).unwrap();
+        assert!(fits(&d, &strs(&s)));
+        // the top ring of tiles: drop one, split the next through its own corners
+        let top = d.pieces().into_iter().skip(5 * 16).collect::<Vec<_>>();
+        let q: Vec<V3> = top[1].pts.iter().map(|x| x.0).collect();
+        assert_eq!(q.len(), 6);
+        let a = crate::reshape::solid_from_points(&[q[0], q[1], q[4], q[2]], "X", ids()).unwrap();
+        let b = crate::reshape::solid_from_points(&[q[1], q[4], q[2], q[3], q[5]], "X", ids()).unwrap();
+        let split = crate::reshape::volume(&a).unwrap() + crate::reshape::volume(&b).unwrap();
+        let tile = crate::reshape::volume(&s[5 * 16 + 1]).unwrap();
+        assert!((split - tile).abs() < tile * 1e-4, "{split} of {tile}: {q:?}");
+        s.remove(5 * 16 + 1);
+        s.remove(5 * 16);
+        s.push(a);
+        s.push(b);
+        assert_eq!(s.len(), 16 * 6);
+        assert!(!fits(&d, &strs(&s)), "a tile gone and one split");
+        let p = pipe(360);
+        let mut w = p.solids("X", ids()).unwrap();
+        w[0] = w[1].clone();
+        assert!(!fits(&p, &strs(&w)), "wedge 0 gone, wedge 1 twice");
+    }
+
+    /// The thinnest a piece is across any of its faces, and its shortest edge.
+    fn slimmest(s: &[String]) -> (f64, f64) {
+        let mut thin = f64::MAX;
+        let mut edge = f64::MAX;
+        for t in s {
+            let cs = crate::reshape::corners(t);
+            for kv in crate::brushedit::side_kvs(t) {
+                let (n, d) = crate::polyblock::side_plane(&kv).unwrap();
+                thin = thin.min(cs.iter().map(|c| d - dot(n, *c)).fold(0.0, f64::max));
+            }
+            for (i, a) in cs.iter().enumerate() {
+                for b in &cs[i + 1..] {
+                    if dist(*a, *b) > 0.1 {
+                        edge = edge.min(dist(*a, *b));
+                    }
+                }
+            }
+        }
+        (thin, edge)
+    }
+
+    /// Too low, too flat or too small for its rings, sides and wall: refused with a reason, never made with
+    /// pieces thinner than a unit.
+    #[test]
+    fn slivers_are_refused() {
+        let dome = |r: f64, h: f64, n: u32, m: u32, t: f64| Round::new(Kind::Dome, [-r, -r, 0.0], [r, r, 0.0], h, n, m, t, 360);
+        // 2 high its top cap would be 0.04 high, and no count of rings helps
+        assert!(dome(128.0, 2.0, 12, 8, 0.0).why_not().is_some_and(|w| w.contains("низкий")));
+        // 8 high three rings still fit
+        let why = dome(128.0, 8.0, 12, 8, 0.0).why_not().unwrap_or_default();
+        assert!(why.contains("не больше 3"), "{why}");
+        assert!(dome(128.0, 8.0, 12, 3, 0.0).why_not().is_none());
+        for d in [dome(1024.0, 4.0, 12, 4, 2.0), dome(8.0, 8.0, 24, 4, 6.0)] {
+            assert!(d.why_not().is_some(), "{d:?}: {:?}", d.solids("X", ids()).map(|s| slimmest(&s)));
+        }
+        // 1280 × 16 with a wall of 2: its snapped wedges stay a unit thick; made only so
+        let flat = Round::new(Kind::Pipe, [-640.0, -8.0, 0.0], [640.0, 8.0, 0.0], 64.0, 24, 4, 2.0, 360);
+        assert!(flat.why_not().is_some() || slimmest(&flat.solids("X", ids()).unwrap()).0 >= 1.0);
+        // whatever is let through has no piece thinner than a unit
+        for n in SIDES {
+            for (r, h) in [(8.0, 8.0), (16.0, 4.0), (64.0, 3.0), (128.0, 2.0), (192.0, 192.0), (1024.0, 6.0)] {
+                for m in RINGS {
+                    for t in [0.0, 2.0, 6.0, 16.0] {
+                        let d = dome(r, h, n, m, t);
+                        if d.why_not().is_none() {
+                            let (thin, edge) = slimmest(&d.solids("X", ids()).unwrap());
+                            assert!(thin >= 1.0 && edge >= 1.0, "{d:?}: {thin} {edge}");
+                        }
+                    }
+                }
+            }
+            for (rx, ry) in [(640.0, 8.0), (300.0, 20.0), (128.0, 128.0), (64.0, 24.0), (10.0, 8.0)] {
+                for t in [2.0, 3.0, 6.0] {
+                    for (arc, _) in ARCS {
+                        let p = Round::new(Kind::Pipe, [-rx, -ry, 0.0], [rx, ry, 0.0], 64.0, n, 4, t, arc);
+                        if p.why_not().is_none() {
+                            let (thin, edge) = slimmest(&p.solids("X", ids()).unwrap());
+                            assert!(thin >= 1.0 && edge >= 1.0, "{p:?}: {thin} {edge}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A damaged recipe reads as none, and whatever numbers a recipe holds its counts, ghost and weight
+    /// never panic.
+    #[test]
+    fn damaged_recipes_are_safe() {
+        let good = format(&pipe(360));
+        for (from, to) in [(" n=12", " n=0"), (" m=4", " m=0"), (" h=192", " h=NaN"), (" r=128,128", " r=inf,128"), (" n=12", " n=4000000000"), (" a=360", " a=4000000000"), (" t=16", " t=-1")] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "{from}");
+            assert_eq!(parse(&bad), None, "{bad}");
+        }
+        for (sides, rings, arc) in [(0, 0, 0), (3, 1, 90), (u32::MAX, u32::MAX, u32::MAX)] {
+            for kind in [Kind::Pipe, Kind::Dome] {
+                let r = Round { kind, sides, rings, arc, ..pipe(360) };
+                let _ = (r.count(), r.side_count(), r.heavy(), r.why_not());
+            }
+        }
+    }
+
+    /// The count of sides the weight uses is the count the pieces have.
+    #[test]
+    fn side_count_is_the_sides_made() {
+        let d = Round::new(Kind::Dome, [-192.0, -192.0, 0.0], [192.0, 192.0, 0.0], 192.0, 16, 6, 0.0, 360);
+        for r in [pipe(360), pipe(90), d.clone(), Round { wall: 16.0, ..d }] {
+            let s = r.solids("X", ids()).unwrap();
+            let made: usize = s.iter().map(|t| crate::brushedit::side_kvs(t).len()).sum();
+            assert_eq!(r.side_count(), made, "{r:?}");
+        }
+    }
+
+    /// Seen from outside (and from inside) the texture of a curved face is not mirrored, mirrored block or not.
+    #[test]
+    fn a_mirrored_block_keeps_its_texture_unmirrored() {
+        let hand = |s: &[String]| -> Vec<f64> {
+            s.iter()
+                .flat_map(|t| crate::brushedit::side_kvs(t))
+                .filter(|kv| kv.iter().any(|(k, v)| k == "smoothing_groups" && v == "1"))
+                .map(|kv| {
+                    let ax = |k: &str| -> V3 {
+                        let v: Vec<f64> = kv.iter().find(|(a, _)| a == k).unwrap().1.split(|c: char| c == '[' || c == ']' || c == ' ').filter_map(|x| x.parse().ok()).collect();
+                        [v[0], v[1], v[2]]
+                    };
+                    let (u, v) = (ax("uaxis"), ax("vaxis"));
+                    let n = crate::polyblock::side_plane(&kv).unwrap().0;
+                    dot([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]], n)
+                })
+                .collect()
+        };
+        let mut mirror = Rigid::translate([0.0; 3]);
+        mirror.r = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let d = Round::new(Kind::Dome, [-192.0, -192.0, 0.0], [192.0, 192.0, 0.0], 192.0, 12, 4, 16.0, 360);
+        for r in [pipe(360), pipe(180), d] {
+            let plain = hand(&r.solids("X", ids()).unwrap());
+            let back = hand(&moved(&r, &mirror).solids("X", ids()).unwrap());
+            assert!(plain.iter().all(|x| *x < -0.99), "{r:?}: {plain:?}");
+            assert!(back.iter().all(|x| *x < -0.99), "mirrored {r:?}: {back:?}");
+        }
+    }
+
+    /// Round the seam the last step's angle is the first one's, so the corners there are the very same.
+    #[test]
+    fn the_seam_closes_exactly() {
+        for n in SIDES {
+            // a pipe too small to snap keeps its exact corners
+            let p = Round::new(Kind::Pipe, [-9.3, -9.1, 0.0], [9.3, 9.1, 0.0], 64.0, n, 4, 2.0, 360);
+            assert_eq!(p.angle(p.steps()).to_bits(), p.angle(0).to_bits(), "{n}");
+            let ps = p.pieces();
+            let (last, first) = (&ps[ps.len() - 1].pts, &ps[0].pts);
+            for (a, b) in last[4..].iter().zip(&first[..4]) {
+                assert_eq!(a.0.map(f64::to_bits), b.0.map(f64::to_bits), "{n} sides: {a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

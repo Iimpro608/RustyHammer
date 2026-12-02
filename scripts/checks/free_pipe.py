@@ -15,6 +15,7 @@
 - A copy turned 30° with a thicker wall keeps its turned corners; saved and opened again all pieces read back byte for
   byte and are still pipes; a draft build goes through the compilers clean with every brush in the BSP; in the baked light of that build the curved faces read round.
 - «Отрезать по линии» across the pipe makes it an ordinary build, the card says so; Ctrl+Z brings the pipe back.
+- A copy of the map whose pipes' recipes were broken by hand (0 sides) opens, and the pipes are ordinary builds.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python free_pipe.py
 """
@@ -283,6 +284,26 @@ try:
     until(lambda: undo_n(e) == u1)
     parts = whole(e, FRONT, 'cut undone', 12)
     check(rnd(e).get('editable') is True, 'Ctrl+Z: a pipe again')
+
+    # 8. a file damaged by hand: every pipe's recipe says 0 sides; the map opens, the pipes are plain
+    import os
+    import re
+    e.call(cmd='save')
+    damaged = os.path.join(os.path.dirname(path), 'damaged.vmf')
+    src = open(path, encoding='utf-8').read()
+    bad, n = re.subn(r'("rh_round" "round1 [^"]*? n=)\d+ ', r'\g<1>0 ', src)
+    check(n >= 3, f'the saved map keeps the recipes of the pipes: {n}')
+    with open(damaged, 'w', encoding='utf-8', newline='') as f:
+        f.write(bad)
+    e.call(cmd='open', path=damaged)
+    e.wait_loaded()
+    check((e.status().get('map') or '').endswith('damaged.vmf'), f'the damaged map opens: {e.status().get("map")}')
+    e.call(cmd='camera', pos=[0, -700, 520], ang=[36, 90])
+    until(lambda: px(e, FRONT)[0] is not None)
+    whole(e, FRONT, 'in the damaged map', 12)
+    until(lambda: rnd(e).get('editable') is not None)
+    check(rnd(e).get('editable') is False, f'the pipe with the broken recipe is an ordinary build: {rnd(e)}')
+    print(e.shot('8_damaged'))
 finally:
     e.stop()
 F.finish()

@@ -282,6 +282,35 @@ Next step: after the merge with `shape`, take `points::Points` for the corner in
 - Proof: cargo test 410 / 0 (2 ignored), free_pipe 75 / 0, free_dome 53 / 0, free_bar 48 / 0, text_fit 1600×900
   7 / 0 and 1280×800 7 / 0.
 
+### Second reading of roundblock.rs / polyblock.rs (03.12)
+Each finding first got a unit test on 57f7a1a; 9 of the new tests failed there, all pass now.
+- P1-1 / P1-2 real: `fits` of both now rebuilds the recipe and matches piece for piece
+  (`polyblock::same_pieces`: count, each piece's volume, corners both ways). Tests: a 256 block in two
+  halves, a 1024 slab with a 64 hole, a dome missing a top tile with another split through its corners,
+  a pipe with wedge 0 replaced by a copy of wedge 1 — all used to fit. In the editor itself every cut,
+  hole, reshape and delete already marks the block plain (`apply_hand_edit`, delete); the stale recipe was
+  reachable through a file edited elsewhere or «Применить правку блока», not by our own tools.
+- P1-3 real: a piece thinner than 1 unit across a face, or with corners nearer than 1, is refused
+  (`MIN_PIECE`). A dome where fewer rings would fit says «…для 8 колец — поставьте не больше 3»;
+  otherwise «низкий» (solid) or a wall line (hollow). Chosen over silently cutting the rings: the panel
+  and the card keep showing what was asked. free_dome 1b: 16 wide with 8 rings refused by the pointer.
+- P1-4 partly wrong: 1280 × 16, wall 2, 24 sides snaps to wedges 1.01 thick, not 0.045 (that is the
+  unsnapped geometry). The same thickness guard now covers every pipe; the unit sweep over flat pipes
+  finds nothing under a unit. No inward offset made: refusal with a plain reason instead.
+- P2-5 real: `parse` of both drops non-finite numbers, sides outside 3..64, rings 1..32, arc 1..360,
+  negative wall, non-unit axes; outline points are cleaned on read. Counts and the ghost are total.
+  free_pipe 8: a copy of the map with every pipe's `n=0` opens and the pipes are plain.
+- P2-6 partly wrong: new and edited recipes were already stored cleaned. Real for a recipe with a corner
+  on a side from a file: straightness is now the corner's distance off its neighbours' line (< 0.01).
+- P3-7 real: a hollow dome's top tiles have 5 sides; `side_count` is the count made (test).
+- P3-8 real: a mirrored pipe/dome rebuilt its curved faces mirrored (u × v · n was +1); the frame's
+  handedness now turns the texture. The seam: `angle` wraps on a whole circle, the corners there are
+  bit-identical (the old ones differed by ~4e-15).
+- s6c15 clicked the wall's top above the door, where the bar over the door now stands; it clicks the
+  wall beside the door.
+- Proof: cargo test 419 / 0 (2 ignored), free_pipe 79 / 0, free_dome 55 / 0, free_outline 179 / 0,
+  free_bar 48 / 0, s6c15 19 / 0.
+
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.
 

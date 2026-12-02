@@ -161,7 +161,8 @@ try:
     e.call(cmd='brush', op='clear')
     e.settle(4)
     wt = ft + 128
-    a, b = px(e, (24, -141, ft + 60), (90, -120, wt))
+    # the wall's front beside the door: its top above the door is where the bar over the door stands
+    a, b = px(e, (24, -141, ft + 60), (90, -129, ft + 60))
     e.inp({'move': a}, {'wait': 3}, {'click': 'left'}, frames=8)
     e.inp({'move': b}, {'wait': 3}, {'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}, frames=8)
     e.settle(6)

@@ -2081,6 +2081,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 new_ids.push(nid);
                 states.push((nid, Some(e)));
             }
+            crate::rope::copied(&world.resource::<Editor>().doc, &mut states);
             let counted = {
                 let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
                 ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())

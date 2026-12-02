@@ -118,6 +118,10 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     }
     egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
         theme::mark(ui.ctx(), "card:view", ui.clip_rect());
+        if let Some(r) = crate::rope::selected(&ed.doc, &sel.ids) {
+            super::rope::card(ui, u, actions, &r);
+            return;
+        }
         if sel.ids.len() > 1 {
             multi(ui, u, actions, ed, &c);
             return;

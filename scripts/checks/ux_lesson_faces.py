@@ -31,9 +31,11 @@ e.shot('faces_picked')
 
 L.click('face:browse', frames=10)
 e.settle(20)
-tile = L.wait_mark('model:0', tries=30)
-e.check(tile is not None, 'the catalogue shows materials')
-L.click('model:0', frames=10)
+L.wait_mark('mat:search', tries=30)
+# a tile other than the side's own material, near the top of the window
+tiles = sorted((r[1], r[0], k) for k, r in L.rects().items() if k.startswith('mat:') and k not in ('mat:search', 'mat:only_map') and k[4:].lower() != (m0 or '').lower())
+e.check(bool(tiles), 'the catalogue shows materials')
+L.click(tiles[0][2], frames=10)
 L.done(2, 'a new material')
 f = e.call(cmd='face', op='info') or {}
 e.check(f.get('material') and f.get('material') != m0, f'the side has the clicked material ({m0} → {f.get("material")})')

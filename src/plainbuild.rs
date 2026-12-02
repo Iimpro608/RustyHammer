@@ -575,6 +575,21 @@ const SEAL: f64 = 16.0;
 /// the union itself, on the grid of their faces, merged into as few boxes as that grid allows. Overlapping or
 /// touching parts make one room; parts apart make sealed rooms of their own.
 pub fn union_shell(parts: &[[f64; 6]], t: f64) -> Vec<([f64; 3], [f64; 3])> {
+    if !(t >= 1.0) || parts.len() > MAX_PARTS * 2 || parts.iter().flatten().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
+    // out to whole units: a wall thinner than vbsp's epsilon is dropped by it, and two faces a hair apart
+    // put a wall across what should be one room
+    let t = t.round();
+    let parts: Vec<[f64; 6]> = parts
+        .iter()
+        .map(|p| [0, 1, 2, 3, 4, 5].map(|i| if i < 3 { p[i].min(p[i + 3]).floor() } else { p[i].max(p[i - 3]).ceil() }))
+        .filter(|p| (0..3).all(|k| p[k + 3] > p[k]))
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let parts = &parts[..];
     let mut cuts: [Vec<f64>; 3] = Default::default();
     for p in parts {
         for k in 0..3 {
@@ -632,8 +647,8 @@ pub fn union_shell(parts: &[[f64; 6]], t: f64) -> Vec<([f64; 3], [f64; 3])> {
     out
 }
 
-/// The true extent of a brush: its corners, and the vertices of its displaced sides, which rise and sink
-/// away from the brush. None when it does not parse.
+/// The true extent of a brush: its corners; for ground, the vertices of its displaced sides only, as the
+/// engine keeps nothing else of such a brush. None when it does not parse.
 fn piece_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
     let solid = crate::brushedit::parse(t)?;
     let (faces, _) = crate::brush::solid_faces(&solid);
@@ -644,15 +659,90 @@ fn piece_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
             hi[k] = hi[k].max(v[k]);
         }
     };
+    let disp = faces.iter().any(|f| solid.sides.get(f.side_index).is_some_and(|s| s.dispinfo.is_some()));
     for f in &faces {
-        f.verts.iter().for_each(|v| grow(*v));
-        if let Some(info) = &solid.sides[f.side_index].dispinfo {
-            if let Some(m) = crate::brush::build_disp(f, info) {
-                m.pos.iter().for_each(|v| grow(*v));
-            }
+        match solid.sides.get(f.side_index).and_then(|s| s.dispinfo.as_ref()) {
+            Some(info) => match crate::brush::build_disp(f, info) {
+                Some(m) => m.pos.iter().for_each(|v| grow(*v)),
+                None => f.verts.iter().for_each(|v| grow(*v)),
+            },
+            None if !disp => f.verts.iter().for_each(|v| grow(*v)),
+            None => {}
         }
     }
     (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+/// A brush's faces as polygons; None when it does not parse.
+fn hull(t: &str) -> Option<Vec<Vec<[f64; 3]>>> {
+    let solid = crate::brushedit::parse(t)?;
+    let polys: Vec<Vec<[f64; 3]>> = crate::brush::solid_faces(&solid).0.into_iter().map(|f| f.verts).filter(|v| v.len() >= 3).collect();
+    (polys.len() >= 4).then_some(polys)
+}
+
+/// The part of a convex body (its faces) on the side `s * x[k] <= s * v` of an axis plane, closed with the cut.
+fn cut_axis(polys: &[Vec<[f64; 3]>], k: usize, s: f64, v: f64) -> Vec<Vec<[f64; 3]>> {
+    let inside = |p: &[f64; 3]| s * (p[k] - v) <= 1e-7;
+    let mut out = Vec::new();
+    let mut cap: Vec<[f64; 3]> = Vec::new();
+    for poly in polys {
+        let mut q = Vec::new();
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            if inside(&a) {
+                q.push(a);
+                if (a[k] - v).abs() <= 1e-7 {
+                    cap.push(a);
+                }
+            }
+            if inside(&a) != inside(&b) {
+                let f = (v - a[k]) / (b[k] - a[k]);
+                let mut m = [0.0; 3];
+                for j in 0..3 {
+                    m[j] = a[j] + (b[j] - a[j]) * f;
+                }
+                m[k] = v;
+                q.push(m);
+                cap.push(m);
+            }
+        }
+        if q.len() >= 3 {
+            out.push(q);
+        }
+    }
+    if cap.len() >= 3 {
+        // the cut's corners around their middle, in the plane's own two axes
+        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+        let n = cap.len() as f64;
+        let c = (cap.iter().map(|p| p[i]).sum::<f64>() / n, cap.iter().map(|p| p[j]).sum::<f64>() / n);
+        cap.sort_by(|a, b| (a[j] - c.1).atan2(a[i] - c.0).total_cmp(&(b[j] - c.1).atan2(b[i] - c.0)));
+        cap.dedup_by(|a, b| (0..3).all(|x| (a[x] - b[x]).abs() < 1e-6));
+        if cap.len() >= 3 {
+            out.push(cap);
+        }
+    }
+    out
+}
+
+/// The box around what of a convex brush lies inside box `b`; None when no more than a sliver does.
+fn part_in(polys: &[Vec<[f64; 3]>], b: &[f64; 6]) -> Option<([f64; 3], [f64; 3])> {
+    let mut body = polys.to_vec();
+    for k in 0..3 {
+        for (s, v) in [(1.0, b[k + 3]), (-1.0, b[k])] {
+            body = cut_axis(&body, k, s, v);
+            if body.len() < 4 {
+                return None;
+            }
+        }
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for p in body.iter().flatten() {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (0..3).all(|k| hi[k] - lo[k] > 0.1).then_some((lo, hi))
 }
 
 /// How far from the engine's edge an area may reach: the sky walls go outside it.
@@ -678,9 +768,12 @@ pub fn fit_part(b: [f64; 6]) -> ([f64; 6], bool) {
         o[k] = lo;
         o[k + 3] = hi;
     }
-    let moved = (0..6).any(|i| (o[i] - b[i]).abs() > 1e-6);
+    let moved = (0..6).any(|i| !b[i].is_finite() || (o[i] - b[i]).abs() > 1e-6);
     (o, moved)
 }
+
+/// The most boxes one build takes: each one costs the sky shell's grid.
+pub const MAX_PARTS: usize = 32;
 
 /// How far past what was drawn an area grows for what crosses its edge, Source units on a side.
 pub const REACH: f64 = 1024.0;
@@ -688,6 +781,12 @@ pub const REACH: f64 = 1024.0;
 /// The brush cut down to the box `b` (nothing of it outside), its new faces tool nodraw: they face the sky
 /// walls. None when it does not reach into the box or does not parse.
 fn clip_to(t: &str, b: &[f64; 6]) -> Option<String> {
+    // a brush all of one tool (player clip, npc clip, trigger…) keeps it on the cut, else it would turn solid
+    let mats: Vec<&str> = materials(t).collect();
+    let face = match mats.first() {
+        Some(m) if m.to_ascii_uppercase().starts_with("TOOLS/") && mats.iter().all(|x| x.eq_ignore_ascii_case(m)) => m.to_string(),
+        _ => "TOOLS/TOOLSNODRAW".to_string(),
+    };
     let mut out = t.to_string();
     for k in 0..3 {
         for (s, v) in [(1.0, b[k + 3]), (-1.0, b[k])] {
@@ -715,7 +814,7 @@ fn clip_to(t: &str, b: &[f64; 6]) -> Option<String> {
             for (key, val) in kv.iter_mut() {
                 match key.as_str() {
                     "plane" => *val = plane.clone(),
-                    "material" => *val = "TOOLS/TOOLSNODRAW".into(),
+                    "material" => *val = face.clone(),
                     "uaxis" => *val = u.clone(),
                     "vaxis" => *val = w.clone(),
                     "rotation" => *val = "0".into(),
@@ -744,6 +843,8 @@ pub struct Cut {
     /// Areas built noticeably larger than drawn: the area's index, what crosses its edge (a long wall, the
     /// ground, blocks), whether a block was cut at [`REACH`], whether ground went past it whole.
     pub grown: Vec<(usize, &'static str, bool, bool)>,
+    /// Visibility portals (func_areaportal, func_areaportalwindow) turned off in this copy.
+    pub portals: usize,
 }
 
 fn spawnish(class: &str) -> bool {
@@ -759,10 +860,22 @@ pub const WIRING: [&str; 14] = [
     "point_broadcastclientcommand", "game_text", "game_end", "game_score", "game_ui", "game_player_equip", "ai_relationship",
 ];
 
+/// Of those, the ones that do go by where they stand.
+const PLACED: [&str; 1] = ["logic_active_autosave"];
+
 fn wiring(h: &crate::doc::Head) -> bool {
     let c = h.class().to_ascii_lowercase();
-    WIRING_PREFIX.iter().any(|p| c.starts_with(p)) || WIRING.contains(&c.as_str())
+    !PLACED.contains(&c.as_str()) && (WIRING_PREFIX.iter().any(|p| c.starts_with(p)) || WIRING.contains(&c.as_str()))
 }
+
+/// Acts on the whole map wherever it stands: one of [`GLOBAL`], a colour correction only without a reach.
+fn global(h: &crate::doc::Head) -> bool {
+    let c = h.class().to_ascii_lowercase();
+    GLOBAL.contains(&c.as_str()) && (c != "color_correction" || h.get("maxfalloff").is_some_and(|v| v.trim().parse::<f64>().is_ok_and(|x| x < 0.0)))
+}
+
+/// Brush things that turn about their origin: the hinge must stay where it is.
+const HINGED: [&str; 6] = ["func_door_rotating", "func_rotating", "func_platrot", "func_rot_button", "momentary_rot_button", "func_tracktrain"];
 
 /// The names an entity is wired to: its outputs' targets and any keyvalue (target, parentname, filtername,
 /// template01…) naming an entity of the map.
@@ -786,24 +899,30 @@ fn wired_to(h: &crate::doc::Head, named: &dyn Fn(&str) -> bool) -> Vec<String> {
 /// nothing reaches out through the sky; only a slab of the map's own sealing shell across an edge is left out. Wiring outside the areas comes along into the nearest area: a
 /// thing outside is kept exactly when it is wired to something kept or something kept is wired to it.
 pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) -> Result<Cut, String> {
+    if parts.len() > MAX_PARTS {
+        return Err(format!("Сборка берёт не больше {MAX_PARTS} коробок областей, а включено {}. Выключите или уберите лишние области.", parts.len()));
+    }
     let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
     let mut fitted = false;
+    // out to whole units, so the sky walls stand on them (see union_shell)
     let parts: Vec<[f64; 6]> = parts
         .iter()
         .map(|b| {
             let (p, f) = fit_part(b.map(|v| v as f64));
             fitted |= f;
-            p
+            [0, 1, 2, 3, 4, 5].map(|i| if i < 3 { p[i].floor().max(-EDGE) } else { p[i].ceil().min(EDGE) })
         })
         .collect();
     if parts.is_empty() {
         return Err("no area to cut".into());
     }
+    aim_suns(&mut d)?;
     let hits = |b: &[f64; 6], a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] <= b[k + 3] && z[k] >= b[k]);
     // into a room, not along its face: ground patches side by side only touch
     let reaches = |b: &[f64; 6], a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] < b[k + 3] - 0.01 && z[k] > b[k] + 0.01);
+    let within = |b: &[f64; 6], a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] >= b[k] - 0.01 && z[k] <= b[k + 3] + 0.01);
     // each area grows to what crosses its edge, and what then reaches into the grown room comes too, until
-    // nothing more does; never past REACH beyond what was drawn, where a block is cut and only ground goes on
+    // nothing more does; a block grows it never past REACH beyond what was drawn, each area on its own
     let cap: Vec<[f64; 6]> = parts.iter().map(|p| [0, 1, 2, 3, 4, 5].map(|i| if i < 3 { (p[i] - REACH).max(-EDGE) } else { (p[i] + REACH).min(EDGE) })).collect();
     let mut room = parts.clone();
     // what draws more in: the drawn area grown by blocks only; ground grows the room for the sky walls, but
@@ -812,6 +931,22 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
     // who is who before anything goes: a brush thing whose brushes all go is still a name to report
     let heads = d.heads();
     let points: BTreeSet<u64> = d.points().map(|(id, _)| id).collect();
+    let class_of = |id: u64| heads.iter().find(|(i, _)| *i == id).map(|(_, h)| h.class().to_ascii_lowercase()).unwrap_or_default();
+    // visibility portals of a building cut in two let the air round them through and fail the build
+    let portal_ents: BTreeSet<u64> = heads.iter().filter(|(id, h)| !points.contains(id) && h.class().to_ascii_lowercase().starts_with("func_areaportal")).map(|(id, _)| *id).collect();
+    // the map's own shell: world slabs of tool texture on its outer edge
+    let mut ext = ([f64::MAX; 3], [f64::MIN; 3]);
+    for (id, o) in d.solids() {
+        if matches!(o, crate::doc::SolidOwner::World) {
+            if let Some((a, z)) = d.solid(id).and_then(solid_box) {
+                for k in 0..3 {
+                    ext.0[k] = ext.0[k].min(a[k]);
+                    ext.1[k] = ext.1[k].max(z[k]);
+                }
+            }
+        }
+    }
+    let shell = shell_ids(&d);
     struct Piece {
         id: u64,
         owner: Option<u64>,
@@ -819,21 +954,41 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
         hi: [f64; 3],
         disp: bool,
         sealing: bool,
+        body: Option<Vec<Vec<[f64; 3]>>>,
     }
     let mut pending: Vec<Piece> = Vec::new();
+    let mut portals = BTreeSet::new();
     for (id, owner) in d.solids().map(|(id, o)| (id, o.entity())).collect::<Vec<_>>() {
         let Some(t) = d.solid(id) else { continue };
+        if owner.is_some_and(|o| portal_ents.contains(&o)) {
+            portals.extend(owner);
+            d.put_solid(id, None)?;
+            continue;
+        }
         let Some((lo, hi)) = piece_box(t).or_else(|| solid_box(t)) else {
             d.put_solid(id, None)?;
             continue;
         };
-        // a nodraw or sky slab of the map's own shell across an edge only seals; the sky walls do that here
-        let whole_in = parts.iter().any(|b| (0..3).all(|k| lo[k] >= b[k] && hi[k] <= b[k + 3]));
-        pending.push(Piece { id, owner, lo, hi, disp: crate::brushedit::has_disp(t), sealing: !whole_in && shell_piece(t) });
+        let disp = crate::brushedit::has_disp(t);
+        let whole_in = parts.iter().any(|b| within(b, lo, hi));
+        let on_edge = (0..3).any(|k| lo[k] <= ext.0[k] + 1.0 || hi[k] >= ext.1[k] - 1.0);
+        let sealing = owner.is_none() && !whole_in && (on_edge || shell.contains(&id)) && shell_piece(t);
+        let body = if disp { None } else { hull(t) };
+        pending.push(Piece { id, owner, lo, hi, disp, sealing, body });
     }
+    // what of a piece is inside box b: ground and what does not parse by its box, a block by its body
+    let meets = |p: &Piece, b: &[f64; 6]| -> Option<([f64; 3], [f64; 3])> {
+        if !reaches(b, p.lo, p.hi) {
+            return None;
+        }
+        match &p.body {
+            Some(body) if !p.disp && !within(b, p.lo, p.hi) => part_in(body, b),
+            _ => Some((p.lo, p.hi)),
+        }
+    };
     let mut kept_solids = 0;
     let mut keep: BTreeSet<u64> = BTreeSet::new();
-    let mut blocks: Vec<(u64, [f64; 3], [f64; 3], Vec<usize>)> = Vec::new();
+    let mut kept: Vec<Piece> = Vec::new();
     let mut grown: Vec<(usize, &'static str, bool, bool)> = Vec::new();
     let note = |grown: &mut Vec<(usize, &'static str, bool, bool)>, i: usize, what: &'static str, cut: bool, past: bool| match grown.iter_mut().find(|g| g.0 == i) {
         Some(g) => {
@@ -846,12 +1001,12 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
         }
         None => grown.push((i, what, cut, past)),
     };
+    let size_word = |p: &Piece| if p.disp { "земля" } else if (0..3).map(|k| p.hi[k] - p.lo[k]).fold(0.0, f64::max) > REACH { "длинная стена" } else { "блоки" };
     loop {
         let mut joined = false;
         let mut i = 0;
         while i < pending.len() {
-            let p = &pending[i];
-            let touched: Vec<usize> = (0..pull.len()).filter(|r| reaches(&pull[*r], p.lo, p.hi)).collect();
+            let touched: Vec<usize> = (0..pull.len()).filter(|r| meets(&pending[i], &pull[*r]).is_some()).collect();
             if touched.is_empty() {
                 i += 1;
                 continue;
@@ -866,40 +1021,27 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
             if let Some(o) = p.owner {
                 keep.insert(o);
             }
-            // a block grows the room only up to the reach and is cut to the room once it is known; ground whole
-            let (mut lo, mut hi) = (p.lo, p.hi);
-            if !p.disp {
-                let reach = touched.iter().skip(1).fold(cap[touched[0]], |a, r| {
-                    let c = &cap[*r];
-                    [a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]), a[3].max(c[3]), a[4].max(c[4]), a[5].max(c[5])]
-                });
-                for k in 0..3 {
-                    lo[k] = lo[k].max(reach[k]);
-                    hi[k] = hi[k].min(reach[k + 3]);
-                }
-                blocks.push((p.id, p.lo, p.hi, touched.clone()));
-            }
-            let cut = false;
-            let what = if p.disp { "земля" } else if (0..3).map(|k| p.hi[k] - p.lo[k]).fold(0.0, f64::max) > REACH { "длинная стена" } else { "блоки" };
             for r in touched {
+                // a block grows its area by what of it lies within that area's reach; ground whole, to the edge
+                let (lo, hi) = if p.disp { (p.lo, p.hi) } else { meets(&p, &cap[r]).unwrap_or((p.lo, p.hi)) };
+                let edge = if p.disp { GROUND_EDGE } else { EDGE };
                 let was = room[r];
-                if !p.disp {
-                    for k in 0..3 {
+                for k in 0..3 {
+                    if !p.disp {
                         pull[r][k] = pull[r][k].min(lo[k]).max(-EDGE);
                         pull[r][k + 3] = pull[r][k + 3].max(hi[k]).min(EDGE);
                     }
-                }
-                for k in 0..3 {
-                    room[r][k] = room[r][k].min(lo[k]).max(-EDGE);
-                    room[r][k + 3] = room[r][k + 3].max(hi[k]).min(EDGE);
+                    room[r][k] = room[r][k].min(lo[k]).max(-edge);
+                    room[r][k + 3] = room[r][k + 3].max(hi[k]).min(edge);
                 }
                 let past = (0..3).any(|k| room[r][k] < cap[r][k] - 0.01 || room[r][k + 3] > cap[r][k + 3] + 0.01);
                 // noticeably larger than drawn: more than a few steps past a side
                 let more = (0..3).any(|k| parts[r][k] - room[r][k] > 64.0 || room[r][k + 3] - parts[r][k + 3] > 64.0);
                 if more && room[r] != was {
-                    note(&mut grown, r, what, cut, past);
+                    note(&mut grown, r, size_word(&p), false, past);
                 }
             }
+            kept.push(p);
         }
         if !joined {
             break;
@@ -908,48 +1050,128 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
     for p in pending {
         d.put_solid(p.id, None)?;
     }
-    // blocks that reach past the rooms they joined are cut at them, in this copy only
-    for (id, lo, hi, touched) in blocks {
-        let r = touched.iter().skip(1).fold(room[touched[0]], |a, i| {
-            let c = &room[*i];
-            [a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]), a[3].max(c[3]), a[4].max(c[4]), a[5].max(c[5])]
-        });
-        if (0..3).all(|k| lo[k] >= r[k] - 0.01 && hi[k] <= r[k + 3] + 0.01) {
-            continue;
-        }
-        if let Some(t) = d.solid(id).and_then(|t| clip_to(t, &r)) {
-            d.put_solid(id, Some(t))?;
-            let what = if (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max) > REACH { "длинная стена" } else { "блоки" };
-            for i in touched {
-                note(&mut grown, i, what, true, false);
+    let origin_of = |h: &crate::doc::Head| {
+        h.get("origin").map(|s| s.split_whitespace().filter_map(|x| x.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() >= 3).map(|v| [v[0], v[1], v[2]])
+    };
+    // vbsp floods from every origin but 0 0 0: one out in the void leaks the map
+    let in_room = |room: &[[f64; 6]], o: [f64; 3], m: f64| room.iter().any(|b| (0..3).all(|k| o[k] > b[k] + m && o[k] < b[k + 3] - m));
+    let nearest = |room: &[[f64; 6]], o: [f64; 3]| {
+        (0..room.len()).min_by(|a, b| {
+            let d2 = |r: &[f64; 6]| (0..3).map(|k| (o[k] - o[k].clamp(r[k], r[k + 3])).powi(2)).sum::<f64>();
+            d2(&room[*a]).total_cmp(&d2(&room[*b]))
+        })
+    };
+    let hinged: Vec<(u64, [f64; 3])> = keep
+        .iter()
+        .filter(|o| HINGED.contains(&class_of(**o).as_str()))
+        .filter_map(|o| d.head(*o).and_then(|h| origin_of(&h)).map(|v| (*o, v)))
+        .filter(|(_, v)| *v != [0.0; 3] && !in_room(&room, *v, 1.0))
+        .collect();
+    for (_, v) in hinged {
+        // a hinge stays where it turns: the room takes it in
+        if let Some(r) = nearest(&room, v) {
+            for k in 0..3 {
+                room[r][k] = room[r][k].min(v[k] - 16.0).max(-EDGE);
+                room[r][k + 3] = room[r][k + 3].max(v[k] + 16.0).min(EDGE);
             }
         }
     }
-    let inside = |a: [f64; 3], z: [f64; 3]| pull.iter().any(|b| hits(b, a, z));
-    for (id, h) in &heads {
-        if !points.contains(id) || spawnish(h.class()) {
+    for r in room.iter_mut() {
+        for k in 0..3 {
+            r[k] = r[k].floor();
+            r[k + 3] = r[k + 3].ceil();
+        }
+    }
+    // blocks that reach past the rooms they end in are cut at them, in this copy only: a piece for each
+    // room, so one across two rooms is whole in both and nothing of it is left outside
+    for p in &kept {
+        if p.disp {
             continue;
         }
-        let o = h.get("origin").map(|s| s.split_whitespace().filter_map(|x| x.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() >= 3);
-        if GLOBAL.contains(&h.class().to_ascii_lowercase().as_str()) || o.is_some_and(|o| inside([o[0], o[1], o[2]], [o[0], o[1], o[2]])) {
+        let rs: Vec<usize> = (0..room.len()).filter(|r| meets(p, &room[*r]).is_some()).collect();
+        if rs.iter().any(|r| within(&room[*r], p.lo, p.hi)) {
+            continue;
+        }
+        let Some(t) = d.solid(p.id).map(str::to_string) else { continue };
+        let pieces: Vec<String> = rs.iter().filter_map(|r| clip_to(&t, &room[*r])).collect();
+        let Some((first, more)) = pieces.split_first() else {
+            d.put_solid(p.id, None)?;
+            kept_solids -= 1;
+            continue;
+        };
+        d.put_solid(p.id, Some(first.clone()))?;
+        for extra in more {
+            let sid = d.alloc_id();
+            let fresh: Vec<u64> = (0..extra.matches("side").count() + 1).map(|_| d.alloc_id()).collect();
+            let mut it = fresh.into_iter();
+            let text = crate::reshape::with_new_ids(extra, sid, || it.next().unwrap_or(0));
+            let owner = match p.owner {
+                Some(o) => crate::doc::SolidOwner::Entity(o),
+                None => crate::doc::SolidOwner::World,
+            };
+            d.add_solid(sid, text, owner)?;
+            kept_solids += 1;
+        }
+        for r in rs {
+            note(&mut grown, r, size_word(p), true, false);
+        }
+    }
+    // any other brush thing out in the void is set on its own brushes: they stand where they are
+    for o in keep.iter().filter(|o| !HINGED.contains(&class_of(**o).as_str())) {
+        let Some(mut h) = d.head(*o) else { continue };
+        let Some(v) = origin_of(&h).filter(|v| *v != [0.0; 3] && !in_room(&room, *v, 1.0)) else { continue };
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for t in d.solids().filter(|(_, w)| w.entity() == Some(*o)).filter_map(|(id, _)| d.solid(id)) {
+            if let Some((a, z)) = piece_box(t) {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(a[k]);
+                    hi[k] = hi[k].max(z[k]);
+                }
+            }
+        }
+        let mid = if lo[0] <= hi[0] { [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0) } else { v };
+        let Some(r) = nearest(&room, mid) else { continue };
+        let at = [0, 1, 2].map(|k| mid[k].clamp(room[r][k] + 2.0, (room[r][k + 3] - 2.0).max(room[r][k] + 2.0)).round());
+        h.set("origin", crate::doc::fmt_vec3(at.map(|x| x as f32)));
+        d.set_head(*o, &h)?;
+    }
+    let inside = |a: [f64; 3], z: [f64; 3]| pull.iter().any(|b| hits(b, a, z));
+    for (id, h) in &heads {
+        if !points.contains(id) {
+            continue;
+        }
+        let o = origin_of(h);
+        let here = o.is_some_and(|o| inside(o, o));
+        // the 3D sky's camera stays only when an area takes its room in
+        if spawnish(h.class()) && !(here && h.class().eq_ignore_ascii_case("sky_camera")) {
+            continue;
+        }
+        if global(h) || here {
             keep.insert(*id);
         }
     }
-    // the wiring, both ways, until nothing more joins
+    // the wiring, both ways, until nothing more joins; outputs may address things by their class
     let names: Vec<(u64, String)> = heads.iter().filter_map(|(id, h)| h.get("targetname").filter(|n| !n.is_empty()).map(|n| (*id, n.to_string()))).collect();
     let named = |v: &str| names.iter().any(|(_, n)| crate::outputs::names(v, n));
     let links: Vec<(u64, Vec<String>)> = heads.iter().map(|(id, h)| (*id, wired_to(h, &named))).collect();
+    let outs: Vec<(u64, Vec<String>)> = heads.iter().map(|(id, h)| (*id, crate::outputs::rows(&h.conn).into_iter().map(|r| r.target).filter(|t| !t.is_empty() && !t.starts_with('!')).collect())).collect();
     let name_of = |id: u64| names.iter().find(|(i, _)| *i == id).map(|(_, n)| n.as_str());
+    let addressed = |t: &str, id: u64| name_of(id).is_some_and(|n| crate::outputs::names(t, n));
+    let by_class = |t: &str, id: u64| {
+        let c = class_of(id);
+        !c.is_empty() && crate::outputs::names(t, &c)
+    };
     let mut by_link: Vec<u64> = Vec::new();
     let mut left_out: Vec<u64> = Vec::new();
     loop {
         let mut grew = false;
         for (id, h) in &heads {
-            if keep.contains(id) {
+            if keep.contains(id) || portal_ents.contains(id) {
                 continue;
             }
-            let to_kept = links.iter().find(|(i, _)| i == id).is_some_and(|(_, l)| l.iter().any(|t| names.iter().any(|(i, n)| keep.contains(i) && crate::outputs::names(t, n))));
-            let from_kept = name_of(*id).is_some_and(|n| links.iter().any(|(i, l)| keep.contains(i) && l.iter().any(|t| crate::outputs::names(t, n))));
+            let mine = |v: &[(u64, Vec<String>)]| v.iter().find(|(i, _)| i == id).map(|(_, l)| l.clone()).unwrap_or_default();
+            let to_kept = mine(&links).iter().any(|t| keep.iter().any(|k| addressed(t, *k))) || mine(&outs).iter().any(|t| keep.iter().any(|k| by_class(t, *k)));
+            let from_kept = links.iter().any(|(i, l)| keep.contains(i) && l.iter().any(|t| addressed(t, *id))) || outs.iter().any(|(i, l)| keep.contains(i) && l.iter().any(|t| by_class(t, *id)));
             if !to_kept && !from_kept {
                 continue;
             }
@@ -974,10 +1196,12 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
         kept_points += 1;
         let Some(e) = d.get(id) else { continue };
         let Some(o) = e.vec3("origin") else { continue };
-        if !by_link.contains(&id) && !GLOBAL.contains(&e.class().to_ascii_lowercase().as_str()) {
+        let of = o.map(|v| v as f64);
+        let moved = by_link.contains(&id) || heads.iter().find(|(i, _)| *i == id).is_some_and(|(_, h)| global(h));
+        // anything not well inside the sky walls would leak the map or sit in a wall: into the nearest area
+        if !moved && in_room(&room, of, 1.0) {
             continue;
         }
-        // anything left outside the sky walls would leak the map: into the nearest area
         let into = |b: &[f64; 6]| {
             [0, 1, 2].map(|k| {
                 let (lo, hi) = (b[k] + 8.0, b[k + 3] - 8.0);
@@ -1002,15 +1226,68 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
         let t = crate::water::box_text(sid, &sides, a, z, "TOOLS/TOOLSSKYBOX", nl).replace("TOOLS/TOOLSNODRAW", "TOOLS/TOOLSSKYBOX");
         d.add_solid(sid, t, crate::doc::SolidOwner::World)?;
     }
+    // the player starts in a room, whatever point was asked
+    let sp = spawn.map(|v| v as f64);
+    let start = match nearest(&room, sp) {
+        Some(r) if !in_room(&room, sp, 1.0) => [0, 1, 2].map(|k| sp[k].clamp(room[r][k] + 16.0, (room[r][k + 3] - 16.0).max(room[r][k] + 16.0)) as f32),
+        _ => spawn,
+    };
     let id = d.alloc_id();
     let mut e = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
     e.set("classname", "info_player_start");
-    e.set("origin", crate::doc::fmt_vec3(spawn));
+    e.set("origin", crate::doc::fmt_vec3(start));
     e.set("angles", "0 0 0");
     d.put(id, Some(e))?;
     let left_out = left_out.iter().filter(|id| !keep.contains(id)).filter_map(|id| heads.iter().find(|(i, _)| i == id)).map(|(_, h)| h.get("targetname").filter(|n| !n.is_empty()).unwrap_or(h.class()).to_string()).collect();
     grown.sort_by_key(|g| g.0);
-    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted, grown })
+    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted, grown, portals: portals.len() })
+}
+
+/// The brushes of every whole shell the map is sealed with: floor, walls and ceiling.
+fn shell_ids(d: &crate::doc::Doc) -> BTreeSet<u64> {
+    let ps: Vec<Piece> = d
+        .solids()
+        .filter(|(_, o)| matches!(o, crate::doc::SolidOwner::World))
+        .filter_map(|(id, _)| d.solid(id).filter(|t| shell_piece(t)).and_then(|t| solid_box(t).map(|(lo, hi)| Piece { id, text: String::new(), lo, hi })))
+        .collect();
+    let mut out = BTreeSet::new();
+    for sh in shells(&ps) {
+        let f = &ps[sh.floor];
+        out.insert(f.id);
+        out.extend(sh.walls.iter().map(|w| ps[*w].id));
+        out.extend(ps.iter().filter(|p| near(p.lo[2], sh.top) && (0..2).all(|k| p.lo[k] <= f.lo[k] + 1.0 && p.hi[k] >= f.hi[k] - 1.0)).map(|p| p.id));
+    }
+    out
+}
+
+/// How far ground may reach: its sky wall stands right outside, at the engine's edge.
+const GROUND_EDGE: f64 = 16384.0 - SEAL;
+
+/// A sun aimed at a target is aimed by its angles instead, so it may stand anywhere: where its target was,
+/// it points the same way.
+fn aim_suns(d: &mut crate::doc::Doc) -> Result<(), String> {
+    let suns: Vec<(u64, crate::doc::Ent)> = d
+        .points()
+        .filter(|(_, e)| e.class().eq_ignore_ascii_case("env_sun") && e.get("use_angles") != Some("1") && e.get("target").is_some_and(|t| !t.is_empty()))
+        .map(|(id, e)| (id, e.clone()))
+        .collect();
+    for (id, mut e) in suns {
+        let Some(o) = e.vec3("origin") else { continue };
+        let name = e.get("target").unwrap_or_default().to_string();
+        let Some(t) = d.points().find(|(_, x)| x.get("targetname").is_some_and(|n| n.eq_ignore_ascii_case(&name))).and_then(|(_, x)| x.vec3("origin")) else { continue };
+        let v = [0, 1, 2].map(|k| (t[k] - o[k]) as f64);
+        let flat = v[0].hypot(v[1]);
+        if flat == 0.0 && v[2] == 0.0 {
+            continue;
+        }
+        let pitch = (-v[2]).atan2(flat).to_degrees();
+        let yaw = if flat == 0.0 { 0.0 } else { v[1].atan2(v[0]).to_degrees() };
+        e.set("angles", format!("{} {} 0", crate::doc::fmt_num(pitch as f32), crate::doc::fmt_num(yaw as f32)));
+        e.set("use_angles", "1");
+        e.remove("target");
+        d.put(id, Some(e))?;
+    }
+    Ok(())
 }
 
 /// Room left between the lowest ground or water and the floor of the map's shell.
@@ -1471,7 +1748,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
         text = cut.text;
         let names = st.lock().unwrap().area_names.clone();
         let grown: Vec<Value> = cut.grown.iter().map(|(i, what, cut, past)| json!({"name": names.get(*i), "what": what, "cut": cut, "past": past})).collect();
-        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted, "grown": grown}));
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted, "grown": grown, "portals": cut.portals}));
     }
     if cancelled() {
         return Ok(false);
@@ -2351,5 +2628,324 @@ mod tests {
         left.sort();
         assert_eq!(left, vec!["dest", "scape", "snd", "tmpl"], "what goes by its place stays out, named");
         assert!(["snd", "scape", "dest", "tmpl"].iter().all(|n| !has(n)));
+    }
+
+    // ------------------------------------------------------------------ what a cut must never do
+
+    fn corners(lo: [f64; 3], hi: [f64; 3]) -> Vec<[f64; 3]> {
+        (0..8).map(|i| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }]).collect()
+    }
+
+    /// Brushes wrapped round each set of points: world ones, or the brushes of one new brush thing with `kv`.
+    fn with_thing(t: &str, bodies: &[Vec<[f64; 3]>], mat: &str, kv: &[(&str, &str)]) -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        let owner = (!kv.is_empty()).then(|| d.alloc_id());
+        for pts in bodies {
+            let ids: Vec<u64> = (0..64).map(|_| d.alloc_id()).collect();
+            let mut it = ids.iter().copied();
+            let b = crate::reshape::solid_from_points(pts, mat, || it.next().unwrap()).unwrap();
+            let o = match owner {
+                None => crate::doc::SolidOwner::World,
+                Some(id) => crate::doc::SolidOwner::New { id, kv: kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), conn: String::new() },
+            };
+            d.add_solid(ids[0], b, o).unwrap();
+        }
+        d.render()
+    }
+
+    fn with_kv(t: &str, class: &str, origin: &str, kv: &[(&str, &str)], outputs: &[&str]) -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.to_string()).unwrap();
+        let id = d.alloc_id();
+        let mut e = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+        e.set("classname", class);
+        e.set("origin", origin);
+        for (k, v) in kv {
+            e.set(k, *v);
+        }
+        if !outputs.is_empty() {
+            e.subs = format!("\tconnections\n\t{{\n{}\t}}\n", outputs.iter().map(|o| format!("\t\t{o}\n")).collect::<String>());
+        }
+        d.put(id, Some(e)).unwrap();
+        d.render()
+    }
+
+    /// Inside a sealed room: in no sky wall, and a wall every way out.
+    fn enclosed(walls: &[([f64; 3], [f64; 3])], p: [f64; 3]) -> bool {
+        let in_wall = walls.iter().any(|(a, z)| (0..3).all(|k| p[k] > a[k] && p[k] < z[k]));
+        let way = |k: usize, up: bool| walls.iter().any(|(a, z)| (0..3).all(|j| j == k || (p[j] >= a[j] && p[j] <= z[j])) && if up { z[k] > p[k] } else { a[k] < p[k] });
+        !in_wall && (0..3).all(|k| way(k, true) && way(k, false))
+    }
+
+    /// Every brush of the cut but the sky walls: its materials and its box.
+    fn pieces_of(d: &crate::doc::Doc) -> Vec<(Vec<String>, ([f64; 3], [f64; 3]))> {
+        d.solids()
+            .filter_map(|(id, _)| d.solid(id))
+            .filter(|t| !materials(t).all(|m| m == "TOOLS/TOOLSSKYBOX"))
+            .filter_map(|t| piece_box(t).map(|b| (materials(t).map(str::to_string).collect(), b)))
+            .collect()
+    }
+
+    /// Nothing of the cut pokes through a sky wall or out of the sky.
+    fn sealed(d: &crate::doc::Doc) {
+        let walls = sky_walls(d);
+        for (m, (a, z)) in pieces_of(d) {
+            for (wa, wz) in &walls {
+                assert!(!(0..3).all(|k| a[k] < wz[k] - 0.01 && z[k] > wa[k] + 0.01), "{m:?} {a:?} {z:?} goes through the wall {wa:?} {wz:?}");
+            }
+            let c = [0, 1, 2].map(|k| (a[k] + z[k]) / 2.0);
+            if !m.iter().any(|x| x.starts_with("TOOLS/")) || m.iter().all(|x| x == "TOOLS/TOOLSNODRAW") {
+                assert!(enclosed(&walls, c), "{m:?} {a:?} {z:?} is out in the void");
+            }
+        }
+    }
+
+    fn origin_of(d: &crate::doc::Doc, class: &str) -> Option<[f64; 3]> {
+        d.heads().into_iter().find(|(_, h)| h.class() == class).and_then(|(_, h)| h.get("origin").map(|o| {
+            let v: Vec<f64> = o.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            [v[0], v[1], v[2]]
+        }))
+    }
+
+    const AREA: [f32; 6] = [-256.0, -256.0, -128.0, 256.0, 256.0, 640.0];
+
+    #[test]
+    fn kept_brush_things_and_the_start_stand_inside_the_sky() {
+        let mut t = with_thing(&no_ground(), &[corners([0.0, 0.0, 0.0], [64.0, 64.0, 64.0]), corners([3000.0, 0.0, 0.0], [3064.0, 64.0, 64.0])], "TOOLS/TOOLSTRIGGER", &[("classname", "trigger_multiple"), ("origin", "1532 32 32")]);
+        // a long gate hung far out: cut at the reach, its hinge stays where it is
+        t = with_thing(&t, &[corners([100.0, -8.0, 0.0], [1700.0, 8.0, 128.0])], "DEV/DEV_MEASUREGENERIC01", &[("classname", "func_door_rotating"), ("targetname", "gate"), ("origin", "1690 0 64")]);
+        let cut = cut_area(Path::new("m.vmf"), t, &[AREA], [16380.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        let walls = sky_walls(&d);
+        for class in ["trigger_multiple", "func_door_rotating", "info_player_start"] {
+            let o = origin_of(&d, class).unwrap_or_else(|| panic!("{class} is gone"));
+            assert!(enclosed(&walls, o), "{class} at {o:?} is out in the void");
+        }
+        assert_eq!(origin_of(&d, "func_door_rotating"), Some([1690.0, 0.0, 64.0]), "the hinge stays");
+        sealed(&d);
+    }
+
+    #[test]
+    fn a_slanted_wall_counts_by_where_it_really_is() {
+        let slant = |a: f64, b: f64, x0: f64, x1: f64| {
+            let mut v = Vec::new();
+            for z in [0.0, 128.0] {
+                v.extend([[x0, a - x0, z], [x0, b - x0, z], [x1, a - x1, z], [x1, b - x1, z]]);
+            }
+            v
+        };
+        // its box covers the area, the wall itself is far from it
+        let mut t = with_thing(&no_ground(), &[slant(3100.0, 3132.0, 0.0, 3100.0)], "DEV/DEV_MEASUREWALL01C", &[]);
+        // and one that does go through, long both ways
+        t = with_thing(&t, &[slant(400.0, 432.0, -1500.0, 1900.0)], "DEV/DEV_MEASUREGENERIC01", &[]);
+        let cut = cut_area(Path::new("m.vmf"), t, &[[0.0, 0.0, -128.0, 500.0, 500.0, 640.0]], [64.0, 64.0, 64.0]).unwrap();
+        assert!(!cut.text.contains("DEV/DEV_MEASUREWALL01C"), "the far wall is not the area's");
+        assert!(cut.text.contains("DEV/DEV_MEASUREGENERIC01"), "the one through it is");
+        sealed(&crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text).unwrap());
+    }
+
+    #[test]
+    fn walls_are_whole_units_and_never_on_a_seam() {
+        for second in [512.0, 512.0 + 1e-9, 511.999] {
+            let parts = [[0.0, 0.0, 0.0, 511.95, 512.0, 512.0], [second, 0.0, 0.0, 1024.0, 512.0, 512.0]];
+            let sh = union_shell(&parts, SEAL);
+            for (a, z) in &sh {
+                assert!((0..3).all(|k| z[k] - a[k] >= 1.0), "a sliver of a wall {a:?} {z:?}");
+                assert!((0..3).all(|k| a[k] == a[k].round() && z[k] == z[k].round()), "off the unit {a:?} {z:?}");
+                for x in [511.97, 512.0, 512.001] {
+                    let q = [x, 256.0, 256.0];
+                    assert!(!(0..3).all(|k| q[k] > a[k] && q[k] < z[k]), "a wall across the seam {a:?} {z:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_floor_under_two_areas_grows_each_on_its_own() {
+        let floor = |x: f64, y: f64| with_box(&no_ground(), [0.0, 0.0, -16.0], [x, y, 0.0], "DEV/DEV_MEASUREGENERIC01B");
+        // two areas far apart over one floor: neither reaches the other
+        let cut = cut_area(Path::new("m.vmf"), floor(4200.0, 200.0), &[[0.0, 0.0, -128.0, 200.0, 200.0, 640.0], [4000.0, 0.0, -128.0, 4200.0, 200.0, 640.0]], [64.0, 64.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        sealed(&d);
+        assert!(pieces_of(&d).iter().all(|(_, (a, z))| !(a[0] < 2100.0 && z[0] > 2100.0)), "nothing between them: {:?}", pieces_of(&d));
+        // an L: the floor in its crook is not in it
+        let cut = cut_area(Path::new("m.vmf"), floor(3000.0, 3000.0), &[[0.0, 0.0, -128.0, 3000.0, 200.0, 640.0], [0.0, 0.0, -128.0, 200.0, 3000.0, 640.0]], [64.0, 64.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        sealed(&d);
+        let q = [2000.0, 2000.0, -8.0];
+        assert!(pieces_of(&d).iter().all(|(_, (a, z))| !(0..3).all(|k| q[k] > a[k] && q[k] < z[k])), "the crook stays empty: {:?}", pieces_of(&d));
+        // a wall that reaches the second area only once another block has grown it: whole across the room
+        let mut t = with_box(&no_ground(), [400.0, 50.0, 0.0], [1650.0, 150.0, 64.0], "DEV/DEV_MEASUREWALL01A");
+        t = with_box(&t, [1400.0, 50.0, 64.0], [1750.0, 150.0, 128.0], "DEV/DEV_MEASURECRATE01");
+        let cut = cut_area(Path::new("m.vmf"), t, &[[0.0, 0.0, -128.0, 500.0, 200.0, 640.0], [1700.0, 0.0, -128.0, 2200.0, 200.0, 640.0]], [64.0, 64.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        sealed(&d);
+        let mut wall: Vec<(f64, f64)> = pieces_of(&d).into_iter().filter(|(m, _)| m.iter().any(|x| x == "DEV/DEV_MEASUREWALL01A")).map(|(_, (a, z))| (a[0], z[0])).collect();
+        wall.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut reach = wall.first().map_or(f64::NAN, |w| w.0);
+        for w in &wall {
+            if w.0 <= reach + 0.01 {
+                reach = reach.max(w.1);
+            }
+        }
+        assert_eq!((wall.first().map(|w| w.0), reach), (Some(400.0), 1650.0), "the wall whole, no gap: {wall:?}");
+    }
+
+    #[test]
+    fn nodraw_that_is_not_the_maps_shell_stays() {
+        let mut t = with_thing(&no_ground(), &[corners([400.0, -16.0, 0.0], [700.0, 16.0, 128.0])], "TOOLS/TOOLSNODRAW", &[("classname", "func_brush"), ("targetname", "nb")]);
+        t = with_box(&t, [-700.0, 100.0, 0.0], [-300.0, 116.0, 256.0], "TOOLS/TOOLSNODRAW");
+        // inside two areas that touch, across their seam
+        t = with_box(&t, [400.0, -300.0, 0.0], [600.0, -280.0, 64.0], "TOOLS/TOOLSNODRAW");
+        let areas = [[-512.0, -512.0, -128.0, 512.0, 512.0, 640.0], [512.0, -512.0, -128.0, 1024.0, 0.0, 640.0]];
+        let cut = cut_area(Path::new("m.vmf"), t, &areas, [0.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        assert!(d.heads().iter().any(|(_, h)| h.get("targetname") == Some("nb")), "the nodraw brush thing is kept");
+        let nodraw: Vec<([f64; 3], [f64; 3])> = pieces_of(&d).into_iter().filter(|(m, _)| m.iter().all(|x| x == "TOOLS/TOOLSNODRAW")).map(|(_, b)| b).collect();
+        assert!(nodraw.iter().any(|(a, z)| a[0] <= -512.0 && z[0] >= -300.0 && a[1] == 100.0), "the inner nodraw wall across the edge: {nodraw:?}");
+        assert!(nodraw.iter().any(|(a, z)| a[0] == 400.0 && z[0] == 600.0 && a[1] == -300.0), "the one across the seam: {nodraw:?}");
+        // the map's own shell still goes: nothing as big as the map is kept
+        assert!(pieces_of(&d).iter().all(|(_, (a, z))| z[0] - a[0] < 4000.0), "{:?}", pieces_of(&d));
+        sealed(&d);
+    }
+
+    #[test]
+    fn area_portals_are_turned_off_in_an_area_build() {
+        let mut t = with_thing(&no_ground(), &[corners([0.0, -64.0, 0.0], [8.0, 64.0, 128.0])], "TOOLS/TOOLSAREAPORTAL", &[("classname", "func_areaportal"), ("target", "door1"), ("StartOpen", "1")]);
+        t = with_thing(&t, &[corners([100.0, -64.0, 0.0], [108.0, 64.0, 128.0])], "TOOLS/TOOLSAREAPORTAL", &[("classname", "func_areaportalwindow"), ("target", "glass"), ("FadeStartDist", "128"), ("FadeDist", "512")]);
+        t = with_thing(&t, &[corners([96.0, -64.0, 0.0], [112.0, 64.0, 128.0])], "GLASS/GLASSWINDOW001A", &[("classname", "func_brush"), ("targetname", "glass")]);
+        let cut = cut_area(Path::new("m.vmf"), t, &[AREA], [-128.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        assert!(!d.heads().iter().any(|(_, h)| h.class().starts_with("func_areaportal")), "no portal left");
+        assert!(!cut.text.contains("TOOLS/TOOLSAREAPORTAL"));
+        assert!(d.heads().iter().any(|(_, h)| h.get("targetname") == Some("glass")), "the window's glass stays");
+        assert_eq!(cut.portals, 2);
+    }
+
+    #[test]
+    fn ground_counts_by_its_surface_not_its_block() {
+        let t = one_tile(8.0);
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t.clone()).unwrap();
+        let (lo, hi) = d.solids().filter_map(|(id, _)| d.solid(id)).find(|t| crate::brushedit::has_disp(t)).and_then(solid_box).unwrap();
+        assert!(hi[2] - lo[2] >= 100.0, "a block thick enough to stand an area in: {lo:?} {hi:?}");
+        // an area in the block's lower part, under the ground's surface on its top
+        let z0 = lo[2] + 8.0;
+        let cut = cut_area(Path::new("m.vmf"), t, &[[1000.0, 1000.0, z0 as f32, 1400.0, 1400.0, (z0 + 64.0) as f32]], [1100.0, 1100.0, (z0 + 16.0) as f32]).unwrap();
+        assert!(cut.grown.is_empty() && !crate::brushedit::has_disp(&cut.text), "{:?}", cut.grown);
+    }
+
+    #[test]
+    fn ground_at_the_engine_edge_stays_inside_the_sky() {
+        let t = one_tile(1.0);
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), t).unwrap();
+        let id = d.solids().map(|(id, _)| id).find(|id| d.solid(*id).is_some_and(crate::brushedit::has_disp)).unwrap();
+        // moved so its far side is on the engine's edge
+        let shift = |line: &str, dx: f64| {
+            let mut out = String::new();
+            let mut num = String::new();
+            let mut n = 0;
+            let mut flush = |num: &mut String, out: &mut String| {
+                if !num.is_empty() {
+                    let v: f64 = num.parse().unwrap();
+                    out.push_str(&crate::doc::fmt_num((if n % 3 == 0 { v + dx } else { v }) as f32));
+                    n += 1;
+                    num.clear();
+                }
+            };
+            for c in line.chars() {
+                if c.is_ascii_digit() || c == '.' || (c == '-' && num.is_empty()) {
+                    num.push(c);
+                } else {
+                    flush(&mut num, &mut out);
+                    out.push(c);
+                }
+            }
+            flush(&mut num, &mut out);
+            out
+        };
+        let (_, hi) = solid_box(d.solid(id).unwrap()).unwrap();
+        let dx = 16360.0 - hi[0];
+        let moved: String = d.solid(id).unwrap().split_inclusive('\n').map(|l| if l.contains("\"plane\"") || l.contains("\"startposition\"") { shift(l, dx) } else { l.to_string() }).collect();
+        d.put_solid(id, Some(moved)).unwrap();
+        let cut = cut_area(Path::new("m.vmf"), d.render(), &[[15800.0, 0.0, -128.0, 16100.0, 400.0, 640.0]], [15900.0, 100.0, 64.0]).unwrap();
+        let out = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text).unwrap();
+        let walls = sky_walls(&out);
+        assert!(walls.iter().all(|(a, z)| (0..3).all(|k| a[k] >= -16384.0 && z[k] <= 16384.0)));
+        let room_hi = walls.iter().map(|w| w.1[0]).fold(f64::MIN, f64::max) - SEAL;
+        let ground = pieces_of(&out).into_iter().map(|(_, (_, z))| z[0]).fold(f64::MIN, f64::max);
+        assert!(ground <= room_hi + 0.01, "the ground to {ground}, the room to {room_hi}");
+    }
+
+    #[test]
+    fn what_goes_by_its_place_is_not_moved() {
+        let mut t = no_ground();
+        t = with_ent(&t, "logic_auto", "start", "0 0 64", &["\"OnMapSpawn\" \"auto,Enable,,0,-1\""]);
+        t = with_kv(&t, "color_correction", "3000 0 64", &[("targetname", "cc_near"), ("maxfalloff", "200")], &[]);
+        t = with_kv(&t, "color_correction", "3000 100 64", &[("targetname", "cc_all"), ("maxfalloff", "-1")], &[]);
+        t = with_kv(&t, "logic_active_autosave", "3000 200 64", &[("targetname", "auto")], &[]);
+        t = with_kv(&t, "env_sun", "3000 0 1000", &[("targetname", "sun"), ("target", "sunt"), ("use_angles", "0")], &[]);
+        t = with_kv(&t, "info_target", "3000 0 0", &[("targetname", "sunt")], &[]);
+        let cut = cut_area(Path::new("m.vmf"), t, &[AREA], [0.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        let named = |n: &str| d.points().find(|(_, e)| e.get("targetname") == Some(n)).map(|(_, e)| e.clone());
+        assert!(named("cc_near").is_none(), "a colour correction with a reach stays where it works");
+        assert!(named("cc_all").is_some(), "one for the whole map comes in");
+        assert!(named("auto").is_none() && cut.left_out.iter().any(|n| n == "auto"), "the autosave checks distance: {:?}", cut.left_out);
+        let sun = named("sun").expect("the sun comes in");
+        assert_eq!((sun.get("use_angles"), sun.get("angles")), (Some("1"), Some("90 0 0")), "aimed as it was aimed at its target");
+        let walls = sky_walls(&d);
+        for n in ["cc_all", "sun"] {
+            let o = named(n).and_then(|e| e.vec3("origin")).unwrap();
+            assert!(enclosed(&walls, o.map(|v| v as f64)), "{n} at {o:?}");
+        }
+    }
+
+    #[test]
+    fn outputs_by_class_count_as_wiring() {
+        let mut t = no_ground();
+        t = with_kv(&t, "env_tonemap_controller", "3000 0 64", &[], &[]);
+        t = with_kv(&t, "logic_auto", "3000 100 64", &[("targetname", "far_auto")], &["\"OnMapSpawn\" \"env_tonemap_controller,SetBloomScale,2,0,-1\""]);
+        let cut = cut_area(Path::new("m.vmf"), t, &[AREA], [0.0, 0.0, 64.0]).unwrap();
+        assert!(cut.text.contains("far_auto"), "the logic_auto that drives a kept controller comes");
+    }
+
+    #[test]
+    fn a_sky_camera_drawn_into_an_area_stays() {
+        let mut t = no_ground();
+        t = with_kv(&t, "sky_camera", "100 0 64", &[("scale", "16")], &[]);
+        let cut = cut_area(Path::new("m.vmf"), t.clone(), &[AREA], [0.0, 0.0, 64.0]).unwrap();
+        assert!(cut.text.contains("sky_camera"));
+        let cut = cut_area(Path::new("m.vmf"), t, &[[1000.0, 1000.0, -128.0, 1400.0, 1400.0, 640.0]], [1100.0, 1100.0, 64.0]).unwrap();
+        assert!(!cut.text.contains("sky_camera"), "outside the areas its room is not built");
+    }
+
+    #[test]
+    fn a_thing_on_the_edge_is_moved_off_the_sky_wall() {
+        let t = with_kv(&no_ground(), "light", "256 0 64", &[("targetname", "edge_lamp")], &[]);
+        let cut = cut_area(Path::new("m.vmf"), t, &[AREA], [0.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text).unwrap();
+        let o = d.points().find(|(_, e)| e.get("targetname") == Some("edge_lamp")).and_then(|(_, e)| e.vec3("origin")).expect("kept");
+        assert!(o[0] < 255.5, "{o:?}");
+    }
+
+    #[test]
+    fn a_cut_clip_brush_stays_a_clip_brush() {
+        let t = with_box(&no_ground(), [-2000.0, -16.0, 0.0], [2000.0, 16.0, 256.0], "TOOLS/TOOLSPLAYERCLIP");
+        let cut = cut_area(Path::new("m.vmf"), t, &[AREA], [0.0, 0.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text).unwrap();
+        let clip: Vec<Vec<String>> = pieces_of(&d).into_iter().map(|(m, _)| m).filter(|m| m.iter().any(|x| x == "TOOLS/TOOLSPLAYERCLIP")).collect();
+        assert!(!clip.is_empty() && clip.iter().all(|m| m.iter().all(|x| x == "TOOLS/TOOLSPLAYERCLIP")), "{clip:?}");
+    }
+
+    #[test]
+    fn odd_boxes_do_not_panic() {
+        assert!(union_shell(&[], SEAL).is_empty());
+        let _ = union_shell(&[[0.0; 6]], SEAL);
+        assert_eq!(union_shell(&[[10.0, 10.0, 10.0, 0.0, 0.0, 0.0]], SEAL), union_shell(&[[0.0, 0.0, 0.0, 10.0, 10.0, 10.0]], SEAL));
+        assert!(union_shell(&[[f64::NAN, 0.0, 0.0, 10.0, 10.0, 10.0]], SEAL).is_empty());
+        assert!(union_shell(&[[0.0, 0.0, 0.0, 10.0, 10.0, 10.0]], 0.0).is_empty());
+        assert!(fit_part([f64::NAN; 6]).1, "a box that was not a number had to be fitted");
+        let many: Vec<[f32; 6]> = (0..40).map(|i| [i as f32 * 100.0, 0.0, 0.0, i as f32 * 100.0 + 64.0, 64.0, 64.0]).collect();
+        let r = cut_area(Path::new("m.vmf"), new_map(), &many, [0.0, 0.0, 64.0]);
+        assert!(r.as_ref().is_err_and(|e| e.contains("32")), "{:?}", r.map(|c| c.solids));
     }
 }

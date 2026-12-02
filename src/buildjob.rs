@@ -118,15 +118,17 @@ fn area_words(a: &Value) -> String {
         let name = g.get("name").and_then(|x| x.as_str()).map_or("Область".to_string(), |n| format!("Область «{n}»"));
         let what = g.get("what").and_then(|x| x.as_str()).unwrap_or("блоки");
         let verb = if what == "блоки" { "проходят" } else { "проходит" };
-        let m = crate::names::num(crate::plainbuild::REACH / crate::tools::UNITS_PER_M as f64, 0);
         s += &format!("\n{name} расширена: через её границу {verb} {what}");
         if g.get("cut").and_then(|x| x.as_bool()) == Some(true) {
-            s += &format!(", а что дальше {m} м от края, в сборку не вошло");
+            s += ", а что вышло за её новую границу, в сборку не вошло";
         }
         if g.get("past").and_then(|x| x.as_bool()) == Some(true) {
             s += ", землю область взяла целиком";
         }
         s.push('.');
+    }
+    if n("portals") > 0 {
+        s += &format!("\nРазделение видимости в проёмах ({}) в этой сборке выключено: у вырезанного куска карты с ним сборка не проходит. Сборка всей карты его сохранит.", n("portals"));
     }
     if a.get("fitted").and_then(|x| x.as_bool()) == Some(true) {
         s += " Область выходила за край карты или была тоньше 64 — собрана подогнанная.";
@@ -474,6 +476,9 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
         req.areas = Some(parts);
         req.area_names = world.get_resource::<crate::cordon::CordonUi>().map(|u| u.c.build_names());
         mode = "area".into();
+    }
+    if let Some(p) = req.areas.as_ref().filter(|p| p.len() > crate::plainbuild::MAX_PARTS) {
+        return Err(format!("Включено {} коробок областей сборки, а сборка берёт не больше {}. Выключите или уберите лишние области в списке.", p.len(), crate::plainbuild::MAX_PARTS));
     }
     // an area from a file or from the port may reach past the engine's edge or be paper thin
     if let Some(p) = req.areas.as_mut() {

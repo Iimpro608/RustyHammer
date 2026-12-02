@@ -115,7 +115,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
         egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
             theme::mark(ui.ctx(), "card:view", ui.clip_rect());
-            let first = super::things::brush_first(ui, u, actions, ed, b) || super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_other(ui, u, actions, ed, b);
+            // the mechanism card first: its zones switch what they do; the game's own keys of other brush things
+            // go above the block card and leave the mechanism and set blocks under it
+            let first = super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_first(ui, u, actions, ed, b);
+            if !first {
+                super::things::brush_other(ui, u, actions, ed, b);
+            }
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
             // a road is ground to drive on: doors and invisible walls make no sense for it
             if !first && b.road.is_none() {

@@ -58,7 +58,12 @@ def area_field():
     if not ed.rect('cordon:area:0:name'):
         ed.inp({'key_down': 'Alt'}, {'key': '7'}, {'key_up': 'Alt'}, frames=8)
     r = ed.wait_rect('cordon:area:0:name')
-    return r and ed.scroll_to(r, 'cordon:area:0:name', area='opt:tools')
+    if r:
+        ed.scroll_to(r, 'cordon:area:0:name', area='opt:tools')
+        # where the field stands once the panel has stopped moving
+        ed.settle(4)
+        r = ed.wait_rect('cordon:area:0:name')
+    return r
 
 
 try:

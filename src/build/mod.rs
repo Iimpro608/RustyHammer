@@ -840,6 +840,9 @@ pub struct Plan {
     pub neighbours: usize,
     /// Plain brushes the plan replaces («Считать стеной»).
     pub drop_solids: Vec<u64>,
+    /// Per part of `add`, the removed part it is known to be, written again (a neighbour redrawn for its
+    /// joints, a part an operation carries over one for one). The rest are paired by place.
+    pub from: Vec<Option<u64>>,
 }
 
 fn touches(w: &Wall, o: &Wall) -> bool {
@@ -893,6 +896,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
     let mut remove: Vec<u64> = remove.to_vec();
     let mut add = add;
     let n_new = add.len();
+    let mut from = vec![None; n_new];
     for f in parts {
         if gone.contains(&f.ent) {
             continue;
@@ -901,6 +905,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
             if changed.iter().any(|c| touches(w, c) || touches(c, w)) {
                 remove.push(f.ent);
                 add.push(f.built.clone());
+                from.push(Some(f.ent));
             }
         }
     }
@@ -946,10 +951,193 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
         out.push((b, sides));
     }
     let neighbours = out.len() - n_new;
-    Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new() })
+    Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new(), from })
 }
 
-/// Writes a plan as one undo step. Returns the new entity ids.
+/// For each part a plan adds, the entity of a part it removes that it takes over, if any.
+fn reused_entities(world: &World, p: &Plan) -> Vec<Option<u64>> {
+    let cache = world.resource::<BuiltCache>();
+    let known = |i: usize| p.from.get(i).copied().flatten().filter(|e| p.remove.contains(e));
+    let claimed: HashSet<u64> = (0..p.add.len()).filter_map(known).collect();
+    let gone: Vec<(u64, &Built)> = p.remove.iter().filter(|e| !claimed.contains(e)).filter_map(|e| cache.parts.iter().find(|f| f.ent == *e).map(|f| (*e, &f.built))).collect();
+    let open: Vec<usize> = (0..p.add.len()).filter(|i| known(*i).is_none()).collect();
+    let paired = pair_entities(&gone, &open.iter().map(|i| &p.add[*i].0).collect::<Vec<_>>());
+    let mut out: Vec<Option<u64>> = (0..p.add.len()).map(known).collect();
+    for (k, i) in open.into_iter().enumerate() {
+        out[i] = paired[k];
+    }
+    out
+}
+
+/// Plan and height box of a part from its recipe: lo x, lo y, lo z, hi x, hi y, hi z.
+fn part_box(b: &Built) -> [f64; 6] {
+    let mut bx = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+    let mut take = |q: V2, r: f64, z0: f64, z1: f64| {
+        bx = [bx[0].min(q[0] - r), bx[1].min(q[1] - r), bx[2].min(z0), bx[3].max(q[0] + r), bx[4].max(q[1] + r), bx[5].max(z1)];
+    };
+    match &b.part {
+        Part::Wall(w) => [w.a, w.b].iter().for_each(|q| take(*q, w.t / 2.0, w.bottom, w.top)),
+        Part::Slab(s) => s.poly.iter().for_each(|q| take(*q, 0.0, s.z0, s.z1)),
+        Part::Roof(r) => r.rect.iter().for_each(|q| take(*q, r.over, r.zb, r.zb + r.thick + 1.0)),
+        Part::Stair(s) => [s.a, s.b].iter().for_each(|q| take(*q, s.w / 2.0, s.bottom, s.z1)),
+        Part::Fence(f) => [f.a, f.b].iter().for_each(|q| take(*q, 2.0, f.bottom, f.base + f.h)),
+        Part::Ramp(r) => [r.a, r.b].iter().for_each(|q| take(*q, r.w / 2.0, r.bottom, r.z1)),
+    }
+    bx
+}
+
+/// How much two part boxes share, as a share of both together (0 apart, 1 the same). A side thinner than a
+/// unit counts as one, so flat boxes still overlap.
+fn box_overlap(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    let ext = |x: &[f64; 6], k: usize| (x[k + 3] - x[k]).max(1.0);
+    let mut inter = 1.0;
+    for k in 0..3 {
+        let lo = a[k].max(b[k]);
+        let hi = a[k + 3].min(b[k + 3]);
+        if hi < lo {
+            return 0.0;
+        }
+        inter *= (hi - lo).max(1.0).min(ext(a, k)).min(ext(b, k));
+    }
+    let vol = |x: &[f64; 6]| (0..3).map(|k| ext(x, k)).product::<f64>();
+    inter / (vol(a) + vol(b) - inter).max(1e-9)
+}
+
+/// Which removed part's entity each added part takes over. Only within one kind and one room or house; the
+/// pair whose boxes share the most goes first; a part split in two or two made one keeps the entity with
+/// the piece sharing the most. Parts that pair as well crosswise get entities of their own. The one part of
+/// its kind and room left on both sides is the same part moved off its old place. An entity keeps its name, outputs and editor data, so a wrong match would hand them to
+/// another part.
+fn pair_entities(gone: &[(u64, &Built)], add: &[&Built]) -> Vec<Option<u64>> {
+    let key = |b: &Built| (std::mem::discriminant(&b.part), b.group.clone());
+    let gb: Vec<[f64; 6]> = gone.iter().map(|(_, b)| part_box(b)).collect();
+    let ab: Vec<[f64; 6]> = add.iter().map(|b| part_box(b)).collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, b) in add.iter().enumerate() {
+        for (j, (_, o)) in gone.iter().enumerate() {
+            if key(b) == key(o) {
+                let v = box_overlap(&ab[i], &gb[j]);
+                if v > 0.0 {
+                    pairs.push((v, i, j));
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut out = vec![None; add.len()];
+    let mut taken = vec![false; gone.len()];
+    let mut unsure = vec![false; add.len()];
+    let close = |a: f64, b: f64| (a - b).abs() <= 0.02 * a.max(b);
+    for &(v, i, j) in &pairs {
+        if out[i].is_some() || taken[j] || unsure[i] {
+            continue;
+        }
+        // two new parts and two old ones that pair as well crosswise: no telling which is which
+        let at = |a: usize, b: usize| pairs.iter().find(|x| x.1 == a && x.2 == b).map_or(0.0, |x| x.0);
+        let swap = (0..add.len()).find(|&i2| i2 != i && out[i2].is_none() && close(at(i2, j), v) && (0..gone.len()).any(|j2| j2 != j && !taken[j2] && close(at(i, j2), v) && close(at(i2, j2), v)));
+        if let Some(i2) = swap {
+            unsure[i] = true;
+            unsure[i2] = true;
+            continue;
+        }
+        out[i] = Some(gone[j].0);
+        taken[j] = true;
+    }
+    for i in 0..add.len() {
+        if out[i].is_some() || unsure[i] {
+            continue;
+        }
+        let k = key(add[i]);
+        let free_add: Vec<usize> = (0..add.len()).filter(|&x| out[x].is_none() && key(add[x]) == k).collect();
+        let free_gone: Vec<usize> = (0..gone.len()).filter(|&y| !taken[y] && key(gone[y].1) == k).collect();
+        if let ([a], [g]) = (free_add.as_slice(), free_gone.as_slice()) {
+            if !unsure[*a] {
+                out[*a] = Some(gone[*g].0);
+                taken[*g] = true;
+            }
+        }
+    }
+    out
+}
+
+/// Keys of a part's entity the builder writes itself; the rest (a name, a visgroup's mark) are the user's.
+fn own_key(k: &str) -> bool {
+    ["id", "classname", parts::KEY].iter().any(|x| k.eq_ignore_ascii_case(x))
+}
+
+/// What the entities of removed parts that no added part takes over carried of the user's (keys, outputs),
+/// handed to the added part of the same kind sharing the most with each (two walls made one). Per added part.
+fn carried_heads(world: &World, p: &Plan, reuse: &[Option<u64>]) -> (Vec<Option<crate::doc::Head>>, usize) {
+    let cache = world.resource::<BuiltCache>();
+    let ed = world.resource::<Editor>();
+    let mut out: Vec<Option<crate::doc::Head>> = vec![None; p.add.len()];
+    let mut unsure = 0;
+    let ab: Vec<[f64; 6]> = p.add.iter().map(|(b, _)| part_box(b)).collect();
+    for e in &p.remove {
+        if reuse.contains(&Some(*e)) {
+            continue;
+        }
+        let (Some(f), Some(h)) = (cache.parts.iter().find(|f| f.ent == *e), ed.doc.head(*e)) else { continue };
+        if h.conn.trim().is_empty() && h.kv.iter().all(|(k, _)| own_key(k)) {
+            continue;
+        }
+        let gb = part_box(&f.built);
+        let mut near: Vec<(f64, usize)> = (0..p.add.len())
+            .filter(|i| std::mem::discriminant(&p.add[*i].0.part) == std::mem::discriminant(&f.built.part))
+            .map(|i| (box_overlap(&ab[i], &gb), i))
+            .filter(|x| x.0 > 0.0)
+            .collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // two parts that take as much of it: handing its name to either could be the wrong one
+        if near.len() > 1 && near[0].0 - near[1].0 <= 0.02 * near[0].0 {
+            unsure += 1;
+            continue;
+        }
+        if let Some(&(_, i)) = near.first() {
+            let c = out[i].get_or_insert_with(crate::doc::Head::default);
+            for (k, v) in h.kv.iter().filter(|(k, _)| !own_key(k)) {
+                if c.get(k).is_none() {
+                    c.set(k, v.clone());
+                }
+            }
+            c.conn = merged_conn(&c.conn, &h.conn, ed.doc.line_break());
+        }
+    }
+    (out, unsure)
+}
+
+/// One connections block from two: the outputs of `extra` after those of `base`.
+fn merged_conn(base: &str, extra: &str, nl: &str) -> String {
+    if extra.trim().is_empty() {
+        return base.to_string();
+    }
+    let rows = |c: &str| -> Vec<String> {
+        let mut v = Vec::new();
+        let mut depth = 0i32;
+        for l in c.lines() {
+            let t = l.trim();
+            if depth >= 1 && t.starts_with('"') {
+                v.push(t.to_string());
+            }
+            depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+        }
+        v
+    };
+    let mut all = rows(base);
+    for r in rows(extra) {
+        if !all.contains(&r) {
+            all.push(r);
+        }
+    }
+    let mut out = format!("\tconnections{nl}\t{{{nl}");
+    for r in all {
+        out.push_str(&format!("\t\t{r}{nl}"));
+    }
+    out.push_str(&format!("\t}}{nl}"));
+    out
+}
+
+/// Writes a plan as one undo step. Returns the entity ids of the parts it adds.
 pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, String> {
     seam_check(world, &p)?;
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
@@ -971,15 +1159,50 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
             }
         }
     }
+    // A part built anew keeps the entity of the part it replaces: the file
+    // keeps its block, only the recipe and the brushes change, and undo after a save finds it again.
+    let reuse = reused_entities(world, &p);
+    let (carried, unsure) = carried_heads(world, &p, &reuse);
     let mut ents = Vec::new();
     let round = round_groups(world, &p.add);
+    let mut heads = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
         let nl = ed.doc.line_break();
-        for (b, sides) in &p.add {
-            let eid = ed.doc.alloc_id();
+        for (((b, sides), old), extra) in p.add.iter().zip(&reuse).zip(&carried) {
+            let recipe = parts::format(b);
+            let eid = old.unwrap_or_else(|| ed.doc.alloc_id());
             ents.push(eid);
-            let kv = vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), parts::format(b))];
+            let with = |h: &mut crate::doc::Head| {
+                h.set(parts::KEY, recipe.clone());
+                if let Some(x) = extra {
+                    for (k, v) in &x.kv {
+                        if h.get(k).is_none() {
+                            h.set(k, v.clone());
+                        }
+                    }
+                    h.conn = merged_conn(&h.conn, &x.conn, nl);
+                }
+            };
+            let owner = match old.and_then(|e| ed.doc.head(e).map(|h| (e, h))) {
+                // a part of the file keeps its block: only the recipe (and what a merged part brings) changes
+                Some((e, before)) if ed.doc.has_slot(e) => {
+                    let mut after = before.clone();
+                    with(&mut after);
+                    heads.push((eid, before, after));
+                    SolidOwner::Entity(eid)
+                }
+                // one not saved yet: written anew with all it had
+                Some((_, mut h)) => {
+                    with(&mut h);
+                    SolidOwner::New { id: eid, kv: h.kv.into_iter().filter(|(k, _)| k != "id").collect(), conn: h.conn }
+                }
+                None => {
+                    let mut h = crate::doc::Head { kv: vec![("classname".to_string(), "func_detail".to_string())], conn: String::new() };
+                    with(&mut h);
+                    SolidOwner::New { id: eid, kv: h.kv, conn: h.conn }
+                }
+            };
             // the long faces of a round tower's walls shade as one curve; ends, reveals and caps stay sharp
             let along = match (&b.part, &b.group) {
                 (Part::Wall(w), Some(g)) if round.contains(g) => Some(unit2(sub2(w.b, w.a))),
@@ -991,14 +1214,19 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
                     Some(d) => crate::reshape::smooth_sides(&text, 1, |n| n[2].abs() < 0.01 && (n[0] * d[0] + n[1] * d[1]).abs() < 0.05),
                     None => text,
                 };
-                solids.push((sid, Some(text), SolidOwner::New { id: eid, kv: kv.clone(), conn: String::new() }));
+                solids.push((sid, Some(text), owner.clone()));
             }
         }
     }
     let mut leaves = leaf_changes(world, &p);
     leaves.extend(hatch_changes(world, &p));
     editor::apply_mixed(world, label, leaves, solids)?;
+    editor::join_heads(world, heads)?;
     refresh(world);
+    if unsure > 0 {
+        let msg = crate::cmds::fill("Имя и выходы убранной части не перенесены: две новые части стоят на её месте одинаково. Задайте их на нужной части заново ({key:edit.undo} вернёт как было)");
+        crate::ui::modebar::say(world, msg, None);
+    }
     // the slope note was for a place still to be built on; once something stands there it would level under it
     world.resource_mut::<BuildUi>().steep = None;
     Ok(ents)
@@ -1404,7 +1632,7 @@ fn part_json_of(f: &Found) -> Value {
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "thick": r.thick, "mats": [&r.roof, &r.under, &r.edge, &r.out, &r.inn], "fill": r.fill, "stop": r.stop, "attic": r.attic,
             "holes": r.holes.iter().zip(roof::layout(r)).map(|(h, p)| json!({"kind": h.kind, "w": h.w, "l": h.l, "want": r.hole_at(h),
-                "placed": p.as_ref().map(|p| json!({"slope": p.slope, "c": p.c, "z": p.top.at(p.c), "top": [p.top.c, p.top.g[0], p.top.g[1]], "hole": p.hole, "foot": p.foot}))})).collect::<Vec<_>>(),
+                "placed": p.as_ref().map(|p| json!({"slope": p.slope, "c": p.c, "z": p.top.at(p.c), "top": [p.top.c, p.top.g[0], p.top.g[1]], "hole": p.hole, "foot": p.foot, "stand": p.stand}))})).collect::<Vec<_>>(),
             "brushes": f.solids.len(), "group": f.built.group}),
     }
 }
@@ -1646,16 +1874,64 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     _ => vec![e],
                 };
                 let room_gone = gone.len() > 1;
-                let mut gone = plinth::deleted(&c.parts, &gone);
+                // a wall of the removed room that the next room leans on is written again in that room, so the plinth
+                // under it still carries a wall that stays
+                let shared = room::kept_shared(&c.parts, &gone);
+                let held: Vec<u64> = gone.iter().copied().filter(|e| !shared.iter().any(|x| x.0 == *e)).collect();
+                let mut gone = plinth::deleted(&c.parts, &held);
+                gone.extend(shared.iter().map(|x| x.0));
+                let walls_gone = gone.clone();
+                let alone: HashMap<u64, Built> = plinth::kept_alone(&c.parts, &gone).into_iter().collect();
+                // per part written: the part it is, when it is one already on the map
                 let mut add = Vec::new();
-                for (e, b) in plinth::kept_alone(&c.parts, &gone) {
-                    gone.push(e);
-                    add.push(b);
+                let mut same: Vec<Option<u64>> = Vec::new();
+                for f in c.parts.iter().filter(|f| !walls_gone.contains(&f.ent)) {
+                    match (plinth::fitted_after(&c.parts, f.ent, &walls_gone, &shared), &f.built.part) {
+                        // a plinth that carried the removed walls too is cut back to the rooms left on it
+                        (Some(pieces), Part::Slab(s)) => {
+                            gone.push(f.ent);
+                            for (k, (poly, group)) in pieces.into_iter().enumerate() {
+                                add.push(Built { part: Part::Slab(parts::Slab { poly, ..s.clone() }), group });
+                                same.push((k == 0).then_some(f.ent));
+                            }
+                        }
+                        _ => {
+                            if let Some(b) = alone.get(&f.ent) {
+                                gone.push(f.ent);
+                                add.push(b.clone());
+                                same.push(Some(f.ent));
+                            }
+                        }
+                    }
                 }
-                // `gone` already holds the shared wall: it is written again in the room it still closes
-                add.extend(room::kept_shared(&c.parts, &gone).into_iter().map(|x| x.1));
+                // a piece left under a kept wall alone joins the plinth of the room it now closes, when the two
+                // make one block
+                let mut i = 0;
+                while i < add.len() {
+                    let joined = match &add[i].part {
+                        Part::Slab(s) if s.kind == "found" => c.parts.iter().filter(|f| !gone.contains(&f.ent) && f.built.group == add[i].group).find_map(|f| match &f.built.part {
+                            Part::Slab(o) if o.kind == "found" && (o.z0 - s.z0).abs() < 0.5 && (o.z1 - s.z1).abs() < 0.5 => plinth::joined(&s.poly, &o.poly).map(|u| (f.ent, Built { part: Part::Slab(parts::Slab { poly: u, ..o.clone() }), group: f.built.group.clone() })),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    match joined {
+                        Some((e, b)) => {
+                            gone.push(e);
+                            add[i] = b;
+                            same[i] = Some(e);
+                        }
+                        None => i += 1,
+                    }
+                }
+                same.extend(shared.iter().map(|x| Some(x.0)));
+                add.extend(shared.into_iter().map(|x| x.1));
                 let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
-                (plan(&c.parts, &gone, add)?, label)
+                let mut p = plan(&c.parts, &gone, add)?;
+                for (i, e) in same.into_iter().enumerate() {
+                    p.from[i] = e;
+                }
+                (p, label)
             };
             let n = p.neighbours;
             commit(world, label, p)?;
@@ -1876,7 +2152,7 @@ pub fn fence_line(world: &mut World, pts: &[V2]) -> Result<Vec<u64>, String> {
     presets(world);
     ensure_mats(world);
     refresh(world);
-    let mut all = Plan { remove: Vec::new(), add: Vec::new(), neighbours: 0, drop_solids: Vec::new() };
+    let mut all = Plan { remove: Vec::new(), add: Vec::new(), neighbours: 0, drop_solids: Vec::new(), from: Vec::new() };
     for w in pts.windows(2) {
         if len2(sub2(w[1], w[0])) < 16.0 {
             continue;
@@ -2873,9 +3149,10 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     } else {
         area_frame(world, f, kind, draw);
     }
-    let del = kind == Kind::Opening && {
+    // Delete belongs to the tool here: an opening under the cursor, or the part picked in «Править»
+    let del = {
         let u = world.resource::<BuildUi>();
-        u.hover_op.is_some() || u.hover_roof.is_some() || u.hover_hatch
+        (kind == Kind::Opening && (u.hover_op.is_some() || u.hover_roof.is_some() || u.hover_hatch)) || (kind == Kind::Edit && u.sel.is_some())
     };
     world.resource_mut::<crate::ui::UiState>().build_delete = del;
     if on_ground && !over_ui && ray.is_some() {
@@ -3119,7 +3396,7 @@ fn alt_words(u: &mut BuildUi) -> bool {
         return false;
     }
     u.readout = Some(format!("Высота стены {}", crate::ui::lift::words(u.height as f32)));
-    u.hint = "мышь вверх — выше, вниз — ниже · низ стоит на месте · Ctrl — без шага · отпустите Alt — высота останется · Esc — как было".into();
+    u.hint = "ведите мышь вверх — выше, вниз — ниже · низ стоит на месте · с Ctrl — без шага · отпустите Alt — высота останется · Esc — как было".into();
     true
 }
 
@@ -3263,13 +3540,13 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
             _ => format!("{} {} × {} по скату", kind.1.to_lowercase(), fmt_len(ow), fmt_len(oh)),
         });
         u.hint = if slide.is_some() {
-            "отпустите — окно встанет здесь · {mouse:right} — отмена".into()
+            "отпустите — проём встанет здесь · {mouse:right} — отмена".into()
         } else if hover.is_some() {
-            "тяните — сдвинуть по крыше · Delete — заделать".into()
+            "{mouse:drag} по проёму — сдвинуть его по крыше · Delete — заделать".into()
         } else if hit.is_some() {
-            format!("{{mouse:left}} — {} здесь · Ctrl — без привязки", kind.1.to_lowercase())
+            format!("{{mouse:left}} по скату — {} здесь · Ctrl — без привязки", kind.1.to_lowercase())
         } else {
-            "наведите на скат построенной крыши · Esc — выйти".into()
+            "наведите мышь на скат построенной крыши · Esc — выйти".into()
         };
     }
     if keys.just_pressed(KeyCode::Delete) && slide.is_none() {
@@ -3577,11 +3854,11 @@ fn ladder_hatch_frame(world: &mut World, f: &Frame) {
         u.hint = if slide.is_some() {
             "отпустите — люк встанет здесь, лестница с ним · {mouse:right} — отмена".into()
         } else if hole.is_some() {
-            "тяните — сдвинуть люк · Delete — заделать люк и убрать лестницу".into()
+            "{mouse:drag} по люку — сдвинуть люк · Delete — заделать люк и убрать лестницу".into()
         } else if target.is_some() {
-            "{mouse:left} — люк и лестница к нему от пола · Ctrl — без привязки".into()
+            "{mouse:left} по потолку — люк и лестница к нему от пола · Ctrl — без привязки".into()
         } else {
-            "наведите на потолок снизу или на пол под потолком · Esc — выйти".into()
+            "наведите мышь на потолок снизу или на пол под потолком · Esc — выйти".into()
         };
     }
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
@@ -4242,8 +4519,8 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
         let tall = crate::ui::lift::words(u.height as f32);
         u.hint = match &draw {
             None => format!("{{mouse:drag}} по земле — стена · {{mouse:left}} — начать цепочку · зажмите Alt и ведите мышь вверх-вниз — высота стены ({tall}) · Esc — выйти"),
-            Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена · Ctrl — без привязки · Alt — высота".into(),
-            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · Alt — высота · Esc — отмена".into(),
+            Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена · Ctrl — без привязки · зажмите Alt и ведите мышь — высота".into(),
+            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · зажмите Alt и ведите мышь — высота · Esc — отмена".into(),
         };
         alt_words(&mut u);
     }
@@ -4486,7 +4763,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         } else if let Some(d) = &draw {
             if d.press.is_some() { "отпустите — поставить · {mouse:right} — отмена".into() } else { "{mouse:left} — второй угол · Esc — отмена".into() }
         } else if kind == Kind::Room {
-            format!("{{mouse:drag}} по земле — комната · стрелки на стенах — сдвинуть стену · Alt + мышь вверх-вниз — высота стен ({}) · Esc — выйти", crate::ui::lift::words(u.height as f32))
+            format!("{{mouse:drag}} по земле — комната · стрелки на стенах — сдвинуть стену · зажмите Alt и ведите мышь вверх-вниз — высота стен ({}) · Esc — выйти", crate::ui::lift::words(u.height as f32))
         } else if kind == Kind::Found {
             "{mouse:drag} по земле — фундамент; стены потом встанут на него · Esc — выйти".into()
         } else if u.fill_ok.is_some() {
@@ -4549,5 +4826,78 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
                 world.resource_mut::<BuildUi>().draw = Some(d);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall(a: &str, b: &str) -> Built {
+        parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=STONE/STONEWALL006A mi=PLASTER/PLASTERWALL003A me=WOOD/WOODBEAM001A g=r1")).unwrap()
+    }
+
+    #[test]
+    fn rebuilt_parts_keep_their_entities() {
+        let (n, e, w) = (wall("-256,384", "192,384"), wall("192,384", "192,32"), wall("-256,32", "-256,384"));
+        let floor = parts::parse("slab1 k=floor p=-250,38;186,38;186,378;-250,378 z=16,20 mt=WOOD/WOODFLOOR005A mb=WOOD/MILBEAMS001 mr=WOOD/WOODBEAM001A g=r1").unwrap();
+        // the north wall goes; its neighbours are drawn again, the east one a little shorter
+        let e2 = wall("192,372", "192,32");
+        let got = pair_entities(&[(75, &n), (83, &e), (91, &w), (107, &floor)], &[&w, &e2, &floor]);
+        assert_eq!(got, vec![Some(91), Some(83), Some(107)]);
+        // a part of a kind nothing removed gets an entity of its own
+        let ceiling = parts::parse("slab1 k=ceiling p=0,0;8,0;8,8 z=160,164 mt=A mb=B mr=C g=r1").unwrap();
+        assert_eq!(pair_entities(&[(75, &n)], &[&ceiling]), vec![None]);
+    }
+
+    fn wall_in(a: &str, b: &str, g: &str) -> Built {
+        parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=A mi=B me=C g={g}")).unwrap()
+    }
+
+    #[test]
+    fn similar_parts_keep_their_own_entities() {
+        // the east and west walls of one room, both made longer by a move of the north one; listed the other
+        // way round, each still takes its own
+        let (e, w) = (wall("192,32", "192,384"), wall("-256,32", "-256,384"));
+        let (e2, w2) = (wall("192,32", "192,448"), wall("-256,32", "-256,448"));
+        assert_eq!(pair_entities(&[(10, &e), (11, &w)], &[&w2, &e2]), vec![Some(11), Some(10)]);
+        // the same walls of two houses next to each other, both drawn again in one step
+        let (a, b) = (wall_in("0,0", "0,256", "r1"), wall_in("400,0", "400,256", "r2"));
+        let (a2, b2) = (wall_in("0,0", "0,256", "r1"), wall_in("400,0", "400,256", "r2"));
+        assert_eq!(pair_entities(&[(20, &b), (21, &a)], &[&a2, &b2]), vec![Some(21), Some(20)]);
+        // a house's wall never takes the entity of the other house's wall, even one in the same place
+        assert_eq!(pair_entities(&[(30, &wall_in("0,0", "0,256", "r2"))], &[&a2]), vec![None]);
+        // a wall split in two: the longer piece keeps it
+        let whole = wall_in("0,0", "0,300", "r1");
+        let (p1, p2) = (wall_in("0,0", "0,100", "r1"), wall_in("0,100", "0,300", "r1"));
+        assert_eq!(pair_entities(&[(40, &whole)], &[&p1, &p2]), vec![None, Some(40)]);
+        // two the same in one place, crosswise as good: neither is guessed
+        let d = wall_in("0,0", "0,100", "r1");
+        assert_eq!(pair_entities(&[(50, &d), (51, &d)], &[&d, &d]), vec![None, None]);
+    }
+
+    #[test]
+    fn a_neighbour_drawn_again_is_known_by_its_entity() {
+        // the north wall moved: the east and west walls touching it are written again as themselves
+        let f = |ent: u64, b: Built| Found { ent, solids: vec![], built: b };
+        let parts = vec![f(1, wall("-256,384", "192,384")), f(2, wall("192,384", "192,32")), f(3, wall("-256,32", "-256,384"))];
+        let p = plan(&parts, &[1], vec![wall("-256,448", "192,448")]).unwrap();
+        assert_eq!(p.from.len(), p.add.len());
+        assert_eq!(p.from[0], None);
+        let known: Vec<u64> = p.from[1..].iter().map(|x| x.unwrap()).collect();
+        assert_eq!(known.len(), 2);
+        for (i, e) in known.iter().enumerate() {
+            let at = parts.iter().find(|x| x.ent == *e).unwrap();
+            assert_eq!(parts::format(&p.add[i + 1].0), parts::format(&at.built));
+        }
+    }
+
+    #[test]
+    fn merged_outputs_keep_both() {
+        let a = "\tconnections\n\t{\n\t\t\"OnPressed\" \"door1,Open,,0,-1\"\n\t}\n";
+        let b = "\tconnections\n\t{\n\t\t\"OnPressed\" \"door2,Open,,0,-1\"\n\t\t\"OnPressed\" \"door1,Open,,0,-1\"\n\t}\n";
+        assert_eq!(merged_conn(a, b, "\n"), "\tconnections\n\t{\n\t\t\"OnPressed\" \"door1,Open,,0,-1\"\n\t\t\"OnPressed\" \"door2,Open,,0,-1\"\n\t}\n");
+        assert_eq!(merged_conn(a, "", "\n"), a);
+        assert!(merged_conn("", b, "\n").contains("door2"));
     }
 }

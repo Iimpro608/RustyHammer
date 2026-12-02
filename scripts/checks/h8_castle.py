@@ -94,7 +94,8 @@ try:
         mid = ((w['a'][0] + w['b'][0]) / 2, (w['a'][1] + w['b'][1]) / 2)
         ed.inp({'move': px((mid[0], mid[1] - 32, w['base'] + 90))[0]}, {'wait': 6}, frames=4)
         ed.inp({'click': 'left'}, frames=10)
-        g = [x for x in of('wall') if x['ent'] != w['ent'] and x['t'] == 64]
+        # the wall drawn again with the gate keeps its entity
+        g = [x for x in of('wall') if x['group'] is None and x['t'] == 64]
         ops = g[0]['ops'] if g else []
         check(len(ops) == 1 and ops[0]['arch'] and ops[0]['w'] == 128, f'gate with a round top: {ops}')
     ed.shot('1_gate')

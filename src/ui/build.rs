@@ -581,22 +581,17 @@ fn kind_rows(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi) {
             });
             let roof_tips = ["Стеклянное окно, лежащее в скате: свет на чердак", "Открытый люк в скате: вылезти на крышу", "Домик с окном и своей двускатной крышей, врезанный в скат"];
             let roof_icons = [Icon::RoofWindow, Icon::RoofHatch, Icon::Dormer];
-            prop::row(ui, "В крыше", "{mouse:left} по скату построенной крыши", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (k, (code, name)) in roofhole::KINDS.iter().enumerate() {
-                        let r = theme::chip(ui, set, Some(roof_icons[k]), name, None, b.op_kind == OP_ROOF + k).on_hover_text(roof_tips[k]);
-                        theme::mark(ui.ctx(), format!("build:op:roof_{code}"), r.rect);
-                        if r.clicked() && b.op_kind != OP_ROOF + k {
-                            b.op_kind = OP_ROOF + k;
-                            (b.op_w, b.op_h) = if *code == "hatch" { (40.0, 40.0) } else { (40.0, 48.0) };
-                        }
-                    }
-                });
+            prop::row(ui, "В крыше", "{mouse:left} по скату построенной крыши ставит проём", |ui| {
+                let cells: Vec<prop::Cell> = roofhole::KINDS.iter().enumerate().map(|(k, (code, name))| prop::Cell::new(*name, format!("build:op:roof_{code}")).tip(roof_tips[k]).icon(roof_icons[k])).collect();
+                let now = (OP_ROOF..OP_ROOF + roofhole::KINDS.len()).contains(&b.op_kind).then(|| b.op_kind - OP_ROOF);
+                if let Some(k) = prop::icon_choice(ui, set, "op_roof", &cells, now).filter(|k| Some(*k) != now) {
+                    b.op_kind = OP_ROOF + k;
+                    (b.op_w, b.op_h) = if roofhole::KINDS[k].0 == "hatch" { (40.0, 40.0) } else { (40.0, 48.0) };
+                }
             });
-            prop::row(ui, "В потолке", "{mouse:left} по потолку снизу или по полу под ним", |ui| {
-                let r = theme::chip(ui, set, Some(Icon::LadderHatch), "Люк с лестницей", None, b.op_kind == OP_LADDER).on_hover_text("Дыра в потолке и лестница к ней от пола: залезть на чердак");
-                theme::mark(ui.ctx(), "build:op:ladder_hatch", r.rect);
-                if r.clicked() && b.op_kind != OP_LADDER {
+            prop::row(ui, "В потолке", "{mouse:left} по потолку снизу или по полу под ним ставит люк", |ui| {
+                let cells = [prop::Cell::new("Люк с лестницей", "build:op:ladder_hatch").tip("Дыра в потолке и лестница к ней от пола: залезть на чердак").icon(Icon::LadderHatch)];
+                if prop::icon_choice(ui, set, "op_ladder", &cells, (b.op_kind == OP_LADDER).then_some(0)).is_some() && b.op_kind != OP_LADDER {
                     b.op_kind = OP_LADDER;
                     (b.op_w, b.op_h) = (40.0, 48.0);
                 }

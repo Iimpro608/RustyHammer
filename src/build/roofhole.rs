@@ -290,6 +290,8 @@ pub struct Place {
     pub hole: Vec<V2>,
     /// Everything the opening takes on the slope, in plan.
     pub foot: Vec<V2>,
+    /// Where its walls stand on the slope, in plan; the slope is not cut there. The hole itself for a window.
+    pub stand: Vec<V2>,
     /// The slope's top.
     pub top: ZPlane,
 }
@@ -318,7 +320,9 @@ pub fn place(slope: usize, poly: &[(V2, Lab)], under: ZPlane, lift: f64, flat_ax
     };
     let pl: Vec<V2> = poly.iter().map(|p| p.0).collect();
     let cos = pitch.to_radians().cos();
-    let (hole_at, foot_at): (Box<dyn Fn(V2) -> Vec<V2>>, Vec<V2>) = if h.kind == "dormer" {
+    // (hole, stand) round a middle
+    type At = Box<dyn Fn(V2) -> (Vec<V2>, Vec<V2>)>;
+    let (hole_at, foot_at): (At, Vec<V2>) = if h.kind == "dormer" {
         if pitch < DORMER_MIN_PITCH - 1e-6 {
             return None;
         }
@@ -331,14 +335,18 @@ pub fn place(slope: usize, poly: &[(V2, Lab)], under: ZPlane, lift: f64, flat_ax
         if hw - t < 8.0 {
             return None;
         }
-        (Box::new(move |c: V2| quad(c, u, v, -hw + t, hw - t, bf + t, bf + cheek)), foot)
+        (Box::new(move |c: V2| (quad(c, u, v, -hw + t, hw - t, bf + t, bf + cheek), quad(c, u, v, -hw, hw, bf, bf + cheek))), foot)
     } else {
         let (hu, hv) = (h.w / 2.0, h.l * cos / 2.0);
-        (Box::new(move |c: V2| quad(c, u, v, -hu, hu, -hv, hv)), quad([0.0, 0.0], u, v, -hu, hu, -hv, hv))
+        (Box::new(move |c: V2| {
+            let q = quad(c, u, v, -hu, hu, -hv, hv);
+            (q.clone(), q)
+        }), quad([0.0, 0.0], u, v, -hu, hu, -hv, hv))
     };
     let c = fit(&pl, &foot_at, q)?;
     let foot: Vec<V2> = foot_at.iter().map(|f| add2(c, *f)).collect();
-    Some(Place { slope, c, u, v, hole: hole_at(c), foot, top: ZPlane { c: under.c + lift, g } })
+    let (hole, stand) = hole_at(c);
+    Some(Place { slope, c, u, v, hole, foot, stand, top: ZPlane { c: under.c + lift, g } })
 }
 
 /// The pane in a roof window: the whole hole from the underside to the top, so its corners are the hole's.
@@ -359,9 +367,14 @@ pub struct DormerMats<'a> {
 /// The brushes of a dormer at `p` on a slope with underside `under` and slab height `lift`: its two roof
 /// slopes running into the slope along the valleys, two cheeks, and a front with a window. The dormer's
 /// roof has the slope's pitch, so the valleys are straight and its slab is as thick as the slope's.
+///
+/// Wherever two of its faces meet, a corner of one is a corner of the other: the front is split where the
+/// cheeks meet it, and each roof slab is split where the front's peak and the cheek's end touch its edges. Its
+/// walls stand on whole pieces of the slope (`Place::stand` is not cut, which keeps the baked light under the
+/// slope even); vbsp mends the corners that leaves on the slope's edges.
 pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: &DormerMats) -> Result<Vec<Vec<SideSpec>>, String> {
     let tan = pitch.to_radians().tan();
-    let (hw, depth, _) = dormer_depth(h, tan);
+    let (hw, depth, cheek) = dormer_depth(h, tan);
     let (u, v, c) = (p.u, p.v, p.c);
     let bf = -depth / 2.0;
     let t = DORMER_T;
@@ -370,6 +383,8 @@ pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: 
     let at = |a: f64, b: f64| add2(c, add2(mul2(u, a), mul2(v, b)));
     let zf = top.at(at(0.0, bf));
     let ze = zf + h.l;
+    // the slope's top at the front's back: the front above it is level-footed, the sill below follows the slope
+    let zs = top.at(at(0.0, bf + t));
     // undersides of the dormer's two slopes, falling to its outer faces at a = -hw and a = hw
     let cu = dot2(c, u);
     let left = ZPlane { c: ze + (hw - cu) * tan, g: mul2(u, tan) };
@@ -377,21 +392,58 @@ pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: 
     let lifted = |z: ZPlane| ZPlane { c: z.c + lift, g: z.g };
     let rim = Lab::Rim;
     let far = depth + h.w;
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<SideSpec>> = Vec::new();
     let roof_mat = |l: Lab| if l == rim { m.edge.to_string() } else { geom::NODRAW.to_string() };
-    for (a0, a1, z, labs) in [(-hw - o, 0.0, left, [rim, JOINT, JOINT, rim]), (0.0, hw + o, right, [rim, rim, JOINT, JOINT])] {
+    // the line through plan points `a` and `b`, as halve takes it
+    let line = |a: V2, b: V2| {
+        let e = unit2(sub2(b, a));
+        (a, [e[1], -e[0]])
+    };
+    let halved = |pieces: Vec<Vec<(V2, Lab)>>, (a, n): (V2, V2)| -> Vec<Vec<(V2, Lab)>> {
+        pieces.into_iter().flat_map(|q| match halve(&q, a, n, JOINT) {
+            Some((x, y)) => vec![x, y],
+            None => vec![q],
+        }).collect()
+    };
+    for (s, z, labs) in [(-1.0, left, [rim, JOINT, JOINT, rim]), (1.0, right, [rim, rim, JOINT, JOINT])] {
+        let (a0, a1) = if s < 0.0 { (-hw - o, 0.0) } else { (0.0, hw + o) };
         let poly: Vec<(V2, Lab)> = [(a0, bf - o), (a1, bf - o), (a1, bf + far), (a0, bf + far)].iter().zip(labs).map(|((a, b), l)| (at(*a, *b), l)).collect();
-        // where its top goes under the slope's top is the valley
-        let poly = above(&poly, z, under);
-        if poly.len() < 3 {
+        // The slab runs up to where its underside reaches the slope's top; past that, up to where its top does,
+        // a wedge on the slope carries its top on, so the two never overlap.
+        let slab = above(&poly, z, top);
+        let wedge = above(&above(&poly, z, under), top, z);
+        if slab.len() < 3 {
             return Err("слуховое окно: скат не сошёлся".into());
         }
-        let pc = Piece { poly, lo: z, hi: lifted(z), lo_mat: m.under.into(), hi_mat: m.roof.into() };
-        out.push(geom::piece_sides(&pc, &roof_mat, &|_, _| None));
+        let whole = geom::piece_sides(&Piece { poly: slab.clone(), lo: z, hi: lifted(z), lo_mat: m.under.into(), hi_mat: m.roof.into() }, &roof_mat, &|_, _| None);
+        let caps = whole[whole.len() - 2..].to_vec();
+        // the front's peak at its face and at its back lies on the ridge, the cheek's end on the valley
+        let rim_front = at(s * (hw + o), bf - o);
+        let cheek_end = at(s * hw, bf + cheek);
+        let parts = halved(halved(vec![slab], line(at(0.0, bf), rim_front)), line(at(0.0, bf + t), cheek_end));
+        for q in parts {
+            let mut sides = geom::piece_sides(&Piece { poly: q, lo: z, hi: lifted(z), lo_mat: m.under.into(), hi_mat: m.roof.into() }, &roof_mat, &|_, _| None);
+            let k = sides.len();
+            sides[k - 2..].clone_from_slice(&caps);
+            out.push(sides);
+        }
+        if wedge.len() >= 3 && geom::area(&wedge).abs() > 0.25 {
+            // split where the slab's pieces meet its edge, from the cheek's end to the wedge's outer foot
+            let foot = wedge.iter().map(|q| q.0).filter(|q| dot2(sub2(*q, c), u) * s > hw).max_by(|x, y| dot2(*x, v).total_cmp(&dot2(*y, v)));
+            let parts = match foot {
+                Some(f) => halved(vec![wedge], line(cheek_end, f)),
+                None => vec![wedge],
+            };
+            for q in parts {
+                let mut sides = geom::piece_sides(&Piece { poly: q, lo: top, hi: lifted(z), lo_mat: geom::NODRAW.into(), hi_mat: m.roof.into() }, &roof_mat, &|_, _| None);
+                let k = sides.len();
+                sides[k - 2] = caps[0].clone();
+                out.push(sides);
+            }
+        }
     }
     // cheeks: on the slope's top, up to the dormer's underside, ending square with the hole so the hole's
     // back corners are theirs; the sliver past that, under the dormer's roof, is open to the inside
-    let (_, _, cheek) = dormer_depth(h, tan);
     let wall_mat = |l: Lab| match l {
         Lab::Outer => m.out.to_string(),
         Lab::Inner => m.inn.to_string(),
@@ -406,23 +458,39 @@ pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: 
         let pc = Piece { poly, lo: top, hi: z, lo_mat: geom::NODRAW.into(), hi_mat: geom::NODRAW.into() };
         out.push(geom::piece_sides(&pc, &wall_mat, &|_, _| None));
     }
-    // the front, in its own plane: (a, z), from its foot on the slope's top to the dormer's underside
+    // the sill: from the slope's top to the level foot of the rest of the front, split where the cheeks stand
+    let o_mat = |l: Lab| if l == Lab::Outer { m.out.to_string() } else { geom::NODRAW.to_string() };
+    let ot = Lab::Outer;
+    for (a0, a1, labs) in [(-hw, -hw + t, [ot, JOINT, JOINT, ot]), (-hw + t, hw - t, [ot, JOINT, JOINT, JOINT]), (hw - t, hw, [ot, ot, JOINT, JOINT])] {
+        let poly: Vec<(V2, Lab)> = [(a0, bf), (a1, bf), (a1, bf + t), (a0, bf + t)].iter().zip(labs).map(|((a, b), l)| (at(*a, *b), l)).collect();
+        out.push(geom::piece_sides(&Piece { poly, lo: top, hi: ZPlane::flat(zs), lo_mat: geom::NODRAW.into(), hi_mat: geom::NODRAW.into() }, &o_mat, &|_, _| None));
+    }
+    // the front over the sill, in its own plane: (a, z). The cheeks stand behind its two ends, so these are
+    // pieces of their own; the middle is split round the window with joints to its corners only.
     let zr = ze + hw * tan;
-    let ring: Vec<(V2, Lab)> = vec![([-hw, zf], Lab::Rim), ([hw, zf], Lab::Outer), ([hw, ze], JOINT), ([0.0, zr], JOINT), ([-hw, ze], Lab::Outer)];
-    let ww = (h.w - 2.0 * t - 2.0 * FRAME).max(8.0);
-    let (w0, w1) = (zf + FRAME, (ze - FRAME).max(zf + FRAME + 8.0));
-    let win = vec![[-ww / 2.0, w0], [ww / 2.0, w0], [ww / 2.0, w1], [-ww / 2.0, w1]];
-    // the foot sits on the roof: no corner on it
-    let ring: Vec<(V2, Lab)> = ring.into_iter().map(|(p, l)| (p, if l == Lab::Rim { JOINT } else { l })).collect();
-    let pieces = split(&ring, &win, Lab::Cut { reveal: true }).ok_or("слуховое окно: окно не помещается в стенку")?;
+    let zi = ze + t * tan;
     let front_mat = |l: Lab| match l {
         Lab::Outer => m.out.to_string(),
         Lab::Cut { .. } => m.edge.to_string(),
         _ => geom::NODRAW.to_string(),
     };
-    let mut fronts: Vec<Vec<SideSpec>> = pieces.iter().map(|p| upright(p, c, u, v, bf, bf + t, &front_mat, m.out, m.inn)).collect();
-    geom::stagger(&mut fronts, 4096.0);
+    let mut fronts: Vec<Vec<SideSpec>> = Vec::new();
+    let ends: [Vec<(V2, Lab)>; 2] = [
+        vec![([-hw, zs], JOINT), ([-hw + t, zs], JOINT), ([-hw + t, zi], JOINT), ([-hw, ze], ot)],
+        vec![([hw - t, zs], JOINT), ([hw, zs], ot), ([hw, ze], JOINT), ([hw - t, zi], JOINT)],
+    ];
+    for e in &ends {
+        fronts.push(upright(e, c, u, v, bf, bf + t, &front_mat, m.out, geom::NODRAW));
+    }
+    let ring: Vec<(V2, Lab)> = vec![([-hw + t, zs], JOINT), ([hw - t, zs], JOINT), ([hw - t, zi], JOINT), ([0.0, zr], JOINT), ([-hw + t, zi], JOINT)];
+    let ww = (h.w - 2.0 * t - 2.0 * FRAME).max(8.0);
+    let (w0, w1) = (zs + FRAME, (ze - FRAME).max(zs + FRAME + 8.0));
+    let win = vec![[-ww / 2.0, w0], [ww / 2.0, w0], [ww / 2.0, w1], [-ww / 2.0, w1]];
+    let pieces = split(&ring, &win, Lab::Cut { reveal: true }).ok_or("слуховое окно: окно не помещается в стенку")?;
+    fronts.extend(pieces.iter().map(|p| upright(p, c, u, v, bf, bf + t, &front_mat, m.out, m.inn)));
     out.extend(fronts);
+    // faces of one material in one plane meeting across pieces would be merged by vbsp and lose the corners
+    geom::stagger(&mut out, 4096.0);
     out.push(upright(&win.iter().map(|p| (*p, JOINT)).collect::<Vec<_>>(), c, u, v, bf, bf + t, &|_| geom::NODRAW.into(), GLASS, GLASS));
     Ok(out)
 }

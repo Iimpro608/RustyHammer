@@ -15,6 +15,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import check  # noqa: E402
 from mechlib import Run  # noqa: E402
 
+M = 52.4934
+
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 R = Run('sbmech_rope_house', scale)
 ed = R.ed
@@ -114,11 +116,11 @@ try:
     DP = R.new_box([392, 300, g - 8], [408, 316, g + 192])
     POST = R.new_box([592, 300, g - 8], [608, 316, g + 192])
 
-    # 1a. a block's height typed, a click on another block
+    # 1a. a block's height typed (the card is in metres), a click on another block
     R.cam([392, -700, g + 120], [6, 90])
     lo_hi, ids = bounds((332, -300, g + 30))
     h0 = lo_hi[1][2] - lo_hi[0][2] if lo_hi else None
-    n = type_then_click('brush:height', '150', (452, -300, g + 30))
+    n = type_then_click('brush:height', '3', (452, -300, g + 30))
     sel = ed.call(cmd='brush', op='info')
     check(sel.get('ids') == [B2], f'the click picked the other block: {sel.get("ids")}')
     b2 = sel.get('bounds')
@@ -126,7 +128,7 @@ try:
     check(undo_len() == n + 1, f'one undo step: {n} → {undo_len()}')
     print(ed.shot('1a_block'))
     b1, _ = bounds((332, -300, g + 30))
-    check(b1 and abs((b1[1][2] - b1[0][2]) - 150) < 0.5, f'the first block got the typed height 150: {b1}')
+    check(b1 and abs((b1[1][2] - b1[0][2]) - round(3 * M)) < 1.01, f'the first block got the typed height 3 m: {b1}')
     R.ctrl('z')
     b1, _ = bounds((332, -300, g + 30))
     check(b1 and abs((b1[1][2] - b1[0][2]) - h0) < 0.5, f'one undo: its height back: {b1}')
@@ -138,7 +140,8 @@ try:
     check(wn is not None, f'a house wall picked: {ids}')
     print(ed.shot('1b_wall_card'))
     hw = wn[1][2] - wn[0][2] if wn else 0
-    n = type_then_click('brush:height', f'{hw + 40:g}', (452, -300, g + 30)) if ed.rect('brush:height') else None
+    want = round(hw / M + 1, 1)
+    n = type_then_click('brush:height', f'{want:g}'.replace('.', ','), (452, -300, g + 30)) if ed.rect('brush:height') else None
     if n is None:
         check(False, 'the wall card has a height field')
     else:
@@ -147,7 +150,7 @@ try:
         check(undo_len() == n + 1, f'one undo step: {n} → {undo_len()}')
         R.cam([0, 600, top + 120], [12, -90])
         wn2, _ = bounds((0, 128 + t / 2, (f + top) / 2))
-        check(wn2 and abs(wn2[1][2] - (wn[0][2] + hw + 40)) < 0.5, f'the wall got the typed height: {wn and wn[1][2]} → {wn2 and wn2[1][2]}')
+        check(wn2 and abs(wn2[1][2] - (wn[0][2] + round(want * M))) < 1.01, f'the wall got the typed height: {wn and wn[1][2]} → {wn2 and wn2[1][2]}')
         R.ctrl('z')
         wn3, _ = bounds((0, 128 + t / 2, (f + top) / 2))
         check(wn3 and abs(wn3[1][2] - wn[1][2]) < 0.5, 'one undo: the wall back')
@@ -178,7 +181,7 @@ try:
     R.click3(A)
     if ed.rect('tool:Двигать'):
         ed.click('tool:Двигать', frames=6)
-    start_typing('brush:height', '100')
+    start_typing('brush:height', '2')
     h = ed.call(cmd='ui').get('handles') or {}
     tip, piv = (h.get('tips') or [None])[0], h.get('pivot')
     n = undo_len()
@@ -190,7 +193,7 @@ try:
         ed.inp({'move': st}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': [(st[0] + en[0]) / 2, (st[1] + en[1]) / 2], 'frames': 6}}, {'drag': {'to': en, 'frames': 6}}, {'wait': 2}, {'release': 'left'}, frames=10)
         info = ed.call(cmd='brush', op='info')
         bb = info['bounds']
-        check(abs((bb[1][2] - bb[0][2]) - 100) < 0.5, f'typed, then the move arrow dragged in one motion: the block took the height first: {bb}')
+        check(abs((bb[1][2] - bb[0][2]) - round(2 * M)) < 1.01, f'typed, then the move arrow dragged in one motion: the block took the height first: {bb}')
         check(abs((bb[0][0] - x0) - 64) < 1, f'and the same press moved it by the dragged 64: {x0} → {bb[0][0]}')
         check(undo_len() == n + 2, f'two undo steps, the number and the move: {n} → {undo_len()}')
         R.ctrl('z')
@@ -201,32 +204,32 @@ try:
 
     # Shift+click: the second block is added, the number goes to the first only
     R.click3(A)
-    start_typing('brush:height', '90')
+    start_typing('brush:height', '1,7')
     n = undo_len()
     R.click3(Bp, shift=True)
     picked = sorted(ed.call(cmd='brush', op='info')['ids'])
     check(picked == sorted([B1, B2]), f'Shift+click while typing adds the second block: {picked}')
     check(undo_len() == n + 1, 'one undo step')
     ed.key('Escape')
-    check(height_of(A) == 90 and height_of(Bp) == 64, f'the number on the first only: {height_of(A)} {height_of(Bp)}')
+    check(height_of(A) == round(1.7 * M) and height_of(Bp) == 64, f'the number on the first only: {height_of(A)} {height_of(Bp)}')
     R.ctrl('z')
     ed.key('Escape')
 
     # a double click on the other block
     R.click3(A)
-    start_typing('brush:height', '80')
+    start_typing('brush:height', '1,5')
     n = undo_len()
     q = R.px(Bp)
     ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 2}, {'click': 'left'}, frames=10)
     check(B2 in ed.call(cmd='brush', op='info')['ids'] and undo_len() == n + 1, f'a double click while typing: the other block picked, one step: {ed.call(cmd="brush", op="info")["ids"]}')
     ed.key('Escape')
-    check(height_of(A) == 80 and height_of(Bp) == 64, f'the number on the first: {height_of(A)} {height_of(Bp)}')
+    check(height_of(A) == round(1.5 * M) and height_of(Bp) == 64, f'the number on the first: {height_of(A)} {height_of(Bp)}')
     R.ctrl('z')
     ed.key('Escape')
 
     # Ctrl+S while typing, then a rope placed at once: the file has the number and not the rope
     R.click3(A)
-    start_typing('brush:height', '120')
+    start_typing('brush:height', '2,3')
     nr = len(ropes())
     ed.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=1)
     take_rope()
@@ -237,9 +240,9 @@ try:
     R.wait(lambda: not ed.call(cmd='status').get('saving'), 5)
     saved = open(R.path, encoding='utf-8').read()
     check(saved.count('"classname" "move_rope"') == nr, 'the saved file has no new rope')
-    top_z = f' {g - 8 + 120:g})'
+    top_z = f' {g - 8 + round(2.3 * M):g})'
     check(top_z in saved, f'the saved file has the typed height (top at{top_z[:-1]})')
-    check(height_of(A) == 120, f'the block has it: {height_of(A)}')
+    check(height_of(A) == round(2.3 * M), f'the block has it: {height_of(A)}')
     R.ctrl('z')
     R.ctrl('z')
     ed.key('Escape')
@@ -247,7 +250,7 @@ try:
     # Ctrl+Z while typing undoes the typing in the field, not the map; Esc drops the typing
     R.click3(A)
     n = undo_len()
-    start_typing('brush:height', '70')
+    start_typing('brush:height', '1,3')
     R.ctrl('z')
     check(ed.ui().get('typing') and undo_len() == n, f'Ctrl+Z while typing: still typing, the map not undone: {undo_len()} {n}')
     ed.key('Escape', frames=6)

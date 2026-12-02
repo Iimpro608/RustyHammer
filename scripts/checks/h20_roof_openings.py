@@ -24,6 +24,10 @@ tag = 'h20'
 MAP = f'{W}/maps/{tag}.vmf'
 # a copy of the saved house for the brush tool's copy, mirror and move
 DMAP = f'{W}/maps/{tag}_d.vmf'
+# the roof without openings again, for each ready dormer on a gable and a hip roof
+EMAP = f'{W}/maps/{tag}_e.vmf'
+# the map the editor has open
+CUR = [MAP]
 shutil.copy2(TESTMAP, MAP)
 install_copy()
 ed = None
@@ -73,7 +77,7 @@ def save(copy=None):
     ok = not ed.call(cmd='status')['unsaved']
     time.sleep(0.5)
     if copy:
-        shutil.copy2(MAP, copy)
+        shutil.copy2(CUR[0], copy)
     return ok
 
 
@@ -86,6 +90,63 @@ def tool():
 def holes():
     r = roof()
     return r['holes'] if r else []
+
+
+def light_mode():
+    return (ed.call(cmd='status').get('light') or {}).get('mode') or ''
+
+
+def light_view(game):
+    """The view's light by the switch in its corner: the map's own (game) or the even one; waits for it."""
+    if game and ed.rect('daylight:offer_yes') is not None:
+        ed.click('daylight:offer_yes')
+    elif game != light_mode().startswith('Как в игре'):
+        r = ed.rect('daylight:switch')
+        if r:
+            ed.inp({'move': [r[0] + (r[2] - r[0]) * (0.75 if game else 0.25), (r[1] + r[3]) / 2]}, {'wait': 2}, {'click': 'left'}, frames=8)
+    t0 = time.time()
+    while time.time() - t0 < 120 and (game != light_mode().startswith('Как в игре') or (ed.call(cmd='status').get('light') or {}).get('busy')):
+        time.sleep(0.5)
+    ed.settle(10)
+    time.sleep(1.0)
+    return light_mode()
+
+
+def tjunc_edges(vmf):
+    """vbsp's own count of edges it added to mend t-junctions over the whole map, and whether the compile was clean."""
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'h_vbsp.py'), vmf], capture_output=True, text=True, errors='replace', env={**os.environ, 'HV_TJUNC': '1'})
+    m = re.search(r'^tjunc edges (\d+)', r.stdout, re.M)
+    return (int(m.group(1)) if m else None), r.returncode == 0, r.stdout
+
+
+def bsp_splits(bsp):
+    """Corners of compiled faces lying on the line between their neighbours: where vbsp split a face's edge
+    to mend a t-junction, as (point, face normal)."""
+    import struct
+    b = open(bsp, 'rb').read()
+
+    def lump(i):
+        ofs, ln = struct.unpack_from('<ii', b, 8 + i * 16)
+        return b[ofs:ofs + ln]
+    vl, el, sl, pl, fl = lump(3), lump(12), lump(13), lump(1), lump(7)
+    verts = [struct.unpack_from('<3f', vl, i) for i in range(0, len(vl), 12)]
+    edges = [struct.unpack_from('<2H', el, i) for i in range(0, len(el), 4)]
+    surf = [struct.unpack_from('<i', sl, i)[0] for i in range(0, len(sl), 4)]
+    planes = [struct.unpack_from('<3f', pl, i) for i in range(0, len(pl), 20)]
+    out = set()
+    for i in range(0, len(fl), 56):
+        pn, side, _, first, num = struct.unpack_from('<HBBih', fl, i)
+        vs = [verts[edges[e][0]] if e >= 0 else verts[edges[-e][1]] for e in surf[first:first + num]]
+        for k in range(num):
+            a, p, c = vs[k - 1], vs[k], vs[(k + 1) % num]
+            ab = [p[j] - a[j] for j in range(3)]
+            bc = [c[j] - p[j] for j in range(3)]
+            cr = [ab[1] * bc[2] - ab[2] * bc[1], ab[2] * bc[0] - ab[0] * bc[2], ab[0] * bc[1] - ab[1] * bc[0]]
+            la, lb = math.sqrt(sum(x * x for x in ab)), math.sqrt(sum(x * x for x in bc))
+            if la > 1e-3 and lb > 1e-3 and math.sqrt(sum(x * x for x in cr)) / (la * lb) < 3e-2:
+                n = planes[pn]
+                out.add((tuple(round(x, 1) for x in p), tuple(round(-x if side else x, 2) + 0.0 for x in n)))
+    return out
 
 
 def top_z(pl, p):
@@ -135,6 +196,21 @@ def column(solids, x, y):
         if ok and hi - lo > 1e-3:
             out.append((lo, hi, so))
     return out
+
+
+def lo_normal(so, x, y):
+    """The unit normal of the face a solid's bottom lies on under (x, y)."""
+    best = None
+    for s in so['sides']:
+        n, d = s['n'], s['d']
+        if n[2] < -1e-9:
+            z = (d - n[0] * x - n[1] * y) / n[2]
+            if best is None or z > best[0]:
+                best = (z, n)
+    if not best:
+        return None
+    ln = math.sqrt(sum(v * v for v in best[1]))
+    return [v / ln for v in best[1]]
 
 
 def in_poly(poly, p):
@@ -221,15 +297,39 @@ def lad_check(label, n=1):
     check(len(cs) == n and len(lads) == n and len(dis) == 2 * n and len(set(tags)) == len(tags) and not bad,
           f'{label}: {len(cs)} ceiling ladders, {len(lads)} climbing entities, {len(dis)} step-offs, keys unique {len(set(tags)) == len(tags)}, {bad}')
 
-def judge_roof(label, text, r, cut=True):
-    """Assertions on the saved roof `r` (from info) and its brushes in `text`."""
+def on_opening_lines(p, r):
+    """Whether plan point `p` lies on the line of a side of a placed opening of `r`, or on the foot of a dormer's
+    wall. The slope is cut only along its openings' sides, and a dormer's walls stand on whole pieces, so only
+    there may a corner stand on the middle of a neighbour's edge (a cut ending on the ridge or a hip, the
+    corners of the walls' feet); vbsp mends those."""
+    for h in r['holes']:
+        pl = h['placed']
+        if not pl:
+            continue
+        for ring, endless in ((pl['hole'], True), (pl.get('stand') or [], False)):
+            for i in range(len(ring)):
+                a, b = ring[i], ring[(i + 1) % len(ring)]
+                d = (b[0] - a[0], b[1] - a[1])
+                ll = math.hypot(*d)
+                if ll < 1e-6:
+                    continue
+                t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / ll
+                off = abs((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]) / ll
+                if off < 0.1 and (endless or -0.1 < t < ll + 0.1):
+                    return True
+    return False
+
+
+def judge_roof(label, text, r, cut=True, base=BASE_TJ):
+    """Assertions on the saved roof `r` (from info) and its brushes in `text`; `base`: the t-junction points of
+    the same roof without openings."""
     bs = brushes_by_id(text)
     sol = [bs[i] for i in r['solids'] if i in bs]
     check(len(sol) == len(r['solids']), f'{label}: all {len(r["solids"])} roof brushes are in the file: {len(sol)}')
     bad = [s['id'] for s in sol if not F.valid(s)]
     check(not bad, f'{label}: every side of every roof brush makes a face: {bad}')
-    # corners of drawn faces on another's edge (t-junctions) that the roof without openings does not have;
-    # the slope pieces must have none, the walls of a dormer standing on the slope are counted
+    # corners of drawn faces on another's edge (t-junctions) that the roof without openings does not have: only
+    # on an opening's own lines and the feet of a dormer's walls; a dormer's own pieces meet corner to corner
     dormer_feet = [shrunk(h['placed']['foot'], -1.0) for h in r['holes'] if h['placed'] and h['kind'] == 'dormer']
     of_dormer = lambda so: all(any(in_poly(f, p) for f in dormer_feet) for fc in F.faces(so) for p in fc)
     tj = {}
@@ -242,12 +342,13 @@ def judge_roof(label, text, r, cut=True):
                     for v in g:
                         if F.seg_dist(v, a, b) < 0.01 and F.seg_dist(v, a, a) > 0.01 and F.seg_dist(v, b, b) > 0.01:
                             k = tuple(round(c, 1) for c in v)
-                            if k not in BASE_TJ:
+                            if k not in base:
                                 tj.setdefault(k, set()).update({si, sj})
-    slope_tj = [k for k, ss in tj.items() if not any(of_dormer(sol[i]) for i in ss)]
-    dorm_tj = [k for k in tj if k not in slope_tj]
-    check(not slope_tj, f'{label}: slope pieces meet corner to corner, no new t-junction: {slope_tj[:6]}')
-    print(f'info: {label}: t-junction points where a dormer stands on its slope: {len(dorm_tj)} {dorm_tj[:8]}; the roof without openings has {len(BASE_TJ)}')
+    stray = [k for k in tj if not on_opening_lines(k, r)]
+    check(not stray, f'{label}: a corner on the middle of an edge only on the lines of an opening or the feet of dormer walls: {stray[:6]} ({len(tj)} there)')
+    inner = [k for k, ss in tj.items() if all(of_dormer(sol[i]) for i in ss) and not on_opening_lines(k, r)]
+    if dormer_feet:
+        check(not inner, f'{label}: the pieces of the dormer meet each other corner to corner: {inner[:8]}')
     th = r['thick'] / math.cos(math.radians(r['pitch']))
     placed = [h for h in r['holes'] if h['placed']]
     for k, h in enumerate(placed):
@@ -258,8 +359,11 @@ def judge_roof(label, text, r, cut=True):
         ys = [q[1] for q in r['poly']]
         ridge = (min(ys) + max(ys)) / 2
         side_ok = all((q[1] - ridge) * (mid[1] - ridge) > 0 for q in pl['foot'])
-        inside = all(in_poly(r['poly'], q) for q in pl['foot'])
-        check(side_ok and inside, f'{label}: {h["kind"]} lies within its slope, off the ridge: {side_ok} {inside}')
+        # what stands on the slope is inside the walls; a dormer's own eaves may reach over the roof's
+        stand = shrunk(pl.get('stand') or pl['foot'], 0.5)
+        out_pts = [[round(c, 1) for c in q] for q in stand if not in_poly(r['poly'], q)]
+        inside = not out_pts
+        check(side_ok and inside, f'{label}: {h["kind"]} lies within its slope, off the ridge: {side_ok} {inside} {out_pts}')
         # a shaft through the slope: nothing but glass in a window, nothing at all in a hatch or a dormer
         pts = grid_in(shrunk(hole, 1.0), 6.0)
         blocked = []
@@ -309,8 +413,12 @@ def judge_roof(label, text, r, cut=True):
                     if not slope or not cheek or over:
                         bad.append((round(p[0], 1), round(p[1], 1), [(round(c[0], 1), round(c[1], 1)) for c in col]))
             check(not bad, f'{label}: the dormer\'s cheeks stand on the slope, no gap, no overlap: {bad[:3]}')
-            # behind it the dormer's roof runs into the slope: no air between them on the valley line
+            # behind it the dormer's roof runs into the slope: no air between them on the valley line. Under the
+            # eaves the dormer's own underside rises off the slope, so only a piece lying along the slope with
+            # air under it is a crack.
             gap = []
+            sn = [-pl['top'][1], -pl['top'][2], 1.0]
+            sl = math.sqrt(sum(x * x for x in sn))
             for p in ring_out(pl['foot'], -3.0, 4):
                 zt = top_z(pl, p)
                 col = sorted(column(sol, *p), key=lambda x: x[0])
@@ -318,7 +426,9 @@ def judge_roof(label, text, r, cut=True):
                     continue
                 for c1, c2 in zip(col, col[1:]):
                     if c2[0] > c1[1] + 0.1 and c1[1] >= zt - 0.1 and c2[0] < zt + 2:
-                        gap.append((round(p[0], 1), round(p[1], 1), round(c1[1], 1), round(c2[0], 1)))
+                        n = lo_normal(c2[2], *p)
+                        if n and abs(sum(a * b for a, b in zip(n, sn))) / sl > 0.999:
+                            gap.append((round(p[0], 1), round(p[1], 1), round(c1[1], 1), round(c2[0], 1)))
             check(not gap, f'{label}: no crack between the dormer and the slope: {gap[:3]}')
     return sol
 
@@ -548,9 +658,11 @@ try:
     judge_roof('saved', text_a, r_a)
     judge_ladder('saved', text_a, ceiling(), floor_z)
 
-    # frames: outside from three sides, inside the attic, the ladder from below
+    # frames in the game's light: outside from two sides, inside the attic, the ladder from below
     ed.key('Escape')
     ed.key('Escape')
+    lm = light_view(True)
+    check(lm.startswith('Как в игре'), f'the frames are in the game light: {lm}')
     cam([MID[0] - 500, MID[1] - 700, 520], [28, 55])
     ed.shot('5_out_sw')
     cam([MID[0] + 500, MID[1] + 760, 520], [28, 235])
@@ -566,6 +678,7 @@ try:
     ed.shot('6_attic_south_window')
     cam([MID[0] + 40, MID[1] - 110, 50], [-30, 90])
     ed.shot('6_ladder_below')
+    light_view(False)
 
     # the pitch changed in «Править»: the openings keep their places
     tool()
@@ -771,6 +884,75 @@ try:
     ed.wait_loaded()
     time.sleep(2)
     lad_check('reopened')
+    ed.stop()
+
+    # each ready dormer on a gable and on a hip roof: a corner on the middle of another's edge only where the
+    # slope is cut for it, and what vbsp mends beyond the roof without it only there
+    shutil.copy2(f'{W}/maps/{tag}_0.vmf', EMAP)
+    CUR[0] = EMAP
+    ed = Ed(tag + 'e', {'WF_SCALE': '1.0'}, args=(EMAP,))
+    ed.wait_loaded()
+    time.sleep(2)
+    tool()
+    for shape in ('gable', 'hip'):
+        r = roof()
+        # the roof built anew in this editor, so the save below writes it as every later save will
+        ed.click('seg:Править')
+        if r['shape'] == shape:
+            ed.house(op='edit', ent=r['ent'], set={'shape': 'hip' if shape == 'gable' else 'gable'})
+            ed.settle(8)
+        ed.house(op='edit', ent=roof()['ent'], set={'shape': shape})
+        ed.settle(8)
+        check(roof()['shape'] == shape and holes() == [], f'{shape}: the roof without openings')
+        base_map = f'{W}/maps/{tag}_e_{shape}.vmf'
+        check(save(base_map), f'{shape}: saved')
+        bs = brushes_by_id(open(base_map, encoding='utf-8', errors='replace').read())
+        base = {tuple(round(c, 1) for c in t[0]) for t in F.t_junctions([bs[i] for i in roof()['solids'] if i in bs])}
+        base_n, ok, _ = tjunc_edges(base_map)
+        check(ok and base_n is not None, f'{shape}: vbsp++ on the roof without openings: {base_n} edges added for t-junctions')
+        base_split = bsp_splits(f'{W}/vbsp/{tag}_e_{shape}.bsp') if ok else set()
+        ed.click('seg:Проём')
+        ed.click('build:op:roof_dormer')
+        cam([MID[0], MID[1] + 760, 600], [32, 270])
+        for k in range(3):
+            ed.click(f'build:dormer:{k}')
+            click3(slope_point(MID[0], False, 70))
+            hs = holes()
+            placed = len(hs) == 1 and hs[0]['kind'] == 'dormer' and bool(hs[0]['placed'])
+            check(placed, f'{shape}: dormer size {k} on the north slope: {[(h["kind"], bool(h["placed"])) for h in hs]}')
+            if not placed:
+                continue
+            m = f'{W}/maps/{tag}_e_{shape}_{k}.vmf'
+            check(save(m), f'{shape} dormer {k}: saved')
+            judge_roof(f'{shape} dormer {k}', open(m, encoding='utf-8', errors='replace').read(), roof(), base=base)
+            n, ok, out = tjunc_edges(m)
+            check(ok, f'{shape} dormer {k}: vbsp++ clean')
+            if not ok:
+                print(out[-1500:])
+            # vbsp's counter goes up by a few with the dormer though no face it writes keeps an extra corner;
+            # what the game gets is the compiled faces
+            print(f'info: {shape} dormer {k}: vbsp says {n} edges added for t-junctions, {base_n} without the dormer')
+            new = sorted(bsp_splits(f'{W}/vbsp/{tag}_e_{shape}_{k}.bsp') - base_split) if ok else [((0, 0, 0), 'no bsp')]
+            stray = [x for x in new if not on_opening_lines(x[0], roof())]
+            check(not stray, f'{shape} dormer {k}: every corner vbsp mended that the roof without the dormer has not is on the lines of the dormer or the feet of its walls: {stray[:6]} ({len(new)} mended)')
+            if k == 2:
+                ed.key('Escape')
+                lm = light_view(True)
+                d = hs[0]['placed']['c']
+                cam([MID[0] + 420, MID[1] + 640, 520], [26, 235])
+                ed.shot(f'11_{shape}_dormer_out')
+                zc = ceiling()['z'][1]
+                cam([d[0], MID[1] - 90, zc + 24], [-28, 90])
+                ed.shot(f'11_{shape}_dormer_attic')
+                cam([d[0] - 60, MID[1] + 40, zc + 30], [-8, 60])
+                ed.shot(f'11_{shape}_dormer_attic_side')
+                light_view(False)
+                tool()
+                ed.click('seg:Проём')
+                ed.click('build:op:roof_dormer')
+                cam([MID[0], MID[1] + 760, 600], [32, 270])
+            ctrl('z')
+            check(holes() == [], f'{shape} dormer {k}: Ctrl+Z after the save takes it back ({ed.ui().get("toast")})')
 finally:
     if ed:
         ed.stop()
@@ -803,9 +985,8 @@ print('FAILS', len(FAILS))
 for f in FAILS:
     print(' -', f)
 if not FAILS:
-    for p in (MAP, f'{W}/maps/{tag}_0.vmf', f'{W}/maps/{tag}_a.vmf', f'{W}/maps/{tag}_c.vmf', DMAP):
-        if os.path.exists(p):
-            os.remove(p)
+    for p in [f'{W}/maps/{x}' for x in os.listdir(f'{W}/maps') if x == f'{tag}.vmf' or x.startswith(tag + '_')]:
+        os.remove(p)
     for p in [x for x in os.listdir(f'{W}/vbsp') if x.startswith(tag + '_')] if os.path.isdir(f'{W}/vbsp') else []:
         if not p.endswith('.log'):
             os.remove(f'{W}/vbsp/{p}')

@@ -93,6 +93,8 @@ pub struct Ents {
     pub markers: HashSet<u64>,
     /// The work-mode kind of each thing, see `modes::thing_of_ent`.
     pub thing: HashMap<u64, crate::modes::Thing>,
+    /// Helpers a card stands for (the counter of «По счёту»): never drawn or picked in the view.
+    pub backstage: HashSet<u64>,
 }
 
 #[derive(Resource, Default)]
@@ -396,12 +398,12 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
     };
     let m = tf.to_matrix();
     let (lo, hi) = pick::transform_aabb(&m, lmin, lmax);
-    let (layer, mine, thing) = {
+    let (layer, mine, thing, backstage) = {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e)),
-            None => (Layer::Other, false, crate::modes::Thing::Game),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e), crate::mechcount::backstage(e)),
+            None => (Layer::Other, false, crate::modes::Thing::Game, false),
         }
     };
     let marker = model.is_none();
@@ -418,6 +420,11 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
         ents.markers.insert(id);
     } else {
         ents.markers.remove(&id);
+    }
+    if backstage {
+        ents.backstage.insert(id);
+    } else {
+        ents.backstage.remove(&id);
     }
 }
 
@@ -456,6 +463,7 @@ pub fn sync(world: &mut World, id: u64) {
             ents.thing.remove(&id);
             ents.mine.remove(&id);
             ents.markers.remove(&id);
+            ents.backstage.remove(&id);
         }
         (have, Some(e)) => {
             let kind = kind_of(&e);

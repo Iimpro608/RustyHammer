@@ -44,6 +44,8 @@ pub enum Kind {
     Spin,
     /// Smoke, steam, sparks, a glow.
     Effect,
+    /// Counts presses for «По счёту» (math_counter).
+    Counter,
     Other,
 }
 
@@ -62,6 +64,7 @@ pub fn kind_of(class: &str) -> Kind {
         "env_fire" => Kind::Fire,
         "func_rotating" => Kind::Spin,
         "env_smokestack" | "env_steam" | "env_spark" | "env_sprite" => Kind::Effect,
+        "math_counter" => Kind::Counter,
         _ => Kind::Other,
     }
 }
@@ -82,6 +85,7 @@ impl Kind {
             Kind::Fire => "Огонь",
             Kind::Spin => "Крутящаяся часть",
             Kind::Effect => "Эффект",
+            Kind::Counter => "Счёт",
             Kind::Other => "Вещь",
         }
     }
@@ -111,12 +115,23 @@ pub fn moments(class: &str) -> &'static [Moment] {
 /// The moments offered for a new action of this thing: a switch has «включили / выключили», a plain button
 /// «нажали»; rows already written are read with [`moments`].
 pub fn moments_of(h: &Head) -> Vec<Moment> {
+    if mech_kind(h) == "turn" {
+        return TURN_MOMENTS.to_vec();
+    }
     let all = moments(h.class());
     if kind_of(h.class()) == Kind::Button {
         let switch = flags(h) & SF_BUTTON_TOGGLE != 0;
         return all.iter().copied().filter(|m| (m.1 == "OnPressed") != switch).collect();
     }
     all.to_vec()
+}
+
+const TURN_MOMENTS: [Moment; 2] = [("Когда повернулась", "OnFullyOpen"), ("Когда вернулась", "OnFullyClosed")];
+const TURN_ACTS: [Act; 5] = [("Повернуть", "Open"), ("Вернуть", "Close"), ("Переключить", "Toggle"), ("Запереть", "Lock"), ("Отпереть", "Unlock")];
+
+/// A moment of a row in words, as this thing calls it.
+pub fn moment_label_of(h: &Head, output: &str) -> String {
+    moments_of(h).iter().find(|m| m.1.eq_ignore_ascii_case(output)).map(|m| m.0.to_string()).unwrap_or_else(|| moment_label(h.class(), output))
 }
 
 /// A model is shown and hidden with its collision: Disable alone leaves an invisible wall (CDynamicProp only
@@ -140,6 +155,8 @@ pub fn acts(class: &str) -> Vec<Act> {
         // the parameter is how many seconds the flames take to die down
         Kind::Fire => vec![("Зажечь", "StartFire"), ("Потушить", "Extinguish:1")],
         Kind::Spin => vec![("Запустить", "Start"), ("Остановить", "Stop"), ("Переключить", "Toggle")],
+        // the parameter is how much: one press
+        Kind::Counter => vec![("Засчитать", "Add:1"), ("Отнять", "Subtract:1"), ("Начать заново", "SetValue:0")],
         Kind::Effect => match c.as_str() {
             "env_spark" => vec![("Запустить", "StartSpark"), ("Остановить", "StopSpark")],
             "env_sprite" => vec![("Показать", "ShowSprite"), ("Спрятать", "HideSprite")],
@@ -159,6 +176,11 @@ pub fn acts_of(h: &Head) -> Vec<Act> {
     }
     if h.get(crate::mechfix::PART_KEY) == Some("fix") {
         return vec![crate::mechfix::FIX_ACT];
+    }
+    if mech_kind(h) == "turn" {
+        let mut v = TURN_ACTS.to_vec();
+        v.push(("Убрать", "Kill"));
+        return v;
     }
     let mut v = acts(h.class());
     if crate::mechfix::Restore::of(h) != crate::mechfix::Restore::Never && h.class().eq_ignore_ascii_case("func_breakable") {
@@ -419,6 +441,9 @@ pub static MECHS: &[Mech] = &[
     Mech { key: "lift", class: "func_door", label: "Лифт", what: "Площадка ездит вверх и вниз; у каждой остановки кнопка: нажал — лифт едет к другой остановке." },
     Mech { key: "bridge", class: "func_door_rotating", label: "Подъёмный мост", what: "Поднимается на петлях у одного края и опускается обратно, когда игрок нажмёт E или по сигналу." },
     Mech { key: "break", class: "func_breakable", label: "Ломается", what: "Разлетается на куски от ударов, выстрелов и взрывов: окно, доски, ящик, стена." },
+    Mech { key: "double", class: "func_door_rotating", label: "Двустворчатая дверь", what: "Две створки в одном проёме открываются вместе: от E по любой из них, от кнопки или зоны." },
+    Mech { key: "spin", class: "func_rotating", label: "Крутится", what: "Крутится всё время или по сигналу: вентилятор, колесо, мельница." },
+    Mech { key: "turn", class: "func_door_rotating", label: "Поворачивается", what: "Поворачивается на угол и останавливается, потом обратно: вентиль, поворотный круг, разводной мост." },
 ];
 
 pub fn mech(key: &str) -> Option<&'static Mech> {
@@ -438,6 +463,7 @@ pub fn word_of(h: &Head) -> &'static str {
     match mech_kind(h) {
         "lift" => "Лифт",
         "bridge" => "Мост",
+        "turn" => "Поворотная часть",
         _ if h.class().eq_ignore_ascii_case("func_rot_button") => "Рычаг",
         _ if h.class().eq_ignore_ascii_case("prop_static") => "Модель",
         _ => kind_of(h.class()).word(),
@@ -722,6 +748,25 @@ pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> 
             set("solidbsp", "0".into());
             set(MECH_KEY, "bridge".into());
         }
+        "spin" => {
+            set("origin", fmt3([0, 1, 2].map(|k| ((lo[k] + hi[k]) / 2.0).round())));
+            // ten turns a minute: a mill wheel, not a fan
+            set("maxspeed", fmt_num((10.0 * crate::mechspin::DEG_PER_RPM) as f32));
+            set("fanfriction", "20".into());
+            set("volume", "10".into());
+            set("spawnflags", crate::mechspin::SF_SPIN_ON.to_string());
+            set("solidbsp", "0".into());
+            set("dmg", "0".into());
+        }
+        "turn" => {
+            set("origin", fmt3([0, 1, 2].map(|k| ((lo[k] + hi[k]) / 2.0).round())));
+            set("distance", "90".into());
+            set("speed", fmt_num((10.0 * crate::mechspin::DEG_PER_RPM) as f32));
+            set("wait", "-1".into());
+            set("spawnflags", (SF_DOOR_USE | SF_DOOR_TOGGLE).to_string());
+            set("solidbsp", "0".into());
+            set(MECH_KEY, "turn".into());
+        }
         "break" => {
             set("material", "1".into());
             set("health", fmt_num(strength_of(1) as f32));
@@ -976,7 +1021,7 @@ impl Index {
                 r.len() == 1 && r[0].0.eq_ignore_ascii_case(&row.input) && r[0].1 == row.param
             });
             let (act, count) = whole.unwrap_or_else(|| (single.map_or_else(|| act_label_row(&tclass, &row.input, &row.param), |a| a.0.to_string()), 1));
-            out.push(Link { index: i, count, moment: moment_label(h.class(), &row.event), act, targets, target_name, row });
+            out.push(Link { index: i, count, moment: moment_label_of(h, &row.event), act, targets, target_name, row });
             i += count;
         }
         out
@@ -1035,14 +1080,28 @@ pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<(Vec<(u64, Head)>, Opt
     }
     let mut h = doc.head(id).ok_or_else(|| format!("нет вещи {id}"))?;
     let old = h.get("targetname").unwrap_or("").to_string();
-    let new = Names::except(doc, Some(id)).unique(&translit(plain));
+    // the other leaf of a pair that shares the name is renamed with it
+    let partner = crate::mechpair::leaves(doc, id)
+        .map(|p| if p[0] == id { p[1] } else { p[0] })
+        .filter(|o| doc.head(*o).and_then(|x| x.get("targetname").map(|n| n.eq_ignore_ascii_case(&old))).unwrap_or(false));
+    let mut names = Names::except(doc, Some(id));
+    if partner.is_some() {
+        names.taken.remove(&old.to_ascii_lowercase());
+    }
+    let new = names.unique(&translit(plain));
     h.set(NAME_KEY, plain);
     h.set("targetname", new.clone());
     let nl = doc.line_break();
     let mut out: BTreeMap<u64, Head> = BTreeMap::new();
     out.insert(id, h);
     // links aimed at a name several things carry are meant for all of them: they stay with the others
-    let shared = !old.is_empty() && doc.heads().iter().any(|(o, x)| *o != id && x.get("targetname").is_some_and(|n| n.eq_ignore_ascii_case(&old)));
+    let shared = !old.is_empty() && doc.heads().iter().any(|(o, x)| *o != id && Some(*o) != partner && x.get("targetname").is_some_and(|n| n.eq_ignore_ascii_case(&old)));
+    if let Some(o) = partner {
+        let mut x = doc.head(o).ok_or("нет створки")?;
+        x.set(NAME_KEY, plain);
+        x.set("targetname", new.clone());
+        out.insert(o, x);
+    }
     let note = shared.then(|| format!("Другие вещи тоже зовутся «{old}»: действия, направленные на это имя, остались у них"));
     if !shared && !old.is_empty() && !old.eq_ignore_ascii_case(&new) {
         for (other, oh) in doc.heads() {
@@ -1211,6 +1270,52 @@ pub enum MechReq {
         #[serde(default)]
         focus: bool,
     },
+    /// «Сделать двустворчатой»: the door is cut into two leaves that open together.
+    Pair {
+        #[serde(rename = "ent")]
+        id: u64,
+    },
+    /// The leaves of a pair swing apart (`swing`) or slide apart.
+    PairKind {
+        #[serde(rename = "ent")]
+        id: u64,
+        swing: bool,
+    },
+    /// Keys of several things as one step: [id, {key: value}] each; a null value takes the key away.
+    Keys { sets: Vec<(u64, serde_json::Map<String, Value>)> },
+    /// «По счёту» of `ent`: when all of `sources` were pressed (`all`) or after `n` presses of one; `act` the
+    /// action, `reset` seconds; `remove` takes it away.
+    Count {
+        #[serde(rename = "ent")]
+        id: u64,
+        #[serde(default)]
+        sources: Vec<u64>,
+        #[serde(default = "yes")]
+        all: bool,
+        #[serde(default)]
+        n: Option<u32>,
+        #[serde(default)]
+        act: Option<String>,
+        #[serde(default)]
+        reset: Option<f32>,
+        #[serde(default)]
+        remove: bool,
+    },
+    /// The counters of `ent`.
+    Counts {
+        #[serde(rename = "ent")]
+        id: u64,
+    },
+    /// What a spinning or turning part turns about: x, y or z.
+    Axis {
+        #[serde(rename = "ent")]
+        id: u64,
+        axis: String,
+    },
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn one() -> u8 {
@@ -1337,15 +1442,19 @@ pub fn selected_entity(world: &World) -> Option<u64> {
     }
     let bs = world.get_resource::<crate::brushes::BrushSel>()?;
     let ed = world.resource::<Editor>();
-    let mut owner = None;
+    let mut owners: HashSet<Option<u64>> = HashSet::new();
     for s in &bs.ids {
-        let e = ed.doc.solid_owner(*s)?.entity()?;
-        if owner.is_some_and(|o| o != e) {
+        owners.insert(ed.doc.solid_owner(*s)?.entity());
+        if owners.len() > 2 {
             return None;
         }
-        owner = Some(e);
     }
-    owner
+    match owners.len() {
+        1 => owners.into_iter().next().flatten(),
+        // both leaves of a pair: the pair stands for its first leaf
+        2 => crate::mechpair::owners_pair(&ed.doc, &owners).map(|p| p[0]),
+        _ => None,
+    }
 }
 
 pub fn links_json(ix: &Index, id: u64) -> Value {
@@ -1356,8 +1465,9 @@ pub fn links_json(ix: &Index, id: u64) -> Value {
         "kind": ix.heads.get(&id).map_or_else(|| kind_of(&class).word(), word_of),
         "name": ix.info.get(&id).map(|i| i.2.clone()).unwrap_or_default(),
         "targetname": ix.info.get(&id).map(|i| i.1.clone()).unwrap_or_default(),
-        "moments": moments(&class).iter().map(|m| json!([m.0, m.1])).collect::<Vec<_>>(),
-        "acts": acts(&class).iter().map(|a| json!([a.0, a.1])).collect::<Vec<_>>(),
+        "moments": ix.heads.get(&id).map_or_else(|| moments(&class).to_vec(), moments_of).iter().map(|m| json!([m.0, m.1])).collect::<Vec<_>>(),
+        "acts": ix.heads.get(&id).map_or_else(|| acts(&class), acts_of).iter().map(|a| json!([a.0, a.1])).collect::<Vec<_>>(),
+        "pair": crate::mechpair::pair_of(ix, id),
         "links": ix.links(id).iter().map(|l| json!({"index": l.index, "moment": l.moment, "target": l.target_name, "targets": l.targets, "act": l.act, "delay": l.row.delay_s(), "row": outputs::row_json(&l.row)})).collect::<Vec<_>>(),
         "incoming": ix.incoming(id).iter().map(|(from, r)| json!({"from": from, "event": r.event, "input": r.input})).collect::<Vec<_>>(),
     })
@@ -1571,6 +1681,34 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             world.resource_mut::<Preview>().0 = Some((id, std::time::Instant::now(), secs));
             Ok(json!({"id": id, "seconds": secs * 2.0}))
         }
+        MechReq::Pair { id } => crate::mechpair::make(world, None, Some(id), true),
+        MechReq::PairKind { id, swing } => crate::mechpair::set_kind(world, id, swing),
+        MechReq::Keys { sets } => {
+            let mut heads = Vec::new();
+            let ids: Vec<u64> = sets.iter().map(|s| s.0).collect();
+            for (id, kv) in &sets {
+                let mut h = world.resource::<Editor>().doc.head(*id).ok_or(format!("нет вещи {id}"))?;
+                for (k, v) in kv {
+                    match v {
+                        Value::Null => h.remove(k),
+                        Value::String(v) => h.set(k, v.clone()),
+                        v => h.set(k, v.to_string()),
+                    }
+                }
+                heads.push((*id, h));
+            }
+            outputs::apply_heads(world, "Ключи", heads, None)?;
+            Ok(json!({"ids": ids}))
+        }
+        MechReq::Count { id, sources, all, n, act, reset, remove } => {
+            let spec = (!remove).then(|| crate::mechcount::Spec { sources, all, n, act, reset });
+            crate::mechcount::set(world, id, spec)
+        }
+        MechReq::Counts { id } => {
+            let ix = index(&world.resource::<Editor>().doc, 0);
+            Ok(json!(crate::mechcount::counts_for(&ix, id).iter().map(crate::mechcount::count_json).collect::<Vec<_>>()))
+        }
+        MechReq::Axis { id, axis } => crate::mechspin::set_axis(world, id, crate::mechspin::axis_of(&axis).ok_or("axis: x, y, z")?),
         MechReq::Select { id, focus } => {
             if world.resource::<Editor>().doc.head(id).is_none() {
                 return Err(format!("нет вещи {id}"));
@@ -1621,6 +1759,9 @@ fn focus_on(world: &mut World, id: u64) -> Result<(), String> {
 
 fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
     let m = mech(kind).ok_or_else(|| format!("kind: {}", MECHS.iter().map(|m| m.key).collect::<Vec<_>>().join(", ")))?;
+    if m.key == "double" {
+        return crate::mechpair::make(world, ids, None, true);
+    }
     let ids: Vec<u64> = ids.unwrap_or_else(|| world.resource::<crate::brushes::BrushSel>().ids.iter().copied().collect());
     if ids.is_empty() {
         return Err("Сначала выберите блок".into());
@@ -1757,6 +1898,10 @@ fn preview_secs(world: &World, id: u64) -> Option<f32> {
     if h.class().eq_ignore_ascii_case("func_breakable") {
         return Some(0.9);
     }
+    // a spinning part turns for a few seconds at its own speed
+    if crate::mechspin::is_spin(&h) {
+        return Some(1.5);
+    }
     let speed = num(&h, "speed", 100.0).max(1.0);
     let len = if h.class().eq_ignore_ascii_case("prop_door_rotating") {
         num(&h, "distance", 90.0).abs()
@@ -1807,7 +1952,7 @@ pub fn turn(p: [f64; 3], hinge: [f64; 3], axis: usize, deg: f64) -> [f64; 3] {
 /// What is drawn for the selected thing, worked out when the map or the selection changes.
 #[derive(Resource, Default)]
 pub struct Lines {
-    key: Option<(u64, Option<u64>, Option<std::time::Instant>)>,
+    key: Option<(u64, Option<u64>, Option<std::time::Instant>, u64)>,
     /// Names and links, kept while only places change: a thing dragged with its links shown.
     ix: Option<Index>,
     /// The brushes' revision this was worked out on, and whether one more pass is owed once their boxes
@@ -1817,8 +1962,9 @@ pub struct Lines {
     settle: bool,
     /// Source → target of each link of the selected thing, and of those aimed at it.
     links: Vec<(Vec3, Vec3)>,
-    /// Hinge of a swinging door: its two ends.
+    /// Hinge of a swinging door: its two ends; the other leaf's of a pair.
     hinge: Option<(Vec3, Vec3)>,
+    hinge2: Option<(Vec3, Vec3)>,
     /// Where a sliding part goes: from its middle.
     arrow: Option<(Vec3, Vec3)>,
     /// The selected thing's middle, for the line to the target being chosen.
@@ -1831,6 +1977,13 @@ pub struct Lines {
     ghost_yaw: f64,
     /// The ghosts break apart instead of moving, coloured by what they are made of.
     burst: Option<Color>,
+    /// The other leaf of a pair plays its own motion beside the first.
+    ghosts2: Vec<([f64; 3], [f64; 3])>,
+    ghost_motion2: Option<Motion>,
+    /// A spinning part: about this point and axis, degrees per second.
+    spin: Option<([f64; 3], usize, f64)>,
+    /// Rings to pick the axis of a spinning or turning part: middle, radius, the axis it has.
+    pub rings: Option<(u64, [f64; 3], f64, usize)>,
     /// The selected mechanism's way, its end dragged in the view.
     pub end: Option<End>,
     /// Its blocks, drawn where the way ends.
@@ -2042,7 +2195,10 @@ fn prepare(world: &mut World) {
         world.resource_mut::<Preview>().0 = None;
     }
     let pv = world.resource::<Preview>().0.map(|p| p.1);
-    let key = Some((world.resource::<Editor>().doc.heads_rev(), sel, pv));
+    // the things picked for «По счёту» so far are drawn tied to the thing
+    let picked: Vec<u64> = world.get_resource::<crate::ui::UiState>().and_then(|u| u.mech.count_pick.as_ref().map(|c| c.2.clone())).unwrap_or_default();
+    let pick_key = picked.iter().fold(picked.len() as u64, |a, x| a.wrapping_mul(1_000_003).wrapping_add(*x));
+    let key = Some((world.resource::<Editor>().doc.heads_rev(), sel, pv, pick_key));
     let brev = world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.rev);
     let (same, owed) = {
         let l = world.resource::<Lines>();
@@ -2060,8 +2216,25 @@ fn prepare(world: &mut World) {
             kept = Some(index(&world.resource::<Editor>().doc, links_rev));
         }
         let ix = kept.as_ref().unwrap();
-        let mut pairs: Vec<(u64, u64)> = ix.links(id).iter().flat_map(|k| k.targets.iter().map(move |t| (id, *t))).collect();
-        pairs.extend(ix.incoming(id).into_iter().map(|(f, _)| (f, id)));
+        // a counter stands between its presses and what it opens: the lines go past it
+        let past = |t: u64| {
+            let v = crate::mechcount::counter_target(ix, t);
+            if v.is_empty() { vec![t] } else { v }
+        };
+        let mut pairs: Vec<(u64, u64)> = ix.links(id).iter().flat_map(|k| k.targets.iter().flat_map(|t| past(*t)).map(move |t| (id, t))).collect();
+        for (f, _) in ix.incoming(id) {
+            if crate::mechcount::counter_target(ix, f).is_empty() {
+                pairs.push((f, id));
+            }
+        }
+        for c in crate::mechcount::counts_for(ix, id) {
+            pairs.extend(c.sources.iter().map(|s| (s.0, id)));
+        }
+        pairs.extend(picked.iter().map(|s| (*s, id)));
+        pairs.sort_unstable();
+        pairs.dedup();
+        let partner = crate::mechpair::pair_of(ix, id);
+        let spin_axis = |h: &Head, lo: [f64; 3], hi: [f64; 3]| (crate::mechspin::is_spin(h) || crate::mechspin::is_turn(h, Some((lo, hi)))).then(|| crate::mechspin::rings_of(h, lo, hi));
         for (a, b) in pairs {
             if let (Some(p), Some(q)) = (middle(world, a), middle(world, b)) {
                 l.links.push((bevy(p), bevy(q)));
@@ -2093,7 +2266,11 @@ fn prepare(world: &mut World) {
                     }
                 }
             };
-            l.end = end.map(|kind| End { id, c: grip(&kind), kind });
+            // a leaf of a pair is set from the pair's card for both: no grip that moves one
+            l.end = end.filter(|_| partner.is_none()).map(|kind| End { id, c: grip(&kind), kind });
+            if let Some((c, r)) = spin_axis(&h, lo, hi) {
+                l.rings = Some((id, c, r, crate::mechspin::axis(&h)));
+            }
             if l.end.is_some() {
                 let b = world.resource::<crate::brushes::Brushes>();
                 l.end_boxes = bids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
@@ -2106,6 +2283,19 @@ fn prepare(world: &mut World) {
                         _ => ([o[0], lo[1], o[2]], [o[0], hi[1], o[2]]),
                     };
                     l.hinge = Some((bevy(a), bevy(b)));
+                    // the other leaf's hinge: the pair is seen from both sides of its opening
+                    if let (Some(p), Some(ph)) = (partner, partner.and_then(|p| world.resource::<Editor>().doc.head(p))) {
+                        if let (_, Some((plo, phi))) = brushes_of(world, p) {
+                            if let Some(Motion::Turn(o, axis, _)) = motion(&ph, plo, phi) {
+                                let (a, b) = match axis {
+                                    0 => ([o[0], o[1], plo[2]], [o[0], o[1], phi[2]]),
+                                    1 => ([plo[0], o[1], o[2]], [phi[0], o[1], o[2]]),
+                                    _ => ([o[0], plo[1], o[2]], [o[0], phi[1], o[2]]),
+                                };
+                                l.hinge2 = Some((bevy(a), bevy(b)));
+                            }
+                        }
+                    }
                 }
                 Some(Motion::Slide(v)) => {
                     let c = [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0);
@@ -2140,12 +2330,32 @@ fn prepare(world: &mut World) {
                     2 => Color::srgba(0.75, 0.78, 0.82, 0.95),
                     _ => Color::srgba(0.8, 0.78, 0.72, 0.95),
                 });
+            } else if crate::mechspin::is_spin(&h) {
+                let (ids, bx) = brushes_of(world, pid);
+                if let Some((lo, hi)) = bx {
+                    let (c, _) = crate::mechspin::rings_of(&h, lo, hi);
+                    l.spin = Some((c, crate::mechspin::axis(&h), crate::mechspin::deg_per_s(&h)));
+                    let b = world.resource::<crate::brushes::Brushes>();
+                    l.ghosts = ids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+                }
             } else {
                 let (ids, bx) = brushes_of(world, pid);
                 if let Some((lo, hi)) = bx {
                     l.ghost_motion = motion(&h, lo, hi);
                     let b = world.resource::<crate::brushes::Brushes>();
                     l.ghosts = ids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+                }
+                // both leaves of a pair open together
+                let other = {
+                    let doc = &world.resource::<Editor>().doc;
+                    crate::mechpair::leaves(doc, pid).map(|p| if p[0] == pid { p[1] } else { p[0] })
+                };
+                if let Some(o) = other {
+                    if let (Some(oh), (oids, Some((olo, ohi)))) = (world.resource::<Editor>().doc.head(o), brushes_of(world, o)) {
+                        l.ghost_motion2 = motion(&oh, olo, ohi);
+                        let b = world.resource::<crate::brushes::Brushes>();
+                        l.ghosts2 = oids.iter().filter_map(|s| b.info.get(s)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+                    }
                 }
             }
         }
@@ -2173,15 +2383,15 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
         g.line(*a, *b, link);
         g.sphere(Isometry3d::from_translation(*b), 6.0, link);
     }
-    if let Some((a, b)) = l.hinge {
-        g.line(a, b, Color::srgb(0.95, 0.3, 0.25));
+    for (a, b) in l.hinge.iter().chain(l.hinge2.iter()) {
+        g.line(*a, *b, Color::srgb(0.95, 0.3, 0.25));
     }
     if let Some((a, b)) = l.arrow {
         g.arrow(a, b, Color::srgb(0.45, 0.85, 1.0));
     }
     // the line to what is under the pointer while the target is chosen
     if let (Some(u), Some(ed), Some(from)) = (u.as_ref(), ed, l.from) {
-        if u.mech.pick.is_some() {
+        if u.mech.pick.is_some() || u.mech.count_pick.is_some() {
             let to = u.mech.hover.and_then(|id| ed.doc.get(id).and_then(|e| e.vec3("origin")).map(|o| Vec3::from_array(crate::scene::to_bevy32(o))));
             if let Some(to) = to.or(u.hit.map(|h| h.0)) {
                 g.line(from, to, Color::srgb(0.45, 0.85, 1.0));
@@ -2192,6 +2402,18 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
         // where the selected mechanism ends up, with a grip to drag that end: in the tools that drag it, not
         // while a link's target is being picked
         let active = u.as_ref().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Select | crate::ui::Tool::Move | crate::ui::Tool::Rotate) && u.mech.pick.is_none());
+        // the axis rings: red about X, green about Y, blue about up, the one it turns about bright and doubled
+        if let Some((_, c, r, now)) = l.rings.filter(|_| active) {
+            for a in 0..3 {
+                let base = [Color::srgb(0.35, 0.55, 1.0), Color::srgb(0.95, 0.3, 0.25), Color::srgb(0.35, 0.85, 0.35)][a];
+                let col = if a == now { base } else { base.with_alpha(0.35) };
+                let pts: Vec<Vec3> = crate::mechspin::ring(c, r, a, 64).into_iter().map(bevy).collect();
+                g.linestrip(pts, col);
+                if a == now {
+                    g.linestrip(crate::mechspin::ring(c, r + 2.5, a, 64).into_iter().map(bevy), col);
+                }
+            }
+        }
         if let Some(e) = l.end.as_ref().filter(|_| active) {
             let v = u.as_ref().and_then(|u| u.mech.end_drag).filter(|d| d.0 == e.id).map_or(e.now(), |d| d.1);
             let c = Color::srgba(0.45, 0.85, 1.0, 0.55);
@@ -2220,8 +2442,23 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
         }
         return;
     }
-    let Some(m) = l.ghost_motion else { return };
     let ghost = Color::srgba(0.45, 0.85, 1.0, 0.9);
+    if let (Some((o, axis, dps)), Some((_, at, _))) = (l.spin, pv.0) {
+        let deg = at.elapsed().as_secs_f64() * dps;
+        for (lo, hi) in &l.ghosts {
+            edges(&mut g, *lo, *hi, |p| turn(p, o, axis, deg), ghost);
+        }
+        return;
+    }
+    if let Some(m2) = l.ghost_motion2 {
+        for (lo, hi) in &l.ghosts2 {
+            match m2 {
+                Motion::Slide(v) => edges(&mut g, *lo, *hi, |p| [p[0] + v[0] * s as f64, p[1] + v[1] * s as f64, p[2] + v[2] * s as f64], ghost),
+                Motion::Turn(o, axis, deg) => edges(&mut g, *lo, *hi, |p| turn(p, o, axis, deg * s as f64), ghost),
+            }
+        }
+    }
+    let Some(m) = l.ghost_motion else { return };
     let yaw = l.ghost_yaw;
     for (lo, hi) in &l.ghosts {
         match m {

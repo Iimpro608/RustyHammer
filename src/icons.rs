@@ -277,6 +277,10 @@ icon_table! {
     MechZoneHurt "mech_zone_hurt" 14 "Зона наносит урон";
     MechZonePush "mech_zone_push" 14 "Зона выталкивает";
     MechZoneCarry "mech_zone_carry" 14 "Зона переносит в другое место";
+    MechDouble "mech_double" 14 "Двустворчатая дверь: створки открываются вместе";
+    MechCount "mech_count" 14 "По счёту: срабатывает после нескольких нажатий";
+    MechSpin "mech_spin" 14 "Крутится всё время или по сигналу";
+    MechTurn "mech_turn" 14 "Поворачивается на угол и останавливается";
 }
 
 impl Icon {

@@ -1840,6 +1840,7 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
     }
     // a brush changes entity by leaving its old place and coming back under a new id in the new one
     let mut solids = Vec::new();
+    let mut olds = HashSet::new();
     let mut moved = Vec::new();
     let mut buttons = Vec::new();
     let eid;
@@ -1898,12 +1899,14 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
             let (Some(text), Some(old)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
             let nid = ed.doc.alloc_id();
             let text = crate::reshape::with_new_ids(&text, nid, || ed.doc.alloc_id());
+            olds.extend(old.entity());
             solids.push((*id, None, old));
             solids.push((nid, Some(text), owner.clone()));
             moved.push(nid);
         }
     }
     let (moved, _) = crate::brushes::apply_hand_edit(world, m.label, solids, &moved)?;
+    crate::rope::rehang(world, &olds, Some(eid));
     crate::brushes::select(world, moved.clone(), false, None, None);
     Ok(json!({"id": eid, "class": m.class, "brushes": moved, "buttons": buttons, "travel": lift.map(|p| p.travel)}))
 }

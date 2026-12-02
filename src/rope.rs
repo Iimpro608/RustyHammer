@@ -646,42 +646,6 @@ pub fn moved(doc: &Doc, id: u64, m: &dyn Fn([f64; 3]) -> [f64; 3]) -> Option<Ent
     Some(e)
 }
 
-/// The corners of a brush's plane points.
-fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
-    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-    for l in t.lines() {
-        let Some(v) = l.trim().strip_prefix("\"plane\" \"") else { continue };
-        for p in v.trim_end_matches('"').split(')') {
-            let c: Vec<f64> = p.trim().trim_start_matches('(').split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if c.len() == 3 {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(c[k]);
-                    hi[k] = hi[k].max(c[k]);
-                }
-            }
-        }
-    }
-    (lo[0] <= hi[0]).then_some((lo, hi))
-}
-
-/// The brush thing a point sits on, the smallest when several: where an end goes when its thing became another
-/// (a pole made a door gets a new entity for the same blocks).
-fn holder(doc: &Doc, p: [f64; 3]) -> Option<u64> {
-    const TOUCH: f64 = 1.5;
-    let mut best: Option<(f64, u64)> = None;
-    for (sid, o) in doc.solids() {
-        let Some(tid) = o.entity() else { continue };
-        let Some((lo, hi)) = doc.solid(sid).and_then(solid_box) else { continue };
-        if (0..3).all(|k| p[k] >= lo[k] - TOUCH && p[k] <= hi[k] + TOUCH) {
-            let v = (0..3).map(|k| hi[k] - lo[k]).product::<f64>();
-            if best.is_none_or(|b| v < b.0) {
-                best = Some((v, tid));
-            }
-        }
-    }
-    best.map(|b| b.1)
-}
-
 /// What an end on `tid` says of it: where on it, and the parent when the thing moves in the game and has a name.
 fn attach(doc: &Doc, e: &mut Ent, tid: u64, a: [f64; 3]) {
     let p = origin(e);
@@ -694,8 +658,34 @@ fn attach(doc: &Doc, e: &mut Ent, tid: u64, a: [f64; 3]) {
     }
 }
 
-/// Ends on a thing go after it: moved, renamed, made into another thing (the same blocks under a new entity),
-/// or gone (the end stays where it was, free). Joined to the step that did it, so one undo takes both back.
+/// The ends on `old` things that the edit just made into `new` (a pole made a door, a door made plain blocks:
+/// the same blocks under a new entity) hang on `new` now, in the same place; with no `new` (the blocks went to
+/// the world) they hang free. Joined to that edit's undo step.
+pub fn rehang(world: &mut World, old: &HashSet<u64>, new: Option<u64>) {
+    let doc = &world.resource::<Editor>().doc;
+    let a = new.and_then(|t| anchor(doc, t).map(|a| (t, a)));
+    let mut fix = Vec::new();
+    for (id, e) in doc.points().filter(|(_, e)| is_node(e)) {
+        let Some((tid, _)) = on_of(e) else { continue };
+        if !old.contains(&tid) || anchor(doc, tid).is_some() {
+            continue;
+        }
+        let mut n = e.clone();
+        match a {
+            Some((t, a)) => attach(doc, &mut n, t, a),
+            None => {
+                n.remove(ON_KEY);
+                n.remove("parentname");
+            }
+        }
+        fix.push((id, Some(n)));
+    }
+    if !fix.is_empty() {
+        let _ = crate::editor::join_states(world, fix);
+    }
+}
+
+/// Ends on a thing go after it: moved, renamed, or gone (the end stays where it was, free). Joined to the step that did it, so one undo takes both back.
 pub fn follow(world: &mut World, mut seen: Local<u64>) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
     if ed.revision == *seen {
@@ -720,13 +710,11 @@ pub fn follow(world: &mut World, mut seen: Local<u64>) {
                     _ => {}
                 }
             }
-            None => match holder(doc, origin(e)).and_then(|t| anchor(doc, t).map(|a| (t, a))) {
-                Some((t, a)) => attach(doc, &mut n, t, a),
-                None => {
-                    n.remove(ON_KEY);
-                    n.remove("parentname");
-                }
-            },
+            // the thing is gone: the end hangs free where it is (a thing made into another is rehung by that edit)
+            None => {
+                n.remove(ON_KEY);
+                n.remove("parentname");
+            }
         }
         if &n != e {
             fix.push((id, Some(n)));
@@ -930,8 +918,6 @@ mod tests {
         let d = doc_of(&[door, node(2, START, "a", "b", "5 5 100", "\t\"rh_rope_on\" \"8 0 0 50\"\n\t\"parentname\" \"door\"\n"), node(3, NODE, "b", "", "300 0 100", "")]);
         let a = anchor(&d, 8).unwrap();
         assert!((0..3).all(|k| a[k] > 0.0 && a[k] < [10.0, 10.0, 100.0][k]), "{a:?}");
-        assert_eq!(holder(&d, [5.0, 5.0, 100.0]), Some(8));
-        assert_eq!(holder(&d, [300.0, 0.0, 100.0]), None);
         assert_eq!(ropes(&d)[0].on[0], Some(8));
     }
 

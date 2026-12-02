@@ -113,22 +113,32 @@ pub struct SolidChange {
     pub before: Option<String>,
     pub after: Option<String>,
     pub owner: crate::doc::SolidOwner,
-    /// Keyvalues and outputs of the brush entity `owner` names, as they were before the step: a save drops
-    /// an entity whose last brush went, and undo brings it back with its own id from these.
-    pub head: Option<crate::doc::Head>,
 }
 
+/// A brush entity as a step found it: id, head, and its children other than brushes and connections.
+pub type Shell = (u64, crate::doc::Head, String);
+
+const GONE: &str = "Этот шаг уже не отменить: часть, к которой он относится, убрана из файла при сохранении";
+const CHANGED: &str = "Этот шаг уже не отменить: карта с тех пор изменилась";
+
 impl SolidChange {
-    /// The owner to put the brush back under: its entity, or the same entity anew once a save dropped it.
-    fn owner_now(&self, doc: &crate::doc::Doc) -> Option<crate::doc::SolidOwner> {
-        match (&self.owner, &self.head) {
-            (crate::doc::SolidOwner::Entity(e), _) if doc.has_slot(*e) => Some(self.owner.clone()),
-            (crate::doc::SolidOwner::Entity(e), Some(h)) => {
-                Some(crate::doc::SolidOwner::New { id: *e, kv: h.kv.iter().filter(|(k, _)| k != "id").cloned().collect(), conn: h.conn.clone() })
-            }
-            (crate::doc::SolidOwner::Entity(_), None) => None,
-            _ => Some(self.owner.clone()),
+    /// The owner to put the brush back under: its entity while it is still the one the step knew (same
+    /// class), or the same entity written anew from `shells` once a save dropped it.
+    fn owner_now(&self, doc: &crate::doc::Doc, shells: &[Shell]) -> Option<crate::doc::SolidOwner> {
+        let crate::doc::SolidOwner::Entity(e) = &self.owner else { return Some(self.owner.clone()) };
+        let shell = shells.iter().find(|s| s.0 == *e).map(|s| &s.1);
+        let class = |h: &crate::doc::Head| h.get("classname").map(str::to_ascii_lowercase);
+        if doc.has_slot(*e) || doc.head(*e).is_some() {
+            let now = doc.head(*e)?;
+            return match shell {
+                Some(h) if class(h) != class(&now) => None,
+                _ if doc.has_slot(*e) => Some(self.owner.clone()),
+                // brought back earlier in this same step
+                _ => Some(crate::doc::SolidOwner::New { id: *e, kv: now.kv.into_iter().filter(|(k, _)| k != "id").collect(), conn: now.conn }),
+            };
         }
+        let h = shell?;
+        Some(crate::doc::SolidOwner::New { id: *e, kv: h.kv.iter().filter(|(k, _)| k != "id").cloned().collect(), conn: h.conn.clone() })
     }
 }
 
@@ -145,6 +155,9 @@ pub struct Group {
     pub world: Vec<(String, Option<String>, Option<String>)>,
     /// Keyvalues and outputs of brush entities: id, before, after.
     pub heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>,
+    /// The brush entities whose brushes the step changes, as they were before it: keyvalues and every child
+    /// block but the brushes. A save drops an entity whose last brush went; undo writes it again from this.
+    pub shells: Vec<Shell>,
 }
 
 impl Group {
@@ -152,7 +165,11 @@ impl Group {
     pub fn bytes(&self) -> usize {
         let ent = |e: &Option<Ent>| e.as_ref().map_or(0, |e| e.subs.len() + e.kv.iter().map(|(k, v)| k.len() + v.len() + 48).sum::<usize>());
         let s = |t: &Option<String>| t.as_ref().map_or(0, |t| t.len());
-        self.changes.iter().map(|c| ent(&c.before) + ent(&c.after) + 32).sum::<usize>() + self.solids.iter().map(|c| s(&c.before) + s(&c.after) + 48).sum::<usize>()
+        let head = |h: &crate::doc::Head| h.conn.len() + h.kv.iter().map(|(k, v)| k.len() + v.len() + 48).sum::<usize>();
+        self.changes.iter().map(|c| ent(&c.before) + ent(&c.after) + 32).sum::<usize>()
+            + self.solids.iter().map(|c| s(&c.before) + s(&c.after) + 48).sum::<usize>()
+            + self.heads.iter().map(|(_, a, b)| head(a) + head(b) + 16).sum::<usize>()
+            + self.shells.iter().map(|(_, h, r)| head(h) + r.len() + 16).sum::<usize>()
     }
 }
 
@@ -614,7 +631,7 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads, shells: Vec::new() }),
         }
     }
     Ok(ids)
@@ -646,7 +663,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
                 }
             }
         }
-        None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads }),
+        None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, shells: Vec::new() }),
     }
     Ok(())
 }
@@ -666,6 +683,7 @@ pub fn apply_mixed_stroke(
 ) -> Result<(), String> {
     let mut changes = Vec::new();
     let mut sch = Vec::new();
+    let mut shells: Vec<Shell> = Vec::new();
     let mut ents = ents;
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -682,8 +700,14 @@ pub fn apply_mixed_stroke(
         for (id, after, owner) in solids {
             let before = ed.doc.solid(id).map(str::to_string);
             if before != after {
-                let head = owner.entity().filter(|_| matches!(owner, crate::doc::SolidOwner::Entity(_))).and_then(|e| ed.doc.head(e));
-                sch.push(SolidChange { id, before, after, owner, head });
+                if let crate::doc::SolidOwner::Entity(e) = owner {
+                    if !shells.iter().any(|s| s.0 == e) {
+                        if let Some((h, rest)) = ed.doc.shell(e) {
+                            shells.push((e, h, rest));
+                        }
+                    }
+                }
+                sch.push(SolidChange { id, before, after, owner });
             }
         }
         for c in &changes {
@@ -726,6 +750,11 @@ pub fn apply_mixed_stroke(
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
+                for sh in shells {
+                    if !g.shells.iter().any(|s| s.0 == sh.0) {
+                        g.shells.push(sh);
+                    }
+                }
                 for c in sch {
                     match g.solids.iter_mut().find(|o| o.id == c.id) {
                         Some(o) => o.after = c.after,
@@ -733,7 +762,7 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), shells }),
         }
     }
     Ok(())
@@ -754,7 +783,7 @@ pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String)
     let mut h = world.resource_mut::<History>();
     h.redo.clear();
     h.branch += 1;
-    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new() });
+    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new(), shells: Vec::new() });
     Ok(())
 }
 
@@ -776,7 +805,7 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     h.branch += 1;
     match h.undo.last_mut() {
         Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
-        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new() }),
+        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new(), shells: Vec::new() }),
     }
     Ok(())
 }
@@ -796,9 +825,17 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new() });
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new(), shells: Vec::new() });
         }
     }
+}
+
+/// What undo did to the document, to take it back when the rest of the step cannot be applied.
+enum Back {
+    Ent(u64, Option<Ent>),
+    World(String, Option<String>),
+    Solid(u64, Option<String>),
+    Head(u64, crate::doc::Head),
 }
 
 pub fn undo(world: &mut World, redo: bool) -> Option<String> {
@@ -813,7 +850,11 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let ed = world.resource::<Editor>();
         g.solids.iter().find_map(|c| {
             let state = if redo { &c.after } else { &c.before };
-            (state.is_some() && ed.doc.solid_owner(c.id).is_none() && c.owner_now(&ed.doc).is_none()).then(|| "Этот шаг уже не отменить: часть, к которой он относится, убрана из файла при сохранении".to_string())
+            if state.is_none() || ed.doc.solid_owner(c.id).is_some() || c.owner_now(&ed.doc, &g.shells).is_some() {
+                return None;
+            }
+            let there = c.owner.entity().is_some_and(|e| ed.doc.has_slot(e) || ed.doc.head(e).is_some());
+            Some(if there { CHANGED } else { GONE }.to_string())
         })
     };
     // a save already dropped these records from the owner edits: nothing left to take back
@@ -830,36 +871,86 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         return None;
     }
     let mut head_brushes: Vec<u64> = Vec::new();
+    let applied = {
+        let mut ed = world.resource_mut::<Editor>();
+        // all of the step or none of it: what went in is taken back in reverse when a part fails
+        let mut back: Vec<Back> = Vec::new();
+        let mut touched: Vec<(u64, Option<Ent>)> = Vec::new();
+        let res = (|| -> Result<(), String> {
+            // one step may change an entity more than once (a stroke): undo walks back, redo forward
+            let order: Box<dyn Iterator<Item = &Change>> = if redo { Box::new(g.changes.iter()) } else { Box::new(g.changes.iter().rev()) };
+            for c in order {
+                let state = if redo { c.after.clone() } else { c.before.clone() };
+                let prev = ed.doc.get(c.id).cloned();
+                ed.doc.put(c.id, state)?;
+                back.push(Back::Ent(c.id, prev.clone()));
+                touched.push((c.id, prev));
+            }
+            let order: Box<dyn Iterator<Item = &(String, Option<String>, Option<String>)>> = if redo { Box::new(g.world.iter()) } else { Box::new(g.world.iter().rev()) };
+            for (k, before, after) in order {
+                let prev = ed.doc.world_key(k);
+                ed.doc.set_world_key(k, if redo { after.clone() } else { before.clone() })?;
+                back.push(Back::World(k.clone(), prev));
+            }
+            let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
+            for c in order {
+                let state = if redo { c.after.clone() } else { c.before.clone() };
+                let prev = ed.doc.solid(c.id).map(str::to_string);
+                if ed.doc.solid_owner(c.id).is_some() {
+                    ed.doc.put_solid(c.id, state)?;
+                } else if let Some(t) = state {
+                    let o = c.owner_now(&ed.doc, &g.shells).ok_or(GONE)?;
+                    if let (crate::doc::SolidOwner::New { id, .. }, Some(sh)) = (&o, g.shells.iter().find(|s| Some(s.0) == c.owner.entity())) {
+                        if !ed.doc.has_slot(*id) {
+                            ed.doc.set_extra(*id, sh.2.clone());
+                        }
+                    }
+                    ed.doc.add_solid(c.id, t, o)?;
+                } else {
+                    continue;
+                }
+                back.push(Back::Solid(c.id, prev));
+            }
+            // after the brushes: a new brush entity lives in its brushes
+            let order: Box<dyn Iterator<Item = &(u64, crate::doc::Head, crate::doc::Head)>> = if redo { Box::new(g.heads.iter()) } else { Box::new(g.heads.iter().rev()) };
+            for (id, before, after) in order {
+                let prev = ed.doc.head(*id);
+                head_brushes.extend(ed.doc.set_head(*id, if redo { after } else { before })?);
+                if let Some(p) = prev {
+                    back.push(Back::Head(*id, p));
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                for (id, prev) in &touched {
+                    ed.retouch(*id, prev);
+                }
+                true
+            }
+            Err(e) => {
+                warn!("undo: step «{}» not applied, taken back: {e}", g.label);
+                for b in back.into_iter().rev() {
+                    let _ = match b {
+                        Back::Ent(id, prev) => ed.doc.put(id, prev),
+                        Back::World(k, prev) => ed.doc.set_world_key(&k, prev),
+                        Back::Solid(id, prev) => ed.doc.put_solid(id, prev),
+                        Back::Head(id, prev) => ed.doc.set_head(id, &prev).map(|_| ()),
+                    };
+                }
+                false
+            }
+        }
+    };
+    if !applied {
+        let mut h = world.resource_mut::<History>();
+        h.failed = Some(CHANGED.to_string());
+        if redo { h.redo.push(g) } else { h.undo.push(g) }
+        return None;
+    }
     {
         let mut ed = world.resource_mut::<Editor>();
-        // one step may change an entity more than once (a stroke): undo walks back, redo forward
-        let order: Box<dyn Iterator<Item = &Change>> = if redo { Box::new(g.changes.iter()) } else { Box::new(g.changes.iter().rev()) };
-        for c in order {
-            let state = if redo { c.after.clone() } else { c.before.clone() };
-            let prev = ed.doc.get(c.id).cloned();
-            let _ = ed.doc.put(c.id, state);
-            ed.retouch(c.id, &prev);
-        }
-        let order: Box<dyn Iterator<Item = &(String, Option<String>, Option<String>)>> = if redo { Box::new(g.world.iter()) } else { Box::new(g.world.iter().rev()) };
-        for (k, before, after) in order {
-            let _ = ed.doc.set_world_key(k, if redo { after.clone() } else { before.clone() });
-        }
-        let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
-        for c in order {
-            let state = if redo { c.after.clone() } else { c.before.clone() };
-            if ed.doc.solid_owner(c.id).is_some() {
-                let _ = ed.doc.put_solid(c.id, state);
-            } else if let (Some(t), Some(o)) = (state, c.owner_now(&ed.doc)) {
-                let _ = ed.doc.add_solid(c.id, t, o);
-            }
-        }
-        // after the brushes: a new brush entity lives in its brushes
-        let order: Box<dyn Iterator<Item = &(u64, crate::doc::Head, crate::doc::Head)>> = if redo { Box::new(g.heads.iter()) } else { Box::new(g.heads.iter().rev()) };
-        for (id, before, after) in order {
-            if let Ok(s) = ed.doc.set_head(*id, if redo { after } else { before }) {
-                head_brushes.extend(s);
-            }
-        }
         if redo {
             for k in &g.forget {
                 if !ed.forget.contains(k) {
@@ -1023,4 +1114,41 @@ pub fn model_info(world: &mut World, path: &str) -> Option<scene::ModelInfo> {
         });
         lib.models.get(path).map(|m| m.info.clone())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::SolidOwner;
+
+    const MAP: &str = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\t\"targetname\" \"mine\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n\teditor\n\t{\n\t\t\"visgroupid\" \"3\"\n\t}\n}\n";
+
+    #[test]
+    fn undo_puts_a_brush_back_only_under_its_own_entity() {
+        let mut d = Doc::from_text("x.vmf".into(), MAP.into()).unwrap();
+        let (h, rest) = d.shell(9).unwrap();
+        let shells = vec![(9, h, rest)];
+        let c = SolidChange { id: 10, before: d.solid(10).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
+        assert_eq!(c.owner_now(&d, &shells), Some(SolidOwner::Entity(9)));
+        // the save dropped it: written anew with its keys
+        d.put_solid(10, None).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        match c.owner_now(&d, &shells) {
+            Some(SolidOwner::New { id: 9, kv, .. }) => assert!(kv.iter().any(|(k, v)| k == "targetname" && v == "mine")),
+            o => panic!("{o:?}"),
+        }
+        // the file changed outside and id 9 is now a light: never under that
+        let other = MAP.replace("\t\"classname\" \"func_detail\"\n\t\"targetname\" \"mine\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t\"classname\" \"light\"\n\t\"origin\" \"0 0 0\"\n");
+        let d = Doc::from_text("x.vmf".into(), other).unwrap();
+        assert!(d.has_slot(9));
+        assert_eq!(c.owner_now(&d, &shells), None);
+    }
+
+    #[test]
+    fn history_counts_what_a_step_keeps_of_entities() {
+        let h = crate::doc::Head { kv: vec![("classname".into(), "func_detail".into())], conn: "x".repeat(1000) };
+        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], shells: vec![(1, h, "y".repeat(500))] };
+        assert!(g.bytes() >= 3500, "{}", g.bytes());
+    }
 }

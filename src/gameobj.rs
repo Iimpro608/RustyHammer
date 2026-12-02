@@ -108,7 +108,7 @@ fn zone(world: &mut World, kind: Option<&str>, class: Option<&str>, a: [f64; 3],
         (None, Some(c)) => {
             let solid = crate::fgd::current().and_then(|f| f.class(c).map(|x| x.solid));
             if solid == Some(false) {
-                return Err(format!("{c} — не зона, а точка: её ставят щелчком"));
+                return Err(format!("{c} — не зона, а точка: её ставят в одно место, без размера"));
             }
             (c.to_string(), crate::names::class_ru(c), fgd_defaults(c))
         }

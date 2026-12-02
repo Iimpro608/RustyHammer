@@ -1062,6 +1062,7 @@ fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, 
             set(actions, id, &[("spawnflags", with_flag(h, mech::SF_TRIGGER_ALL | mech::SF_TRIGGER_CLIENTS, true))]);
         }
     });
+    super::things::zone_more(ui, u, actions, ed, id, h);
 }
 
 // ------------------------------------------------------------------------------------------ links

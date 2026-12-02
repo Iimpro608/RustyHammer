@@ -873,18 +873,7 @@ pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
                 io_set(actions, id, &[("damage", Some(crate::doc::fmt_num((d / 2.0).round().max(1.0))))]);
             }
             ui.label(theme::faint("у игрока 100 здоровья"));
-            let ty = hnum(&h, "damagetype", 0.0) as i64;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                ui.label(theme::dim("Чем"));
-                for (v, w) in [(0, "просто ранит"), (8, "огнём"), (256, "током"), (131072, "ядом"), (262144, "радиацией"), (32, "как падение")] {
-                    let r = theme::chip(ui, &u.icons, None, w, None, ty == v);
-                    theme::mark(ui.ctx(), format!("game:hurt:type:{v}"), r.rect);
-                    if r.clicked() && ty != v {
-                        io_set(actions, id, &[("damagetype", Some(v.to_string()))]);
-                    }
-                }
-            });
+            hurt_type(ui, u, actions, id, &h);
             who(ui, actions, id, &h);
         }
         "trigger_push" => {
@@ -926,19 +915,51 @@ pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
             let (tid, t) = hint.unwrap();
             theme::section(ui, "Подсказка в зоне");
             ui.add(egui::Label::new(theme::dim(things::kind("hint").map(|k| k.what).unwrap_or_default())).wrap());
-            text_key(ui, tid, &t, "message", "Подсказка", "game:hint:text");
-            let mut s = hnum(&t, "holdtime", 4.0);
-            let r = ui.add(egui::Slider::new(&mut s, 1.0..=20.0).step_by(0.5).suffix(" с").text("на экране"));
-            if committed(&r) {
-                io_set(actions, tid, &[("holdtime", Some(crate::doc::fmt_num(s)))]);
-            }
-            ui.label(theme::faint("Текст видит тот, кто вошёл; снова — не раньше чем через 5 с."));
+            hint_block(ui, actions, tid, &t);
         }
         _ => return false,
     }
     fgd_more(ui, u, actions, id, &h, true);
     theme::rule(ui);
     true
+}
+
+fn hurt_type(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+    let ty = hnum(h, "damagetype", 0.0) as i64;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        ui.label(theme::dim("Чем"));
+        for (v, w) in [(0, "просто ранит"), (8, "огнём"), (256, "током"), (131072, "ядом"), (262144, "радиацией"), (32, "как падение")] {
+            let r = theme::chip(ui, &u.icons, None, w, None, ty == v);
+            theme::mark(ui.ctx(), format!("game:hurt:type:{v}"), r.rect);
+            if r.clicked() && ty != v {
+                io_set(actions, id, &[("damagetype", Some(v.to_string()))]);
+            }
+        }
+    });
+}
+
+fn hint_block(ui: &mut egui::Ui, actions: &mut Actions, tid: u64, t: &Head) {
+    text_key(ui, tid, t, "message", "Подсказка", "game:hint:text");
+    let mut s = hnum(t, "holdtime", 4.0);
+    let r = ui.add(egui::Slider::new(&mut s, 1.0..=20.0).step_by(0.5).suffix(" с").text("на экране"));
+    if committed(&r) {
+        io_set(actions, tid, &[("holdtime", Some(crate::doc::fmt_num(s)))]);
+    }
+    ui.label(theme::faint("Текст видит тот, кто вошёл; снова — не раньше чем через 5 с."));
+}
+
+/// Under the mechanism's zone card: what only the game's own zone cards had — the kind of damage, the hint's text,
+/// the rest of the game's settings.
+pub fn zone_more(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, id: u64, h: &Head) {
+    if h.class().eq_ignore_ascii_case("trigger_hurt") {
+        hurt_type(ui, u, actions, id, h);
+    }
+    if let Some((tid, t)) = hint_text_of(ed, h) {
+        ui.label(theme::dim("Подсказка на экране"));
+        hint_block(ui, actions, tid, &t);
+    }
+    fgd_more(ui, u, actions, id, h, true);
 }
 
 /// Any other brush class of the game's descriptions that no card speaks for: the card made from them.

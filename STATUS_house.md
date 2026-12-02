@@ -686,3 +686,23 @@ What a newcomer wants under a roof is one of three things; the roof's card offer
   - a draft compile with 0 new lump-39 indices;
   - for «Закрыто», no visible attic leaf (leaf count and faces before/after);
   - frames from inside the room and the attic.
+
+## Where the night ended (2026-12-02, 05:50)
+
+- Done and committed:
+  - task 1, seams around openings;
+  - task 2, the plinth goes with its object, with «Отвязать цоколь»;
+  - healing walls built before the seam work;
+  - task 3, «Вырезать форму…», without «Отрезать по линии».
+- Checks:
+  - h15 69/0, h16 39/0, h17 51/0, h18 17/0;
+  - unit tests 291/0;
+  - h3_open 16/1. The fail is `3e_arch_low`, a colour sample in a dark view; the start commit f1e4d23 fails the same way.
+- Codex reads: HOUSE_FLUSH2 none; HOUSE_PLINTH 2 (1 fixed, 2 open, listed above); HOUSE_HEAL 3 fixed; HOUSE_SHAPECUT none.
+- Tomorrow, in order:
+  1. The roof («Под крышей»), from the design above.
+  2. «Отрезать по линии».
+  3. Group the pieces of a world block cut to a shape, so that one click takes them all.
+  4. Whole-unit points on slanted faces.
+  5. The plinth gaps from HOUSE_PLINTH.
+  6. Check the stock wall texture sizes against the 4096 shift.

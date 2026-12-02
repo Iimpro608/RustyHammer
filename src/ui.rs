@@ -1550,10 +1550,10 @@ impl RoundUi {
         let key = crate::roundblock::format(r);
         if self.checked.as_ref().map(|c| &c.0) != Some(&key) {
             let mut id = 0;
-            let why = r.why_not().or_else(|| r.solids("X", || {
+            let why = r.solids("X", || {
                 id += 1;
                 id
-            }).err());
+            }).err();
             self.checked = Some((key, why));
         }
         self.checked.as_ref().and_then(|c| c.1.clone())

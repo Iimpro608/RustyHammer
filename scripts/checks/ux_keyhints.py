@@ -73,12 +73,23 @@ def state():
         'finder': bool(u.get('finder')),
         'build': any(n.startswith('build:mode:') for n in r),
         'cam': ((s.get('camera') or {}).get('pos')),
+        # the by-points tools are commands, not tools in hand: what they draw is their state
+        'points': shape_armed(),
     }
     if T is not None:
         t = e.ent(T)
         st['t_hidden'] = t and t.get('hidden')
         st['t_z'] = t and round(t['origin'][2], 1)
     return st
+
+
+def shape_armed():
+    r = e.try_call(cmd='shape', op='info') or {}
+    return r.get('what') if r.get('armed') else None
+
+
+# the strip's by-points tiles and what each starts to draw
+POINTS = {'build.fence_points': 'fence', 'ground.road_points': 'road', 'water.points': 'water', 'ground.flat_points': 'flat'}
 
 
 def delta(a, b):
@@ -119,6 +130,8 @@ def restore(s0, setup):
             e.call(cmd='env', night=s0['night'])
         elif 'grid' in d:
             e.call(cmd='view', grid=s0['grid'])
+        elif 'points' in d:
+            e.call(cmd='shape', op='cancel')
         elif 't_hidden' in d:
             e.call(cmd='show', ids=[T])
         elif any(k in d for k in ('tool', 'row', 'group_row', 'mode')):
@@ -432,7 +445,8 @@ for n, code in ((2, 'models'), (3, 'blocks')):
         for t, k in want.items():
             dc, _ = effect(f'mode:tool:{t}', 'click', k, mode_base)
             dk, _ = effect(f'mode:tool:{t}', 'key', k, mode_base)
-            e.check(dc is not None and dk == dc and dk.get('row') == t, f'«{code}» [{k}]: the number takes «{t}» as the click does (click {dc}, key {dk})')
+            took = dk.get('row') == t or (t in POINTS and dk.get('points') == POINTS[t])
+            e.check(dc is not None and dk == dc and took, f'«{code}» [{k}]: the number takes «{t}» as the click does (click {dc}, key {dk})')
 e.check(seen.get('models') != seen.get('blocks') and 'tool.move' in seen.get('models', {}) and 'tool.move' not in seen.get('blocks', {}),
         f'the number caps change with the mode (models {seen.get("models")}, blocks {seen.get("blocks")})')
 

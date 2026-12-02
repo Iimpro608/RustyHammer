@@ -105,7 +105,7 @@ pub fn restore(world: &mut World, id: u64, mode: Restore) -> ActionResult {
                 n.unique(&format!("{name}_tpl"))
             });
         // the breakable's own rows to the relay go; the new ones follow
-        let mut rows: Vec<Output> = outputs::rows(&h.conn).into_iter().filter(|o| !outputs::names(&o.target, &fix_name)).collect();
+        let mut rows: Vec<Output> = outputs::rows(&h.conn).into_iter().filter(|o| !o.target.eq_ignore_ascii_case(&fix_name)).collect();
         match mode {
             Restore::Never => {
                 h.kv.retain(|(k, _)| !k.eq_ignore_ascii_case(FIX_KEY));
@@ -117,7 +117,7 @@ pub fn restore(world: &mut World, id: u64, mode: Restore) -> ActionResult {
                     if *oid == id || old.iter().any(|c| c.0 == *oid) {
                         continue;
                     }
-                    let keep: Vec<Output> = outputs::rows(&oh.conn).into_iter().filter(|o| !outputs::names(&o.target, &fix_name)).collect();
+                    let keep: Vec<Output> = outputs::rows(&oh.conn).into_iter().filter(|o| !o.target.eq_ignore_ascii_case(&fix_name)).collect();
                     if keep.len() != outputs::rows(&oh.conn).len() {
                         let mut oh = oh.clone();
                         oh.conn = outputs::splice(&oh.conn, &keep, nl, sep);

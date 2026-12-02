@@ -81,6 +81,15 @@ try:
     R.cam([608, -260, g + 60], [6, 90])
     print(ed.shot('3_button_link'))
 
+    # a rename follows into the template and the repair helpers
+    ed.key('Escape')
+    R.cam([232, -300, g + 70], [8, 90])
+    R.click3((232, 0, g + 40))
+    R.cclick('mech:name', frames=4)
+    ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'Стена у входа'}, {'key': 'Enter'}, frames=10)
+    check(R.head(b).get('targetname') == 'stena_u_vhoda', f'B renamed: {R.head(b).get("targetname")}')
+    ed.key('Escape')
+
     R.save()
     R.kept_as_written()
     ents = vmf_ents(open(R.path, encoding='utf-8').read())
@@ -94,7 +103,9 @@ try:
         if not e:
             continue
         n = e['kv']['targetname']
-        fx, tp = f'{n}_fix', f'{n}_tpl'
+        fx = next((r['kv'].get('targetname') for r in by_class(ents, 'logic_relay') if r['kv'].get('rh_fix_of') == n), None)
+        tp = next((r['kv'].get('targetname') for r in by_class(ents, 'point_template') if r['kv'].get('rh_fix_of') == n), None)
+        check(fx and tp, f'{key}: the helpers know their breakable {n}: {fx} {tp}')
         want = [('OnBreak', fx, 'Enable', '', '0', '-1')] + [('OnBreak', fx, i, '', d, '-1') for i, d in extra]
         check(e['out'] == want, f'{key}: breakable rows {e["out"]}')
         t = tpl.get(n)
@@ -107,7 +118,8 @@ try:
     check(len(tpl) == 2 and len(rel) == 2 and len(au) == 2, f'C left no controls: {len(tpl)} {len(rel)} {len(au)}')
     bt = by_class(ents, 'func_button')
     bn = br.get('button', {}).get('kv', {}).get('targetname')
-    check(bt and bt[0]['out'] == [('OnPressed', f'{bn}_fix', 'Trigger', '', '0', '-1')], f'button row: {bt and bt[0]["out"]}')
+    bfx = next((r['kv'].get('targetname') for r in by_class(ents, 'logic_relay') if r['kv'].get('rh_fix_of') == bn), None)
+    check(bn == 'stena_u_vhoda' and bt and bt[0]['out'] == [('OnPressed', bfx, 'Trigger', '', '0', '-1')], f'button row: {bt and bt[0]["out"]}')
     names, dangling = names_ok(ents)
     check(not dangling and all(len(v) == 1 for v in names.values()), f'targets resolve, names unique: {dangling}')
 

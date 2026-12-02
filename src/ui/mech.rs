@@ -943,7 +943,7 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
     let mut ix = index(&mut u.mech, ed).clone_view(id);
     // the rows that bring a breakable back belong to «Восстанавливается», not to what the player sets up
     if let Some(fix) = crate::mechfix::fix_relay(&ed.doc, h).and_then(|r| ed.doc.head(r)).and_then(|r| r.get("targetname").map(str::to_string)) {
-        ix.links.retain(|l| !crate::outputs::names(&l.row.target, &fix));
+        ix.links.retain(|l| !l.row.target.eq_ignore_ascii_case(&fix));
     }
     let kind = mech::kind_of(h.class());
     if moments.is_empty() && ix.links.is_empty() && ix.incoming.is_empty() && kind == Kind::Other && mech::shown_name(h).is_empty() {

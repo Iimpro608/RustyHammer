@@ -259,7 +259,7 @@ impl Names {
                     wild.push(w.to_ascii_lowercase());
                 }
             }
-            for k in NAME_REFS {
+            for k in NAME_REFS.iter().copied() {
                 if let Some(w) = h.get(k).and_then(|v| v.strip_suffix('*')) {
                     wild.push(w.to_ascii_lowercase());
                 }
@@ -1016,7 +1016,12 @@ impl Index {
 }
 
 /// Keys that hold another thing's name; a rename follows them.
-const NAME_REFS: [&str; 4] = ["parentname", "target", "slavename", "chainstodoor"];
+/// Keys that hold another thing's name: a rename follows into them. A template names what it copies; the
+/// helpers of «Восстанавливается» and of a carrying zone name the thing they serve.
+const NAME_REFS: &[&str] = &[
+    "parentname", "target", "slavename", "chainstodoor", "Template01", "Template02", "Template03", "Template04", "Template05", "Template06", "Template07", "Template08",
+    "Template09", "Template10", "Template11", "Template12", "Template13", "Template14", "Template15", "Template16", crate::mechfix::OF_KEY, crate::mechzone::DEST_OF,
+];
 
 /// Heads after `id` is called `plain`: its own name and every row and key that named it.
 /// The new heads, and a word for the person when links were left as they were.
@@ -1053,7 +1058,7 @@ pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<(Vec<(u64, Head)>, Opt
             if touched {
                 x.conn = outputs::splice(&x.conn, &rows, nl, doc.output_sep());
             }
-            for k in NAME_REFS {
+            for k in NAME_REFS.iter().copied() {
                 if x.get(k).is_some_and(|v| v.eq_ignore_ascii_case(&old)) {
                     x.set(k, new.clone());
                     touched = true;

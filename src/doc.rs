@@ -86,6 +86,28 @@ impl Head {
 }
 
 /// Child text without its connections block.
+/// An entity's child text without its brushes: connections, `editor` and any other child, in file order.
+fn without_solids(subs: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    let mut skip = false;
+    let mut lines = subs.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if depth == 0 && t == "solid" && lines.peek().is_some_and(|n| n.trim() == "{") {
+            skip = true;
+        }
+        if !skip {
+            out.push_str(line);
+        }
+        depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+        if skip && depth == 0 && t.ends_with('}') {
+            skip = false;
+        }
+    }
+    out
+}
+
 fn without_conn(subs: &str) -> String {
     let c = connections_block(subs);
     if c.is_empty() { subs.to_string() } else { subs.replacen(&c, "", 1) }
@@ -202,6 +224,21 @@ fn line_id(line: &str) -> Option<u64> {
 }
 
 /// The `connections { … }` child block of an entity's child text, as written.
+/// Where the first top-level block of one of `names` starts.
+fn top_block_at(text: &str, names: &[&str]) -> Option<usize> {
+    let mut at = 0;
+    let mut depth = 0i32;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if depth == 0 && names.iter().any(|n| t.eq_ignore_ascii_case(n)) {
+            return Some(at);
+        }
+        depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+        at += line.len();
+    }
+    None
+}
+
 fn connections_block(subs: &str) -> String {
     let mut out = String::new();
     let mut depth = 0i32;
@@ -263,6 +300,8 @@ pub struct Doc {
     /// Changes whenever an entity's keyvalues, outputs or brushes change, never for world brushes alone, and
     /// differs between documents: sculpting the ground and painting must not rebuild what reads entities.
     heads_rev: u64,
+    /// Children other than brushes and connections of brush entities written anew, by entity id.
+    extras: BTreeMap<u64, String>,
     /// The same for brushes, of the world and of entities.
     solids_rev: u64,
     /// The same for what names and links read: an entity coming or going, its keyvalues other than its place
@@ -623,6 +662,7 @@ impl Doc {
             epoch,
             opened: epoch,
             heads_rev: next_heads(),
+            extras: BTreeMap::new(),
             solids_rev: next_heads(),
             links_rev: next_heads(),
             lease: None,
@@ -1044,6 +1084,31 @@ impl Doc {
             }
             _ => None,
         })
+    }
+
+    /// What undo needs to write a brush entity again once a save dropped it: its head, and its children
+    /// other than brushes and connections (`editor`, comments, anything else) as written.
+    pub fn shell(&self, id: u64) -> Option<(Head, String)> {
+        let h = self.head(id)?;
+        let rest = match self.get(id) {
+            Some(e) => without_conn(&without_solids(&e.subs)),
+            None => self.extras.get(&id).cloned().unwrap_or_default(),
+        };
+        Some((h, rest))
+    }
+
+    /// Children a new brush entity is written with after its brushes and connections; see [`Doc::shell`].
+    /// What `set_extra` holds for `id`.
+    pub fn extra(&self, id: u64) -> Option<&str> {
+        self.extras.get(&id).map(String::as_str)
+    }
+
+    pub fn set_extra(&mut self, id: u64, rest: String) {
+        if rest.trim().is_empty() {
+            self.extras.remove(&id);
+        } else {
+            self.extras.insert(id, rest);
+        }
     }
 
     /// Sets an entity's keyvalues and outputs; its brushes stay as they are. Returns the brushes of a brush
@@ -1512,6 +1577,9 @@ impl Doc {
             }
             out.push_str(&solids);
             out.push_str(conn);
+            if let Some(r) = self.extras.get(&id) {
+                out.push_str(r);
+            }
             out.push('}');
             out.push_str(nl);
         }
@@ -1592,10 +1660,14 @@ impl Doc {
             }
         }
         if last_entity.is_none() {
+            let mut t = String::new();
             for e in &added {
-                out.push_str(&self.ent_text(e));
+                t.push_str(&self.ent_text(e));
             }
-            out.push_str(&self.new_brush_entities());
+            t.push_str(&self.new_brush_entities());
+            // entities go before the blocks that close a file
+            let at = top_block_at(&out, &["cameras", "cordon", "cordons"]).unwrap_or(out.len());
+            out.insert_str(at, &t);
         }
         if self.cordon_ranges.is_empty() {
             if let Some(Some(t)) = &self.cordon_set {
@@ -1612,6 +1684,8 @@ impl Doc {
         fresh.opened = self.opened;
         fresh.lease = self.lease;
         fresh.lease_next = self.lease_next;
+        // ids of things the save dropped stay taken: an undo step may bring them back
+        fresh.next_id = fresh.next_id.max(self.next_id);
         fresh.asides = std::mem::take(&mut self.asides);
         fresh.net = self.net.take();
         *self = fresh;
@@ -1825,6 +1899,86 @@ mod tests {
         assert!(out[e9..cams].contains("\"id\" \"11\""), "{out}");
         let w = out.find("world").unwrap();
         assert!(out[w..out.find("entity").unwrap()].contains("\"id\" \"2\""));
+    }
+
+    #[test]
+    fn emptied_entity_back_after_save_with_its_id() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let hi = d.alloc_id();
+        let head = d.head(9).unwrap();
+        let t10 = d.solid(10).unwrap().to_string();
+        d.put_solid(10, None).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        assert!(!d.has_slot(9) && d.solid_owner(10).is_none());
+        // the save dropped the entity, its id and the ones handed out before stay taken
+        assert!(d.alloc_id() > hi);
+        let kv = head.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        d.add_solid(10, t10, SolidOwner::New { id: 9, kv, conn: head.conn.clone() }).unwrap();
+        let out = d.render();
+        assert_eq!(out.matches("\"id\" \"9\"").count(), 1, "{out}");
+        let at = out.find("\"id\" \"9\"").unwrap();
+        let ent = &out[at..out.find("cameras").unwrap()];
+        assert!(ent.contains("\"classname\" \"func_detail\"") && ent.contains("\"id\" \"10\""), "{out}");
+        let mut again = Doc::from_text("x.vmf".into(), out).unwrap();
+        assert!(again.has_slot(9) && matches!(again.solid_owner(10), Some(SolidOwner::Entity(9))));
+        assert!(again.alloc_id() > 10);
+    }
+
+    #[test]
+    fn emptied_entity_back_with_all_its_children() {
+        let mut d = Doc::from_text("x.vmf".into(), with_door()).unwrap();
+        let (head, rest) = d.shell(9).unwrap();
+        assert_eq!(rest, "\teditor\n\t{\n\t\t\"color\" \"0 255 0\"\n\t}\n");
+        let t10 = d.solid(10).unwrap().to_string();
+        d.put_solid(10, None).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        assert!(!d.has_slot(9));
+        let kv = head.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        d.set_extra(9, rest);
+        d.add_solid(10, t10, SolidOwner::New { id: 9, kv, conn: head.conn.clone() }).unwrap();
+        let again = Doc::from_text("x.vmf".into(), d.render()).unwrap();
+        let e = again.get(9).unwrap();
+        assert_eq!((e.get("classname"), e.get("speed"), e.get("wait")), (Some("func_door"), Some("100"), Some("4")));
+        assert!(e.conn().contains("lamp,TurnOn") && e.subs.contains("\"color\" \"0 255 0\""), "{}", e.subs);
+        // what undo keeps of it once more is the same
+        assert_eq!(again.shell(9).unwrap().1, "\teditor\n\t{\n\t\t\"color\" \"0 255 0\"\n\t}\n");
+    }
+
+    #[test]
+    fn new_entity_in_a_map_without_entities_goes_before_cameras() {
+        let t = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\ncameras\n{\n\t\"activecamera\" \"-1\"\n}\ncordons\n{\n\t\"active\" \"0\"\n}\n";
+        let mut d = Doc::from_text("x.vmf".into(), t.into()).unwrap();
+        let id = d.alloc_id();
+        let sid = d.alloc_id();
+        d.add_solid(sid, format!("\tsolid\n\t{{\n\t\t\"id\" \"{sid}\"\n\t}}\n"), SolidOwner::New { id, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }).unwrap();
+        let out = d.render();
+        let (e, c) = (out.find("entity\n{").unwrap(), out.find("cameras").unwrap());
+        assert!(e < c && out.ends_with("cordons\n{\n\t\"active\" \"0\"\n}\n"), "{out}");
+        assert!(Doc::from_text("x.vmf".into(), out).unwrap().has_slot(id));
+    }
+
+    #[test]
+    fn entity_written_again_after_a_save_and_edited_cordons_keep_their_places() {
+        let t = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"5\"\n\t\"classname\" \"func_detail\"\n\t\"rh_part\" \"wall\"\n\tsolid\n\t{\n\t\t\"id\" \"6\"\n\t}\n}\ncameras\n{\n\t\"activecamera\" \"-1\"\n}\ncordons\n{\n\t\"active\" \"0\"\n}\n";
+        let mut d = Doc::from_text("x.vmf".into(), t.into()).unwrap();
+        // the last brush goes, a save drops the entity and the file is read again
+        d.put_solid(6, None).unwrap();
+        let saved = d.render();
+        assert!(!saved.contains("\"id\" \"5\""), "{saved}");
+        d.rebase(saved).unwrap();
+        // undo brings it back with its id and keys, then an area is edited
+        d.add_solid(6, "\tsolid\n\t{\n\t\t\"id\" \"6\"\n\t}\n".into(), SolidOwner::New { id: 5, kv: vec![("classname".into(), "func_detail".into()), ("rh_part".into(), "wall".into())], conn: String::new() }).unwrap();
+        d.set_cordons(Some("cordons\n{\n\t\"active\" \"1\"\n}\n".into()));
+        let out = d.render();
+        let (e, c, k) = (out.find("\"id\" \"5\"").unwrap(), out.find("cameras").unwrap(), out.find("cordons").unwrap());
+        assert!(e < c && c < k, "{out}");
+        assert_eq!(out.matches("cordons").count(), 1, "{out}");
+        assert!(out.ends_with("cordons\n{\n\t\"active\" \"1\"\n}\n"), "{out}");
+        let back = Doc::from_text("x.vmf".into(), out).unwrap();
+        assert!(back.has_slot(5) && back.solid(6).is_some());
+        assert_eq!(back.head(5).and_then(|h| h.get("rh_part").map(str::to_string)).as_deref(), Some("wall"));
     }
 
     #[test]

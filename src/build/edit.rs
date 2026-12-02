@@ -210,6 +210,9 @@ pub struct Sel {
     /// recipe, not built. The card offers to remove them.
     pub unplaced: usize,
     pub drop_holes: bool,
+    /// The recipe the card was loaded from: a rebuild keeps the entity, so a changed recipe (undo, redo,
+    /// another tool) is how the card knows to load the part again.
+    pub built: Built,
 }
 
 /// A handle being dragged.
@@ -541,7 +544,7 @@ pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
         _ => 0,
     };
     let what = if room && tower { "Башня".to_string() } else { label(&f.built.part).to_string() };
-    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false, unplaced, drop_holes: false });
+    u.sel = Some(Sel { ent, room, view: view_of(&f.built.part, room), label: what, group: f.built.group.clone(), has_found, under, vals: v, reload: false, delete: false, anchor: anchor(&f.built.part), tower: ring.is_some(), copy: false, unlink: false, unplaced, drop_holes: false, built: f.built.clone() });
     u.egrab = None;
     u.plain = None;
     u.error = None;
@@ -940,7 +943,10 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
     }
     let sel = sel.filter(|_| alive.is_some());
     if let Some(s) = &sel {
-        if s.reload {
+        // a recipe changed under the card waits while a field is typed in or dragged and until a typed value is
+        // sent, or the typed text is lost
+        let changed = alive.as_ref().is_some_and(|a| a.built != s.built) && !typing && !buttons.pressed(MouseButton::Left) && world.resource::<BuildUi>().egrab.is_none() && vals(&world.resource::<BuildUi>()) == s.vals;
+        if s.reload || changed {
             let _ = select(world, s.ent, s.room);
             return;
         }

@@ -171,6 +171,45 @@ try:
         b1 = box(nb[0]['poly']) if len(nb) == 1 else None
         check(b1 and abs(b1[2] - (b0[2] + 64)) < 0.5 and abs(b1[0] - b0[0]) < 0.5, f'the block\'s east side followed: {b0} -> {b1}')
         ed.shot('5_second_pushed')
+
+    # 3. two rooms sharing a wall; the first taken away with «Строить» › «Править» › «Вся комната» › «Убрать»
+    R3, R4 = ((128, 128), (384, 320)), ((384, 128), (640, 320))
+    seen = {p['group'] for p in parts('wall')}
+    ed.house(op='room', a=list(R3[0]), b=list(R3[1]))
+    gc = next(iter({p['group'] for p in parts('wall')} - seen))
+    seen.add(gc)
+    ed.house(op='room', a=list(R4[0]), b=list(R4[1]))
+    gd = next(iter({p['group'] for p in parts('wall')} - seen))
+    check(len(group_of(gc, 'wall')) == 4 and len(group_of(gd, 'wall')) == 3, f'two rooms sharing a wall: {len(group_of(gc, "wall"))} and {len(group_of(gd, "wall"))} walls')
+    ed.click('seg:Править')
+    cam([384, -420, 420], [24, 90])
+    south = next(w for w in group_of(gc, 'wall') if w['a'][1] == w['b'][1] == R3[0][1])
+    ed.inp({'move': px((256, R3[0][1] - south['t'] / 2, 60))[0]}, {'wait': 3}, {'click': 'left'}, frames=10)
+    ed.settle(6)
+    check(ed.rect('build:edit_room') is not None, f'a click on the first room\'s south wall picks it in «Править»: {info().get("sel")}')
+    ed.click('build:edit_room')
+    ed.settle(6)
+    ed.shot('6_room_picked')
+    n_undo = len(ed.call(cmd='history')['undo'])
+    ed.click('build:edit_delete')
+    ed.settle(10)
+    check(not group_of(gc), f'«Убрать»: the first room is gone: {[(p["kind"], p["group"]) for p in group_of(gc)]}')
+    wd = group_of(gd, 'wall')
+    shared = [w for w in wd if w['a'][0] == w['b'][0] == R3[1][0]]
+    check(len(wd) == 4 and len(shared) == 1, f'the shared wall passed to the neighbour: {len(wd)} walls, shared {len(shared)}')
+    check(len(ed.call(cmd='history')['undo']) == n_undo + 1, 'one undo step')
+    ed.shot('7_room_removed')
+    # the neighbour is a closed room: in «Комната» the cursor over its middle gives its arrows
+    ed.click('seg:Комната')
+    cam([512, -300, 900], [62, 90])
+    westd = shared[0] if shared else None
+    hp = arrow(westd['ent'], ((R4[0][0] + R4[1][0]) / 2, (R4[0][1] + R4[1][1]) / 2, 0)) if westd else None
+    check(hp is not None, 'the neighbour is a closed room: its arrows, the shared wall\'s too')
+    ctrl('z')
+    check(len(group_of(gc, 'wall')) == 4 and len(group_of(gd, 'wall')) == 3, f'one Ctrl+Z: the first room back, the wall shared again ({len(group_of(gc, "wall"))} / {len(group_of(gd, "wall"))})')
+    ctrl('y')
+    check(not group_of(gc) and len(group_of(gd, 'wall')) == 4, 'Ctrl+Y: taken away again, the neighbour closed')
+    room4 = sorted((round(w['a'][0]), round(w['a'][1]), round(w['b'][0]), round(w['b'][1])) for w in group_of(gd, 'wall'))
     ctrl('s')
     t0 = time.time()
     while time.time() - t0 < 60 and ed.call(cmd='status')['unsaved']:
@@ -182,6 +221,10 @@ try:
     time.sleep(2)
     after = sorted((p['kind'], p['group'], str(p.get('poly'))) for p in parts('found'))
     check(after == before, f'reopened: the plinths as saved ({len(after)})')
+    walls4 = [w for w in parts('wall') if R4[0][0] - 1 <= min(w['a'][0], w['b'][0]) and max(w['a'][0], w['b'][0]) <= R4[1][0] + 1 and R4[0][1] - 1 <= min(w['a'][1], w['b'][1]) and max(w['a'][1], w['b'][1]) <= R4[1][1] + 1]
+    groups4 = {w['group'] for w in walls4}
+    got4 = sorted((round(w['a'][0]), round(w['a'][1]), round(w['b'][0]), round(w['b'][1])) for w in walls4)
+    check(len(groups4) == 1 and got4 == room4, f'reopened: the neighbour with its four walls in one room: {got4} ({len(groups4)} groups)')
 finally:
     if ed:
         ed.stop()

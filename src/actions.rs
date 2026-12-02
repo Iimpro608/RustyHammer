@@ -868,10 +868,10 @@ impl Action {
         "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape",
     ];
 
-    /// Saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
+    /// Undo, saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
     /// yet taken with Enter is written first, for the thing it was typed for.
     pub fn leaves_fields(&self) -> bool {
-        matches!(self, Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
+        matches!(self, Action::Undo | Action::Redo | Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
     }
 
     fn needs_scene(&self) -> bool {

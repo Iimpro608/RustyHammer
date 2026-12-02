@@ -1,5 +1,281 @@
 # Строить (branch `house`): status
 
+## HANDOVER 2026-12-03, round 6 — re-check findings on b681c37..589369c, two icons
+
+Each finding checked against the code; what was real is fixed, with a unit test and a check by input.
+1. Part identity (3098022). The real loss was in `follow.rs`: moving, mirroring or turning a house in
+   «Выбор» hands each part's brushes to a new entity, which got only the recipe, so names, outputs and the
+   user's keys were dropped on a plain move. Shown on the batch exe: after a 50 m move both walls lost their
+   names and lamps. Fixed: the new entity takes everything the old one had, with the recipe written anew
+   (`carried_kv`). Identity there comes from the part itself (one for one), so in a mirror, where the east
+   and west walls swap places, each keeps its own. In build-tool steps `Plan::from` carries the known
+   identity: neighbours redrawn for joints, and the plinth and shared wall a removal keeps. Pairing by place
+   is only the fallback. A tie (two new parts standing equally on a removed one) hands its name and outputs
+   to neither and says so in a note. part_identity section 5 (45/0): two named, wired, windowed walls; moved
+   2624 units by the arrow, mirrored from «Расставить», turned 90° from the card. Each wall keeps its name,
+   window and lamp every time, after save + Ctrl+Z too, in the file, and reopened.
+2. Undo checks the brush's owner (b5e388b). A step now records the owner a brush really has. Undo or redo
+   of a brush now under another entity fails as a whole («карта с тех пор изменилась»).
+   Unit `undo_leaves_a_brush_that_went_under_another_entity`. Not reachable by input without a file edited
+   outside, so unit only.
+3. Rollback restores `extras` (44e0234): `Back::Extra`, unit `a_failed_undo_takes_back_the_entity_it_wrote_again`.
+4. Icons in «Как в игре» (1f4caba). A picked thing shows through walls. Others are not drawn through walls
+   and are not clickable through them. The test point is where the icon is drawn (a spawn's box middle),
+   10 units short. New check markers_game 9/0: a lamp in sight is drawn and picked by a click; one behind a
+   wall is not drawn and a click on the wall does not pick it; picked from the list it shows; from inside
+   the room it is drawn and picked. «Ровный свет» is unchanged (faint).
+5. Roof openings (760d0ff). Unit `roof_openings_leave_no_hidden_or_doubled_face` covers a window and a
+   dormer by the ridge and by the eave, two windows side by side, a window and a dormer side by side, a hip
+   roof and an L. It checks that no nodraw face an opening leaves looks into the open (measured against the
+   same roof without openings), that no two visible faces of different brushes share a plane the same way
+   round, that the slope under a dormer is open into the attic through its whole thickness, and slope
+   coverage. All pass with no change to the product. New check h24_roof_cases 31/0 builds the same cases on
+   one map, saves, reopens and runs vbsp++: no leak, PROBLEMS 0, 354 t-junction edges mended. The L's
+   dormer had to go on the long wing: the 192-wide wing is too narrow, and the editor refuses it with
+   «Проём не помещается в скат». Not changed, noted: even without an opening, the four corner pieces on the
+   wall tops have a nodraw mitre facing a small pocket above the wall corner. It compiles without a leak; not
+   looked at in game.
+6. Plinth cut-back (b64b3e4). One box per room still standing on the plinth, joined where they touch:
+   - three rooms in a row, middle removed: two plinths, one under each room, each in its room's group (the
+     plinth's own room keeps its entity);
+   - a turned plinth is cut square to itself;
+   - only walls standing on the plinth's top count, so a room on the storey above neither keeps nor claims it;
+   - an L: removing the long room left the short wing open, because the wall it leans on is longer than
+     the wing. Now the stretch it leans on is kept as the wing's wall, with the openings in it
+     (`kept_shared`), and the plinth strip under it joins the wing's own plinth.
+   h23 is now 31/0 with those four cases, each removed by the card with one Ctrl+Z back, plus save,
+   reopen and compile. Units `a_plinth_cut_back_keeps_to_its_own_rooms` and
+   `a_short_wing_keeps_the_stretch_of_wall_it_leans_on`. The walls of the room above are written again
+   unchanged (same entities, new brush ids); h23 compares them by parts.
+7. Icons (36cb741), drawn by Codex, judged at 16 px first, then in the real card. «Люк» is a slope line
+   broken by a gap with a square lid flipped open, no arrow. «Люк с лестницей» is a ceiling line broken
+   round a ladder of three rungs running up through it.
+8. Delete in «Править» (1302f16): the build tool keeps the key while a part is picked, so the editor's own
+   Delete no longer adds «Удалить: сначала выберите вещь». Checked in part_identity section 2.
+
+## HANDOVER 2026-12-02, round 5 — review of undo after a save, seam under the slope, h16, grey circles
+
+Review findings on d6fd000 / b681c37, each checked against the code and fixed:
+- P1 `pair_entities` (befa291): a rebuilt part took over a removed part's entity by shared recipe words and
+  list order. Now only within one kind and one room or house (`Built::group`), the pair whose boxes share the
+  most first (`part_box`, `box_overlap`); parts that pair as well crosswise get entities of their own; the one
+  part of its kind and room left on both sides is the same part moved. A split keeps the entity with the larger
+  piece; keys and outputs of a removed part no one takes over go to the added part covering it most
+  (`carried_heads`, `merged_conn`), nothing dropped. Windows are not separate entities (openings live in the
+  wall's recipe), so «two equal windows» is the case of two equal walls. Unit tests
+  `similar_parts_keep_their_own_entities`, `merged_outputs_keep_both`.
+- P2 editor block on recreation (2c8fb0e): a step keeps one `Shell` per entity (`Group::shells`: head plus
+  every child but brushes and connections, `Doc::shell`); undo writes it back through `Doc::set_extra`, after
+  the connections. Outputs stay in `conn`, so removing the last output can no longer take the `editor` block
+  with it. Unit test `emptied_entity_back_with_all_its_children`.
+- P2 card reload while typing (f33b8b2): waits while a field has focus, the mouse is down, a handle is held,
+  or a typed value has not been sent yet. The edit itself sends only the changed field onto the current recipe.
+- P2 history size (2c8fb0e): `Group::bytes` counts heads and shells; one shell per entity per step, not one per
+  brush. Unit test `history_counts_what_a_step_keeps_of_entities`.
+- P2 owner identity, half-applied undo (2c8fb0e): a brush goes back under an existing entity only while its
+  class is the one the step saw; otherwise «Этот шаг уже не отменить: карта с тех пор изменилась». Undo/redo
+  applies a step whole or takes back what it did (`Back`), with that message. Unit test
+  `undo_puts_a_brush_back_only_under_its_own_entity`. Not proven by input: a rebase onto a file changed
+  outside (the editor reloads such a file and drops history), and a failing step (no way to make one by keys).
+- P3 (2c8fb0e): in a map with no entity blocks a new one is written before `cameras` / `cordon(s)`. Unit test
+  `new_entity_in_a_map_without_entities_goes_before_cameras`.
+- Check `scripts/checks/part_identity.py` (23/0, by input): two walls named and wired to their own lamps keep
+  both through a drag of the north wall's arrow, Ctrl+Z and the file; a wall with a Hammer-style `editor`
+  block removed by Delete, saved, Ctrl+Z, saved: back with id, name, output and the whole block; «3» typed
+  into «Высота» while the wall changes under the card goes onto the changed wall by Enter (157.48); a room in
+  a map with no entities is written before cameras and cordons and opens again.
+- Seen on the way, not fixed: Delete in «Править» removes the part and the general delete also answers
+  «Удалить: сначала выберите вещь» (frame part_idb_3_typing.png).
+
+h16 «after reopening the north wall moved» (cc79f85): the check, not the editor. From the camera it used
+([-300,-1100,700], pitch 38) the north wall's arrow stood at y≈209, under the floating tool strip
+(y 160–215); the press went to the strip. Probe on reopen: south, east, west arrows moved their walls, the
+hint over the north one was the room's, not «тяните стрелку». The check now drags all four arrows after
+reopening from a higher view, each with «тяните стрелку» under the mouse, the wall 64 out, the plinth side
+with it, Ctrl+Z back: 50/0. Whether arrows should keep clear of the strip by themselves is open.
+
+Grey circles over the roof (h20_5_out_sw.png of the earlier run, sbmerge copy) (4610855): the ladder hatch's
+two `info_ladder_dismount` points (floor and attic floor), drawn as the faint «behind something» marker
+through the roof. Projected to the same camera they fall on the circles: (771,395) and (818,475) for
+(793,390) and (828,470) in the old frame. That frame was in the working light (the weather offer not taken).
+Now: hidden in the game-light views (`lit.mode != Flat`), kept in «Ровный свет», where they help find a
+hidden helper; frames circ_new_even.png (discs there), circ_new_game.png (gone). Not `even_now`: on a night
+map that is false in «Ровный свет» too and hid them there.
+
+Seam under the slope — experiment kept (the roof cut, `roof::cut`):
+- Rule now: each side of an opening is a cut across its own slope only (not over the ridge into the other
+  slope); a dormer's wall feet (`Place::stand`) are not cut at all. The first try (feet cut only within their
+  own length) left the 8-unit cheek and sill strips: 3.4 % on the dormer slope; dropped.
+- Measured on sbhouse/maps/seam.vmf (room, gable 40°, window south, dormer north, lamp in the attic), full
+  compile vbsp/vvis/vrad -threads 6, light step across shared underside edges over the attic (bsp_edges.py):
+
+  | | window slope worst / median | dormer slope worst / median | roof blocks | open edges above z 160 |
+  |---|---|---|---|---|
+  | before (whole-roof lines) | 5.1 % / 0.8 % | 5.3 % / 0.8 % | 74 | 46 |
+  | feet cut within their length | 1.1 % / 0.3 % | 3.4 % / 0.4 % | 46 | 46 |
+  | kept: own slope, feet not cut | 1.0 % / 0.3 % | 0.1 % / 0.0 % | 43 | 46 |
+
+- No leak; vbsp log clean, as before (vrad's «31 degenerate» triangles the same). Open edges (bsp_open.py):
+  46 before and after, the same segments (bsp_open_diff.py: 5 swap which face holds the unmatched side, all
+  along the dormer's sill crease, y 357–365 z 175–182; the rest are the dormer's front, pane and frame).
+  Every corner a cut leaves on a neighbour's edge is mended by vbsp: h20 finds as many mended corners in the
+  compiled faces as such corners in the saved file (10 per gable dormer, 18 per hip one).
+- Eyes: baked frames seamb_seam_*.png, crop seamB_crop_dormer.png: the bands are gone; the lines left are the
+  texture's plank ends at its tile edge (the knots repeat across them, the brightness profile has no step).
+  Fast view, close, inside and outside the cheeks and the front (jB_fast_*.png, even jB_even_*.png): no gap,
+  no sparkle.
+- Re-stated for the new rule, why: corners on the middle of a neighbour's edge are allowed now (vbsp mends
+  them, measured above) but only on an opening's own lines and at a dormer wall's feet.
+  - unit `slope_pieces_meet_corner_to_corner_and_keep_one_texture` → `slope_pieces_cover_their_slope_and_keep_one_texture`
+    (pieces cover each slope once, no gap or overlap; a slope with no opening stays one piece; texture part unchanged);
+  - unit `a_dormer_meets_the_slope_corner_to_corner` → `a_dormer_stands_on_the_slope_and_into_nothing`
+    (the sampling that no point is inside two brushes stays; the t-junction count is gone);
+  - h20 `judge_roof`: «a corner on the middle of an edge only on the lines of an opening or the feet of dormer
+    walls», «the pieces of the dormer meet each other corner to corner»; the compiled check: «every corner
+    vbsp mended that the roof without the dormer has not is on the lines of the dormer or the feet of its walls».
+  h20 196/0, h3_open 17/0 on the new rule.
+
+«Убрать» of a room with a shared wall (46cad6f), new check h23_remove_shared 17/0. Two rooms side by side on a
+plinth (the second drawn against the first: one wall between them, one plinth under both, in the first room's
+group), a door in the shared wall, one roof. «Править» → «Вся комната» → «Убрать» on the first room: the
+second keeps four walls. The shared wall goes over to it as its outer wall (`room::kept_shared`) with the door
+still in it: the door was a way into that room, and filling it would quietly change a room nobody asked to
+change; it is an outside door now. Its floor and ceiling are untouched and the roof is fitted to it alone.
+What the check found: the plinth went over to the second room but kept its outline under the removed one, a
+bare slab 256 wide where the room had stood. Fixed by `plinth::fitted_after`, which cuts a kept plinth back to the
+walls still on it with the same ledge (−266…266 → −10…266). One Ctrl+Z restores all 13 parts; Ctrl+Y, save,
+reopen give the same 8; vbsp++ no leak, PROBLEMS 0. Unit test in `a_joined_plinth_carries_both_rooms`. Only for
+a plinth square to the axes; a turned one keeps its outline (not covered).
+
+Roof-opening icons redrawn per docs/ICON_RULE.md (drawn by Codex in three rounds, picked from 3+3+3 takes at
+16/20/26 px beside the old ones and the neighbours, then looked at in the real «Проём» card at scale 1.0):
+each has its own silhouette now. «Окно в крыше» is a tilted frame with four panes, filling the box. «Люк» is a
+slope with a gap, its lid standing up and an arrow out. «Слуховое окно» is a pointed gable with a window
+standing on the tilted slope. «Люк с лестницей» is a ceiling line with a ladder, nothing roof-like. The old
+ones were small inside the box, and the window and dormer both read as a square inside a square. `_sheet.png`
+is not rebuilt (no script makes it; it dates from the baseline).
+
+The checks that delete were rerun on the new build: h3_open 17/0, h3b 12/0, h6_edit 26/0, h6b 12/0, h16 50/0, h20 196/0,
+h21 26/0, h_follow 14/0, carry_house 56/0, undo_after_save 46/0, part_identity 23/0.
+
+h8_castle (34ff4e3): the wall rebuilt with a gate keeps its entity now (pairing by place), the check looked for a
+new entity. The check is fixed; the product is right.
+
+Final rerun on 46cad6f: h1 20/0, h2 24/0, h3_open 17/0, h3b 12/0, h4 20/0, h5 21/0, h6_edit 26/0, h6b 12/0,
+h6c 12/0, h7 8/0, h8_castle 27/0, h8_face 16/0, h8_house 20/0, h9 167/0, h10 16/0, h11 9/0, h12 22/0, h13 7/0,
+h14 50/0, h15 69/0, h16 50/0, h17 51/0, h18 17/0, h19 26/0, h20 196/0, h21 26/0, h22 24/0, h23 17/0,
+h_follow 14/0, h_plinth 12/0, carry_house 56/0, mirror_parts 49/0, undo_after_save 46/0, part_identity 23/0;
+cargo test 406/0. (h1…h22 ran on 0cb1709, before the plinth change; it touches only the delete op.)
+
+## HANDOVER 2026-12-02, round 4 — undo after a save
+
+Found (real Ctrl+S / Ctrl+Z, sandbox copies, `repro_undo.py`): after a save Ctrl+Z of a wall move or a door
+was refused with «блок N: его объект-владелец M уже убран из файла» on all three builds — house, batch and
+the published 20261202-030010-bfe6c34. Room, plain block and thing went back. Cause: a house rebuild gave
+every part a new func_detail entity; the save re-reads the file (`Doc::rebase`), the emptied old entity is
+not in it, and undo would not put brushes into an entity the file no longer has. Any step that empties a
+brush entity (deleting a part or a func_detail block, the brush tool moving parts) hit the same wall.
+
+What changed in the save path, for review:
+- `Doc::rebase` (doc.rs): the fresh document keeps `next_id` = max(its own, the old one). Before, ids of
+  entities the save dropped (the highest ones, often) were handed out again after the save, so an undo step
+  bringing one back could clash with something new.
+- `SolidChange` (editor.rs) gets `head`: the keyvalues and outputs of the brush's entity as they were before
+  the step, taken in `apply_mixed_stroke` (the one place steps are made). `SolidChange::owner_now`: when
+  undo or redo puts a brush back and its entity is no longer in the file, the brush goes in as
+  `SolidOwner::New { id: <the old entity id>, kv, conn }` from that head, so the entity comes back with its
+  own id, class, keys and outputs. Only a brush whose entity is gone and whose step has no head (none
+  today) is still refused, now with «Этот шаг уже не отменить: часть, к которой он относится, убрана из
+  файла при сохранении».
+- `build::commit` (build/mod.rs): a part built anew keeps the entity of the part it replaces
+  (`pair_entities`: same kind, the removed part whose recipe shares the most words, best pairs first). Its
+  brushes go in under `SolidOwner::Entity(e)`, the new recipe goes in by a head change (`rh_part` only, other
+  keys kept) joined to the same undo step. So editing a wall, a door, a roof window and so on keeps the
+  block in place in the file and the saved diff small, and undo after a save needs no recreating.
+- Not changed: the writer itself. A brought-back entity is written like any new brush entity, at the end of
+  the entities. The brush tool's path (`follow.rs`: moving, mirroring, rotating parts) still gives parts new
+  entities; it now undoes across a save through the recreation above.
+
+What differs byte-wise: Ctrl+Y followed by a save gives the file as first saved, byte for byte, every step.
+Ctrl+Z after a save gives the same blocks with the same text, but an entity the save had dropped (a removed
+wall, all parts after «Расставить» › mirror) stands at the end of the entity list instead of its old place;
+no text inside any block differs. `undo_after_save.py` compares both ways and names those steps.
+
+Proven how: `undo_after_save.py` 46/0 — room drawn by the mouse, wall moved, door, roof by a click, window in
+the roof by a click, ladder hatch by a click, plinth taken off, a wall removed, plain block, thing, whole house
+mirrored by «Расставить», each saved; Ctrl+Z ×11 saving after each, Ctrl+Y ×11 saving after each; reopened:
+same parts, every id once, no part entity without brushes; a sculpt stroke on a new map the same way.
+`repro_undo.py` on the fixed build: all five cases go back. Unit tests: `emptied_entity_back_after_save_with_its_id`,
+`rebuilt_parts_keep_their_entities`; all 400 pass. Round-trip set from an own rig (sbhrt, copies of
+sbmerge/py and the terrain sandbox): rt 18/0, brush_rt 20/0, review1 4/0, carry 14/0 (Python chain; they do
+not start the editor). h20 session e takes the dormer back with Ctrl+Z after the save again.
+
+Follow-up to entity reuse (build/edit.rs): the part card re-read the part only when its entity went away, so
+with the entity kept it showed the old recipe after «Убрать непоместившиеся», undo or redo (h20 caught it:
+the drop button stayed). `Sel` now keeps the recipe it was loaded from (`built`) and loads the part again
+when the recipe changes.
+
+h16 fails one check («after reopening the north wall moved…»: the drag on the north wall's arrow after
+reopening does nothing). The batch build fails it the same way, with the same script, so it is older than
+this round. Not looked into yet.
+
+Checks after the card fix: h20 196/0 (session e takes each dormer back with Ctrl+Z after the save), h21 26/0,
+h22 24/0, h3_open 17/0, h15 69/0, h16 38/1 (above), h17 51/0, h18 17/0, h19 26/0, carry_house 56/0,
+mirror_parts 49/0, undo_after_save 46/0; unit 400/0. Not run: an independent review of this round; scale 1.5.
+
+Slope underside in baked light (sandbox map seam.vmf: room, gable 40°, a window on the south slope, a dormer
+on the north one, a lamp in the attic, the test map's daylight; vbsp/vvis/vrad -threads 6 below normal, no
+editor running; shots sbhouse/shots/seamb_seam_*.png, crops seamb_crop_*.png): a seam shows, faint — thin
+bands along the dormer's cheek feet and light steps at the lines of the cut. From the BSP (scratchpad
+bsp_faces.py / bsp_edges.py): every underside face of a slope has the same normal, the same texture and
+lightmap axes and scale 16; the offsets of the pieces differ by whole texture periods (4096 on a 512×128
+texture) and whole luxels, and the luxel grids line up. One near-copy plane on the south slope under the
+window (d off by 0.004). What differs is the light itself across face edges: read bilinearly along each
+shared edge over the attic, the step is median 0.8 %, worst 5 %, and every edge over 4 % belongs to an 8-unit
+strip — the lines along the dormer's cheek feet and sill. Those lines are cut across the whole roof, through
+both slopes (round 3, so every corner meets a corner), so the strips run from eave to ridge and along the
+whole slope. A/B: vrad -final changes nothing; lightmap scale 8 or 4 on the slivers only makes it worse (8 %:
+the coarse neighbour is the inexact one); scale 4 on all the underside brings the worst to 3.8 % at 16× the
+lightmap. Not fixed: the cause is the strips, and taking them out means cutting the stand lines only where
+the dormer stands, which brings t-junction points back (vbsp mends them) — a change of the round-3 rule.
+
+## HANDOVER 2026-12-02, round 3 — dormer corners, opening tiles, «Убрать» with a shared wall
+
+Done:
+- Dormer: the slope is cut along the dormer's feet too (`Place::stand`: cheeks and sill), the front is
+  split where the cheeks meet it, the dormer roof slabs where the front's peak and the cheek's end touch
+  them, a wedge carries the slab top on past the valley. Unit test `a_dormer_meets_the_slope_corner_to_corner`:
+  all three presets on gable and hip, 0 t-junction points, no overlap.
+- «Проём» card: roof and ceiling kinds are full tiles with icon + label, as tall as «Дверь» and the
+  column's width (`prop::icon_choice`). New icons act_roof_window / act_roof_hatch / act_dormer
+  (two rounds of variants, shot at 16 px in the card; picked: window in a roof plane, lid raised, gable
+  with a small dormer).
+- Hints for roof openings, ladder hatch and Alt height name the mouse action as a full sentence with its
+  verb (no «щелчок» alone), ready for the mouse tokens.
+- Ctrl+click on a house takes all of it again: the first-pick cap (120) counts a built part as one thing
+  (brushes.rs). A roof cut round a dormer has 100+ pieces and stepped the reach down to 256 (70 of 126).
+
+Proven how: unit 398/0; h20 196/0 (new session e: each preset on gable and hip, saved, 0 t-junction points,
+cheeks/crack/through checks, vbsp clean, the compiled BSP has no face corner mended by vbsp that the roof
+without the dormer lacks; game-light shots h20e_11_*); h21 26/0 (new section 3: two rooms sharing a wall,
+«Править» › «Вся комната» › «Убрать»: the neighbour keeps the wall and is closed, one undo step, Ctrl+Z/Ctrl+Y,
+save → reopen with four walls in one room); h22 24/0 (new: the card at 1280×800 and 1600×900); text_fit
+1280×800 and 1600×900 0 cut / 0 overlap; h3_open 17/0, h4_roof 20/0, h19_attic 26/0, carry_house 56/0,
+mirror_parts 49/0.
+
+Open:
+- vbsp's own counter «edges added by tjunctions» is still 4–7 higher with a dormer (gable 54 → 58/61/58,
+  hip 50 → 54/57/54) even with every dormer brush taken out of the file, yet no written face carries an
+  extra mended corner (checked in the BSP faces). Where vbsp counts them is not found.
+- Shading seam on the slope underside: not texture axes or the 4096 shifts (A/B with all shifts taken back
+  into one period looks the same), planes, lightmap scale and smoothing are equal. What the attic frame
+  shows at the hole's sides is the dormer's own ceiling in another plane. In game light the attic is dark
+  (moon only), so the seam was not seen there; a baked-light look is still to do.
+- Found, not fixed (core undo, editor.rs): after a save Ctrl+Z of a house edit is refused («блок N: его
+  объект-владелец M уже убран из файла») — every rebuild gives the part a new func_detail entity and a
+  save drops the old slot. h20 session e removes the dormer with Delete for that reason.
+- Not run: Codex review of this round; scale 1.5 (by decision).
+
 ## HANDOVER 2026-12-02 — roof openings, ladder hatch, dormer, Alt wall height, turned plinth
 
 Commits on `house` after 1934289: 72c2f50 (Alt height, Esc, keys panel), 456a54a (h20 + fixes),

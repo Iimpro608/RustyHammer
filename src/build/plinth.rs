@@ -305,6 +305,86 @@ pub fn kept_alone(parts: &[Found], gone: &[u64]) -> Vec<(u64, Built)> {
     out
 }
 
+/// A kept plinth that carried walls a delete of `gone` takes: cut back to the walls still standing on it, so
+/// it does not stay under the removed room. `kept` are walls of `gone` written again for a room left standing,
+/// as they are written (in that room's group, cut to the stretch it leans on). Rooms on it that no longer touch each other get a plinth each, in their own group;
+/// the first piece is the one holding the plinth's own group, or the largest. Worked in the plinth's own axes,
+/// so a turned one is cut square to itself. None when it keeps its outline.
+pub fn fitted_after(parts: &[Found], e: u64, gone: &[u64], kept: &[(u64, Built)]) -> Option<Vec<(Vec<V2>, Option<String>)>> {
+    let f = parts.iter().find(|x| x.ent == e)?;
+    let s = slab_of(f)?;
+    let on = riders_all(parts);
+    let r = on.get(&e)?;
+    let stay: Vec<(Wall, Option<String>)> = r
+        .iter()
+        .filter_map(|w| {
+            let x = parts.iter().find(|x| x.ent == *w)?;
+            let Part::Wall(wall) = &x.built.part else { return None };
+            match kept.iter().find(|k| k.0 == *w) {
+                Some((_, b)) => match &b.part {
+                    Part::Wall(k) => Some((k.clone(), b.group.clone())),
+                    _ => None,
+                },
+                None if !gone.contains(w) => Some((wall.clone(), x.built.group.clone())),
+                None => None,
+            }
+        })
+        .collect();
+    if stay.len() == r.len() || stay.is_empty() {
+        return None;
+    }
+    let ex = if Rect::of(&s.poly).is_some() || s.poly.len() < 2 { [1.0, 0.0] } else { unit2(sub2(s.poly[1], s.poly[0])) };
+    let ey = left(ex);
+    let to = |p: V2| [dot2(p, ex), dot2(p, ey)];
+    let back = |q: V2| add2(mul2(ex, q[0]), mul2(ey, q[1]));
+    let p = Rect::of(&s.poly.iter().map(|q| to(*q)).collect::<Vec<_>>())?;
+    // one box per room standing on it, then boxes that meet joined
+    let mut groups: Vec<Option<String>> = stay.iter().map(|x| x.1.clone()).collect();
+    groups.sort();
+    groups.dedup();
+    let mut boxes: Vec<(Rect, Vec<Option<String>>)> = groups
+        .into_iter()
+        .filter_map(|g| {
+            let ws: Vec<Wall> = stay.iter().filter(|x| x.1 == g).map(|x| Wall { a: to(x.0.a), b: to(x.0.b), ..x.0.clone() }).collect();
+            let b = walls_box(&ws)?;
+            let q = Rect { x0: p.x0.max(b.x0), y0: p.y0.max(b.y0), x1: p.x1.min(b.x1), y1: p.y1.min(b.y1) };
+            (q.area() > 0.0).then(|| (q, vec![g]))
+        })
+        .collect();
+    loop {
+        let pair = (0..boxes.len()).find_map(|i| ((i + 1)..boxes.len()).find(|&j| boxes[i].0.meets(&boxes[j].0) || overlaps(&boxes[i].0, &boxes[j].0)).map(|j| (i, j)));
+        let Some((i, j)) = pair else { break };
+        let (b, gs) = boxes.remove(j);
+        let a = &mut boxes[i];
+        a.0 = Rect { x0: a.0.x0.min(b.x0), y0: a.0.y0.min(b.y0), x1: a.0.x1.max(b.x1), y1: a.0.y1.max(b.y1) };
+        a.1.extend(gs);
+    }
+    let own = f.built.group.clone();
+    boxes.sort_by(|a, b| (b.1.contains(&own)).cmp(&a.1.contains(&own)).then(b.0.area().total_cmp(&a.0.area())));
+    let same = |q: &Rect| (q.x0 - p.x0).abs() + (q.y0 - p.y0).abs() + (q.x1 - p.x1).abs() + (q.y1 - p.y1).abs() < 1e-6;
+    if boxes.is_empty() || (boxes.len() == 1 && same(&boxes[0].0)) {
+        return None;
+    }
+    Some(
+        boxes
+            .into_iter()
+            .map(|(q, gs)| {
+                let g = if gs.contains(&own) { own.clone() } else { gs.into_iter().flatten().min() };
+                (q.poly().into_iter().map(back).collect(), g)
+            })
+            .collect(),
+    )
+}
+
+/// Two plinth outlines square to the axes that make one rectangle together, as one.
+pub fn joined(a: &[V2], b: &[V2]) -> Option<Vec<V2>> {
+    Rect::of(a)?.union(&Rect::of(b)?).map(|r| r.poly())
+}
+
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
 fn wall_box(w: &Wall) -> Rect {
     let e = w.t / 2.0 + LEDGE;
     Rect { x0: w.a[0].min(w.b[0]) - e, y0: w.a[1].min(w.b[1]) - e, x1: w.a[0].max(w.b[0]) + e, y1: w.a[1].max(w.b[1]) + e }
@@ -455,6 +535,55 @@ mod tests {
         assert_eq!(deleted(&parts, &[1]), vec![1, 2]);
     }
 
+    /// Walls of a 256 × 192 room from x0, in group g, standing on z.
+    fn room_at(first: u64, x0: f64, z: f64, g: &str, west: bool) -> Vec<Found> {
+        let r = room::rect([x0, 0.0], [x0 + 256.0, 192.0]);
+        (0..4).filter(|i| west || *i != 3).map(|i| wall(first + i as u64, r[i], r[(i + 1) % 4], z, 8.0, Some(g))).collect()
+    }
+
+    #[test]
+    fn a_plinth_cut_back_keeps_to_its_own_rooms() {
+        // three rooms in a row on one plinth, each drawn against the last; the middle one removed
+        let mut parts = room_at(1, 0.0, 16.0, "r1", true);
+        parts.extend(room_at(5, 256.0, 16.0, "r2", false));
+        parts.extend(room_at(9, 512.0, 16.0, "r3", false));
+        parts.push(found(20, room::rect([-8.0, -8.0], [776.0, 200.0]), 16.0, Some("r1")));
+        // r2's walls go; the one between r2 and r3 (r2's east wall, 6) closes r3 and is kept for it
+        let gone: Vec<u64> = vec![5, 6, 7];
+        let k6 = Built { group: Some("r3".into()), ..parts[5].built.clone() };
+        let p = fitted_after(&parts, 20, &gone, &[(6, k6)]).expect("cut back");
+        let got: Vec<(Option<Rect>, Option<&str>)> = p.iter().map(|x| (Rect::of(&x.0), x.1.as_deref())).collect();
+        // two plinths, one each, the first keeps the plinth's own room
+        assert_eq!(got, vec![(Some(Rect { x0: -8.0, y0: -8.0, x1: 264.0, y1: 200.0 }), Some("r1")), (Some(Rect { x0: 504.0, y0: -8.0, x1: 776.0, y1: 200.0 }), Some("r3"))]);
+
+        // a room on the storey above over the same plan does not stand on the plinth: it neither keeps nor claims it
+        let mut two = room_at(1, 0.0, 16.0, "r1", true);
+        two.extend(room_at(5, 256.0, 16.0, "r2", false));
+        two.extend(room_at(30, 256.0, 176.0, "r4", true));
+        two.push(found(20, room::rect([-8.0, -8.0], [520.0, 200.0]), 16.0, Some("r1")));
+        let p = fitted_after(&two, 20, &[5, 6, 7], &[]).expect("cut back");
+        assert_eq!(p.iter().map(|x| Rect::of(&x.0)).collect::<Vec<_>>(), vec![Some(Rect { x0: -8.0, y0: -8.0, x1: 264.0, y1: 200.0 })]);
+
+        // a turned plinth is cut square to itself
+        let (c, sn) = (0.6f64, 0.8f64);
+        let turn = |p: V2| [p[0] * c - p[1] * sn, p[0] * sn + p[1] * c];
+        let mut t: Vec<Found> = room_at(1, 0.0, 16.0, "r1", true).into_iter().chain(room_at(5, 256.0, 16.0, "r2", false)).collect();
+        for f in &mut t {
+            if let Part::Wall(w) = &mut f.built.part {
+                (w.a, w.b) = (turn(w.a), turn(w.b));
+            }
+        }
+        t.push(found(20, room::rect([-8.0, -8.0], [520.0, 200.0]).into_iter().map(turn).collect(), 16.0, Some("r1")));
+        let k2 = Built { group: Some("r2".into()), ..t[1].built.clone() };
+        let p = fitted_after(&t, 20, &[1, 2, 3, 4], &[(2, k2)]).expect("cut back");
+        assert_eq!(p.len(), 1);
+        let back = |q: V2| [q[0] * c + q[1] * sn, -q[0] * sn + q[1] * c];
+        let r = Rect::of(&p[0].0.iter().map(|q| back(*q)).collect::<Vec<_>>()).expect("square to itself");
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(r.x0, 248.0) && near(r.x1, 520.0) && near(r.y0, -8.0) && near(r.y1, 200.0), "{r:?}");
+        assert_eq!(p[0].1.as_deref(), Some("r2"));
+    }
+
     #[test]
     fn a_joined_plinth_carries_both_rooms() {
         // the second room's block joined the first one's and kept its group
@@ -476,6 +605,12 @@ mod tests {
         let after: Vec<Found> = parts.iter().filter(|f| !gone.contains(&f.ent) && f.ent != 10).cloned().chain([Found { ent: 10, solids: vec![], built: kept[0].1.clone() }]).collect();
         assert_eq!(of_group(&after, "r2"), vec![10]);
         assert!(kept_alone(&parts, &[2]).is_empty());
+        // cut back to the second room's walls: the shared wall 2 stays, written again for "r2"
+        let kept2 = Built { group: Some("r2".into()), ..parts[1].built.clone() };
+        let p = fitted_after(&parts, 10, &gone, &[(2, kept2)]).expect("cut back");
+        assert_eq!(p.len(), 1);
+        assert_eq!((Rect::of(&p[0].0), p[0].1.as_deref()), (Some(Rect { x0: 248.0, y0: -8.0, x1: 520.0, y1: 200.0 }), Some("r2")));
+        assert!(fitted_after(&parts, 10, &[2], &[]).is_none(), "every side still carries a wall");
         assert!(taken_along(&parts, &|e| e <= 4).is_empty());
         // the second room's far wall moved out: only that side of the block follows
         let mut w6 = parts[6].built.clone();

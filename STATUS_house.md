@@ -700,12 +700,19 @@ What a newcomer wants under a roof is one of three things; the roof's card offer
   - h3_open 16/1. The fail is `3e_arch_low`, a colour sample in a dark view; the start commit f1e4d23 fails the same way.
 - Codex reads: HOUSE_FLUSH2 none; HOUSE_PLINTH 2 (1 fixed, 2 open, listed above); HOUSE_HEAL 3 fixed; HOUSE_SHAPECUT none.
 - Tomorrow, in order:
-  1. The roof: the rest of the design above. «Под крышей» itself is done (see below). Still to come: openings in the slopes with «Вырезать форму…», and a ladder up through the hatch.
-  2. «Отрезать по линии».
-  3. Group the pieces of a world block cut to a shape, so that one click takes them all.
-  4. Whole-unit points on slanted faces.
-  5. The plinth gaps from HOUSE_PLINTH.
-  6. Check the stock wall texture sizes against the 4096 shift.
+  1. Rerun `h10_lroof.py` on the build with 2df158e. Its last run died of a GPU DeviceLost (five editors on the card), not a fail of its own. Then run h19 on an L and a T roof: the ceiling search takes any outline, but a ceiling laid anew follows the wall loop under the roof's inner point.
+  2. Openings in roof slopes with «Вырезать форму…»:
+     - the slope's recipe keeps a hole list, like `Wall.openings`;
+     - the pieces stay flush with the neighbouring slope;
+     - the check compiles it.
+  3. A ladder up through the attic hatch: the «Приставная лестница» under a ceiling hole, from the room's floor to the hatch.
+  4. Keep a ceiling's holes through «открыто до крыши» and back, so it need not be refused: store them on the roof's recipe while the ceiling is gone.
+  5. «Отрезать по линии».
+  6. Group the pieces of a world block cut to a shape, so that one click takes them all.
+  7. Whole-unit points on slanted faces.
+  8. The plinth gaps from HOUSE_PLINTH: a turned room's plinth; a delete with the brush tool.
+  9. Check the stock wall texture sizes against the 4096 shift.
+  10. Dormers, later: a small gable roof on a wall opening in the slope.
 ## «Под крышей» on the roof card (2026-12-02, 3a622fc 2df158e)
 
 - **The card row:** «Под крышей: чердак / закрыто / открыто до крыши» on the roof card (`build:attic:0|1|2`), with a plain line under it saying what each one does.

@@ -4,7 +4,6 @@ long faces as outer and inner, the ground as base); undo brings the box back. Th
 with the reason, and a click on the ground picks nothing.
 usage: h6c_adopt.py [scale]"""
 import re, shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

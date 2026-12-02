@@ -12,7 +12,7 @@ os.environ['WF_CONTINUOUS'] = '1'
 import nmlib
 from nmlib import Ed, check, finish
 import worldlib
-from lessonlib import Lesson
+from lessonlib import Lesson, install_lesson
 import numpy as np
 from PIL import Image
 
@@ -25,6 +25,8 @@ nmlib.EXE = nmlib.W + '/bin/wfworldlt.exe'
 nmlib.PORTS = range(27930, 27940)
 shutil.rmtree(nmlib.W, ignore_errors=True)
 nmlib.install_copy(os.environ.get('WF_EXE', nmlib.SB + '/worldtarget/release/rusty-hammer.exe'))
+# «Мини-замок» left the editor's own lessons; its map is what this check stands on
+install_lesson(nmlib.EXE, 'castle')
 # frame limits off: the times are the editor's own
 json.dump({'tour_done': True, 'fps_limit': 0, 'vsync': False, 'background_fps': 0}, open(nmlib.W + '/settings.json', 'w'))
 os.makedirs(nmlib.W + '/lad/RustyHammer', exist_ok=True)

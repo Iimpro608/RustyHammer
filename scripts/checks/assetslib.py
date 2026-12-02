@@ -277,8 +277,26 @@ class Ed:
         self.inp({'move': [x, y]}, {'wait': 2}, {'click': button}, frames=frames)
 
     def click(self, name, frames=4, button='left'):
-        r = self.wait_rect(name)
+        r = self.scrolled_to(name, self.wait_rect(name))
         self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames, button)
+
+    def scrolled_to(self, name, r):
+        """The «Оптимизация» panel is one scroll: a tool's button can lie below its fold, where the mark still is
+        but a click lands on nothing. Wheels the panel until the button is inside it and has stopped."""
+        for _ in range(60):
+            box = self.rect('opt:tools')
+            if box is None or not box[0] <= (r[0] + r[2]) / 2 <= box[2]:
+                return r
+            if r[1] >= box[1] and r[3] <= box[3]:
+                self.settle(8)
+                again = self.rect(name)
+                if again == r:
+                    return r
+                r = again or r
+                continue
+            self.inp({'move': [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]}, {'wheel': 2 if r[1] < box[1] else -2}, frames=4)
+            r = self.rect(name) or r
+        return r
 
     def key(self, k, frames=4):
         self.inp({'key': k}, frames=frames)

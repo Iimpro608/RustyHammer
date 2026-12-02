@@ -4,7 +4,6 @@ same top; one undo takes the room and gives the old block back; a free-standing 
 with the plinth off the walls go into the ground and the card names the cost.
 usage: h_plinth.py [scale]"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
@@ -74,6 +73,9 @@ try:
     line = info().get('seams_line') or ''
     check('без цоколя: около 36 швов' in line.lower(), f'the wall card names the cost without a plinth: {line}')
     ed.click('seg:Комната')
+    # the card keeps the plinth per kind: the room's is still on
+    if info().get('plinth'):
+        ed.click('build:plinth')
     line = info().get('seams_line') or ''
     check('без цоколя: около 156 швов' in line.lower(), f'so does the room card: {line}')
     ed.click('seg:Стена')

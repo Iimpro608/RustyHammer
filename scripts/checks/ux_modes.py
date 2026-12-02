@@ -157,7 +157,25 @@ for note in ('foreign:ok',):
     r = (e.ui().get('rects') or {}).get(note)
     if r:
         e.click(centre(r), frames=6)
+
+
+def under_ui(p):
+    """The editor's own word on whether the pointer at p is over a panel, a note or a bar rather than the scene."""
+    e.inp({'move': p}, {'wait': 3}, frames=2)
+    return bool(e.ui().get('over_ui'))
+
+
+# what lies over the view differs with the window and the catalogue: step the camera back until every aim is clear
+for _ in range(4):
+    v = e.ui()['view_rect']
+    if all(v[0] < p[0] < v[2] and v[1] < p[1] < v[3] and not under_ui(p) for p in (pm, pb, pl)):
+        break
+    CAM = {'pos': [CAM['pos'][0], CAM['pos'][1] - 250, CAM['pos'][2] + 90], 'ang': CAM['ang']}
+    e.call(cmd='camera', **CAM)
+    e.settle(20)
+    pm, pb, pl = px([mo[0], mo[1], mo[2] + 18], [X + 65, Y - 30, gz + 50], [X - 30, Y - 150, gz + 60])
 v = e.ui()['view_rect']
+e.check(ONLY_TOP or not any(under_ui(p) for p in (pm, pb, pl)), f'no panel or note lies over the model, the block or the light ({pm}, {pb}, {pl})')
 e.check(ONLY_TOP or all(v[0] < p[0] < v[2] and v[1] < p[1] < v[3] for p in (pm, pb, pl)), f'the model, the block and the light are in the view ({pm}, {pb}, {pl} in {v})')
 e.shot('modes_scene')
 
@@ -203,7 +221,8 @@ for simple in (False, True):
             e.check(not any(k.startswith('group:') and not k.startswith('group:row') for k in rects), f'{lay}, «{code}»: no group tiles of other modes')
         counts[code] = len(want)
         if code == 'opt':
-            e.check(u.get('tab') == 'opt' and e.mark('opt:heavy') is not None and e.mark('opt:limits') is not None, f'{lay}: «Оптимизация» opens its panel with «Что тяжёлое» and «Лимиты» ({u.get("tab")})')
+            e.check(u.get('tab') == 'opt' and e.mark('opt:answer') is not None and e.mark('opt:do:view.heavy') is not None and e.mark('opt:do:view.limits') is not None,
+                    f'{lay}: «Оптимизация» opens its panel with the answer, «Что тяжёлое» and «Лимиты» ({u.get("tab")})')
         if not simple:
             ents, br = pick(pm)
             e.check((M in ents) == ('model' in WHAT[code]) and (not br or 'block' in WHAT[code]), f'«{code}»: a click on the model {"selects it" if "model" in WHAT[code] else "selects nothing"} ({sorted(ents)}, blocks {br})')
@@ -533,7 +552,7 @@ e.inp({'key': 'F1'}, frames=10)
 b = until(lambda: e.mark('help:lessons'), 4)
 if e.check(b is not None, '«Как пользоваться» has «Обучение»'):
     e.click(centre(b), frames=10)
-p = until(lambda: e.mark('lesson:pick:house'), 4)
+p = until(lambda: e.mark('lesson:pick:build'), 4)
 for _ in range(6):
     # a small window shows the picker's list partly: scroll it to the lesson
     if p is not None:
@@ -542,21 +561,19 @@ for _ in range(6):
     if any_pick is None:
         break
     e.inp({'move': centre(any_pick)}, {'wait': 2}, {'wheel': -3}, frames=6)
-    p = until(lambda: e.mark('lesson:pick:house'), 1)
+    p = until(lambda: e.mark('lesson:pick:build'), 1)
 e.shot('lesson_picker')
-if e.check(p is not None, 'the house lesson is on the picker'):
+if e.check(p is not None, 'the build lesson is on the picker'):
     e.click(centre(p), frames=10)
-ok = until(lambda: e.call(cmd='status').get('loaded') and (e.ui().get('lesson') or {}).get('id') == 'house', 120)
-e.check(bool(ok), f'the house lesson runs ({e.ui().get("lesson")})')
+ok = until(lambda: e.call(cmd='status').get('loaded') and (e.ui().get('lesson') or {}).get('id') == 'build', 120)
+e.check(bool(ok), f'the build lesson runs ({e.ui().get("lesson")})')
 e.settle(20)
-if e.ui().get('tour') is not None:
-    e.inp({'key': 'Escape'}, frames=6)
 alt(2)
 e.check(mode() == 'models', f'the lesson map is put in «Модели» ({mode()})')
 s = until(lambda: e.mark('lesson:skip'), 4)
 if e.check(s is not None, 'the step card has «Пропустить»'):
     e.click(centre(s), frames=10)
 e.settle(10)
-e.check(until(lambda: mode() == 'blocks', 4), f'the step «Комната» switches to «Блоки» by itself ({mode()}, step {(e.ui().get("lesson") or {}).get("step")})')
+e.check(until(lambda: mode() == 'blocks', 4), f'the step «Стена» switches to «Блоки» by itself ({mode()}, step {(e.ui().get("lesson") or {}).get("step")})')
 e.shot('lesson_mode')
 sys.exit(1 if e.done() else 0)

@@ -5101,10 +5101,15 @@ name = "rusty-hammer"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "bevy",
  "bevy_egui",
+ "clipboard-win",
+ "crc32fast",
+ "flate2",
  "image",
  "lzma-rs",
+ "raw-window-handle",
  "rayon",
  "resvg",
  "rfd",

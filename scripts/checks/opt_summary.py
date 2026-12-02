@@ -1,9 +1,9 @@
 """«Что можно ускорить на этой карте» by real input: a sandbox map with something for every tool, then a clean one.
 
 The busy map has a world crate standing on a func_detail slab (a hidden face and a small block), a door in a
-doorway with no portal and three small lamps with no fade distance. The list at the top of the panel names each
-with a count; a click on the doors row runs the door search and brings that section into view; after the portals
-are placed the row goes. On a map with only walls the list is not shown at all.
+doorway with no portal and three small lamps with no fade distance. The action rows at the top of the panel carry
+each count; a click on the doors row runs the door search and brings that section into view; after the portals
+are placed the count goes. On a map with only walls there is nothing to count.
 
 usage: python opt_summary.py [scale]"""
 import json, os, shutil, sys, time
@@ -78,9 +78,10 @@ try:
     check(c.get('hidden', 0) >= 1 and c.get('detail', 0) >= 1 and c.get('portals') == 1 and c.get('fade') == 3, f'every tool has its count: {c}')
     check(set(s['rows']) >= {'hidden', 'detail', 'portal', 'fade'}, f'one row each: {s["rows"]}')
     e.settle(8)
-    check(e.rect('opt:summary') is not None, 'the list is at the top of the panel')
+    # the counts sit on the action rows at the top of the panel, «Невидимые грани · 14»
+    check(all(e.rect(f'opt:do:opt.{k}') is not None for k in ('hidden', 'detail', 'portal', 'fade')), 'the rows with the counts are at the top of the panel')
     check(True, 'shot ' + e.shot('1_list'))
-    e.click('opt:summary:portal', frames=10)
+    e.click('opt:do:opt.portal', frames=10)
     p = e.call(cmd='opt', op='portal')
     # the panel scrolls there smoothly
     t0 = time.time()
@@ -108,7 +109,7 @@ try:
     s = summary(e)
     check(s['rows'] == [], f'a clean map: nothing to speed up ({s["counts"]})')
     e.settle(6)
-    check(e.rect('opt:summary') is None, 'and no list is shown')
+    check(e.rect('opt:do:opt.portal') is not None, 'the rows stay, each saying there is nothing to do')
     check(True, 'shot ' + e.shot('3_clean'))
 finally:
     e.stop()

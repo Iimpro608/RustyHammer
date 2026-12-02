@@ -11,6 +11,7 @@ mod bsp;
 mod litbsp;
 mod openings;
 mod cutout;
+mod shapecut;
 mod lightcheck;
 mod lamp;
 mod lit;
@@ -28,6 +29,7 @@ mod content;
 mod kit;
 mod carry;
 mod cmds;
+mod collab;
 mod control;
 mod crashcopy;
 mod doc;
@@ -68,6 +70,7 @@ mod decal;
 mod render;
 mod names;
 mod opt;
+mod cordon;
 mod scene;
 mod settings;
 mod sound;
@@ -261,7 +264,8 @@ fn usage() -> ! {
          \x20 --shotlist <file>   lines: <out.png> x y z pitch yaw (Source coordinates)\n\
          \x20 --size W H   shot size (default 1600 900)\n\
          \x20 --bench <seconds> [--bench-out <file>]   offscreen frame-time run along a path\n\
-         \x20 --stats   load only and print counts"
+         \x20 --stats   load only and print counts\n\
+         \x20 --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE]   shared editing server, no window"
     );
     std::process::exit(2)
 }
@@ -283,6 +287,13 @@ fn attach_parent_console() {
 fn main() {
     #[cfg(windows)]
     attach_parent_console();
+    {
+        // the shared-editing server alone: no window, no graphics, no data folder of its own
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "--serve") {
+            std::process::exit(collab::server::run_headless(&args[1..]));
+        }
+    }
     bg::init_pool();
     let migration = app::early_init();
     log::init();
@@ -506,6 +517,8 @@ fn main() {
                 },
                 present_mode: PresentMode::AutoVsync,
                 visible: !hidden,
+                // a check's window comes up behind the window someone works in
+                focused: !input::port_only(),
                 ..default()
             }),
             close_when_requested: false,
@@ -553,6 +566,8 @@ fn main() {
     erosion::add(&mut app);
     trail::add(&mut app);
     input::add(&mut app);
+    collab::client::add(&mut app);
+    collab::room::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
         idle::add(&mut app);
@@ -603,6 +618,7 @@ fn main() {
         ui::add(&mut app);
         limits::add(&mut app);
         opt::add(&mut app);
+        cordon::add(&mut app);
         buildjob::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);
@@ -896,7 +912,8 @@ fn poll_loader(world: &mut World) {
     if world.resource::<Catalog>().ready() {
         editor::relayer(world);
     }
-    if first {
+    // a shared map's copy is the server's, not something to put old work back over
+    if first && !collab::active(world) {
         check_autosave(world);
     }
     *world.resource_mut::<Loaded>() = loaded;
@@ -1152,6 +1169,11 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
 /// Keeps the crash copy in step with the document: a snapshot of the unsaved changes for the background
 /// writer, and no copy at all once nothing is unsaved.
 fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped: Local<Option<Instant>>, mut gave: Local<Option<Instant>>) {
+    // in shared editing the server keeps every change; a crash copy of the local copy would only offer
+    // stale work against the next map that comes
+    if collab::active(world) {
+        return;
+    }
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let now = (ed.revision, ed.doc.epoch);
     let mut file = None;

@@ -5,7 +5,6 @@ own leaf; part of a wall moved alone leaves plain brushes the build tool no long
 wall deleted takes its leaf.
 usage: h_follow.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 MAP = f'{W}/maps/h_follow.vmf'

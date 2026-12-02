@@ -5,7 +5,6 @@ the part still a part; a corner dragged in «Вершины» makes it plain bru
 brings the part back; save and reopen.
 usage: h8_face.py [scale]; leaves maps/h8f_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

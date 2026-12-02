@@ -37,7 +37,9 @@ pub fn add(app: &mut App) {
     if std::env::var("WF_CONTINUOUS").is_ok_and(|v| v == "1") {
         return;
     }
-    app.insert_resource(WinitSettings { focused_mode: UpdateMode::reactive(FOCUSED_WAIT), unfocused_mode: UpdateMode::reactive_low_power(UNFOCUSED_WAIT) })
+    // a check's window starts behind others and paces as the one in front
+    let behind = if crate::input::port_only() { UpdateMode::reactive(FOCUSED_WAIT) } else { UpdateMode::reactive_low_power(UNFOCUSED_WAIT) };
+    app.insert_resource(WinitSettings { focused_mode: UpdateMode::reactive(FOCUSED_WAIT), unfocused_mode: behind })
         .init_resource::<Awake>()
         .add_systems(Startup, keep_proxy)
         .add_systems(PreUpdate, quiet_modifiers.after(bevy_egui::EguiPreUpdateSet::ProcessInput).before(bevy_egui::EguiPreUpdateSet::BeginPass))
@@ -100,7 +102,7 @@ fn keep_awake(world: &mut World) {
         None if world.resource::<Awake>().0.elapsed() < AFTERGLOW => count("afterglow"),
         None => {
             let asked = world.resource_scope(|world, mut a: Mut<Awake>| a.1.read(world.resource::<Messages<RequestRedraw>>()).count());
-            let focused = world.query::<&Window>().iter(world).any(|w| w.focused);
+            let focused = world.query::<&Window>().iter(world).any(crate::input::in_front);
             if asked > 0 {
                 count("egui asked");
             } else {

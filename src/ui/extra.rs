@@ -1,5 +1,5 @@
 //! Context menus, the bar beside the selection, "where on the map", the command palette, the keys
-//! sheet, history and saved variants, problems, statistics and the guided tour.
+//! sheet, history and saved variants, problems and statistics.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use bevy_egui::egui::{self, Color32, Rect, Sense, vec2};
 
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, TEXT_FAINT, WARN};
-use super::{Tab, Tool, UiState, browser, ortho};
+use super::{Tab, Tool, UiState, browser, keycap, ortho};
 use crate::actions::{Action, Actions};
 use crate::assets::Lib;
 use crate::catalog::Catalog;
@@ -78,8 +78,7 @@ pub struct ExtraUi {
     pub ctx: Option<CtxMenu>,
     /// The exact things the «delete many» question is about.
     pub confirm_delete: Option<Vec<u64>>,
-    pub tour: Option<usize>,
-    /// Where the big parts of the window are, for the tour.
+    /// Where the big parts of the window are.
     pub marks: HashMap<&'static str, Rect>,
     pub rpress: Option<RightPress>,
     pub ortho: ortho::Views,
@@ -89,7 +88,6 @@ pub struct ExtraUi {
     pub finder_sites: Vec<(String, usize)>,
     pub scan_seen: Option<(u64, Instant)>,
     pub light_edit: Option<(u64, [u8; 3])>,
-    pub tour_checked: bool,
     /// Brushes selected last frame, to open the card when a brush selection starts.
     pub brush_seen: usize,
     /// The list under the «Скрыто» chip, outlines of hidden things, the last hide step seen and its plate.
@@ -99,6 +97,9 @@ pub struct ExtraUi {
     pub hide_plate: Option<(u64, std::time::Instant)>,
     /// Widgets marked last frame, for the control port.
     pub rects: Vec<theme::Mark>,
+    /// Key caps drawn last frame by the mark of their button, and the keys of menu rows.
+    pub key_caps: Vec<(String, String)>,
+    pub menu_keys: Vec<(String, String)>,
     /// The problem whose fix is under the mouse, previewed in the 3D view.
     pub problem_hover: Option<(u64, Trouble)>,
     /// What the view switches on the top bar showed this frame, for the `ui` report.
@@ -111,6 +112,33 @@ pub struct ExtraUi {
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
     let sel_n = sel_ids.len();
+    if let Some(what) = crate::collab::client::unshared_cmd(c) {
+        super::modebar::say(world, crate::collab::client::not_shared_text(what), None);
+        return true;
+    }
+    let opt = match c {
+        Cmd::OptHidden => Some("hidden"),
+        Cmd::OptDetail => Some("detail"),
+        Cmd::OptPortal => Some("portal"),
+        Cmd::OptFade => Some("fade"),
+        _ => None,
+    };
+    if c == Cmd::Cordon {
+        if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {
+            world.resource_mut::<UiState>().tab = Tab::Opt;
+        }
+        world.resource_mut::<UiState>().tool = Tool::Select;
+        world.resource_mut::<Actions>().push(crate::actions::Action::Cordon(crate::cordon::CordonReq { op: "edit".into(), on: Some(true), ..Default::default() }));
+        return true;
+    }
+    if let Some(key) = opt {
+        // the tools live in the «Оптимизация» panel: it opens on the tool, which looks at once
+        if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {
+            world.resource_mut::<UiState>().tab = Tab::Opt;
+        }
+        crate::opt::summary::go(&mut world.resource_mut::<Actions>(), key);
+        return true;
+    }
     let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
     match c {
         Cmd::ToolSelect => u.tool = Tool::Select,
@@ -140,6 +168,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolShapeCut => u.tool = Tool::ShapeCut,
         Cmd::ToolLadder => u.tool = Tool::Ladder,
         Cmd::ToolDecal => u.tool = Tool::Decal,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
@@ -185,7 +214,12 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.tab = Tab::Browser;
             u.browser.focus_search = true;
         }
-        Cmd::Tour => u.extra.tour = Some(0),
+        Cmd::Tour => {
+            drop(u);
+            let mut l = world.resource_mut::<crate::lessons::Lessons>();
+            l.picker = true;
+            l.ended = None;
+        }
         Cmd::GroupThings => u.tg.req = Some(super::toolgroups::Group::Things),
         Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
@@ -393,6 +427,7 @@ fn on_selected_brush(world: &World, o: Vec3, d: Vec3, t: f32) -> bool {
 const MENU_W: f32 = 290.0;
 
 fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys: &str, enabled: bool) -> bool {
+    keycap::note_menu(ui.ctx(), format!("ctx:{label}"), keys);
     let col = if enabled { TEXT } else { TEXT_FAINT };
     let text = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), col);
     let keys = (!keys.is_empty()).then(|| ui.painter().layout_no_wrap(keys.to_string(), egui::FontId::proportional(11.5), TEXT_FAINT));
@@ -414,9 +449,9 @@ fn item(ui: &mut egui::Ui, set: &IconSet, icon: Option<Icon>, label: &str, keys:
     resp.clicked()
 }
 
-fn cmd_item(ui: &mut egui::Ui, set: &IconSet, s: &Settings, c: Cmd, enabled: bool, out: &mut Vec<Cmd>) -> bool {
+fn cmd_item(ui: &mut egui::Ui, set: &IconSet, c: Cmd, enabled: bool, out: &mut Vec<Cmd>) -> bool {
     let d = cmds::def(c);
-    let hit = item(ui, set, Some(d.icon), d.label, &cmds::keys_text(c, s), enabled);
+    let hit = item(ui, set, Some(d.icon), d.label, &keycap::menu(c), enabled);
     if hit {
         out.push(c);
     }
@@ -559,16 +594,16 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(req("ground", None));
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Copy), "Копия рядом", &cmds::keys_text(Cmd::Duplicate, set_ref), true) {
+                    if item(ui, icons, Some(Icon::Copy), "Копия рядом", &keycap::menu(Cmd::Duplicate), true) {
                         push.push(req("duplicate", None));
                         close = true;
                     }
                     ui.separator();
-                    if item(ui, icons, Some(Icon::Hide), "Скрыть", &cmds::keys_text(Cmd::Hide, set_ref), true) {
+                    if item(ui, icons, Some(Icon::Hide), "Скрыть", &keycap::menu(Cmd::Hide), true) {
                         push.push(req("hide", None));
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Delete), "Удалить", &cmds::keys_text(Cmd::Delete, set_ref), true) {
+                    if item(ui, icons, Some(Icon::Delete), "Удалить", &keycap::menu(Cmd::Delete), true) {
                         push.push(req("delete", None));
                         close = true;
                     }
@@ -592,11 +627,11 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         close = true;
                     }
                     for c in [Cmd::Focus, Cmd::Where] {
-                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                        close |= cmd_item(ui, icons, c, true, &mut out);
                     }
                     ui.separator();
                     for c in [Cmd::ToolMove, Cmd::ToolRotate, Cmd::Ground, Cmd::Align, Cmd::Natural, Cmd::RandomYaw] {
-                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                        close |= cmd_item(ui, icons, c, true, &mut out);
                     }
                     match single(cx) {
                         Single::Sound(f) => {
@@ -631,13 +666,13 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.separator();
                     for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
                         let ok = cmds::enabled(c, true, n, if matches!(single(cx), Single::Prop(..)) || n > 1 { n } else { 0 });
-                        close |= cmd_item(ui, icons, set_ref, c, ok, &mut out);
+                        close |= cmd_item(ui, icons, c, ok, &mut out);
                     }
                     let grouped = cx.sel.ids.iter().any(|id| cx.groups.of.contains_key(id));
-                    close |= cmd_item(ui, icons, set_ref, if grouped { Cmd::Ungroup } else { Cmd::Group }, n > 1 || grouped, &mut out);
+                    close |= cmd_item(ui, icons, if grouped { Cmd::Ungroup } else { Cmd::Group }, n > 1 || grouped, &mut out);
                     ui.separator();
                     for c in [Cmd::Hide, Cmd::Isolate, Cmd::Delete] {
-                        close |= cmd_item(ui, icons, set_ref, c, true, &mut out);
+                        close |= cmd_item(ui, icons, c, true, &mut out);
                     }
                 }
                 Some(p) => {
@@ -684,7 +719,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.painter().text(r.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, "Поставить сюда…", egui::FontId::proportional(13.0), TEXT);
                     ui.painter().text(r.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "›", egui::FontId::proportional(14.0), TEXT_FAINT);
                     theme::mark(ui.ctx(), "ctx:Поставить сюда…", r);
-                    if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &cmds::keys_text(Cmd::Paste, set_ref), cx.clip) {
+                    if item(ui, icons, Some(Icon::Paste), "Вставить сюда", &keycap::menu(Cmd::Paste), cx.clip) {
                         push.push(Action::Paste { pos: Some(s) });
                         close = true;
                     }
@@ -715,7 +750,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(Action::Figure { pos: Some(s), clear: false });
                         close = true;
                     }
-                    if full && item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &cmds::keys_text(Cmd::Bookmark, set_ref), true) {
+                    if full && item(ui, icons, Some(Icon::Bookmark), "Запомнить вид камеры", &keycap::menu(Cmd::Bookmark), true) {
                         out.push(Cmd::Bookmark);
                         bookmark = true;
                         close = true;
@@ -809,8 +844,13 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 ui.spacing_mut().item_spacing.x = 1.0;
                 let icons = &u.icons;
                 let b = |ui: &mut egui::Ui, c: Cmd, active: bool, out: &mut Vec<Cmd>| {
-                    let r = theme::icon_button_sized(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, true, 24.0);
-                    theme::mark(ui.ctx(), format!("bar:{}", cmds::def(c).id), r.rect);
+                    let cap = keycap::cap(c);
+                    let r = theme::icon_key_button(ui, icons, cmds::def(c).icon, &cmds::tip(c, set_ref), active, 24.0, cap.as_ref());
+                    let mark = format!("bar:{}", cmds::def(c).id);
+                    theme::mark(ui.ctx(), mark.clone(), r.rect);
+                    if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                        keycap::note(ui.ctx(), mark, k);
+                    }
                     if r.clicked() {
                         out.push(c);
                     }
@@ -932,8 +972,12 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                 if super::cutout::taken(&r) {
                     out.push(Cmd::ToolDecal);
                 }
-                let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false).on_hover_text("Материал и текстура выбранных блоков");
+                let cap = keycap::cap(Cmd::ToolFaces);
+                let r = theme::chip_key(ui, &u.icons, Some(Icon::ToolFaces), "Материал…", None, false, cap.as_ref()).on_hover_text("Материал и текстура выбранных блоков");
                 theme::mark(ui.ctx(), "bar:faces", r.rect);
+                if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                    keycap::note(ui.ctx(), "bar:faces", k);
+                }
                 if r.clicked() {
                     out.push(Cmd::ToolFaces);
                 }
@@ -1062,11 +1106,19 @@ pub fn finder_bar(ctx: &egui::Context, u: &mut UiState, f: &Finder, actions: &mu
                 if let Some(c) = f.cur {
                     ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, format!("· {} из {n}", c + 1), font, TEXT_FAINT);
                 }
-                if theme::icon_button_sized(ui, icons, Icon::Prev, &cmds::tip(Cmd::WherePrev, s), false, true, 22.0).clicked() {
+                let step_button = |ui: &mut egui::Ui, icon: Icon, c: Cmd, mark: &str| {
+                    let cap = keycap::cap(c);
+                    let r = theme::icon_key_button(ui, icons, icon, &cmds::tip(c, s), false, 22.0, cap.as_ref());
+                    theme::mark(ui.ctx(), mark.to_string(), r.rect);
+                    if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                        keycap::note(ui.ctx(), mark.to_string(), k);
+                    }
+                    r
+                };
+                if step_button(ui, Icon::Prev, Cmd::WherePrev, "finder:prev").clicked() {
                     step = Some(-1);
                 }
-                let next = theme::icon_button_sized(ui, icons, Icon::Next, &cmds::tip(Cmd::WhereNext, s), false, true, 22.0);
-                theme::mark(ui.ctx(), "finder:next", next.rect);
+                let next = step_button(ui, Icon::Next, Cmd::WhereNext, "finder:next");
                 if next.clicked() {
                     step = Some(1);
                 }
@@ -1341,7 +1393,7 @@ pub fn problem_callout(ctx: &egui::Context, u: &mut UiState, pr: &Problems, ents
     }
 }
 
-pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &mut crate::build::BuildUi) {
     if !u.extra.problems_open {
         return;
     }
@@ -1370,7 +1422,17 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         });
         ui.label(theme::faint("То, что в игре будет выглядеть или работать неправильно. Наведите на кнопку — в 3D-виде видно, что она сделает. Любое исправление отменяется Ctrl+Z."));
         ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
+        if let Some(text) = bu.heal_offer.clone() {
+            ui.add_space(4.0);
+            ui.label(theme::dim(text));
+            let r = ui.button("Выровнять все").on_hover_text("Стены пересоберутся по своим рецептам, без швов; один шаг Ctrl+Z");
+            theme::mark(ui.ctx(), "problems:heal", r.rect);
+            if r.clicked() {
+                bu.heal_now = true;
+            }
+        }
         crate::ui::resources::workshop_block(ui, cx.actions, "problems");
+        crate::ui::packs::problems_block(ui, cx.actions);
         let mut by_kind: HashMap<Trouble, Vec<&work::Problem>> = HashMap::new();
         for p in &pr.items {
             by_kind.entry(p.kind).or_default().push(p);
@@ -2011,23 +2073,51 @@ const MOUSE: &[(&str, &str)] = &[
 
 /// Every key the editor has, by group, in the chosen set.
 pub fn sheet_grid(ui: &mut egui::Ui, s: &Settings, salt: &str) {
-    egui::Grid::new(salt).num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
-        let head = |ui: &mut egui::Ui, t: &str| {
-            ui.label(egui::RichText::new(t).strong().color(ACCENT));
+    key_grid(ui, salt, &key_matches(s, ""));
+}
+
+/// Groups of the key sheet: title, then keys and what they do.
+pub type KeyRows = Vec<(&'static str, Vec<(String, &'static str)>)>;
+
+/// The lines of the key sheet whose keys, action or its other words hold every word of `find`; groups
+/// left empty are dropped.
+pub fn key_matches(s: &Settings, find: &str) -> KeyRows {
+    let words: Vec<String> = find.split_whitespace().map(str::to_lowercase).collect();
+    let fits = |text: String| words_match(&text, &words);
+    let mut out: KeyRows = vec![("Мышь и особые", MOUSE.iter().filter(|(k, v)| fits(format!("{k} {v}"))).map(|(k, v)| (k.to_string(), *v)).collect())];
+    for (pre, title) in [("tool.", "Инструменты"), ("sel.", "Выбранное"), ("edit.", "Правка"), ("file.", "Файл"), ("where.", "Поиск по карте"), ("view.", "Вид и окна")] {
+        let rows = cmds::DEFS
+            .iter()
+            .filter(|d| d.id.starts_with(pre))
+            .map(|d| (cmds::keys_text(d.cmd, s), d))
+            .filter(|(k, d)| fits(format!("{k} {} {}", d.label, d.words)))
+            .map(|(k, d)| (k, d.label))
+            .collect();
+        out.push((title, rows));
+    }
+    out.retain(|g| !g.1.is_empty());
+    out
+}
+
+/// Every word of `words` (lower case) starts a word of `text`: «тени» finds «тени ламп», not «растения».
+/// A word with a sign in it, like «ctrl+s», is looked for anywhere.
+pub fn words_match(text: &str, words: &[String]) -> bool {
+    let t = text.to_lowercase();
+    let own: Vec<&str> = t.split_whitespace().map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric())).collect();
+    words.iter().all(|w| own.iter().any(|o| o.starts_with(w.as_str())) || (w.chars().any(|c| !c.is_alphanumeric()) && t.contains(w.as_str())))
+}
+
+pub fn key_grid(ui: &mut egui::Ui, salt: &str, rows: &KeyRows) {
+    // the key column takes what it needs; the words wrap in the rest instead of widening the window
+    let room = ui.available_width();
+    egui::Grid::new(salt).num_columns(2).spacing([16.0, 4.0]).max_col_width((room - 150.0).max(160.0)).striped(true).show(ui, |ui| {
+        for (title, lines) in rows {
+            ui.label(egui::RichText::new(*title).strong().color(ACCENT));
             ui.end_row();
-        };
-        head(ui, "Мышь и особые");
-        for (k, v) in MOUSE {
-            ui.label(egui::RichText::new(*k).strong().size(13.0));
-            ui.label(egui::RichText::new(*v).size(13.0));
-            ui.end_row();
-        }
-        for (pre, title) in [("tool.", "Инструменты"), ("sel.", "Выбранное"), ("edit.", "Правка"), ("file.", "Файл"), ("where.", "Поиск по карте"), ("view.", "Вид и окна")] {
-            head(ui, title);
-            for d in cmds::DEFS.iter().filter(|d| d.id.starts_with(pre)) {
-                let k = cmds::keys_text(d.cmd, s);
+            for (k, label) in lines {
                 ui.label(if k.is_empty() { theme::faint("—") } else { egui::RichText::new(k).strong().size(13.0) });
-                ui.label(egui::RichText::new(d.label).size(13.0));
+                let r = ui.add(egui::Label::new(egui::RichText::new(*label).size(13.0)).wrap());
+                theme::mark(ui.ctx(), format!("{salt}:key:{label}"), r.rect);
                 ui.end_row();
             }
         }
@@ -2087,97 +2177,9 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::mo
         }),
         Tool::Place(m) if m.is_empty() => Some("Выберите модель в каталоге справа, потом щёлкайте по земле".into()),
         Tool::Place(_) => Some(format!(
-            "щелчок — поставить · колесо, Z/X — поворот · Alt + мышь вверх-вниз — высота · {} · Esc — хватит",
+            "щелчок — поставить · колесо, Z/X — поворот · {} · Esc — хватит",
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
         )),
         _ => None,
-    }
-}
-
-// ------------------------------------------------------------------------------------------ guided tour
-
-const TOUR: &[(&str, &str, &str)] = &[
-    ("view", "Карта в 3D", "Зажмите правую кнопку мыши и двигайте мышью — осмотреться. С зажатой правой кнопкой W A S D — лететь, колесо — скорость."),
-    ("view", "Выбрать и что-то сделать", "Щёлкните вещь — она выделится. Щелчок правой кнопкой (не двигая мышь) открывает меню именно для неё; над выбранным появляются кнопки."),
-    ("tools", "Инструменты", "Слева — что делает мышь: выбор, перемещение (W), поворот (E), свет, кисть «Рассыпать», линейка. Подсказка у каждой кнопки показывает её клавишу."),
-    ("side", "Вещи и свойства", "Справа — каталог моделей и то, что уже стоит на карте. Выберите модель и щёлкайте по земле. Когда что-то выбрано, здесь его карточка: числа, окраска, ключи."),
-    ("workmode", "Режимы работы", "Наверху — режим: «Всё», «Модели», «Блоки», «Земля», «Свет и мир», «Игровое», «Оптимизация» (Alt+1…Alt+7). В режиме слева только его инструменты (клавиши 1–9), а щелчок выбирает только его вещи — модель не схватится, пока строите стены."),
-    ("top", "Найти что угодно", "Ctrl+K или F3 — найти команду, место, закладку или модель словами: «на землю», «ночь», «хутор», «бочка»."),
-    ("status", "Ошибиться не страшно", "Ctrl+Z отменяет; «История» (Ctrl+H) возвращает к любому шагу, «Сохранить вариант» запоминает всю карту. «Проблемы» (Alt+P) покажут, что висит в воздухе или утонуло."),
-];
-
-/// The tour of the simple layout: place, move, turn and delete without reading anything else.
-const TOUR_SIMPLE: &[(&str, &str, &str)] = &[
-    ("view", "Осмотреться", "Зажмите правую кнопку мыши и двигайте мышью. С зажатой кнопкой W A S D — лететь, колесо — скорость."),
-    ("side", "Поставить вещь", "Найдите вещь поиском или по виду и щёлкайте по земле — она встанет туда."),
-    ("tools", "Двигать", "Щёлкните вещь и тяните её: она поедет по земле. Стрелки — точно по оси. Shift — по прямой, Alt — поднять."),
-    ("tools", "Повернуть и удалить", "«Вращать» — тяните одно из трёх колец: повернуть, наклонить или завалить на бок; Ctrl — без шага. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
-    ("workmode", "Режимы", "Наверху можно выбрать режим: «Модели», «Блоки», «Земля»… Тогда слева только его инструменты, а щелчок берёт только его вещи. «Всё» — как сейчас."),
-    ("more", "Остальное", "Свет, кисти, линейка и проверки — в «Ещё». Звёздочка закрепляет инструмент на панели. Ctrl+K — найти любую команду."),
-];
-
-pub fn tour(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
-    let Some(k) = u.extra.tour else { return };
-    let list = if u.simple { TOUR_SIMPLE } else { TOUR };
-    let Some((mark, title, text)) = list.get(k) else {
-        u.extra.tour = None;
-        s.tour_done = true;
-        return;
-    };
-    let screen = ctx.content_rect();
-    let target = u.extra.marks.get(mark).copied().unwrap_or(screen.shrink(200.0));
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "tour_shade".into()));
-    let shade = Color32::from_black_alpha(140);
-    p.rect_filled(Rect::from_min_max(screen.min, egui::pos2(screen.max.x, target.min.y)), 0.0, shade);
-    p.rect_filled(Rect::from_min_max(egui::pos2(screen.min.x, target.max.y), screen.max), 0.0, shade);
-    p.rect_filled(Rect::from_min_max(egui::pos2(screen.min.x, target.min.y), egui::pos2(target.min.x, target.max.y)), 0.0, shade);
-    p.rect_filled(Rect::from_min_max(egui::pos2(target.max.x, target.min.y), egui::pos2(screen.max.x, target.max.y)), 0.0, shade);
-    p.rect_stroke(target, 4.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
-    let pos = if target.width() > screen.width() * 0.5 { target.center() - vec2(180.0, 80.0) } else if target.center().x < screen.center().x { egui::pos2(target.max.x + 16.0, target.center().y - 60.0) } else { egui::pos2(target.min.x - 376.0, target.center().y - 60.0) };
-    let mut next = false;
-    let mut skip = false;
-    let mut back = false;
-    egui::Area::new(egui::Id::new("tour_card")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
-        egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(14).stroke(egui::Stroke::new(1.0, ACCENT)).show(ui, |ui| {
-            ui.set_width(340.0);
-            ui.label(theme::faint(format!("Знакомство · {} из {}", k + 1, list.len())));
-            ui.label(egui::RichText::new(*title).strong().size(16.0));
-            ui.add_space(4.0);
-            ui.label(*text);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if k + 1 < list.len() {
-                    if ui.button("Дальше").clicked() {
-                        next = true;
-                    }
-                } else if ui.button("Начать работу").clicked() {
-                    next = true;
-                }
-                if k > 0 && ui.button("Назад").clicked() {
-                    back = true;
-                }
-                if ui.button("Пропустить").clicked() {
-                    skip = true;
-                }
-            });
-            ui.label(theme::faint("Открыть снова: Ctrl+K → «знакомство»"));
-        });
-    });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        skip = true;
-    }
-    if next {
-        u.extra.tour = Some(k + 1);
-        if k + 1 >= list.len() {
-            u.extra.tour = None;
-            s.tour_done = true;
-        }
-    }
-    if back {
-        u.extra.tour = Some(k - 1);
-    }
-    if skip {
-        u.extra.tour = None;
-        s.tour_done = true;
     }
 }

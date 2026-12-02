@@ -1575,7 +1575,7 @@ fn shadow_cap(world: &mut World, n: usize) -> usize {
     let key = (world.resource::<Lit>().quality, world.resource::<Lit>().loaded_at);
     let held = world.query_filtered::<(), With<ShadowLight>>().iter(world).count();
     let limit = {
-        let focused = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
+        let focused = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().is_none_or(crate::input::in_front);
         let set = world.resource::<crate::settings::Settings>();
         if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit }
     };

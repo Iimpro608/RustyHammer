@@ -40,11 +40,60 @@ pub struct ShapeUi {
     last_click: Option<(std::time::Instant, V2)>,
     pub enter: bool,
     pub pop: bool,
+    /// «Отверстие»: a plain hole (circle, square, arch) of a size, right through or `depth` deep (0: through).
+    pub hole: bool,
+    pub depth: f64,
+    pub size: f64,
+    /// Sides of a round hole, 0: picked from its size.
+    pub hole_sides: u32,
+    /// Where the hole put down has its middle, for a size typed after.
+    pub hole_at: Option<V2>,
 }
 
 impl Default for ShapeUi {
     fn default() -> Self {
-        ShapeUi { kind: Kind::Circle, smooth: 16, sides: 6, face: None, centre: None, pointer: None, points: Vec::new(), outline: None, preview: Vec::new(), preview_for: None, why: None, last: None, last_click: None, enter: false, pop: false }
+        ShapeUi {
+            kind: Kind::Circle,
+            smooth: 16,
+            sides: 6,
+            face: None,
+            centre: None,
+            pointer: None,
+            points: Vec::new(),
+            outline: None,
+            preview: Vec::new(),
+            preview_for: None,
+            why: None,
+            last: None,
+            last_click: None,
+            enter: false,
+            pop: false,
+            hole: false,
+            depth: 0.0,
+            size: 64.0,
+            hole_sides: 0,
+            hole_at: None,
+        }
+    }
+}
+
+/// Size of a hole dragged from its middle `c` to `p`: a circle across, a square or an arch as wide as twice
+/// the larger reach.
+fn hole_size(kind: Kind, c: V2, p: V2) -> f64 {
+    let (dx, dy) = ((p[0] - c[0]).abs(), (p[1] - c[1]).abs());
+    match kind {
+        Kind::Circle => 2.0 * dx.hypot(dy),
+        _ => 2.0 * dx.max(dy),
+    }
+}
+
+/// The outline being dragged now.
+fn live(s: &ShapeUi) -> Option<Vec<V2>> {
+    let (c, p) = (s.centre?, s.pointer?);
+    if s.hole {
+        sc::hole_outline(s.kind, c, hole_size(s.kind, c, p), s.hole_sides)
+    } else {
+        sc::ready(s.kind, c, p, sides_for(s))
     }
 }
 
@@ -65,6 +114,7 @@ impl ShapeUi {
 
     pub fn reset(&mut self) {
         self.face = None;
+        self.hole_at = None;
         self.centre = None;
         self.points.clear();
         self.outline = None;
@@ -79,13 +129,13 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn src(v: Vec3) -> [f64; 3] {
+pub(super) fn src(v: Vec3) -> [f64; 3] {
     let s = to_source(v);
     [s[0] as f64, s[1] as f64, s[2] as f64]
 }
 
 /// Where the ray enters a convex brush, if it does.
-fn ray_into(text: &str, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+pub(super) fn ray_into(text: &str, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
     let solid = crate::brushedit::parse(text)?;
     let (faces, _) = crate::brush::solid_faces(&solid);
     let (mut t0, mut t1) = (0.0_f64, f64::MAX);
@@ -105,7 +155,7 @@ fn ray_into(text: &str, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
 
 /// The face of a block under the ray: of a selected block when blocks are selected (the tool was opened
 /// from that block's card), else of any.
-fn face_hit(world: &World, o: [f64; 3], d: [f64; 3]) -> Option<Result<(Face, [f64; 3]), &'static str>> {
+pub(super) fn face_hit(world: &World, o: [f64; 3], d: [f64; 3]) -> Option<Result<(Face, [f64; 3]), &'static str>> {
     let (b, ed) = (world.get_resource::<Brushes>()?, world.get_resource::<Editor>()?);
     let picked: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
     let hit = if picked.is_empty() {
@@ -127,13 +177,13 @@ fn face_hit(world: &World, o: [f64; 3], d: [f64; 3]) -> Option<Result<(Face, [f6
     Some(Ok((Face { brush: id, plane, poly, back }, p)))
 }
 
-fn snap(q: V2, step: f64) -> V2 {
+pub(super) fn snap(q: V2, step: f64) -> V2 {
     let s = |x: f64| ((x / step).round() * step).round();
     [s(q[0]), s(q[1])]
 }
 
 /// Where the ray meets the plane of the face being drawn on.
-fn on_plane(f: &Face, o: [f64; 3], d: [f64; 3]) -> Option<V2> {
+pub(super) fn on_plane(f: &Face, o: [f64; 3], d: [f64; 3]) -> Option<V2> {
     let dn = dot(f.plane.n, d);
     if dn.abs() < 1e-6 {
         return None;
@@ -174,19 +224,20 @@ fn finish(world: &mut World, outline: Vec<V2>) {
 
 /// The pieces the chosen outcome would give, or the reason it cannot be done.
 fn refresh_preview(world: &mut World, face: &Face) {
-    let (outline, outcome) = {
+    let (outline, outcome, depth) = {
         let u = world.resource::<UiState>();
-        (u.shape.outline.clone(), u.shape.preview_for.unwrap_or(Outcome::Hole))
+        (u.shape.outline.clone(), u.shape.preview_for.unwrap_or(Outcome::Hole), if u.shape.hole { u.shape.depth } else { 0.0 })
     };
     let Some(outline) = outline else { return };
     let res = {
         let ed = world.resource::<Editor>();
         let Some(text) = ed.doc.solid(face.brush) else { return };
         let mut n = 1_000_000_000u64;
-        sc::cut(text, face.plane.n, &outline, outcome, &mut || {
+        let mut fresh = || {
             n += 1;
             n
-        })
+        };
+        if depth > 0.0 && outcome == Outcome::Hole { sc::cut_to_depth(text, face.plane.n, &outline, depth, &mut fresh) } else { sc::cut(text, face.plane.n, &outline, outcome, &mut fresh) }
     };
     let mut u = world.resource_mut::<UiState>();
     match res {
@@ -205,7 +256,8 @@ fn refresh_preview(world: &mut World, face: &Face) {
 pub fn apply(u: &mut ShapeUi, actions: &mut Actions, outcome: Outcome) {
     let (Some(face), Some(outline)) = (u.face.clone(), u.outline.clone()) else { return };
     let from: Vec<[f64; 3]> = outline.iter().map(|q| face.plane.at(*q, face.plane.w)).collect();
-    actions.push(Action::Brush(BrushReq { op: "shape_cut".into(), brush: Some(face.brush), normal: Some(face.plane.n), from: Some(from), shape: Some(outcome.code().into()), ..Default::default() }));
+    let dist = u.hole.then_some(u.depth);
+    actions.push(Action::Brush(BrushReq { op: "shape_cut".into(), brush: Some(face.brush), normal: Some(face.plane.n), from: Some(from), shape: Some(outcome.code().into()), dist, ..Default::default() }));
     u.reset();
 }
 
@@ -291,11 +343,18 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
     }
     let centre = world.resource::<UiState>().shape.centre;
     if let (Some(c), Some(q)) = (centre, here) {
-        let sides = sides_for(&world.resource::<UiState>().shape);
-        let ol = sc::ready(kind, c, q, sides);
+        let ol = live(&world.resource::<UiState>().shape);
         if buttons.just_released(MouseButton::Left) {
             match ol {
-                Some(p) => finish(world, p),
+                Some(p) => {
+                    let mut u = world.resource_mut::<UiState>();
+                    if u.shape.hole {
+                        u.shape.size = (hole_size(kind, c, q) / 2.0).round() * 2.0;
+                        u.shape.hole_at = Some(c);
+                    }
+                    drop(u);
+                    finish(world, p)
+                }
                 None => {
                     let mut u = world.resource_mut::<UiState>();
                     u.shape.centre = None;
@@ -308,7 +367,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
 }
 
 /// Where a Source point shows in the window, logical pixels.
-fn screen_of(world: &mut World, p: [f64; 3]) -> Option<Vec2> {
+pub(super) fn screen_of(world: &mut World, p: [f64; 3]) -> Option<Vec2> {
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
     let (cam, gt) = q.single(world).ok()?;
     cam.world_to_viewport(gt, Vec3::from_array(to_bevy(p))).ok()
@@ -340,8 +399,8 @@ pub fn draw(mut g: Gizmos, mut u: ResMut<UiState>) {
     g.linestrip(rim, Color::srgba(0.5, 0.8, 1.0, 0.6));
     let line: Option<(Vec<V2>, bool)> = if let Some(o) = &s.outline {
         Some((o.clone(), true))
-    } else if let (Some(c), Some(p)) = (s.centre, s.pointer) {
-        sc::ready(s.kind, c, p, sides_for(s)).map(|o| (o, true))
+    } else if s.centre.is_some() && s.pointer.is_some() {
+        live(s).map(|o| (o, true))
     } else if !s.points.is_empty() {
         let mut o = s.points.clone();
         if let Some(p) = s.pointer {
@@ -362,11 +421,13 @@ pub fn draw(mut g: Gizmos, mut u: ResMut<UiState>) {
             g.sphere(Isometry3d::from_translation(at(*q, lift)), 1.0, col);
         }
         if closed {
-            let mut back: Vec<Vec3> = o.iter().map(|q| at(*q, f.back - 0.5)).collect();
+            // how deep it goes: right through, or to the depth asked
+            let bottom = if s.hole && s.depth > 0.0 && f.plane.w - s.depth > f.back + 1.0 { f.plane.w - s.depth } else { f.back - 0.5 };
+            let mut back: Vec<Vec3> = o.iter().map(|q| at(*q, bottom)).collect();
             back.push(back[0]);
             g.linestrip(back, col.with_alpha(0.5));
             for q in &o {
-                g.line(at(*q, lift), at(*q, f.back - 0.5), col.with_alpha(0.35));
+                g.line(at(*q, lift), at(*q, bottom), col.with_alpha(0.35));
             }
         }
     }
@@ -386,6 +447,12 @@ fn metres(u: f64) -> String {
 }
 
 fn size_text(s: &ShapeUi) -> Option<String> {
+    if let (true, Some(c), Some(p)) = (s.hole, s.centre, s.pointer) {
+        let w = (hole_size(s.kind, c, p) / 2.0).round() * 2.0;
+        let sides = live(s).map(|o| o.len()).unwrap_or(0);
+        let round = if matches!(s.kind, Kind::Circle | Kind::Arch) { format!(" · граней {sides}") } else { String::new() };
+        return Some(format!("{} · поперёк {} м · {w:.0} ед.{round}", hole_label(s.kind), metres(w)));
+    }
     if let (Some(c), Some(p)) = (s.centre, s.pointer) {
         let o = sc::ready(s.kind, c, p, sides_for(s));
         let (lo, hi) = o.as_ref().map(|o| sc::bbox(o)).unwrap_or(([0.0; 2], [0.0; 2]));
@@ -418,6 +485,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
             "brush": s.face.as_ref().map(|f| f.brush), "normal": s.face.as_ref().map(|f| f.plane.n),
             "centre": s.centre, "pointer": s.pointer, "points": s.points, "outline": s.outline,
             "preview": s.preview.len(), "why": s.why, "last": s.last,
+            "hole": s.hole, "depth": s.depth, "size": s.size, "hole_sides": s.hole_sides,
         });
     }
     if u.over_ui {
@@ -430,6 +498,8 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         (Some(t), Some(w)) => (format!("{t}\n{w}"), true),
         (Some(t), None) => (t, false),
         (None, Some(w)) => (w.clone(), true),
+        (None, None) if s.outline.is_some() && s.hole => ("Размер и глубину можно поправить на карточке; «Вырезать отверстие» — готово".into(), false),
+        (None, None) if s.hole => ("Отверстие: нажмите в середине на грани блока и тяните — размер".into(), false),
         (None, None) if s.outline.is_some() => ("Выберите на карточке, что сделать с формой".into(), false),
         (None, None) => (if s.kind == Kind::Points { "Щёлкайте точки на грани блока".to_string() } else { format!("{}: нажмите в середине на грани и тяните", s.kind.label()) }, false),
     };
@@ -444,8 +514,133 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
 /// Plain words for what each limit means, for the card.
 pub const LIMITS: &str = "Форма должна целиком лежать на одной грани блока. Режется прямо насквозь, поперёк этой грани. Блок рельефа не режется. Совсем маленькая форма или слишком много кусков — откажет и скажет почему.";
 
+fn hole_label(k: Kind) -> &'static str {
+    match k {
+        Kind::Rect => "Квадрат",
+        Kind::Arch => "Арка",
+        _ => "Круг",
+    }
+}
+
+/// The outline put down, made again for a size, shape or smoothness changed on the card.
+fn hole_again(s: &mut ShapeUi) {
+    let (Some(c), Some(_)) = (s.hole_at, s.outline.as_ref()) else { return };
+    match sc::hole_outline(s.kind, c, s.size, s.hole_sides).map(|o| sc::drawn(&o)) {
+        Some(Ok(o)) => {
+            s.outline = Some(o);
+            s.why = None;
+        }
+        Some(Err(e)) => s.why = Some(e),
+        None => s.why = Some(format!("Отверстие слишком мало: от {:.0} ед.", sc::MIN_SIZE)),
+    }
+    s.preview.clear();
+}
+
+/// «Отверстие»: the shape, how deep, the size, the smoothness, and the cut.
+fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
+    use super::cutout::taken;
+    use super::prop;
+    prop::title(ui, "Отверстие");
+    let placed = u.shape.outline.is_some();
+    let step = if placed { 1 } else { 0 };
+    for (k, s) in ["1. Нажмите в середине будущего отверстия на грани блока и тяните — размер виден у курсора.", "2. Поправьте размер и глубину ниже, если нужно, и нажмите «Вырезать отверстие»."].iter().enumerate() {
+        let t = if k == step { egui::RichText::new(*s).color(theme::ACCENT) } else { theme::faint(*s) };
+        ui.add(egui::Label::new(t).wrap());
+    }
+    let mut again = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (k, icon) in [(Kind::Circle, Icon::ShapeCircle), (Kind::Rect, Icon::ShapeRect), (Kind::Arch, Icon::ShapeArch)] {
+            let r = theme::chip(ui, &u.icons, Some(icon), hole_label(k), None, u.shape.kind == k);
+            theme::mark(ui.ctx(), format!("hole:kind:{}", k.code()), r.rect);
+            if taken(&r) && u.shape.kind != k {
+                u.shape.kind = k;
+                again = true;
+            }
+        }
+    });
+    let cells = [prop::Cell::new("Насквозь", "hole:through").tip("Дыра через весь блок"), prop::Cell::new("На глубину", "hole:deep").tip("Углубление: у отверстия есть дно")];
+    if let Some(k) = prop::choice(ui, "hole_depth", &cells, Some(usize::from(u.shape.depth > 0.0))) {
+        let want = if k == 1 { if u.shape.depth > 0.0 { u.shape.depth } else { 16.0 } } else { 0.0 };
+        if want != u.shape.depth {
+            u.shape.depth = want;
+            u.shape.preview.clear();
+            u.shape_refresh = true;
+        }
+    }
+    if u.shape.depth > 0.0 {
+        prop::row(ui, "Глубина", "Насколько вглубь от грани. Глубже блока — насквозь", |ui| {
+            let r = prop::field(ui, "hole:depth", &mut u.shape.depth, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+            if r.changed() {
+                u.shape.preview.clear();
+                u.shape_refresh = true;
+            }
+        });
+    }
+    prop::row(ui, "Размер", "Поперёк: у круга — диаметр, у квадрата и арки — ширина", |ui| {
+        let r = prop::field(ui, "hole:size", &mut u.shape.size, sc::MIN_SIZE..=4096.0, 2.0, prop::Unit::Units, true);
+        if r.changed() {
+            again = true;
+        }
+    });
+    if matches!(u.shape.kind, Kind::Circle | Kind::Arch) {
+        prop::row(ui, "Граней", "Из скольких ровных граней сложен круг: «авто» берёт столько, чтобы при этом размере он выглядел круглым", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                let auto = crate::cutout::auto_sides(u.shape.size / 2.0, u.shape.size / 2.0);
+                for n in std::iter::once(0).chain(SMOOTH) {
+                    let label = if n == 0 { format!("авто ({auto})") } else { n.to_string() };
+                    let r = ui.selectable_label(u.shape.hole_sides == n, label);
+                    theme::mark(ui.ctx(), format!("hole:sides:{n}"), r.rect);
+                    if taken(&r) && u.shape.hole_sides != n {
+                        u.shape.hole_sides = n;
+                        again = true;
+                    }
+                }
+            });
+        });
+    }
+    if again {
+        hole_again(&mut u.shape);
+        u.shape_refresh = true;
+    }
+    if placed {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            let r = theme::chip(ui, &u.icons, Some(Icon::Hole), "Вырезать отверстие", None, false).on_hover_text("Стена перестроится ровными кусками без швов. Ctrl+Z вернёт как было");
+            theme::mark(ui.ctx(), "hole:go", r.rect);
+            if taken(&r) && u.shape.why.is_none() {
+                u.shape.preview_for = Some(Outcome::Hole);
+                apply(&mut u.shape, actions, Outcome::Hole);
+            }
+            let r = ui.button("Заново");
+            theme::mark(ui.ctx(), "hole:again", r.rect);
+            if taken(&r) {
+                u.shape.reset();
+            }
+        });
+        if !u.shape.preview.is_empty() {
+            prop::note(ui, format!("Выйдет кусков: {}. Они останутся одним целым при выборе.", u.shape.preview.len()));
+        }
+    }
+    if let Some(e) = u.shape.why.as_ref().or(u.shape.last.as_ref()) {
+        ui.add(egui::Label::new(egui::RichText::new(e).color(theme::WARN)).wrap());
+    }
+    prop::note(ui, "Отверстие должно целиком лежать на одной грани блока. Своей формы — «Вырезать форму…».");
+    let b = ui.button("Готово");
+    theme::mark(ui.ctx(), "shape:done", b.rect);
+    if b.clicked() {
+        actions.tool_req = Some(ToolReq::Select);
+    }
+}
+
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     use super::cutout::taken;
+    if u.shape.hole {
+        hole_options(ui, u, actions);
+        return;
+    }
     theme::section(ui, "Вырезать форму");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);

@@ -484,6 +484,9 @@ pub struct BrushReq {
     /// «delete» from the interface: with things inside, ask first instead of deleting.
     #[serde(default)]
     pub ask: Option<bool>,
+    /// «clip»: what to keep, "both" (default), "left" or "right" of the line seen from outside the face.
+    #[serde(default)]
+    pub keep: Option<String>,
 }
 
 /// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
@@ -583,6 +586,60 @@ pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidC
         world.resource_mut::<BrushSel>().released = Some((ids.iter().copied().collect(), parts));
     }
     Ok((ids, parts))
+}
+
+/// The brushes `ids` cut by `pl`, keeping "both" parts or only the "left" or "right" one. A brush the plane
+/// does not cross stays as it is. Returns the changes, the brushes after them, and how many were cut.
+fn clip_solids(world: &mut World, ids: &[u64], pl: &crate::freecut::CutPlane, keep: &str) -> Result<(Vec<SolidChange>, Vec<u64>, usize), String> {
+    let mut solids = Vec::new();
+    let mut pieces = Vec::new();
+    let mut cut = 0;
+    let mut why: Option<String> = None;
+    let mut ed = world.resource_mut::<Editor>();
+    for id in ids {
+        let (Some(text), Some(owner)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
+        let (l, r) = match crate::freecut::split(&text, pl, &mut || ed.doc.alloc_id()) {
+            Ok(x) => x,
+            Err(e) => {
+                why = Some(e);
+                continue;
+            }
+        };
+        let (Some(l), Some(r)) = (l, r) else {
+            pieces.push(*id);
+            continue;
+        };
+        let kept: Vec<&String> = match keep {
+            "left" => vec![&l],
+            "right" => vec![&r],
+            _ => vec![&l, &r],
+        };
+        if let Some(f) = kept.iter().find_map(|t| crate::freecut::fault(t)) {
+            return Err(format!("Не разрезано: {f}"));
+        }
+        cut += 1;
+        match keep {
+            "left" => {
+                solids.push((*id, Some(l), owner));
+                pieces.push(*id);
+            }
+            "right" => {
+                solids.push((*id, Some(r), owner));
+                pieces.push(*id);
+            }
+            _ => {
+                let nid = ed.doc.alloc_id();
+                let r = crate::reshape::with_new_ids(&r, nid, || ed.doc.alloc_id());
+                solids.push((*id, Some(l), owner.clone()));
+                solids.push((nid, Some(r), owner));
+                pieces.extend([*id, nid]);
+            }
+        }
+    }
+    if cut == 0 {
+        return Err(format!("Не разрезано: {}", why.as_deref().unwrap_or("линия не проходит через выбранные блоки")));
+    }
+    Ok((solids, pieces, cut))
 }
 
 /// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
@@ -2400,10 +2457,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (pl, _) = crate::shapecut::face_of(&text, n).ok_or("Выберите грань обычного блока (не рельефа)")?;
             let outline = crate::shapecut::drawn(&pts.iter().map(|p| pl.uv(*p)).collect::<Vec<_>>())?;
             let mut temp = 1_000_000_000u64;
-            let cut = crate::shapecut::cut(&text, pl.n, &outline, outcome, &mut || {
+            let mut fresh = || {
                 temp += 1;
                 temp
-            })?;
+            };
+            // dist: «Отверстие» to that depth (0 or none: right through)
+            let cut = match r.dist.filter(|d| *d > 0.0) {
+                Some(depth) if outcome == crate::shapecut::Outcome::Hole => crate::shapecut::cut_to_depth(&text, pl.n, &outline, depth, &mut fresh)?,
+                _ => crate::shapecut::cut(&text, pl.n, &outline, outcome, &mut fresh)?,
+            };
             let (changes, made) = {
                 let mut ed = world.resource_mut::<Editor>();
                 let mut changes: Vec<SolidChange> = vec![(id, None, owner)];
@@ -2415,7 +2477,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
                 (changes, made)
             };
-            let label = if outcome == crate::shapecut::Outcome::Hole { "Вырезать дыру" } else { "Оставить только форму" };
+            let label = match (outcome, r.dist) {
+                (crate::shapecut::Outcome::Hole, Some(_)) => "Отверстие",
+                (crate::shapecut::Outcome::Hole, None) => "Вырезать дыру",
+                _ => "Оставить только форму",
+            };
             let (made, parts) = apply_hand_edit(world, label, changes, &made)?;
             select(world, made.clone(), false, made.first().copied(), None);
             let mut v = info(world)?;
@@ -2616,8 +2682,14 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(json!({"corners": crate::reshape::corners(text), "edges": crate::reshape::edges(text)}))
         }
         "clip" => {
-            // lo and hi are the two ends of the cut line
+            // lo and hi are the two ends of the cut line on a face facing `normal` (default up: an upright
+            // cut seen from above); `deg` tilts the plane about the line
             let (Some(a), Some(b)) = (r.lo, r.hi) else { return Err("clip: give lo and hi, the ends of the line".into()) };
+            let keep = r.keep.as_deref().unwrap_or("both");
+            if !matches!(keep, "both" | "left" | "right") {
+                return Err("clip: keep is both, left or right".into());
+            }
+            let pl = crate::freecut::line_plane(a, b, r.normal.unwrap_or([0.0, 0.0, 1.0]), r.deg.unwrap_or(0.0)).ok_or("Резать: линия короче единицы")?;
             let ids: Vec<u64> = match r.ids.clone() {
                 Some(ids) => ids,
                 None => world.resource::<BrushSel>().ids.iter().copied().collect(),
@@ -2625,33 +2697,35 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if ids.is_empty() {
                 return Err("Резать: сначала выберите блок".into());
             }
-            let mut solids = Vec::new();
-            let mut pieces = Vec::new();
-            let mut why = None;
-            {
-                let mut ed = world.resource_mut::<Editor>();
-                for id in &ids {
-                    let (Some(text), Some(owner)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
-                    let new_id = ed.doc.alloc_id();
-                    match crate::reshape::clip(&text, a, b, new_id, || ed.doc.alloc_id()) {
-                        Ok((left, right)) => {
-                            solids.push((*id, Some(left), owner.clone()));
-                            solids.push((new_id, Some(right), owner));
-                            pieces.extend([*id, new_id]);
-                        }
-                        Err(e) => why = Some(e),
-                    }
-                }
-            }
-            if solids.is_empty() {
-                return Err(format!("Не разрезано: {}", why.map_or("нет блока", |e| e.text())));
-            }
-            let cut = pieces.len() / 2;
-            let (pieces, parts) = apply_hand_edit(world, "Разрезать блок", solids, &pieces)?;
+            let (solids, pieces, cut) = clip_solids(world, &ids, &pl, keep)?;
+            let label = if keep == "both" { "Разрезать блок" } else { "Отрезать часть блока" };
+            let (pieces, parts) = apply_hand_edit(world, label, solids, &pieces)?;
             select(world, pieces.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(pieces);
             v["cut"] = json!(cut);
+            Ok(with_release(v, parts))
+        }
+        "bevel" => {
+            // from: the two ends of the edge; dist: how far back along both faces; sides: 1 flat, more rounded
+            let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or("Срезать угол: сначала выберите блок")?;
+            let Some(e) = r.from.clone().filter(|e| e.len() == 2) else { return Err("bevel: give from, the two ends of the edge".into()) };
+            let size = r.dist.ok_or("bevel: give dist")?;
+            let segs = r.sides.unwrap_or(1);
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id).map(str::to_string), ed.doc.solid_owner(id).cloned()) else { return Err(format!("{id}: no such brush")) };
+                (t, o)
+            };
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::freecut::bevel(&text, e[0], e[1], size, segs, &mut || ed.doc.alloc_id()).map_err(|w| format!("Не срезано: {w}"))?
+            };
+            let label = if segs > 1 { "Скруглить угол" } else { "Срезать угол" };
+            let (ids, parts) = apply_hand_edit(world, label, vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, ids.first().copied(), None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(ids);
             Ok(with_release(v, parts))
         }
         "hollow" => {
@@ -3785,6 +3859,24 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::mark(ui.ctx(), "brush:faces", b.rect);
         if b.clicked() {
             actions.tool_req = Some(crate::actions::ToolReq::Faces);
+        }
+        let b = theme::chip(ui, set, Some(Icon::ToolClip), "Отрезать по линии", None, false)
+            .on_hover_text("Два щелчка по любой грани блока — линия; блок режется по ней прямо вглубь или с наклоном. Потом оставьте обе части или щёлкните ненужную");
+        theme::mark(ui.ctx(), "brush:clip", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::Clip);
+        }
+        let b = theme::chip(ui, set, Some(Icon::Hole), "Отверстие…", None, false)
+            .on_hover_text("Круглое, квадратное или арка — насквозь или на глубину. Щелчок в середине на грани, тяните — размер");
+        theme::mark(ui.ctx(), "brush:hole", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::Hole);
+        }
+        let b = theme::chip(ui, set, Some(Icon::ToolBevel), "Срезать угол", None, false)
+            .on_hover_text("Нажмите на ребро блока и тяните поперёк грани: угол срежется ровно или скруглится");
+        theme::mark(ui.ctx(), "brush:bevel", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::Bevel);
         }
         let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
             .on_hover_text("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму и протяните по стене — где и какого размера.

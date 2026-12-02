@@ -38,7 +38,10 @@ const PLACE: &[(&str, &str)] = &[("щелчок", "поставить на зе�
 const LIGHT: &[(&str, &str)] = &[("щелчок", "поставить свет"), ("Esc", "хватит")];
 const TERRAIN: &[(&str, &str)] = &[("тянуть по земле", "лепить"), ("колесо", "размер кисти"), ("Shift + колесо", "сила"), ("Esc", "хватит")];
 const FOLIAGE: &[(&str, &str)] = &[("тянуть по земле", "сажать"), ("Shift", "стирать"), ("Alt + щелчок", "взять модель с карты"), ("колесо", "размер кисти"), ("Esc", "хватит")];
-const CLIP: &[(&str, &str)] = &[("щелчок", "выбрать блок"), ("тянуть поперёк", "линия разреза"), ("Esc", "хватит")];
+const CLIP: &[(&str, &str)] = &[("щелчок по грани", "начало линии разреза"), ("Esc", "хватит")];
+const CLIP_LINE: &[(&str, &str)] = &[("щелчок", "конец линии"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "начать заново")];
+const CLIP_READY: &[(&str, &str)] = &[("Enter", "разрезать, оставить обе части"), ("щелчок по части", "убрать её"), ("тянуть вверх-вниз", "наклонить разрез"), ("Ctrl", "наклон без шага"), ("ПКМ или Esc", "начать заново")];
+const BEVEL: &[(&str, &str)] = &[("нажать на ребро и тянуть", "на сколько срезать"), ("Ctrl", "без сетки"), ("ПКМ", "отменить"), ("Esc", "хватит")];
 const CUTOUT: &[(&str, &str)] = &[("тянуть по стене", "проём"), ("Ctrl", "без сетки"), ("ПКМ", "отменить проём"), ("Esc", "хватит")];
 const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
@@ -103,7 +106,12 @@ pub fn table(world: &World) -> Table {
         Tool::Light => t("light", "Ставите свет", rows(LIGHT)),
         Tool::Terrain => t("terrain", "Лепите землю", rows(TERRAIN)),
         Tool::Foliage => t("foliage", "Растения", rows(FOLIAGE)),
-        Tool::Clip => t("clip", "Резать", rows(CLIP)),
+        Tool::Clip => match u.cutl.stage() {
+            0 => t("clip", "Резать", rows(CLIP)),
+            1 => t("clip_line", "Линия разреза", rows(CLIP_LINE)),
+            _ => t("clip_ready", "Разрез готов", rows(CLIP_READY)),
+        },
+        Tool::Bevel => t("bevel", "Срезать угол", rows(BEVEL)),
         Tool::Cutout => t("cutout", "Проём", rows(CUTOUT)),
         Tool::Build => t("build", "Строить", rows(BUILD)),
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {

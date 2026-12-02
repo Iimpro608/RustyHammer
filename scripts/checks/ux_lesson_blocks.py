@@ -44,9 +44,12 @@ e.shot('blocks_block')
 
 take(L, 'tool:Резать')
 L.done(3, '«Резать» in hand')
-# the block is still selected; a line across its top, through x = 64
-a, c = L.px([64, -150, top]), L.px([64, 150, top])
+# the block is still selected; a line across its top, through x = 64, then Enter keeps both parts
+lo = b[0] if isinstance(b, list) and len(b) == 2 else (b or {}).get('min') if isinstance(b, dict) else None
+y0, y1 = ((lo or [0, -64])[1] + 16, (hi or [0, 64])[1] - 16)
+a, c = L.px([64, y0, top]), L.px([64, y1, top])
 L.drag(a, c, frames=14)
+e.inp({'key': 'Enter'}, frames=8)
 L.done(4, 'the block cut in two')
 e.check(undo_labels(e).count('Разрезать блок') == 1, 'one step «Разрезать блок» in the history')
 e.shot('blocks_cut')

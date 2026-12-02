@@ -12,6 +12,7 @@ mod litbsp;
 mod openings;
 mod cutout;
 mod shapecut;
+mod freecut;
 mod lightcheck;
 mod lamp;
 mod lit;

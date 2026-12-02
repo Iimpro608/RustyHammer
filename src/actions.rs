@@ -917,6 +917,10 @@ pub enum ToolReq {
     /// «Вершины» for a slope: only the top edges, and they go up and down.
     Slope,
     Clip,
+    /// «Срезать угол»: an edge of a block cut off flat or rounded.
+    Bevel,
+    /// «Отверстие»: «Вырезать форму» set up for a plain hole, through or to a depth.
+    Hole,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
     /// «Вырезать форму»: an outline on any face of a block, cut through it or kept.
@@ -2595,6 +2599,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "vertex" => Some(ToolReq::Vertex),
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
+                "bevel" | "corner" => Some(ToolReq::Bevel),
+                "hole" => Some(ToolReq::Hole),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
                 "shapecut" | "shape" => Some(ToolReq::ShapeCut),
                 "ladder" => Some(ToolReq::Ladder),

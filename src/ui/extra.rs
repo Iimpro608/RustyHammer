@@ -167,8 +167,20 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolBlock => u.tool = Tool::Block,
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
+        Cmd::ToolBevel => u.tool = Tool::Bevel,
+        Cmd::ToolHole => {
+            u.shape.reset();
+            u.shape.hole = true;
+            if !matches!(u.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
+                u.shape.kind = crate::shapecut::Kind::Circle;
+            }
+            u.tool = Tool::ShapeCut;
+        }
         Cmd::ToolCutout => u.tool = Tool::Cutout,
-        Cmd::ToolShapeCut => u.tool = Tool::ShapeCut,
+        Cmd::ToolShapeCut => {
+            u.shape.hole = false;
+            u.tool = Tool::ShapeCut;
+        }
         Cmd::ToolLadder => u.tool = Tool::Ladder,
         Cmd::ToolDecal => u.tool = Tool::Decal,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {

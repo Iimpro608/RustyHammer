@@ -22,6 +22,7 @@ pub(crate) mod foliage;
 pub(crate) mod cutout;
 pub(crate) mod shapecut;
 pub(crate) mod ladder;
+pub(crate) mod rope;
 mod decal;
 mod grips;
 pub mod guide;
@@ -267,6 +268,8 @@ pub struct UiState {
     pub shape_refresh: bool,
     /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
     pub ladder: ladder::LadderUi,
+    /// «Верёвка»: the points being put, the point of a selected rope being dragged.
+    pub rope: rope::RopeUi,
     /// «Наклейка»: the picture chosen, the one being laid or turned.
     pub decal: decal::DecalUi,
     pub grips: grips::Grips,
@@ -397,6 +400,7 @@ impl UiState {
             shape: Default::default(),
             shape_refresh: false,
             ladder: Default::default(),
+            rope: Default::default(),
             decal: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
@@ -444,6 +448,8 @@ pub fn add(app: &mut App) {
         .add_systems(Update, shapecut::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, ladder::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, rope::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, rope::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, decal::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, decal::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), cubemaps::system.after(ui_system), sendpack::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
@@ -966,6 +972,9 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::ShapeCut && !u.shape.points.is_empty() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
+    if rope::placing(u) && !u.rope.pts.is_empty() {
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
+    }
     v
 }
 
@@ -985,6 +994,8 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Backspace if trail => u.terrain.path_pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
+        KeyCode::Enter | KeyCode::NumpadEnter if rope::placing(u) => u.rope.enter = true,
+        KeyCode::Backspace if rope::placing(u) => u.rope.pop = true,
         _ => {}
     }
 }
@@ -1480,6 +1491,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
     let esc = keys.just_pressed(KeyCode::Escape);
     if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
+        return;
+    }
+    if rope::viewport(world, ray, over_ui, &buttons, esc) {
         return;
     }
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {

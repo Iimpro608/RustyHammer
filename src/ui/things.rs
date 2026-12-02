@@ -156,6 +156,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             }
             super::prop::note(ui, "Щелчок по месту ставит звук. Свои звуки — во вкладке «Ресурсы»: щелчок по звуку там берёт его сюда.");
         }
+        "rope" => super::rope::options(ui, u),
         _ => {
             let on_wall = matches!(k.mount, Mount::Surface(_));
             super::prop::note(ui, if on_wall { "Щелчок по земле, стене или потолку: вещь смотрит от поверхности." } else { "Щелчок по земле или полу ставит её." });

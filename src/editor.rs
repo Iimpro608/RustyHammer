@@ -402,7 +402,7 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e), crate::mechcount::backstage(e)),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e), crate::mechcount::backstage(e) || crate::rope::is_node(e)),
             None => (Layer::Other, false, crate::modes::Thing::Game, false),
         }
     };

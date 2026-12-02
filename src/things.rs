@@ -156,6 +156,16 @@ pub static KINDS: &[Kind] = &[
         mount: Mount::Above(64.0),
         keys: &[("cubemapsize", "0"), ("sides", "")],
     },
+    // put down by clicks of its own, see `ui::rope`
+    Kind {
+        key: "rope",
+        class: "move_rope",
+        label: "Верёвка",
+        what: "Верёвка, провод, цепь или трос между двумя точками; провисает, как в игре.",
+        icon: Icon::EntRope,
+        mount: Mount::Floor,
+        keys: &[],
+    },
 ];
 
 pub fn kind(key: &str) -> Option<&'static Kind> {

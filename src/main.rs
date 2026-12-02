@@ -87,6 +87,7 @@ mod mechset;
 mod mechspin;
 mod mechzone;
 mod ladder;
+mod rope;
 mod sculpt;
 mod water;
 mod disp_stale;
@@ -622,6 +623,7 @@ fn main() {
         limits::add(&mut app);
         opt::add(&mut app);
         cordon::add(&mut app);
+        rope::add(&mut app);
         buildjob::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);

@@ -1138,6 +1138,10 @@ pub fn renamed(doc: &Doc, id: u64, plain: &str) -> Result<(Vec<(u64, Head)>, Opt
 
 // ------------------------------------------------------------------------------------------ the command
 
+fn rope_kind() -> String {
+    "rope".into()
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MechReq {
@@ -1213,6 +1217,35 @@ pub enum MechReq {
         id: u64,
         off: bool,
     },
+    /// «Верёвка» through `pts` of `kind` (rope, wire, chain, cable); `on` the thing each point is put on.
+    Rope {
+        pts: Vec<[f64; 3]>,
+        #[serde(default = "rope_kind")]
+        kind: String,
+        #[serde(default)]
+        on: Vec<Option<u64>>,
+    },
+    /// The numbers of the rope node `id` is in.
+    RopeSet {
+        id: u64,
+        #[serde(default)]
+        slack: Option<f64>,
+        #[serde(default)]
+        width: Option<f64>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        wind: Option<bool>,
+    },
+    /// The rope node `id` is in through new points.
+    RopePoints {
+        id: u64,
+        pts: Vec<[f64; 3]>,
+        #[serde(default)]
+        on: Option<Vec<Option<u64>>>,
+    },
+    /// Every rope of the map.
+    Ropes,
     /// A ladder up the wall whose face passes through `a` with `normal`, from the floor at `a` to `top`.
     Ladder { a: [f64; 3], top: f64, normal: [f64; 3] },
     /// A ladder worked out without putting it down, or (`ent`) the problems of one on the map.
@@ -1486,6 +1519,10 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         MechReq::Make { kind, ids } => make(world, &kind, ids),
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
         MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
+        MechReq::Rope { pts, kind, on } => crate::rope::make(world, &pts, &kind, &on),
+        MechReq::RopeSet { id, slack, width, kind, wind } => crate::rope::set(world, id, slack, width, kind.as_deref(), wind),
+        MechReq::RopePoints { id, pts, on } => crate::rope::points(world, id, &pts, on.as_deref()),
+        MechReq::Ropes => Ok(crate::rope::list(world)),
         MechReq::Look { material } => crate::faces::material_whole(world, "Вид блока", &material),
         MechReq::SideMats { ids } => {
             let ed = world.resource::<Editor>();

@@ -2073,7 +2073,8 @@ fn icon_occlusion(world: &mut World) {
     let mut res = Vec::new();
     for id in ids.iter().cycle().skip(start).take(n.min(ids.len())) {
         let Some(p) = ents.pick.get(id) else { continue };
-        let o = p.world_from_local.w_axis.truncate();
+        // the point the icon is drawn at (a spawn's is the middle of its box, not its feet on the floor)
+        let o = p.world_from_local.transform_point3((p.local_min + p.local_max) * 0.5);
         let d = o - cam;
         let dist = d.length();
         if dist > range || dist < 1.0 {

@@ -192,8 +192,9 @@ pub fn draw_markers(
             continue;
         }
         // the game's light is the view of how the map looks: a helper point behind a wall or a roof would
-        // show through it as a grey disc there
-        if game_light && u.occluded.contains(id) {
+        // show through it as a grey disc there; one picked (from the list, by a frame) still shows, to see
+        // where it is
+        if game_light && u.occluded.contains(id) && !sel.ids.contains(id) {
             continue;
         }
         ms.push(M { id: *id, pos, dist });

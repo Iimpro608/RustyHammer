@@ -1504,8 +1504,8 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             Ok(json!({"removed": e, "neighbours": n}))
         }
         "stale" => {
-            let (old, hand) = heal::stale(world);
-            Ok(json!({"old": old, "hand": hand, "offer": heal::offer_text(old.len(), hand.len())}))
+            let (old, hand, why) = heal::stale_why(world);
+            Ok(json!({"old": old, "hand": hand, "why": why, "offer": heal::offer_text(old.len(), hand.len())}))
         }
         "heal" => {
             let (old, hand) = heal::stale(world);

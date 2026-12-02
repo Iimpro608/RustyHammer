@@ -98,6 +98,14 @@ fn planes(text: &str) -> Option<Vec<([f64; 3], f64)>> {
 /// none outside). Points nearer a face are skipped, which lets the older half-unit recess through and nothing
 /// else: a block moved, deleted, stretched or added leaves points covered twice or not at all.
 fn same_fill(want: &[Vec<([f64; 3], f64)>], have: &[Vec<([f64; 3], f64)>], bx: [[f64; 3]; 2], slack: f64) -> bool {
+    let (bad, all) = fill_misses(want, have, bx, slack);
+    // an older cut may stand a little off near its openings; a block moved or gone shows over far more
+    bad * 100 <= all
+}
+
+/// Sampled points where the saved blocks and the recipe's pieces disagree, and all points looked at.
+fn fill_misses(want: &[Vec<([f64; 3], f64)>], have: &[Vec<([f64; 3], f64)>], bx: [[f64; 3]; 2], slack: f64) -> (usize, usize) {
+    let (mut bad, mut all) = (0, 0);
     let size = (0..3).map(|k| bx[1][k] - bx[0][k]).fold(0.0, f64::max);
     let step = (size / 96.0).max(3.0);
     let dist = |b: &Vec<([f64; 3], f64)>, p: [f64; 3]| b.iter().map(|(n, d)| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] - d).fold(f64::MIN, f64::max);
@@ -112,9 +120,8 @@ fn same_fill(want: &[Vec<([f64; 3], f64)>], have: &[Vec<([f64; 3], f64)>], bx: [
                 if ds.iter().all(|d| d.abs() >= slack) {
                     let w = ds.iter().filter(|d| **d < 0.0).count();
                     let h = have.iter().filter(|b| dist(b, p) < 0.0).count();
-                    if w != h {
-                        return false;
-                    }
+                    all += 1;
+                    bad += usize::from(w != h);
                 }
                 z += step;
             }
@@ -122,7 +129,7 @@ fn same_fill(want: &[Vec<([f64; 3], f64)>], have: &[Vec<([f64; 3], f64)>], bx: [
         }
         x += step;
     }
-    true
+    (bad, all)
 }
 
 fn materials(texts: &[String]) -> std::collections::BTreeSet<String> {
@@ -133,14 +140,21 @@ fn materials(texts: &[String]) -> std::collections::BTreeSet<String> {
 /// alone are walls changed by hand, and older ones meeting such a wall, since rebuilding a wall rebuilds the
 /// walls it meets as well.
 pub fn stale(world: &World) -> (Vec<u64>, Vec<u64>) {
+    let (old, hand, _) = stale_why(world);
+    (old, hand)
+}
+
+/// `stale`, with what each differing wall showed: box, volume, materials, sampled points off.
+pub fn stale_why(world: &World) -> (Vec<u64>, Vec<u64>, Vec<String>) {
+    let mut why = Vec::new();
     let parts = world.resource::<BuiltCache>().parts.clone();
     // an older version wrote plain walls the same way; only openings and battlements were cut otherwise
     let walls: Vec<_> = parts.iter().filter(|f| matches!(&f.built.part, Part::Wall(w) if !w.openings.is_empty() || w.crenel > 0.0)).collect();
     if walls.is_empty() {
-        return (vec![], vec![]);
+        return (vec![], vec![], why);
     }
     let ents: Vec<u64> = walls.iter().map(|f| f.ent).collect();
-    let Ok(p) = plan(&parts, &ents, walls.iter().map(|f| f.built.clone()).collect()) else { return (vec![], vec![]) };
+    let Ok(p) = plan(&parts, &ents, walls.iter().map(|f| f.built.clone()).collect()) else { return (vec![], vec![], why) };
     let ed = world.resource::<crate::editor::Editor>();
     let nodraw = super::geom::NODRAW.to_ascii_uppercase();
     let nl = ed.doc.line_break();
@@ -160,12 +174,15 @@ pub fn stale(world: &World) -> (Vec<u64>, Vec<u64>) {
         let same = (have.vol - want.vol).abs() <= recess;
         let mats = materials(&want_t);
         let dressed = materials(&have_t).iter().all(|m| *m == nodraw || mats.contains(m));
-        let filled = || {
-            let wp: Option<Vec<_>> = want_t.iter().map(|t| planes(t)).collect();
-            let hp: Option<Vec<_>> = have_t.iter().map(|t| planes(t)).collect();
-            matches!((wp, hp), (Some(wp), Some(hp)) if same_fill(&wp, &hp, want.bx, 0.75))
+        let wp: Option<Vec<_>> = want_t.iter().map(|t| planes(t)).collect();
+        let hp: Option<Vec<_>> = have_t.iter().map(|t| planes(t)).collect();
+        let (bad, all) = match (&wp, &hp) {
+            (Some(wp), Some(hp)) => fill_misses(wp, hp, want.bx, SLACK),
+            _ => (1, 0),
         };
-        if inside && same && dressed && filled() {
+        let filled = bad * 100 <= all;
+        why.push(format!("{}: box {inside}, volume {:.0} of {:.0} (±{recess:.0}), materials {dressed}, points off {bad} of {all}", f.ent, have.vol, want.vol));
+        if inside && same && dressed && filled {
             old.push(f.ent);
         } else {
             hand.push(f.ent);
@@ -181,8 +198,12 @@ pub fn stale(world: &World) -> (Vec<u64>, Vec<u64>) {
         }
     }
     hand.extend(near);
-    (keep, hand)
+    (keep, hand, why)
 }
+
+/// How far from a face of the recipe's pieces a sampled point must be to count, units: an older cut stood
+/// half a unit to a unit off near its openings.
+const SLACK: f64 = 2.0;
 
 /// The walls in `ents` written again from their recipes, with the walls they meet.
 pub fn heal_plan(world: &World, ents: &[u64]) -> Result<Plan, String> {

@@ -1,9 +1,11 @@
 //! Settings, the marker legend and the help window.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
-use bevy_egui::egui::{self, Color32, Rect, vec2};
+use bevy_egui::egui::{self, Color32, Rect, RichText, vec2};
 
+use super::prop::{self, Cell};
 use super::theme::{self, ACCENT, TEXT_DIM};
 use super::{UiState, browser};
 use crate::editor::{self, Ents};
@@ -15,25 +17,401 @@ fn keys_grid(ui: &mut egui::Ui, s: &Settings) {
     super::extra::sheet_grid(ui, s, "keys");
 }
 
-fn head(ui: &mut egui::Ui, set: &IconSet, icon: Icon, title: &str) {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-        if !icons::paint(ui.painter(), r, icon, ACCENT, set) {
-            ui.painter().circle_filled(r.center(), 3.0, ACCENT);
-        }
-        ui.label(egui::RichText::new(title).strong().size(14.5));
-    });
+/// Sections of «Настройки»: code for the marks, name, icon.
+const SECS: [(&str, &str, Icon); 8] = [
+    ("general", "Общее", Icon::SetInterface),
+    ("picture", "Картинка", Icon::SetDisplay),
+    ("camera", "Камера и мышь", Icon::SetCamera),
+    ("marks", "Значки и сетка", Icon::SetMarks),
+    ("work", "Работа с вещами", Icon::SetWork),
+    ("hints", "Подсказки и обучение", Icon::SetHints),
+    ("keys", "Клавиши", Icon::SetKeys),
+    ("game", "Игра и папки", Icon::SetGame),
+];
+
+/// One setting: its section, its field in `Settings` (the reset of a section and the marks go by it), its
+/// name, a quiet line under it where the name alone does not say enough, and more words search knows it by.
+struct Item {
+    sec: &'static str,
+    field: &'static str,
+    label: &'static str,
+    note: &'static str,
+    words: &'static str,
 }
 
-fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(vec2(190.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_width(190.0);
-            ui.label(egui::RichText::new(label).color(TEXT_DIM));
+const fn it(sec: &'static str, field: &'static str, label: &'static str, note: &'static str, words: &'static str) -> Item {
+    Item { sec, field, label, note, words }
+}
+
+/// Every setting the window shows, in the order of the pages. The internal state in `Settings` (the
+/// first-start pick, lesson progress, what was offered or read, pinned tools, «не проблема») is not here.
+const ITEMS: &[Item] = &[
+    it("general", "ui_scale", "Размер интерфейса", "", "масштаб крупнее мельче шрифт буквы кнопки"),
+    it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и Ctrl+K", "простой полный режим"),
+    it("general", "autosave_min", "Автокопия каждые", "Карта сама пишется в запасную копию, даже если её не сохранять", "сохранение копия резерв autosave"),
+    it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
+    it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
+    it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
+    it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
+    it("picture", "fps_limit", "Кадров в секунду", "", "fps кадры предел частота"),
+    it("picture", "vsync", "Без разрывов картинки", "Вертикальная синхронизация: кадров не больше частоты монитора", "vsync разрывы монитор"),
+    it("picture", "background_fps", "Когда окно в фоне", "Свёрнутый редактор и редактор за другими окнами меньше грузит видеокарту", "фон свернуть кадры видеокарта"),
+    it("picture", "shadow_auto_cut", "Убавлять тени, если тяжело", "В «Как в игре (быстро)» на тяжёлой карте часть ламп теряет тени, пока кадр не станет быстрее", "тени лампы скорость"),
+    it("picture", "daylight", "Править при ровном свете", "Ночная карта открывается светлой; в саму карту это не пишется", "свет день ночь темно освещение"),
+    it("camera", "mouse_sens", "Чувствительность мыши", "", "мышь скорость поворота"),
+    it("camera", "invert_y", "Обратный взгляд мышью", "Мышь вверх — взгляд вниз, как в самолёте", "инвертировать вертикаль"),
+    it("camera", "fly_speed", "Скорость полёта", "С чего начинать; колесо мыши меняет её на ходу", "полёт камера быстро"),
+    it("camera", "fly_accel", "Разгон", "0 — сразу на полной скорости", "плавно ускорение"),
+    it("camera", "fov", "Поле зрения", "Шире — видно больше, но края растянуты", "угол обзора fov"),
+    it("marks", "markers", "Значки на карте", "Свет, звук, точки появления и другие невидимые вещи — значком", "сущности иконки"),
+    it("marks", "marker_size", "Размер значков", "", "иконки крупнее"),
+    it("marks", "marker_range", "Значки видны до", "", "дальность иконки"),
+    it("marks", "problem_marks", "Значки проблем", "Висит, утонула, двойник, за краем карты — значок над вещью", "ошибки предупреждения"),
+    it("marks", "ground_grid", "Сетка на земле", "Линии через несколько метров и край карты", "размер карты метры граница"),
+    it("work", "float_bar", "Кнопки над выбранным", "Двигать, вращать, на землю, копия, заменить, удалить — рядом с вещью", "панель действия"),
+    it("work", "handle_size", "Размер стрелок", "Стрелки, квадраты и кольцо у выбранного — и как близко к ним попасть мышью", "гизмо ручки"),
+    it("work", "take_along", "Постройка с вещами", "Сдвинутая или скопированная постройка берёт с собой бочки, лампы, мебель", "дом здание перенос"),
+    it("work", "surface_snap", "Класть на поверхность", "Сдвинутая вещь сама опускается или поднимается на то, что под ней", "земля прилипать"),
+    it("work", "block_turn", "Шаг поворота блоков", "Ctrl при повороте — без шага", "угол градусы стены"),
+    it("work", "place_vary", "Разброс при расстановке", "Каждая новая вещь — с небольшим случайным поворотом и размером", "случайно поставить"),
+    it("work", "vary_yaw", "Поворот до", "", "разброс случайно угол"),
+    it("work", "vary_scale", "Размер ±", "", "разброс случайно размер"),
+    it("hints", "hints", "Подсказки внизу", "Строка внизу подсказывает, что можно сделать сейчас", "строка состояния"),
+    it("hints", "key_caps", "Клавиши на кнопках", "Маленькая надпись на кнопке — клавиша, которая делает то же самое", "подписи горячие"),
+    it("hints", "legend", "Легенда значков", "Окошко: что значит каждый значок на карте", "значки объяснение"),
+    it("hints", "lesson_offers", "Предлагать уроки", "Когда инструмент взят впервые — предложить короткий урок о нём", "обучение урок"),
+    it("hints", "keys_panel", "«Клавиши сейчас»", "Окошко слева внизу: какие клавиши работают в эту минуту. Свёрнутое — одна строка", "клавиши горячие панель сейчас"),
+    it("hints", "game_view_hint_seen", "Совет про игровой свет", "Один раз предложить показать карту как в игре, когда у неё своя погода", "свет погода как в игре совет"),
+    it("keys", "hotkeys", "Набор клавиш", "«Как в Hammer» — клавиши старого редактора Valve", "горячие клавиши hammer"),
+    it("game", "navgen_exe", "Программа NavGen", "Строит карту ходьбы для ботов. Пусто — её обычное место", "навигация боты nav путь"),
+    it("game", "library_dir", "Папка наборов", "Где лежат «Наборы»; меняется в окне «Наборы»", "наборы паки библиотека папка"),
+];
+
+const LIST_W: f32 = 200.0;
+const PAGE_W: f32 = 520.0;
+/// The name column of the settings rows: their names are longer than the tool panels'.
+const NAME_W: f32 = 180.0;
+
+fn find_words(find: &str) -> Vec<String> {
+    find.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn found(item: &Item, words: &[String]) -> bool {
+    !words.is_empty() && super::extra::words_match(&format!("{} {} {}", item.label, item.note, item.words), words)
+}
+
+/// Every field of a section back to its first-start value.
+fn reset_section(s: &mut Settings, sec: &str) {
+    let base = Settings::default().json();
+    let patch: serde_json::Map<String, serde_json::Value> = ITEMS.iter().filter(|i| i.sec == sec).filter_map(|i| Some((i.field.to_string(), base.get(i.field)?.clone()))).collect();
+    match s.merged(&patch) {
+        Ok(n) => *s = n,
+        Err(e) => crate::wlog!("раздел настроек не сброшен: {e}"),
+    }
+}
+
+fn metres(units: f64) -> String {
+    format!("{} м", crate::names::num(units / crate::build::UNITS_PER_M, 0))
+}
+
+/// The value part of a setting's row.
+fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
+    ui.spacing_mut().slider_width = (ui.available_width() - prop::FIELD_W).max(80.0);
+    let pct = |v: f64, _: RangeInclusive<usize>| format!("{:.0} %", v * 100.0);
+    let mark = format!("set:{field}");
+    match field {
+        "ui_scale" => {
+            let r = ui.add(egui::Slider::new(zoom, 0.75..=2.0).step_by(0.05).custom_formatter(pct));
+            theme::mark(ui.ctx(), mark, r.rect);
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                s.ui_scale = *zoom;
+            }
+            if (*zoom - 1.0).abs() > 1e-3 {
+                let r = ui.add(egui::Label::new(RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0)).wrap());
+                theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
+            }
+        }
+        "simple" => {
+            let cells = [Cell::new("Простой", "settings:simple:0"), Cell::new("Полный", "settings:simple:1")];
+            if let Some(k) = prop::choice(ui, "settings_simple", &cells, Some(if s.simple { 0 } else { 1 })) {
+                s.simple = k == 0;
+            }
+        }
+        "autosave_min" => {
+            prop::slider(ui, &mark, &mut s.autosave_min, 1..=30, 1.0, " мин");
+        }
+        "preset" => {
+            let on = s.preset_on();
+            let cells: Vec<Cell> = PRESETS
+                .iter()
+                .enumerate()
+                .map(|(k, p)| {
+                    let tip = format!(
+                        "Дальность {}, деревья и кусты {}, тени в «Как в игре (быстро)»: {}",
+                        metres(p.1 as f64),
+                        if p.2 > 0.0 { format!("до {}", metres(p.2 as f64)) } else { "все".into() },
+                        crate::lit::QUALITY[p.3].0
+                    );
+                    // the fast light at Высоко shadows four point lights: 25–40 fps where Средне runs at 150+
+                    let tip = if k == 2 { format!("{tip}. Тяжело: в «Как в игре (быстро)» около 25–40 кадров в секунду, на «Средне» — 150 и больше") } else { tip };
+                    Cell::new(p.0, format!("settings:preset{k}")).tip(tip)
+                })
+                .collect();
+            if let Some(k) = prop::choice(ui, "settings_preset", &cells, on) {
+                let p = PRESETS[k];
+                s.preset = k as u8 + 1;
+                s.draw_distance = p.1;
+                s.foliage_distance = p.2;
+            }
+        }
+        "draw_distance" => {
+            let r = ui.add(egui::Slider::new(&mut s.draw_distance, 4000.0..=120000.0).logarithmic(true).custom_formatter(|v, _| metres(v)).custom_parser(prop::parse_len));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "foliage_distance" => {
+            let r = ui.add(egui::Slider::new(&mut s.foliage_distance, 0.0..=16000.0).step_by(250.0).custom_formatter(|v, _| if v <= 0.0 { "все".into() } else { metres(v) }).custom_parser(prop::parse_len));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "fps_limit" => {
+            let cells: Vec<Cell> = FPS_CHOICES.iter().map(|f| Cell::new(if *f == 0 { "нет".to_string() } else { f.to_string() }, format!("settings:fps:{f}")).tip(if *f == 0 { "Без предела" } else { "" })).collect();
+            if let Some(k) = prop::choice(ui, "settings_fps", &cells, FPS_CHOICES.iter().position(|f| *f == s.fps_limit)) {
+                s.fps_limit = FPS_CHOICES[k];
+            }
+        }
+        "background_fps" => {
+            const BG: [(u32, &str); 3] = [(0, "как обычно"), (15, "15 кадров"), (30, "30 кадров")];
+            let cells: Vec<Cell> = BG.iter().map(|(f, t)| Cell::new(*t, format!("settings:bgfps:{f}"))).collect();
+            if let Some(k) = prop::choice(ui, "settings_bgfps", &cells, BG.iter().position(|(f, _)| *f == s.background_fps)) {
+                s.background_fps = BG[k].0;
+            }
+        }
+        "vsync" => {
+            prop::switch(ui, &mark, &mut s.vsync, "");
+        }
+        "shadow_auto_cut" => {
+            prop::switch(ui, "settings:shadow_keep", &mut s.shadow_auto_cut, "");
+        }
+        "daylight" => {
+            prop::switch(ui, &mark, &mut s.daylight, "");
+        }
+        "mouse_sens" => {
+            let r = ui.add(egui::Slider::new(&mut s.mouse_sens, 0.1..=5.0).logarithmic(true).max_decimals(2));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "invert_y" => {
+            prop::switch(ui, &mark, &mut s.invert_y, "");
+        }
+        "fly_speed" => {
+            let r = ui.add(egui::Slider::new(&mut s.fly_speed, 25.0..=20000.0).logarithmic(true).custom_formatter(|v, _| format!("{} м/с", crate::names::num(v / crate::build::UNITS_PER_M, 1))).custom_parser(prop::parse_len));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "fly_accel" => {
+            let r = ui.add(egui::Slider::new(&mut s.fly_accel, 0.0..=1.0).suffix(" с").max_decimals(2));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "fov" => {
+            let r = ui.add(egui::Slider::new(&mut s.fov, 40.0..=100.0).suffix("°").max_decimals(0));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "markers" => {
+            prop::switch(ui, &mark, &mut s.markers, "");
+        }
+        "marker_size" => {
+            let r = ui.add(egui::Slider::new(&mut s.marker_size, 0.5..=2.5).custom_formatter(pct));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "marker_range" => {
+            let r = ui.add(egui::Slider::new(&mut s.marker_range, 500.0..=20000.0).logarithmic(true).custom_formatter(|v, _| metres(v)).custom_parser(prop::parse_len));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "problem_marks" => {
+            prop::switch(ui, &mark, &mut s.problem_marks, "");
+        }
+        "ground_grid" => {
+            prop::switch(ui, &mark, &mut s.ground_grid, "");
+        }
+        "float_bar" => {
+            prop::switch(ui, &mark, &mut s.float_bar, "");
+        }
+        "handle_size" => {
+            let r = ui.add(egui::Slider::new(&mut s.handle_size, 0.75..=2.0).step_by(0.05).custom_formatter(pct));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "take_along" => {
+            prop::switch(ui, &mark, &mut s.take_along, "");
+        }
+        "surface_snap" => {
+            prop::switch(ui, &mark, &mut s.surface_snap, "");
+        }
+        "block_turn" => {
+            let steps = crate::editor::BLOCK_TURN_STEPS;
+            let cells: Vec<Cell> = steps.iter().map(|a| Cell::new(format!("{}°", crate::names::num(*a as f64, 0)), format!("settings:turn:{a}"))).collect();
+            if let Some(k) = prop::choice(ui, "settings_turn", &cells, steps.iter().position(|a| *a == s.block_turn)) {
+                s.block_turn = steps[k];
+            }
+        }
+        "place_vary" => {
+            prop::switch(ui, &mark, &mut s.place_vary, "");
+        }
+        "vary_yaw" => {
+            let r = ui.add(egui::Slider::new(&mut s.vary_yaw, 0.0..=180.0).suffix("°").max_decimals(0));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "vary_scale" => {
+            let r = ui.add(egui::Slider::new(&mut s.vary_scale, 0.0..=0.3).custom_formatter(pct));
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "hints" => {
+            prop::switch(ui, &mark, &mut s.hints, "");
+        }
+        "key_caps" => {
+            prop::switch(ui, "settings:key_caps", &mut s.key_caps, "");
+        }
+        "legend" => {
+            if prop::switch(ui, &mark, &mut s.legend, "").changed() && s.legend {
+                // turned on from here, it would open behind this window
+                ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::new("legend")));
+            }
+        }
+        "lesson_offers" => {
+            let mut on = s.lesson_offers.unwrap_or(true);
+            if prop::switch(ui, "set:lesson_offers", &mut on, "").changed() {
+                s.lesson_offers = Some(on);
+            }
+        }
+        "hotkeys" => {
+            let cells = [Cell::new("Обычные", "settings:hotkeys:default"), Cell::new("Как в Hammer", "settings:hotkeys:hammer").tip("Shift+S, Shift+E, H / Ctrl+H / U, Ctrl+E, Ctrl+U, Alt+P, Alt+Enter, [ ]")];
+            if let Some(k) = prop::choice(ui, "settings_hotkeys", &cells, Some(if s.hotkeys == "hammer" { 1 } else { 0 })) {
+                s.hotkeys = if k == 1 { "hammer" } else { "default" }.into();
+            }
+        }
+        "keys_panel" => {
+            prop::switch(ui, &mark, &mut s.keys_panel, "");
+        }
+        "game_view_hint_seen" => {
+            // on means the hint is still to come
+            let mut on = !s.game_view_hint_seen;
+            if prop::switch(ui, &mark, &mut on, "").changed() {
+                s.game_view_hint_seen = !on;
+            }
+        }
+        "library_dir" => {
+            let shown = if s.library_dir.trim().is_empty() { "Документы\\RustyHammer\\packs".to_string() } else { s.library_dir.clone() };
+            let r = ui.add(egui::Label::new(shown).truncate());
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "navgen_exe" => {
+            let r = ui.add(egui::TextEdit::singleline(&mut s.navgen_exe).hint_text("обычное место").desired_width(ui.available_width()));
+            theme::mark(ui.ctx(), mark, r.rect);
+            r.on_hover_text(format!("Обычное место: {}", crate::opt::nav::DEFAULT_EXE));
+        }
+        _ => {}
+    }
+}
+
+/// A quiet line under a row, in its value column.
+fn under(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.add_space(NAME_W);
+        let w = ui.available_width();
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            ui.add(egui::Label::new(theme::faint(text)).wrap());
         });
-        add(ui);
     });
+    ui.add_space(prop::GAP + 2.0);
+}
+
+fn item_row(ui: &mut egui::Ui, item: &Item, s: &mut Settings, zoom: &mut f32) {
+    let on = !matches!(item.field, "vary_yaw" | "vary_scale") || s.place_vary;
+    let r = ui.add_enabled_ui(on, |ui| {
+        prop::row_w(ui, item.label, NAME_W, "", |ui| control(ui, item.field, s, zoom));
+        if !item.note.is_empty() {
+            ui.add_space(-prop::GAP);
+            under(ui, item.note);
+        }
+    });
+    theme::mark(ui.ctx(), format!("settings:row:{}", item.field), r.response.rect);
+}
+
+/// A section in the list on the left: its icon, its name, and while searching how many settings in it match.
+fn sec_entry(ui: &mut egui::Ui, set: &IconSet, icon: Icon, name: &str, on: bool, hits: Option<usize>) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let p = ui.painter();
+    if on {
+        p.rect_filled(r, 5, theme::ACCENT_BG);
+    } else if resp.hovered() {
+        p.rect_filled(r, 5, theme::SURFACE_HI);
+    }
+    let ir = Rect::from_center_size(egui::pos2(r.left() + 17.0, r.center().y), vec2(18.0, 18.0));
+    let faded = hits == Some(0);
+    let col = if on { ACCENT } else if faded { theme::TEXT_FAINT } else { TEXT_DIM };
+    if !icons::paint(p, ir, icon, col, set) {
+        p.circle_filled(ir.center(), 3.0, col);
+    }
+    let tc = if on { theme::TEXT } else if faded { theme::TEXT_FAINT } else { Color32::from_gray(200) };
+    p.text(egui::pos2(r.left() + 34.0, r.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.5), tc);
+    if let Some(n) = hits.filter(|n| *n > 0) {
+        p.text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), egui::FontId::proportional(12.0), theme::TEXT_FAINT);
+    }
+    resp
+}
+
+/// What a section's page has besides its rows.
+fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool) {
+    match sec {
+        "hints" => {
+            ui.add_space(6.0);
+            let again = egui::Id::new("settings_hints_again");
+            prop::buttons(ui, |ui| {
+                let b = ui.button("Открыть обучение");
+                theme::mark(ui.ctx(), "settings:lessons", b.rect);
+                if b.clicked() {
+                    *lessons = true;
+                }
+                let b = ui.button("Показать все подсказки снова").on_hover_text("Уроки снова предложатся, когда инструмент взят впервые, и заметка о тёмной карте покажется ещё раз");
+                theme::mark(ui.ctx(), "settings:hints_again", b.rect);
+                if b.clicked() {
+                    s.lessons_offered.clear();
+                    s.daylight_hint_seen = false;
+                    s.hints = true;
+                    if s.lesson_offers == Some(false) {
+                        s.lesson_offers = Some(true);
+                    }
+                    ui.data_mut(|d| d.insert_temp(again, true));
+                }
+            });
+            if ui.data(|d| d.get_temp::<bool>(again).unwrap_or(false)) {
+                let r = prop::note(ui, "Готово: подсказки и предложения уроков покажутся снова.");
+                theme::mark(ui.ctx(), "settings:hints_again_done", r.rect);
+            }
+        }
+        "keys" => {
+            let r = prop::note(ui, "Свою клавишу на действие пока не назначить — можно выбрать один из двух наборов.");
+            theme::mark(ui.ctx(), "settings:keys_note", r.rect);
+            ui.add_space(6.0);
+            let id = egui::Id::new("settings_keys_find");
+            let mut find: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            let r = ui.add(egui::TextEdit::singleline(&mut find).hint_text("Найти действие или клавишу").desired_width(ui.available_width()));
+            theme::mark(ui.ctx(), "settings:keys_find", r.rect);
+            ui.data_mut(|d| d.insert_temp(id, find.clone()));
+            ui.add_space(4.0);
+            let rows = super::extra::key_matches(s, &find);
+            if rows.is_empty() {
+                prop::note(ui, "Такого действия или клавиши нет.");
+            } else {
+                super::extra::key_grid(ui, "settings_keys", &rows);
+            }
+        }
+        "game" => {
+            ui.add_space(4.0);
+            prop::note(ui, "Игра, папки с моделями и сборщики карты у каждой карты свои — они в окне «Проект…» (Ctrl+K → «Проект»).");
+            ui.add_space(6.0);
+            let r = prop::note(ui, format!("Настройки хранятся в {}", crate::settings::file().display()));
+            theme::mark(ui.ctx(), "settings:file", r.rect);
+        }
+        _ => {}
+    }
 }
 
 /// Returns true when the user asked to close it.
@@ -42,214 +420,137 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
     let set = &u.icons;
     let mut lessons = false;
     let mut zoom = u.zoom_edit.unwrap_or(s.ui_scale);
+    let sec_id = egui::Id::new("settings_sec");
+    let find_id = egui::Id::new("settings_find");
+    let mut sec: &str = ctx.data(|d| d.get_temp::<usize>(sec_id)).and_then(|i| SECS.get(i)).map_or(SECS[0].0, |x| x.0);
+    let mut find: String = ctx.data(|d| d.get_temp(find_id)).unwrap_or_default();
+    let room = crate::ui::theme::work_rect().height().min(ctx.content_rect().height());
+    // title, search and the buttons below take about 150; a page never grows past what the longest needs
+    let page_h = (room - 160.0).clamp(240.0, 620.0);
     let win = egui::Window::new("Настройки").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-        let h = crate::ui::theme::work_rect().height().min(ctx.content_rect().height()) - 150.0;
-        ui.set_width(540.0);
-        let sa = egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            head(ui, set, Icon::SetDisplay, "Экран и кадры");
-            row(ui, "Скорость", |ui| {
-                let r = ui.add(egui::Label::new(theme::dim(crate::perf::line())).wrap());
-                theme::mark(ui.ctx(), "settings:speed", r.rect);
-            });
-            row(ui, "Качество картинки", |ui| {
-                let on = s.preset_on();
-                for (k, p) in PRESETS.iter().enumerate() {
-                    let tip = format!(
-                        "Дальность {:.0} ед., деревья и кусты {}, тени в «Как в игре (быстро)»: {}",
-                        p.1,
-                        if p.2 > 0.0 { format!("до {:.0} ед.", p.2) } else { "все".into() },
-                        crate::lit::QUALITY[p.3].0
-                    );
-                    // the fast light at Высоко shadows four point lights: 25–40 fps where Средне runs at 150+
-                    let (name, tip) = if k == 2 { ("Высоко (тяжело)", format!("{tip}. В «Как в игре (быстро)» около 25–40 к/с, на «Средне» — 150 и больше")) } else { (p.0, tip) };
-                    let r = ui.selectable_label(on == Some(k), name).on_hover_text(tip);
-                    theme::mark(ui.ctx(), format!("settings:preset{k}"), r.rect);
+        ui.set_width(LIST_W + 14.0 + PAGE_W);
+        let r = ui.add(egui::TextEdit::singleline(&mut find).hint_text("Найти настройку: слово из названия").desired_width(ui.available_width()));
+        theme::mark(ui.ctx(), "settings:search", r.rect);
+        ui.add_space(6.0);
+        let words = find_words(&find);
+        let searching = !words.is_empty();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(LIST_W);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (code, name, icon) in SECS {
+                    let hits = searching.then(|| ITEMS.iter().filter(|i| i.sec == code && found(i, &words)).count());
+                    let r = sec_entry(ui, set, icon, name, !searching && sec == code, hits);
+                    theme::mark(ui.ctx(), format!("settings:section:{code}"), r.rect);
                     if r.clicked() {
-                        s.preset = k as u8 + 1;
-                        s.draw_distance = p.1;
-                        s.foliage_distance = p.2;
+                        sec = code;
+                        find.clear();
                     }
                 }
             });
-            row(ui, "Кадров в секунду", |ui| {
-                for f in FPS_CHOICES {
-                    let t = if f == 0 { "без предела".to_string() } else { f.to_string() };
-                    if ui.selectable_label(s.fps_limit == f, t).clicked() {
-                        s.fps_limit = f;
+            ui.add_space(14.0);
+            ui.allocate_ui_with_layout(vec2(PAGE_W, page_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_size(vec2(PAGE_W, page_h));
+                ui.set_max_width(PAGE_W);
+                prop::scroll(ui, "settings_page", "settings:page", |ui| {
+                    theme::mark(ui.ctx(), "settings:scroll", ui.clip_rect());
+                    ui.set_width(ui.available_width() - 6.0);
+                    if searching {
+                        let mut any = false;
+                        for (code, name, icon) in SECS {
+                            let list: Vec<&Item> = ITEMS.iter().filter(|i| i.sec == code && found(i, &words)).collect();
+                            if list.is_empty() {
+                                continue;
+                            }
+                            any = true;
+                            let r = sec_entry(ui, set, icon, name, false, None).on_hover_text("Открыть раздел");
+                            theme::mark(ui.ctx(), format!("settings:hit_section:{code}"), r.rect);
+                            if r.clicked() {
+                                sec = code;
+                                find.clear();
+                            }
+                            for item in list {
+                                item_row(ui, item, s, &mut zoom);
+                            }
+                            ui.add_space(6.0);
+                        }
+                        let keys = super::extra::key_matches(s, &find);
+                        if !keys.is_empty() {
+                            any = true;
+                            let r = sec_entry(ui, set, Icon::SetKeys, "Клавиши", false, None).on_hover_text("Открыть раздел");
+                            if r.clicked() {
+                                sec = "keys";
+                                ui.data_mut(|d| d.insert_temp(egui::Id::new("settings_keys_find"), find.clone()));
+                                find.clear();
+                            }
+                            super::extra::key_grid(ui, "settings_found_keys", &keys);
+                        }
+                        if !any {
+                            let r = prop::note(ui, "Ничего не нашлось. Попробуйте другое слово: «тени», «мышь», «урок».");
+                            theme::mark(ui.ctx(), "settings:nothing", r.rect);
+                        }
+                    } else {
+                        if sec == "picture" {
+                            prop::row_w(ui, "Скорость сейчас", NAME_W, "", |ui| {
+                                let r = ui.add(egui::Label::new(theme::dim(crate::perf::line())).wrap());
+                                theme::mark(ui.ctx(), "settings:speed", r.rect);
+                            });
+                        }
+                        for item in ITEMS.iter().filter(|i| i.sec == sec) {
+                            item_row(ui, item, s, &mut zoom);
+                        }
+                        page_extra(ui, sec, s, &mut lessons);
                     }
-                }
-            });
-            row(ui, "Вертикальная синхронизация", |ui| {
-                ui.checkbox(&mut s.vsync, "").on_hover_text("Без разрывов картинки; кадров не больше частоты монитора");
-            });
-            row(ui, "Когда окно в фоне", |ui| {
-                for (f, t) in [(0u32, "как обычно"), (15, "15 к/с"), (30, "30 к/с")] {
-                    if ui.selectable_label(s.background_fps == f, t).on_hover_text("За другими окнами и свёрнутый редактор не грузит видеокарту").clicked() {
-                        s.background_fps = f;
-                    }
-                }
-            });
-            row(ui, "Не убавлять тени сам", |ui| {
-                let mut keep = !s.shadow_auto_cut;
-                let r = ui.checkbox(&mut keep, "").on_hover_text(
-                    "В «Как в игре (быстро)» на тяжёлой карте редактор сам выключает тени части ламп, пока кадр не станет быстрее, и пишет об этом в строке состояния. Включите, чтобы тени ламп оставались все",
-                );
-                theme::mark(ui.ctx(), "settings:shadow_keep", r.rect);
-                s.shadow_auto_cut = !keep;
-            });
-            row(ui, "Дальность прорисовки", |ui| {
-                ui.add(egui::Slider::new(&mut s.draw_distance, 4000.0..=120000.0).logarithmic(true).suffix(" ед.").max_decimals(0));
-            });
-            row(ui, "Деревья и кусты до", |ui| {
-                ui.add(egui::Slider::new(&mut s.foliage_distance, 0.0..=16000.0).step_by(250.0).suffix(" ед.")).on_hover_text("0 — рисовать все");
-            });
-
-            head(ui, set, Icon::SetCamera, "Камера и мышь");
-            row(ui, "Чувствительность мыши", |ui| {
-                ui.add(egui::Slider::new(&mut s.mouse_sens, 0.1..=5.0).logarithmic(true).max_decimals(2));
-            });
-            row(ui, "Инвертировать по вертикали", |ui| {
-                ui.checkbox(&mut s.invert_y, "");
-            });
-            row(ui, "Скорость полёта", |ui| {
-                ui.add(egui::Slider::new(&mut s.fly_speed, 25.0..=20000.0).logarithmic(true).suffix(" ед./с").max_decimals(0)).on_hover_text("С чего начинать; колесо меняет её на ходу");
-            });
-            row(ui, "Разгон", |ui| {
-                ui.add(egui::Slider::new(&mut s.fly_accel, 0.0..=1.0).suffix(" с").max_decimals(2)).on_hover_text("0 — сразу на полной скорости");
-            });
-            row(ui, "Поле зрения", |ui| {
-                ui.add(egui::Slider::new(&mut s.fov, 40.0..=100.0).suffix("°").max_decimals(0));
-            });
-
-            head(ui, set, Icon::SetInterface, "Интерфейс и значки");
-            row(ui, "Размер интерфейса", |ui| {
-                let r = ui.add(egui::Slider::new(&mut zoom, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    s.ui_scale = zoom;
-                }
-            });
-            if (zoom - 1.0).abs() > 1e-3 {
-                let r = ui.label(egui::RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0));
-                theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
-            }
-            row(ui, "Значки сущностей", |ui| {
-                ui.checkbox(&mut s.markers, "показывать");
-            });
-            row(ui, "Размер значков", |ui| {
-                ui.add(egui::Slider::new(&mut s.marker_size, 0.5..=2.5).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
-            });
-            row(ui, "Значки видны до", |ui| {
-                ui.add(egui::Slider::new(&mut s.marker_range, 500.0..=20000.0).logarithmic(true).suffix(" ед.").max_decimals(0));
-            });
-            row(ui, "Легенда значков", |ui| {
-                if ui.checkbox(&mut s.legend, "на экране").changed() && s.legend {
-                    // turned on from here, it would open behind this window
-                    ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Middle, egui::Id::new("legend")));
-                }
-            });
-
-            head(ui, set, Icon::SetAutosave, "Автокопия");
-            row(ui, "Писать каждые", |ui| {
-                ui.add(egui::Slider::new(&mut s.autosave_min, 1..=30).suffix(" мин"));
-            });
-
-            head(ui, set, Icon::Natural, "Работа");
-            row(ui, "Кнопки над выбранным", |ui| {
-                ui.checkbox(&mut s.float_bar, "").on_hover_text("Двигать, вращать, на землю, копия, заменить, где ещё, удалить");
-            });
-            row(ui, "Подсказки внизу", |ui| {
-                ui.checkbox(&mut s.hints, "").on_hover_text("Строка состояния подсказывает, что можно сделать сейчас");
-            });
-            row(ui, "Показывать клавиши на кнопках", |ui| {
-                let r = ui.checkbox(&mut s.key_caps, "").on_hover_text("Маленькая надпись на кнопке — клавиша, которая делает то же самое. Видна, только когда клавиша работает сейчас");
-                theme::mark(ui.ctx(), "settings:key_caps", r.rect);
-            });
-            row(ui, "Стрелки перемещения", |ui| {
-                ui.add(egui::Slider::new(&mut s.handle_size, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)))
-                    .on_hover_text("Размер стрелок, квадратов и кольца у выбранного — и того, насколько близко к ним можно попасть мышью");
-            });
-            row(ui, "Постройка с вещами", |ui| {
-                ui.checkbox(&mut s.take_along, "").on_hover_text("Сдвинутая или скопированная постройка берёт с собой вещи внутри и на ней: бочки, лампы, мебель");
-            });
-            row(ui, "Разброс при расстановке", |ui| {
-                ui.checkbox(&mut s.place_vary, "").on_hover_text("Каждая следующая вещь «Поставить» и Alt+щелчок — с небольшим случайным поворотом и размером");
-            });
-            if s.place_vary {
-                row(ui, "    поворот до", |ui| {
-                    ui.add(egui::Slider::new(&mut s.vary_yaw, 0.0..=180.0).suffix("°").max_decimals(0));
                 });
-                row(ui, "    размер ±", |ui| {
-                    ui.add(egui::Slider::new(&mut s.vary_scale, 0.0..=0.3).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
-                });
-            }
-            row(ui, "Класть на поверхность", |ui| {
-                ui.checkbox(&mut s.surface_snap, "").on_hover_text("Сдвинутая стрелками вещь сама опускается или поднимается на то, что под ней");
             });
-            row(ui, "Значки проблем", |ui| {
-                ui.checkbox(&mut s.problem_marks, "").on_hover_text("Висит, утонула, двойник, запрещённая, за краем карты — значок над вещью");
-            });
-            row(ui, "Постройка везёт вещи", |ui| {
-                ui.checkbox(&mut s.take_along, "").on_hover_text("Сдвинутая или скопированная постройка берёт с собой вещи внутри и на ней");
-            });
-            row(ui, "Предлагать уроки", |ui| {
-                let mut on = s.lesson_offers.unwrap_or(true);
-                let r = ui.checkbox(&mut on, "").on_hover_text("Когда инструмент взят впервые, предложить короткий урок о нём");
-                crate::ui::theme::mark(ui.ctx(), "set:lesson_offers", r.rect);
-                if r.changed() {
-                    s.lesson_offers = Some(on);
-                }
-            });
-            if ui.small_button("Открыть обучение").clicked() {
-                lessons = true;
-            }
-
-            head(ui, set, Icon::SetKeys, "Клавиши");
-            row(ui, "Набор клавиш", |ui| {
-                if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {
-                    s.hotkeys = "default".into();
-                }
-                if ui.selectable_label(s.hotkeys == "hammer", "Как в Hammer").clicked() {
-                    s.hotkeys = "hammer".into();
-                }
-            });
-            keys_grid(ui, s);
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(theme::faint(crate::settings::file().display().to_string())).wrap());
         });
-        theme::mark(ui.ctx(), "settings:scroll", sa.inner_rect);
-        // outside the scroll, so it is found without scrolling past the key list
+        ui.add_space(4.0);
         ui.separator();
         let ask = egui::Id::new("settings_reset_ask");
         let asking = ui.data(|d| d.get_temp::<bool>(ask).unwrap_or(false));
         ui.horizontal(|ui| {
-            if !asking {
-                let b = ui.button("Сбросить настройки").on_hover_text("Вернуть настройки как при первом запуске. Знакомство и отметки «не проблема» останутся");
-                theme::mark(ui.ctx(), "settings:reset", b.rect);
-                if b.clicked() {
-                    ui.data_mut(|d| d.insert_temp(ask, true));
-                }
-            } else {
-                ui.label("Сбросить все настройки?");
-                let b = ui.add(egui::Button::new(egui::RichText::new("Сбросить").color(theme::ACCENT)));
-                theme::mark(ui.ctx(), "settings:reset_yes", b.rect);
-                if b.clicked() {
-                    let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone());
-                    *s = Settings::default();
-                    (s.tour_done, s.problems_ignored_kinds, s.problems_ignored) = keep;
-                    zoom = 1.0;
-                    crate::wlog!("настройки сброшены");
-                    ui.data_mut(|d| d.insert_temp(ask, false));
-                }
-                if ui.button("Отмена").clicked() {
-                    ui.data_mut(|d| d.insert_temp(ask, false));
-                }
+            let name = SECS.iter().find(|x| x.0 == sec).map_or("", |x| x.1);
+            let b = ui.add_enabled(!searching, egui::Button::new("Сбросить раздел")).on_hover_text(format!("Вернуть настройки раздела «{name}» как при первом запуске"));
+            theme::mark(ui.ctx(), "settings:reset", b.rect);
+            if b.clicked() {
+                reset_section(s, sec);
+                zoom = s.ui_scale;
+                crate::wlog!("раздел настроек «{name}» сброшен");
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !asking {
+                    let b = ui.button("Сбросить всё").on_hover_text("Вернуть все настройки как при первом запуске. Знакомство и отметки «не проблема» останутся");
+                    theme::mark(ui.ctx(), "settings:reset_all", b.rect);
+                    if b.clicked() {
+                        ui.data_mut(|d| d.insert_temp(ask, true));
+                    }
+                } else {
+                    if ui.button("Отмена").clicked() {
+                        ui.data_mut(|d| d.insert_temp(ask, false));
+                    }
+                    let b = ui.add(egui::Button::new(RichText::new("Сбросить").color(theme::ACCENT)));
+                    theme::mark(ui.ctx(), "settings:reset_yes", b.rect);
+                    if b.clicked() {
+                        let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone());
+                        *s = Settings::default();
+                        (s.tour_done, s.problems_ignored_kinds, s.problems_ignored) = keep;
+                        zoom = 1.0;
+                        crate::wlog!("настройки сброшены");
+                        ui.data_mut(|d| d.insert_temp(ask, false));
+                    }
+                    ui.label("Сбросить все настройки?");
+                }
+            });
         });
     });
     if let Some(w) = &win {
         crate::ui::theme::mark(ctx, "win:settings", w.response.rect);
     }
+    let si = SECS.iter().position(|x| x.0 == sec).unwrap_or(0);
+    ctx.data_mut(|d| {
+        d.insert_temp(sec_id, si);
+        d.insert_temp(find_id, find);
+    });
     if lessons {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }

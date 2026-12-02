@@ -84,6 +84,7 @@ icon_table! {
     Legend "view_legend" 18 "Легенда значков";
     Settings "view_settings" 18 "Настройки";
     Help "view_help" 18 "Справка";
+    Lessons "view_lessons" 16 "Обучение: уроки по шагам на учебных картах";
     SrcCatalog "src_catalog" 18 "Источник: каталог моделей";
     SrcMap "src_map" 18 "Источник: что стоит на карте";
     TilesLarge "view_tiles_large" 14 "Плитка крупная";
@@ -159,6 +160,10 @@ icon_table! {
     SetInterface "set_interface" 18 "Настройки: интерфейс и значки";
     SetAutosave "set_autosave" 18 "Настройки: автокопия";
     SetKeys "set_keys" 18 "Настройки: клавиши";
+    SetHints "set_hints" 18 "Настройки: подсказки и обучение";
+    SetWork "set_work" 18 "Настройки: работа с вещами";
+    SetMarks "set_marks" 18 "Настройки: значки и сетка на карте";
+    SetGame "set_game" 18 "Настройки: игра и папки";
     // commands added with the palette, menus and the problems list
     Isolate "act_isolate" 18 "Только выбранное, остальное спрятать";
     Natural "act_natural" 18 "Сделать естественно: поворот, размер, по земле";

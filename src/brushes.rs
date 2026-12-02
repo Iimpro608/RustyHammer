@@ -297,6 +297,8 @@ impl BrushSel {
 #[derive(Resource, Default, Clone)]
 pub struct BrushView {
     pub count: usize,
+    /// Roads and rivers drawn by points taken whole into a selection with other things: name and pieces.
+    pub whole: Vec<(&'static str, usize)>,
     pub structure: bool,
     pub reach: Option<usize>,
     pub carried: usize,
@@ -1634,6 +1636,9 @@ fn refresh_view(world: &mut World) {
             w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
         }
         v.road = s.ids.iter().next().filter(|_| alone && v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
+        if !alone {
+            v.whole = crate::shape::wholes(world.resource::<Editor>(), &s.ids).into_iter().map(|(label, own)| (label, own.len())).collect();
+        }
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
@@ -2230,6 +2235,12 @@ pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u
         s.cutter = None;
     }
     s.ids.extend(ids);
+    // a piece of a road or river brings the rest of it: Delete or a move then acts on what is highlighted
+    let picked = s.ids.clone();
+    drop(s);
+    let more: Vec<u64> = crate::shape::wholes(world.resource::<Editor>(), &picked).into_iter().flat_map(|(_, own)| own).collect();
+    let mut s = world.resource_mut::<BrushSel>();
+    s.ids.extend(more);
     s.seed = seed;
     s.reach = reach;
     s.split_next = false;
@@ -3294,8 +3305,11 @@ pub fn info(world: &mut World) -> ActionResult {
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
     let ids: Vec<u64> = s.ids.iter().copied().collect();
+    let rest = v.count.saturating_sub(v.whole.iter().map(|w| w.1).sum::<usize>());
     Ok(json!({
         "selected": v.count,
+        "whole": v.whole.iter().map(|(n, k)| json!({"what": n, "pieces": k})).collect::<Vec<_>>(),
+        "whole_title": (!v.whole.is_empty()).then(|| whole_title(&v.whole, rest)),
         "ids": if ids.len() <= 64 { json!(ids) } else { json!(ids[..64]) },
         "structure": v.structure,
         "reach": v.reach.map(|r| if REACH[r].is_finite() { json!(REACH[r]) } else { json!("all") }),
@@ -3517,6 +3531,16 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
 
 /// The card of a brush selection. In the simple mode it speaks of blocks and of what they are, not of
 /// brushes and entity classes.
+/// «Дорога целиком + 1 блок»: the roads and rivers a selection holds whole, and how many other blocks.
+pub fn whole_title(whole: &[(&str, usize)], rest: usize) -> String {
+    let names: Vec<String> = whole.iter().map(|(n, _)| format!("{n} целиком")).collect();
+    let mut t = names.join(", ");
+    if rest > 0 {
+        t.push_str(&format!(" + {}", crate::names::count(rest, "блок", "блока", "блоков")));
+    }
+    t
+}
+
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
     if crate::water::card(ui, set, actions, v.water.as_ref()) {
         return serde_json::Value::Null;
@@ -3534,7 +3558,9 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         }
         ui.vertical(|ui| {
             let (one, many, w) = if simple { ("Блок", "Блоки", ["блок", "блока", "блоков"]) } else { ("Блок", "Блоки", ["блок", "блока", "блоков"]) };
+            let rest = v.count.saturating_sub(v.whole.iter().map(|w| w.1).sum::<usize>());
             let title = match (&v.name, v.structure, v.count) {
+                _ if !v.whole.is_empty() => whole_title(&v.whole, rest),
                 (Some(n), _, _) => n.clone(),
                 (None, true, _) => "Постройка".into(),
                 (None, false, 1) => one.into(),

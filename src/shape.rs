@@ -1506,6 +1506,21 @@ pub fn owners(ed: &Editor, ids: &BTreeSet<u64>) -> Vec<(u64, Vec<u64>)> {
         .collect()
 }
 
+/// The roads and rivers drawn by points that own any of `ids`: name, and every piece of each still in the map. A
+/// selection that catches one piece takes the whole thing, so what is highlighted is what a key acts on.
+pub fn wholes(ed: &Editor, ids: &BTreeSet<u64>) -> Vec<(&'static str, Vec<u64>)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    ed.doc
+        .points()
+        .filter_map(|(_, e)| {
+            let (s, own, ..) = parse(e)?;
+            (matches!(s.what, What::Road | What::Water) && own.iter().any(|i| ids.contains(i))).then(|| (s.what.label(s.closed), own.into_iter().filter(|i| ed.doc.solid(*i).is_some()).collect()))
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // requests
 
@@ -1666,7 +1681,8 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
             let mut d = world.resource_mut::<ShapeDraw>();
             d.sel = None;
             d.sel_key = None;
-            d.originals.remove(&rec);
+            // the ground it found stays known: an undo brings the record back, and its next rebuild puts that
+            // ground back first
             Ok(json!({"deleted": ids.len()}))
         }
         "probe" => {
@@ -2173,9 +2189,10 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
     let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(65_536) as usize;
     if r.pieces * HEAVY_SHARE >= limit {
         let l = ui.label(egui::RichText::new(format!(
-            "Дорога длинная и по неровной земле — она занимает {} из {} блоков карты. Ровнее земля и плавнее изгибы — меньше блоков.",
+            "Эта дорога занимает {} из {} блоков карты ({} %). Меньше поворотов и точек — меньше блоков.",
             r.pieces,
-            crate::limits::fmt_n(limit as f64)
+            crate::limits::fmt_n(limit as f64),
+            format!("{:.1}", r.pieces as f64 * 100.0 / limit as f64).replace('.', ",")
         )).color(theme::WARN));
         theme::mark(ui.ctx(), "road:heavy", l.rect);
     }

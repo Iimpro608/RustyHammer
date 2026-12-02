@@ -4,7 +4,8 @@
      (left and right edge within 4 units, 2 % of the width), the road climbs the hill (it is not cut through it), the materials
      are the asphalt and the kerb;
   2. a click on the road takes all of it; its card switches the edge to «обочина»: one undo step, the shoulder's
-     gravel appears;
+     gravel appears; a point dragged away and back leaves the ground under and beside the road as it was, and
+     «Удалить дорогу» with Ctrl+Z / Ctrl+Y leaves it as it was too;
   3. on a block platform a two-point road lies 3 units over the block top; a straight road on the flat costs
      a few pieces per 100 m, the hill road some tens (each under its budget);
   4. saved, reopened: the road shows its five points again, no bar of block tools over them; a point dragged
@@ -341,6 +342,73 @@ try:
     check(per_100m(rep) <= HILL_BUDGET, f'shoulder: {per_100m(rep):.0f} pieces per 100 m over the hill (at most {HILL_BUDGET})')
     lies(e, R, 'road with shoulders', kerb_edge=48)
     low('road_shoulder', (-400, 330), yaw=95, back=320, h=50)
+
+    # 2b: a point dragged away and back to its place leaves the ground under and beside the road as it was; the
+    # road deleted from its card leaves the ground alone, and so do undo and redo of that
+    def ground_grid():
+        pts = []
+        for i in range(6, len(c) - 6, 6):
+            nx, ny = across(c, i)
+            for off in (0, 60, -60, 130, -130, 250, -250, 400, -400):
+                pts.append([c[i][0] + nx * off, c[i][1] + ny * off])
+        return e.call(cmd='heightmap', op='sample', at=pts)['z']
+
+    def same_ground(a, b):
+        d = [abs(x - y) for x, y in zip(a, b) if x is not None and y is not None]
+        return len(d) == len(a) and max(d) < 0.01, round(max(d), 3) if d else None
+
+    def key_to(n, key):
+        # the hand back over the map: a tooltip under the cursor holds the map's keys
+        e.inp({'move': [cx, cy]}, {'sleep': 200}, {'key_down': 'Control'}, {'key': key}, {'key_up': 'Control'}, frames=6)
+        t0 = time.time()
+        while time.time() - t0 < 20 and steps(e) != n:
+            time.sleep(0.2)
+        e.settle(6)
+        return steps(e)
+
+    s = top((0, 0))
+    G0 = ground_grid()
+    i = info(e)
+    whole0 = len(i['sel']['ids'])
+    k = 1
+    home = i['sel']['pts'][k]
+
+    def away_and_back(name):
+        for n, to in enumerate(((home[0], home[1] + 320), (home[0], home[1]))):
+            q = (info(e).get('pts_px') or [None] * 5)[k] or s(home)
+            n0 = steps(e)
+            e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s(to), 'ms': 600}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+            check(wait_steps(e, n0) == 1, f'{name}point {"away" if n == 0 else "back"}: one undo step')
+            e.settle(6)
+    away_and_back('')
+    i = info(e)
+    back = i['sel'] and i['sel']['pts'][k]
+    ok, worst = same_ground(G0, ground_grid())
+    check(bool(back) and back[:2] == home[:2], f'the point is back on its place ({back and back[:2]}, was {home[:2]})')
+    check(ok and i['sel'] is not None and len(i['sel']['ids']) == whole0, f'away and back: the ground under and beside the road is as it was (worst {worst} units over {len(G0)} spots), {i["sel"] and len(i["sel"]["ids"])} of {whole0} pieces')
+    blocks = lambda: e.call(cmd='brush', op='info').get('brushes')
+    B0 = blocks()
+    n0 = steps(e)
+    e.click('road:delete', frames=8)
+    check(wait_steps(e, n0) == 1, '«Удалить дорогу»: one undo step')
+    e.settle(6)
+    ok, worst = same_ground(G0, ground_grid())
+    check(blocks() == B0 - whole0 and ok, f'«Удалить дорогу»: the road is gone ({B0 - blocks()} of {whole0} pieces), the ground stays as it was (worst {worst})')
+    key_to(n0, 'z')
+    ok, worst = same_ground(G0, ground_grid())
+    check(steps(e) == n0 and blocks() == B0 and ok, f'Ctrl+Z: the road is back ({blocks()} of {B0} blocks), the ground as it was (worst {worst})')
+    key_to(n0 + 1, 'y')
+    ok, worst = same_ground(G0, ground_grid())
+    check(steps(e) == n0 + 1 and blocks() == B0 - whole0 and ok, f'Ctrl+Y: the road is gone again, the ground as it was (worst {worst})')
+    key_to(n0, 'z')
+    # the road brought back by undo: away and back once more, the ground still as it first was
+    e.inp({'move': s(c[len(c) // 3])}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(6)
+    check(info(e)['sel'] is not None, 'the road brought back is selected by a click')
+    if info(e)['sel'] is not None:
+        away_and_back('after undo: ')
+        ok, worst = same_ground(G0, ground_grid())
+        check(ok, f'after undo, away and back: the ground as it first was (worst {worst})')
     e.call(cmd='select', clear=True)
 
     # 3: on a block platform
@@ -401,7 +469,12 @@ try:
 
     s = top((0, 0))
     p = c[len(c) // 3]
-    BLK = (1050, -1200)
+    # a lone block on the grass, nothing standing on it
+    BLK = (-1200, 800)
+    gb = e.call(cmd='heightmap', op='sample', at=[list(BLK)])['z'][0]
+    e.call(cmd='brush', op='box', lo=[BLK[0] - 48, BLK[1] - 48, round(gb) - 16], hi=[BLK[0] + 48, BLK[1] + 48, round(gb) + 64], material='CONCRETE/CONCRETEFLOOR001A', detail=False)
+    e.call(cmd='select', clear=True)
+    e.settle(6)
     i, n_sel, u = pick(p)
     whole = len((i['sel'] or {}).get('ids') or [])
     check(whole > 20 and n_sel == whole, f'a click takes the road ({n_sel} of {whole})')
@@ -415,8 +488,13 @@ try:
     check(i['sel'] is not None and len(i['sel']['pts']) == 5 and n_sel == whole and not any(k.startswith('bar:') for k in u), f'the road clicked again: alone, it edits by its points ({n_sel}, bars {sorted(k for k in u if k.startswith("bar:"))})')
     e.call(cmd='select', clear=True)
     e.settle(4)
+    # Shift and a click on one piece, then on the block: the whole road is highlighted and the card says so
     i, n_sel, u = pick(p, shift=True)
-    check(n_sel == 1, f'Shift and a click: one piece of the road ({n_sel})')
+    check(n_sel == whole, f'Shift and a click on one piece: the whole road is selected ({n_sel} of {whole})')
+    i, n_sel, u = pick(BLK, shift=True)
+    bi = e.call(cmd='brush', op='info')
+    check(n_sel == whole + 1 and bi.get('whole_title') == 'Дорога целиком + 1 блок', f'then Shift and a click on the block: every piece and the block selected ({n_sel} of {whole} + 1), the card says «{bi.get("whole_title")}»')
+    e.shot('road_mixed_whole')
     total = lambda: e.call(cmd='brush', op='info').get('brushes')
     T = total()
     n0 = steps(e)
@@ -427,19 +505,37 @@ try:
     u = e.ui().get('rects') or {}
     if any('ask' in k for k in u):
         print('   asked:', sorted(k for k in u if 'ask' in k), e.shot('road_delete_ask'))
-    check(steps(e) == n0 + 1, f'one piece deleted: one undo step ({steps(e) - n0})')
+    check(steps(e) == n0 + 1, f'Delete: one undo step ({steps(e) - n0})')
+    e.settle(4)
+    check(total() == T - whole - 1, f'Delete: exactly what was highlighted went ({T - total()} of {whole} + 1 blocks)')
     i, n_sel, u = pick(p)
-    check(i['sel'] is None and total() == T - whole, f'one piece deleted: the whole road went with it ({T - total()} of {whole} pieces gone, a click there takes no road)')
+    check(i['sel'] is None, 'Delete: a click where the road was takes no road')
     e.shot('road_piece_deleted')
     check(undo_to(n0, 'z') == n0, 'undo: one step back')
     i, n_sel, u = pick(p)
-    check(i['sel'] is not None and len(i['sel']['pts']) == 5 and n_sel == whole and total() == T, f'undo: the whole road is back with its points ({n_sel} of {whole}, {total()} of {T} blocks)')
+    check(i['sel'] is not None and len(i['sel']['pts']) == 5 and n_sel == whole and total() == T, f'undo: the whole road is back with its points and the block ({n_sel} of {whole}, {total()} of {T} blocks)')
+    i, n_sel, u = pick(BLK)
+    check(n_sel == 1, f'undo: the block is back ({n_sel})')
     e.call(cmd='select', clear=True)
     e.settle(4)
     check(undo_to(n0 + 1, 'y') == n0 + 1, 'redo: one step forward')
     i, n_sel, u = pick(p)
-    check(i['sel'] is None and total() == T - whole, f'redo: the road is gone again ({T - total()} pieces gone)')
+    check(i['sel'] is None and total() == T - whole - 1, f'redo: the road and the block are gone again ({T - total()} blocks gone)')
     check(undo_to(n0, 'z') == n0, 'undo again: the road back for the rest')
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+    # a frame over a stretch of the road takes all of it
+    if e.rect('tool:Двигать'):
+        e.click('tool:Двигать', frames=4)
+    fa, fb = s((-1300, 650)), s((-500, -50))
+    e.inp({'move': fa}, {'sleep': 120}, {'press': 'left'}, {'drag': {'to': fb, 'ms': 500}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(8)
+    bi = e.call(cmd='brush', op='info')
+    i = info(e)
+    if bi.get('selected') != whole:
+        print('   frame', bi.get('selected'), sorted(k for k in (e.ui().get('rects') or {}) if k.startswith('tool:')), e.shot('road_frame'))
+    check(bi.get('selected') == whole and i['sel'] is not None, f'a frame over part of the road: the whole road is selected ({bi.get("selected")} of {whole})')
+    e.shot('road_framed')
     e.call(cmd='select', clear=True)
     e.settle(4)
 

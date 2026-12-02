@@ -83,6 +83,7 @@ mod sound;
 mod stock;
 mod tagger;
 mod terrain;
+mod textblock;
 mod things;
 mod outputs;
 mod mech;

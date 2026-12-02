@@ -764,12 +764,12 @@ pub fn recipe_of(kv: &[(String, String)]) -> Option<Round> {
 
 /// Whether a brush entity is an outline or a round block still made from its recipe.
 pub fn shaped(kv: &[(String, String)]) -> bool {
-    crate::polyblock::recipe_of(kv).is_some() || recipe_of(kv).is_some()
+    crate::polyblock::recipe_of(kv).is_some() || recipe_of(kv).is_some() || kv.iter().any(|(k, v)| k == crate::textblock::KEY && v != crate::textblock::PLAIN)
 }
 
 /// The entity's block is cut or reshaped: it keeps its pieces but no longer its recipe.
 pub fn make_plain(h: &mut crate::doc::Head) {
-    for key in [crate::polyblock::KEY, KEY, crate::figure::KEY] {
+    for key in [crate::polyblock::KEY, KEY, crate::figure::KEY, crate::textblock::KEY] {
         if h.get(key).is_some() {
             h.set(key, crate::polyblock::PLAIN.to_string());
         }

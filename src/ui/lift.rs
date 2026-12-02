@@ -220,7 +220,11 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         return;
     }
     let mut lines: Vec<(String, egui::Color32, f32)> = Vec::new();
-    if u.lift.holding() {
+    let wall = which == Which::Block && u.block_shape == "outline" && u.outline.plane.is_some();
+    if u.lift.holding() && wall {
+        lines.push((format!("Толщина блока {}", words(u.block_height)), theme::TEXT, 14.0));
+        lines.push(("мышь вверх — толще, вниз — тоньше · сторона у стены стоит на месте · Ctrl — без шага · отпустите Alt — толщина останется".into(), theme::OVER_VIEW_DIM, 12.0));
+    } else if u.lift.holding() {
         lines.push((format!("Высота блока {}", words(u.block_height)), theme::TEXT, 14.0));
         lines.push(("мышь вверх — выше, вниз — ниже · основание стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
     } else if hints {

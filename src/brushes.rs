@@ -365,6 +365,8 @@ pub struct OutlineView {
     pub pts: Vec<crate::build::geom::V2>,
     pub z0: f64,
     pub z1: f64,
+    /// The plane of an outline drawn on a wall or carried off the level; None on the ground.
+    pub frame: Option<crate::polyblock::Frame>,
     pub editable: bool,
 }
 
@@ -383,7 +385,7 @@ pub fn outline_view(ed: &Editor, ids: &BTreeSet<u64>) -> Option<OutlineView> {
     let Some(r) = crate::polyblock::parse(&raw) else { return Some(OutlineView::default()) };
     let texts: Vec<&str> = all.iter().filter_map(|s| ed.doc.solid(*s)).collect();
     let editable = crate::polyblock::fits(&r, &texts);
-    Some(OutlineView { pts: r.pts, z0: r.z0, z1: r.z1, editable })
+    Some(OutlineView { pts: r.pts, z0: r.z0, z1: r.z1, frame: r.frame, editable })
 }
 
 /// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
@@ -1736,7 +1738,8 @@ fn refresh_view(world: &mut World) {
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
         v.hi = hi;
-        v.height = b.height(&s.ids);
+        // a block put on a wall holds on to it: how far it is off the ground says nothing wrong
+        v.height = b.height(&s.ids).filter(|_| !v.outline.as_ref().is_some_and(|o| o.frame.is_some()));
         v.water = crate::water::view(b, &s.ids);
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
@@ -2725,22 +2728,39 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         }
         "outline" => {
             let pts = r.from.filter(|p| p.len() >= 3).ok_or("outline: give from (three corners or more)")?;
-            let height = r.dist.ok_or("outline: give dist (the height)")?;
-            // on uneven ground the block stands from the lowest corner, so that no corner floats
-            let z = pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            let height = r.dist.ok_or("outline: give dist (the height, or the thickness off a wall)")?;
             let mat = r.material.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| BOX_MATERIAL.to_string());
             if !ensure_material(world, &mat) {
                 return Err(format!("outline: no material {mat}"));
             }
-            let flat: Vec<crate::build::geom::V2> = pts.iter().map(|p| [p[0], p[1]]).collect();
+            // normal: the corners lie on a face facing that way (a wall, a slope), the block grows out of it
+            let frame = r.normal.filter(|n| {
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                l > 1e-6 && n[2] / l < 0.999
+            }).map(|n| {
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let n = [n[0] / l, n[1] / l, n[2] / l];
+                crate::polyblock::Frame::on_face(n, n[0] * pts[0][0] + n[1] * pts[0][1] + n[2] * pts[0][2])
+            });
+            let recipe = match frame {
+                Some(f) => {
+                    let flat: Vec<crate::build::geom::V2> = pts.iter().map(|p| { let l = f.local(*p); [l[0], l[1]] }).collect();
+                    crate::polyblock::Recipe { pts: crate::polyblock::clean(&flat).map_err(String::from)?, z0: 0.0, z1: height, frame: Some(f) }
+                }
+                None => {
+                    // on uneven ground the block stands from the lowest corner, so that no corner floats
+                    let z = pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+                    let flat: Vec<crate::build::geom::V2> = pts.iter().map(|p| [p[0], p[1]]).collect();
+                    crate::polyblock::Recipe { pts: crate::polyblock::clean(&flat).map_err(String::from)?, z0: z, z1: z + height, frame: None }
+                }
+            };
             let (texts, eid) = {
                 let mut ed = world.resource_mut::<Editor>();
-                let t = crate::polyblock::solids(&flat, z, height, &mat, || ed.doc.alloc_id())?;
+                let t = recipe.solids(&mat, || ed.doc.alloc_id())?;
                 (t, ed.doc.alloc_id())
             };
             let mut ids = Vec::new();
             let mut solids = Vec::new();
-            let recipe = crate::polyblock::Recipe { pts: crate::polyblock::clean(&flat).map_err(String::from)?, z0: z, z1: z + height };
             for t in texts {
                 let sid = brushedit::key_id(&t).ok_or("outline: no id")?;
                 ids.push(sid);
@@ -2776,14 +2796,14 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let height = r.dist.map(f64::round).unwrap_or(rec.z1 - rec.z0);
             let pts = crate::polyblock::clean(&pts).map_err(String::from)?;
-            let recipe = crate::polyblock::Recipe { pts, z0: rec.z0, z1: rec.z0 + height };
+            let recipe = crate::polyblock::Recipe { pts, z0: rec.z0, z1: rec.z0 + height, frame: rec.frame };
             if recipe == rec {
                 return info(world);
             }
             let mat = crate::polyblock::main_material(&texts).unwrap_or_else(|| BOX_MATERIAL.to_string());
             let solids = {
                 let mut ed = world.resource_mut::<Editor>();
-                let made = crate::polyblock::solids(&recipe.pts, recipe.z0, height, &mat, || ed.doc.alloc_id())?;
+                let made = recipe.solids(&mat, || ed.doc.alloc_id())?;
                 let made: Vec<String> = made.iter().map(|t| crate::polyblock::repaint(t, &texts)).collect();
                 // the old pieces' ids go to the new ones as far as they reach, so the entity is never left empty
                 let mut solids: Vec<SolidChange> = Vec::new();
@@ -2806,7 +2826,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 solids
             };
             let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
-            let label = if r.from.is_some() { "Править углы блока" } else { "Высота блока" };
+            let label = if r.from.is_some() { "Править углы блока" } else if rec.frame.is_some() { "Толщина блока" } else { "Высота блока" };
             editor::apply_mixed(world, label, Vec::new(), solids)?;
             let e = owner.entity().unwrap_or_default();
             if let Some(before) = world.resource::<Editor>().doc.head(e) {
@@ -3899,7 +3919,12 @@ fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &
     egui::Grid::new("brush_size_place").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
         if let Some(o) = v.outline.as_ref().filter(|o| o.editable) {
             let first = v.ids.first().copied();
-            if let Some(h) = metre_field(ui, "height", "Высота", "Блок станет такой высоты: низ остаётся на месте, все его куски вместе", o.z1 - o.z0, 1.0..=16384.0) {
+            let (name, tip) = if o.frame.is_some() {
+                ("Толщина", "Блок станет такой толщины: сторона у стены остаётся на месте, все его куски вместе")
+            } else {
+                ("Высота", "Блок станет такой высоты: низ остаётся на месте, все его куски вместе")
+            };
+            if let Some(h) = metre_field(ui, "height", name, tip, o.z1 - o.z0, 1.0..=16384.0) {
                 actions.push(Action::Brush(BrushReq { op: "outline_edit".into(), brush: first, dist: Some(h.round()), ..Default::default() }));
             }
             ui.label(theme::dim("Повернуть"));
@@ -4013,15 +4038,20 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             };
             let r = ui.label(egui::RichText::new(&title).size(17.0).strong());
             theme::mark(ui.ctx(), "brush:title", r.rect);
-            report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed, "outline": v.outline.as_ref().map(|o| serde_json::json!({"editable": o.editable, "points": o.pts, "z": [o.z0, o.z1]}))});
+            report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed, "outline": v.outline.as_ref().map(|o| serde_json::json!({"editable": o.editable, "points": o.pts, "z": [o.z0, o.z1], "normal": o.frame.map(|f| f.n)}))});
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
             let count = crate::names::count(v.count, w[0], w[1], w[2]);
             if v.outline.as_ref().is_some_and(|o| o.editable) {
                 let m = |u: f64| crate::names::num(u / crate::tools::UNITS_PER_M as f64, 2);
                 let mat = v.mats.first().map(|(x, _)| if simple { crate::paint::name_of(x) } else { x.rsplit('/').next().unwrap_or(x).to_string() }).unwrap_or_default();
-                let r = ui.label(theme::dim(format!("{} × {} м, высота {} м · {mat}", m(size[0]), m(size[1]), m(size[2]))));
+                let o = v.outline.as_ref().expect("checked above");
+                // the outline's own width and depth in its plane, and how far the block stands off it
+                let (lo, hi) = o.pts.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(l, h), p| ([l[0].min(p[0]), l[1].min(p[1])], [h[0].max(p[0]), h[1].max(p[1])]));
+                let (w, d, t) = (hi[0] - lo[0], hi[1] - lo[1], o.z1 - o.z0);
+                let thick = if o.frame.is_some() { "толщина" } else { "высота" };
+                let r = ui.label(theme::dim(format!("{} × {} м, {thick} {} м · {mat}", m(w), m(d), m(t))));
                 theme::mark(ui.ctx(), "brush:kind", r.rect);
-                r.on_hover_text(format!("{:.0} × {:.0} × {:.0} ед.; углов {}", size[0], size[1], size[2], v.outline.as_ref().map_or(0, |o| o.pts.len())));
+                r.on_hover_text(format!("{w:.0} × {d:.0} ед., {thick} {t:.0} ед.; углов {}", o.pts.len()));
             } else if simple {
                 let kinds: Vec<String> = v.kinds.iter().map(|(k, n)| if *n > 1 && v.kinds.len() > 1 { format!("{} ×{n}", plain_kind(k).0) } else { plain_kind(k).0.to_string() }).collect();
                 let tip: Vec<&str> = v.kinds.iter().map(|(k, _)| plain_kind(k).1).filter(|t| !t.is_empty()).collect();

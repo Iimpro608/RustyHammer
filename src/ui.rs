@@ -1702,19 +1702,21 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Block => {
             world.resource_mut::<UiState>().ghost_origin = None;
             if world.resource::<UiState>().outline.edit.is_some() {
-                blockpts::viewport(world, ray, hit.map(|h| h.0), over_ui, &buttons, ctrl);
+                blockpts::viewport(world, ray, hit, over_ui, &buttons, ctrl);
                 return;
             }
             let first = !std::mem::replace(&mut world.resource_mut::<UiState>().block_seen, true);
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
-            if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
+            // corners are clicked on walls too, which are seen best from a level view: «По точкам» keeps it
+            let outline = world.resource::<UiState>().block_shape == "outline";
+            if (first || (press && !outline && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
                 let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
                 world.resource_mut::<Actions>().last_ui = Some(why.into());
                 return;
             }
             if world.resource::<UiState>().block_shape == "outline" {
-                blockpts::viewport(world, ray, hit.map(|h| h.0), over_ui, &buttons, ctrl);
+                blockpts::viewport(world, ray, hit, over_ui, &buttons, ctrl);
                 return;
             }
             if press {
@@ -3852,9 +3854,11 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
         }
     });
     if u.block_shape == "outline" {
-        prop::note(ui, "Щёлкайте по земле углы контура. Щелчок по первому углу или Enter — блок встанет на высоту ниже. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
+        prop::note(ui, "Щёлкайте углы контура по земле или по стене. Щёлкните по первому углу или нажмите Enter — блок встанет на высоту ниже; на стене он выйдет из неё на эту толщину. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
     }
-    prop::row(ui, "Высота", "Высота нового блока", |ui| {
+    let wall = u.block_shape == "outline" && u.outline.plane.or(u.outline.face).is_some();
+    let (name, tip) = if wall { ("Толщина", "Насколько блок выйдет из стены") } else { ("Высота", "Высота нового блока") };
+    prop::row(ui, name, tip, |ui| {
         prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
     });
     if u.block_shape == "cylinder" {

@@ -167,8 +167,59 @@ editor at a time through ownport.
   deleted → outline dropped, Ctrl+Z brings it back), free_mirror 9 / 0, ux_lesson_blocks 20 / 0, all at 1.0.
   Frames looked at: the mirrored L with «Править углы», the card after a piece deleted.
 
-Next step: outlines on a wall or roof face, curved sides; after the merge with `shape`, take
-`points::Points` for the corner input. Arches smoothing.
+### Outline block on a wall or slope (02.12, fb89fd9)
+- «По точкам» on an upright or sloped face: the pointer over a side that is not a level top (more than about
+  18° off level) takes that face (`blockpts::face_under`: the brush under the ray, its side whose plane
+  matches the hit); corners are clicked in that plane on its grid, the block grows out of the face by
+  «Толщина» (card and Alt drag, the line and the words by the pointer say thickness). `rh_outline` keeps the
+  plane after `f=o;u;v;n` (`polyblock::Frame`); old values without it read as the ground's. «Править углы»
+  works in the plane; move, turn, mirror and copy carry the frame (a tilt of a floor block now carries it
+  too instead of going plain). A block on a wall is not called «висит» on the card.
+- free_outline section 1e: arrow sign on an upright wall (7 corners, whole units, Alt thickness, card edits,
+  turn, mirror) and a buttress on a 45° wedge slope (corners off the grid); both byte for byte after
+  save → reopen, draft build clean.
+
+### «Труба» and «Купол» (02.12)
+- Two more forms in «Блок»: one drag of the footprint, a few numbers on the panel, nothing else. Module
+  `src/roundblock.rs`, brush ops `round` (lo, hi, shape pipe|dome, sides, rings, wall, arc, dist) and
+  `round_edit`; the owner is one func_detail with `rh_cut` and `rh_round` = `round1 k= r= h= n= m= t= a=
+  f=o;u;v;n`, the same ownership as the outline block (one click picks all, one undo step, carried by
+  move / turn / mirror / copy through `mech::carry_keys`, any hand edit or a deleted piece → `plain`).
+- Труба: wedges between an outer and inner ring (ellipse of the drag), «Толщина стенки», «Сторон»
+  8/12/16/24 (12), «Отрезок» целая / половина / четверть; corners rounded to whole units while the axis runs
+  along a world axis (every face holds two lines along it, so it stays planar); joints nodraw, the ends of an
+  open pipe show; curved faces in smoothing group 1, texture u runs on round the ring by arc length.
+- Купол: round footprint, height half the width unless Alt gives one (panel «как половина ширины»),
+  «Толщина стенки» 0 = solid (one frustum per ring), else 12 × 4 curved tiles; «Сторон», «Колец» 2–8.
+  Corners stay off the grid (the faces are planar by symmetry only): proven by byte-for-byte reopen and a
+  clean draft build. Heavy note on panel and card from `limits::DEFS` (brushes 21 845, brush sides
+  131 072): shown above 0.4 % of either.
+- Card «Труба» / «Купол» with its own icon (`act_block_pipe`, `act_block_dome`, variant a of three each:
+  b's faceted tube and bell-like dome, c's cut-aways read worse at 40 px), size line, the numbers (each a
+  rebuild in one step, paint kept where a face stays on its plane or way), turn; no «Слить в один», no
+  «Сделать полым». A red ghost with the reason by the pointer when the numbers cannot make it.
+- The editor's quick light view shades faces flat (it ignores smoothing groups); the round look is seen in
+  «Как в игре (запечённый)» after a build, which the checks shoot.
+- Brush `info` lists up to 256 ids (was 64), so a whole dome is listed.
+
+### Proof of the wall outline, pipe and dome round (02.12, same exe path, rebuilt)
+- Unit tests 407 passed / 0 failed (2 ignored).
+- free_pipe 57 ok / 0 fail: panel, ghost, red ghost with the reason (wall over half the pipe), drag → 12
+  closed convex wedges on whole units, volume near π(R²−r²)h, joints hidden face to face, curved faces
+  smoothed, texture seam continuous; one step, one click picks all; card: wall, sides, half (arc wall, ends
+  shown), quarter by Alt height; move / copy / delete as one; save → reopen byte for byte and still a pipe;
+  draft build clean, 21 brushes in the BSP for 21 blocks; a cut makes it an ordinary build, Ctrl+Z back.
+- free_dome 40 ok / 0 fail: solid 4 rings, hollow 48 tiles (empty inside), 6 rings, height 3 m, 24 × 8 heavy
+  by the limits, five Ctrl+Z back, a second dome by Alt height; corners off the grid read back byte for
+  byte; draft build clean, 58 brushes for 58 blocks; one piece deleted → ordinary build, Ctrl+Z back.
+- Whole set at 1.0: free_cut 48 / 0, free_hole 70 / 0, free_bevel 31 / 0, free_outline 167 / 0, free_size
+  22 / 0, free_repeat 20 / 0, free_paint 17 / 0, free_mirror 9 / 0, free_smooth 12 / 0, ux_lesson_blocks
+  20 / 0, s6c15 19 / 0, s6c17 29 / 0, s6c18 49 / 0.
+- Frames looked at: pipe and dome cards with their icons, half pipe, red ghost, hollow and heavy dome, both
+  in the baked light of their build (the pipe's side shades evenly round, no facet steps). Not explained:
+  black patches on the ground beside the dome in that baked frame (ground, not the dome).
+
+Next step: after the merge with `shape`, take `points::Points` for the corner input. Arches smoothing.
 
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.

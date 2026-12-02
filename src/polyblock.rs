@@ -160,7 +160,7 @@ impl Frame {
         [dot3(q, self.u), dot3(q, self.v), dot3(q, self.n)]
     }
 
-    fn moved(&self, m: &crate::brushedit::Rigid) -> Frame {
+    pub(crate) fn moved(&self, m: &crate::brushedit::Rigid) -> Frame {
         let d = |a: V3| m.dir(a).map(clean_axis);
         Frame { o: m.point(self.o).map(tidy), u: d(self.u), v: d(self.v), n: d(self.n) }
     }

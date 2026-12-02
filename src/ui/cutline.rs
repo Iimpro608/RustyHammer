@@ -259,7 +259,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                     u.cutl.last = None;
                 }
                 Some(Err(e)) => world.resource_mut::<UiState>().cutl.last = Some(e.into()),
-                None => world.resource_mut::<UiState>().cutl.last = Some("Щёлкните по грани блока".into()),
+                None => world.resource_mut::<UiState>().cutl.last = Some("Начните линию: {mouse:left} по грани блока".into()),
             },
             1 => {
                 let mut u = world.resource_mut::<UiState>();
@@ -305,7 +305,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                 let over = world.resource::<UiState>().cutl.over;
                 match over {
                     Some(left) => apply(world, if left { "right" } else { "left" }),
-                    None => world.resource_mut::<UiState>().cutl.last = Some("Щёлкните по одной из частей — она уйдёт. Enter — оставить обе".into()),
+                    None => world.resource_mut::<UiState>().cutl.last = Some("{mouse:left} по одной из частей — она уйдёт. Enter — оставить обе".into()),
                 }
                 return;
             }
@@ -392,19 +392,19 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     let (text, warn) = if u.tool == Tool::Clip {
         let s = &u.cutl;
         let base = match s.stage() {
-            0 => "Щёлкните на грани блока — начало линии".to_string(),
+            0 => "{mouse:left} на грани блока — начало линии".to_string(),
             1 => {
                 let l = match (s.a, s.pointer) {
                     (Some(a), Some(p)) => (a[0] - p[0]).hypot(a[1] - p[1]),
                     _ => 0.0,
                 };
-                format!("Щёлкните конец линии · {} м ({l:.0} ед.)\nCtrl — без сетки, правая кнопка — заново", metres(l))
+                format!("{{mouse:left}} — конец линии · {} м ({l:.0} ед.)\nCtrl — без сетки, {{mouse:right}} — заново", metres(l))
             }
             _ => {
                 let what = match s.over {
-                    Some(true) => "\nЩелчок — убрать голубую часть",
-                    Some(false) => "\nЩелчок — убрать оранжевую часть",
-                    None => "\nЩелчок по части — убрать её",
+                    Some(true) => "\n{mouse:left} — убрать голубую часть",
+                    Some(false) => "\n{mouse:left} — убрать оранжевую часть",
+                    None => "\n{mouse:left} по части — убрать её",
                 };
                 format!("Наклон {:.0}° — тяните вверх или вниз, чтобы наклонить{what}\nEnter — разрезать и оставить обе", s.tilt)
             }
@@ -417,7 +417,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         let b = &u.bevel;
         let base = match (&b.edge, &b.drag) {
             (_, Some(_)) => format!("{} {} м ({:.0} ед.) — отпустите, чтобы срезать\nCtrl — без сетки", if b.round { "Скругление" } else { "Срез" }, metres(b.size), b.size),
-            (Some(_), None) => "Нажмите на ребро и тяните поперёк грани — на сколько срезать".to_string(),
+            (Some(_), None) => "{mouse:drag} от ребра поперёк грани — на сколько срезать".to_string(),
             (None, None) => "Наведите на ребро выбранного блока".to_string(),
         };
         match b.why.as_ref().or(b.last.as_ref()) {
@@ -428,7 +428,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     let zoom = u.zoom.max(0.1);
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cutline_hint")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
+    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
     let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
     painter.galley(at, g, theme::TEXT);
@@ -440,12 +440,13 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     prop::title(ui, "Отрезать по линии");
     let stage = u.cutl.stage();
     let steps = [
-        "1. Щёлкните на любой грани блока — начало линии.",
-        "2. Щёлкните конец линии. Разрез пойдёт по ней прямо вглубь блока.",
-        "3. Тяните мышью вверх или вниз — наклонить. Потом оставьте обе части или щёлкните ту, что не нужна.",
+        "1. Поставьте начало линии: {mouse:left} на любой грани блока.",
+        "2. Поставьте конец линии так же. Разрез пойдёт по ней прямо вглубь блока.",
+        "3. Ведите мышь вверх или вниз — наклонить. Потом оставьте обе части или нажмите {mouse:left} по той, что не нужна.",
     ];
     for (k, s) in steps.iter().enumerate() {
-        let t = if k as u8 == stage { egui::RichText::new(*s).color(theme::ACCENT) } else { theme::faint(*s) };
+        let s = crate::cmds::fill(s);
+        let t = if k as u8 == stage { egui::RichText::new(s).color(theme::ACCENT) } else { theme::faint(s) };
         ui.add(egui::Label::new(t).wrap());
     }
     prop::row(ui, "Наклон", "Насколько разрез отклонён от прямого. Тяните мышью вверх-вниз по карте, шаг 15°, с Ctrl — по градусу", |ui| {
@@ -479,7 +480,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                 for (keep, txt, col) in [("left", "Оставить голубую", LEFT_EGUI), ("right", "Оставить оранжевую", RIGHT_EGUI)] {
-                    let b = ui.button(egui::RichText::new(txt).color(col)).on_hover_text("Другая часть уйдёт. То же — щелчок по ней на карте");
+                    let b = ui.button(egui::RichText::new(txt).color(col)).on_hover_text(crate::cmds::fill("Другая часть уйдёт. То же — {mouse:left} по ней на карте"));
                     theme::mark(ui.ctx(), format!("cutl:keep:{keep}"), b.rect);
                     if taken(&b) {
                         u.cutl_keep = Some(keep);
@@ -493,7 +494,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         }
     }
     if let Some(e) = u.cutl.why.as_ref().or(u.cutl.last.as_ref()) {
-        ui.add(egui::Label::new(egui::RichText::new(e).color(theme::WARN)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(crate::cmds::fill(e)).color(theme::WARN)).wrap());
     }
     ui.horizontal(|ui| {
         if u.cutl.busy() {
@@ -793,7 +794,7 @@ pub fn bevel_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) 
         }
     });
     if let Some(e) = u.bevel.why.as_ref().or(u.bevel.last.as_ref()) {
-        ui.add(egui::Label::new(egui::RichText::new(e).color(theme::WARN)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(crate::cmds::fill(e)).color(theme::WARN)).wrap());
     }
     let b = ui.button("Готово");
     theme::mark(ui.ctx(), "bevel:done", b.rect);

@@ -297,7 +297,7 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
         let picked = zones::selected(cx.ed, cx.sel).and_then(|id| zs.iter().find(|z| z.id == id));
         match picked {
             None => {
-                ui.label(theme::dim("Щёлкните по зоне на карте или на виде сверху, чтобы её выбрать"));
+                ui.label(theme::dim(crate::cmds::fill("Нажмите {mouse:left} по зоне на карте или на виде сверху, чтобы её выбрать")));
             }
             Some(z) => {
                 egui::Frame::new().fill(SURFACE).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
@@ -371,11 +371,11 @@ fn sounds(ui: &mut egui::Ui, w: &mut WorldUi, cx: &mut SoundCx, reqs: &mut Vec<W
         let new_kind = w.zone_kind.clone().or_else(|| picked.map(|z| z.name.clone())).unwrap_or_else(|| zones::default_kind(w.plain, &cx.names));
         let r = ui.add_sized([ui.available_width().min(260.0), 30.0], egui::Button::new(if w.zone_add { "Отменить: не ставить зону" } else { "Добавить зону…" }).selected(w.zone_add));
         theme::mark(ui.ctx(), "world:zone_add", r.rect);
-        if r.on_hover_text("Следующий щелчок по земле ставит туда новую зону").clicked() {
+        if r.on_hover_text(crate::cmds::fill("Следующее нажатие {mouse:left} по земле ставит туда новую зону")).clicked() {
             reqs.push(WorldReq { op: "zone_arm".into(), on: Some(!w.zone_add), scape: Some(new_kind.clone()), ..Default::default() });
         }
         if w.zone_add {
-            ui.label(egui::RichText::new(format!("Щёлкните по земле — там встанет «{}»", zones::title(&new_kind))).color(ACCENT));
+            ui.label(egui::RichText::new(crate::cmds::fill(&format!("Нажмите {{mouse:left}} по земле — там встанет «{}»", zones::title(&new_kind)))).color(ACCENT));
         }
     }
 }
@@ -435,7 +435,7 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
 
     let r = egui::ScrollArea::vertical().id_salt("world_scroll").auto_shrink([false, false]).show(ui, |ui| {
         let full = ui.available_width();
-        ui.label(theme::dim("Погода всей карты: щёлкните плитку. Всё сразу видно в окне; отменяется Ctrl+Z"));
+        ui.label(theme::dim(crate::cmds::fill("Погода всей карты: нажмите на плитку. Всё сразу видно в окне; отменяется {key:edit.undo}")));
         ui.add_space(4.0);
         let tw = ((full - 12.0) / 3.0).floor();
         let own_sky = sky.as_deref().is_some_and(|s| !world::stock_sky(s));

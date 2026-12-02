@@ -469,7 +469,7 @@ pub fn report(world: &World) -> serde_json::Value {
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     use crate::ui::{prop, theme};
     let ctx = ui.ctx().clone();
-    prop::row(ui, "Ширина", "Колесо над картой", |ui| {
+    prop::row(ui, "Ширина", "{mouse:wheel} над картой", |ui| {
         prop::slider(ui, "path:width", &mut t.path_width, *WIDTH.start()..=*WIDTH.end(), 8.0, " ед.");
     });
     prop::row(ui, "Покрытие", "Текстура тропы", |ui| {
@@ -514,7 +514,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     });
     let n = t.path_pts.len();
     prop::note(ui, match n {
-        0 => "Щёлкайте по земле — это точки тропы",
+        0 => "Ставьте точки тропы: {mouse:left} по земле",
         1 => "Ещё точку — и тропу можно прокладывать",
         _ => "Точки можно тащить · Enter — проложить · Backspace — убрать точку · Esc — сбросить",
     });

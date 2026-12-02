@@ -338,7 +338,7 @@ fn shelf(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: 
             crate::content::shared().sticker_next = true;
             push_json(actions, serde_json::json!({"cmd": "assets", "op": "pick_picture"}));
         }
-        let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере, снимок экрана или файл картинки из папки станет наклейкой. То же — Ctrl+V");
+        let b = ui.button("Вставить из буфера").on_hover_text(crate::cmds::fill("Картинка, скопированная в браузере, снимок экрана или файл картинки из папки станет наклейкой. То же — {key:edit.paste}"));
         theme::mark(ui.ctx(), "decal:paste_picture", b.rect);
         if b.clicked() {
             push_json(actions, serde_json::json!({"cmd": "assets", "op": "paste_picture", "sticker": true}));
@@ -395,7 +395,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         prop::title(ui, "Наклейка");
-        prop::note(ui, "Выберите картинку и щёлкните по стене, полу или земле. Потяните, не отпуская, — размер. Кружок над выбранной наклейкой поворачивает её.");
+        prop::note(ui, "Выберите картинку и нажмите {mouse:left} по стене, полу или земле. Не отпуская, потяните — так задаётся размер. Кружок над выбранной наклейкой поворачивает её.");
         if let Some(s) = u.decal.sel.clone() {
             prop::section(ui, &format!("Выбрана: {}", short(&s.q.material)));
             if s.lost {

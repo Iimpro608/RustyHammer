@@ -30,6 +30,20 @@ struct Painted {
     texts: Vec<Text>,
     covers: Vec<(usize, egui::Rect)>,
     n: usize,
+    /// Every text of the frame, longer than `Text::text`: a check reads what a tooltip or a hint says. Kept only
+    /// once a check asks for it ([`want_lines`]); `full` says the frame had more than [`LINES`].
+    lines: Vec<String>,
+    full: bool,
+}
+
+/// Texts of a frame kept for the report at most.
+const LINES: usize = 2000;
+
+static WANT_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `ui` with `lines: true`: from now on the report carries every painted text in `texts.lines`.
+pub fn want_lines(on: bool) {
+    WANT_LINES.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn found() -> &'static Mutex<Value> {
@@ -50,24 +64,32 @@ pub fn add(app: &mut App) {
 
 fn grab(q: Query<&EguiFullOutput>) {
     let mut p = Painted::default();
+    let want = WANT_LINES.load(std::sync::atomic::Ordering::Relaxed);
     for o in &q {
         let Some(f) = &o.0 else { continue };
         for cs in &f.shapes {
-            walk(&cs.shape, cs.clip_rect, &mut p);
+            walk(&cs.shape, cs.clip_rect, want, &mut p);
         }
     }
     *found().lock().unwrap() = audit_painted(&p);
 }
 
-fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Painted) {
+fn walk(s: &egui::Shape, clip: egui::Rect, want: bool, out: &mut Painted) {
     match s {
         egui::Shape::Vec(v) => {
             for x in v {
-                walk(x, clip, out);
+                walk(x, clip, want, out);
             }
         }
         egui::Shape::Text(t) => {
             let text: String = t.galley.text().chars().take(48).collect();
+            if want && !text.trim().is_empty() {
+                if out.lines.len() < LINES {
+                    out.lines.push(t.galley.text().chars().take(200).collect());
+                } else {
+                    out.full = true;
+                }
+            }
             if !text.trim().is_empty() {
                 out.n += 1;
                 // a label that goes on mid-row is laid out from the row's start with a leading space
@@ -84,7 +106,10 @@ fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Painted) {
 }
 
 fn audit_painted(p: &Painted) -> Value {
-    audit_with(&p.texts, &p.covers)
+    let mut v = audit_with(&p.texts, &p.covers);
+    v["lines"] = json!(p.lines);
+    v["lines_full"] = json!(p.full);
+    v
 }
 
 #[cfg(test)]

@@ -338,7 +338,7 @@ fn copies_window(ctx: &egui::Context, w: &mut Win, d: &mut Diffs, actions: &mut 
         let mut keep = true;
         egui::Window::new("Восстановить копию?").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_copies_confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.label(format!("Карта станет такой, как в копии от {} ({}).", time::when(c.time), c.kind.label()));
-            ui.label(theme::dim("Это один шаг: Ctrl+Z вернёт как было. На диск ничего не пишется до сохранения."));
+            ui.label(theme::dim(crate::cmds::fill("Это один шаг: {key:edit.undo} вернёт как было. На диск ничего не пишется до сохранения.")));
             ui.horizontal(|ui| {
                 let y = ui.button("Восстановить");
                 theme::mark(ui.ctx(), "copies:confirm:yes", y.rect);

@@ -78,7 +78,7 @@ impl EnvState {
 }
 
 /// Why «Ночь» and «Небо карты» do nothing in the game-light views.
-pub const GAME_LOCK: &str = "В виде «Как в игре» свет, небо и туман берутся из самой карты. День или ночь на карте — «Время суток…» на полосе «Свет»; «Ночь» (N) и «Небо карты» работают только в «Ровном свете»";
+pub const GAME_LOCK: &str = "В виде «Как в игре» свет, небо и туман берутся из самой карты. День или ночь на карте — «Время суток…» на полосе «Свет»; «Ночь» и «Небо карты» работают только в «Ровном свете»";
 
 /// Everything the picture depends on. `sync` rebuilds the light whenever this differs from the last one.
 #[derive(Clone, Copy, PartialEq, Debug)]

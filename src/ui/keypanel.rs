@@ -28,39 +28,68 @@ pub struct Table {
 }
 
 /// What modifiers and keys do inside each tool state, as the tools read them.
-const FRAME: &[(&str, &str)] = &[("Shift", "добавить к выбранному"), ("Ctrl", "убрать из выбранного"), ("вправо / влево", "только целиком внутри / всё, что задето")];
-const CARRY: &[(&str, &str)] = &[("Alt", "выше или ниже"), ("Shift", "только вдоль одной оси"), ("Ctrl", "без привязки к сетке"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("Esc или ПКМ", "вернуть как было")];
-const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке"), ("Esc или ПКМ", "вернуть как было")];
-const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или ПКМ", "вернуть как было")];
-const BLOCK: &[(&str, &str)] = &[("тянуть по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
-const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить", "поставить блок")];
-const BLOCK_POINTS: &[(&str, &str)] = &[("щелчок по земле", "угол контура"), ("первый угол или Enter", "поставить блок"), ("первый угол + Alt", "зажать и вести вверх-вниз: высота"), ("Backspace", "убрать последний угол"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "начать заново")];
-const OUTLINE_EDIT: &[(&str, &str)] = &[("тянуть угол", "передвинуть угол"), ("тянуть сторону", "появится новый угол"), ("Backspace или Delete", "убрать угол под мышью"), ("Ctrl", "без сетки"), ("Esc", "готово")];
-const PLACE: &[(&str, &str)] = &[("щелчок", "поставить на землю"), ("колесо или Z / X", "повернуть"), ("Esc", "хватит")];
-const LIGHT: &[(&str, &str)] = &[("щелчок", "поставить свет"), ("Esc", "хватит")];
-const TERRAIN: &[(&str, &str)] = &[("тянуть по земле", "лепить"), ("колесо", "размер кисти"), ("Shift + колесо", "сила"), ("Esc", "хватит")];
-const FOLIAGE: &[(&str, &str)] = &[("тянуть по земле", "сажать"), ("Shift", "стирать"), ("Alt + щелчок", "взять модель с карты"), ("колесо", "размер кисти"), ("Esc", "хватит")];
-const CLIP: &[(&str, &str)] = &[("щелчок по грани", "начало линии разреза"), ("Esc", "хватит")];
-const CLIP_LINE: &[(&str, &str)] = &[("щелчок", "конец линии"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "начать заново")];
-const CLIP_READY: &[(&str, &str)] = &[("Enter", "разрезать, оставить обе части"), ("щелчок по части", "убрать её"), ("тянуть вверх-вниз", "наклонить разрез"), ("Ctrl", "наклон без шага"), ("ПКМ или Esc", "начать заново")];
-const BEVEL: &[(&str, &str)] = &[("нажать на ребро и тянуть", "на сколько срезать"), ("Ctrl", "без сетки"), ("ПКМ", "отменить"), ("Esc", "хватит")];
-const HOLE: &[(&str, &str)] = &[("нажать на грани и тянуть", "середина и размер отверстия"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "сбросить"), ("Esc ещё раз", "хватит")];
-const SHAPE: &[(&str, &str)] = &[("нажать на грани и тянуть", "середина и размер формы"), ("щелчки", "углы формы «По точкам»"), ("Enter", "замкнуть точки"), ("Backspace", "убрать последнюю точку"), ("ПКМ или Esc", "сбросить")];
-const CUTOUT: &[(&str, &str)] = &[("тянуть по стене", "проём"), ("Ctrl", "без сетки"), ("ПКМ", "отменить проём"), ("Esc", "хватит")];
-const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
-const BUILD_WALL: &[(&str, &str)] = &[("тянуть по земле", "стена"), ("щелчок, щелчок", "стена от точки до точки"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
-const BUILD_ROOM: &[(&str, &str)] = &[("тянуть по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
+const FRAME: &[(&str, &str)] = &[("Shift", "добавить к выбранному"), ("Ctrl", "убрать из выбранного"), ("{mouse:drag} вправо / влево", "только целиком внутри / всё, что задето")];
+const CARRY: &[(&str, &str)] = &[("Alt", "выше или ниже"), ("Shift", "только вдоль одной оси"), ("Ctrl", "без привязки к сетке"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("Esc или {mouse:right}", "вернуть как было")];
+const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке"), ("Esc или {mouse:right}", "вернуть как было")];
+const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или {mouse:right}", "вернуть как было")];
+const BLOCK: &[(&str, &str)] = &[("{mouse:drag} по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
+const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить кнопку", "поставить блок")];
+const BLOCK_POINTS: &[(&str, &str)] = &[("{mouse:left} по земле", "угол контура"), ("первый угол или Enter", "поставить блок"), ("первый угол + Alt", "зажать и вести вверх-вниз: высота"), ("Backspace", "убрать последний угол"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "начать заново")];
+const OUTLINE_EDIT: &[(&str, &str)] = &[("{mouse:drag} за угол", "передвинуть угол"), ("{mouse:drag} за сторону", "появится новый угол"), ("Backspace или Delete", "убрать угол под мышью"), ("Ctrl", "без сетки"), ("Esc", "готово")];
+const PLACE: &[(&str, &str)] = &[("{mouse:left}", "поставить на землю"), ("{mouse:wheel} или Z / X", "повернуть"), ("Esc", "хватит")];
+const LIGHT: &[(&str, &str)] = &[("{mouse:left}", "поставить свет"), ("Esc", "хватит")];
+const TERRAIN: &[(&str, &str)] = &[("{mouse:drag} по земле", "лепить"), ("{mouse:wheel}", "размер кисти"), ("Shift + {mouse:wheel}", "сила"), ("Esc", "хватит")];
+const FOLIAGE: &[(&str, &str)] = &[("{mouse:drag} по земле", "сажать"), ("Shift", "стирать"), ("Alt + {mouse:left}", "взять модель с карты"), ("{mouse:wheel}", "размер кисти"), ("Esc", "хватит")];
+const CLIP: &[(&str, &str)] = &[("{mouse:left} по грани", "начало линии разреза"), ("Esc", "хватит")];
+const CLIP_LINE: &[(&str, &str)] = &[("{mouse:left}", "конец линии"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "начать заново")];
+const CLIP_READY: &[(&str, &str)] = &[("Enter", "разрезать, оставить обе части"), ("{mouse:left} по части", "убрать её"), ("мышь вверх-вниз", "наклонить разрез"), ("Ctrl", "наклон без шага"), ("{mouse:right} или Esc", "начать заново")];
+const BEVEL: &[(&str, &str)] = &[("{mouse:drag} от ребра", "на сколько срезать"), ("Ctrl", "без сетки"), ("{mouse:right}", "отменить"), ("Esc", "хватит")];
+const HOLE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер отверстия"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "сбросить"), ("Esc ещё раз", "хватит")];
+const SHAPE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер формы"), ("{mouse:left} по углам", "форма «По точкам»"), ("Enter", "замкнуть точки"), ("Backspace", "убрать последнюю точку"), ("{mouse:right} или Esc", "сбросить")];
+const CUTOUT: &[(&str, &str)] = &[("{mouse:drag} по стене", "проём"), ("Ctrl", "без сетки"), ("{mouse:right}", "отменить проём"), ("Esc", "хватит")];
+const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
+const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стена"), ("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
+const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
 const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
-const SELECT: &[(&str, &str)] = &[("щелчок", "выбрать"), ("тянуть по пустому", "рамка: выбрать много"), ("Shift + щелчок", "добавить или убрать"), ("ПКМ + W A S D", "лететь")];
-const SELECTED: &[(&str, &str)] = &[("Shift + щелчок", "добавить или убрать"), ("Alt + щелчок", "копия сюда")];
-const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + щелчок", "добавить блок"), ("[ / ]", "меньше или больше постройки")];
+const SELECT: &[(&str, &str)] = &[("{mouse:left}", "выбрать"), ("{mouse:drag} по пустому", "рамка: выбрать много"), ("Shift + {mouse:left}", "добавить или убрать"), ("{mouse:rdrag} + W A S D", "лететь")];
+const SELECTED: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить или убрать"), ("Alt + {mouse:left}", "копия сюда")];
+const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок")];
+
+/// What keys and the mouse do inside tools. The tools read these keys themselves, so the key list in
+/// «Настройки» shows them as they are and does not change them.
+pub const FIXED: &[(&str, &[(&str, &str)])] = &[
+    ("Выбор", SELECT),
+    ("Выбрано", SELECTED),
+    ("Рамка выбора", FRAME),
+    ("Переносите вещь", CARRY),
+    ("Тянете стрелку", ARROW),
+    ("Поворачиваете", TURN),
+    ("Рисуете блок", BLOCK_DRAG),
+    ("Ставите вещь", PLACE),
+    ("Лепите землю", TERRAIN),
+    ("Растения", FOLIAGE),
+    ("Блок", BLOCK),
+    ("Блок по точкам", BLOCK_POINTS),
+    ("Правка углов", OUTLINE_EDIT),
+    ("Резать", CLIP),
+    ("Линия разреза", CLIP_LINE),
+    ("Разрез готов", CLIP_READY),
+    ("Срезать угол", BEVEL),
+    ("Отверстие", HOLE),
+    ("Вырезать форму", SHAPE),
+    ("Проём", CUTOUT),
+    ("Строить", BUILD),
+    ("Стена", BUILD_WALL),
+    ("Комната", BUILD_ROOM),
+    ("Высота стен", BUILD_ALT),
+];
 
 /// Tool keys offered with nothing selected, in this order.
 const IDLE_CMDS: &[Cmd] = &[Cmd::ToolMove, Cmd::ToolRotate, Cmd::ToolPlace, Cmd::Undo, Cmd::Save, Cmd::Palette];
 
 fn rows(fixed: &[(&str, &str)]) -> Vec<Row> {
-    fixed.iter().map(|(k, w)| Row { keys: k.to_string(), what: w.to_string() }).collect()
+    fixed.iter().map(|(k, w)| Row { keys: cmds::fill(k), what: cmds::fill(w) }).collect()
 }
 
 /// The command rows: each command's own key in the preset in use, when it has one and works now.
@@ -134,16 +163,23 @@ pub fn table(world: &World) -> Table {
             }
         }
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {
-            let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| matches!(d.need, cmds::Need::Sel | cmds::Need::SelProp)).map(|d| d.cmd));
-            r.extend(rows(SELECTED));
+            // the mouse first: the panel shows only its first rows
+            let mut r = rows(SELECTED);
+            r.extend(cmd_rows(world, cmds::DEFS.iter().filter(|d| matches!(d.need, cmds::Need::Sel | cmds::Need::SelProp)).map(|d| d.cmd)));
             t("selected", "Выбрано", r)
         }
         Tool::Select | Tool::Move | Tool::Rotate if blocks > 0 => {
-            let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| cmds::brush_verb(d.cmd)).map(|d| d.cmd));
-            r.extend(rows(&SELECTED_BLOCKS[..1]));
-            // [ and ] grow and shrink a building only when it was taken from one of its blocks; else they change the grid
+            let mut r = rows(SELECTED_BLOCKS);
+            r.extend(cmd_rows(world, cmds::DEFS.iter().filter(|d| cmds::brush_verb(d.cmd)).map(|d| d.cmd)));
+            // the grid keys grow and shrink a building only when it was taken from one of its blocks; else they
+            // change the grid
             if world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.seed.is_some()) {
-                r.extend(rows(&SELECTED_BLOCKS[1..]));
+                let set = world.resource::<Settings>();
+                let (a, b) = (cmds::keys_text(Cmd::GridSmaller, set), cmds::keys_text(Cmd::GridBigger, set));
+                if !a.is_empty() || !b.is_empty() {
+                    let keys = [a, b].into_iter().filter(|k| !k.is_empty()).collect::<Vec<_>>().join(" / ");
+                    r.push(Row { keys, what: "меньше или больше постройки".into() });
+                }
             }
             t("selected_blocks", "Выбраны блоки", r)
         }
@@ -177,7 +213,10 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if t.rows.is_empty() {
         return;
     }
-    let r = egui::Area::new(egui::Id::new("keys_now")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(view.left_bottom() + egui::vec2(10.0, -10.0)).constrain_to(view).show(ctx, |ui| {
+    // a lesson card takes the same corner: the panel stands on top of it (its rect is a frame old)
+    let card = u.extra.rects.iter().rev().find(|(n, _, _)| n == "lesson:card" || n == "lesson:end").map(|(_, r, _)| *r).filter(|r| r.intersects(view));
+    let foot = card.map_or(view.bottom() - 10.0, |c| c.top() - 8.0);
+    let r = egui::Area::new(egui::Id::new("keys_now")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, foot)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);
             ui.spacing_mut().item_spacing.y = 1.0;

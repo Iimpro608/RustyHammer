@@ -633,7 +633,7 @@ fn atmosphere(ui: &mut bevy_egui::egui::Ui, lit: &mut Lit, env: &mut crate::env:
                         actions.push(preset(code, "fog_preset"));
                     }
                 }
-                ui.label(theme::faint("Туман виден в игре сразу, без сборки света. Отменить — Ctrl+Z"));
+                ui.label(theme::faint(crate::cmds::fill("Туман виден в игре сразу, без сборки света. Отменить — {key:edit.undo}")));
             });
             theme::mark(ui.ctx(), "light:add_fog", r.response.rect);
         }
@@ -657,7 +657,7 @@ fn atmosphere(ui: &mut bevy_egui::egui::Ui, lit: &mut Lit, env: &mut crate::env:
                 actions.push(preset(code, "preset"));
             }
         }
-        ui.label(theme::faint("Луна, солнце, туман и небо — одним шагом, Ctrl+Z отменит. Туман и небо в игре сразу; свет луны и солнца — после сборки карты"));
+        ui.label(theme::faint(crate::cmds::fill("Луна, солнце, туман и небо — одним шагом, {key:edit.undo} отменит. Туман и небо в игре сразу; свет луны и солнца — после сборки карты")));
     });
     theme::mark(ui.ctx(), "light:time", r.response.rect);
 }

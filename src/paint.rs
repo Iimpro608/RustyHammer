@@ -577,7 +577,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     });
     if let (Some((a, b)), Some(s)) = (t.ask.clone(), t.swatch.clone()) {
         let (na, nb, ns) = (name_of_in(t, &a), name_of_in(t, &b), name_of_in(t, &s));
-        prop::warn(ui, format!("Здесь уже две текстуры: {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате земли."));
+        prop::warn_plain(ui, format!("Здесь уже две текстуры: {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате земли."));
         prop::buttons(ui, |ui| {
             for (tex, label, mark) in [(&a, format!("Вместо «{na}»"), "paint:replace:a"), (&b, format!("Вместо «{nb}»"), "paint:replace:b")] {
                 let r = ui.button(label);
@@ -601,7 +601,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         }
         prop::note(ui, n);
     }
-    prop::note(ui, "Alt+щелчок по земле — взять её текстуру");
+    prop::note(ui, "Alt + {mouse:left} по земле — взять её текстуру");
 }
 
 fn name_of_in(t: &crate::sculpt::SculptUi, tex: &str) -> String {

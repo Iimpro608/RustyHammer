@@ -841,7 +841,7 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
             if s.clicked() {
                 actions.push(Action::Disp(DispReq { op: "sew".into(), ..Default::default() }));
             }
-            let r = ui.button("Убрать рельеф").on_hover_text("Грань снова станет плоской стороной блока; вылепленное на ней пропадёт (Ctrl+Z вернёт)");
+            let r = ui.button("Убрать рельеф").on_hover_text(crate::cmds::fill("Грань снова станет плоской стороной блока; вылепленное на ней пропадёт ({key:edit.undo} вернёт)"));
             theme::mark(ui.ctx(), "disp:remove", r.rect);
             if r.clicked() {
                 actions.push(Action::Disp(DispReq { op: "remove".into(), ..Default::default() }));

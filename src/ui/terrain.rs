@@ -201,7 +201,7 @@ pub fn label(
     if let (true, Some(c)) = (shapes.leading(), u.cursor) {
         let cp = egui::pos2(c.x / u.zoom, c.y / u.zoom);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "ditch_hint".into()));
-        let g = painter.layout_no_wrap("Отпустите — выкопать · ПКМ или Esc — отмена".into(), egui::FontId::proportional(14.0), TEXT);
+        let g = painter.layout_no_wrap(crate::cmds::fill("Отпустите — выкопать · {mouse:right} или Esc — отмена"), egui::FontId::proportional(14.0), TEXT);
         let r = egui::Rect::from_min_size(cp + egui::vec2(18.0, 16.0), g.size() + egui::vec2(16.0, 8.0));
         painter.rect(r, 6, egui::Color32::from_rgba_unmultiplied(22, 23, 26, 235), egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
         painter.galley(r.min + egui::vec2(8.0, 4.0), g, TEXT);
@@ -285,7 +285,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
                 });
             }
             Some((_, a, None)) => {
-                prop::warn(ui, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
+                prop::warn_plain(ui, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
             }
             None => {
                 prop::note(ui, "Наведите кисть на землю — здесь появятся её две текстуры");
@@ -320,10 +320,10 @@ pub fn kind_tint(k: Kind) -> egui::Color32 {
 fn brush_rows(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::sculpt::{Brush, RADIUS, STRENGTH};
     let stamp = u.terrain.brush == Brush::Stamp;
-    prop::row(ui, if stamp { "Размер" } else { "Радиус" }, "Колесо над картой", |ui| {
+    prop::row(ui, if stamp { "Размер" } else { "Радиус" }, "{mouse:wheel} над картой", |ui| {
         prop::field(ui, "terrain:radius", &mut u.terrain.radius, *RADIUS.start()..=*RADIUS.end(), 4.0, prop::Unit::Units, true);
     });
-    prop::row(ui, if stamp { "Высота" } else { "Сила" }, "Shift+колесо над картой", |ui| {
+    prop::row(ui, if stamp { "Высота" } else { "Сила" }, "Shift + {mouse:wheel} над картой", |ui| {
         prop::slider(ui, "terrain:strength", &mut u.terrain.strength, *STRENGTH.start()..=*STRENGTH.end(), 1.0, "");
     });
     if stamp || matches!(u.terrain.brush, Brush::Auto | Brush::Erode) {
@@ -460,7 +460,7 @@ fn level_row(ui: &mut egui::Ui, u: &mut UiState) {
     prop::row(ui, "До высоты", "Высота, к которой тянется земля", |ui| {
         let cells = [
             prop::Cell::new("где начат мазок", "terrain:level:start").tip("Земля выравнивается до высоты под кистью в начале мазка"),
-            prop::Cell::new("пипеткой", "terrain:level:pick").tip("Щёлкните по земле — её высота станет целью. То же: Alt+щелчок"),
+            prop::Cell::new("пипеткой", "terrain:level:pick").tip("Нажмите {mouse:left} по земле — её высота станет целью. То же: Alt + {mouse:left}"),
         ];
         let cur = if t.level_pick { Some(1) } else if t.level_z.is_none() { Some(0) } else { None };
         match prop::choice(ui, "level", &cells, cur) {
@@ -478,16 +478,16 @@ fn level_row(ui: &mut egui::Ui, u: &mut UiState) {
             }
         }
         if t.level_pick {
-            ui.colored_label(theme::ACCENT, "Щёлкните по земле, чтобы взять высоту");
+            ui.colored_label(theme::ACCENT, crate::cmds::fill("Нажмите {mouse:left} по земле, чтобы взять высоту"));
         }
     });
 }
 
 fn ramp_card(ui: &mut egui::Ui, u: &mut UiState) {
-    prop::row(ui, "Ширина", "Колесо над картой", |ui| {
+    prop::row(ui, "Ширина", "{mouse:wheel} над картой", |ui| {
         prop::slider(ui, "terrain:ramp:width", &mut u.terrain.ramp_width, *crate::shapes::WIDTH.start()..=*crate::shapes::WIDTH.end(), 8.0, " ед.");
     });
-    prop::note(ui, if u.terrain.ramp_a.is_some() { "Щёлкните, где склон кончится · Esc — заново" } else { "Щёлкните, где склон начнётся" });
+    prop::note(ui, if u.terrain.ramp_a.is_some() { "Нажмите {mouse:left}, где склон кончится · Esc — заново" } else { "Нажмите {mouse:left}, где склон начнётся" });
     if let Some(s) = &u.terrain.ramp_said {
         let r = prop::warn(ui, s.as_str());
         theme::mark(ui.ctx(), "terrain:ramp:said", r.rect);
@@ -504,9 +504,9 @@ fn stamp_card(ui: &mut egui::Ui, u: &mut UiState) {
         }
     });
     let tip = if u.terrain.stamp == Stamp::Ditch {
-        "Зажмите кнопку и ведите мышь — канава пройдёт по следу, длинная и с поворотами; ПКМ или Esc — отмена. Просто щелчок — короткий кусок, R — повернуть его · колесо — ширина"
+        "Зажмите {mouse:left} и тяните — канава пройдёт по следу, длинная и с поворотами; {mouse:right} или Esc — отмена. Просто {mouse:left} — короткий кусок, R — повернуть его · {mouse:wheel} — ширина"
     } else {
-        "Щелчок — поставить · R — повернуть · колесо — размер"
+        "{mouse:left} — поставить · R — повернуть · {mouse:wheel} — размер"
     };
     let r = prop::note(ui, tip);
     theme::mark(ui.ctx(), "terrain:stamp:tip", r.rect);

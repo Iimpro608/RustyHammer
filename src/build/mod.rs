@@ -3263,11 +3263,11 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
             _ => format!("{} {} × {} по скату", kind.1.to_lowercase(), fmt_len(ow), fmt_len(oh)),
         });
         u.hint = if slide.is_some() {
-            "отпустите — окно встанет здесь · ПКМ — отмена".into()
+            "отпустите — окно встанет здесь · {mouse:right} — отмена".into()
         } else if hover.is_some() {
             "тяните — сдвинуть по крыше · Delete — заделать".into()
         } else if hit.is_some() {
-            format!("щелчок — {} здесь · Ctrl — без привязки", kind.1.to_lowercase())
+            format!("{{mouse:left}} — {} здесь · Ctrl — без привязки", kind.1.to_lowercase())
         } else {
             "наведите на скат построенной крыши · Esc — выйти".into()
         };
@@ -3402,11 +3402,11 @@ fn opening_frame(world: &mut World, f: Frame) {
         };
         u.hover_op = hover;
         u.hint = if slide.is_some() {
-            "отпустите — поставить проём здесь · ПКМ — отмена".into()
+            "отпустите — поставить проём здесь · {mouse:right} — отмена".into()
         } else if hover.is_some() {
-            "тяните — сдвинуть проём вдоль стены · Delete — заделать".into()
+            "{mouse:drag} — сдвинуть проём вдоль стены · Delete — заделать".into()
         } else if hit.is_some() {
-            format!("щелчок — {} здесь · Ctrl — без привязки", okind.1.to_lowercase())
+            format!("{{mouse:left}} — {} здесь · Ctrl — без привязки", okind.1.to_lowercase())
         } else {
             "наведите на построенную стену · Esc — выйти".into()
         };
@@ -3484,7 +3484,7 @@ fn hatch_frame(world: &mut World, f: &Frame) -> bool {
         u.hover_op = None;
         u.hover_hatch = hole.is_some();
         u.readout = req.as_ref().map(|_| format!("люк {} × {}", fmt_len(ow), fmt_len(oh)));
-        u.hint = if hole.is_some() { "Delete — заделать люк".into() } else { "щелчок — люк здесь: «Ширина» поперёк, «Высота» вдоль · Esc — выйти".into() };
+        u.hint = if hole.is_some() { "Delete — заделать люк".into() } else { "{mouse:left} — люк здесь: «Ширина» поперёк, «Высота» вдоль · Esc — выйти".into() };
     }
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
     if keys.just_pressed(KeyCode::Delete) {
@@ -3575,11 +3575,11 @@ fn ladder_hatch_frame(world: &mut World, f: &Frame) {
         u.hover_hatch = hole.is_some();
         u.readout = req.as_ref().filter(|r| r.op == "ladder_hatch").map(|_| format!("люк {} × {}, лестница у дальнего края", fmt_len(ow), fmt_len(oh)));
         u.hint = if slide.is_some() {
-            "отпустите — люк встанет здесь, лестница с ним · ПКМ — отмена".into()
+            "отпустите — люк встанет здесь, лестница с ним · {mouse:right} — отмена".into()
         } else if hole.is_some() {
             "тяните — сдвинуть люк · Delete — заделать люк и убрать лестницу".into()
         } else if target.is_some() {
-            "щелчок — люк и лестница к нему от пола · Ctrl — без привязки".into()
+            "{mouse:left} — люк и лестница к нему от пола · Ctrl — без привязки".into()
         } else {
             "наведите на потолок снизу или на пол под потолком · Esc — выйти".into()
         };
@@ -3750,7 +3750,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = ok.then(|| format!("уклон {:.0}° · свес {}", u.pitch, fmt_len(u.over)));
         u.hint = if ok {
-            "щелчок — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
+            "{mouse:left} — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
         } else {
             "наведите на комнату из стен: прямоугольную или две буквой Г или Т · Esc — выйти".into()
         };
@@ -3854,19 +3854,19 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             })
         });
         u.hint = match &draw {
-            Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена".into(),
-            Some(d) if kind == Kind::Fence && d.segs > 0 => "щелчок — следующий столб · щелчок по первому — замкнуть · Enter или Esc — хватит".into(),
-            Some(_) => "щелчок — второй конец · Esc — отмена".into(),
+            Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена".into(),
+            Some(d) if kind == Kind::Fence && d.segs > 0 => "{mouse:left} — следующий столб · {mouse:left} по первому — замкнуть · Enter или Esc — хватит".into(),
+            Some(_) => "{mouse:left} — второй конец · Esc — отмена".into(),
             None => match kind {
                 Kind::Stairs => format!(
-                    "тяните от низа к верху — лестница на {}, к двери — до порога · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
+                    "{{mouse:drag}} от низа к верху — лестница на {}, к двери — до порога · ступень до {:.0}, игрок шагает на {:.0} без прыжка · Esc — выйти",
                     fmt_len(u.rise),
                     site::RISER,
                     site::ENGINE_STEP
                 ),
-                Kind::Ramp => "тяните от низа к верху — клин: пандус, откос, подпорка · Esc — выйти".into(),
-                Kind::Arch => "тяните поперёк прохода — арка на двух опорах · Esc — выйти".into(),
-                _ => "тяните по земле — ограда; щелчками — ограда вокруг двора · Esc — выйти".into(),
+                Kind::Ramp => "{mouse:drag} от низа к верху — клин: пандус, откос, подпорка · Esc — выйти".into(),
+                Kind::Arch => "{mouse:drag} поперёк прохода — арка на двух опорах · Esc — выйти".into(),
+                _ => "{mouse:drag} по земле — ограда; {mouse:left} по точкам — ограда вокруг двора · Esc — выйти".into(),
             },
         };
     }
@@ -3960,8 +3960,8 @@ fn gate_frame(world: &mut World, f: Frame) {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = None;
         u.hint = match &req {
-            Some(r) if r.op == "gate" => "щелчок — калитка здесь · Ctrl — без сетки".into(),
-            Some(_) => "щелчок — заделать калитку".into(),
+            Some(r) if r.op == "gate" => "{mouse:left} — калитка здесь · Ctrl — без сетки".into(),
+            Some(_) => "{mouse:left} — заделать калитку".into(),
             None => "наведите на ограду — калитка в ней · выключите «Калитку», чтобы ставить ограду".into(),
         };
     }
@@ -4024,9 +4024,9 @@ fn tower_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = pending.as_ref().and_then(|p| p.w).map(|r| format!("радиус {} · поперёк {}", fmt_len(r), fmt_len(2.0 * r)));
         u.hint = match &draw {
-            Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена".into(),
-            Some(_) => "щелчок — край башни · Esc — отмена".into(),
-            None => "нажмите в середине и тяните к краю — башня · Esc — выйти".into(),
+            Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена".into(),
+            Some(_) => "{mouse:left} — край башни · Esc — отмена".into(),
+            None => "{mouse:drag} от середины к краю — башня · Esc — выйти".into(),
         };
     }
     if f.left_down {
@@ -4128,7 +4128,7 @@ fn house_frame(world: &mut World, f: Frame, typing: bool) {
         let mut u = world.resource_mut::<BuildUi>();
         let (_, name, l, d) = house::SIZES[u.house_size.min(house::SIZES.len() - 1)];
         u.readout = at.map(|_| format!("{name} · {} × {} м", format!("{:.1}", l / UNITS_PER_M).replace('.', ","), format!("{:.1}", d / UNITS_PER_M).replace('.', ",")));
-        u.hint = "щелчок — поставить дом · R — повернуть дверью в другую сторону · Esc — выйти".into();
+        u.hint = "{mouse:left} — поставить дом · R — повернуть дверью в другую сторону · Esc — выйти".into();
     }
     if f.left_up && !f.over_ui && world.resource::<BuildUi>().error.is_none() {
         if let Some(r) = req {
@@ -4167,7 +4167,7 @@ fn copy_frame(world: &mut World, f: Frame, typing: bool) {
     {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = Some(format!("копия дома · поворот {}°", turn * 90));
-        u.hint = "щелчок — поставить копию · R — повернуть на 90° · Esc — отмена".into();
+        u.hint = "{mouse:left} — поставить копию · R — повернуть на 90° · Esc — отмена".into();
     }
     if f.left_up && !f.over_ui && world.resource::<BuildUi>().error.is_none() {
         if let (Some(c), Some(e)) = (at, src) {
@@ -4241,9 +4241,9 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
         };
         let tall = crate::ui::lift::words(u.height as f32);
         u.hint = match &draw {
-            None => format!("тяните по земле — стена · щелчок — начать цепочку · зажмите Alt и ведите мышь вверх-вниз — высота стены ({tall}) · Esc — выйти"),
-            Some(d) if d.press.is_some() => "отпустите — поставить · ПКМ — отмена · Ctrl — без привязки · Alt — высота".into(),
-            Some(_) => "щелчок — следующий угол · двойной щелчок или Enter — хватит · Alt — высота · Esc — отмена".into(),
+            None => format!("{{mouse:drag}} по земле — стена · {{mouse:left}} — начать цепочку · зажмите Alt и ведите мышь вверх-вниз — высота стены ({tall}) · Esc — выйти"),
+            Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена · Ctrl — без привязки · Alt — высота".into(),
+            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · Alt — высота · Esc — отмена".into(),
         };
         alt_words(&mut u);
     }
@@ -4480,19 +4480,19 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             _ => "потолок",
         };
         u.hint = if grab.is_some() {
-            "отпустите — сдвинуть стену · ПКМ — отмена · Ctrl — без сетки".into()
+            "отпустите — сдвинуть стену · {mouse:right} — отмена · Ctrl — без сетки".into()
         } else if hot.is_some() {
-            "тяните стрелку — сдвинуть стену вместе с комнатой".into()
+            "{mouse:drag} по стрелке — сдвинуть стену вместе с комнатой".into()
         } else if let Some(d) = &draw {
-            if d.press.is_some() { "отпустите — поставить · ПКМ — отмена".into() } else { "щелчок — второй угол · Esc — отмена".into() }
+            if d.press.is_some() { "отпустите — поставить · {mouse:right} — отмена".into() } else { "{mouse:left} — второй угол · Esc — отмена".into() }
         } else if kind == Kind::Room {
-            format!("тяните по земле — комната · стрелки на стенах — сдвинуть стену · Alt + мышь вверх-вниз — высота стен ({}) · Esc — выйти", crate::ui::lift::words(u.height as f32))
+            format!("{{mouse:drag}} по земле — комната · стрелки на стенах — сдвинуть стену · Alt + мышь вверх-вниз — высота стен ({}) · Esc — выйти", crate::ui::lift::words(u.height as f32))
         } else if kind == Kind::Found {
-            "тяните по земле — фундамент; стены потом встанут на него · Esc — выйти".into()
+            "{mouse:drag} по земле — фундамент; стены потом встанут на него · Esc — выйти".into()
         } else if u.fill_ok.is_some() {
-            format!("щелчок — {what} на всю комнату · тяните — прямоугольник")
+            format!("{{mouse:left}} — {what} на всю комнату · {{mouse:drag}} — прямоугольник")
         } else {
-            format!("тяните — прямоугольник: {what} · внутри комнаты щелчок кладёт его целиком")
+            format!("{{mouse:drag}} — прямоугольник: {what} · {{mouse:left}} внутри комнаты — на всю комнату")
         };
         if kind == Kind::Room {
             alt_words(&mut u);

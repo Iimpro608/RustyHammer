@@ -536,7 +536,7 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             let want = r.on.unwrap_or(true);
             let m = if want {
                 let m = r.material.clone().map(|m| crate::vfs::normalize(&m)).or_else(|| world.resource::<FaceView>().material.clone()).or_else(|| world.resource::<FaceUi>().recent.first().cloned());
-                let m = m.ok_or("Сначала выберите материал: «Сменить…» или Alt+щелчок по грани")?;
+                let m = m.ok_or_else(|| crate::cmds::fill("Сначала выберите материал: «Сменить…» или Alt + {mouse:left} по грани"))?;
                 if !brushes::ensure_material(world, &m) {
                     return Err(format!("нет материала {m}"));
                 }
@@ -969,7 +969,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
 fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceView, f: &mut FaceUi, vfs: &Arc<Vfs>) {
     prop::title(ui, "Грани и материал");
     if v.count == 0 {
-        prop::note(ui, "Щёлкните по грани постройки или стены. Shift — добавить ещё, Alt — взять вид щёлкнутой грани.");
+        prop::note(ui, "Нажмите {mouse:left} по грани постройки или стены. Shift + {mouse:left} — добавить ещё, Alt + {mouse:left} — взять вид этой грани.");
         if v.brushes > 0 {
             prop::note(ui, format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных блоков ({}).", v.brushes));
         }
@@ -1006,7 +1006,7 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
             if b.clicked() {
                 f.browser = true;
             }
-            let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text("Следующий щелчок по грани берёт её материал, масштаб и поворот (то же — щелчок с Alt)");
+            let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text(crate::cmds::fill("Следующее нажатие {mouse:left} по грани берёт её материал, масштаб и поворот (то же — Alt + {mouse:left})"));
             theme::mark(ui.ctx(), "face:eyedrop", e.rect);
             if e.clicked() {
                 actions.push(Action::Face(FaceReq { op: "eyedrop".into(), on: Some(!v.eyedrop), ..default() }));
@@ -1015,7 +1015,7 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
         ui.add_space(4.0);
         let b = ui
             .button("Окно-картинка")
-            .on_hover_text("Окно, нарисованное на стене, без проёма: в игре дом не рисует комнату за ним, это быстро. Щёлкните потом по стене, куда его поставить.");
+            .on_hover_text(crate::cmds::fill("Окно, нарисованное на стене, без проёма: в игре дом не рисует комнату за ним, это быстро. Потом нажмите {mouse:left} по стене, куда его поставить."));
         theme::mark(ui.ctx(), "face:window", b.rect);
         if b.clicked() {
             if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "windows", "take": true})) {
@@ -1026,7 +1026,7 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         let on = v.paint.is_some();
-        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Кисть", None, on).on_hover_text("Красить щелчком: каждый щелчок по грани или проведённая по граням мышь кладёт материал кисти. Alt+щелчок берёт материал с грани в кисть. Ctrl+Z отменяет весь мазок. Esc — выключить");
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Кисть", None, on).on_hover_text(crate::cmds::fill("Красить по граням: каждое нажатие {mouse:left} по грани или {mouse:drag} по граням кладёт материал кисти. Alt + {mouse:left} берёт материал с грани в кисть. Ctrl+Z отменяет весь мазок. Esc — выключить"));
         theme::mark(ui.ctx(), "face:paint", b.rect);
         if b.clicked() {
             if !on && v.material.is_none() && f.recent.is_empty() {
@@ -1050,7 +1050,7 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
         }
     });
     if let Some(m) = &v.paint {
-        let r = ui.label(egui::RichText::new(format!("Кисть: {} — щёлкайте или ведите по граням. Esc — выключить", m.rsplit('/').next().unwrap_or(m))).color(theme::ACCENT));
+        let r = ui.label(egui::RichText::new(format!("Кисть: {} — {}", m.rsplit('/').next().unwrap_or(m), crate::cmds::fill("{mouse:left} или {mouse:drag} по граням — красить. Esc — выключить"))).color(theme::ACCENT));
         theme::mark(ui.ctx(), "face:paint_note", r.rect);
     }
     if let (Some((from, n)), Some(to)) = (&v.replace, f.replace_to.clone()) {
@@ -1233,7 +1233,7 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                     actions.push(a);
                 }
             }
-            let b = ui.button("Вставить из буфера").on_hover_text("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — Ctrl+V");
+            let b = ui.button("Вставить из буфера").on_hover_text(crate::cmds::fill("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — {key:edit.paste}"));
             theme::mark(ui.ctx(), "mat:paste_picture", b.rect);
             if b.clicked() {
                 if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "paste_picture"})) {

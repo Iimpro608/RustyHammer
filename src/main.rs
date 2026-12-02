@@ -33,6 +33,7 @@ mod content;
 mod kit;
 mod carry;
 mod cmds;
+mod mouse;
 mod collab;
 mod control;
 mod crashcopy;

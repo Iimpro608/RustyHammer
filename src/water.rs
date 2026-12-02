@@ -708,7 +708,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(420.0);
             ui.label(egui::RichText::new("Создать воду").strong());
-            ui.label(theme::dim("Протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама."));
+            ui.label(theme::dim(crate::cmds::fill("Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.")));
             ui.horizontal(|ui| {
                 ui.label("Глубина");
                 let r = ui.add(egui::DragValue::new(&mut d.depth).range(MIN_DEPTH..=4096.0).speed(4.0).suffix(" ед."));
@@ -849,7 +849,7 @@ fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &Wate
         ui.end_row();
     });
     ui.add_space(4.0);
-    let b = ui.button("Править точки").on_hover_text("Вид сверху на всю воду: точки можно тащить, щелчок по линии — новая точка");
+    let b = ui.button("Править точки").on_hover_text(crate::cmds::fill("Вид сверху на всю воду: точки можно тащить, {mouse:left} по линии — новая точка"));
     theme::mark(ui.ctx(), "shape:points", b.rect);
     if b.clicked() {
         actions.push(Action::Shape(crate::shape::ShapeReq { op: "look".into(), ..Default::default() }));
@@ -944,7 +944,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
+        if theme::icon_button(ui, set, Icon::Copy, &crate::cmds::fill("Копия рядом ({key:sel.duplicate})"), false, true).clicked() {
             actions.push(Action::Brush(BrushReq { op: "duplicate".into(), ..Default::default() }));
         }
         let del = theme::icon_button(ui, set, Icon::Delete, "Удалить воду", false, true);

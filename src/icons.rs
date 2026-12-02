@@ -25,7 +25,7 @@ macro_rules! icon_table {
 
 icon_table! {
     // tool strip
-    Select "tool_select" 24 "Выбор: щелчок, Shift — добавить, рамка — несколько";
+    Select "tool_select" 24 "Выбор: нажатие по вещи, Shift — добавить, рамка — несколько";
     Move "tool_move" 24 "Переместить: стрелки гизмо";
     Rotate "tool_rotate" 24 "Повернуть: кольца гизмо";
     Place "tool_place" 24 "Поставить вещь из каталога";
@@ -178,7 +178,7 @@ icon_table! {
     Teleport "act_teleport" 18 "Перелететь сюда";
     Color "act_color" 14 "Цвет света";
     Skin "act_skin" 14 "Окраска модели";
-    Fix "act_fix" 14 "Исправить одним щелчком";
+    Fix "act_fix" 14 "Исправить одним нажатием";
     Checkpoint "act_checkpoint" 18 "Сохранить вариант карты";
     Palette "view_palette" 18 "Найти команду (Ctrl+K)";
     Stats "view_stats" 18 "Статистика карты";
@@ -205,7 +205,7 @@ icon_table! {
     WarnOutside "warn_outside" 16 "Далеко за краем карты";
     // brushes (stage 6)
     Brush "ent_brush" 40 "Блок: кусок постройки или стены (заголовок карточки)";
-    Structure "act_structure" 18 "Вся постройка (двойной щелчок)";
+    Structure "act_structure" 18 "Вся постройка (двойное нажатие)";
     ReachMore "act_reach_more" 14 "Охват постройки больше ( ] )";
     ReachLess "act_reach_less" 14 "Охват постройки меньше ( [ )";
     Split "act_split" 18 "Отделить отсюда";

@@ -512,7 +512,7 @@ pub fn create(world: &mut World) -> ActionResult {
     editor::apply_mixed_stroke(world, "Рельеф из картинки", vec![], solids, None)?;
     let mut st = world.resource_mut::<HeightmapState>();
     st.made = true;
-    st.note = Some((format!("Готово: {} участков рельефа. Отменить — Ctrl+Z.", a.tiles.len()), false));
+    st.note = Some((format!("Готово: {} участков рельефа. Отменить — {}.", a.tiles.len(), crate::cmds::kt(crate::cmds::Cmd::Undo)), false));
     Ok(json!({ "tiles": a.tiles.len(), "plan": p }))
 }
 

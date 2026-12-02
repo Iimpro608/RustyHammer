@@ -765,6 +765,9 @@ pub enum Action {
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UiReq {
+    /// Keep every painted text in the report (`texts.lines`) from now on.
+    #[serde(default)]
+    pub lines: Option<bool>,
     /// "catalog" or "map".
     #[serde(default)]
     pub source: Option<String>,
@@ -2742,8 +2745,22 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             crate::work::stamp(world, pos, v, seed)
         }
         Action::Ui(req) => {
-            if req == UiReq::default() {
-                Ok(world.resource::<Actions>().ui_report.clone())
+            if let Some(on) = req.lines.filter(|_| UiReq { lines: None, ..req.clone() } == UiReq::default()) {
+                crate::ui::textaudit::want_lines(on);
+                Ok(json!({"lines": on}))
+            } else if req == UiReq::default() {
+                let mut r = world.resource::<Actions>().ui_report.clone();
+                // chips read as «[ЛКМ]», and where they were painted; a text kept with its tokens (a status
+                // message is filled only when drawn) says its words too, but what was painted is left as it is:
+                // a token on screen is a bug a check must see
+                let painted = r.get_mut("texts").and_then(|t| t.get_mut("lines")).map(std::mem::take);
+                crate::mouse::mark_json(&mut r);
+                if let Some(mut p) = painted {
+                    crate::mouse::mark_painted(&mut p);
+                    r["texts"]["lines"] = p;
+                }
+                r["mouse"] = crate::mouse::report();
+                Ok(r)
             } else {
                 world.resource_mut::<Actions>().ui_req.push(req);
                 Ok(json!({"queued": true}))

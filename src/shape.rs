@@ -2068,14 +2068,14 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
                 What::Plants => "Растения внутри контура",
                 What::Road => "Дорога по точкам",
             }).strong());
-            ui.label(theme::dim(match d.what {
-                What::Water => "Щёлкайте по земле вдоль будущей реки. Enter или двойной щелчок — река; щелчок по первой точке — замкнуть и сделать озеро. Русло выкопается само.",
-                What::Flat => "Щёлкайте по земле углы площадки. Щелчок по первой точке или Enter — земля внутри станет ровной.",
-                What::Fence => "Щёлкайте по земле, где пойдёт ограда; углы сойдутся сами. Enter или двойной щелчок — построить, щелчок по первой точке — замкнуть. Вид и высота — как в «Строить → Ограда».",
-                What::Plants => "Щёлкайте по земле углы места, где расти растениям. Щелчок по первой точке или Enter — контур уйдёт в «Заселить», там видно точки до «Применить».",
-                What::Road => "Щёлкайте по земле, где пойдёт дорога; повороты скруглятся сами. Enter или двойной щелчок — проложить. Земля под дорогой выровняется поперёк, края плавно сойдут к склону.",
-            }));
-            ui.label(theme::faint("Точку можно тащить · щелчок по линии — новая точка · Backspace — убрать последнюю · Esc — отмена"));
+            ui.label(theme::dim(crate::cmds::fill(match d.what {
+                What::Water => "Ставьте точки вдоль будущей реки: {mouse:left} по земле. Enter или {mouse:double} — река; {mouse:left} по первой точке — замкнуть и сделать озеро. Русло выкопается само.",
+                What::Flat => "Ставьте углы площадки: {mouse:left} по земле. {mouse:left} по первой точке или Enter — земля внутри станет ровной.",
+                What::Fence => "Ставьте точки, где пойдёт ограда: {mouse:left} по земле; углы сойдутся сами. Enter или {mouse:double} — построить, {mouse:left} по первой точке — замкнуть. Вид и высота — как в «Строить → Ограда».",
+                What::Plants => "Ставьте углы места, где расти растениям: {mouse:left} по земле. {mouse:left} по первой точке или Enter — контур уйдёт в «Заселить», там видно точки до «Применить».",
+                What::Road => "Ставьте точки, где пойдёт дорога: {mouse:left} по земле; повороты скруглятся сами. Enter или {mouse:double} — проложить. Земля под дорогой выровняется поперёк, края плавно сойдут к склону.",
+            })));
+            ui.label(theme::faint(crate::cmds::fill("{mouse:drag} за точку — сдвинуть · {mouse:left} по линии — новая точка · Backspace — убрать последнюю · Esc — отмена")));
             if road {
                 ui.horizontal(|ui| {
                     ui.label("Ширина");
@@ -2224,7 +2224,7 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
         set(actions, q);
     }
     ui.add_space(4.0);
-    ui.label(theme::dim("Тащите точки — дорога и земля под ней пересоберутся; щелчок по линии — новая точка. Ctrl+Z — назад."));
+    ui.label(theme::dim(crate::cmds::fill("Тащите точки — дорога и земля под ней пересоберутся; {mouse:left} по линии — новая точка. Ctrl+Z — назад.")));
     let b = ui.button("Править точки").on_hover_text("Вид сверху на всю дорогу: точки можно тащить");
     theme::mark(ui.ctx(), "road:points", b.rect);
     if b.clicked() {
@@ -2252,8 +2252,9 @@ fn sel_panel(ctx: &egui::Context, d: &ShapeDraw, view: Option<egui::Rect>) {
             };
             ui.label(egui::RichText::new(title).strong());
             ui.label(theme::dim(format!(
-                "{}: тащите их — {what} пересоберутся; щелчок по линии — новая точка. Ctrl+Z — назад.",
-                crate::names::count(s.pts.len(), "точка", "точки", "точек")
+                "{}: тащите их — {what} пересоберутся; {}. Ctrl+Z — назад.",
+                crate::names::count(s.pts.len(), "точка", "точки", "точек"),
+                crate::cmds::fill("{mouse:left} по линии — новая точка")
             )));
             for w in &d.warn {
                 ui.label(egui::RichText::new(format!("⚠ {w}")).color(theme::WARN));

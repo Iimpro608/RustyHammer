@@ -482,9 +482,9 @@ fn error_banner(ui: &mut egui::Ui, set: &IconSet, msg: &str) -> bool {
 fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
     let w = area.width().min(760.0);
     let steps = [
-        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, Ctrl+O или перетащите файл в окно."),
-        ("Осмотритесь", "Правая кнопка мыши — повернуть взгляд, с ней W A S D — лететь, колесо — скорость. Щелчок выбирает вещь, стрелки на ней двигают."),
-        ("Сохраните", "Ctrl+S. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
+        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, {key:file.open} или перетащите файл в окно."),
+        ("Осмотритесь", "Зажмите {mouse:right} и ведите мышь — взгляд повернётся; не отпуская, W A S D — лететь, {mouse:wheel} — скорость. {mouse:left} по вещи — выбрать её, стрелки на ней двигают её."),
+        ("Сохраните", "{key:file.save}. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
     ];
     let h = 96.0 * steps.len() as f32 + 150.0;
     let top = area.top() + ((area.height() - h) * 0.35).max(0.0);
@@ -500,7 +500,7 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
         p.circle_stroke(c, 22.0, egui::Stroke::new(1.5, ACCENT));
         p.text(c, egui::Align2::CENTER_CENTER, (n + 1).to_string(), egui::FontId::proportional(19.0), ACCENT);
         let t = p.text(egui::pos2(area.left() + 62.0, y + 2.0), egui::Align2::LEFT_TOP, *title, egui::FontId::proportional(17.0), TEXT);
-        let g = p.layout(text.to_string(), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        let g = p.layout(crate::cmds::fill(text), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
         let body = egui::Rect::from_min_size(egui::pos2(area.left() + 62.0, y + 26.0), g.size());
         p.galley(body.min, g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("start:first:step{n}"), t.union(body).union(egui::Rect::from_center_size(c, egui::vec2(44.0, 44.0))));
@@ -579,7 +579,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     y += bh + 12.0;
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    if action_button(ui, set, r, Icon::Lessons, "Обучение", "Короткие уроки: вид, вещи, стены, блоки, земля, свет", "", false, "start:lessons").clicked() && !busy {
+    if action_button(ui, set, r, Icon::Lessons, "Обучение", "Короткие уроки по шагам на учебных картах", "", false, "start:lessons").clicked() && !busy {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
     y += bh + 12.0;
@@ -682,7 +682,7 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     let h = h.union(p.text(head + egui::vec2(h.width() + 10.0, 7.0), egui::Align2::LEFT_TOP, n.to_string(), egui::FontId::proportional(14.0), TEXT_FAINT));
     theme::mark(ui.ctx(), "start:recent:head", h);
     // the key hint only where it does not run into the heading
-    let keys = p.layout_no_wrap("Enter — открыть · стрелки — выбрать · правая кнопка — ещё".into(), egui::FontId::proportional(12.5), TEXT_FAINT);
+    let keys = p.layout_no_wrap(crate::cmds::fill("Enter — открыть · стрелки — выбрать · {mouse:right} — ещё"), egui::FontId::proportional(12.5), TEXT_FAINT);
     let kr = egui::Rect::from_min_size(egui::pos2(area.right() - keys.size().x, area.top() + 7.0), keys.size());
     if kr.left() > h.right() + 24.0 {
         p.galley(kr.min, keys, TEXT_FAINT);

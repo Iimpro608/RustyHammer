@@ -10,8 +10,9 @@ pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod frame;
-mod keypanel;
-mod textaudit;
+mod keybind;
+pub(crate) mod keypanel;
+pub mod textaudit;
 mod leak;
 pub(crate) mod ready;
 mod cubemaps;
@@ -118,28 +119,28 @@ impl Tool {
     /// Name and the one thing to know, for the status line.
     fn hint(&self) -> (&'static str, &'static str) {
         match self {
-            Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
-            Tool::Move => ("Переместить", "тяните стрелки; Alt при нажатии — копия"),
-            Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
-            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, выше — потом стрелкой вверх, Esc — хватит"),
-            Tool::Light => ("Свет", "щелчок ставит источник, выше или ниже — потом стрелкой, Esc — хватит"),
-            Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
-            Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
-            Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
-            Tool::Foliage => ("Растения", "ведите по земле; Shift — стереть, Alt+щелчок — взять модель, колесо — размер"),
-            Tool::Measure => ("Линейка", "две точки"),
-            Tool::Figure => ("Фигура игрока", "щелчок — поставить"),
-            Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
-            Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
-            Tool::Build => ("Строить", "тяните по земле — стена"),
-            Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — высота блока; форма — в панели справа; Esc — хватит"),
-            Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
-            Tool::Clip => ("Резать", "два щелчка по грани блока — линия разреза; тяните вверх-вниз — наклон; Enter — оставить обе части, щелчок по части — убрать её"),
-            Tool::Bevel => ("Срезать угол", "нажмите на ребро блока и тяните поперёк грани — на сколько срезать; правая кнопка — отмена, Esc — хватит"),
-            Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
-            Tool::ShapeCut => ("Вырезать форму", "нажмите в середине формы на грани блока и тяните, или щёлкайте точки; правая кнопка — сбросить, Esc — хватит"),
-            Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
-            Tool::Decal => ("Наклейка", "щелчок по стене, полу или земле кладёт картинку, потяните — размер; кружок — повернуть; Esc — хватит"),
+            Tool::Select => ("Выбор", "{mouse:left} по вещи — выбрать, Shift — добавить, рамка — несколько"),
+            Tool::Move => ("Переместить", "{mouse:drag} за стрелку — двигать; Alt при нажатии — копия"),
+            Tool::Rotate => ("Повернуть", "{mouse:drag} за кольцо — повернуть; Ctrl — без шага"),
+            Tool::Place(_) => ("Поставить", "{mouse:left} по земле, {mouse:wheel} — поворот, выше — потом стрелкой вверх, Esc — хватит"),
+            Tool::Light => ("Свет", "{mouse:left} — поставить источник, выше или ниже — потом стрелкой, Esc — хватит"),
+            Tool::Thing => ("Игровые", "{mouse:left} по месту — поставить выбранную вещь, Esc — хватит"),
+            Tool::Scatter => ("Рассыпать", "{mouse:drag} по земле — рассыпать; мазок — один шаг отмены"),
+            Tool::Erase => ("Стереть", "{mouse:drag} по земле — стереть; мазок — один шаг отмены"),
+            Tool::Foliage => ("Растения", "{mouse:drag} по земле — сажать; Shift — стереть, Alt + {mouse:left} — взять модель, {mouse:wheel} — размер"),
+            Tool::Measure => ("Линейка", "{mouse:left} по двум точкам — расстояние между ними"),
+            Tool::Figure => ("Фигура игрока", "{mouse:left} — поставить"),
+            Tool::Faces => ("Грани", "{mouse:left} по грани — выбрать, Shift — добавить, Alt — пипетка"),
+            Tool::Terrain => ("Рельеф", "{mouse:drag} по земле; {mouse:wheel} — размер, Shift + {mouse:wheel} — сила"),
+            Tool::Build => ("Строить", "{mouse:drag} по земле — стена"),
+            Tool::Block => ("Блок", "{mouse:drag} по земле — основание по сетке; Alt + мышь вверх-вниз — высота блока; форма — в панели справа; Esc — хватит"),
+            Tool::Vertex => ("Вершины", "выберите блок, зажмите {mouse:left} на углу или точке ребра и тяните; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "{mouse:left} дважды по грани блока — линия разреза; мышь вверх-вниз — наклон; Enter — оставить обе части, {mouse:left} по части — убрать её"),
+            Tool::Bevel => ("Срезать угол", "{mouse:drag} от ребра блока поперёк грани — на сколько срезать; {mouse:right} — отмена, Esc — хватит"),
+            Tool::Cutout => ("Проём", "{mouse:drag} по стене — где и какого размера; Ctrl — без сетки, {mouse:right} — отмена, Esc — хватит"),
+            Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока или {mouse:left} по её углам; {mouse:right} — сбросить, Esc — хватит"),
+            Tool::Ladder => ("Лестница", "{mouse:drag} по стене снизу вверх; {mouse:left} по модели лестницы — путь под неё; Esc — хватит"),
+            Tool::Decal => ("Наклейка", "{mouse:left} по стене, полу или земле — положить картинку, {mouse:drag} — размер; кружок — повернуть; Esc — хватит"),
         }
     }
 
@@ -437,6 +438,7 @@ impl UiState {
 
 pub fn add(app: &mut App) {
     textaudit::add(app);
+    crate::mouse::add(app);
     app.add_plugins(EguiPlugin::default())
         .insert_resource(UiState::new())
         .init_resource::<Finder>()
@@ -833,6 +835,13 @@ fn hotkeys(
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     ui.flying = buttons.pressed(MouseButton::Right);
+    // the key list in «Настройки» waits for a new key: the first press goes there and runs nothing
+    if ui.extra.bind.wait.is_some() {
+        if let Some(code) = keys.get_just_pressed().copied().find(|c| !cmds::is_modifier(*c)) {
+            ui.extra.bind.got = Some(cmds::Key { code, ctrl, shift, alt });
+        }
+        return;
+    }
     let kc = key_ctx(&ui, &view, &set);
     // Alt and a number: the work modes, from anywhere and in the middle of a drag too (the switch drops it)
     if !ui.typing && alt && !ctrl && !shift {
@@ -943,8 +952,7 @@ fn hotkeys(
         }
         return;
     }
-    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it (a tile's
-    // tooltip counts as an open popup, so it is not let stop the few keys that work over it)
+    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it
     if ui.browser.big && ui.extra.ctx.is_none() {
         // the keys that do not touch the map behind it still work
         for code in keys.get_just_pressed() {
@@ -1074,7 +1082,7 @@ pub(crate) fn key_ctx(u: &UiState, view: &ViewState, set: &Settings) -> cmds::Ke
     let covered = u.browser.big && u.extra.ctx.is_none();
     let held = if u.hd.drag.is_some() { vec![KeyCode::KeyR] } else { Vec::new() };
     cmds::KeyCtx {
-        hammer: set.hotkeys == "hammer",
+        binds: cmds::binds_for(set),
         mode,
         mode_tools,
         kept: kept_keys(u),
@@ -1130,7 +1138,7 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
     if ui.checkbox(&mut mine, format!("Только мои правки ({})", ents.mine.len())).changed() {
         actions.push(Action::Layers { show: None, hide: None, only: None, only_mine: Some(mine) });
     }
-    if ui.button("Показать все слои").on_hover_text("Выключенные слои видны и на плашке внизу вида; скрытое слоем не выбирается щелчком и рамкой").clicked() {
+    if ui.button("Показать все слои").on_hover_text(cmds::fill("Выключенные слои видны и на плашке внизу вида; скрытое слоем не выбрать ни нажатием {mouse:left}, ни рамкой")).clicked() {
         actions.push(Action::Layers { show: Some(Layer::ALL.iter().map(|l| l.code().to_string()).collect()), hide: None, only: None, only_mine: Some(false) });
         if !groups.is_empty() {
             actions.push(Action::Visgroups(crate::visgroups::VisReq { op: "all".into(), ids: None }));
@@ -1684,7 +1692,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let u = world.resource::<UiState>();
                 if tool == Tool::Scatter {
                     if u.scatter.models.is_empty() {
-                        world.resource_mut::<Actions>().last_ui = Some("Выберите модели в каталоге справа — щелчок по значку добавляет её к кисти".into());
+                        world.resource_mut::<Actions>().last_ui = Some("Выберите модели в каталоге справа — нажатие на плитку добавляет её к кисти".into());
                         return;
                     }
                     let s = &u.scatter;
@@ -1737,8 +1745,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
             if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
-                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
-                world.resource_mut::<Actions>().last_ui = Some(why.into());
+                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — зажмите {mouse:left} и протяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
+                world.resource_mut::<Actions>().last_ui = Some(cmds::fill(why));
                 return;
             }
             if world.resource::<UiState>().block_shape == "outline" {
@@ -1811,7 +1819,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
-                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните дальше"));
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — протяните его шире"));
                     return;
                 };
                 if world.resource::<UiState>().mech.zone {
@@ -2091,7 +2099,7 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
     // drag showed it up at the old height, so a fall that big is said, not left to be found later
     (fell > BIG_FALL).then(|| {
         let m = format!("{:.1}", fell / crate::tools::UNITS_PER_M).replace('.', ",");
-        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — Ctrl+Z")
+        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — {}", crate::cmds::kt(crate::cmds::Cmd::Undo))
     })
 }
 
@@ -2850,7 +2858,7 @@ fn ui_system(
                     ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),
                     ("markers", Icon::ViewMarkers, s.markers, "Значки сущностей над видом: свет, звук, точки появления".into(), Cmd::Markers),
                     ("terrain", Icon::ViewTerrain, terrain_on, "Участки рельефа: границы кусков земли".into(), Cmd::TerrainView),
-                    ("even", Icon::GroupLight, even, if even { "Править при свете: карта освещена ровно, всё видно. Щелчок — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Щелчок — править при ровном свете, всё видно".into() }, Cmd::Daylight),
+                    ("even", Icon::GroupLight, even, if even { "Править при свете: карта освещена ровно, всё видно. Нажмите — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Нажмите — править при ровном свете, всё видно".into() }, Cmd::Daylight),
                     ("snap", Icon::Snap, view.snap, snap_tip, Cmd::Snap),
                     ("grid", Icon::ViewGrid, s.ground_grid, "Сетка на земле: линии через равные метры и край карты с её размером".into(), Cmd::GroundGrid),
                 ];
@@ -2938,7 +2946,7 @@ fn ui_system(
                     ui.label(theme::dim(format!("выбрано {}", sel.ids.len())));
                 }
                 if let Some(m) = &actions.last_ui {
-                    ui.label(egui::RichText::new(m).color(theme::ACCENT).size(12.5));
+                    ui.label(egui::RichText::new(m.as_str()).color(theme::ACCENT).size(12.5));
                 }
                 explain::status(ui, &u.icons, &explain, &mut actions);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2946,10 +2954,10 @@ fn ui_system(
                         ui.spinner();
                         ui.add(egui::Label::new(theme::dim(j)).truncate());
                     } else if explain.note.is_none() {
-                        let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
+                        let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "Зажмите {mouse:left} на верхнем ребре или углу и тяните вверх или вниз; Alt — по земле") } else { u.tool.hint() };
                         ui.label(egui::RichText::new(name).size(12.5));
                         let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
-                        ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
+                        ui.add(egui::Label::new(theme::faint(cmds::fill(&smart.unwrap_or_else(|| hint.to_string())))).truncate());
                     }
                 });
             });
@@ -2969,7 +2977,7 @@ fn ui_system(
             let to_catalog = false;
             let mut run: Vec<Cmd> = Vec::new();
             let st = &*settings;
-            let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { format!("{}\n{more}", cmds::tip(c, st)) };
+            let tip = |c: Cmd, more: &str| if more.is_empty() { cmds::tip(c, st) } else { cmds::fill(&format!("{}\n{more}", cmds::tip(c, st))) };
             let same = |a: &Tool| match (a, &t) {
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
@@ -3000,9 +3008,9 @@ fn ui_system(
             egui::ScrollArea::vertical().id_salt("strip_tools").max_height(tools_h).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let (label, tip) = if simple {
-                    ("Двигать", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — без привязки"))
+                    ("Двигать", tip(Cmd::ToolSelect, "{mouse:left} — выбрать, {mouse:drag} по вещи — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — без привязки"))
                 } else {
-                    ("Выбор", tip(Cmd::ToolSelect, "Щелчок — выбрать, тяните вещь — двигать; рамка — несколько; ПКМ щелчком — меню"))
+                    ("Выбор", tip(Cmd::ToolSelect, "{mouse:left} — выбрать, {mouse:drag} по вещи — двигать; рамка — несколько; {mouse:right} — меню"))
                 };
                 let before = ui.cursor().min;
                 u.extra.marks.insert("tile:select", egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
@@ -3068,7 +3076,7 @@ fn ui_system(
                 theme::rule(ui);
                 let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
                 let before = ui.cursor().min;
-                if theme::tool_tile_sized(ui, set, Icon::More, "Ещё", "Ещё инструменты: свет, кисти, линейка, проверки\nCtrl+K — найти любую команду словами", u.more_open, true, h) {
+                if theme::tool_tile_sized(ui, set, Icon::More, "Ещё", &crate::cmds::fill("Ещё инструменты: свет, кисти, линейка, проверки\n{key:view.palette} — найти любую команду словами"), u.more_open, true, h) {
                     more_click = true;
                 }
                 let tile = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
@@ -3231,7 +3239,7 @@ fn ui_system(
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
             egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, view_rect.bottom() - 18.0)).show(&ctx, |ui| {
                 egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                    let r = ui.label(egui::RichText::new(m).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
+                    let r = ui.label(egui::RichText::new(m.as_str()).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
                     theme::mark(ui.ctx(), "toast", r.rect);
                 });
             });
@@ -3399,7 +3407,7 @@ fn ui_system(
                     actions.push(Action::Minimap { show: None, refresh: true, path: None });
                 }
                 if !mm.stale(rev) || mm.busy || mm.queued {
-                    ui.label(kb("щелчок — перелететь туда · Esc — закрыть"));
+                    ui.label(kb(&cmds::fill("{mouse:left} — перелететь туда · Esc — закрыть")));
                 }
             });
             let (Some(tid), false) = (mm_tex, mm.size.0 == 0) else { return };
@@ -3456,7 +3464,7 @@ fn ui_system(
                 let s = minimap::to_source(&mm, (hp.x - rect.min.x) / rect.width(), (hp.y - rect.min.y) / rect.height());
                 let near = unnamed.iter().filter(|(q, _)| q.distance(hp) < 10.0).map(|(_, n)| *n).collect::<Vec<_>>().join(", ");
                 let lead = if near.is_empty() { String::new() } else { format!("{near}\n") };
-                resp.clone().on_hover_text(format!("{lead}x {:.0}  y {:.0} · ПКМ — ещё", s[0], s[1]));
+                resp.clone().on_hover_text(format!("{lead}{}", cmds::fill(&format!("x {:.0}  y {:.0} · {{mouse:right}} — ещё", s[0], s[1]))));
             }
             resp.context_menu(|ui| {
                 let at = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
@@ -3612,6 +3620,7 @@ fn ui_system(
         if windows::settings(&ctx, u, &mut s) {
             u.settings_open = false;
         }
+        keybind::apply(&mut u.extra.bind, &mut s);
         if s != *settings {
             *settings = s.clamped();
         }
@@ -3774,6 +3783,7 @@ fn ui_system(
         actions.ui_report["menu_keys"] = serde_json::Value::Object(pairs(&u.extra.menu_keys));
         actions.ui_report["frame"] = u.frame.json();
         actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
+        actions.ui_report["bind"] = keybind::json(&u.extra.bind, &settings);
         actions.ui_report["texts"] = textaudit::report();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
@@ -3817,7 +3827,12 @@ fn ui_system(
         }
     }
     // a question on screen takes the keys: no hotkey reaches the map behind it
-    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some();
+    if !u.settings_open {
+        u.extra.bind.stop();
+    }
+    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some();
+    // menus, open combo lists and popups only: egui keeps hover hints out of its open-popup memory, so the map's
+    // keys still work while a hint is up (ux_tipkeys.py)
     u.popup_open = egui::Popup::is_any_open(&ctx);
     if crate::input::port_only() {
         check_strip(&ctx);
@@ -3901,7 +3916,7 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
         }
     });
     if u.block_shape == "outline" {
-        prop::note(ui, "Щёлкайте по земле углы контура. Щелчок по первому углу или Enter — блок встанет на высоту ниже. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
+        prop::note(ui, "Ставьте углы контура: {mouse:left} по земле. {mouse:left} по первому углу или Enter — блок встанет на высоту ниже. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
     }
     prop::row(ui, "Высота", "Высота нового блока", |ui| {
         prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
@@ -3949,7 +3964,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 prop::title(ui, "Кисть «Рассыпать»");
-                prop::row(ui, "Радиус", "Ctrl+колесо над картой", |ui| {
+                prop::row(ui, "Радиус", &cmds::fill("Ctrl + {mouse:wheel} над картой"), |ui| {
                     prop::field(ui, "scatter:radius", &mut u.scatter.radius, 16.0..=4096.0, 4.0, prop::Unit::Units, true);
                 });
                 prop::row(ui, "Густота", "Штук на квадрат 100 × 100 единиц (около 1,9 × 1,9 м)", |ui| {
@@ -3981,7 +3996,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                         for (k, m) in u.scatter.models.iter().enumerate() {
                             let name = crate::names::short(m);
-                            if theme::chip(ui, &u.icons, Some(Icon::Close), &name, None, true).on_hover_text(format!("{m}\nщелчок — убрать из кисти")).clicked() {
+                            if theme::chip(ui, &u.icons, Some(Icon::Close), &name, None, true).on_hover_text(format!("{m}\nнажмите — убрать из кисти")).clicked() {
                                 drop = Some(k);
                             }
                         }
@@ -3999,7 +4014,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             });
         }
         Tool::Foliage => {
-            // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
+            // the card says «нажмите на модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
             let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
             // below it the catalogue needs about 330 points for its search, filters and one row of tiles
             let room = (ui.available_height() - 330.0).max(150.0);
@@ -4053,7 +4068,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 prop::title(ui, "Кисть «Стереть»");
-                prop::row(ui, "Радиус", "Ctrl+колесо над картой", |ui| {
+                prop::row(ui, "Радиус", &cmds::fill("Ctrl + {mouse:wheel} над картой"), |ui| {
                     prop::field(ui, "erase:radius", &mut u.erase_radius, 16.0..=4096.0, 4.0, prop::Unit::Units, true);
                 });
                 prop::section(ui, "Что стирать");
@@ -4091,10 +4106,10 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
                         }
                     }
                     (Some(_), None) => {
-                        prop::note(ui, "Щёлкните вторую точку");
+                        prop::note(ui, cmds::fill("Поставьте вторую точку: {mouse:left} по нужному месту"));
                     }
                     _ => {
-                        prop::note(ui, "Щёлкните первую точку");
+                        prop::note(ui, cmds::fill("Поставьте первую точку: {mouse:left} по нужному месту"));
                     }
                 }
                 prop::note(ui, format!("1 м ≈ {:.1} ед.; игрок — 72 × 32 ед.", UNITS_PER_M));
@@ -4125,8 +4140,8 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
 }
 
 /// The tooltip of every «Скрыть» button, for the panels outside this module.
-pub fn hidden_tip() -> &'static str {
-    hidden_ui::HIDE_TIP
+pub fn hidden_tip() -> String {
+    hidden_ui::hide_tip()
 }
 
 /// «Растения»: paint while the button is held, Shift erases, Alt+click takes the model under the cursor.

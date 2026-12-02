@@ -204,6 +204,13 @@ build_fence                 18  Ограда
 build_found                 18  Фундамент
 build_level_up              14  Этаж выше
 build_level_down            14  Этаж ниже
+act_unplinth                14  Отвязать цоколь от стены
+act_shape_cut               18  Вырезать форму: дыра насквозь или только форма
+shape_circle                16  Форма: круг
+shape_rect                  16  Форма: прямоугольник
+shape_arch                  16  Форма: арка
+shape_polygon               16  Форма: многоугольник
+shape_points                16  Форма: по точкам
 file_open                   18  Открыть карту
 file_save_as                18  Сохранить как
 file_version                18  Сохранить версию (имя_v012.vmf)

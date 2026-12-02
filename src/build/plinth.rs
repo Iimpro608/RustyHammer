@@ -305,6 +305,30 @@ pub fn kept_alone(parts: &[Found], gone: &[u64]) -> Vec<(u64, Built)> {
     out
 }
 
+/// A kept plinth that carried walls a delete of `gone` takes (all but those in `kept`, written again for a room
+/// left standing): its outline cut back to the walls still on it, so it does not stay under the removed room.
+/// None when it keeps its outline. Only for a plinth square to the axes; one turned stays as it is.
+pub fn fitted_after(parts: &[Found], e: u64, gone: &[u64], kept: &[u64]) -> Option<Vec<V2>> {
+    let f = parts.iter().find(|x| x.ent == e)?;
+    let s = slab_of(f)?;
+    let on = riders_all(parts);
+    let r = on.get(&e)?;
+    let stay: Vec<Wall> = r
+        .iter()
+        .filter(|w| !gone.contains(w) || kept.contains(w))
+        .filter_map(|w| parts.iter().find(|x| x.ent == *w))
+        .filter_map(|x| if let Part::Wall(w) = &x.built.part { Some(w.clone()) } else { None })
+        .collect();
+    if stay.len() == r.len() || stay.is_empty() {
+        return None;
+    }
+    let p = Rect::of(&s.poly)?;
+    let b = walls_box(&stay)?;
+    let q = Rect { x0: p.x0.max(b.x0), y0: p.y0.max(b.y0), x1: p.x1.min(b.x1), y1: p.y1.min(b.y1) };
+    let same = (q.x0 - p.x0).abs() + (q.y0 - p.y0).abs() + (q.x1 - p.x1).abs() + (q.y1 - p.y1).abs() < 1e-6;
+    (!same && q.area() > 0.0).then(|| q.poly())
+}
+
 fn wall_box(w: &Wall) -> Rect {
     let e = w.t / 2.0 + LEDGE;
     Rect { x0: w.a[0].min(w.b[0]) - e, y0: w.a[1].min(w.b[1]) - e, x1: w.a[0].max(w.b[0]) + e, y1: w.a[1].max(w.b[1]) + e }
@@ -476,6 +500,10 @@ mod tests {
         let after: Vec<Found> = parts.iter().filter(|f| !gone.contains(&f.ent) && f.ent != 10).cloned().chain([Found { ent: 10, solids: vec![], built: kept[0].1.clone() }]).collect();
         assert_eq!(of_group(&after, "r2"), vec![10]);
         assert!(kept_alone(&parts, &[2]).is_empty());
+        // cut back to the second room's walls: the shared wall 2 stays, written again for "r2"
+        let p = fitted_after(&parts, 10, &gone, &[2]).expect("cut back");
+        assert_eq!(Rect::of(&p), Some(Rect { x0: 248.0, y0: -8.0, x1: 520.0, y1: 200.0 }));
+        assert_eq!(fitted_after(&parts, 10, &[2], &[]).map(|p| Rect::of(&p)), None, "every side still carries a wall");
         assert!(taken_along(&parts, &|e| e <= 4).is_empty());
         // the second room's far wall moved out: only that side of the block follows
         let mut w6 = parts[6].built.clone();

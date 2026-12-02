@@ -128,11 +128,32 @@ def patch(path, half=3):
     return [round(sum(p[i] for p in px) / len(px), 1) for i in range(3)]
 
 
+COVERED = []
+
+
 def look(name, eye, p):
     e.call(cmd='camera', pos=list(eye), ang=nightmap.aim(eye, p))
     settle(8)
     time.sleep(0.4)
+    # the window is shown, so input from outside the port can reach it; a window over the middle would be
+    # measured as the light
+    u = e.call(cmd='ui') or {}
+    if u.get('settings_open') or u.get('popup_open'):
+        if not COVERED:
+            check(False, f'{name}: the view is covered by a window this check did not open (settings {u.get("settings_open")}, popup {u.get("popup_open")}, pointer {u.get("pointer")}); closed, measuring on')
+        COVERED.append(name)
+        e.call(cmd='ui', settings=False)
+        e.call(cmd='input', steps=[{'key': 'Escape'}, {'wait': 4}])
+        settle(8)
     path = shot(name)
+    # a minimised window shoots as 1×1: wait a little for it to come back rather than read past the edge
+    t0 = time.time()
+    while Image.open(path).size[0] < 64 and time.time() - t0 < 20:
+        time.sleep(2.0)
+        path = shot(name)
+    if Image.open(path).size[0] < 64:
+        check(False, f'{name}: the window was minimised from outside and stayed so (shot {Image.open(path).size})')
+        return [0.0, 0.0, 0.0], path
     return patch(path), path
 
 

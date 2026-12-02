@@ -1731,6 +1731,10 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             for (id, kv) in &sets {
                 let mut h = world.resource::<Editor>().doc.head(*id).ok_or(format!("нет вещи {id}"))?;
                 for (k, v) in kv {
+                    // a number that is not one never reaches the file
+                    if v.as_str().is_some_and(|t| ["nan", "inf", "-inf", "+inf", "infinity", "-infinity"].contains(&t.trim().to_ascii_lowercase().as_str())) {
+                        return Err(format!("{k}: не число"));
+                    }
                     match v {
                         Value::Null => h.remove(k),
                         Value::String(v) => h.set(k, v.clone()),

@@ -137,7 +137,7 @@ fn pick(world: &mut World, cur: Vec2, r: Ray3d) -> Option<Vec<u64>> {
     let wall = crate::editor::cast(world, r.origin, *r.direction, &HashSet::new(), false).map(|h| h.t);
     let curves: Vec<(u64, Vec<[f64; 3]>)> = {
         let d = world.resource::<Drawn>();
-        d.ropes.iter().zip(&d.curves).map(|(r, c)| (r.ids[0], c.clone())).collect()
+        d.ropes.iter().zip(&d.curves).flat_map(|(r, c)| c.iter().map(|piece| (r.ids[0], piece.clone()))).collect()
     };
     let mut best: Option<(f32, u64)> = None;
     for (id, c) in curves {
@@ -222,7 +222,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         let ed = world.resource::<Editor>();
         rope::selected(&ed.doc, &world.resource::<Selection>().ids)
     };
-    if let Some(s) = sel {
+    if let Some(s) = sel.filter(|s| !s.odd) {
         let near = s.pts.iter().enumerate().filter_map(|(i, p)| screen(world, *p).map(|q| (i, q.distance(cur)))).filter(|(_, d)| *d < GRAB_PX).min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((idx, _)) = near {
             world.resource_mut::<UiState>().rope.drag = Some(Drag { start: s.ids[0], idx, pts: s.pts.clone(), on: s.on.clone(), moved: false });
@@ -325,6 +325,15 @@ pub fn draw(mut g: Gizmos<crate::mech::MechGizmos>, u: Res<UiState>, d: Res<Draw
     let Some(i) = d.ropes.iter().position(|r| r.ids.iter().any(|id| sel.ids.contains(id))) else { return };
     let r = &d.ropes[i];
     let accent = Color::srgb(0.45, 0.8, 1.0);
+    if r.odd {
+        for piece in r.pieces() {
+            line(&mut g, &piece, accent);
+        }
+        for p in &r.pts {
+            g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(*p))), 3.5, accent);
+        }
+        return;
+    }
     let (pts, slacks) = match (&u.rope.drag, u.rope.slack_drag) {
         (Some(dr), _) if dr.start == r.ids[0] => (dr.pts.clone(), r.slacks.clone()),
         (_, Some((id, s))) if id == r.ids[0] => (r.pts.clone(), vec![s as f64; r.pts.len()]),
@@ -376,9 +385,15 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
     let k = r.kind();
     super::prop::title(ui, k.map_or("Верёвка", |k| k.label));
     let len = r.length();
-    let deep = r.pts.windows(2).zip(&r.slacks).map(|(w, s)| rope::sag_depth(rope::dist(w[0], w[1]), *s)).fold(0.0, f64::max);
+    let deep = r.sags().into_iter().fold(0.0, f64::max);
     let r1 = ui.label(theme::dim(format!("{} точки · {} · провисает на {}", r.pts.len(), metres(len), metres(deep))));
     theme::mark(ui.ctx(), "rope:summary", r1.rect);
+    if r.odd {
+        let n = ui.label(egui::RichText::new(rope::ODD_NOTE).color(theme::WARN));
+        theme::mark(ui.ctx(), "rope:odd", n.rect);
+        ui.label(theme::faint(format!("Материал: {} · толщина {}", r.material, metres(r.width))));
+        return;
+    }
     super::prop::section(ui, "Вид");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -387,7 +402,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
             let b = theme::chip(ui, &u.icons, None, kk.label, None, on).on_hover_text(kk.what);
             theme::mark(ui.ctx(), format!("rope:kind:{}", kk.key), b.rect);
             if b.clicked() && !on {
-                actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(kk.width), kind: Some(kk.key.into()), wind: None }));
+                actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: Some(kk.key.into()), wind: None }));
             }
         }
     });

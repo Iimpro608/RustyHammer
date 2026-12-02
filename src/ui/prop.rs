@@ -183,9 +183,14 @@ pub fn metres(u: f64) -> String {
 pub fn parse_len(s: &str) -> Option<f64> {
     let t = s.trim().replace(',', ".");
     if let Some(u) = t.strip_suffix("ед.").or_else(|| t.strip_suffix("ед")) {
-        return u.trim().parse::<f64>().ok();
+        return finite(u);
     }
-    t.trim_end_matches('м').trim().parse::<f64>().ok().map(|m| m * UNITS_PER_M)
+    finite(t.trim_end_matches('м')).map(|m| m * UNITS_PER_M)
+}
+
+/// A typed number; «NaN», «inf» and the like are not one.
+pub fn finite(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// A number field and its unit on one line: drag it or type into it. `quiet` adds the second unit in faint

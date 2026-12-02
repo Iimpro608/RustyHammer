@@ -167,9 +167,13 @@ try:
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '0,1'}, {'key': 'Enter'}, frames=8)
     r = rope_with(R1)
     check(r and abs(r['width'] - 0.1 * UPM) < 0.05, f'«0,1» typed: 10 cm thick: {r and r["width"]}')
+    R.cclick('rope:width', frames=4)
+    ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'NaN'}, {'key': 'Enter'}, frames=8)
+    r = rope_with(R1)
+    check(r and abs(r['width'] - 0.1 * UPM) < 0.05 and R.head(R1).get('Width') == R.head(r1['ids'][1]).get('Width'), f'«NaN» typed: the thickness stays: {r and r["width"]}')
     R.cclick('rope:kind:chain', frames=8)
     r = rope_with(R1)
-    check(r and r['kind'] == 'chain' and r['material'] == 'cable/chain.vmt' and r['width'] == 4, f'«Цепь»: the chain material, its own width: {r}')
+    check(r and r['kind'] == 'chain' and r['material'] == 'cable/chain.vmt' and abs(r['width'] - 0.1 * UPM) < 0.05, f'«Цепь»: the chain material, the thickness typed stays: {r and (r["kind"], r["width"])}')
     R.ctrl('z')
     r = rope_with(R1)
     check(r and r['kind'] == 'rope' and abs(r['width'] - 0.1 * UPM) < 0.05, f'one undo: rope again, 10 cm: {r and (r["kind"], r["width"])}')
@@ -322,6 +326,92 @@ try:
         d4 = bn.get(R.head(r4['ids'][1]).get('targetname'), {}) if r4 else {}
         check(d4.get('parentname') == dn, f'BSP: the end on the door is parented to it: {d4.get("parentname")} (in the game: not verified)')
 
+    # 15. what the ends hang on: a pole made a door, renamed, copied, mirrored, deleted
+    if ed.rect('job:close'):
+        ed.click('job:close', frames=6)
+    ed.key('Escape')
+    R.cam(*cam_main)
+    r = rope_with(R1)
+    check(r and r['on'][1] == door and R.head(r['ids'][1]).get('parentname') == dn, f'the pole made a door: the end on it hangs on the door now: {r and r["on"]}')
+    R.click3((400, -8, g + 100))
+    info = ed.call(cmd='brush', op='info')
+    check(info.get('carried') == 0, f'the door card counts no rope end as a thing inside: {info.get("carried")} {info.get("carried_ids")}')
+    print(ed.shot('15_door_card'))
+    R.cclick('mech:name', frames=4)
+    ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'Ворота'}, {'key': 'Enter'}, frames=10)
+    dn2 = R.head(door).get('targetname')
+    check(dn2 and dn2 != dn and R.head(r1['ids'][1]).get('parentname') == dn2 and R.head(r4['ids'][1]).get('parentname') == dn2,
+          f'the door renamed: both ends on it follow the name: {dn} → {dn2}')
+    ed.key('Escape')
+
+    # only the door copied: the ropes stay, none is copied
+    n0 = len(ropes())
+    R.click3((400, -8, g + 100))
+    R.ctrl('d')
+    d1 = R.owner(R.picked()[0]).get('id') if R.picked() else None
+    check(d1 and d1 != door and R.head(d1).get('classname') == 'func_door' and len(ropes()) == n0, f'Ctrl+D of the door alone: a second door {d1}, no rope copied: {len(ropes())} ropes')
+    R.ctrl('z')
+    ed.key('Escape')
+
+    # both poles copied: both ropes between them copied, each hanging on the copies
+    R.click3((0, -8, g + 100))
+    R.click3((400, -8, g + 100), shift=True)
+    check(len(R.picked()) == 2, f'both poles picked: {R.picked()}')
+    keep = {x['ids'][0] for x in ropes()}
+    R.ctrl('d')
+    new = [x for x in ropes() if x['ids'][0] not in keep]
+    owners = {R.owner(b).get('id') for b in R.picked()}
+    doors = [i for i in owners if i and i != door and R.head(i).get('classname') == 'func_door']
+    door2 = doors[0] if len(doors) == 1 else None
+    d2n = R.head(door2).get('targetname') if door2 else None
+    check(len(new) == 2 and door2, f'Ctrl+D of both poles: both ropes copied: {len(new)}, a second door {door2}')
+    for x in new:
+        hs = [R.head(i) for i in x['ids']]
+        names = [h.get('targetname') for h in hs]
+        check(x['on'][1] == door2 and x['on'][0] not in (pole1, None) and hs[1].get('parentname') == d2n and hs[0].get('NextKey') == names[1]
+              and not set(names) & {R.head(i).get('targetname') for y in ropes() if y['ids'][0] in keep for i in y['ids']},
+              f'the copied rope hangs on the copies, parented to the new door, its own chain: {x["on"]} {hs[1].get("parentname")} {names}')
+    print(ed.shot('15_copied_both'))
+    ci = ed.call(cmd='brush', op='info')
+    check(ci.get('carried') == 0, f'the copy counts no rope node as a thing inside: {ci.get("carried")} {ci.get("carried_ids")}')
+    R.ctrl('z')
+    check(len(ropes()) == n0, 'one undo: the copies gone')
+    ed.key('Escape')
+
+    # the door mirrored: the end stays on it
+    R.click3((400, -8, g + 100))
+    end_before = rope_with(R1)['points'][1]
+    ed.wait_rect('bar:arrange')
+    ed.click('bar:arrange', frames=6)
+    if ed.wait_rect('arrange:sel.mirror_x'):
+        ed.click('arrange:sel.mirror_x', frames=10)
+    r = rope_with(R1)
+    check(r and r['on'][1] == door and R.head(r['ids'][1]).get('rh_rope_on', '').split()[0] == str(door), f'mirrored: the end still on the door: {r and r["on"]} {r and r["points"][1]} (was {end_before})')
+    R.ctrl('z')
+    ed.key('Escape')
+
+    # the door deleted: the ends stay where they were and hang on nothing; one undo brings back both
+    R.click3((400, -8, g + 100))
+    e1, e4 = rope_with(R1)['points'][1], rope_with(r4['ids'][0])['points'][1]
+    ed.key('Delete', frames=10)
+    R.wait(lambda: not R.head(r1['ids'][1]).get('rh_rope_on'), 5)
+    h1, h4 = R.head(r1['ids'][1]), R.head(r4['ids'][1])
+    check(not h1.get('rh_rope_on') and not h1.get('parentname') and not h4.get('rh_rope_on') and not h4.get('parentname'), f'the door deleted: its ends hang on nothing: {h1} {h4}')
+    check(near(rope_with(R1)['points'][1], e1, 0.01) and near(rope_with(r4['ids'][0])['points'][1], e4, 0.01), 'the ends stay where they were')
+    bents = R.draft()
+    if bents:
+        named = {e['kv'].get('targetname') for e in bents if e['kv'].get('targetname')}
+        orphans = [(e['kv'].get('classname'), e['kv'].get('parentname')) for e in bents if e['kv'].get('parentname') and e['kv']['parentname'] not in named]
+        check(not orphans, f'BSP: no parent pointing to a name that is gone: {orphans}')
+        check(not any(e['kv'].get('parentname') == dn2 for e in bents), 'BSP: no rope parented to the deleted door')
+    if ed.rect('job:close'):
+        ed.click('job:close', frames=6)
+    R.ctrl('z')
+    R.wait(lambda: R.head(r1['ids'][1]).get('rh_rope_on'), 5)
+    h1 = R.head(r1['ids'][1])
+    check(R.head(door).get('classname') == 'func_door' and (h1.get('rh_rope_on') or '').split()[:1] == [str(door)] and h1.get('parentname') == dn2, f'one undo: the door and the end on it back: {h1.get("rh_rope_on")} {h1.get("parentname")}')
+    ed.key('Escape')
+
     # 13. rope chains from a real map read as ropes, stay as written; an edit rewrites only that chain
     if ed.rect('job:close'):
         ed.click('job:close', frames=6)
@@ -380,6 +470,40 @@ try:
         fc = [x['kv'] for x in vmf_ents(t4) if x['kv'].get('targetname') in names0]
         check(len(fc) == 2 and all(x.get('RopeMaterial') == 'cable/cable.vmt' and x.get('Slack') == '8' for x in fc) and 'rh_rope' not in fc[0], f'it is a wire now, the rest of its keys kept: {fc}')
         ed.key('Escape')
+
+    # 16. chains made oddly elsewhere: a ring, a fork, one name twice; shown as they are, only to look at
+    R.save()
+    t5 = open(R.path, encoding='utf-8').read()
+
+    def ent(i, cls, name, nxt, at):
+        nk = f'\t"NextKey" "{nxt}"\n' if nxt else ''
+        return f'entity\n{{\n\t"id" "{i}"\n\t"classname" "{cls}"\n\t"targetname" "{name}"\n{nk}\t"Slack" "0"\n\t"Width" "3"\n\t"RopeMaterial" "cable/cable.vmt"\n\t"origin" "{at[0]:g} {at[1]:g} {at[2]:g}"\n}}\n'
+    z = g + 120
+    odd = [ent(98001, 'move_rope', 'ring_a', 'ring_b', (-300, 400, z)), ent(98002, 'keyframe_rope', 'ring_b', 'ring_c', (-100, 400, z)),
+           ent(98003, 'keyframe_rope', 'ring_c', 'ring_a', (-200, 400, z + 100)),
+           ent(98011, 'move_rope', 'fork_a', 'fork_c', (100, 400, z)), ent(98012, 'move_rope', 'fork_b', 'fork_c', (100, 400, z + 100)),
+           ent(98013, 'keyframe_rope', 'fork_c', '', (300, 400, z + 50))]
+    cut = blocks(t5)
+    last = max(i for i, (n, _) in enumerate(cut) if n in ('entity', 'world'))
+    pos = t5.index(cut[last][1]) + len(cut[last][1])
+    open(R.path, 'w', encoding='utf-8').write(t5[:pos] + '\n' + ''.join(odd) + t5[pos:])
+    R.reopen()
+    ring = rope_with(98001)
+    fork = rope_with(98011)
+    check(ring and ring['odd'] and sorted(ring['ids']) == [98001, 98002, 98003] and len(ring['spans']) == 3, f'a ring with no start: read as one rope, all three spans drawn: {ring and (ring["ids"], ring["spans"])}')
+    check(fork and fork['odd'] and sorted(fork['ids']) == [98011, 98012, 98013] and len(fork['spans']) == 2, f'a node named by two: one rope, both spans: {fork and (fork["ids"], fork["spans"])}')
+    R.cam([-200, 100, z + 50], [0, 90])
+    print(ed.shot('16_odd'))
+    R.click3((-200, 400, z))
+    check(selected() == [98001, 98002, 98003] and ed.rect('rope:odd') and not ed.rect('rope:slack'), f'a click takes the ring; its card only shows it: {selected()}')
+    print(ed.shot('16_odd_card'))
+    ed.key('Escape')
+    R.cam(*cam_main)
+    R.click3(mid)
+    R.cclick('rope:wind', frames=8)
+    R.save()
+    t6 = open(R.path, encoding='utf-8').read()
+    check(all(b in t6 for b in odd), 'another rope edited and saved: the odd chains as written')
 
     # 14. two hundred ropes in view: the frame time
     R.cam([500, -900, g + 420], [18, 90])

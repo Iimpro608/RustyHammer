@@ -169,7 +169,7 @@ fn row(ui: &mut egui::Ui, d: &cmds::Def, binds: &Binds, s: &mut Settings, b: &mu
         let r = key_cell(ui, &keys_line(binds, d.cmd), waiting, changed).on_hover_text(if waiting {
             "Нажмите новую клавишу, можно с Ctrl, Shift или Alt. Esc — отмена, Backspace или Delete — убрать клавишу"
         } else {
-            "Щёлкните и нажмите новую клавишу"
+            "Нажмите сюда, потом новую клавишу"
         });
         theme::mark(ui.ctx(), format!("keybind:key:{}", d.id), r.rect);
         if r.clicked() {
@@ -253,7 +253,7 @@ fn fits(text: &str, words: &[String]) -> bool {
 
 /// The page under «Набор клавиш».
 pub fn page(ui: &mut egui::Ui, s: &mut Settings, b: &mut BindUi) {
-    let r = prop::note(ui, "Щёлкните клавишу справа от действия и нажмите новую — можно с Ctrl, Shift или Alt. Esc — отмена, Backspace — убрать клавишу.");
+    let r = prop::note(ui, "Нажмите на клавишу справа от действия, потом новую — можно с Ctrl, Shift или Alt. Esc — отмена, Backspace — убрать клавишу.");
     theme::mark(ui.ctx(), "settings:keys_note", r.rect);
     ui.add_space(6.0);
     let r = ui.add(egui::TextEdit::singleline(&mut b.find).hint_text("Найти действие или клавишу").desired_width(ui.available_width()));
@@ -276,7 +276,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut Settings, b: &mut BindUi) {
     }
     let fixed: Vec<(&str, Vec<(&str, &str)>)> = std::iter::once(("Мышь и особые", super::extra::MOUSE))
         .chain(super::keypanel::FIXED.iter().copied())
-        .map(|(t, rows)| (t, rows.iter().copied().filter(|(k, w)| fits(&format!("{k} {w} {t}"), &words)).collect::<Vec<_>>()))
+        .map(|(t, rows)| (t, rows.iter().copied().filter(|(k, w)| fits(&crate::mouse::words(&format!("{k} {w} {t}")), &words)).collect::<Vec<_>>()))
         .filter(|(_, rows)| !rows.is_empty())
         .collect();
     if !fixed.is_empty() {
@@ -291,9 +291,9 @@ pub fn page(ui: &mut egui::Ui, s: &mut Settings, b: &mut BindUi) {
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui_with_layout(vec2(KEY_W, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                             ui.set_width(KEY_W);
-                            ui.add(egui::Label::new(RichText::new(*k).strong().size(12.5)).wrap());
+                            ui.add(egui::Label::new(RichText::new(crate::cmds::fill(k)).strong().size(12.5)).wrap());
                         });
-                        ui.add(egui::Label::new(RichText::new(*w).size(12.5)).wrap());
+                        ui.add(egui::Label::new(RichText::new(crate::cmds::fill(w)).size(12.5)).wrap());
                     });
                 }
             }

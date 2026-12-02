@@ -222,11 +222,11 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
                 None => (t, false),
             }
         }
-        None => (format!("{}: протяните по стене", u.cut.shape.label()), false),
+        None => (format!("{}: протяните {{mouse:drag}} по стене", u.cut.shape.label()), false),
     };
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cut_hint")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
+    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
     let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
     painter.galley(at, g, theme::TEXT);
@@ -263,7 +263,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             }
         });
     });
-    prop::note(ui, "Протяните по стене от одного угла проёма до другого — он прорежется насквозь. Размер идёт по сетке; Ctrl — без сетки. Правая кнопка — отменить, Esc — хватит.");
+    prop::note(ui, "Протяните {mouse:drag} по стене от одного угла проёма до другого — он прорежется насквозь. Размер идёт по сетке; Ctrl — без сетки. {mouse:right} — отменить, Esc — хватит.");
     if let Some(e) = &u.cut.last {
         prop::warn(ui, e.as_str());
     }
@@ -275,7 +275,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         }
     });
     prop::section(ui, "Своей формой");
-    prop::note(ui, "Поставьте блок нужной формы там, где нужна дыра. В «Выборе» щёлкните стену, потом с Shift этот блок и нажмите «Вычесть»: блок вырежется из стены и пропадёт.");
+    prop::note(ui, "Поставьте блок нужной формы там, где нужна дыра. В «Выборе» щёлкните {mouse:left} по стене, потом Shift + {mouse:left} по этому блоку и нажмите «Вычесть»: блок вырежется из стены и пропадёт.");
     prop::buttons(ui, |ui| {
         let b = ui.button("Вычесть").on_hover_text("Из выбранных блоков вырезается красный — меньший или выбранный последним");
         theme::mark(ui.ctx(), "cut:subtract", b.rect);

@@ -969,7 +969,7 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>) {
     if let Some(w) = worst.filter(|w| w.pct().is_some()) {
         chip.level = Some(w.level);
         chip.text = format!("Лимиты: {} {:.0}%", w.def.title.to_lowercase(), w.pct().unwrap_or(0.0) * 100.0);
-        chip.tip = format!("Самый полный предел движка — {}: {}. Щелчок — все лимиты.", w.def.title, w.level.ru());
+        chip.tip = format!("Самый полный предел движка — {}: {}. Нажмите — все лимиты.", w.def.title, w.level.ru());
         chip.over = rows.iter().filter(|r| r.level == Level::Over).map(|r| r.def.title.to_string()).collect();
     } else {
         chip.level = None;
@@ -1054,7 +1054,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
         if let Some(b) = st.scan.as_ref().map(|s| s.built.clone()).filter(|b| b.parts > 0) {
             let r = ui
                 .add(egui::Label::new(theme::dim(format!("Из них постройки «Строить»: {} частей · {} блоков · {} сторон", b.parts, b.brushes, b.sides))).sense(egui::Sense::click()))
-                .on_hover_text("Щелчок — выделить их блоки");
+                .on_hover_text("Нажмите — выделить их блоки");
             theme::mark(ui.ctx(), "limits:built", r.rect);
             if r.clicked() {
                 select_group(&mut actions, &Group { label: String::new(), amount: b.brushes, ids: b.solids.clone(), brushes: true });

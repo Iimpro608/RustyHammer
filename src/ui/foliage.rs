@@ -61,7 +61,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         let why = match cat.as_ref() {
             Some(c) if !c.ready() => "каталог моделей ещё собирается, наборы заполнятся сами".to_string(),
             Some(c) if c.items.is_empty() => "редактор не нашёл ни одной модели игры: проверьте папку Garry's Mod в настройках".to_string(),
-            _ => "подходящих моделей нет ни на карте, ни в каталоге, ни среди стандартных моделей игры; модель из каталога можно взять в кисть щелчком".to_string(),
+            _ => "подходящих моделей нет ни на карте, ни в каталоге, ни среди стандартных моделей игры; модель из каталога можно взять в кисть, нажав на её плитку".to_string(),
         };
         let verb = if empty.len() == 1 { "пуст" } else { "пусты" };
         prop::warn(ui, format!("{names} {verb}: {why}."));
@@ -119,7 +119,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
                         let on = u.foliage.own.as_deref() == Some(name.as_str());
                         let r = ui
                             .scope(|ui| add_tile(ui, !list.is_empty(), set_tile(&crate::names::capital(name), on, w), w)).inner
-                            .on_hover_text(format!("Мой набор\n{}\nПКМ — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", ")));
+                            .on_hover_text(crate::cmds::fill(&format!("Мой набор\n{}\n{{mouse:right}} — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))));
                         theme::mark(ui.ctx(), format!("foliage:own:{k}"), r.rect);
                         if r.clicked() {
                             u.foliage.models = list.clone();
@@ -140,7 +140,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
                         let r = ui
                             .scope(|ui| add_tile(ui, !u.foliage.models.is_empty(), set_tile("+ свой набор", false, w), w)).inner
                             .on_hover_text("Запомнить модели кисти плиткой")
-                            .on_disabled_hover_text("Сначала выберите модели: набор, щелчок в каталоге или Alt+щелчок по карте");
+                            .on_disabled_hover_text(crate::cmds::fill("Сначала выберите модели: набор, плитку в каталоге или Alt + {mouse:left} по дереву на карте"));
                         theme::mark(ui.ctx(), "foliage:own_new", r.rect);
                         if r.clicked() {
                             u.foliage_kit_name = Some(String::new());
@@ -159,7 +159,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         theme::mark(ui.ctx(), "foliage:workshop", r.rect);
     }
     if u.foliage.models.is_empty() {
-        let r = prop::warn(ui, "Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте");
+        let r = prop::warn(ui, "Выберите набор выше, нажмите на модель в каталоге ниже или Alt + {mouse:left} по дереву на карте");
         theme::mark(ui.ctx(), "foliage:pick_hint", r.rect);
     }
     // the card scrolls in a short box: it grows to show at least the tiles and the lines under them
@@ -207,7 +207,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
                         egui::Button::new(text).min_size(egui::vec2(0.0, 40.0))
                     }
                 };
-                let r = ui.add(b.fill(theme::PANEL)).on_hover_text(format!("{name}\n{m}\nщелчок — убрать из кисти"));
+                let r = ui.add(b.fill(theme::PANEL)).on_hover_text(format!("{name}\n{m}\nнажмите — убрать из кисти"));
                 theme::mark(ui.ctx(), format!("foliage:model:{k}"), r.rect);
                 if r.clicked() {
                     drop = Some(k);
@@ -232,7 +232,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             u.foliage.set_level(Density::ALL[k], &presets);
         }
     });
-    prop::row(ui, "Размер", "Колесо над картой", |ui| {
+    prop::row(ui, "Размер", "{mouse:wheel} над картой", |ui| {
         prop::field(ui, "foliage:radius", &mut u.foliage.radius, 16.0..=4096.0, 4.0, prop::Unit::Units, true);
     });
     let fine = |ui: &mut egui::Ui, u: &mut UiState| {
@@ -360,9 +360,10 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     });
     if p.area == AreaKind::Rect {
         let t = match p.rect {
-            Some(r) => format!("рамка {} × {} ед. — тяните по земле, чтобы задать другую", crate::names::num((r[2] - r[0]).abs() as f64, 0), crate::names::num((r[3] - r[1]).abs() as f64, 0)),
-            None => "Тяните рамку по земле".into(),
+            Some(r) => format!("рамка {} × {} ед. — протяните {{mouse:drag}} по земле, чтобы задать другую", crate::names::num((r[2] - r[0]).abs() as f64, 0), crate::names::num((r[3] - r[1]).abs() as f64, 0)),
+            None => "Протяните {mouse:drag} рамку по земле".into(),
         };
+        let t = crate::cmds::fill(&t);
         ui.label(if p.rect.is_none() { egui::RichText::new(t).color(theme::ACCENT) } else { theme::dim(t) });
     }
     ui.add_space(4.0);

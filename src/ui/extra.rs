@@ -565,7 +565,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.label(egui::RichText::new(title).strong().size(13.0));
                     ui.add_space(4.0);
                     let req = |op: &str, deg: Option<f64>| Action::Brush(crate::brushes::BrushReq { op: op.into(), deg, ..Default::default() });
-                    if !v.structure && item(ui, icons, Some(Icon::Select), "Выбрать всю постройку", "двойной щелчок", true) {
+                    if !v.structure && item(ui, icons, Some(Icon::Select), "Выбрать всю постройку", &cmds::fill("{mouse:double}"), true) {
                         push.push(Action::Brush(crate::brushes::BrushReq { op: "grow".into(), ..Default::default() }));
                         close = true;
                     }
@@ -719,7 +719,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(Action::Move { ids: None, to: Some(s), delta: None });
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::Copy), "Копию выбранного сюда", "Alt+щелчок", has_sel) {
+                    if item(ui, icons, Some(Icon::Copy), "Копию выбранного сюда", &cmds::fill("Alt + {mouse:left}"), has_sel) {
                         push.push(Action::Stamp { pos: s, vary: set_ref.place_vary, seed: None });
                         close = true;
                     }
@@ -868,7 +868,7 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
                         }
                     }
                     Single::Prop(skin, skins) if *skins > 1 => {
-                        let tip = format!("Окраска {} из {} — щелчок: следующая", skin + 1, skins);
+                        let tip = format!("Окраска {} из {} — нажмите: следующая", skin + 1, skins);
                         if theme::icon_button_sized(ui, icons, Icon::Skin, &tip, false, true, 24.0).clicked() {
                             push.push(Action::Set { ids: None, model: None, skin: Some((skin + 1) % skins), class: None, kv: None });
                         }
@@ -1188,7 +1188,7 @@ fn fix_sentence(p: &work::Problem) -> String {
         (Trouble::Twin, _) => "Удалит эту копию; вторая, такая же, останется на месте.".into(),
         (Trouble::Outside, _) => "Удалит вещь.".into(),
         (Trouble::NotStatic, _) => "Сменит класс на prop_dynamic; модель и место не меняются.".into(),
-        (Trouble::NoSpawn, _) => "Возьмёт «Игровые» с точкой появления: щёлкните по земле, где игрок должен появиться.".into(),
+        (Trouble::NoSpawn, _) => cmds::fill("Возьмёт «Игровые» с точкой появления: щёлкните {mouse:left} по земле, где игрок должен появиться."),
         _ => match p.kind.fix() {
             Some(f) => format!("Кнопка: {f}."),
             None => "Одной кнопкой не исправить.".into(),
@@ -1436,7 +1436,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &m
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             for k in &kinds {
                 let n = by_kind.get(k).map(|v| v.len()).unwrap_or(0);
-                if theme::chip(ui, icons, Some(k.icon()), k.label(), Some(n), !pr.off.contains(k) && n > 0).on_hover_text("Щелчок — показывать или прятать этот вид").clicked() {
+                if theme::chip(ui, icons, Some(k.icon()), k.label(), Some(n), !pr.off.contains(k) && n > 0).on_hover_text("Нажмите — показывать или прятать этот вид").clicked() {
                     toggle = Some(*k);
                 }
             }
@@ -1480,7 +1480,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &m
                         let sp = ui.spacing().item_spacing.x;
                         let fix_w = p.kind.fix_short().map_or(0.0, |f| ui.painter().layout_no_wrap(f.to_string(), egui::TextStyle::Small.resolve(ui.style()), TEXT).size().x + 2.0 * ui.spacing().button_padding.x + sp);
                         let w = (ui.available_width() - fix_w - 2.0 * (18.0 + sp) - 4.0).max(40.0);
-                        let resp = ui.add_sized([w, 18.0], egui::Label::new(format!("{name} — {}", p.detail)).truncate().halign(egui::Align::LEFT).sense(Sense::click())).on_hover_text(format!("№{} · щелчок — показать", p.id));
+                        let resp = ui.add_sized([w, 18.0], egui::Label::new(format!("{name} — {}", p.detail)).truncate().halign(egui::Align::LEFT).sense(Sense::click())).on_hover_text(format!("№{} · нажмите — показать", p.id));
                         theme::mark(ui.ctx(), format!("problem:row:{}", p.id), resp.rect);
                         if resp.clicked() {
                             focus = Some(p.id);
@@ -1621,7 +1621,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             }
         });
         ui.separator();
-        ui.label(theme::faint("Щелчок по строке — показать все на карте"));
+        ui.label(theme::faint("Нажмите строку — показать все на карте"));
         let row = |ui: &mut egui::Ui, name: &str, n: usize, extra: Option<String>| -> bool {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
             theme::mark(ui.ctx(), format!("stats:row:{name}"), rect);
@@ -1734,7 +1734,7 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     egui::Window::new("История").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("history")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([360.0, 480.0]).resizable(true).show(ctx, |ui| {
         let h = cx.hist;
         ui.label(theme::dim(format!("Шагов: {} · отменено и можно вернуть: {}", h.undo.len(), h.redo.len())));
-        ui.label(theme::faint("Щелчок по шагу — вернуть карту к нему; дальше идти тоже можно"));
+        ui.label(theme::faint("Нажмите шаг — вернуть карту к нему; дальше идти тоже можно"));
         egui::ScrollArea::vertical().id_salt("hist").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
             let now = h.undo.len();
             let mut line = |ui: &mut egui::Ui, k: usize, label: &str, n: usize, done: bool| {
@@ -1913,7 +1913,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         if m.mode == cx.view.mode {
             continue;
         }
-        let words = format!("режим работа {} {}", m.words, m.about);
+        let words = crate::mouse::words(&format!("режим работа {} {}", m.words, m.about));
         if let Some(s) = if q.is_empty() { None } else { score(&q, m.label, &words) } {
             items.push((s + 2, PalItem::Mode(m.mode), format!("Переключиться в режим «{}»", m.label), m.mode.key_text(), true));
         }
@@ -2051,13 +2051,13 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
 // ------------------------------------------------------------------------------------------ keys sheet
 
 pub const MOUSE: &[(&str, &str)] = &[
-    ("ПКМ + мышь", "осмотреться"),
-    ("ПКМ + W A S D", "лететь; E/Q или пробел — вверх и вниз, Shift — быстрее"),
-    ("ПКМ щелчком", "меню действий для того, что под курсором"),
-    ("Колесо", "скорость полёта; при «Поставить» — поворот вещи"),
-    ("Ctrl+колесо", "размер кисти"),
-    ("Shift + щелчок", "добавить к выбору; рамка — выбрать несколько"),
-    ("Alt + щелчок", "копия выбранного в это место (держать Alt и щёлкать дальше)"),
+    ("{mouse:rdrag}", "осмотреться"),
+    ("{mouse:rdrag} + W A S D", "лететь; E/Q или пробел — вверх и вниз, Shift — быстрее"),
+    ("{mouse:right}", "меню действий для того, что под курсором"),
+    ("{mouse:wheel}", "скорость полёта; при «Поставить» — поворот вещи"),
+    ("Ctrl + {mouse:wheel}", "размер кисти"),
+    ("Shift + {mouse:left}", "добавить к выбору; рамка — выбрать несколько"),
+    ("Alt + {mouse:left}", "копия выбранного в это место; пока держите Alt, каждое нажатие ставит ещё одну"),
     ("Tab", "следующее из того, что под курсором"),
     ("Z / X", "повернуть ставимую вещь"),
     ("Esc", "закрыть меню, закончить инструмент или поиск, снять выбор"),
@@ -2077,7 +2077,7 @@ pub type KeyRows = Vec<(&'static str, Vec<(String, &'static str)>)>;
 pub fn key_matches(s: &Settings, find: &str) -> KeyRows {
     let words: Vec<String> = find.split_whitespace().map(str::to_lowercase).collect();
     let fits = |text: String| words_match(&text, &words);
-    let mut out: KeyRows = vec![("Мышь и особые", MOUSE.iter().filter(|(k, v)| fits(format!("{k} {v}"))).map(|(k, v)| (k.to_string(), *v)).collect())];
+    let mut out: KeyRows = vec![("Мышь и особые", MOUSE.iter().filter(|(k, v)| fits(crate::mouse::words(&format!("{k} {v}")))).map(|(k, v)| (cmds::fill(k), *v)).collect())];
     for g in super::keybind::GROUPS {
         let rows = cmds::DEFS
             .iter()
@@ -2153,26 +2153,27 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::mo
     // in a work mode with nothing in hand: its number keys
     if u.tool == Tool::Select && sel == 0 {
         if let Some(line) = super::modebar::keys_line(mode, u.simple && !u.mode_more) {
-            return Some(line);
+            return Some(cmds::fill(&line));
         }
     }
-    match &u.tool {
-        Tool::Select | Tool::Move | Tool::Rotate => Some(match sel {
-            0 => format!("Щёлкните вещь · ПКМ щелчком — меню · {} — найти команду", k(Cmd::Palette)),
+    let line = match &u.tool {
+        Tool::Select | Tool::Move | Tool::Rotate => match sel {
+            0 => format!("{{mouse:left}} по вещи — выбрать · {{mouse:right}} — меню · {} — найти команду", k(Cmd::Palette)),
             1 => format!(
-                "{} двигать · {} вращать · {} на землю · {} где ещё такие · ПКМ — всё остальное",
+                "{} двигать · {} вращать · {} на землю · {} где ещё такие · {{mouse:right}} — всё остальное",
                 k(Cmd::ToolMove),
                 k(Cmd::ToolRotate),
                 k(Cmd::Ground),
                 k(Cmd::Where)
             ),
-            n => format!("{n} выбрано · {} группа · Alt+щелчок — копия сюда · ПКМ — «сделать естественно»", k(Cmd::Group)),
-        }),
-        Tool::Place(m) if m.is_empty() => Some("Выберите модель в каталоге справа, потом щёлкайте по земле".into()),
-        Tool::Place(_) => Some(format!(
-            "щелчок — поставить · колесо, Z/X — поворот · {} · Esc — хватит",
+            n => format!("{n} выбрано · {} группа · Alt + {{mouse:left}} — копия сюда · {{mouse:right}} — «сделать естественно»", k(Cmd::Group)),
+        },
+        Tool::Place(m) if m.is_empty() => "Выберите модель в каталоге справа, потом щёлкайте {mouse:left} по земле".into(),
+        Tool::Place(_) => format!(
+            "{{mouse:left}} — поставить · {{mouse:wheel}}, Z/X — поворот · {} · Esc — хватит",
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some(cmds::fill(&line))
 }

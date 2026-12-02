@@ -40,13 +40,13 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
     let c = egui::pos2(rect.right() - 11.0, rect.center().y + 1.0);
     ui.painter().add(egui::Shape::convex_polygon(vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 2.5)], theme::TEXT_DIM, egui::Stroke::NONE));
     theme::mark(ui.ctx(), "top:workmode", rect);
-    let resp = resp.on_hover_text(format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, щелчок выбирает только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len()));
+    let resp = resp.on_hover_text(crate::cmds::fill(&format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, щелчок {{mouse:left}} выбирает только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len())));
     egui::Popup::menu(&resp).width(330.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         for m in MODES.iter() {
             // the row is as tall as its wrapped line on what the mode is for
             let w = ui.available_width();
-            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, w - 44.0);
+            let about = ui.painter().layout(crate::cmds::fill(m.about), egui::FontId::proportional(11.0), theme::TEXT_FAINT, w - 44.0);
             let (r, row) = ui.allocate_exact_size(egui::vec2(w, (21.0 + about.size().y + 5.0).max(40.0)), egui::Sense::click());
             let here = m.mode == cur;
             if here {
@@ -79,14 +79,14 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
     let all = modes::tools(mode, false);
     if all.is_empty() {
         ui.add_space(4.0);
-        ui.add(egui::Label::new(theme::faint("Щелчок выбирает только вещи этого режима")).wrap());
+        ui.add(egui::Label::new(theme::faint(crate::cmds::fill("Щелчок {mouse:left} выбирает только вещи этого режима"))).wrap());
         return;
     }
     for (i, d) in shown.iter().enumerate() {
         let on = row == Some(d.id);
         let cap = keycap::mode_tool(i);
         let key = if i < 9 { format!(" ({})", i + 1) } else { String::new() };
-        let tip = format!("{}{key}\n{}", d.label, d.hint);
+        let tip = crate::cmds::fill(&format!("{}{key}\n{}", d.label, d.hint));
         let before = ui.cursor().min;
         if theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, cap.as_deref()) {
             run.push(d.cmd);
@@ -128,7 +128,7 @@ pub fn keys_line(mode: Mode, simple: bool) -> Option<String> {
     let keys: Vec<String> = modes::tools(mode, simple).iter().take(9).enumerate().map(|(i, d)| format!("{} {}", i + 1, d.label)).collect();
     let all = Mode::All.key_text();
     if keys.is_empty() {
-        return Some(format!("{}: щелчок выбирает только вещи этого режима · {all} — все инструменты", mode.def().label));
+        return Some(format!("{}: {{mouse:left}} выбирает только вещи этого режима · {all} — все инструменты", mode.def().label));
     }
     Some(format!("{}: {} · {all} — все инструменты", mode.def().label, keys.join(" · ")))
 }
@@ -238,7 +238,7 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
             world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
         }
     }
-    let tip = keys_line(m, world.resource::<Settings>().simple);
+    let tip = keys_line(m, world.resource::<Settings>().simple).map(|t| crate::mouse::words(&t));
     crate::wlog!("режим: {} ({})", m.def().label, tip.unwrap_or_default());
 }
 

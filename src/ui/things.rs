@@ -135,7 +135,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
     ui.add(egui::Label::new(egui::RichText::new(k.what).size(13.0).color(TEXT)).wrap());
     match k.key {
         "spawn" => {
-            super::prop::note(ui, "Щелчок по земле или полу. Колесо мыши или Z / X — повернуть, куда игрок будет смотреть.");
+            super::prop::note(ui, "Щёлкните {mouse:left} по земле или полу. {mouse:wheel} или Z / X — повернуть, куда игрок будет смотреть.");
         }
         "sound" => {
             ui.horizontal(|ui| {
@@ -154,11 +154,11 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             if let Some(s) = sound_picker(ui, t, set, actions, vfs, playing, "tool") {
                 t.sound = s;
             }
-            super::prop::note(ui, "Щелчок по месту ставит звук. Свои звуки — во вкладке «Ресурсы»: щелчок по звуку там берёт его сюда.");
+            super::prop::note(ui, "Щёлкните {mouse:left} по месту — там встанет звук. Свои звуки — во вкладке «Ресурсы»: нажмите там на звук, и он возьмётся сюда.");
         }
         _ => {
             let on_wall = matches!(k.mount, Mount::Surface(_));
-            super::prop::note(ui, if on_wall { "Щелчок по земле, стене или потолку: вещь смотрит от поверхности." } else { "Щелчок по земле или полу ставит её." });
+            super::prop::note(ui, if on_wall { "Щёлкните {mouse:left} по земле, стене или потолку: вещь смотрит от поверхности." } else { "Щёлкните {mouse:left} по земле или полу — там она встанет." });
         }
     }
 }
@@ -197,7 +197,7 @@ fn sound_picker(ui: &mut egui::Ui, t: &mut ThingUi, set: &IconSet, actions: &mut
                 let text = if own { format!("{s} · свой") } else { s.clone() };
                 let r = ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(if t.sound == *s { ACCENT } else { TEXT })).truncate().sense(Sense::click()));
                 theme::mark(ui.ctx(), format!("thing:{salt}:item:{i}"), r.rect);
-                if r.on_hover_text("Щелчок — взять этот звук").clicked() {
+                if r.on_hover_text("Нажмите — взять этот звук").clicked() {
                     pick = Some(s.clone());
                 }
             });

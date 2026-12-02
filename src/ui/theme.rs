@@ -44,8 +44,12 @@ pub const RADIUS: u8 = 5;
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("fira".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/FiraSans-Regular.ttf"))));
+    fonts.font_data.insert("mouse".into(), Arc::new(crate::mouse::font_data()));
     for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().insert(0, "fira".into());
+        let f = fonts.families.entry(fam).or_default();
+        f.insert(0, "fira".into());
+        // the mouse emblems of hints live in the private-use area no other font has
+        f.push("mouse".into());
     }
     ctx.set_fonts(fonts);
     let mut v = egui::Visuals::dark();

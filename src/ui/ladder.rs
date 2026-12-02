@@ -90,7 +90,7 @@ fn start(world: &mut World, r: Ray3d) {
             u.ladder.drag = Some(Drag { a: p, n: ladder::level(n).unwrap(), wall_top: top, plan: None });
             u.ladder.last = None;
         }
-        Some(_) => u.ladder.last = Some("Лестницу ставят к отвесной стене: нажмите на стену внизу и тяните вверх".into()),
+        Some(_) => u.ladder.last = Some("Лестницу ставят к отвесной стене: протяните {mouse:drag} по стене снизу вверх".into()),
         None => u.ladder.last = Some("Наведите на стену или на модель лестницы".into()),
     }
 }
@@ -134,7 +134,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                 world.resource_mut::<Actions>().push(Action::Mech(req));
             }
             Some(p) => world.resource_mut::<UiState>().ladder.last = p.refuse.clone().map(|r| format!("Лестница не поставлена: {r}")),
-            None => world.resource_mut::<UiState>().ladder.last = Some("Нажмите на стену внизу и тяните вверх".into()),
+            None => world.resource_mut::<UiState>().ladder.last = Some("Протяните {mouse:drag} по стене снизу вверх".into()),
         }
         return;
     }
@@ -194,23 +194,23 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
             }
             (t, warn)
         }
-        None => ("Лестница: нажмите на стену внизу и тяните вверх".to_string(), false),
+        None => ("Лестница: протяните {mouse:drag} по стене снизу вверх".to_string(), false),
     };
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ladder_hint")));
-    let g = painter.layout(text, egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT }, 360.0);
+    let g = painter.layout(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT }, 360.0);
     let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
     painter.galley(at, g, theme::TEXT);
 }
 
 /// What a ladder is, said once on the tool's card and on a ladder's own card.
-pub const WHAT: &str = "В игре лестница не видна: это путь, по которому лезут. Игрок подходит и лезет вверх (W) или нажимает E, глядя на неё; наверху сам сходит на пол. Чтобы её было видно, поставьте у стены модель лестницы — щелчок этим инструментом по модели подгонит путь под неё.";
+pub const WHAT: &str = "В игре лестница не видна: это путь, по которому лезут. Игрок подходит и лезет вверх (W) или нажимает E, глядя на неё; наверху сам сходит на пол. Чтобы её было видно, поставьте у стены модель лестницы и щёлкните {mouse:left} по ней этим инструментом — путь подгонится под неё.";
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     use super::prop;
     prop::title(ui, "Приставная лестница");
-    prop::note(ui, "Нажмите на стену у самого низа и тяните вверх, до верха стены или площадки. Зелёная линия — путь игрока, розовые кольца — где он сходит. Ctrl — без сетки, правая кнопка — отменить, Esc — хватит.");
+    prop::note(ui, "Протяните {mouse:drag} по стене от самого низа вверх, до верха стены или площадки. Зелёная линия — путь игрока, розовые кольца — где он сходит. Ctrl — без сетки, {mouse:right} — отменить, Esc — хватит.");
     prop::section(ui, "Как она работает");
     prop::note(ui, WHAT);
     if let Some(e) = &u.ladder.last {
@@ -234,7 +234,7 @@ pub fn card(ui: &mut egui::Ui, u: &UiState, actions: &mut Actions, ed: &Editor, 
     if let (Some(a), Some(b)) = (z("point0"), z("point1")) {
         ui.label(format!("Высота {} м ({:.0} ед.)", metres((b - a).abs()), (b - a).abs()));
     }
-    ui.label(theme::faint(WHAT));
+    ui.label(theme::faint(crate::cmds::fill(WHAT)));
     match u.ladder.warns.as_ref().filter(|w| w.0 == id) {
         Some((_, w)) if !w.is_empty() => {
             for w in w {

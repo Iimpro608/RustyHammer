@@ -542,7 +542,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(420.0);
             ui.label(egui::RichText::new("Новый рельеф").strong());
-            ui.label(theme::dim("Протяните прямоугольник по земле. Края встанут вровень с землёй вокруг, середина — плавно между ними; дальше лепите кистью «Рельеф»."));
+            ui.label(theme::dim(crate::cmds::fill("Протяните {mouse:drag} прямоугольник по земле. Края встанут вровень с землёй вокруг, середина — плавно между ними; дальше лепите кистью «Рельеф».")));
             ui.horizontal(|ui| {
                 ui.label(theme::dim("Густота"));
                 for (p, label) in [(2, "5×5"), (3, "9×9"), (4, "17×17")] {
@@ -558,7 +558,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
                 theme::mark(ui.ctx(), "terrain_new:ask", r.rect);
                 ui.label(theme::dim(crate::cmds::fill("Земля в прямоугольнике станет новой: края — вровень с землёй вокруг, середина — плавно между ними. Краска и вещи на земле останутся. Вернуть — {key:edit.undo}.")));
                 if a.partly_empty {
-                    let r = ui.label(theme::dim("Где земли нет, ничего не появится: там протяните прямоугольник отдельно."));
+                    let r = ui.label(theme::dim(crate::cmds::fill("Где земли нет, ничего не появится: там протяните {mouse:drag} прямоугольник отдельно.")));
                     theme::mark(ui.ctx(), "terrain_new:partly_empty", r.rect);
                 }
                 ui.horizontal(|ui| {

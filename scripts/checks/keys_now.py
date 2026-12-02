@@ -170,7 +170,7 @@ e.check(until(lambda: e.ui().get('tool') == 'Select', 2), f'Esc ends placing ({e
 # ---------------------------------------------------------------- sculpting
 e.call(cmd='tool', name='terrain')
 e.inp({'move': centre(vr)}, {'wait': 4}, frames=6)
-e.check(until(lambda: state() == 'terrain', 3) and has('колесо'), f'sculpting: the wheel is listed ({state()})')
+e.check(until(lambda: state() == 'terrain', 3) and has('[колесо]'), f'sculpting: the wheel is listed ({state()})')
 r0 = (e.ui().get('terrain_tool') or {}).get('radius')
 e.inp({'wheel': 1.0}, {'wait': 3}, frames=6)
 r1 = (e.ui().get('terrain_tool') or {}).get('radius')

@@ -295,7 +295,7 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     });
     let r = theme::chip(ui, &u.icons, None, "Приставить лестницу…", None, false);
     named(ui, "mech:ladder", &r);
-    if super::cutout::taken(&r.on_hover_text("Лестница, по которой лезут вверх по этой стене: нажмите на стену внизу и тяните вверх")) {
+    if super::cutout::taken(&r.on_hover_text(crate::cmds::fill("Лестница, по которой лезут вверх по этой стене: протяните {mouse:drag} по стене снизу вверх"))) {
         actions.tool_req = Some(crate::actions::ToolReq::Ladder);
     }
     if head.as_ref().is_none_or(|(_, h)| h.class().eq_ignore_ascii_case("func_detail")) {
@@ -665,7 +665,7 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
     if !moments.is_empty() || !ix.links.is_empty() {
         theme::section(ui, "Что происходит");
         if ix.links.is_empty() {
-            ui.label(theme::faint("Пока ничего. «Добавить действие» — и щёлкните в окне по вещи, с которой это сделать."));
+            ui.label(theme::faint(crate::cmds::fill("Пока ничего. «Добавить действие» — и щёлкните {mouse:left} в окне по вещи, с которой это сделать.")));
         }
         for l in &ix.links {
             ui.horizontal_wrapped(|ui| {
@@ -673,7 +673,7 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
                 ui.label(egui::RichText::new(format!("{} →", l.moment)).color(theme::TEXT_DIM));
                 let broken = l.targets.is_empty() && !l.row.target.starts_with('!');
                 let t = egui::RichText::new(&l.target_name).color(if broken { theme::WARN } else { theme::ACCENT });
-                let r = ui.add(egui::Label::new(t).sense(egui::Sense::click())).on_hover_text(if broken { "Такой вещи на карте нет" } else { "Щелчок — выбрать её" });
+                let r = ui.add(egui::Label::new(t).sense(egui::Sense::click())).on_hover_text(if broken { "Такой вещи на карте нет" } else { "Нажмите — выбрать её" });
                 theme::mark(ui.ctx(), format!("mech:link:{}:target", l.index), r.rect);
                 if r.clicked() && l.targets.len() == 1 {
                     actions.push(Action::Mech(MechReq::Select { id: l.targets[0], focus: false }));
@@ -699,7 +699,7 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
         for (from, row) in &ix.incoming {
             let (fclass, _, _) = ix.info_of(*from);
             let text = format!("{}: {} → {}", ix.title_of(*from), mech::moment_label(&fclass, &row.event), mech::act_label(h.class(), &row.input));
-            let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_DIM)).sense(egui::Sense::click())).on_hover_text("Щелчок — выбрать, откуда это");
+            let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_DIM)).sense(egui::Sense::click())).on_hover_text("Нажмите — выбрать, откуда это");
             if r.clicked() {
                 actions.push(Action::Mech(MechReq::Select { id: *from, focus: false }));
             }
@@ -726,7 +726,7 @@ fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edito
     }
     if let Some((from, _)) = &u.mech.pick {
         if *from == id {
-            ui.label(egui::RichText::new("Щёлкните в окне по вещи, с которой это сделать").color(theme::ACCENT));
+            ui.label(egui::RichText::new(crate::cmds::fill("Щёлкните {mouse:left} в окне по вещи, с которой это сделать")).color(theme::ACCENT));
             let r = ui.button("Отмена");
             theme::mark(ui.ctx(), "mech:pick:cancel", r.rect);
             if r.clicked() {

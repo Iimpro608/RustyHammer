@@ -615,7 +615,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
             }
         });
         if i == 3 && t.auto_roles[3].is_some() {
-            prop::row(ui, "Выше чем", "Высота, с которой начинаются вершины; Alt+щелчок по земле — взять её", |ui| {
+            prop::row(ui, "Выше чем", "Высота, с которой начинаются вершины; Alt + {mouse:left} по земле — взять её", |ui| {
                 let mut h = t.auto_rules.high.unwrap_or(512.0);
                 let r = prop::field(ui, "auto:high", &mut h, -65536.0..=65536.0, 4.0, prop::Unit::Units, true);
                 if r.changed() || t.auto_rules.high.is_none() {
@@ -653,7 +653,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
             let r = ui.colored_label(theme::ACCENT, s.as_str());
             theme::mark(&ctx, "auto:said", r.rect);
         }
-        prop::note(ui, "Наведите — на земле видно, что получится; щелчок красит круг");
+        prop::note(ui, "Наведите — на земле видно, что получится; {mouse:left} — покрасить круг");
         prop::buttons(ui, |ui| {
             let r = ui.button("Покрасить выделенную землю…").on_hover_text("Земля, выделенная в «Гранях»: сначала будет видно, что получится");
             theme::mark(&ctx, "auto:selection", r.rect);

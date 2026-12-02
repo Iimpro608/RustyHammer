@@ -2698,7 +2698,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         }
         Action::Ui(req) => {
             if req == UiReq::default() {
-                Ok(world.resource::<Actions>().ui_report.clone())
+                let mut r = world.resource::<Actions>().ui_report.clone();
+                // emblems read as «[ЛКМ]», and where they were painted
+                crate::mouse::mark_json(&mut r);
+                r["mouse"] = crate::mouse::report();
+                Ok(r)
             } else {
                 world.resource_mut::<Actions>().ui_req.push(req);
                 Ok(json!({"queued": true}))

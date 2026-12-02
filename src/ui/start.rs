@@ -483,7 +483,7 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
     let w = area.width().min(760.0);
     let steps = [
         ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, {key:file.open} или перетащите файл в окно."),
-        ("Осмотритесь", "Правая кнопка мыши — повернуть взгляд, с ней W A S D — лететь, колесо — скорость. Щелчок выбирает вещь, стрелки на ней двигают."),
+        ("Осмотритесь", "Зажмите {mouse:rdrag} и ведите мышь — взгляд повернётся; не отпуская, W A S D — лететь, {mouse:wheel} — скорость. Щелчок {mouse:left} выбирает вещь, стрелки на ней двигают её."),
         ("Сохраните", "{key:file.save}. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
     ];
     let h = 96.0 * steps.len() as f32 + 150.0;
@@ -682,7 +682,7 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     let h = h.union(p.text(head + egui::vec2(h.width() + 10.0, 7.0), egui::Align2::LEFT_TOP, n.to_string(), egui::FontId::proportional(14.0), TEXT_FAINT));
     theme::mark(ui.ctx(), "start:recent:head", h);
     // the key hint only where it does not run into the heading
-    let keys = p.layout_no_wrap("Enter — открыть · стрелки — выбрать · правая кнопка — ещё".into(), egui::FontId::proportional(12.5), TEXT_FAINT);
+    let keys = p.layout_no_wrap(crate::cmds::fill("Enter — открыть · стрелки — выбрать · {mouse:right} — ещё"), egui::FontId::proportional(12.5), TEXT_FAINT);
     let kr = egui::Rect::from_min_size(egui::pos2(area.right() - keys.size().x, area.top() + 7.0), keys.size());
     if kr.left() > h.right() + 24.0 {
         p.galley(kr.min, keys, TEXT_FAINT);

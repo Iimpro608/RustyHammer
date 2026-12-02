@@ -246,7 +246,7 @@ fn house_card(ui: &mut egui::Ui, b: &mut BuildUi) {
     prop::section(ui, "Вид");
     chips(ui, "Крыша", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
     prop::toggle(ui, "Двери и ставни", "В проёмы встанут модели двери и ставней", "build:house_leaf", &mut b.house_leaf);
-    prop::note(ui, crate::cmds::fill("Щелчок {mouse:left} ставит дом целиком одним шагом, {key:edit.undo} убирает его. R поворачивает дверь в другую сторону. Потом любую стену, проём или крышу меняет «Править»."));
+    prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} — дом встанет целиком, одним шагом; {key:edit.undo} убирает его. R поворачивает дверь в другую сторону. Потом любую стену, проём или крышу меняет «Править»."));
 }
 
 /// The browser picked a material for the card.
@@ -312,16 +312,16 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         let kinds = [
             (Icon::BuildRoom, Kind::House.name(), "Готовый дом: размер и комнаты на выбор, потом всё правится"),
             (Icon::BuildWall, Kind::Wall.name(), "{mouse:drag} по земле — стена; {mouse:left} по точкам — цепочка стен"),
-            (Icon::BuildRoom, Kind::Room.name(), "{mouse:drag} прямоугольник — четыре стены, пол и потолок разом"),
+            (Icon::BuildRoom, Kind::Room.name(), "Зажмите {mouse:left} и протяните прямоугольник — появятся четыре стены, пол и потолок"),
             (Icon::BuildFloor, Kind::Floor.name(), "{mouse:left} внутри стен — пол на всю комнату; {mouse:drag} — прямоугольник"),
             (Icon::BuildCeiling, Kind::Ceiling.name(), "{mouse:left} внутри стен — потолок под их верхом; {mouse:drag} — прямоугольник"),
             (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
             (Icon::BuildRoof, Kind::Roof.name(), "{mouse:left} по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу"),
-            (Icon::BuildStairs, Kind::Stairs.name(), "{mouse:drag} от низа к верху — прямая лестница на этаж; к двери — до её порога"),
+            (Icon::BuildStairs, Kind::Stairs.name(), "Зажмите {mouse:left} внизу и тяните вверх — прямая лестница на этаж; если тянуть к двери — до её порога"),
             (Icon::BuildFence, Kind::Fence.name(), "{mouse:drag} по земле — жерди или частокол"),
-            (Icon::BuildFound, Kind::Found.name(), "{mouse:drag} прямоугольник — каменное основание, стены встанут на него"),
-            (Icon::BuildFound, Kind::Tower.name(), "{mouse:drag} от середины к краю — круглая или квадратная башня"),
-            (Icon::BuildStairs, Kind::Ramp.name(), "{mouse:drag} от низа к верху — наклонный клин: пандус, откос"),
+            (Icon::BuildFound, Kind::Found.name(), "Зажмите {mouse:left} и протяните прямоугольник — каменное основание, стены встанут на него"),
+            (Icon::BuildFound, Kind::Tower.name(), "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня"),
+            (Icon::BuildStairs, Kind::Ramp.name(), "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос"),
             (Icon::BuildOpening, Kind::Arch.name(), "{mouse:drag} поперёк прохода — арка на двух опорах"),
             (Icon::Select, Kind::Edit.name(), "{mouse:left} по постройке — её маркеры и значения на карточке"),
         ];
@@ -385,7 +385,7 @@ fn site_rows(ui: &mut egui::Ui, b: &mut BuildUi, view: Kind) {
 fn level_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
     prop::section(ui, "Уровень");
     let text = match b.level {
-        None => crate::cmds::fill("По земле: постройка встаёт туда, где щёлкнули {mouse:left}"),
+        None => crate::cmds::fill("По земле: постройка встаёт туда, где нажали {mouse:left}"),
         Some(z) => format!("Этаж на высоте {}: на стенах и перекрытиях этой высоты; рядом с ними нет — на земле", metres_short(z)),
     };
     ui.add(egui::Label::new(theme::dim(text)).wrap());
@@ -480,7 +480,7 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
         }
         let Some(s) = b.sel.clone() else {
             prop::section(ui, "Править");
-            prop::note(ui, crate::cmds::fill("Щёлкните {mouse:left} по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет."));
+            prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет."));
             return;
         };
         prop::section(ui, &s.label);
@@ -508,7 +508,7 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
                     }
                 }
                 if s.group.is_some() {
-                    let r = ui.button("Копия дома").on_hover_text(crate::cmds::fill("Весь дом с комнатами, крышами и лестницами идёт за указателем: R поворачивает, щелчок {mouse:left} ставит"));
+                    let r = ui.button("Копия дома").on_hover_text(crate::cmds::fill("Весь дом с комнатами, крышами и лестницами идёт за указателем: R поворачивает, {mouse:left} — поставить"));
                     theme::mark(ui.ctx(), "build:copy_house", r.rect);
                     if r.clicked() {
                         if let Some(x) = b.sel.as_mut() {
@@ -600,7 +600,7 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
             prop::section(ui, "Размер");
             num_row(ui, expert, "Подъём", &tip, "rise", &mut b.rise, 8.0..=1024.0, &[(48.0, None), (96.0, None), (floor, Some("на этаж"))], Unit::Len);
             num_row(ui, expert, "Ширина", "", "stair_w", &mut b.stair_w, 16.0..=512.0, &[(32.0, None), (48.0, None), (64.0, None), (96.0, None)], Unit::Len);
-            prop::note(ui, "Тяните {mouse:drag} от низа к верху; к двери — до её порога.");
+            prop::note(ui, "Зажмите {mouse:left} внизу и тяните вверх; если тянуть к двери — до её порога.");
             return;
         }
         Kind::Fence => {
@@ -615,7 +615,7 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
                     b.draw = None;
                 }
             }
-            prop::note(ui, "Щелчками {mouse:left} — ограда вокруг двора; щелчок по первому столбу замыкает её.");
+            prop::note(ui, "Ставьте столбы: {mouse:left} по каждой точке — ограда пойдёт вокруг двора; нажатие по первому столбу замыкает её.");
             return;
         }
         Kind::House if !editing => {

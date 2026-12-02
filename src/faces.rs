@@ -809,7 +809,7 @@ pub fn card(ui: &mut egui::Ui, _set: &IconSet, actions: &mut Actions, v: &FaceVi
 fn card_rows(ui: &mut egui::Ui, actions: &mut Actions, v: &FaceView, f: &mut FaceUi, vfs: &Arc<Vfs>) {
     prop::title(ui, "Грани и материал");
     if v.count == 0 {
-        prop::note(ui, "Щёлкните {mouse:left} по грани постройки или стены. Shift + {mouse:left} — добавить ещё, Alt + {mouse:left} — взять вид этой грани.");
+        prop::note(ui, "Нажмите {mouse:left} по грани постройки или стены. Shift + {mouse:left} — добавить ещё, Alt + {mouse:left} — взять вид этой грани.");
         if v.brushes > 0 {
             prop::note(ui, format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных блоков ({}).", v.brushes));
         }
@@ -846,7 +846,7 @@ fn card_rows(ui: &mut egui::Ui, actions: &mut Actions, v: &FaceView, f: &mut Fac
             if b.clicked() {
                 f.browser = true;
             }
-            let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text(crate::cmds::fill("Следующий щелчок {mouse:left} по грани берёт её материал, масштаб и поворот (то же — Alt + {mouse:left})"));
+            let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text(crate::cmds::fill("Следующее нажатие {mouse:left} по грани берёт её материал, масштаб и поворот (то же — Alt + {mouse:left})"));
             theme::mark(ui.ctx(), "face:eyedrop", e.rect);
             if e.clicked() {
                 actions.push(Action::Face(FaceReq { op: "eyedrop".into(), on: Some(!v.eyedrop), ..default() }));
@@ -855,7 +855,7 @@ fn card_rows(ui: &mut egui::Ui, actions: &mut Actions, v: &FaceView, f: &mut Fac
         ui.add_space(4.0);
         let b = ui
             .button("Окно-картинка")
-            .on_hover_text(crate::cmds::fill("Окно, нарисованное на стене, без проёма: в игре дом не рисует комнату за ним, это быстро. Потом щёлкните {mouse:left} по стене, куда его поставить."));
+            .on_hover_text(crate::cmds::fill("Окно, нарисованное на стене, без проёма: в игре дом не рисует комнату за ним, это быстро. Потом нажмите {mouse:left} по стене, куда его поставить."));
         theme::mark(ui.ctx(), "face:window", b.rect);
         if b.clicked() {
             if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "windows", "take": true})) {

@@ -730,10 +730,10 @@ fn area_of(world: &World, spec: &Spec) -> Result<([f32; 4], Vec<(Vec2, Vec2)>), 
     let ed = world.resource::<Editor>();
     match spec.area {
         AreaKind::Rect => {
-            let r = spec.rect.ok_or_else(|| crate::cmds::fill("протяните {mouse:drag} рамку по земле"))?;
+            let r = spec.rect.ok_or_else(|| crate::cmds::fill("зажмите {mouse:left} и протяните рамку по земле"))?;
             let (x0, x1, y0, y1) = (r[0].min(r[2]), r[0].max(r[2]), r[1].min(r[3]), r[1].max(r[3]));
             if x1 - x0 < 64.0 || y1 - y0 < 64.0 {
-                return Err(crate::cmds::fill("рамка слишком мала: протяните {mouse:drag} её шире"));
+                return Err("рамка слишком мала: растяните её шире".to_string());
             }
             Ok(([x0, y0, x1, y1], Vec::new()))
         }

@@ -303,7 +303,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                         Kind::Sound => "Нажмите — поставить звук на карту",
                     };
                     let size = content::mb(e.bytes);
-                    let resp = resp.on_hover_text(crate::cmds::fill(&format!("{}\n{} · {size}{}\n{what} · {{mouse:right}} — ещё", e.rel, e.kind.ru(), used.map(|v| format!(" · на карте: {}", v.len())).unwrap_or_default())));
+                    let resp = resp.on_hover_text(format!("{}\n{} · {size}{}\n{what} · {}", e.rel, e.kind.ru(), used.map(|v| format!(" · на карте: {}", v.len())).unwrap_or_default(), crate::cmds::fill("{mouse:right} — ещё")));
                     if resp.clicked() {
                         match e.kind {
                             Kind::Model => place = Some(e.rel.clone()),
@@ -526,7 +526,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             ui.label("Для чего");
             ui.horizontal_wrapped(|ui| {
                 for (u, code, label, tip) in [
-                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: щёлкните {mouse:left} по грани и выберите текстуру"),
+                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
                     (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
                     (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
                 ] {

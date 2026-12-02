@@ -285,7 +285,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
                 });
             }
             Some((_, a, None)) => {
-                prop::warn(ui, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
+                prop::warn_plain(ui, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
             }
             None => {
                 prop::note(ui, "Наведите кисть на землю — здесь появятся её две текстуры");
@@ -460,7 +460,7 @@ fn level_row(ui: &mut egui::Ui, u: &mut UiState) {
     prop::row(ui, "До высоты", "Высота, к которой тянется земля", |ui| {
         let cells = [
             prop::Cell::new("где начат мазок", "terrain:level:start").tip("Земля выравнивается до высоты под кистью в начале мазка"),
-            prop::Cell::new("пипеткой", "terrain:level:pick").tip("Щёлкните {mouse:left} по земле — её высота станет целью. То же: Alt + {mouse:left}"),
+            prop::Cell::new("пипеткой", "terrain:level:pick").tip("Нажмите {mouse:left} по земле — её высота станет целью. То же: Alt + {mouse:left}"),
         ];
         let cur = if t.level_pick { Some(1) } else if t.level_z.is_none() { Some(0) } else { None };
         match prop::choice(ui, "level", &cells, cur) {
@@ -478,7 +478,7 @@ fn level_row(ui: &mut egui::Ui, u: &mut UiState) {
             }
         }
         if t.level_pick {
-            ui.colored_label(theme::ACCENT, crate::cmds::fill("Щёлкните {mouse:left} по земле, чтобы взять высоту"));
+            ui.colored_label(theme::ACCENT, crate::cmds::fill("Нажмите {mouse:left} по земле, чтобы взять высоту"));
         }
     });
 }
@@ -487,7 +487,7 @@ fn ramp_card(ui: &mut egui::Ui, u: &mut UiState) {
     prop::row(ui, "Ширина", "{mouse:wheel} над картой", |ui| {
         prop::slider(ui, "terrain:ramp:width", &mut u.terrain.ramp_width, *crate::shapes::WIDTH.start()..=*crate::shapes::WIDTH.end(), 8.0, " ед.");
     });
-    prop::note(ui, if u.terrain.ramp_a.is_some() { "Щёлкните {mouse:left}, где склон кончится · Esc — заново" } else { "Щёлкните {mouse:left}, где склон начнётся" });
+    prop::note(ui, if u.terrain.ramp_a.is_some() { "Нажмите {mouse:left}, где склон кончится · Esc — заново" } else { "Нажмите {mouse:left}, где склон начнётся" });
     if let Some(s) = &u.terrain.ramp_said {
         let r = prop::warn(ui, s.as_str());
         theme::mark(ui.ctx(), "terrain:ramp:said", r.rect);
@@ -504,7 +504,7 @@ fn stamp_card(ui: &mut egui::Ui, u: &mut UiState) {
         }
     });
     let tip = if u.terrain.stamp == Stamp::Ditch {
-        "Протяните {mouse:drag} — канава пройдёт по следу, длинная и с поворотами; {mouse:right} или Esc — отмена. Просто {mouse:left} — короткий кусок, R — повернуть его · {mouse:wheel} — ширина"
+        "Зажмите {mouse:left} и тяните — канава пройдёт по следу, длинная и с поворотами; {mouse:right} или Esc — отмена. Просто {mouse:left} — короткий кусок, R — повернуть его · {mouse:wheel} — ширина"
     } else {
         "{mouse:left} — поставить · R — повернуть · {mouse:wheel} — размер"
     };

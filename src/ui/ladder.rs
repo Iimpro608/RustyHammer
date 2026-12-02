@@ -90,7 +90,7 @@ fn start(world: &mut World, r: Ray3d) {
             u.ladder.drag = Some(Drag { a: p, n: ladder::level(n).unwrap(), wall_top: top, plan: None });
             u.ladder.last = None;
         }
-        Some(_) => u.ladder.last = Some("Лестницу ставят к отвесной стене: протяните {mouse:drag} по стене снизу вверх".into()),
+        Some(_) => u.ladder.last = Some("Лестницу ставят к отвесной стене: зажмите {mouse:left} у низа стены и тяните вверх".into()),
         None => u.ladder.last = Some("Наведите на стену или на модель лестницы".into()),
     }
 }
@@ -134,7 +134,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                 world.resource_mut::<Actions>().push(Action::Mech(req));
             }
             Some(p) => world.resource_mut::<UiState>().ladder.last = p.refuse.clone().map(|r| format!("Лестница не поставлена: {r}")),
-            None => world.resource_mut::<UiState>().ladder.last = Some("Протяните {mouse:drag} по стене снизу вверх".into()),
+            None => world.resource_mut::<UiState>().ladder.last = Some("Зажмите {mouse:left} у низа стены и тяните вверх".into()),
         }
         return;
     }
@@ -194,7 +194,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
             }
             (t, warn)
         }
-        None => ("Лестница: протяните {mouse:drag} по стене снизу вверх".to_string(), false),
+        None => ("Лестница: зажмите {mouse:left} у низа стены и тяните вверх".to_string(), false),
     };
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ladder_hint")));
@@ -205,12 +205,12 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
 }
 
 /// What a ladder is, said once on the tool's card and on a ladder's own card.
-pub const WHAT: &str = "В игре лестница не видна: это путь, по которому лезут. Игрок подходит и лезет вверх (W) или нажимает E, глядя на неё; наверху сам сходит на пол. Чтобы её было видно, поставьте у стены модель лестницы и щёлкните {mouse:left} по ней этим инструментом — путь подгонится под неё.";
+pub const WHAT: &str = "В игре лестница не видна: это путь, по которому лезут. Игрок подходит и лезет вверх (W) или нажимает E, глядя на неё; наверху сам сходит на пол. Чтобы её было видно, поставьте у стены модель лестницы и нажмите {mouse:left} по ней этим инструментом — путь подгонится под неё.";
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     use super::prop;
     prop::title(ui, "Приставная лестница");
-    prop::note(ui, "Протяните {mouse:drag} по стене от самого низа вверх, до верха стены или площадки. Зелёная линия — путь игрока, розовые кольца — где он сходит. Ctrl — без сетки, {mouse:right} — отменить, Esc — хватит.");
+    prop::note(ui, "Зажмите {mouse:left} у самого низа стены и тяните вверх, до верха стены или площадки. Зелёная линия — путь игрока, розовые кольца — где он сходит. Ctrl — без сетки, {mouse:right} — отменить, Esc — хватит.");
     prop::section(ui, "Как она работает");
     prop::note(ui, WHAT);
     if let Some(e) = &u.ladder.last {

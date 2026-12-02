@@ -412,7 +412,7 @@ fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool
             ui.add_space(4.0);
             prop::note(ui, crate::cmds::fill("Игра, папки с моделями и сборщики карты у каждой карты свои — они в окне «Проект…» ({key:view.palette} → «Проект»)."));
             ui.add_space(6.0);
-            let r = prop::note(ui, format!("Настройки хранятся в {}", crate::settings::file().display()));
+            let r = prop::note_plain(ui, format!("Настройки хранятся в {}", crate::settings::file().display()));
             theme::mark(ui.ctx(), "settings:file", r.rect);
         }
         _ => {}
@@ -654,7 +654,7 @@ pub fn keys_and_icons(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Edit
             ui.add_space(10.0);
         }
         ui.label(egui::RichText::new("Режимы").strong());
-        ui.label(theme::dim(crate::cmds::fill("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, {mouse:left} и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд ({key:view.palette}) находит всё и сам переключит режим.")));
+        ui.label(theme::dim(crate::cmds::fill("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, нажатием {mouse:left} и рамкой выбираются только его вещи. «Всё» — все инструменты сразу. Поиск команд ({key:view.palette}) находит всё и сам переключит режим.")));
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Сохранность").strong());
         ui.label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));

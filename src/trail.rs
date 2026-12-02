@@ -514,7 +514,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     });
     let n = t.path_pts.len();
     prop::note(ui, match n {
-        0 => "Щёлкайте {mouse:left} по земле — это точки тропы",
+        0 => "Ставьте точки тропы: {mouse:left} по земле",
         1 => "Ещё точку — и тропу можно прокладывать",
         _ => "Точки можно тащить · Enter — проложить · Backspace — убрать точку · Esc — сбросить",
     });

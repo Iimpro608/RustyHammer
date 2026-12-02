@@ -132,7 +132,7 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
                     u.extra.hidden_list = false;
                 }
                 if n_ents > 0 || brush_hidden > 0 {
-                    let r = theme::chip(ui, &u.icons, Some(Icon::Select), "Призраком", None, u.extra.ghost_hidden).on_hover_text(crate::cmds::fill("Показывать скрытое бледным контуром. Выбрать контур {mouse:left} нельзя — вернуть можно из списка"));
+                    let r = theme::chip(ui, &u.icons, Some(Icon::Select), "Призраком", None, u.extra.ghost_hidden).on_hover_text(crate::cmds::fill("Показывать скрытое бледным контуром. Контур нажатием {mouse:left} не выбрать — вернуть можно из списка"));
                     theme::mark(ui.ctx(), "hidden:ghost", r.rect);
                     if r.clicked() {
                         u.extra.ghost_hidden = !u.extra.ghost_hidden;

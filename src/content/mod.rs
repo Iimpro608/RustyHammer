@@ -1119,7 +1119,7 @@ fn after_made(world: &mut World, card: &Card, material: &str) -> String {
                 u.decal.material = material.to_string();
                 u.tool = crate::ui::Tool::Decal;
             }
-            crate::cmds::fill("щёлкните {mouse:left} по стене, куда её положить")
+            crate::cmds::fill("нажмите {mouse:left} по стене, куда её положить")
         }
         Use::Wall => {
             let faces = world.get_resource::<crate::faces::FaceSel>().is_some_and(|f| !f.faces.is_empty());
@@ -1739,7 +1739,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
                     u.decal.shelf = true;
                     u.tool = crate::ui::Tool::Decal;
                 }
-                world.resource_mut::<Actions>().last_ui = Some(crate::cmds::fill("Окно-картинка: щёлкните {mouse:left} по стене, куда поставить окно; протяните {mouse:drag}, не отпуская, — размер"));
+                world.resource_mut::<Actions>().last_ui = Some(crate::cmds::fill("Окно-картинка: нажмите {mouse:left} по стене, куда поставить окно; не отпуская, потяните — так задаётся размер"));
             }
             Ok(json!({"windows": made.iter().map(|(m, t, lit)| json!({"material": m, "title": t, "lit": lit})).collect::<Vec<_>>()}))
         }

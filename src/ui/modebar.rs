@@ -40,7 +40,7 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
     let c = egui::pos2(rect.right() - 11.0, rect.center().y + 1.0);
     ui.painter().add(egui::Shape::convex_polygon(vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 2.5)], theme::TEXT_DIM, egui::Stroke::NONE));
     theme::mark(ui.ctx(), "top:workmode", rect);
-    let resp = resp.on_hover_text(crate::cmds::fill(&format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, щелчок {{mouse:left}} выбирает только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len())));
+    let resp = resp.on_hover_text(crate::cmds::fill(&format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, а нажатием {{mouse:left}} выбираются только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len())));
     egui::Popup::menu(&resp).width(330.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         for m in MODES.iter() {
@@ -79,7 +79,7 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
     let all = modes::tools(mode, false);
     if all.is_empty() {
         ui.add_space(4.0);
-        ui.add(egui::Label::new(theme::faint(crate::cmds::fill("Щелчок {mouse:left} выбирает только вещи этого режима"))).wrap());
+        ui.add(egui::Label::new(theme::faint(crate::cmds::fill("Нажатием {mouse:left} выбираются только вещи этого режима"))).wrap());
         return;
     }
     for (i, d) in shown.iter().enumerate() {
@@ -128,7 +128,7 @@ pub fn keys_line(mode: Mode, simple: bool) -> Option<String> {
     let keys: Vec<String> = modes::tools(mode, simple).iter().take(9).enumerate().map(|(i, d)| format!("{} {}", i + 1, d.label)).collect();
     let all = Mode::All.key_text();
     if keys.is_empty() {
-        return Some(format!("{}: {{mouse:left}} выбирает только вещи этого режима · {all} — все инструменты", mode.def().label));
+        return Some(format!("{}: нажатием {{mouse:left}} выбираются только вещи этого режима · {all} — все инструменты", mode.def().label));
     }
     Some(format!("{}: {} · {all} — все инструменты", mode.def().label, keys.join(" · ")))
 }

@@ -1032,7 +1032,7 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
             (Some(_), Some(Handle::Top)) => "{mouse:drag} вверх или вниз — высота стены".into(),
             (Some(_), Some(Handle::Mid)) => "{mouse:drag} — сдвинуть целиком".into(),
             (Some(_), Some(_)) => "{mouse:drag} — переставить конец".into(),
-            (Some(_), None) => "{mouse:drag} маркеры · Delete — убрать · {mouse:left} мимо — снять выбор · Esc — выйти".into(),
+            (Some(_), None) => "{mouse:drag} за маркер — править · Delete — убрать · {mouse:left} мимо — снять выбор · Esc — выйти".into(),
         };
     }
     if f.left_down {

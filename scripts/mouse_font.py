@@ -1,7 +1,7 @@
 """Mouse emblems for hints: SVG drawings -> a small font with one glyph per mouse action.
 
 The emblems sit inside lines of text, so they are glyphs: egui lays them out, wraps and measures them like
-letters and they share the baseline of the text around them. Each action has two glyphs:
+letters and they share the baseline of the text around them. Each action has two glyphs, and a chip has two empty ends:
 - the whole emblem (outline, dividers, the pressed button filled), at U+E000 + n, drawn in the text colour;
 - the pressed part alone, at U+E010 + n, with zero advance and drawn back over the emblem before it, so a
   hint can paint it in the accent colour (`src/ui/mouse.rs`). Plain text shows the first glyph only.
@@ -23,6 +23,10 @@ import xml.etree.ElementTree as ET
 ACTIONS = ["left", "right", "middle", "wheel", "double", "drag", "rdrag"]
 BASE = 0xE000
 PRESS = 0xE010
+# the two ends of a chip: empty glyphs that only take room, the chip itself is painted behind the text
+CHIP_L, CHIP_R = 0xE020, 0xE021
+CHIP_PAD = 230
+GAP = 330
 # Fira Sans metrics, so the fallback font does not change the line height
 UPM, ASC, DESC = 1000, 935, -265
 BASELINE = 800
@@ -93,11 +97,12 @@ def d_of(polys):
 def draw_one(action):
     """One emblem: [(path d, is_press)], width."""
     # at 12-15 px one unit is 0.012-0.015 px: lines under ~85 units and gaps under ~90 units blur away
-    W0, top, bot, t = 680, 40, 980, 90
-    rt, rb = 320, 280
-    ys = 500
+    # as tall as the line allows (ascent 935 over the baseline at 800, descent 265 under it)
+    W0, top, bot, t = 780, -60, 1040, 100
+    rt, rb = 380, 340
+    ys = 470
     mid = W0 / 2
-    line = 75
+    line = 85
     paths = []
     outer = rrect(0, top, W0, bot, rt, rb)
     inner = rrect(t, top + t, W0 - t, bot - t, rt - t, rb - t)
@@ -105,7 +110,7 @@ def draw_one(action):
     paths.append((d_of([rect(t / 2, ys - line / 2, W0 - t / 2, ys + line / 2)]), False))
     if action in ("middle", "wheel"):
         # the wheel sits in the divider, filled
-        wy0, wy1 = 150, 410
+        wy0, wy1 = 90, 390
         paths.append((d_of([rect(mid - line / 2, top + t / 2, mid + line / 2, wy0 - 70)]), False))
         paths.append((d_of([rect(mid - line / 2, wy1 + 70, mid + line / 2, ys)]), False))
         paths.append((d_of([rrect(mid - 80, wy0, mid + 80, wy1, 80, 80)]), True))
@@ -119,25 +124,14 @@ def draw_one(action):
         press = clip(press, lambda p: (ys - line / 2) - p[1])
         paths.append((d_of([press]), True))
     w = W0
-    mark = 90
-    x = W0 + 110
-    if action == "wheel":
-        for cy, s in ((230, -1), (700, 1)):
-            for p in thick([(x, cy - s * 80), (x + 130, cy + s * 60), (x + 260, cy - s * 80)], mark):
-                paths.append((d_of([p]), False))
-        w = x + 260 + mark / 2
-    elif action == "double":
-        # two ticks beside the pressed button: twice
-        for i in range(2):
-            bx = x + i * 210
-            for p in thick([(bx, 110), (bx, 400)], mark):
-                paths.append((d_of([p]), False))
-        w = x + 210 + mark / 2
-    elif action in ("drag", "rdrag"):
+    mark = 100
+    x = W0 + 100
+    # the chip's label names the wheel and the double press («колесо», «2×ЛКМ»); a drag keeps its arrow
+    if action in ("drag", "rdrag"):
         ay = 640
-        for p in thick([(x, ay), (x + 360, ay)], mark) + thick([(x + 210, ay - 150), (x + 360, ay), (x + 210, ay + 150)], mark):
+        for p in thick([(x, ay), (x + 340, ay)], mark) + thick([(x + 190, ay - 150), (x + 340, ay), (x + 190, ay + 150)], mark):
             paths.append((d_of([p]), False))
-        w = x + 360 + mark / 2
+        w = x + 340 + mark / 2
     return paths, math.ceil(w)
 
 
@@ -274,7 +268,8 @@ def build(dirname, out, suffix=""):
     for n, a in enumerate(ACTIONS):
         vb, pieces = read_svg(os.path.join(dirname, f"mouse_{a}{suffix}.svg"))
         w = vb[2]
-        adv = round(w + 2 * SIDE)
+        # more room on the right: the chip's label follows the mouse
+        adv = round(w + SIDE + GAP)
         full, press = [], []
         for polys, pr in pieces:
             c = to_font(polys, SIDE - vb[0])
@@ -287,6 +282,11 @@ def build(dirname, out, suffix=""):
         metrics[gn] = (adv, SIDE)
         metrics[pn] = (0, -adv + SIDE)
         cmap[BASE + n], cmap[PRESS + n] = gn, pn
+    for name, code in (("chip_l", CHIP_L), ("chip_r", CHIP_R)):
+        order.append(name)
+        glyphs[name] = TTGlyphPen(None).glyph()
+        metrics[name] = (CHIP_PAD, 0)
+        cmap[code] = name
     fb = FontBuilder(UPM, isTTF=True)
     fb.setupGlyphOrder(order)
     fb.setupCharacterMap(cmap)

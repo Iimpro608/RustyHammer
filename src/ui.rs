@@ -11,8 +11,8 @@ mod heightmap;
 mod foreign;
 mod frame;
 mod keybind;
-mod keypanel;
-mod textaudit;
+pub(crate) mod keypanel;
+pub mod textaudit;
 mod leak;
 pub(crate) mod ready;
 mod cubemaps;
@@ -116,25 +116,25 @@ impl Tool {
     /// Name and the one thing to know, for the status line.
     fn hint(&self) -> (&'static str, &'static str) {
         match self {
-            Tool::Select => ("Выбор", "{mouse:left}, Shift — добавить, рамка — несколько"),
-            Tool::Move => ("Переместить", "{mouse:drag} стрелки; Alt при нажатии — копия"),
-            Tool::Rotate => ("Повернуть", "{mouse:drag} кольца; Ctrl — без шага"),
+            Tool::Select => ("Выбор", "{mouse:left} по вещи — выбрать, Shift — добавить, рамка — несколько"),
+            Tool::Move => ("Переместить", "{mouse:drag} за стрелку — двигать; Alt при нажатии — копия"),
+            Tool::Rotate => ("Повернуть", "{mouse:drag} за кольцо — повернуть; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "{mouse:left} по земле, {mouse:wheel} — поворот, выше — потом стрелкой вверх, Esc — хватит"),
             Tool::Light => ("Свет", "{mouse:left} — поставить источник, выше или ниже — потом стрелкой, Esc — хватит"),
             Tool::Thing => ("Игровые", "{mouse:left} по месту — поставить выбранную вещь, Esc — хватит"),
-            Tool::Scatter => ("Рассыпать", "{mouse:drag} по земле; мазок — один шаг отмены"),
-            Tool::Erase => ("Стереть", "{mouse:drag} по земле; мазок — один шаг отмены"),
-            Tool::Foliage => ("Растения", "{mouse:drag} по земле; Shift — стереть, Alt + {mouse:left} — взять модель, {mouse:wheel} — размер"),
-            Tool::Measure => ("Линейка", "{mouse:left} по двум точкам"),
+            Tool::Scatter => ("Рассыпать", "{mouse:drag} по земле — рассыпать; мазок — один шаг отмены"),
+            Tool::Erase => ("Стереть", "{mouse:drag} по земле — стереть; мазок — один шаг отмены"),
+            Tool::Foliage => ("Растения", "{mouse:drag} по земле — сажать; Shift — стереть, Alt + {mouse:left} — взять модель, {mouse:wheel} — размер"),
+            Tool::Measure => ("Линейка", "{mouse:left} по двум точкам — расстояние между ними"),
             Tool::Figure => ("Фигура игрока", "{mouse:left} — поставить"),
-            Tool::Faces => ("Грани", "{mouse:left} — грань, Shift — добавить, Alt — пипетка"),
+            Tool::Faces => ("Грани", "{mouse:left} по грани — выбрать, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "{mouse:drag} по земле; {mouse:wheel} — размер, Shift + {mouse:wheel} — сила"),
             Tool::Build => ("Строить", "{mouse:drag} по земле — стена"),
             Tool::Block => ("Блок", "{mouse:drag} по земле — основание по сетке; Alt + мышь вверх-вниз — высота блока; форма — в панели справа; Esc — хватит"),
-            Tool::Vertex => ("Вершины", "выберите блок и тяните {mouse:drag} угол или точку ребра; Alt — вверх и вниз"),
-            Tool::Clip => ("Резать", "выберите блок и проведите {mouse:drag} линию поперёк — он распадётся на два по отвесной плоскости"),
+            Tool::Vertex => ("Вершины", "выберите блок, зажмите {mouse:left} на углу или точке ребра и тяните; Alt — вверх и вниз"),
+            Tool::Clip => ("Резать", "выберите блок, зажмите {mouse:left} и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "{mouse:drag} по стене — где и какого размера; Ctrl — без сетки, {mouse:right} — отмена, Esc — хватит"),
-            Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока, или {mouse:left} по точкам; {mouse:right} — сбросить, Esc — хватит"),
+            Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока или {mouse:left} по её углам; {mouse:right} — сбросить, Esc — хватит"),
             Tool::Ladder => ("Лестница", "{mouse:drag} по стене снизу вверх; {mouse:left} по модели лестницы — путь под неё; Esc — хватит"),
             Tool::Decal => ("Наклейка", "{mouse:left} по стене, полу или земле — положить картинку, {mouse:drag} — размер; кружок — повернуть; Esc — хватит"),
         }
@@ -1060,7 +1060,7 @@ fn layers_list(ui: &mut egui::Ui, view: &ViewState, ents: &Ents, actions: &mut A
     if ui.checkbox(&mut mine, format!("Только мои правки ({})", ents.mine.len())).changed() {
         actions.push(Action::Layers { show: None, hide: None, only: None, only_mine: Some(mine) });
     }
-    if ui.button("Показать все слои").on_hover_text(cmds::fill("Выключенные слои видны и на плашке внизу вида; скрытое слоем не выбирается {mouse:left} и рамкой")).clicked() {
+    if ui.button("Показать все слои").on_hover_text(cmds::fill("Выключенные слои видны и на плашке внизу вида; скрытое слоем не выбрать ни нажатием {mouse:left}, ни рамкой")).clicked() {
         actions.push(Action::Layers { show: Some(Layer::ALL.iter().map(|l| l.code().to_string()).collect()), hide: None, only: None, only_mine: Some(false) });
         if !groups.is_empty() {
             actions.push(Action::Visgroups(crate::visgroups::VisReq { op: "all".into(), ids: None }));
@@ -1689,8 +1689,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
             if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
-                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните {mouse:drag} ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
-                world.resource_mut::<Actions>().last_ui = Some(why.into());
+                let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — зажмите {mouse:left} и протяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
+                world.resource_mut::<Actions>().last_ui = Some(cmds::fill(why));
                 return;
             }
             if press {
@@ -1759,7 +1759,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
-                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — тяните {{mouse:drag}} дальше"));
+                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — протяните его шире"));
                     return;
                 };
                 if world.resource::<UiState>().mech.zone {
@@ -2919,7 +2919,7 @@ fn ui_system(
                     ui.label(theme::dim(format!("выбрано {}", sel.ids.len())));
                 }
                 if let Some(m) = &actions.last_ui {
-                    ui.label(egui::RichText::new(cmds::fill(m)).color(theme::ACCENT).size(12.5));
+                    ui.label(egui::RichText::new(m.as_str()).color(theme::ACCENT).size(12.5));
                 }
                 explain::status(ui, &u.icons, &explain, &mut actions);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2927,7 +2927,7 @@ fn ui_system(
                         ui.spinner();
                         ui.add(egui::Label::new(theme::dim(j)).truncate());
                     } else if explain.note.is_none() {
-                        let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "{mouse:drag} верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
+                        let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "Зажмите {mouse:left} на верхнем ребре или углу и тяните вверх или вниз; Alt — по земле") } else { u.tool.hint() };
                         ui.label(egui::RichText::new(name).size(12.5));
                         let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
                         ui.add(egui::Label::new(theme::faint(cmds::fill(&smart.unwrap_or_else(|| hint.to_string())))).truncate());
@@ -2981,9 +2981,9 @@ fn ui_system(
             egui::ScrollArea::vertical().id_salt("strip_tools").max_height(tools_h).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let (label, tip) = if simple {
-                    ("Двигать", tip(Cmd::ToolSelect, "{mouse:left} — выбрать, {mouse:drag} вещь — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — без привязки"))
+                    ("Двигать", tip(Cmd::ToolSelect, "{mouse:left} — выбрать, {mouse:drag} по вещи — двигать по земле.\nShift — по прямой, Alt — выше/ниже, Ctrl — без привязки"))
                 } else {
-                    ("Выбор", tip(Cmd::ToolSelect, "{mouse:left} — выбрать, {mouse:drag} вещь — двигать; рамка — несколько; {mouse:right} — меню"))
+                    ("Выбор", tip(Cmd::ToolSelect, "{mouse:left} — выбрать, {mouse:drag} по вещи — двигать; рамка — несколько; {mouse:right} — меню"))
                 };
                 let before = ui.cursor().min;
                 u.extra.marks.insert("tile:select", egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
@@ -3208,7 +3208,7 @@ fn ui_system(
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
             egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, view_rect.bottom() - 18.0)).show(&ctx, |ui| {
                 egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                    let r = ui.label(egui::RichText::new(cmds::fill(m)).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
+                    let r = ui.label(egui::RichText::new(m.as_str()).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
                     theme::mark(ui.ctx(), "toast", r.rect);
                 });
             });
@@ -3430,7 +3430,7 @@ fn ui_system(
                 let s = minimap::to_source(&mm, (hp.x - rect.min.x) / rect.width(), (hp.y - rect.min.y) / rect.height());
                 let near = unnamed.iter().filter(|(q, _)| q.distance(hp) < 10.0).map(|(_, n)| *n).collect::<Vec<_>>().join(", ");
                 let lead = if near.is_empty() { String::new() } else { format!("{near}\n") };
-                resp.clone().on_hover_text(cmds::fill(&format!("{lead}x {:.0}  y {:.0} · {{mouse:right}} — ещё", s[0], s[1])));
+                resp.clone().on_hover_text(format!("{lead}{}", cmds::fill(&format!("x {:.0}  y {:.0} · {{mouse:right}} — ещё", s[0], s[1]))));
             }
             resp.context_menu(|ui| {
                 let at = ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
@@ -3947,7 +3947,7 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             });
         }
         Tool::Foliage => {
-            // the card says «щёлкните модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
+            // the card says «нажмите на модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
             let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
             // below it the catalogue needs about 330 points for its search, filters and one row of tiles
             let room = (ui.available_height() - 330.0).max(150.0);
@@ -4027,10 +4027,10 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
                         }
                     }
                     (Some(_), None) => {
-                        prop::note(ui, cmds::fill("Щёлкните {mouse:left} вторую точку"));
+                        prop::note(ui, cmds::fill("Поставьте вторую точку: {mouse:left} по нужному месту"));
                     }
                     _ => {
-                        prop::note(ui, cmds::fill("Щёлкните {mouse:left} первую точку"));
+                        prop::note(ui, cmds::fill("Поставьте первую точку: {mouse:left} по нужному месту"));
                     }
                 }
                 prop::note(ui, format!("1 м ≈ {:.1} ед.; игрок — 72 × 32 ед.", UNITS_PER_M));

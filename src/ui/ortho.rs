@@ -667,7 +667,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         resp.on_hover_text(crate::cmds::fill("Блок: {mouse:left} — выбрать, Shift + {mouse:left} — добавить; выбранный двигают мышью, грани — за квадратики"));
     } else if let Some(id) = hovered_id {
         if u.extra.ortho.v[ai].drag.is_none() {
-            resp.on_hover_text(crate::cmds::fill(&format!("{}\n{{mouse:left}} — выбрать, {{mouse:drag}} — сдвинуть; {{mouse:wheel}} — масштаб; {{mouse:middle}} или {{mouse:rdrag}} — двигать вид; {{mouse:double}} — камеру сюда", super::overlay::title(cx.ed, cx.cat, id))));
+            resp.on_hover_text(format!("{}\n{}", super::overlay::title(cx.ed, cx.cat, id), crate::cmds::fill("{mouse:left} — выбрать, {mouse:drag} — сдвинуть; {mouse:wheel} — масштаб; {mouse:middle} или {mouse:rdrag} — двигать вид; {mouse:double} — камеру сюда")));
         }
     }
     let v = &mut u.extra.ortho.v[ai];

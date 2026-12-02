@@ -801,7 +801,7 @@ fn check_bsp(world: &mut World, now: bool) {
     }
 }
 
-fn touch_materials(world: &mut World) {
+pub(crate) fn touch_materials(world: &mut World) {
     let mut mats = world.resource_mut::<Assets<WfMaterial>>();
     let ids: Vec<AssetId<WfMaterial>> = mats.ids().collect();
     // the bind groups hold the old buffer and atlas until the material itself reports a change

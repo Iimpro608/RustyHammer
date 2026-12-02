@@ -1,9 +1,12 @@
 //! Build areas («Собрать только часть карты»): Hammer's cordons. The VMF's `cordons` block (or the old
 //! top-level `cordon`) holds named cordons, each with its own switch and one or more boxes. With the main
 //! switch on, a build keeps only what lies inside the boxes of the switched-on cordons, sealed with sky.
-//! In the view they are frames with handles. Every change is one undo step. An untouched block is written back as it was read: the text is replaced only after an edit.
+//! In the view they are frames with handles; what lies outside them is drawn dimmed. Every change is one
+//! undo step. An untouched block is written back as it was read: the text is replaced only after an edit.
 
+use bevy::asset::{RenderAssetUsages, uuid_handle};
 use bevy::prelude::*;
+use bevy::render::storage::ShaderBuffer;
 use bevy_egui::egui;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,6 +20,9 @@ const MIN_SIDE: f32 = 64.0;
 const GRIP: f32 = 7.0;
 /// Source's coordinate limit, less room for the sky walls a build puts around an area.
 const LIMIT: f32 = 16000.0;
+
+/// The boxes the map material dims around (wf.wgsl binding 8): count, then lo and hi per box, view axes.
+pub const DIM: bevy::asset::Handle<ShaderBuffer> = uuid_handle!("b3f1c7a2-4e58-4d0b-9a63-2c7e5d1f8b40");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bx {
@@ -282,6 +288,8 @@ pub struct CordonUi {
     pub pts: Vec<(GripAt, Vec2)>,
     /// Source height the side handles stand at, per area and box: the ground under the box.
     pub ground: Vec<Vec<f32>>,
+    /// What the view dims around now, to write the buffer only when it changes.
+    dimmed: Option<Vec<[f32; 6]>>,
 }
 
 /// Area edits from the panel, the view and the control port.
@@ -307,10 +315,14 @@ pub struct CordonReq {
 }
 
 pub fn add(app: &mut App) {
-    app.init_resource::<CordonUi>().add_systems(Update, (follow, gizmos).chain());
+    app.init_resource::<CordonUi>().add_systems(Startup, placeholder).add_systems(Update, (follow, gizmos).chain());
 }
 
-/// Rereads the areas when the map or its text changed.
+fn placeholder(mut bufs: ResMut<Assets<ShaderBuffer>>) {
+    let _ = bufs.insert(DIM.id(), ShaderBuffer::new(&[0u8; 16], RenderAssetUsages::RENDER_WORLD));
+}
+
+/// Rereads the areas when the map or its text changed, and what the view dims.
 fn follow(world: &mut World) {
     let key = world.get_resource::<Editor>().map(|ed| (ed.doc.epoch, ed.doc.opened, ed.doc.cordons_rev()));
     let Some(key) = key else {
@@ -318,6 +330,7 @@ fn follow(world: &mut World) {
         if u.key.is_some() || u.edit {
             *world.resource_mut::<CordonUi>() = CordonUi::default();
         }
+        dim(world, Vec::new());
         return;
     };
     if world.resource::<CordonUi>().key != Some(key) {
@@ -334,6 +347,24 @@ fn follow(world: &mut World) {
         let g = grounds(world);
         world.resource_mut::<CordonUi>().ground = g;
     }
+    let boxes = world.resource::<CordonUi>().c.build_boxes();
+    dim(world, boxes);
+}
+
+/// Writes the boxes the map material dims around, when they changed.
+fn dim(world: &mut World, boxes: Vec<[f32; 6]>) {
+    if world.resource::<CordonUi>().dimmed.as_ref().map_or(boxes.is_empty(), |d| *d == boxes) {
+        return;
+    }
+    let mut v = vec![boxes.len() as f32, 0.0, 0.0, 0.0];
+    for b in &boxes {
+        let (p, q) = (crate::scene::to_bevy32([b[0], b[1], b[2]]), crate::scene::to_bevy32([b[3], b[4], b[5]]));
+        v.extend([p[0].min(q[0]), p[1].min(q[1]), p[2].min(q[2]), 0.0, p[0].max(q[0]), p[1].max(q[1]), p[2].max(q[2]), 0.0]);
+    }
+    let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let _ = world.resource_mut::<Assets<ShaderBuffer>>().insert(DIM.id(), ShaderBuffer::new(&bytes, RenderAssetUsages::RENDER_WORLD));
+    crate::lit::touch_materials(world);
+    world.resource_mut::<CordonUi>().dimmed = Some(boxes);
 }
 
 /// The ground under the middle of a box, Source height inside it; its floor when there is none.
@@ -756,7 +787,7 @@ pub fn op(world: &mut World, req: CordonReq) -> Result<Value, String> {
         o => return Err(format!("cordon: info, add, set, move, on, off, area, rename, remove, clear, show, edit (not {o})")),
     }
     commit(world, &label, c.clone())?;
-    // the list and the handles follow in this frame, not the next
+    // the list, the handles and the dimming follow in this frame, not the next
     let key = world.get_resource::<Editor>().map(|ed| (ed.doc.epoch, ed.doc.opened, ed.doc.cordons_rev()));
     {
         let mut u = world.resource_mut::<CordonUi>();

@@ -419,7 +419,7 @@ pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
         return false;
     }
     match kind {
-        Kind::Zone => zone(ui, u, actions, id, &h),
+        Kind::Zone => zone(ui, u, actions, ed, id, &h),
         Kind::Breakable => breakable(ui, u, actions, id, &h, v),
         _ => brush_mech(ui, u, actions, id, &h, v),
     }
@@ -841,20 +841,87 @@ fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
     }
 }
 
-fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, h: &Head) {
+    use crate::mechzone::ZoneKind as Z;
     theme::section(ui, "Зона");
-    ui.label(theme::faint("Невидимая в игре. Срабатывает, когда в неё входят; что при этом происходит — ниже."));
-    let once = h.class().eq_ignore_ascii_case("trigger_once");
+    let kind = Z::of(h.class()).unwrap_or(Z::Tell);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        ui.label(super::kb("Срабатывает"));
-        if chip(ui, u, "zone:many", "каждый раз", !once, "Каждый раз, когда в неё входят") && once {
-            set(actions, id, &[("classname", "trigger_multiple".into()), ("wait", "1".into())]);
-        }
-        if chip(ui, u, "zone:once", "один раз", once, "Только в первый раз; потом зона исчезает") && !once {
-            set(actions, id, &[("classname", "trigger_once".into())]);
+        ui.label(super::kb("Что делает"));
+        use crate::icons::Icon;
+        for (k, icon, label, tip) in [
+            (Z::Tell, None, "сообщает", "Только срабатывает: что при этом случится — ниже, «Что происходит»"),
+            (Z::Hurt, Some(Icon::MechZoneHurt), "наносит урон", "Отнимает здоровье у того, кто в ней стоит"),
+            (Z::Push, Some(Icon::MechZonePush), "выталкивает", "Толкает в одну сторону: вверх, как прыжковая площадка, или вбок"),
+            (Z::Carry, Some(Icon::MechZoneCarry), "переносит", "Вошёл — и оказался в другом месте: у точки прибытия"),
+        ] {
+            if chip_icon(ui, u, icon, &format!("zone:kind:{}", k.key()), label, kind == k, tip) && kind != k {
+                actions.push(Action::Mech(MechReq::ZoneKind { id, kind: k.key().into() }));
+            }
         }
     });
+    match kind {
+        Z::Tell => ui.label(theme::faint("Невидимая в игре. Срабатывает, когда в неё входят; что при этом происходит — ниже.")),
+        Z::Hurt => {
+            ui.horizontal(|ui| {
+                ui.label(super::kb("Урон в секунду"));
+                let v = mech::num(h, "damage", 20.0);
+                number(ui, &mut u.mech, actions, id, "damage", v, 1.0..=1000.0, "", "Здоровье игрока — 100; 1000 — сразу насмерть");
+            });
+            ui.label(theme::faint("Невидимая в игре; пока в ней стоят, отнимает здоровье."))
+        }
+        Z::Push => {
+            ui.horizontal(|ui| {
+                ui.label(super::kb("Сила"));
+                let v = mech::num(h, "speed", 400.0);
+                number(ui, &mut u.mech, actions, id, "speed", v, 10.0..=4000.0, "", "Скорость, которую получает игрок; 400 — высокий прыжок");
+            });
+            let dir = h.get("pushdir").unwrap_or("0 0 0").to_string();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(super::kb("Куда"));
+                for (key, word, v) in crate::mechzone::PUSH_DIRS {
+                    let on = dir.split_whitespace().map(|x| x.parse::<f64>().unwrap_or(0.0)).eq(v.split(' ').map(|x| x.parse::<f64>().unwrap_or(0.0)));
+                    if chip(ui, u, &format!("zone:dir:{key}"), word, on, "Красная и зелёная оси — как у стрелок в окне") && !on {
+                        set(actions, id, &[("pushdir", v.to_string())]);
+                    }
+                }
+            });
+            ui.label(theme::faint("Невидимая в игре; толкает всех, кто в неё вошёл."))
+        }
+        Z::Carry => {
+            let dest = crate::mechzone::dest_of(&ed.doc, h);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(super::kb("Куда"));
+                match dest {
+                    Some(d) => {
+                        let r = ui.button("Точка прибытия — выбрать").on_hover_text("Выбрать её и передвинуть туда, где игрок должен оказаться");
+                        named(ui, "mech:zone:dest", &r);
+                        if r.clicked() {
+                            actions.push(Action::Mech(MechReq::Select { id: d, focus: true }));
+                        }
+                    }
+                    None => {
+                        ui.label(theme::faint("нет точки прибытия"));
+                    }
+                }
+            });
+            ui.label(theme::faint("Невидимая в игре. Вошёл — оказался у точки прибытия, лицом туда, куда она смотрит."))
+        }
+    };
+    let once = h.class().eq_ignore_ascii_case("trigger_once");
+    if kind == Z::Tell {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.label(super::kb("Срабатывает"));
+            if chip(ui, u, "zone:many", "каждый раз", !once, "Каждый раз, когда в неё входят") && once {
+                set(actions, id, &[("classname", "trigger_multiple".into()), ("wait", "1".into())]);
+            }
+            if chip(ui, u, "zone:once", "один раз", once, "Только в первый раз; потом зона исчезает") && !once {
+                set(actions, id, &[("classname", "trigger_once".into())]);
+            }
+        });
+    }
     let all = mech::flags(h) & mech::SF_TRIGGER_ALL != 0;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);

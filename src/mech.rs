@@ -52,7 +52,7 @@ pub fn kind_of(class: &str) -> Kind {
         "func_door" | "func_door_rotating" | "prop_door_rotating" => Kind::Door,
         "func_button" | "func_rot_button" => Kind::Button,
         "func_movelinear" => Kind::Mover,
-        "trigger_multiple" | "trigger_once" => Kind::Zone,
+        "trigger_multiple" | "trigger_once" | "trigger_hurt" | "trigger_push" | "trigger_teleport" => Kind::Zone,
         "light" | "light_spot" => Kind::Light,
         "ambient_generic" => Kind::Sound,
         "func_useableladder" => Kind::Ladder,
@@ -97,7 +97,7 @@ pub fn moments(class: &str) -> &'static [Moment] {
     match class.to_ascii_lowercase().as_str() {
         // a switch reports where it went: OnIn when it reached «on», OnOut when it came back (Button base)
         "func_button" | "func_rot_button" => &[("Когда нажали", "OnPressed"), ("Когда включили", "OnIn"), ("Когда выключили", "OnOut")],
-        "trigger_multiple" => &[("Когда вошли", "OnStartTouch"), ("Когда вышли", "OnEndTouch")],
+        "trigger_multiple" | "trigger_hurt" | "trigger_push" | "trigger_teleport" => &[("Когда вошли", "OnStartTouch"), ("Когда вышли", "OnEndTouch")],
         // TriggerOnce has no OnEndTouch: the zone is gone after the first touch
         "trigger_once" => &[("Когда вошли", "OnStartTouch")],
         "func_door" | "func_door_rotating" | "prop_door_rotating" => &[("Когда открылась", "OnFullyOpen"), ("Когда закрылась", "OnFullyClosed")],
@@ -1124,6 +1124,12 @@ pub enum MechReq {
     },
     /// The sets of the map.
     Sets,
+    /// What a zone does: tell, hurt, push, carry.
+    ZoneKind {
+        #[serde(rename = "ent")]
+        id: u64,
+        kind: String,
+    },
     /// A breakable comes back: `mode` never, after `secs`, or button.
     Restore {
         #[serde(rename = "ent")]
@@ -1475,6 +1481,11 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
                 _ => return Err("mode: never, after, button".into()),
             };
             crate::mechfix::restore(world, id, r)
+        }
+        MechReq::ZoneKind { id, kind } => {
+            use crate::mechzone::ZoneKind as Z;
+            let k = [Z::Tell, Z::Hurt, Z::Push, Z::Carry].into_iter().find(|k| k.key() == kind).ok_or("kind: tell, hurt, push, carry")?;
+            crate::mechzone::set_kind(world, id, k)
         }
         MechReq::Sets => Ok(json!(crate::mechset::sets_of(&world.resource::<Editor>().doc).values().map(crate::mechset::set_json).collect::<Vec<_>>())),
         MechReq::StartOff { id, off } => {

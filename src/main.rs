@@ -79,6 +79,7 @@ mod outputs;
 mod mech;
 mod mechfix;
 mod mechset;
+mod mechzone;
 mod ladder;
 mod sculpt;
 mod water;

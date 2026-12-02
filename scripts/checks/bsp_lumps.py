@@ -10,7 +10,8 @@ SIZES = {
 }
 LIMITS = {
     'planes': 65536, 'vertexes': 65536, 'nodes': 65536, 'texinfo': 32768, 'faces': 65536, 'leaves': 65536, 'edges': 256000,
-    'surfedges': 512000, 'leaffaces': 65536, 'leafbrushes': 65536, 'brushes': 65536, 'brushsides': 655350, 'origfaces': 65536,
+    # brushsides: where the shipped vbsp++ stops (MAX_MAP_BRUSHSIDES), well under the engine's 655350
+    'surfedges': 512000, 'leaffaces': 65536, 'leafbrushes': 65536, 'brushes': 65536, 'brushsides': 131072, 'origfaces': 65536,
     'primitives': 32768, 'primverts': 65536, 'primindices': 65536,
 }
 

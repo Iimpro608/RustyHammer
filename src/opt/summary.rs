@@ -1,19 +1,16 @@
-//! «Что можно ускорить на этой карте»: one short list at the top of the panel with what each tool below would
-//! find, counted in the background a moment after the map last changed. A row leads to its tool. Nothing is
-//! shown when there is nothing to do.
+//! What each «Оптимизация» tool would find, counted in the background a moment after the map last changed:
+//! the counts on the panel's «Что сделать» rows, a row leads to its tool.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
-use bevy_egui::egui;
 use serde_json::{Value, json};
 
 use crate::actions::{Action, Actions};
 use crate::brushedit;
 use crate::editor::Editor;
-use crate::ui::theme;
 
 use super::hidden::Look;
 
@@ -40,6 +37,87 @@ pub struct Summary {
     /// The last count: time on the main thread (doors, models) and on the worker (faces, blocks).
     pub main_ms: u64,
     pub worker_ms: u64,
+    /// The panel's first line, redone every frame the mode is on.
+    pub plain: Plain,
+}
+
+/// Whether the map is light, and if not, where it is heavy, in one line for a newcomer.
+#[derive(Clone, Debug, Default)]
+pub struct Plain {
+    pub heavy: bool,
+    pub text: String,
+    /// What the answer is based on and what the button under it does.
+    pub more: String,
+    /// The answer comes from a build: «Что тяжёлое» has its report.
+    pub built: bool,
+    /// Heavy because a limit is close, not because of what a build found: «Лимиты карты» explains it.
+    pub limit: bool,
+}
+
+fn plain_now(world: &World, c: Option<Counts>) -> Plain {
+    let over = crate::limits::over();
+    if !over.is_empty() {
+        return Plain {
+            heavy: true,
+            text: format!("Тяжело: сверх предела движка — {}", over.iter().map(|t| t.to_lowercase()).collect::<Vec<_>>().join(", ")),
+            more: "Карта так не соберётся или не загрузится. «Что тяжёлое» покажет на карте, что занимает больше всего.".into(),
+            built: false,
+            limit: false,
+        };
+    }
+    if let Some(rep) = world.get_resource::<super::OptState>().and_then(|s| s.report.clone()) {
+        let (heavy, text) = super::plain_of(&rep);
+        let more = if heavy { "«Что тяжёлое» покажет это место цветом и предложит, как облегчить." } else { "По последней сборке. Ниже — что можно облегчить заранее." };
+        return Plain { heavy, text, more: more.into(), built: true, limit: false };
+    }
+    let chip = crate::limits::chip();
+    if chip.level == Some(crate::limits::Level::Close) {
+        return Plain { heavy: true, text: format!("Близко к пределу: {}", chip.text.trim_start_matches("Лимиты: ")), more: "«Лимиты карты» — что это за предел и как его не перейти.".into(), built: false, limit: true };
+    }
+    let n = c.map_or(0, |c| c.hidden + c.detail + c.portals + c.fade + c.still);
+    Plain {
+        heavy: false,
+        text: "Карта лёгкая".into(),
+        more: if n > 0 {
+            "По счёту без сборки. Ниже — что можно облегчить заранее; точно — «Что тяжёлое» соберёт карту и покажет на ней.".into()
+        } else {
+            "По счёту без сборки; точно — «Что тяжёлое» соберёт карту и покажет на ней.".into()
+        },
+        built: false,
+        limit: false,
+    }
+}
+
+/// Asks a tool of the panel to look, and scrolls the panel to it: "hidden", "detail", "portal", "fade" or "still".
+pub fn go(actions: &mut Actions, key: &'static str) {
+    let op = match key {
+        "hidden" => Some("hidden_scan"),
+        "detail" => Some("detail_scan"),
+        "portal" => Some("portal_scan"),
+        "fade" => Some("fade_small"),
+        _ => None,
+    };
+    match op {
+        Some(op) => {
+            actions.push(Action::Opt(super::OptReq { op: op.into(), ..Default::default() }));
+            with(|s| s.focus = Some(key));
+        }
+        None => actions.push(Action::Opt(super::OptReq { op: "heavy".into(), open: Some(true), models: Some(true), ..Default::default() })),
+    }
+}
+
+/// The count of what `key` would find, once counted.
+pub fn count(key: &str) -> Option<usize> {
+    with(|s| {
+        s.counts.map(|c| match key {
+            "hidden" => c.hidden,
+            "detail" => c.detail,
+            "portal" => c.portals,
+            "fade" => c.fade,
+            "still" => c.still,
+            _ => 0,
+        })
+    })
 }
 
 type Slot = Arc<Mutex<Option<((u64, u64), Counts, u64)>>>;
@@ -139,6 +217,8 @@ fn drive(world: &mut World) {
     if world.get_resource::<crate::editor::ViewState>().is_none_or(|v| v.mode != crate::modes::Mode::Opt) {
         return;
     }
+    let plain = plain_now(world, with(|s| s.counts));
+    with(|s| s.plain = plain);
     let go = with(|s| {
         if s.busy || s.rev == Some(rev) {
             return false;
@@ -167,6 +247,7 @@ pub fn json_of(s: &Summary) -> Value {
         "rev": s.rev.map(|r| r.1), "busy": s.busy, "main_ms": s.main_ms, "worker_ms": s.worker_ms,
         "counts": s.counts.map(|c| json!({"hidden": c.hidden, "detail": c.detail, "portals": c.portals, "fade": c.fade, "still": c.still})),
         "rows": s.counts.map(|c| rows(&c).iter().map(|r| r.0).collect::<Vec<_>>()).unwrap_or_default(),
+        "plain": {"heavy": s.plain.heavy, "text": s.plain.text, "more": s.plain.more, "built": s.plain.built},
     })
 }
 
@@ -201,49 +282,4 @@ fn rows(c: &Counts) -> Vec<(&'static str, String)> {
         out.push(("still", format!("Неподвижные модели, поставленные подвижными: {}", c.still)));
     }
     out
-}
-
-pub fn panel(ui: &mut egui::Ui, actions: &mut Actions) {
-    let (counts, busy) = with(|s| (s.counts, s.busy));
-    let Some(c) = counts else {
-        if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(theme::dim("Смотрю, что можно ускорить…"));
-            });
-        }
-        return;
-    };
-    let list = rows(&c);
-    if list.is_empty() {
-        return;
-    }
-    let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(egui::RichText::new("Что можно ускорить на этой карте").strong());
-        for (key, line) in list {
-            let b = ui.add(egui::Button::new(line).frame(false)).on_hover_text("Перейти к этому разделу и найти");
-            theme::mark(ui.ctx(), format!("opt:summary:{key}"), b.rect);
-            if b.clicked() {
-                let op = match key {
-                    "hidden" => Some("hidden_scan"),
-                    "detail" => Some("detail_scan"),
-                    "portal" => Some("portal_scan"),
-                    "fade" => Some("fade_small"),
-                    _ => None,
-                };
-                match op {
-                    Some(op) => {
-                        actions.push(Action::Opt(super::OptReq { op: op.into(), ..Default::default() }));
-                        with(|s| s.focus = Some(key));
-                    }
-                    None => actions.push(Action::Opt(super::OptReq { op: "heavy".into(), open: Some(true), models: Some(true), ..Default::default() })),
-                }
-            }
-        }
-        if busy {
-            ui.label(theme::faint("пересчитываю…"));
-        }
-    });
-    theme::mark(ui.ctx(), "opt:summary", fr.response.rect);
 }

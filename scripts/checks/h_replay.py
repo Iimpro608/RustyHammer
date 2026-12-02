@@ -4,7 +4,6 @@ file, and owner_edits.apply_text replays them onto the generator output. The rep
 brushes as the saved copy, keep rh_part on its func_detail entities, and open again as the same parts.
 usage: h_replay.py"""
 import collections, json, os, re, shutil, subprocess, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 
 GEN = r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/gen'

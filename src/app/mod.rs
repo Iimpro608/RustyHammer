@@ -258,7 +258,7 @@ pub fn is_plain(world: &World) -> bool {
 }
 
 fn dirty(world: &World) -> bool {
-    world.get_resource::<Editor>().map(|e| e.doc.is_dirty()).unwrap_or(false)
+    world.get_resource::<Editor>().map(|e| e.doc.is_dirty() && !crate::collab::active(world)).unwrap_or(false)
 }
 
 pub fn has_map(world: &World) -> bool {
@@ -422,6 +422,7 @@ pub fn save_plain(world: &mut World) -> ActionResult {
 
 /// After the map is written: when, the recent list, its picture, the autosave name.
 fn after_write(world: &mut World, path: &Path) {
+    crate::content::after_save(world, path);
     let mode = mode_of(world, path);
     {
         let mut s = world.resource_mut::<Session>();
@@ -633,7 +634,9 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
                 s.drop_hover = None;
                 // pictures, models and sounds go into the open map's project; a map file opens
                 let vmf = path_buf.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
-                if crate::content::accepting() && !vmf {
+                // packs and a teammate's map with its packs are taken with no map open too
+                let pack = crate::content::library::is_pack_file(path_buf) || crate::content::library::is_pack_folder(path_buf);
+                if (crate::content::accepting() && !vmf) || pack {
                     crate::content::queue_drop(path_buf.clone());
                 } else {
                     actions.push(Action::App(AppReq::Open { path: path_buf.clone(), force: false }));
@@ -716,6 +719,7 @@ fn window_title(s: Res<Session>, ed: Option<Res<Editor>>, mut win: Query<&mut Wi
         }
         _ => NAME.to_string(),
     };
+    let t = if crate::input::port_only() { format!("{t} — {}", crate::input::MARK) } else { t };
     if w.title != t {
         w.title = t;
     }

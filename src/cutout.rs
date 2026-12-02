@@ -382,7 +382,9 @@ pub fn section(text: &str, f: &Frame) -> Vec<V2> {
 
 /// Counter-clockwise convex hull, corners snapped to whole units when they are within a thousandth.
 fn hull2(mut pts: Vec<V2>) -> Vec<V2> {
-    let snap = |x: f64| if (x - x.round()).abs() < 1e-3 { x.round() } else { x };
+    // the same corner reached from different faces differs in the last digits; left so, a straight edge of
+    // the outline can come out with a dent of a trillionth that drops one of its corners
+    let snap = |x: f64| if (x - x.round()).abs() < 1e-3 { x.round() } else { (x * 1e6).round() / 1e6 };
     for p in pts.iter_mut() {
         *p = [snap(p[0]), snap(p[1])];
     }
@@ -783,13 +785,213 @@ impl Edge {
     }
 }
 
-/// The parts of `text` outside the hole `hole`: what lies left and right of it, and for every edge of its
-/// outline the column over that edge on the far side of it. Ok(None) when the brush misses the hole.
+/// The look of a joint between two pieces: never seen.
+fn joint_kv(edge: &Edge, normal: V3) -> Kv {
+    let mut kv = edge.kv(normal);
+    for (k, v) in kv.iter_mut() {
+        if k == "material" {
+            *v = "TOOLS/TOOLSNODRAW".into();
+        }
+    }
+    kv
+}
+
+fn axis_kv(a: V3, shift: f64, scale: f64) -> String {
+    let n = |x: f64| brushedit::fmt(x, 6);
+    format!("[{} {} {} {}] {}", n(a[0]), n(a[1]), n(a[2]), brushedit::fmt(shift, 3), n(scale))
+}
+
+/// Texture of the faces round a hole with slanting edges: v runs on along the outline, down both sides
+/// from its top corner, so it carries on unbroken from one face to the next; u goes through the wall.
+/// None for a hole with square corners only, whose faces keep the world alignment.
+fn hole_axes(f: &Frame, hole: &[V2], edge: &Edge) -> Option<Vec<(String, String)>> {
+    let n = hole.len();
+    let slanted = (0..n).any(|k| {
+        let e = sub2(hole[(k + 1) % n], hole[k]);
+        e[0].abs() > EPS && e[1].abs() > EPS
+    });
+    if !slanted {
+        return None;
+    }
+    let scale = edge.template.iter().find(|(k, _)| k == "uaxis").and_then(|(_, v)| v.rsplit(' ').next()?.parse::<f64>().ok()).unwrap_or(0.25);
+    let u_axis = if f.t[0].abs() >= f.t[1].abs() { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    // the top corner (the left one of a flat top), and the bottom one (the right one of a flat bottom)
+    let top = (0..n).max_by(|a, b| hole[*a][1].total_cmp(&hole[*b][1]).then(hole[*b][0].total_cmp(&hole[*a][0]))).unwrap();
+    let bottom = (0..n).min_by(|a, b| hole[*a][1].total_cmp(&hole[*b][1]).then(hole[*b][0].total_cmp(&hole[*a][0]))).unwrap();
+    let base = -hole[top][1];
+    let mut out = vec![(String::new(), String::new()); n];
+    // forward from the top runs down the left side and along the bottom; backward, down the right side
+    for forward in [true, false] {
+        let mut run = 0.0;
+        let mut k = top;
+        while k != bottom {
+            let next = if forward { (k + 1) % n } else { (k + n - 1) % n };
+            let e = if forward { k } else { next };
+            let (from, to) = (hole[k], hole[next]);
+            let d = sub2(to, from);
+            let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let w = [d[0] / l, d[1] / l];
+            let axis = [f.t[0] * w[0], f.t[1] * w[0], w[1]];
+            let shift = (base + run - (w[0] * from[0] + w[1] * from[1])) / scale;
+            out[e] = (axis_kv(u_axis, 0.0, scale), axis_kv(axis, shift, scale));
+            run += l;
+            k = next;
+        }
+    }
+    Some(out)
+}
+
+/// Where the joint from each corner of `hole` runs out to the wall's edge: a whole-unit point past the
+/// corner, straight up or down where both faces beside it stay convex, else at 45°; steeper when it
+/// would come out on one of the upright lines at `fences` (the joints between the stretches of a wall
+/// with several holes). None when some corner has no such joint.
+fn joints_of(f: &Frame, hole: &[V2], sec: &[V2], fences: &[f64]) -> Option<Vec<V2>> {
+    let n = hole.len();
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let c = hole[k];
+        let a = sub2(c, hole[(k + n - 1) % n]);
+        let b = sub2(hole[(k + 1) % n], c);
+        // both faces at the corner convex: the joint on the outer side of both edges' lines
+        let ok = |r: V2| cross2(a, r) < -1e-6 && cross2(b, r) < -1e-6;
+        let bis = [a[1] / a[0].hypot(a[1]) + b[1] / b[0].hypot(b[1]), -a[0] / a[0].hypot(a[1]) - b[0] / b[0].hypot(b[1])];
+        let mut tries: Vec<V2> = vec![[0.0, 1.0], [0.0, -1.0]];
+        let mut diag: Vec<V2> = vec![[-1.0, 1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]];
+        diag.sort_by(|p, q| (q[0] * bis[0] + q[1] * bis[1]).total_cmp(&(p[0] * bis[0] + p[1] * bis[1])));
+        for dg in diag {
+            for s in 1..=8 {
+                tries.push([dg[0], dg[1] * s as f64]);
+            }
+        }
+        let mut found = None;
+        for r in tries.into_iter().filter(|r| ok(*r)) {
+            // a whole-unit point along it
+            let Some(p) = [64.0, 128.0, 32.0, 256.0].into_iter().find_map(|m| {
+                let q = [f.snap_u(c[0] + r[0] * m / r[1].abs().max(1.0)), c[1] + r[1].signum() * m];
+                let q = if r[0] == 0.0 { [c[0], c[1] + r[1] * m] } else { q };
+                f.lift(q).map(|_| q)
+            }) else {
+                continue;
+            };
+            let dir = sub2(p, c);
+            if !ok(dir) {
+                continue;
+            }
+            // a corner on the wall's edge (a doorway's foot) needs no joint: any line out of the wall will do
+            let l = dir[0].hypot(dir[1]);
+            let q = [c[0] + dir[0] / l * 0.5, c[1] + dir[1] / l * 0.5];
+            let m = sec.len();
+            if !(0..m).all(|i| cross2(sub2(sec[(i + 1) % m], sec[i]), sub2(q, sec[i])) > 0.0) {
+                found = Some(p);
+                break;
+            }
+            // where it leaves the wall
+            let Some(land) = exit(sec, c, dir) else { continue };
+            if fences.iter().any(|x| (land[0] - x).abs() < 0.5) || fences.iter().any(|x| (c[0] - x) * (land[0] - x) < 0.0) {
+                continue;
+            }
+            found = Some(p);
+            break;
+        }
+        out.push(found?);
+    }
+    Some(out)
+}
+
+/// Where the ray from `c` along `dir` leaves the convex outline `sec`.
+fn exit(sec: &[V2], c: V2, dir: V2) -> Option<V2> {
+    let m = sec.len();
+    let mut best: Option<f64> = None;
+    for i in 0..m {
+        let (p, q) = (sec[i], sec[(i + 1) % m]);
+        let e = sub2(q, p);
+        let den = cross2(dir, e);
+        if den.abs() < 1e-12 {
+            continue;
+        }
+        let w = sub2(p, c);
+        let t = cross2(w, e) / den;
+        let s = cross2(w, dir) / den;
+        if t > 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&s) && best.is_none_or(|b| t < b) {
+            best = Some(t);
+        }
+    }
+    best.map(|t| [c[0] + dir[0] * t, c[1] + dir[1] * t])
+}
+
+/// The parts of `text` outside the hole `hole`, one per edge of its outline: what lies beyond that edge
+/// between the joints from its two corners. Every joint runs from a corner of the hole to the wall's edge,
+/// so each corner of a piece is a corner of the pieces beside it too (no t-junction for vbsp to patch).
+/// Falls back to `columns` when the joints cannot be laid. Ok(None) when the brush misses the hole.
 fn cut_piece(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fresh: &mut dyn FnMut() -> u64) -> Result<Option<Vec<String>>, String> {
+    cut_fenced(text, f, hole, edge, &[], fresh)
+}
+
+fn cut_fenced(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fences: &[f64], fresh: &mut dyn FnMut() -> u64) -> Result<Option<Vec<String>>, String> {
     let sec = section(text, f);
     if sec.len() < 3 || geom::overlap_area(&sec, hole) < 0.25 {
         return Ok(None);
     }
+    if hole.iter().any(|q| f.lift(*q).is_none()) {
+        return Err(ANGLED.into());
+    }
+    let Some(rays) = joints_of(f, hole, &sec, fences) else { return columns(text, f, hole, edge, fresh) };
+    let looks = hole_axes(f, hole, edge);
+    let n = hole.len();
+    let normal3 = |m: V2| {
+        let v = [m[0] * f.t[0], m[0] * f.t[1], m[1]];
+        let l = dot(v, v).sqrt();
+        [v[0] / l, v[1] / l, v[2] / l]
+    };
+    let mut out: Vec<String> = Vec::new();
+    for k in 0..n {
+        let (c0, c1) = (hole[k], hole[(k + 1) % n]);
+        let e = sub2(c1, c0);
+        // the piece keeps the far side of the edge: its side there faces into the hole
+        let into = [-e[1], e[0]];
+        let mut kv = edge.kv(normal3(into));
+        if let Some(l) = &looks {
+            for (key, v) in kv.iter_mut() {
+                match key.as_str() {
+                    "uaxis" => *v = l[k].0.clone(),
+                    "vaxis" => *v = l[k].1.clone(),
+                    _ => {}
+                }
+            }
+        }
+        let Some(mut t) = side_on(f, c0, c1, into, &kv, fresh()).and_then(|s| crate::reshape::with_extra_side(text, s)) else { continue };
+        // the joints at both ends, each facing away from this piece
+        for (c, p, toward) in [(c0, rays[k], e), (c1, rays[(k + 1) % n], [-e[0], -e[1]])] {
+            let r = sub2(p, c);
+            let mut m = [r[1], -r[0]];
+            if m[0] * toward[0] + m[1] * toward[1] > 0.0 {
+                m = [-m[0], -m[1]];
+            }
+            let Some(s) = side_on(f, c, p, m, &joint_kv(edge, normal3(m)), fresh()) else { return columns(text, f, hole, edge, fresh) };
+            match crate::reshape::with_extra_side(&t, s) {
+                Some(x) => t = x,
+                None => return columns(text, f, hole, edge, fresh),
+            }
+        }
+        out.push(t);
+    }
+    out.retain(|t| crate::reshape::volume(t).is_some_and(|v| v > 0.5));
+    // the pieces must fill the brush outside the hole, once
+    let whole = crate::reshape::volume(text).unwrap_or(0.0);
+    let got: f64 = out.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
+    let gap = geom::overlap_area(&sec, hole) * f.through();
+    if (whole - gap - got).abs() > 0.05_f64.max(whole * 1e-6) {
+        return columns(text, f, hole, edge, fresh);
+    }
+    if out.iter().any(|t| crate::reshape::thickness(t) < 1.0 - 1e-6) {
+        return Err("Рядом с краем остался бы кусок тоньше единицы — сдвиньте проём или измените его размер".into());
+    }
+    Ok(Some(out))
+}
+
+/// The older cut: what lies left and right of the hole, and for every edge of its outline the column over
+/// that edge on the far side of it. Its pieces meet in t-junctions; used where joints cannot be laid.
+fn columns(text: &str, f: &Frame, hole: &[V2], edge: &Edge, fresh: &mut dyn FnMut() -> u64) -> Result<Option<Vec<String>>, String> {
     let (lo, hi) = bbox2(hole);
     // every plane below goes through these corners' whole-unit points; without them a piece would go missing
     if hole.iter().any(|q| f.lift(*q).is_none() || f.lift([q[0], 0.0]).is_none() || f.lift([q[0], 64.0]).is_none()) {
@@ -876,13 +1078,23 @@ pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape:
     }
     let outline = hull2(secs.iter().flatten().copied().collect());
     fits(&outline, bbox2(&outline).0[1], &hole)?;
+    // a wall with holes already is cut again from its whole, so the joints of all of them fit together
+    if let Some(w) = wall_of(b, ed, id).filter(|w| dot(w.frame.n, f.n).abs() > 0.9999 && w.frame.t == f.t) {
+        if w.holes.iter().any(|g| apart(&hole, g) < 2.0) {
+            return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного стены".into());
+        }
+        let mut holes = w.holes.clone();
+        holes.push(hole);
+        return recut(&w, &holes, "Проём");
+    }
     let edge = Edge::of(&texts.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), &f, &outline);
     let mut fresh = temp_ids();
     let mut plan = Plan { remove: Vec::new(), add: Vec::new(), keep: Vec::new(), label: "Проём" };
     for (pid, t, o) in &texts {
         match cut_piece(t, &f, &hole, &edge, &mut fresh)? {
             None => plan.keep.push(*pid),
-            Some(parts) => {
+            Some(mut parts) => {
+                stagger(&mut parts);
                 plan.remove.push((*pid, o.clone()));
                 plan.add.extend(parts.into_iter().map(|p| (p, o.clone())));
             }
@@ -939,26 +1151,147 @@ pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Res
             }
         }
     }
+    recut(&w, &holes, label)
+}
+
+/// The wall cut again from its whole with `holes`, each piece's faces taking the look of the old faces on
+/// the same plane at the same spot.
+fn recut(w: &CutWall, holes: &[Vec<V2>], label: &'static str) -> Result<Plan, String> {
     let edge = Edge::of(&w.texts, &w.frame, &w.outline);
     let mut fresh = temp_ids();
-    let mut pieces = vec![w.hull.clone()];
-    for h in &holes {
+    let pieces = cut_all(&w.hull, &w.frame, holes, &edge, &mut fresh)?;
+    let pieces = merged(pieces, &mut fresh);
+    // the wall's own faces keep their look; the faces round the holes take the cut's
+    let outer: Vec<brush::Plane> = faces(&w.hull).map(|(_, p)| p.into_iter().flatten().collect()).unwrap_or_default();
+    let olds: Vec<OldFace> = old_faces(&w.texts).into_iter().filter(|o| outer.iter().any(|p| dot(p.n, o.n) > 0.9999 && (p.d - o.d).abs() < EPS)).collect();
+    let mut dressed = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        dressed.push(dress(&p, &olds, &w.frame)?);
+    }
+    stagger(&mut dressed);
+    let mut plan = Plan { remove: w.ids.iter().map(|i| (*i, w.owner.clone())).collect(), add: Vec::new(), keep: Vec::new(), label };
+    plan.add.extend(dressed.into_iter().map(|p| (p, w.owner.clone())));
+    Ok(plan)
+}
+
+/// `hull` cut with every hole of `holes`. Holes side by side each get their stretch of the wall, parted by
+/// upright joints halfway between them, and their joints stay inside it; holes over one another are cut
+/// one after the other.
+fn cut_all(hull: &str, f: &Frame, holes: &[Vec<V2>], edge: &Edge, fresh: &mut dyn FnMut() -> u64) -> Result<Vec<String>, String> {
+    let mut hs: Vec<&Vec<V2>> = holes.iter().collect();
+    hs.sort_by(|p, q| bbox2(p).0[0].total_cmp(&bbox2(q).0[0]));
+    let side_by_side = hs.windows(2).all(|p| bbox2(p[0]).1[0] + 2.0 <= bbox2(p[1]).0[0]);
+    let fences: Option<Vec<f64>> = side_by_side
+        .then(|| {
+            hs.windows(2)
+                .map(|p| {
+                    let (a, b) = (bbox2(p[0]).1[0], bbox2(p[1]).0[0]);
+                    let u = f.snap_u(((a + b) / 2.0).round());
+                    (u > a + 0.5 && u < b - 0.5 && f.lift([u, 0.0]).is_some() && f.lift([u, 64.0]).is_some()).then_some(u)
+                })
+                .collect()
+        })
+        .flatten();
+    if let Some(fences) = fences.filter(|_| hs.len() > 1) {
+        let fence = |t: &str, u: f64, keep_left: bool, fresh: &mut dyn FnMut() -> u64| -> Option<String> {
+            let m = if keep_left { [1.0, 0.0] } else { [-1.0, 0.0] };
+            let s = side_on(f, [u, 0.0], [u, 64.0], m, &joint_kv(edge, [m[0] * f.t[0], m[0] * f.t[1], 0.0]), fresh())?;
+            crate::reshape::with_extra_side(t, s)
+        };
+        let mut out = Vec::new();
+        let mut ok = true;
+        for (i, h) in hs.iter().enumerate() {
+            let mut zone = Some(hull.to_string());
+            if i > 0 {
+                zone = zone.and_then(|z| fence(&z, fences[i - 1], false, fresh));
+            }
+            if i + 1 < hs.len() {
+                zone = zone.and_then(|z| fence(&z, fences[i], true, fresh));
+            }
+            let Some(zone) = zone else {
+                ok = false;
+                break;
+            };
+            match cut_fenced(&zone, f, h, edge, &fences, fresh)? {
+                Some(p) => out.extend(p),
+                None => out.push(zone),
+            }
+        }
+        if ok {
+            return Ok(out);
+        }
+    }
+    let mut pieces = vec![hull.to_string()];
+    for h in holes {
         let mut next = Vec::new();
         for p in pieces {
-            match cut_piece(&p, &w.frame, h, &edge, &mut fresh)? {
+            match cut_piece(&p, f, h, edge, fresh)? {
                 Some(parts) => next.extend(parts),
                 None => next.push(p),
             }
         }
         pieces = next;
     }
-    let pieces = merged(pieces, &mut fresh);
-    let olds = old_faces(&w.texts);
-    let mut plan = Plan { remove: w.ids.iter().map(|i| (*i, w.owner.clone())).collect(), add: Vec::new(), keep: Vec::new(), label };
-    for p in pieces {
-        plan.add.push((dress(&p, &olds, &w.frame, &edge)?, w.owner.clone()));
+    Ok(pieces)
+}
+
+/// A texture axis "[x y z shift] scale" with its shift brought into the first period; any other text as it is.
+fn same_period(axis: &str) -> String {
+    let Some((head, rest)) = axis.split_once(']') else { return axis.to_string() };
+    let nums: Vec<f64> = head.trim_start_matches('[').split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    if nums.len() != 4 {
+        return axis.to_string();
     }
-    Ok(plan)
+    let keep: Vec<&str> = head.trim_start_matches('[').split_whitespace().take(3).collect();
+    format!("[{} {}]{rest}", keep.join(" "), brushedit::fmt(nums[3].rem_euclid(geom::SHIFT_PERIOD), 3))
+}
+
+/// vbsp merges coplanar faces of one texinfo across brushes and drops the corners where they met; a corner
+/// the next piece keeps there is a t-junction after all. Pieces whose faces of one material meet in one
+/// plane get texture shifts a whole number of `geom::SHIFT_PERIOD`s apart: the face looks the same and the
+/// texinfo differs.
+pub(crate) fn stagger(texts: &mut [String]) {
+    let drawn: Vec<Vec<(V3, f64, String, Vec<V3>)>> = texts
+        .iter()
+        .map(|t| {
+            let Some((fs, _)) = faces(t) else { return Vec::new() };
+            let kvs = brushedit::side_kvs(t);
+            fs.into_iter()
+                .filter_map(|x| {
+                    let mat = kvs.get(x.side_index)?.iter().find(|(k, _)| k == "material")?.1.to_ascii_uppercase();
+                    (!mat.starts_with("TOOLS/") && x.verts.len() >= 3).then(|| (x.normal, dot(x.normal, x.verts[0]), mat, x.verts))
+                })
+                .collect()
+        })
+        .collect();
+    let meet = |a: &[(V3, f64, String, Vec<V3>)], b: &[(V3, f64, String, Vec<V3>)]| {
+        a.iter().any(|(na, da, ma, fa)| b.iter().any(|(nb, db, mb, fb)| ma == mb && dot(*na, *nb) > 1.0 - 1e-9 && (da - db).abs() < 1e-3 && geom::share_edge(fa, fb)))
+    };
+    let mut colour = vec![0usize; texts.len()];
+    for i in 0..texts.len() {
+        let taken: Vec<usize> = (0..i).filter(|&j| meet(&drawn[i], &drawn[j])).map(|j| colour[j]).collect();
+        colour[i] = (0..).find(|c| !taken.contains(c)).unwrap();
+    }
+    for (t, c) in texts.iter_mut().zip(colour) {
+        let mut sides = brushedit::side_kvs(t);
+        for side in sides.iter_mut() {
+            let drawn = side.iter().any(|(k, v)| k == "material" && !v.to_ascii_uppercase().starts_with("TOOLS/"));
+            if !drawn {
+                continue;
+            }
+            for (k, v) in side.iter_mut() {
+                if k != "uaxis" && k != "vaxis" {
+                    continue;
+                }
+                let first = same_period(v);
+                let Some((head, rest)) = first.split_once(']') else { continue };
+                let Some((dirs, shift)) = head.rsplit_once(' ') else { continue };
+                let Ok(shift) = shift.parse::<f64>() else { continue };
+                *v = format!("{dirs} {}]{rest}", brushedit::fmt(shift + c as f64 * geom::SHIFT_PERIOD, 3));
+            }
+        }
+        *t = crate::reshape::with_sides(t, &sides);
+    }
 }
 
 /// The hole stays inside the wall with `MARGIN` of wall round it, or reaches right down to its bottom.
@@ -1047,20 +1380,27 @@ fn flat(poly: &[V3], n: V3) -> Vec<V2> {
 const LOOK: [&str; 6] = ["material", "uaxis", "vaxis", "rotation", "lightmapscale", "smoothing_groups"];
 
 /// Every face of `text` on a plane where the old wall had faces takes the look of the old face there;
-/// any other (a reveal, a joint) takes the edge look. Err when old faces with different looks lie under
-/// one new face: one would be painted over the other.
-fn dress(text: &str, olds: &[OldFace], f: &Frame, edge: &Edge) -> Result<String, String> {
+/// any other (a reveal, a joint) keeps the look the cut gave it. Err when old faces with different looks
+/// lie under one new face: one would be painted over the other.
+fn dress(text: &str, olds: &[OldFace], f: &Frame) -> Result<String, String> {
     let (fs, _) = faces(text).ok_or("Проём не вышел: кусок стены не сложился")?;
     let mut sides = brushedit::side_kvs(text);
     for x in &fs {
         let d = dot(x.normal, x.verts[0]);
-        let same: Vec<&OldFace> = olds.iter().filter(|o| dot(o.n, x.normal) > 0.9999 && (o.d - d).abs() < EPS).collect();
+        // an old joint (never seen) is no guide for a face that may now be a reveal
+        let same: Vec<&OldFace> = olds
+            .iter()
+            .filter(|o| dot(o.n, x.normal) > 0.9999 && (o.d - d).abs() < EPS)
+            .filter(|o| !o.kv.iter().any(|(k, v)| k == "material" && v.to_ascii_uppercase().starts_with("TOOLS/")))
+            .collect();
         let look: Kv = if same.is_empty() {
-            edge.kv(x.normal)
+            // a new face keeps the look the cut gave it
+            continue;
         } else {
             let me = flat(&x.verts, x.normal);
             let over: Vec<&&OldFace> = same.iter().filter(|o| geom::overlap_area(&flat(&o.poly, o.n), &me) > 0.25).collect();
-            let key = |o: &OldFace| LOOK.iter().take(3).map(|k| o.kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.to_ascii_uppercase()).unwrap_or_default()).collect::<Vec<_>>();
+            // pieces told apart for vbsp by whole periods of shift wear one look
+            let key = |o: &OldFace| LOOK.iter().take(3).map(|k| o.kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| same_period(&v.to_ascii_uppercase())).unwrap_or_default()).collect::<Vec<_>>();
             let looks: HashSet<Vec<String>> = over.iter().map(|o| key(o)).collect();
             if looks.len() > 1 && dot(x.normal, f.n).abs() > 0.999 {
                 return Err("С одной стороны у стены разная отделка — проём закрасил бы одну другой. Проём не тронут".into());
@@ -1232,6 +1572,114 @@ mod tests {
         }
     }
 
+    /// Drawn faces of the pieces: (piece, corners, normal, (u axis, u shift, u scale), (v ...)).
+    #[allow(clippy::type_complexity)]
+    fn drawn(pieces: &[String]) -> Vec<(usize, Vec<V3>, V3, (V3, f64, f64), (V3, f64, f64))> {
+        let axis = |s: &str| {
+            let v: Vec<f64> = s.split(|c: char| c == '[' || c == ']' || c == ' ').filter_map(|x| x.parse().ok()).collect();
+            ([v[0], v[1], v[2]], v[3], v[4])
+        };
+        let mut out = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            let (fs, _) = faces(p).unwrap();
+            let kvs = brushedit::side_kvs(p);
+            for x in fs {
+                let kv = &kvs[x.side_index];
+                let get = |k: &str| kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                if get("material").starts_with("TOOLS/") {
+                    continue;
+                }
+                out.push((i, x.verts.clone(), x.normal, axis(&get("uaxis")), axis(&get("vaxis"))));
+            }
+        }
+        out
+    }
+
+    fn seg_dist(p: V3, a: V3, b: V3) -> f64 {
+        let ab = sub(b, a);
+        let l2 = dot(ab, ab);
+        let t = if l2 < 1e-12 { 0.0 } else { (dot(sub(p, a), ab) / l2).clamp(0.0, 1.0) };
+        let q = sub(p, [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t]);
+        dot(q, q).sqrt()
+    }
+
+    /// Corners of drawn faces inside an edge of another drawn face, texture breaks where drawn faces at under
+    /// 60° meet, and pairs of faces meeting in one plane with one texinfo (vbsp would merge them).
+    fn seams(pieces: &[String]) -> (usize, usize, usize) {
+        let ds = drawn(pieces);
+        let mut tj = 0;
+        for (fi, (_, fv, _, _, _)) in ds.iter().enumerate() {
+            for e in 0..fv.len() {
+                let (a, b) = (fv[e], fv[(e + 1) % fv.len()]);
+                for (gi, (_, gv, _, _, _)) in ds.iter().enumerate() {
+                    if gi != fi {
+                        tj += gv.iter().filter(|v| seg_dist(**v, a, b) < 0.01 && seg_dist(**v, a, a) > 0.01 && seg_dist(**v, b, b) > 0.01).count();
+                    }
+                }
+            }
+        }
+        let tex = |ax: &(V3, f64, f64), p: V3| dot(p, ax.0) / ax.2 + ax.1;
+        let same = |x: f64, y: f64| {
+            let k = (x - y) / geom::SHIFT_PERIOD;
+            (k - k.round()).abs() * geom::SHIFT_PERIOD < 0.05
+        };
+        let mut breaks = 0;
+        let mut merging = 0;
+        for (fi, (pf, fv, fnn, fu, fvv)) in ds.iter().enumerate() {
+            for (pg, gv, gnn, gu, gvv) in ds.iter().skip(fi + 1) {
+                if pf == pg || dot(*fnn, *gnn) < 0.5 {
+                    continue;
+                }
+                let one_plane = dot(*fnn, *gnn) > 1.0 - 1e-9 && (dot(*fnn, fv[0]) - dot(*gnn, gv[0])).abs() < 1e-3;
+                for e in 0..fv.len() {
+                    let (a, b) = (fv[e], fv[(e + 1) % fv.len()]);
+                    for k in 0..gv.len() {
+                        let (c, d) = (gv[k], gv[(k + 1) % gv.len()]);
+                        if seg_dist(c, a, b) < 0.01 && seg_dist(d, a, b) < 0.01 && seg_dist(c, d, d) > 0.01 {
+                            breaks += [c, d].iter().filter(|p| !same(tex(fu, **p), tex(gu, **p)) || !same(tex(fvv, **p), tex(gvv, **p))).count();
+                            merging += usize::from(one_plane && fu == gu && fvv == gvv);
+                        }
+                    }
+                }
+            }
+        }
+        (tj, breaks, merging)
+    }
+
+    #[test]
+    fn pieces_meet_corner_to_corner_and_the_texture_runs_on() {
+        let mut n = 100;
+        let wall = ([0.0, 0.0, 0.0], [256.0, 16.0, 192.0]);
+        let text = boxed(wall.0, wall.1, "BRICK/BRICKWALL001A", &mut n);
+        let f = frame_of(&text, [0.0, -1.0, 0.0]).unwrap();
+        let edge = Edge::of(&[text.clone()], &f, &section(&text, &f));
+        let shapes = [
+            (Shape::Rect, [96.0, 48.0], [160.0, 112.0]),
+            (Shape::Rect, [96.0, 0.0], [152.0, 112.0]),
+            (Shape::Arch, [96.0, 0.0], [160.0, 128.0]),
+            (Shape::Arch, [88.0, 3.0], [168.0, 128.0]),
+            (Shape::Arch, [64.0, 40.0], [192.0, 100.0]),
+            (Shape::Circle, [80.0, 40.0], [176.0, 136.0]),
+            (Shape::Circle, [116.0, 60.0], [140.0, 84.0]),
+            (Shape::Oval, [40.0, 64.0], [216.0, 128.0]),
+        ];
+        for (shape, lo, hi) in shapes {
+            let hole = outline(shape, lo, hi, 0).unwrap();
+            let mut pieces = cut_piece(&text, &f, &hole, &edge, &mut temp_ids()).unwrap().unwrap();
+            stagger(&mut pieces);
+            check_pieces(&pieces, wall, &hole, &f);
+            assert_eq!(seams(&pieces), (0, 0, 0), "{shape:?} {lo:?}..{hi:?}: t-junctions, texture breaks, faces vbsp would merge");
+        }
+        // two holes side by side, cut from the whole
+        let holes = vec![outline(Shape::Arch, [24.0, 0.0], [88.0, 128.0], 0).unwrap(), outline(Shape::Circle, [150.0, 60.0], [214.0, 124.0], 0).unwrap()];
+        let mut pieces = cut_all(&text, &f, &holes, &edge, &mut temp_ids()).unwrap();
+        stagger(&mut pieces);
+        let vol: f64 = pieces.iter().map(|p| crate::reshape::volume(p).unwrap()).sum();
+        let want = 256.0 * 16.0 * 192.0 - holes.iter().map(|h| area2(h)).sum::<f64>() * 16.0;
+        assert!((vol - want).abs() < 1e-3, "two holes: volume {vol} vs {want}");
+        assert_eq!(seams(&pieces), (0, 0, 0), "two holes: t-junctions, texture breaks, faces vbsp would merge");
+    }
+
     #[test]
     fn sides_by_size() {
         assert_eq!(auto_sides(12.0, 12.0), 8);
@@ -1256,7 +1704,9 @@ mod tests {
         let hole = outline(Shape::Circle, [80.0, 40.0], [176.0, 136.0], 0).unwrap();
         let edge = Edge::of(&[text.clone()], &f, &section(&text, &f));
         let mut fresh = temp_ids();
-        let pieces = cut_piece(&text, &f, &hole, &edge, &mut fresh).unwrap().unwrap();
+        let mut pieces = cut_piece(&text, &f, &hole, &edge, &mut fresh).unwrap().unwrap();
+        // as plan_add leaves them: one face, shifts whole periods apart
+        stagger(&mut pieces);
         let secs: Vec<Vec<V2>> = pieces.iter().map(|p| section(p, &f)).collect();
         let outline_ = hull2(secs.iter().flatten().copied().collect());
         let holes = uncovered(&outline_, &secs).unwrap();
@@ -1272,7 +1722,7 @@ mod tests {
         check_pieces(&again, wall, &moved, &f);
         let olds = old_faces(&pieces);
         for p in &again {
-            dress(p, &olds, &f, &edge).unwrap();
+            dress(p, &olds, &f).unwrap();
         }
     }
 
@@ -1390,7 +1840,7 @@ mod tests {
                 let secs: Vec<Vec<V2>> = pieces.iter().map(|p| section(p, &f)).collect();
                 let o = hull2(secs.iter().flatten().copied().collect());
                 let back = uncovered(&o, &secs).unwrap();
-                assert_eq!(back.len(), 1, "{dir:?} {shape:?}");
+                assert_eq!(back.len(), 1, "{dir:?} {shape:?}: {back:?}\nsections {secs:?}");
                 assert_eq!(classify(&back[0]).0, shape);
                 assert!(back[0].iter().all(|q| f.lift(*q).is_some()), "{dir:?} {shape:?}: holes read back stand on whole-unit points");
                 let (a, b) = (bbox2(&back[0]), bbox2(&hole));

@@ -1,9 +1,17 @@
 """Shared steps of the lesson checks: pick a lesson on the start screen, aim at world points from a camera set
 once through the port, do each step by input and require it to count itself."""
-import math, time
+import math, os, shutil, time
 from uxlib import Ed, centre
 
 FOV = math.radians(62)
+
+
+def install_lesson(exe, lid):
+    """A lesson the editor no longer ships (its map is what some checks stand on), from `checks/lessons` into the
+    `lessons` folder next to a sandbox's exe, where the editor reads extra lessons."""
+    d = os.path.join(os.path.dirname(exe), 'lessons')
+    os.makedirs(d, exist_ok=True)
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lessons', f'{lid}.json'), d)
 
 
 class Lesson:
@@ -35,6 +43,11 @@ class Lesson:
             if r2 == r:
                 break
             r = r2
+        # a tile of the picker or a row of a scrolling card may lie below the fold: scroll it into sight
+        area = 'lesson:list' if name.startswith('lesson:pick:') else 'build:view' if name.startswith(('build:', 'prop:')) else None
+        if r and area:
+            # the new-map checks drive the editor through nmlib, whose Ed scrolls by scroll_to
+            r = self.e.reach(name, area=area) if hasattr(self.e, 'reach') else self.e.scroll_to(r, name, area=area)
         if not r:
             self.e.check(False, f'«{name}» on screen')
             return False
@@ -44,23 +57,52 @@ class Lesson:
     def lesson(self):
         return (self.e.ui() or {}).get('lesson') or {}
 
-    def start(self, cam_pos, cam_ang):
+    def start(self, cam_pos=None, cam_ang=None):
+        """Picks the lesson on the start screen and waits for its practice map; the camera is set through the
+        port when given (a lesson that counts the view's own moves sets it later)."""
         e = self.e
         e.settle(20)
         e.check(self.click('start:lessons', frames=10), 'start screen has «Обучение»')
+        e.shot('lesson_picker')
         e.check(self.click(f'lesson:pick:{self.id}', frames=10), f'the {self.id} lesson is on the picker')
+        self.wait_running()
+        st = e.call(cmd='status')
+        f = str(st.get('file', '')).lower()
+        e.check('урок' in f or 'urok' in f, f'the lesson runs on its own new map ({st.get("file")})')
+        e.check(self.lesson().get('id') == self.id and self.lesson().get('step') == 0, f'the lesson starts at step 1 ({self.lesson()})')
+        if cam_pos is not None:
+            self.aim(cam_pos, cam_ang)
+        e.shot('lesson_start')
+
+    def wait_running(self, lid=None):
+        e = self.e
+        lid = lid or self.id
         for _ in range(600):
-            if e.call(cmd='status').get('loaded') and self.lesson():
+            if e.call(cmd='status').get('loaded') and self.lesson().get('id') == lid:
                 break
             time.sleep(0.5)
         e.settle(30)
-        if e.ui().get('tour') is not None:
-            e.inp({'key': 'Escape'}, frames=6)
-        e.check(self.lesson().get('id') == self.id and self.lesson().get('step') == 0, f'the lesson starts at step 1 ({self.lesson()})')
-        e.call(cmd='camera', pos=cam_pos, ang=cam_ang)
-        e.settle(20)
-        self.cam = e.call(cmd='camera')
-        e.shot('lesson_start')
+
+    def aim(self, cam_pos, cam_ang):
+        self.e.call(cmd='camera', pos=cam_pos, ang=cam_ang)
+        self.e.settle(20)
+        self.cam = self.e.call(cmd='camera')
+
+    def ground(self, x, y):
+        h = self.e.call(cmd='raycast', ground=True, **{'from': [x, y, 30000], 'dir': [0, 0, -1]}) or {}
+        return h['point'][2] if h.get('hit') else 0.0
+
+    def end_card(self, nxt=None, guide=()):
+        """The card after the last step: what was learned, links into «Справочник», the next lesson."""
+        e = self.e
+        r = self.wait_mark('lesson:end', tries=40)
+        u = e.ui() or {}
+        e.check(r is not None and u.get('lesson_end') == self.id and not u.get('lesson'), f'the end card is up for {self.id} ({u.get("lesson_end")}, {u.get("lesson")})')
+        e.shot('lesson_end')
+        for g in guide:
+            e.check(self.rects().get(f'lesson:guide:{g}') is not None, f'the end card links to the «Справочник» card {g}')
+        if nxt:
+            e.check(self.rects().get('lesson:next') is not None, f'the end card offers the next lesson ({nxt})')
 
     def view(self):
         u = self.e.ui()
@@ -76,11 +118,12 @@ class Lesson:
         up = (r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0])
         d = [p[i] - pos[i] for i in range(3)]
         xc, yc, zc = (sum(d[i] * v[i] for i in range(3)) for v in (r, up, f))
-        v = self.view()
-        w, h = v[2] - v[0], v[3] - v[1]
-        t = math.tan(FOV / 2)
+        # the 3D view is drawn over the whole window, the panels on top of it: project into the camera's own size
+        cv = self.e.call(cmd='status').get('camera_view') or {}
+        w, h = cv.get('size') or [self.view()[2], self.view()[3]]
+        t = math.tan(math.radians(cv.get('fov') or math.degrees(FOV)) / 2)
         nx, ny = xc / (zc * t * (w / h)), yc / (zc * t)
-        return [v[0] + (nx + 1) / 2 * w, v[1] + (1 - ny) / 2 * h]
+        return [(nx + 1) / 2 * w, (1 - ny) / 2 * h]
 
     def drag(self, a, b, frames=20):
         self.e.inp({'move': a}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': b, 'frames': frames}}, {'wait': 3}, {'release': 'left'}, frames=10)
@@ -103,7 +146,8 @@ class Lesson:
         e = self.e
         for _ in range(wait):
             ls = self.lesson()
-            if not ls or (ls.get('step') or 0) > k:
+            # no lesson counts only when it ended on its own card, not when it never started or was left
+            if (ls and (ls.get('step') or 0) > k) or (not ls and self.rects().get('lesson:end')):
                 e.check(True, f'step {k + 1} counts itself: {what}')
                 return True
             e.settle(10)

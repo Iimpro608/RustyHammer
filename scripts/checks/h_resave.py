@@ -5,7 +5,6 @@ owner edits file must keep one current add per brush (and one add per leaf prop)
 of remove + add. The final replay onto the generator output must give the saved brushes and parts.
 usage: h_resave.py"""
 import collections, json, os, re, shutil, subprocess, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 
 GEN = r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/gen'

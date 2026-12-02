@@ -138,7 +138,19 @@ class Ed:
 
     def click(self, name, frames=4):
         r = self.wait_rect(name)
+        # a row of the «Строить» card may lie below the fold of its scroll area: marks are not clipped
+        if r and name.startswith(('build:', 'prop:')) and name != 'build:view':
+            r = self.scroll_to(r, name)
         self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames)
+
+    def scroll_to(self, r, name, area='build:view', tries=30):
+        for _ in range(tries):
+            v = self.rect(area)
+            if v is None or (v[1] - 1 <= r[1] and r[3] <= v[3] + 1):
+                return r
+            self.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 2}, {'wheel': -2 if r[3] > v[3] else 2}, frames=4)
+            r = self.rect(name) or r
+        return r
 
     def key(self, k, frames=4):
         self.inp({'key': k}, frames=frames)

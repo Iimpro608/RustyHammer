@@ -202,7 +202,7 @@ mod tests {
     fn reshape_keeps_the_doors() {
         let mut p = tower(12);
         if let Part::Wall(w) = &mut p[0].built.part {
-            w.openings.push(geom::Opening { kind: "door".into(), at: w.len() / 2.0, w: 32.0, z0: 0.0, h: 96.0, arch: true, leaf: false });
+            w.openings.push(geom::Opening { kind: "door".into(), at: w.len() / 2.0, w: 32.0, z0: 0.0, h: 96.0, arch: true, leaf: false, flip: false });
         }
         let (rm, add) = reshape(&p, "r1", 128.0, 8).unwrap();
         assert_eq!(rm.len(), 12);

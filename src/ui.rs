@@ -112,8 +112,8 @@ impl Tool {
             Tool::Select => ("Выбор", "щелчок, Shift — добавить, рамка — несколько"),
             Tool::Move => ("Переместить", "тяните стрелки; Alt при нажатии — копия"),
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
-            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, Alt + мышь вверх-вниз — высота, Esc — хватит"),
-            Tool::Light => ("Свет", "щелчок ставит источник, Alt + мышь вверх-вниз — выше или ниже, Esc — хватит"),
+            Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, выше — потом стрелкой вверх, Esc — хватит"),
+            Tool::Light => ("Свет", "щелчок ставит источник, выше или ниже — потом стрелкой, Esc — хватит"),
             Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
@@ -123,7 +123,7 @@ impl Tool {
             Tool::Faces => ("Грани", "щелчок — грань, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "ведите по земле с зажатой кнопкой; колесо — размер, Shift+колесо — сила"),
             Tool::Build => ("Строить", "тяните по земле — стена"),
-            Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — над землёй; форма и высота — в панели справа; Esc — хватит"),
+            Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — высота блока; форма — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
@@ -1440,17 +1440,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     let map = world.resource::<crate::Loaded>().at;
     world.resource_mut::<UiState>().lift.follow_map(map);
-    // a placing tool with Alt down keeps the ground point the ghost was over
-    let lifting = lift::Which::of(&tool);
-    let hit = match lifting {
+    // «Блок» with Alt down keeps the ground point it started on while the mouse sets the height
+    let hit = match lift::Which::of(&tool) {
         Some(w) => lift::frame(world, w, hit, over_ui),
         None => {
             lift::idle(&mut world.resource_mut::<UiState>());
             hit
         }
     };
-    let lift_by = lifting.map_or(0.0, |w| world.resource::<UiState>().lift.by(w));
-    let lift_shown = lift_by != 0.0 || world.resource::<UiState>().lift.holding();
 
     match &tool {
         Tool::Place(_) | Tool::Light => {
@@ -1480,11 +1477,6 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                         o.y += crate::ground::flat_rest(world, lo, hi, p.y, &HashSet::new()) - p.y;
                     }
                     crate::kit::set_last(kit);
-                    if lift_shown {
-                        let ground = Vec3::new(o.x, p.y, o.z);
-                        world.resource_mut::<UiState>().lift.line = Some((ground, ground + Vec3::Y * lift_by));
-                    }
-                    o.y += lift_by;
                     ghost_origin = Some(o);
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -1495,10 +1487,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let at = if n.y.abs() < 0.7 { hp } else { p };
                 let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
                 let o = world.resource::<UiState>().lamp.fit(at, n, up);
-                if lift_shown {
-                    world.resource_mut::<UiState>().lift.line = Some((o, o + Vec3::Y * lift_by));
-                }
-                ghost_origin = Some(o + Vec3::Y * lift_by);
+                ghost_origin = Some(o);
             }
             if ghost_origin.is_none() {
                 if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
@@ -1659,24 +1648,21 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 (Some(a), Some(b)) => block_box(world, a, b, grid, height),
                 _ => None,
             };
-            // Alt down: the base stays as it was, only its height over the ground changes
+            // Alt down: the base stays where it was on the ground, only the top follows the height
             if let Some(h) = world.resource_mut::<UiState>().lift.hold.as_mut() {
                 match h.block {
-                    Some((lo, hi, stuck)) if start.is_some() => shaped = Some(((lo, hi), stuck)),
+                    Some((lo, hi, stuck)) if start.is_some() => shaped = Some(((lo, [hi[0], hi[1], lo[2] + height.round() as f64]), stuck)),
                     _ => h.block = shaped.map(|((lo, hi), s)| (lo, hi, s)),
                 }
             }
-            if lift_shown {
-                let ground = match (shaped, hit) {
+            if world.resource::<UiState>().lift.holding() {
+                let base = match (shaped, hit) {
                     (Some(((lo, hi), _)), _) => Some(Vec3::from_array(crate::scene::to_bevy([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]]))),
                     (None, Some((p, _))) if start.is_none() => Some(p),
                     _ => None,
                 };
-                world.resource_mut::<UiState>().lift.line = ground.map(|g| (g, g + Vec3::Y * lift_by));
+                world.resource_mut::<UiState>().lift.line = base.map(|g| (g, g + Vec3::Y * height));
             }
-            // whole units, as every block plane is
-            let lift_z = lift_by.round() as f64;
-            let shaped = shaped.map(|((lo, hi), s)| (([lo[0], lo[1], lo[2] + lift_z], [hi[0], hi[1], hi[2] + lift_z]), s));
             {
                 let end = far.or(hit.map(|h| h.0));
                 let mut u = world.resource_mut::<UiState>();
@@ -3635,7 +3621,7 @@ fn ui_system(
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
-        actions.ui_report["lift"] = u.lift.json(&u.tool);
+        actions.ui_report["lift"] = u.lift.json(&u.tool, u.block_height);
         actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
         actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
